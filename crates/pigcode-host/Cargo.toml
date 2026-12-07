@@ -27,6 +27,8 @@ memchr = { workspace = true }
 pigcode-browser-engine = { workspace = true }
 pigcode-computer-use = { workspace = true }
 pigcode-computer-use-native = { workspace = true }
+notify = { workspace = true }
+pigcode-kb = { workspace = true }
 pigcode-protocol = { workspace = true }
 portable-pty = { workspace = true }
 qrcode = { workspace = true }

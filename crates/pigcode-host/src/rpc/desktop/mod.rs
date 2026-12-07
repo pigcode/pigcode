@@ -11,6 +11,7 @@ pub mod bots;
 pub mod capabilities;
 pub mod checkpoints;
 mod idle_compaction;
+pub mod kb;
 pub mod management;
 pub mod projects;
 pub mod runs;
@@ -30,6 +31,7 @@ use pigcode_protocol::bots::{
     BotRoutineRunChangedParams, BotTaskChangedParams,
 };
 use pigcode_protocol::domain::{CommandId, DeviceId, DeviceRole, HostEvent, HostId, ThreadId};
+use pigcode_protocol::kb::{KbChangedParams, KbId, KbNoteChangedParams, KbSchemaChangedParams};
 use pigcode_protocol::methods::{
     self, CapabilitiesChangedParams, ProjectChangedParams, RequestPendingParams,
     RequestResolvedParams, ThreadChangedParams, ThreadContextUsageParams, ThreadDeltaParams,
@@ -56,6 +58,7 @@ use crate::capabilities::{
 use crate::config::HostConfig;
 use crate::crypto::{AgentSecretStore, MasterKey};
 use crate::git::{CheckpointEngine, GitCli, GitError};
+use crate::kb::KnowledgeBaseManager;
 use crate::push::DesktopActivityTracker;
 use crate::settings::SettingsStore;
 use crate::storage::{StorageError, StorageHandle};
@@ -87,6 +90,7 @@ pub struct DesktopRpcDeps {
     pub git_cli: GitCli,
     pub checkpoints: CheckpointEngine,
     pub terminals: RemoteTerminalManager,
+    pub kb_manager: KnowledgeBaseManager,
     pub profile_dir: PathBuf,
     pub effective_path: Option<OsString>,
     pub runtime: String,
@@ -135,6 +139,11 @@ impl DesktopRpcDeps {
         );
         let secret_store = AgentSecretStore::in_profile_dir(&host_config.profile_dir, master_key);
         let terminals = RemoteTerminalManager::new(effective_path.clone());
+        let kb_manager = KnowledgeBaseManager::start(
+            host_config.profile_dir.clone(),
+            storage.clone(),
+            transport.host_id(),
+        );
         Self {
             storage,
             scheduler,
@@ -152,6 +161,7 @@ impl DesktopRpcDeps {
             git_cli,
             checkpoints,
             terminals,
+            kb_manager,
             profile_dir: host_config.profile_dir.clone(),
             effective_path,
             runtime: host_config.runtime.clone(),
@@ -190,6 +200,7 @@ impl CallContext {
 struct DesktopPeerEntry {
     sender: PeerMessageSender,
     subscribed_threads: HashSet<ThreadId>,
+    subscribed_kbs: HashSet<KbId>,
 }
 
 pub(crate) struct DesktopRpcInner {
@@ -255,11 +266,20 @@ impl DesktopRpcInner {
             }
         };
 
-        let target_thread = match event {
-            HostEvent::ThreadEvent { event } => Some(&event.thread_id),
+        enum EventTarget<'a> {
+            All,
+            Thread(&'a ThreadId),
+            Kb(&'a KbId),
+        }
+
+        let target = match event {
+            HostEvent::ThreadEvent { event } => EventTarget::Thread(&event.thread_id),
             HostEvent::ThreadDelta { thread_id, .. }
             | HostEvent::ThreadContextUsageUpdated { thread_id, .. }
-            | HostEvent::ThreadRewound { thread_id, .. } => Some(thread_id),
+            | HostEvent::ThreadRewound { thread_id, .. } => EventTarget::Thread(thread_id),
+            HostEvent::KbNoteChanged { kb_id, .. } | HostEvent::KbSchemaChanged { kb_id, .. } => {
+                EventTarget::Kb(kb_id)
+            }
             HostEvent::ProjectChanged { .. }
             | HostEvent::ThreadChanged { .. }
             | HostEvent::RequestPending { .. }
@@ -275,7 +295,8 @@ impl DesktopRpcInner {
             | HostEvent::BotConnectorPairingChanged { .. }
             | HostEvent::BotChannelChanged { .. }
             | HostEvent::BotChannelMessageAppended { .. }
-            | HostEvent::BotChannelDispatchChanged { .. } => None,
+            | HostEvent::BotChannelDispatchChanged { .. }
+            | HostEvent::KbChanged { .. } => EventTarget::All,
         };
 
         let recipients: Vec<(Uuid, PeerMessageSender)> = {
@@ -285,9 +306,10 @@ impl DesktopRpcInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard
                 .iter()
-                .filter(|(_, entry)| match target_thread {
-                    Some(tid) => entry.subscribed_threads.contains(tid),
-                    None => true,
+                .filter(|(_, entry)| match target {
+                    EventTarget::Thread(tid) => entry.subscribed_threads.contains(tid),
+                    EventTarget::Kb(kb_id) => entry.subscribed_kbs.contains(kb_id),
+                    EventTarget::All => true,
                 })
                 .map(|(conn_id, entry)| (*conn_id, entry.sender.clone()))
                 .collect()
@@ -356,6 +378,26 @@ impl DesktopRpcInner {
         guard
             .get_mut(&connection_id)
             .is_some_and(|entry| entry.subscribed_threads.remove(thread_id))
+    }
+
+    pub(crate) fn subscribe_peer_kb(&self, connection_id: Uuid, kb_id: KbId) -> bool {
+        let mut guard = self
+            .peers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get_mut(&connection_id)
+            .is_some_and(|entry| entry.subscribed_kbs.insert(kb_id))
+    }
+
+    pub(crate) fn unsubscribe_peer_kb(&self, connection_id: Uuid, kb_id: &KbId) -> bool {
+        let mut guard = self
+            .peers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get_mut(&connection_id)
+            .is_some_and(|entry| entry.subscribed_kbs.remove(kb_id))
     }
 
     /// Serializes concurrent idempotent calls carrying the same `command_id` so the second call
@@ -449,6 +491,7 @@ impl DesktopRpcDispatcher {
         let (events_tx, _) = broadcast::channel(deps.event_bus_capacity);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let scheduler_rx = deps.scheduler.subscribe_events();
+        let kb_rx = deps.kb_manager.subscribe_events();
 
         let inner = Arc::new(DesktopRpcInner {
             deps,
@@ -463,7 +506,7 @@ impl DesktopRpcDispatcher {
             shutdown_tx,
         });
 
-        spawn_scheduler_event_bridge(Arc::downgrade(&inner), scheduler_rx, shutdown_rx);
+        spawn_scheduler_event_bridge(Arc::downgrade(&inner), scheduler_rx, kb_rx, shutdown_rx);
         Self { inner }
     }
 
@@ -587,6 +630,7 @@ impl DesktopRpcDispatcher {
             DesktopPeerEntry {
                 sender,
                 subscribed_threads: HashSet::new(),
+                subscribed_kbs: HashSet::new(),
             },
         );
     }
@@ -773,6 +817,15 @@ impl DesktopRpcDispatcher {
             }
             desktop_only::AGENT_CATALOG => management::catalog::agent_catalog(&self.inner).await,
 
+            other if other.starts_with("kb.") => {
+                match kb::dispatch_desktop_kb(&self.inner, &ctx, other, params).await {
+                    Some(res) => res,
+                    None => Err(RpcError::new(
+                        ErrorCode::MethodNotFound,
+                        format!("unknown RPC method `{other}`"),
+                    )),
+                }
+            }
             // --- Bots & Desktop Activity (shared + desktop-only methods) ---
             other => {
                 if let Some(fut) = self.dispatch_bot_method(other, &ctx, params) {
@@ -1077,12 +1130,65 @@ pub fn host_event_to_notification(event: &HostEvent) -> Result<RpcNotification, 
                 dispatch: dispatch.clone(),
             },
         ),
+        HostEvent::KbChanged {
+            kb_id,
+            kind,
+            kb,
+            indexed_notes,
+            total_notes,
+        } => RpcNotification::from_typed(
+            notifications::KB_CHANGED,
+            &KbChangedParams {
+                kb_id: kb_id.clone(),
+                kind: *kind,
+                kb: kb.as_ref().map(|k| k.for_role(DeviceRole::Desktop)),
+                indexed_notes: *indexed_notes,
+                total_notes: *total_notes,
+            },
+        ),
+        HostEvent::KbNoteChanged {
+            kb_id,
+            note_key,
+            rel_path,
+            previous_rel_path,
+            revision,
+            kind,
+            actor,
+            batch_group_id,
+        } => RpcNotification::from_typed(
+            notifications::KB_NOTE_CHANGED,
+            &KbNoteChangedParams {
+                kb_id: kb_id.clone(),
+                note_key: note_key.clone(),
+                rel_path: rel_path.clone(),
+                previous_rel_path: previous_rel_path.clone(),
+                revision: *revision,
+                kind: *kind,
+                actor: actor.clone(),
+                batch_group_id: batch_group_id.clone(),
+            },
+        ),
+        HostEvent::KbSchemaChanged {
+            kb_id,
+            kind,
+            slug,
+            removed,
+        } => RpcNotification::from_typed(
+            notifications::KB_SCHEMA_CHANGED,
+            &KbSchemaChangedParams {
+                kb_id: kb_id.clone(),
+                kind: *kind,
+                slug: slug.clone(),
+                removed: *removed,
+            },
+        ),
     }
 }
 
 fn spawn_scheduler_event_bridge(
     inner: Weak<DesktopRpcInner>,
     mut scheduler_rx: broadcast::Receiver<HostEvent>,
+    mut kb_rx: broadcast::Receiver<HostEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -1094,29 +1200,51 @@ fn spawn_scheduler_event_bridge(
 
     let _join = handle.spawn(async move {
         let mut idle = idle_compaction::IdleWindows::default();
+        let mut sched_open = true;
+        let mut kb_open = true;
         loop {
-            let received = tokio::select! {
+            if !sched_open && !kb_open {
+                break;
+            }
+            tokio::select! {
                 biased;
                 () = wait_shutdown(&mut shutdown_rx) => break,
-                res = scheduler_rx.recv() => res,
-            };
-
-            match received {
-                Ok(event) => {
-                    let Some(strong) = inner.upgrade() else {
-                        break;
-                    };
-                    idle.observe(&strong, &event);
-                    strong.emit_host_event(event);
+                res = scheduler_rx.recv(), if sched_open => {
+                    match res {
+                        Ok(event) => {
+                            let Some(strong) = inner.upgrade() else {
+                                break;
+                            };
+                            idle.observe(&strong, &event);
+                            strong.emit_host_event(event);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            idle = idle_compaction::IdleWindows::default();
+                            warn!(
+                                skipped,
+                                "desktop event bridge lagged behind scheduler event bus"
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => sched_open = false,
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    idle = idle_compaction::IdleWindows::default();
-                    warn!(
-                        skipped,
-                        "desktop event bridge lagged behind scheduler event bus"
-                    );
+                res = kb_rx.recv(), if kb_open => {
+                    match res {
+                        Ok(event) => {
+                            let Some(strong) = inner.upgrade() else {
+                                break;
+                            };
+                            strong.emit_host_event(event);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(
+                                skipped,
+                                "desktop event bridge lagged behind KB event bus"
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => kb_open = false,
+                    }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });

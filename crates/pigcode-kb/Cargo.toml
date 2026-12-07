@@ -4,13 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pigcode Knowledge Base Live Preview document buffer, normalized Markdown parser, pure projection engine, and benchmark generator."
+description = "Pigcode Knowledge Base core: Live Preview parser/projection, structured .pigcode-kb/ schema, WAL FTS5 index, graph, declarative views, rename refactor, snapshots, and trash."
 
 [dependencies]
+chrono = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 unicode-width = { workspace = true }
+url = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

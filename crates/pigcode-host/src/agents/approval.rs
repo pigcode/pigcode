@@ -26,6 +26,10 @@ use crate::agents::delegation::{
     TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS,
 };
 use crate::agents::mcp_bridge::{BUILTIN_TOOL_THREAD_READ, MCP_SERVER_NAME};
+use crate::kb::{
+    BUILTIN_TOOL_KB_GRAPH_NEIGHBORS, BUILTIN_TOOL_KB_LIST, BUILTIN_TOOL_KB_QUERY_VIEW,
+    BUILTIN_TOOL_KB_READ_NOTE, BUILTIN_TOOL_KB_SEARCH,
+};
 use crate::storage::{
     ItemAttribution, NewPendingRequest, NewThreadEvent, PendingRequestStatus, RunStatusUpdate,
     StorageError, StorageHandle,
@@ -33,7 +37,7 @@ use crate::storage::{
 
 /// Built-in Host tools automatically approved without user interaction (RFC 02 §5.1).
 ///
-/// Includes read-only `thread_read` and Pigcode's cross-agent orchestration control-plane tools
+/// Includes `thread_read`, read-only knowledge base tools and Pigcode's cross-agent orchestration control-plane tools
 /// (which enforce strict permission monotonicity and human-only child tool approvals on the Host).
 pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[
     BUILTIN_TOOL_THREAD_READ,
@@ -43,6 +47,19 @@ pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[
     TOOL_TASK_STATUS,
     TOOL_TASK_CANCEL,
     TOOL_CHILD_QUESTION_RESPOND,
+    BUILTIN_TOOL_KB_LIST,
+    BUILTIN_TOOL_KB_SEARCH,
+    BUILTIN_TOOL_KB_READ_NOTE,
+    BUILTIN_TOOL_KB_GRAPH_NEIGHBORS,
+    BUILTIN_TOOL_KB_QUERY_VIEW,
+];
+
+const KB_READ_TOOLS: &[&str] = &[
+    BUILTIN_TOOL_KB_LIST,
+    BUILTIN_TOOL_KB_SEARCH,
+    BUILTIN_TOOL_KB_READ_NOTE,
+    BUILTIN_TOOL_KB_GRAPH_NEIGHBORS,
+    BUILTIN_TOOL_KB_QUERY_VIEW,
 ];
 
 /// Cross-agent delegation control-plane tools hosted on `pigcode-orchestrator` / Codex `dynamicTools`.
@@ -167,6 +184,14 @@ pub fn is_auto_approved_tool_for_bridge(
     trusted_bridge_server: Option<&str>,
 ) -> bool {
     is_thread_read_auto_approved_tool_for_bridge(tool_name, trusted_bridge_server)
+        || (trusted_bridge_server.is_some_and(|name| !name.trim().is_empty())
+            && KB_READ_TOOLS.contains(&tool_name.trim().to_ascii_lowercase().as_str()))
+        || is_qualified_tool_for_server(
+            tool_name,
+            trusted_bridge_server,
+            &["__", ".", "/"],
+            |tool| KB_READ_TOOLS.contains(&tool),
+        )
         || is_delegation_auto_approved_tool(tool_name)
 }
 
@@ -2126,6 +2151,30 @@ mod tests {
         ));
         assert!(!is_auto_approved_tool("mcp__evil__bot_item_ask"));
         assert!(!is_auto_approved_tool("bot_item_ask"));
+        assert!(is_auto_approved_tool("kb_list"));
+        assert!(is_auto_approved_tool("kb_search"));
+        assert!(is_auto_approved_tool("kb_read_note"));
+        assert!(is_auto_approved_tool("kb_graph_neighbors"));
+        assert!(is_auto_approved_tool("kb_query_view"));
+        assert!(is_auto_approved_tool("mcp__pigcode-mcp-bridge__kb_search"));
+        assert!(!is_auto_approved_tool("mcp__pigcode__kb_search"));
+        assert!(!is_auto_approved_tool_for_bridge("kb_search", None));
+        assert!(!is_auto_approved_tool_for_bridge(
+            "mcp__pigcode-mcp-bridge__kb_search",
+            codex_alias
+        ));
+        assert!(is_auto_approved_tool_for_bridge(
+            "mcp__pigcode_bot_pigcode-mcp-bridge_2__kb_search",
+            codex_alias
+        ));
+        assert!(!is_auto_approved_tool(
+            "mcp__pigcode-mcp-bridge__kb_write_note"
+        ));
+        assert!(!is_auto_approved_tool("kb_write_note"));
+        assert!(!is_auto_approved_tool("kb_propose_batch"));
+        assert!(!is_auto_approved_tool("kb_rename_note"));
+        assert!(!is_auto_approved_tool("kb_delete_note"));
+        assert!(!is_auto_approved_tool("kb_upsert_schema"));
         assert!(!is_auto_approved_tool("bash"));
         assert!(!is_auto_approved_tool("thread_read_write"));
         assert!(!is_auto_approved_tool("read_file"));

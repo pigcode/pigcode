@@ -4,6 +4,7 @@
 // Unified domain entities, roles, statuses, and thread timeline events.
 
 import 'json_helpers.dart';
+import 'kb.dart';
 import 'rpc.dart';
 
 /// Strongly-typed image Attachment identifier.
@@ -7334,6 +7335,9 @@ sealed class HostEvent {
       'bot-channel-changed' => HostEventBotChannelChanged.fromJson(json),
       'bot-channel-message-appended' => HostEventBotChannelMessageAppended.fromJson(json),
       'bot-channel-dispatch-changed' => HostEventBotChannelDispatchChanged.fromJson(json),
+      'kb-changed' => HostEventKbChanged.fromJson(json),
+      'kb-note-changed' => HostEventKbNoteChanged.fromJson(json),
+      'kb-schema-changed' => HostEventKbSchemaChanged.fromJson(json),
       _ => HostEventUnknown(
         rawType: tag is String ? tag : 'unknown',
         rawJson: Map<String, Object?>.unmodifiable(json),
@@ -8144,6 +8148,198 @@ final class HostEventBotChannelDispatchChanged extends HostEvent {
 
   @override
   String toString() => 'HostEventBotChannelDispatchChanged(dispatch: $dispatch)';
+}
+
+final class HostEventKbChanged extends HostEvent {
+  const HostEventKbChanged({
+    this.indexedNotes,
+    this.kb,
+    required this.kbId,
+    required this.kind,
+    this.totalNotes,
+  });
+
+  factory HostEventKbChanged.fromJson(Map<String, Object?> json) {
+    return HostEventKbChanged(
+      indexedNotes: readOptionalJsonInt(json, 'indexedNotes'),
+      kb: readOptionalJsonModel(json, 'kb', KbSummary.fromJson),
+      kbId: readJsonString(json, 'kbId'),
+      kind: KbChangeKind.fromJson(readJsonString(json, 'kind')),
+      totalNotes: readOptionalJsonInt(json, 'totalNotes'),
+    );
+  }
+
+  @override
+  String get type => 'kb-changed';
+  final int? indexedNotes;
+  final KbSummary? kb;
+  final KbId kbId;
+  final KbChangeKind kind;
+  final int? totalNotes;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'kb-changed',
+        if (indexedNotes != null) 'indexedNotes': indexedNotes,
+        if (kb case final value?) 'kb': value.toJson(),
+        'kbId': kbId,
+        'kind': kind.toJson(),
+        if (totalNotes != null) 'totalNotes': totalNotes,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventKbChanged &&
+          indexedNotes == other.indexedNotes &&
+          kb == other.kb &&
+          kbId == other.kbId &&
+          kind == other.kind &&
+          totalNotes == other.totalNotes);
+
+  @override
+  int get hashCode => Object.hash(
+        indexedNotes.hashCode,
+        kb.hashCode,
+        kbId.hashCode,
+        kind.hashCode,
+        totalNotes.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventKbChanged(indexedNotes: $indexedNotes, kb: $kb, kbId: $kbId, kind: $kind, totalNotes: $totalNotes)';
+}
+
+final class HostEventKbNoteChanged extends HostEvent {
+  const HostEventKbNoteChanged({
+    required this.actor,
+    this.batchGroupId,
+    required this.kbId,
+    required this.kind,
+    required this.noteKey,
+    this.previousRelPath,
+    required this.relPath,
+    required this.revision,
+  });
+
+  factory HostEventKbNoteChanged.fromJson(Map<String, Object?> json) {
+    return HostEventKbNoteChanged(
+      actor: readJsonString(json, 'actor'),
+      batchGroupId: readOptionalJsonString(json, 'batchGroupId'),
+      kbId: readJsonString(json, 'kbId'),
+      kind: KbNoteChangeKind.fromJson(readJsonString(json, 'kind')),
+      noteKey: readJsonString(json, 'noteKey'),
+      previousRelPath: readOptionalJsonString(json, 'previousRelPath'),
+      relPath: readJsonString(json, 'relPath'),
+      revision: readJsonInt(json, 'revision'),
+    );
+  }
+
+  @override
+  String get type => 'kb-note-changed';
+  final String actor;
+  final String? batchGroupId;
+  final KbId kbId;
+  final KbNoteChangeKind kind;
+  final String noteKey;
+  final String? previousRelPath;
+  final String relPath;
+  final int revision;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'kb-note-changed',
+        'actor': actor,
+        if (batchGroupId != null) 'batchGroupId': batchGroupId,
+        'kbId': kbId,
+        'kind': kind.toJson(),
+        'noteKey': noteKey,
+        if (previousRelPath != null) 'previousRelPath': previousRelPath,
+        'relPath': relPath,
+        'revision': revision,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventKbNoteChanged &&
+          actor == other.actor &&
+          batchGroupId == other.batchGroupId &&
+          kbId == other.kbId &&
+          kind == other.kind &&
+          noteKey == other.noteKey &&
+          previousRelPath == other.previousRelPath &&
+          relPath == other.relPath &&
+          revision == other.revision);
+
+  @override
+  int get hashCode => Object.hash(
+        actor.hashCode,
+        batchGroupId.hashCode,
+        kbId.hashCode,
+        kind.hashCode,
+        noteKey.hashCode,
+        previousRelPath.hashCode,
+        relPath.hashCode,
+        revision.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventKbNoteChanged(actor: $actor, batchGroupId: $batchGroupId, kbId: $kbId, kind: $kind, noteKey: $noteKey, previousRelPath: $previousRelPath, relPath: $relPath, revision: $revision)';
+}
+
+final class HostEventKbSchemaChanged extends HostEvent {
+  const HostEventKbSchemaChanged({
+    required this.kbId,
+    required this.kind,
+    this.removed = false,
+    this.slug,
+  });
+
+  factory HostEventKbSchemaChanged.fromJson(Map<String, Object?> json) {
+    return HostEventKbSchemaChanged(
+      kbId: readJsonString(json, 'kbId'),
+      kind: KbSchemaChangeKind.fromJson(readJsonString(json, 'kind')),
+      removed: readOptionalJsonBool(json, 'removed') ?? false,
+      slug: readOptionalJsonString(json, 'slug'),
+    );
+  }
+
+  @override
+  String get type => 'kb-schema-changed';
+  final KbId kbId;
+  final KbSchemaChangeKind kind;
+  final bool removed;
+  final String? slug;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'kb-schema-changed',
+        'kbId': kbId,
+        'kind': kind.toJson(),
+        'removed': removed,
+        if (slug != null) 'slug': slug,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventKbSchemaChanged &&
+          kbId == other.kbId &&
+          kind == other.kind &&
+          removed == other.removed &&
+          slug == other.slug);
+
+  @override
+  int get hashCode => Object.hash(
+        kbId.hashCode,
+        kind.hashCode,
+        removed.hashCode,
+        slug.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventKbSchemaChanged(kbId: $kbId, kind: $kind, removed: $removed, slug: $slug)';
 }
 
 /// Forward-compatible fallback for unrecognized `HostEvent` variants.

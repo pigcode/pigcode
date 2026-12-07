@@ -140,7 +140,9 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "command_receipts",
         "delegated_tasks",
         "external_usage_records",
+        "knowledge_bases",
         "pending_requests",
+        "project_knowledge_bases",
         "projects",
         "run_usage",
         "runs",
@@ -194,6 +196,7 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "idx_bot_connector_pending_deliveries_conn",
         "idx_bot_channel_members_channel",
         "idx_bot_channel_messages_channel_time",
+        "idx_project_kb_kb",
     ] {
         assert!(
             indexes.contains(expected_idx),

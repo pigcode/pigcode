@@ -79,6 +79,7 @@ pub const BUILTIN_ADDITIVE_SCHEMA_HOOKS: &[AdditiveSchemaHook] = &[
         name: "sidebar_list_indexes",
         apply: ensure_sidebar_list_indexes,
     },
+    super::kb::KB_ADDITIVE_SCHEMA_HOOK,
 ];
 
 /// Must follow the Bot hook, which adds thread_kind and is_bot_home to v1.

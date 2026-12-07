@@ -11,6 +11,7 @@
 
 mod attachments;
 mod bots;
+mod kb;
 mod push;
 mod requests;
 mod runs;
@@ -33,6 +34,7 @@ use pigcode_protocol::bots::{
 use pigcode_protocol::domain::{
     AgentAuthState, AgentDefaultsConfig, AttachmentId, DeviceRole, HostEvent, HostId, ThreadId,
 };
+use pigcode_protocol::kb::{KbChangedParams, KbId, KbNoteChangedParams, KbSchemaChangedParams};
 use pigcode_protocol::methods::{
     CapabilitiesChangedParams, HostStatusResult, McpListParams, McpListResult,
     ProjectChangedParams, RequestPendingParams, RequestResolvedParams, SkillListParams,
@@ -57,6 +59,7 @@ use crate::agents::{AgentLaunchConfig, ApprovalError, RunScheduler, SchedulerErr
 use crate::bots::{BotRoutineScheduler, BotService};
 use crate::capabilities::{McpManager, SkillsManager};
 use crate::config::DEFAULT_RUNTIME;
+use crate::kb::KnowledgeBaseManager;
 use crate::storage::{StorageError, StorageHandle};
 use crate::terminal::{RemoteTerminalManager, TerminalNotificationSink};
 use crate::transport::{
@@ -154,6 +157,8 @@ pub struct MobileRpcConfig {
     pub terminals: Option<RemoteTerminalManager>,
     /// Disables probing ambient external CLIs without an explicit `binary_path` (hermetic tests).
     pub disable_ambient_cli_discovery: bool,
+    /// Optional shared [`KnowledgeBaseManager`] powering mobile `kb.*` RPC and real-time events.
+    pub kb_manager: Option<KnowledgeBaseManager>,
 }
 
 impl Default for MobileRpcConfig {
@@ -166,6 +171,7 @@ impl Default for MobileRpcConfig {
             default_instance_id: None,
             terminals: None,
             disable_ambient_cli_discovery: false,
+            kb_manager: None,
         }
     }
 }
@@ -244,6 +250,16 @@ enum HubCommand {
         thread_id: ThreadId,
         ack: oneshot::Sender<bool>,
     },
+    SubscribeKb {
+        connection_id: Uuid,
+        kb_id: KbId,
+        ack: oneshot::Sender<bool>,
+    },
+    UnsubscribeKb {
+        connection_id: Uuid,
+        kb_id: KbId,
+        ack: oneshot::Sender<bool>,
+    },
     PublishEvent {
         event: Box<HostEvent>,
     },
@@ -268,6 +284,7 @@ struct PendingHubInit {
     storage: StorageHandle,
     cmd_rx: mpsc::Receiver<HubCommand>,
     sched_events_rx: broadcast::Receiver<HostEvent>,
+    kb_events_rx: Option<broadcast::Receiver<HostEvent>>,
     shutdown_rx: watch::Receiver<bool>,
     delta_throttle_window: Duration,
     max_coalesced_delta_bytes: usize,
@@ -284,6 +301,7 @@ pub(crate) struct DispatcherInner {
     pub(crate) skills_manager: RwLock<Option<SkillsManager>>,
     pub(crate) bot_service: RwLock<Option<BotService>>,
     pub(crate) routine_scheduler: RwLock<Option<BotRoutineScheduler>>,
+    pub(crate) kb_manager: RwLock<Option<KnowledgeBaseManager>>,
     pub(crate) transport: RwLock<Option<Arc<TransportService>>>,
     pub(crate) terminals: RemoteTerminalManager,
     pub(crate) staged_attachments: Mutex<HashMap<Uuid, HashSet<AttachmentId>>>,
@@ -340,10 +358,15 @@ impl MobileRpcDispatcher {
             config.max_coalesced_delta_bytes
         };
 
+        let kb_events_rx = config
+            .kb_manager
+            .as_ref()
+            .map(KnowledgeBaseManager::subscribe_events);
         let pending_init = PendingHubInit {
             storage: storage.clone(),
             cmd_rx,
             sched_events_rx,
+            kb_events_rx,
             shutdown_rx,
             delta_throttle_window: config.delta_throttle_window,
             max_coalesced_delta_bytes,
@@ -372,6 +395,7 @@ impl MobileRpcDispatcher {
             skills_manager: RwLock::new(initial_skills_manager),
             bot_service: RwLock::new(None),
             routine_scheduler: RwLock::new(None),
+            kb_manager: RwLock::new(config.kb_manager),
             transport: RwLock::new(None),
             terminals: config.terminals.unwrap_or_default(),
             staged_attachments: Mutex::new(HashMap::new()),
@@ -457,6 +481,16 @@ impl MobileRpcDispatcher {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = manager;
+    }
+
+    /// Returns the attached host [`KnowledgeBaseManager`], if configured.
+    #[must_use]
+    pub fn kb_manager(&self) -> Option<KnowledgeBaseManager> {
+        self.inner
+            .kb_manager
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Attaches the live [`TransportService`] so `host.status` and `push.register` reflect
@@ -860,6 +894,16 @@ impl MobileRpcDispatcher {
                 terminal::handle_terminal_resize(self, peer, id, params).await
             }
             shared::TERMINAL_CLOSE => terminal::handle_terminal_close(self, peer, id, params).await,
+            other if other.starts_with("kb.") => {
+                match kb::handle_mobile_kb(self, peer, id.clone(), other, params).await {
+                    Some(msg) => msg,
+                    None => rpc_err(
+                        id,
+                        ErrorCode::MethodNotFound,
+                        format!("unknown RPC method `{other}`"),
+                    ),
+                }
+            }
             // --- Shared Bots methods (Mobile-allowed methods with strict Mobile redaction) ---
             other => {
                 if let Some(fut) = self.dispatch_bot_method(peer, id.clone(), other, params) {
@@ -1058,6 +1102,44 @@ impl MobileRpcDispatcher {
         ack_rx.await.unwrap_or(false)
     }
 
+    pub(crate) async fn subscribe_kb_connection(&self, connection_id: Uuid, kb_id: KbId) -> bool {
+        self.ensure_hub_started();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .inner
+            .hub_tx
+            .send(HubCommand::SubscribeKb {
+                connection_id,
+                kb_id,
+                ack: ack_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        ack_rx.await.unwrap_or(false)
+    }
+
+    pub(crate) async fn unsubscribe_kb_connection(&self, connection_id: Uuid, kb_id: KbId) -> bool {
+        self.ensure_hub_started();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .inner
+            .hub_tx
+            .send(HubCommand::UnsubscribeKb {
+                connection_id,
+                kb_id,
+                ack: ack_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        ack_rx.await.unwrap_or(false)
+    }
+
     async fn attach_sink(&self, peer: AuthenticatedPeer, sink: NotificationSink) {
         self.ensure_hub_started();
         {
@@ -1192,6 +1274,7 @@ struct ConnectionState {
     peer: AuthenticatedPeer,
     sink: NotificationSink,
     subscribed_threads: HashSet<ThreadId>,
+    subscribed_kbs: HashSet<KbId>,
     pending_deltas: HashMap<ThreadId, PendingDelta>,
     /// Tracks the last wire `revision` emitted per logical delta stream so splitting a single
     /// incoming delta into `(emit_prefix, hold_tail)` always produces strictly increasing wire
@@ -1357,6 +1440,7 @@ impl SubscriptionHubState {
                 peer,
                 sink,
                 subscribed_threads: HashSet::new(),
+                subscribed_kbs: HashSet::new(),
                 pending_deltas: HashMap::new(),
                 last_emitted_delta_rev: HashMap::new(),
             },
@@ -1391,6 +1475,21 @@ impl SubscriptionHubState {
             let _removed = self.connections.remove(&connection_id);
         }
         was_subscribed
+    }
+
+    fn subscribe_kb(&mut self, connection_id: Uuid, kb_id: KbId) -> bool {
+        if let Some(conn) = self.connections.get_mut(&connection_id) {
+            conn.subscribed_kbs.insert(kb_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unsubscribe_kb(&mut self, connection_id: Uuid, kb_id: &KbId) -> bool {
+        self.connections
+            .get_mut(&connection_id)
+            .is_some_and(|conn| conn.subscribed_kbs.remove(kb_id))
     }
 
     fn flush_expired(&mut self, now: Instant) {
@@ -1765,6 +1864,68 @@ impl SubscriptionHubState {
             HostEvent::BotConnectorChanged { .. } => {
                 // Connector credentials & local webhook URLs remain Desktop-only.
             }
+            HostEvent::KbChanged {
+                kb_id,
+                kind,
+                kb,
+                indexed_notes,
+                total_notes,
+            } => {
+                // Strictly redact `rootPath = None` for Mobile role before projection.
+                let payload = KbChangedParams {
+                    kb_id,
+                    kind,
+                    kb: kb.map(|summary| summary.for_role(DeviceRole::Mobile)),
+                    indexed_notes,
+                    total_notes,
+                };
+                if let Some(notif) = encode_notification(notifications::KB_CHANGED, &payload) {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::KbNoteChanged {
+                kb_id,
+                note_key,
+                rel_path,
+                previous_rel_path,
+                revision,
+                kind,
+                actor,
+                batch_group_id,
+            } => {
+                let target_kb = kb_id.clone();
+                let payload = KbNoteChangedParams {
+                    kb_id,
+                    note_key,
+                    rel_path,
+                    previous_rel_path,
+                    revision,
+                    kind,
+                    actor,
+                    batch_group_id,
+                };
+                if let Some(notif) = encode_notification(notifications::KB_NOTE_CHANGED, &payload) {
+                    self.send_to_kb_subscribers(&target_kb, &notif);
+                }
+            }
+            HostEvent::KbSchemaChanged {
+                kb_id,
+                kind,
+                slug,
+                removed,
+            } => {
+                let target_kb = kb_id.clone();
+                let payload = KbSchemaChangedParams {
+                    kb_id,
+                    kind,
+                    slug,
+                    removed,
+                };
+                if let Some(notif) = encode_notification(notifications::KB_SCHEMA_CHANGED, &payload)
+                {
+                    self.send_to_kb_subscribers(&target_kb, &notif);
+                }
+            }
         }
     }
 
@@ -2048,6 +2209,21 @@ impl SubscriptionHubState {
         }
     }
 
+    fn send_to_kb_subscribers(&mut self, kb_id: &KbId, notification: &RpcNotification) {
+        let mut closed_connections = Vec::new();
+        for (&conn_id, conn) in &mut self.connections {
+            if !conn.subscribed_kbs.contains(kb_id) {
+                continue;
+            }
+            if !deliver_notification(&conn.sink, notification.clone(), &conn.peer) {
+                closed_connections.push(conn_id);
+            }
+        }
+        for conn_id in closed_connections {
+            let _removed = self.connections.remove(&conn_id);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn broadcast_host_status(
         &mut self,
@@ -2092,6 +2268,7 @@ async fn run_subscription_hub(init: PendingHubInit) {
         storage,
         mut cmd_rx,
         mut sched_events_rx,
+        mut kb_events_rx,
         mut shutdown_rx,
         delta_throttle_window,
         max_coalesced_delta_bytes,
@@ -2100,6 +2277,7 @@ async fn run_subscription_hub(init: PendingHubInit) {
     let mut state =
         SubscriptionHubState::new(storage, delta_throttle_window, max_coalesced_delta_bytes);
     let mut scheduler_bus_open = true;
+    let mut kb_bus_open = kb_events_rx.is_some();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -2134,6 +2312,23 @@ async fn run_subscription_hub(init: PendingHubInit) {
                     }
                 }
             }
+            kb_ev = async {
+                if let Some(ref mut rx) = kb_events_rx {
+                    rx.recv().await
+                } else {
+                    std::future::pending().await
+                }
+            }, if kb_bus_open => {
+                match kb_ev {
+                    Ok(event) => state.handle_host_event(event),
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "mobile RPC subscription hub lagged behind KB HostEvent bus");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        kb_bus_open = false;
+                    }
+                }
+            }
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     state.flush_all();
@@ -2165,6 +2360,18 @@ async fn run_subscription_hub(init: PendingHubInit) {
                         let unsubscribed = state.unsubscribe(connection_id, &thread_id);
                         if ack.send(unsubscribed).is_err() {
                             debug!("unsubscribe caller dropped ack receiver");
+                        }
+                    }
+                    HubCommand::SubscribeKb { connection_id, kb_id, ack } => {
+                        let subscribed = state.subscribe_kb(connection_id, kb_id);
+                        if ack.send(subscribed).is_err() {
+                            debug!("subscribe_kb caller dropped ack receiver");
+                        }
+                    }
+                    HubCommand::UnsubscribeKb { connection_id, kb_id, ack } => {
+                        let unsubscribed = state.unsubscribe_kb(connection_id, &kb_id);
+                        if ack.send(unsubscribed).is_err() {
+                            debug!("unsubscribe_kb caller dropped ack receiver");
                         }
                     }
                     HubCommand::PublishEvent { event } => {

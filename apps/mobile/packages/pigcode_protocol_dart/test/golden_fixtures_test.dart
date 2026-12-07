@@ -191,6 +191,9 @@ void main() {
           RpcNotifications.botChannelChanged,
           RpcNotifications.botChannelMessageAppended,
           RpcNotifications.botChannelDispatchChanged,
+          RpcNotifications.kbChanged,
+          RpcNotifications.kbNoteChanged,
+          RpcNotifications.kbSchemaChanged,
         ]),
       );
       expect(
@@ -228,7 +231,7 @@ void main() {
     );
 
     test(
-      'all domain entities, all 19 ThreadEventPayloads, and all 8 HostEvents roundtrip',
+      'all domain entities, all 19 ThreadEventPayloads, and all 11 HostEvents roundtrip',
       () {
         final domain = _asMap(fixture['domain']);
 
@@ -300,7 +303,7 @@ void main() {
         }
 
         final hostEvents = _asList(domain['hostEvents']);
-        expect(hostEvents, hasLength(8));
+        expect(hostEvents, hasLength(11));
         for (final entry in hostEvents) {
           final map = _asMap(entry);
           final name = map['name'] as String;
@@ -981,6 +984,35 @@ void main() {
           equals(AcpDistributionKind.unknown),
         );
 
+        expect(
+          KbAgentPolicy.fromJson(unknownEnums['KbAgentPolicy']),
+          equals(KbAgentPolicy.unknown),
+        );
+        expect(
+          KbNoteChangeKind.fromJson(unknownEnums['KbNoteChangeKind']),
+          equals(KbNoteChangeKind.unknown),
+        );
+        expect(
+          KbSchemaChangeKind.fromJson(unknownEnums['KbSchemaChangeKind']),
+          equals(KbSchemaChangeKind.unknown),
+        );
+        expect(
+          KbFieldKind.fromJson(unknownEnums['KbFieldKind']),
+          equals(KbFieldKind.unknown),
+        );
+        expect(
+          KbDiagnosticKind.fromJson(unknownEnums['KbDiagnosticKind']),
+          equals(KbDiagnosticKind.unknown),
+        );
+        expect(
+          KbViewLayout.fromJson(unknownEnums['KbViewLayout']),
+          equals(KbViewLayout.unknown),
+        );
+        expect(
+          KbFilterOp.fromJson(unknownEnums['KbFilterOp']),
+          equals(KbFilterOp.unknown),
+        );
+
         final unknownUnions = _asMap(dartCases['unknownTaggedUnions']);
 
         final unknownEvent = ThreadEventPayload.fromJson(
@@ -1061,6 +1093,15 @@ void main() {
         expect(
           unknownMsg1.toJson(),
           equals(_asMap(unknownUnions['NoiseMsg1Payload'])),
+        );
+        final unknownFilter = KbFilterExpr.fromJson(
+          _asMap(unknownUnions['KbFilterExpr']),
+        );
+        expect(unknownFilter, isA<KbFilterExprUnknown>());
+        expect(unknownFilter.kind, equals('fuzzy_match'));
+        expect(
+          unknownFilter.toJson(),
+          equals(_asMap(unknownUnions['KbFilterExpr'])),
         );
       },
     );
@@ -1172,6 +1213,107 @@ void main() {
       },
     );
 
+    test(
+      'Knowledge Base DTOs, recursive FilterExpr, chunked assets, and constants roundtrip',
+      () {
+        expect(KbConstants.schemaVersion, equals(1));
+        expect(KbConstants.assetMaxChunkBytes, equals(32 * 1024));
+        expect(RpcMethods.kbList, equals('kb.list'));
+        expect(RpcMethods.kbAssetUploadChunk, equals('kb.asset.uploadChunk'));
+        expect(DesktopOnlyRpcMethods.kbCreate, equals('kb.create'));
+        expect(
+          DesktopOnlyRpcMethods.kbImportExternal,
+          equals('kb.importExternal'),
+        );
+        expect(RpcNotifications.kbNoteChanged, equals('kb.noteChanged'));
+
+        _expectRoundtrip<KbSummary>(
+          name: 'KbSummary/mobileRedacted',
+          expected: const <String, Object?>{
+            'id': 'kb_01JXYZ9A8B7C6D5E4F3G2H1J0K',
+            'hostId': 'local',
+            'name': 'Engineering KB',
+            'description': 'Specs and ADRs',
+            'globalEnabled': true,
+            'defaultAgentPolicy': 'approval_write',
+            'trashRetentionDays': 30,
+            'hasMetaLayer': true,
+            'noteCount': 12,
+            'createdAt': '2026-12-07T10:00:00Z',
+            'updatedAt': '2026-12-07T12:00:00Z',
+          },
+          fromJson: KbSummary.fromJson,
+          toJson: (v) => v.toJson(),
+        );
+
+        _expectRoundtrip<KbFilterExpr>(
+          name: 'KbFilterExpr/recursive',
+          expected: const <String, Object?>{
+            'kind': 'and',
+            'conditions': <Object?>[
+              <String, Object?>{
+                'kind': 'condition',
+                'field': 'status',
+                'cmp': 'neq',
+                'value': 'deprecated',
+              },
+              <String, Object?>{
+                'kind': 'not',
+                'condition': <String, Object?>{
+                  'kind': 'condition',
+                  'field': r'$tags',
+                  'cmp': 'is_empty',
+                },
+              },
+            ],
+          },
+          fromJson: KbFilterExpr.fromJson,
+          toJson: (v) => v.toJson(),
+        );
+
+        _expectRoundtrip<KbTreeNode>(
+          name: 'KbTreeNode/recursive',
+          expected: const <String, Object?>{
+            'kind': 'folder',
+            'name': 'adr',
+            'relPath': 'adr',
+            'children': <Object?>[
+              <String, Object?>{
+                'kind': 'note',
+                'name': '0003.md',
+                'relPath': 'adr/0003.md',
+                'noteKey': 'nt_01JXYZ9A8B7C6D5E4F3G2H1J0K',
+                'title': 'ADR 0003',
+                'noteType': 'adr',
+              },
+            ],
+          },
+          fromJson: KbTreeNode.fromJson,
+          toJson: (v) => v.toJson(),
+        );
+
+        _expectRoundtrip<KbAssetReadChunkResult>(
+          name: 'KbAssetReadChunkResult',
+          expected: const <String, Object?>{
+            'asset': <String, Object?>{
+              'relPath': 'assets/arch.png',
+              'mimeType': 'image/png',
+              'byteSize': 32768,
+              'sha256':
+                  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            },
+            'offset': 0,
+            'chunkBytes': 4,
+            'dataBase64': 'AQIDBA==',
+            'hasMore': true,
+            'nextOffset': 4,
+            'notModified': false,
+          },
+          fromJson: KbAssetReadChunkResult.fromJson,
+          toJson: (v) => v.toJson(),
+        );
+      },
+    );
     test(
       'Bot models apply schema defaults when optional fields are omitted',
       () {

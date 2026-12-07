@@ -7141,6 +7141,132 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "indexedNotes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kb": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/KbSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kbId": {
+              "$ref": "#/$defs/KbId"
+            },
+            "kind": {
+              "$ref": "#/$defs/KbChangeKind"
+            },
+            "totalNotes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "kb-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kbId",
+            "kind",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "actor": {
+              "type": "string"
+            },
+            "batchGroupId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kbId": {
+              "$ref": "#/$defs/KbId"
+            },
+            "kind": {
+              "$ref": "#/$defs/KbNoteChangeKind"
+            },
+            "noteKey": {
+              "type": "string"
+            },
+            "previousRelPath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "relPath": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "kb-note-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "actor",
+            "kbId",
+            "kind",
+            "noteKey",
+            "relPath",
+            "revision",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kbId": {
+              "$ref": "#/$defs/KbId"
+            },
+            "kind": {
+              "$ref": "#/$defs/KbSchemaChangeKind"
+            },
+            "removed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "slug": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "kb-schema-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kbId",
+            "kind",
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -7371,6 +7497,3951 @@
         "system"
       ],
       "type": "string"
+    },
+    "KbAgentPolicy": {
+      "description": "Agent write-permission tier applied to a Knowledge Base (global default or per-project override).",
+      "enum": [
+        "read_only",
+        "approval_write",
+        "auto_write"
+      ],
+      "type": "string"
+    },
+    "KbAnchor": {
+      "description": "Heading or explicit block anchor extracted from a note for outline and deep-link navigation.",
+      "properties": {
+        "anchorId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbAnchorKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "level": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lineNo": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "anchorId",
+        "kind",
+        "label",
+        "lineNo"
+      ],
+      "type": "object"
+    },
+    "KbAnchorKind": {
+      "description": "Indexed intra-note anchor kind (`#heading` or `^block-id`).",
+      "enum": [
+        "heading",
+        "block"
+      ],
+      "type": "string"
+    },
+    "KbAssetConfig": {
+      "description": "Asset storage policy stored in `.pigcode-kb/manifest.json`.",
+      "properties": {
+        "dedupByHash": {
+          "default": false,
+          "type": "boolean"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "strategy": {
+          "$ref": "#/$defs/KbAssetStrategy"
+        }
+      },
+      "required": [
+        "dir",
+        "strategy"
+      ],
+      "type": "object"
+    },
+    "KbAssetReadChunkParams": {
+      "description": "Chunked asset download respecting the 64 KiB Noise frame cap with `sha256` LRU cache skip.",
+      "properties": {
+        "ifNoneMatchSha256": {
+          "description": "Optional client-cached SHA-256 hex digest; matching Host digest returns `notModified = true`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "maxBytes": {
+          "description": "Maximum raw chunk size in bytes (clamped by Host to `<= KB_ASSET_MAX_CHUNK_BYTES`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kbId",
+        "offset",
+        "relPath"
+      ],
+      "type": "object"
+    },
+    "KbAssetReadChunkResult": {
+      "properties": {
+        "asset": {
+          "$ref": "#/$defs/KbAssetSummary"
+        },
+        "chunkBytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dataBase64": {
+          "type": "string"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "nextOffset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "notModified": {
+          "default": false,
+          "type": "boolean"
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "asset",
+        "chunkBytes",
+        "dataBase64",
+        "hasMore",
+        "offset"
+      ],
+      "type": "object"
+    },
+    "KbAssetStrategy": {
+      "description": "Storage placement strategy for newly uploaded Knowledge Base assets.",
+      "enum": [
+        "central_folder",
+        "same_folder",
+        "subfolder"
+      ],
+      "type": "string"
+    },
+    "KbAssetSummary": {
+      "description": "Indexed metadata of a binary/media asset inside a Knowledge Base.",
+      "properties": {
+        "byteSize": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "byteSize",
+        "mimeType",
+        "relPath",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "KbAssetUploadChunkParams": {
+      "description": "Chunked asset upload respecting the 64 KiB Noise frame cap (max 32 KiB raw payload per chunk).",
+      "properties": {
+        "dataBase64": {
+          "description": "Base64-encoded chunk bytes (decoded byte length must be `<= KB_ASSET_MAX_CHUNK_BYTES`).",
+          "type": "string"
+        },
+        "fileName": {
+          "type": "string"
+        },
+        "isFinal": {
+          "type": "boolean"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "SHA-256 hex digest of the complete asset, verified by the Host on `is_final == true`.",
+          "type": "string"
+        },
+        "totalBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "dataBase64",
+        "fileName",
+        "isFinal",
+        "kbId",
+        "mimeType",
+        "offset",
+        "sha256",
+        "totalBytes",
+        "uploadId"
+      ],
+      "type": "object"
+    },
+    "KbAssetUploadChunkResult": {
+      "properties": {
+        "asset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbAssetSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bytesReceived": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "uploadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytesReceived",
+        "completed",
+        "uploadId"
+      ],
+      "type": "object"
+    },
+    "KbBacklinkItem": {
+      "description": "Incoming reference pointing to a target note returned by `kb.links.backlinks`.",
+      "properties": {
+        "alias": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contextSnippet": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/KbLinkKind"
+        },
+        "lineNo": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rawTarget": {
+          "type": "string"
+        },
+        "sourceNoteKey": {
+          "type": "string"
+        },
+        "sourceRelPath": {
+          "type": "string"
+        },
+        "sourceTitle": {
+          "type": "string"
+        },
+        "subpath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "rawTarget",
+        "sourceNoteKey",
+        "sourceRelPath",
+        "sourceTitle"
+      ],
+      "type": "object"
+    },
+    "KbBookmarkItem": {
+      "description": "Host-persisted cross-device Knowledge Base bookmark entry.",
+      "properties": {
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "target"
+      ],
+      "type": "object"
+    },
+    "KbBookmarksListParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbBookmarksListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/KbBookmarkItem"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "items",
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbBookmarksSetParams": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/KbBookmarkItem"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "items",
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbBookmarksSetResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/KbBookmarkItem"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "items",
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbChangeKind": {
+      "description": "Category of Knowledge Base registry, configuration, mount, or reindex lifecycle change.",
+      "enum": [
+        "created",
+        "registered",
+        "updated",
+        "unregistered",
+        "mount_changed",
+        "reindex_progress",
+        "reindex_completed"
+      ],
+      "type": "string"
+    },
+    "KbChangedParams": {
+      "description": "Payload for `kb.changed` notifications (registry, configuration, mount, or reindex updates).",
+      "properties": {
+        "indexedNotes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kb": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbChangeKind"
+        },
+        "totalNotes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "KbConfigureParams": {
+      "properties": {
+        "defaultAgentPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbAgentPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "globalEnabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "manifest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbManifest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trashRetentionDays": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbConfigureResult": {
+      "properties": {
+        "kb": {
+          "$ref": "#/$defs/KbSummary"
+        }
+      },
+      "required": [
+        "kb"
+      ],
+      "type": "object"
+    },
+    "KbConflictDetail": {
+      "description": "Structured detail attached to `ErrorCode::Conflict` when optimistic `baseRevision` checks fail.",
+      "properties": {
+        "currentRevision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expectedRevision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "remoteNote": {
+          "$ref": "#/$defs/KbNoteDetail"
+        }
+      },
+      "required": [
+        "currentRevision",
+        "expectedRevision",
+        "kbId",
+        "noteKey",
+        "relPath",
+        "remoteNote"
+      ],
+      "type": "object"
+    },
+    "KbCreateParams": {
+      "properties": {
+        "defaultAgentPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbAgentPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "globalEnabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "rootPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trashRetentionDays": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "KbCreateResult": {
+      "properties": {
+        "kb": {
+          "$ref": "#/$defs/KbSummary"
+        }
+      },
+      "required": [
+        "kb"
+      ],
+      "type": "object"
+    },
+    "KbDailyNotesConfig": {
+      "description": "Daily note convention stored in `.pigcode-kb/manifest.json`.",
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "filenamePattern": {
+          "type": "string"
+        },
+        "template": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dir",
+        "enabled",
+        "filenamePattern"
+      ],
+      "type": "object"
+    },
+    "KbDailyOpenParams": {
+      "properties": {
+        "createIfMissing": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "date": {
+          "description": "Optional calendar date `YYYY-MM-DD`; defaults to today in the Host's local timezone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbDailyOpenResult": {
+      "properties": {
+        "created": {
+          "type": "boolean"
+        },
+        "note": {
+          "$ref": "#/$defs/KbNoteDetail"
+        }
+      },
+      "required": [
+        "created",
+        "note"
+      ],
+      "type": "object"
+    },
+    "KbDataView": {
+      "description": "Versioned `.pigcode-kb/views/<slug>.json` declarative data view definition.",
+      "properties": {
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbFilterExpr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "groupBy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layout": {
+          "$ref": "#/$defs/KbViewLayout"
+        },
+        "name": {
+          "type": "string"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "sort": {
+          "items": {
+            "$ref": "#/$defs/KbSortRule"
+          },
+          "type": "array"
+        },
+        "source": {
+          "$ref": "#/$defs/KbViewSource"
+        }
+      },
+      "required": [
+        "layout",
+        "name",
+        "schemaVersion",
+        "slug",
+        "source"
+      ],
+      "type": "object"
+    },
+    "KbDiagnosticKind": {
+      "description": "Soft-validation diagnostic categories emitted for typed note properties without blocking edits.",
+      "enum": [
+        "missing_required",
+        "type_mismatch",
+        "unknown_option",
+        "broken_relation"
+      ],
+      "type": "string"
+    },
+    "KbDistillCommitParams": {
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "properties": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/KbNoteSource"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "body",
+        "kbId",
+        "relPath",
+        "source",
+        "title"
+      ],
+      "type": "object"
+    },
+    "KbDistillCommitResult": {
+      "properties": {
+        "note": {
+          "$ref": "#/$defs/KbNoteDetail"
+        }
+      },
+      "required": [
+        "note"
+      ],
+      "type": "object"
+    },
+    "KbDistillDraft": {
+      "description": "Preview draft assembled by `kb.distill.preview` from a Thread or Run.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/$defs/KbPropertyDiagnostic"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "properties": {
+          "additionalProperties": true,
+          "description": "Pre-filled structured properties (`{}` when empty).",
+          "type": "object"
+        },
+        "source": {
+          "$ref": "#/$defs/KbNoteSource"
+        },
+        "suggestedRelPath": {
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "body",
+        "kbId",
+        "properties",
+        "source",
+        "suggestedRelPath",
+        "title"
+      ],
+      "type": "object"
+    },
+    "KbDistillPreviewParams": {
+      "properties": {
+        "instructions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "templateSlug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "KbDistillPreviewResult": {
+      "properties": {
+        "draft": {
+          "$ref": "#/$defs/KbDistillDraft"
+        }
+      },
+      "required": [
+        "draft"
+      ],
+      "type": "object"
+    },
+    "KbFieldDef": {
+      "description": "Strong-typed field declaration belonging to a `KbNoteType`.",
+      "properties": {
+        "defaultValue": true,
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbFieldKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "multiple": {
+          "default": false,
+          "type": "boolean"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/KbSelectOption"
+          },
+          "type": "array"
+        },
+        "required": {
+          "default": false,
+          "type": "boolean"
+        },
+        "targetTypes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "key",
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
+    "KbFieldKind": {
+      "description": "Supported strong-typed property field kinds in a `KbNoteType` schema.",
+      "enum": [
+        "text",
+        "number",
+        "boolean",
+        "date",
+        "datetime",
+        "select",
+        "multi_select",
+        "relation",
+        "url"
+      ],
+      "type": "string"
+    },
+    "KbFilterExpr": {
+      "description": "Declarative boolean AST evaluated authoritatively by the Host for views and structured search.",
+      "oneOf": [
+        {
+          "properties": {
+            "conditions": {
+              "items": {
+                "$ref": "#/$defs/KbFilterExpr"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "and",
+              "type": "string"
+            }
+          },
+          "required": [
+            "conditions",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "conditions": {
+              "items": {
+                "$ref": "#/$defs/KbFilterExpr"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "or",
+              "type": "string"
+            }
+          },
+          "required": [
+            "conditions",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "condition": {
+              "$ref": "#/$defs/KbFilterExpr"
+            },
+            "kind": {
+              "const": "not",
+              "type": "string"
+            }
+          },
+          "required": [
+            "condition",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmp": {
+              "$ref": "#/$defs/KbFilterOp"
+            },
+            "field": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "condition",
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "cmp",
+            "field",
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "KbFilterOp": {
+      "description": "Comparison operator supported inside `KbFilterExpr::Condition`.",
+      "enum": [
+        "eq",
+        "neq",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "contains",
+        "starts_with",
+        "in",
+        "is_empty",
+        "is_not_empty",
+        "within_days"
+      ],
+      "type": "string"
+    },
+    "KbGraphCluster": {
+      "description": "Cluster metadata grouping related nodes in a global Knowledge Base graph.",
+      "properties": {
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "nodeCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "nodeCount"
+      ],
+      "type": "object"
+    },
+    "KbGraphEdge": {
+      "description": "Directed graph edge returned by `kb.graph.local` and `kb.graph.global`.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/KbLinkKind"
+        },
+        "source": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "weight": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "source",
+        "target",
+        "weight"
+      ],
+      "type": "object"
+    },
+    "KbGraphGlobalParams": {
+      "properties": {
+        "folderPrefix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "includeGhosts": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "maxNodes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "noteTypes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbGraphLocalParams": {
+      "properties": {
+        "depth": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "includeGhosts": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "maxNodes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbGraphNode": {
+      "description": "Compact graph vertex returned by `kb.graph.local` and `kb.graph.global`.",
+      "properties": {
+        "clusterId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "degree": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "isGhost": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "degree",
+        "id",
+        "isGhost",
+        "label"
+      ],
+      "type": "object"
+    },
+    "KbGraphResult": {
+      "description": "Compact graph payload returned by both `kb.graph.local` and `kb.graph.global`.",
+      "properties": {
+        "centerNodeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clusters": {
+          "items": {
+            "$ref": "#/$defs/KbGraphCluster"
+          },
+          "type": "array"
+        },
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/KbGraphEdge"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/KbGraphNode"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "edges",
+        "kbId",
+        "nodes"
+      ],
+      "type": "object"
+    },
+    "KbHistoryDiffParams": {
+      "properties": {
+        "againstSnapshotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbSnapshotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "snapshotId": {
+          "$ref": "#/$defs/KbSnapshotId"
+        }
+      },
+      "required": [
+        "kbId",
+        "snapshotId"
+      ],
+      "type": "object"
+    },
+    "KbHistoryDiffResult": {
+      "properties": {
+        "againstSnapshotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbSnapshotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snapshot": {
+          "$ref": "#/$defs/KbSnapshotSummary"
+        },
+        "snapshotContent": {
+          "type": "string"
+        },
+        "unifiedDiff": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot",
+        "snapshotContent",
+        "unifiedDiff"
+      ],
+      "type": "object"
+    },
+    "KbHistoryListParams": {
+      "properties": {
+        "batchGroupId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbHistoryListResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "snapshots": {
+          "items": {
+            "$ref": "#/$defs/KbSnapshotSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kbId",
+        "snapshots"
+      ],
+      "type": "object"
+    },
+    "KbHistoryRestoreParams": {
+      "properties": {
+        "batchGroupId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "snapshotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbSnapshotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbHistoryRestoreResult": {
+      "properties": {
+        "backupBatchGroupId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "restoredCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "restoredPaths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "restoredCount",
+        "restoredPaths"
+      ],
+      "type": "object"
+    },
+    "KbId": {
+      "description": "Strongly-typed Knowledge Base identifier (`kb_<ulid>`).",
+      "type": "string"
+    },
+    "KbImportExternalParams": {
+      "properties": {
+        "defaultAgentPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbAgentPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "globalEnabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sourceKind": {
+          "$ref": "#/$defs/KbImportSourceKind"
+        },
+        "sourcePath": {
+          "type": "string"
+        },
+        "targetName": {
+          "type": "string"
+        },
+        "targetRootPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sourceKind",
+        "sourcePath",
+        "targetName"
+      ],
+      "type": "object"
+    },
+    "KbImportExternalResult": {
+      "properties": {
+        "report": {
+          "$ref": "#/$defs/KbImportReport"
+        }
+      },
+      "required": [
+        "report"
+      ],
+      "type": "object"
+    },
+    "KbImportReport": {
+      "description": "Summary report returned after one-way external migration via `kb.importExternal`.",
+      "properties": {
+        "assetsImported": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kb": {
+          "$ref": "#/$defs/KbSummary"
+        },
+        "linksRewritten": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "notesImported": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "assetsImported",
+        "kb",
+        "linksRewritten",
+        "notesImported"
+      ],
+      "type": "object"
+    },
+    "KbImportSourceKind": {
+      "description": "Supported external source formats for the one-way `kb.importExternal` wizard.",
+      "enum": [
+        "obsidian_vault",
+        "markdown_folder"
+      ],
+      "type": "string"
+    },
+    "KbInboxConfig": {
+      "description": "Inbox convention stored in `.pigcode-kb/manifest.json`.",
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dir",
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "KbLinkKind": {
+      "description": "Directed link kind stored in the per-KB link graph.",
+      "enum": [
+        "wikilink",
+        "embed",
+        "relation",
+        "markdown_link"
+      ],
+      "type": "string"
+    },
+    "KbLinksBacklinksParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbLinksBacklinksResult": {
+      "properties": {
+        "backlinks": {
+          "items": {
+            "$ref": "#/$defs/KbBacklinkItem"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteKey": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "backlinks",
+        "kbId",
+        "noteKey"
+      ],
+      "type": "object"
+    },
+    "KbLinksConfig": {
+      "description": "Link refactoring behavior stored in `.pigcode-kb/manifest.json`.",
+      "properties": {
+        "autoUpdateOnRename": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "autoUpdateOnRename"
+      ],
+      "type": "object"
+    },
+    "KbLinksOutlinksParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbLinksOutlinksResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "outlinks": {
+          "items": {
+            "$ref": "#/$defs/KbOutlinkItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kbId",
+        "noteKey",
+        "outlinks"
+      ],
+      "type": "object"
+    },
+    "KbListParams": {
+      "properties": {
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "KbListResult": {
+      "properties": {
+        "kbs": {
+          "items": {
+            "$ref": "#/$defs/KbSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kbs"
+      ],
+      "type": "object"
+    },
+    "KbManifest": {
+      "description": "Canonical `.pigcode-kb/manifest.json` configuration DTO.",
+      "properties": {
+        "assets": {
+          "$ref": "#/$defs/KbAssetConfig"
+        },
+        "dailyNotes": {
+          "$ref": "#/$defs/KbDailyNotesConfig"
+        },
+        "description": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "ignoreGlobs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "inbox": {
+          "$ref": "#/$defs/KbInboxConfig"
+        },
+        "links": {
+          "$ref": "#/$defs/KbLinksConfig"
+        },
+        "name": {
+          "type": "string"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "assets",
+        "dailyNotes",
+        "description",
+        "format",
+        "inbox",
+        "links",
+        "name",
+        "schemaVersion"
+      ],
+      "type": "object"
+    },
+    "KbMountProjectParams": {
+      "properties": {
+        "agentPolicyOverride": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbAgentPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "kbId",
+        "projectId"
+      ],
+      "type": "object"
+    },
+    "KbMountProjectResult": {
+      "properties": {
+        "kb": {
+          "$ref": "#/$defs/KbSummary"
+        },
+        "mount": {
+          "$ref": "#/$defs/KbProjectMount"
+        }
+      },
+      "required": [
+        "kb",
+        "mount"
+      ],
+      "type": "object"
+    },
+    "KbNoteChangeKind": {
+      "description": "Category of individual note mutation broadcast via `kb.noteChanged`.",
+      "enum": [
+        "created",
+        "updated",
+        "renamed",
+        "deleted",
+        "restored",
+        "external"
+      ],
+      "type": "string"
+    },
+    "KbNoteChangedParams": {
+      "description": "Payload for `kb.noteChanged` notifications (live note hot-reload & conflict detection).",
+      "properties": {
+        "actor": {
+          "type": "string"
+        },
+        "batchGroupId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbNoteChangeKind"
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "previousRelPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "actor",
+        "kbId",
+        "kind",
+        "noteKey",
+        "relPath",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "KbNoteCreateParams": {
+      "properties": {
+        "aliases": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "body": {
+          "type": "string"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "properties": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbNoteSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "body",
+        "kbId",
+        "relPath"
+      ],
+      "type": "object"
+    },
+    "KbNoteCreateResult": {
+      "properties": {
+        "note": {
+          "$ref": "#/$defs/KbNoteDetail"
+        }
+      },
+      "required": [
+        "note"
+      ],
+      "type": "object"
+    },
+    "KbNoteDeleteParams": {
+      "properties": {
+        "baseRevision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "relPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kbId",
+        "relPath"
+      ],
+      "type": "object"
+    },
+    "KbNoteDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        },
+        "snapshotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbSnapshotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trashItem": {
+          "$ref": "#/$defs/KbTrashItem"
+        }
+      },
+      "required": [
+        "deleted",
+        "trashItem"
+      ],
+      "type": "object"
+    },
+    "KbNoteDetail": {
+      "description": "Full note payload including raw Markdown, body, parsed properties, soft diagnostics, and anchors.",
+      "properties": {
+        "anchors": {
+          "items": {
+            "$ref": "#/$defs/KbAnchor"
+          },
+          "type": "array"
+        },
+        "body": {
+          "type": "string"
+        },
+        "contentSha256": {
+          "type": "string"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/$defs/KbPropertyDiagnostic"
+          },
+          "type": "array"
+        },
+        "properties": {
+          "additionalProperties": true,
+          "description": "Parsed frontmatter properties keyed by property name (`{}` when absent).",
+          "type": "object"
+        },
+        "rawContent": {
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbNoteSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "summary": {
+          "$ref": "#/$defs/KbNoteSummary"
+        }
+      },
+      "required": [
+        "body",
+        "contentSha256",
+        "properties",
+        "rawContent",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "KbNoteReadParams": {
+      "properties": {
+        "anchor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbNoteReadResult": {
+      "properties": {
+        "note": {
+          "$ref": "#/$defs/KbNoteDetail"
+        }
+      },
+      "required": [
+        "note"
+      ],
+      "type": "object"
+    },
+    "KbNoteRenameParams": {
+      "properties": {
+        "baseRevision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fromRelPath": {
+          "type": "string"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "toRelPath": {
+          "type": "string"
+        },
+        "updateLinks": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "fromRelPath",
+        "kbId",
+        "toRelPath"
+      ],
+      "type": "object"
+    },
+    "KbNoteRenameResult": {
+      "properties": {
+        "affectedPaths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "batchGroupId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "$ref": "#/$defs/KbNoteDetail"
+        },
+        "updatedBacklinks": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "note",
+        "updatedBacklinks"
+      ],
+      "type": "object"
+    },
+    "KbNoteRestoreParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "targetRelPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trashId": {
+          "$ref": "#/$defs/KbTrashId"
+        }
+      },
+      "required": [
+        "kbId",
+        "trashId"
+      ],
+      "type": "object"
+    },
+    "KbNoteRestoreResult": {
+      "properties": {
+        "note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbNoteDetail"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "restored": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "relPath",
+        "restored"
+      ],
+      "type": "object"
+    },
+    "KbNoteSource": {
+      "description": "Provenance metadata linking a distilled note back to its originating thread/run.",
+      "properties": {
+        "hostId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "KbNoteSummary": {
+      "description": "Compact indexed metadata summary of a single note.",
+      "properties": {
+        "aliases": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "backlinkCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "byteSize": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "hasFrontmatter": {
+          "type": "boolean"
+        },
+        "noteId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outlinkCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "wordCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "backlinkCount",
+        "byteSize",
+        "createdAt",
+        "folder",
+        "hasFrontmatter",
+        "noteKey",
+        "outlinkCount",
+        "relPath",
+        "revision",
+        "title",
+        "updatedAt",
+        "wordCount"
+      ],
+      "type": "object"
+    },
+    "KbNoteType": {
+      "description": "Versioned `.pigcode-kb/types/<slug>.json` note type schema definition.",
+      "properties": {
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaultFolder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaultTemplate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/KbFieldDef"
+          },
+          "type": "array"
+        },
+        "icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "schemaVersion",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "KbNoteUpdateParams": {
+      "properties": {
+        "baseRevision": {
+          "description": "Required optimistic concurrency revision; mismatch fails with `ErrorCode::Conflict` + `KbConflictDetail`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expectedSha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "properties": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "rawContent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "snapshotReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbSnapshotReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "baseRevision",
+        "kbId",
+        "relPath"
+      ],
+      "type": "object"
+    },
+    "KbNoteUpdateResult": {
+      "properties": {
+        "note": {
+          "$ref": "#/$defs/KbNoteDetail"
+        },
+        "snapshotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbSnapshotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "note"
+      ],
+      "type": "object"
+    },
+    "KbOutlinkItem": {
+      "description": "Outgoing reference emitted by a note returned by `kb.links.outlinks`.",
+      "properties": {
+        "alias": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "byteEnd": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "byteStart": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "isGhost": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbLinkKind"
+        },
+        "normalizedKey": {
+          "type": "string"
+        },
+        "rawTarget": {
+          "type": "string"
+        },
+        "subpath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetNoteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetRelPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetTitle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "isGhost",
+        "kind",
+        "normalizedKey",
+        "rawTarget"
+      ],
+      "type": "object"
+    },
+    "KbProjectMount": {
+      "description": "Explicit association mounting a Knowledge Base onto a same-host Project.",
+      "properties": {
+        "agentPolicyOverride": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbAgentPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mountedAt": {
+          "type": "string"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "mountedAt",
+        "projectId"
+      ],
+      "type": "object"
+    },
+    "KbPropertyDiagnostic": {
+      "description": "Non-blocking soft-validation diagnostic for a single note frontmatter property.",
+      "properties": {
+        "fieldKey": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbDiagnosticKind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "rawValue": true,
+        "suggestedFix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "fieldKey",
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "KbRegisterParams": {
+      "properties": {
+        "defaultAgentPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbAgentPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "globalEnabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rootPath": {
+          "type": "string"
+        },
+        "trashRetentionDays": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "rootPath"
+      ],
+      "type": "object"
+    },
+    "KbRegisterResult": {
+      "properties": {
+        "kb": {
+          "$ref": "#/$defs/KbSummary"
+        }
+      },
+      "required": [
+        "kb"
+      ],
+      "type": "object"
+    },
+    "KbReindexParams": {
+      "properties": {
+        "fullRebuild": {
+          "default": false,
+          "type": "boolean"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbReindexResult": {
+      "properties": {
+        "durationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "indexedAssets": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "indexedNotes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "durationMs",
+        "indexedAssets",
+        "indexedNotes",
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbSchemaChangeKind": {
+      "description": "Category of `.pigcode-kb/` meta-layer change broadcast via `kb.schemaChanged`.",
+      "enum": [
+        "manifest",
+        "note_type",
+        "data_view",
+        "template"
+      ],
+      "type": "string"
+    },
+    "KbSchemaChangedParams": {
+      "description": "Payload for `kb.schemaChanged` notifications (manifest, note type, data view, or template updates).",
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbSchemaChangeKind"
+        },
+        "removed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "slug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "KbSearchHit": {
+      "description": "Ranked hit returned by `kb.search`.",
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "matchedAnchor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "matchedFields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "note": {
+          "$ref": "#/$defs/KbNoteSummary"
+        },
+        "score": {
+          "format": "double",
+          "type": "number"
+        },
+        "snippet": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId",
+        "note",
+        "score"
+      ],
+      "type": "object"
+    },
+    "KbSearchParams": {
+      "properties": {
+        "kbId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kbIds": {
+          "items": {
+            "$ref": "#/$defs/KbId"
+          },
+          "type": "array"
+        },
+        "query": {
+          "$ref": "#/$defs/KbSearchQuery"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "KbSearchQuery": {
+      "description": "Structured hybrid search query combining FTS5 lexical text, metadata filters, and graph proximity.",
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbFilterExpr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "folderPrefix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "nearNoteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "noteTypes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "KbSearchResult": {
+      "properties": {
+        "hits": {
+          "items": {
+            "$ref": "#/$defs/KbSearchHit"
+          },
+          "type": "array"
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "totalCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hits",
+        "totalCount"
+      ],
+      "type": "object"
+    },
+    "KbSelectOption": {
+      "description": "Selectable option value inside a `select` or `multi_select` `KbFieldDef`.",
+      "properties": {
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
+    "KbSnapshotId": {
+      "description": "Strongly-typed Knowledge Base snapshot identifier (`snap_<ulid>`).",
+      "type": "string"
+    },
+    "KbSnapshotReason": {
+      "description": "Trigger reason recorded on each zstd-compressed note history snapshot.",
+      "enum": [
+        "periodic",
+        "agent_write",
+        "rename_refactor",
+        "pre_delete",
+        "manual"
+      ],
+      "type": "string"
+    },
+    "KbSnapshotSummary": {
+      "description": "Metadata summary of a zstd-compressed note history snapshot.",
+      "properties": {
+        "actor": {
+          "type": "string"
+        },
+        "batchGroupId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "byteSize": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/KbSnapshotId"
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/KbSnapshotReason"
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "actor",
+        "byteSize",
+        "createdAt",
+        "id",
+        "noteKey",
+        "reason",
+        "relPath",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "KbSortDirection": {
+      "description": "Sort direction for a `KbSortRule`.",
+      "enum": [
+        "asc",
+        "desc"
+      ],
+      "type": "string"
+    },
+    "KbSortRule": {
+      "description": "Single sort key applied to a `KbDataView`.",
+      "properties": {
+        "dir": {
+          "$ref": "#/$defs/KbSortDirection"
+        },
+        "field": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "dir",
+        "field"
+      ],
+      "type": "object"
+    },
+    "KbSubscribeParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbSubscribeResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "subscribed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kbId",
+        "subscribed"
+      ],
+      "type": "object"
+    },
+    "KbSummary": {
+      "description": "Knowledge Base summary shared across Desktop and Mobile (with `rootPath` redacted for Mobile).",
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "defaultAgentPolicy": {
+          "$ref": "#/$defs/KbAgentPolicy"
+        },
+        "description": {
+          "type": "string"
+        },
+        "globalEnabled": {
+          "type": "boolean"
+        },
+        "hasMetaLayer": {
+          "type": "boolean"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/KbId"
+        },
+        "mountedProjects": {
+          "items": {
+            "$ref": "#/$defs/KbProjectMount"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "noteCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rootPath": {
+          "description": "Host-local absolute root directory path (strictly redacted to `None` for Mobile clients).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trashRetentionDays": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "createdAt",
+        "defaultAgentPolicy",
+        "description",
+        "globalEnabled",
+        "hasMetaLayer",
+        "hostId",
+        "id",
+        "name",
+        "noteCount",
+        "trashRetentionDays",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "KbTemplateApplyParams": {
+      "properties": {
+        "createNote": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "targetRelPath": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variables": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId",
+        "slug",
+        "targetRelPath"
+      ],
+      "type": "object"
+    },
+    "KbTemplateApplyResult": {
+      "properties": {
+        "note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbNoteDetail"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "renderedContent": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "relPath",
+        "renderedContent"
+      ],
+      "type": "object"
+    },
+    "KbTemplateListParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbTemplateListResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "templates": {
+          "items": {
+            "$ref": "#/$defs/KbTemplateSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kbId",
+        "templates"
+      ],
+      "type": "object"
+    },
+    "KbTemplateSummary": {
+      "description": "Summary of a `.pigcode-kb/templates/<slug>.md` template file.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "variables": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "relPath",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "KbTrashId": {
+      "description": "Strongly-typed Knowledge Base soft-delete trash entry identifier (`tr_<ulid>`).",
+      "type": "string"
+    },
+    "KbTrashItem": {
+      "description": "Soft-deleted note or asset waiting in a Knowledge Base trash bin.",
+      "properties": {
+        "byteSize": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletedAt": {
+          "type": "string"
+        },
+        "deletedBy": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/KbTrashId"
+        },
+        "itemKind": {
+          "$ref": "#/$defs/KbTrashItemKind"
+        },
+        "noteId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "originalPath": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "byteSize",
+        "deletedAt",
+        "deletedBy",
+        "expiresAt",
+        "id",
+        "itemKind",
+        "originalPath",
+        "title"
+      ],
+      "type": "object"
+    },
+    "KbTrashItemKind": {
+      "description": "Entry kind inside a Knowledge Base soft-delete trash bin.",
+      "enum": [
+        "note",
+        "asset"
+      ],
+      "type": "string"
+    },
+    "KbTrashListParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbTrashListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/KbTrashItem"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "items",
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbTrashPurgeParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "purgeExpiredOnly": {
+          "default": false,
+          "type": "boolean"
+        },
+        "trashId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbTrashId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbTrashPurgeResult": {
+      "properties": {
+        "purgedCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "purgedCount"
+      ],
+      "type": "object"
+    },
+    "KbTreeNode": {
+      "description": "Recursive directory tree node returned by `kb.tree` (uses canonical POSIX `relPath` only).",
+      "properties": {
+        "byteSize": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "children": {
+          "items": {
+            "$ref": "#/$defs/KbTreeNode"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbTreeNodeKind"
+        },
+        "mimeType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "noteId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "noteType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updatedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "relPath"
+      ],
+      "type": "object"
+    },
+    "KbTreeNodeKind": {
+      "description": "Node type within a `kb.tree` hierarchical directory listing.",
+      "enum": [
+        "folder",
+        "note",
+        "asset"
+      ],
+      "type": "string"
+    },
+    "KbTreeParams": {
+      "properties": {
+        "folderPrefix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "includeAssets": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbTreeResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "root": {
+          "items": {
+            "$ref": "#/$defs/KbTreeNode"
+          },
+          "type": "array"
+        },
+        "totalNotes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kbId",
+        "root",
+        "totalNotes"
+      ],
+      "type": "object"
+    },
+    "KbTypeDeleteParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kbId",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "KbTypeDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "deleted",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "KbTypeListParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbTypeListResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "types": {
+          "items": {
+            "$ref": "#/$defs/KbNoteType"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kbId",
+        "types"
+      ],
+      "type": "object"
+    },
+    "KbTypeUpsertParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteType": {
+          "$ref": "#/$defs/KbNoteType"
+        }
+      },
+      "required": [
+        "kbId",
+        "noteType"
+      ],
+      "type": "object"
+    },
+    "KbTypeUpsertResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteType": {
+          "$ref": "#/$defs/KbNoteType"
+        }
+      },
+      "required": [
+        "kbId",
+        "noteType"
+      ],
+      "type": "object"
+    },
+    "KbUnmountProjectParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "kbId",
+        "projectId"
+      ],
+      "type": "object"
+    },
+    "KbUnmountProjectResult": {
+      "properties": {
+        "kb": {
+          "$ref": "#/$defs/KbSummary"
+        },
+        "unmounted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kb",
+        "unmounted"
+      ],
+      "type": "object"
+    },
+    "KbUnregisterParams": {
+      "properties": {
+        "confirmName": {
+          "description": "Must match the Knowledge Base name when `delete_files == true` before disk files are deleted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deleteFiles": {
+          "default": false,
+          "type": "boolean"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbUnregisterResult": {
+      "properties": {
+        "deletedFiles": {
+          "default": false,
+          "type": "boolean"
+        },
+        "unregistered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "unregistered"
+      ],
+      "type": "object"
+    },
+    "KbUnsubscribeParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbUnsubscribeResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "unsubscribed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kbId",
+        "unsubscribed"
+      ],
+      "type": "object"
+    },
+    "KbViewDeleteParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kbId",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "KbViewDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "deleted",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "KbViewGroup": {
+      "description": "Grouped bucket returned for `board` (or grouped `table`/`card`) `KbDataView` queries.",
+      "properties": {
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/KbViewRow"
+          },
+          "type": "array"
+        },
+        "totalCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "label",
+        "rows",
+        "totalCount"
+      ],
+      "type": "object"
+    },
+    "KbViewLayout": {
+      "description": "Display layout mode for a declarative `KbDataView`.",
+      "enum": [
+        "table",
+        "card",
+        "board"
+      ],
+      "type": "string"
+    },
+    "KbViewListParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbViewListResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "views": {
+          "items": {
+            "$ref": "#/$defs/KbDataView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kbId",
+        "views"
+      ],
+      "type": "object"
+    },
+    "KbViewQueryParams": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inlineView": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbDataView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "slug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbViewQueryResult": {
+      "description": "Authoritative query result returned by `kb.view.query`.",
+      "properties": {
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/KbViewGroup"
+          },
+          "type": "array"
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/KbViewRow"
+          },
+          "type": "array"
+        },
+        "totalCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "view": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbDataView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "columns",
+        "totalCount"
+      ],
+      "type": "object"
+    },
+    "KbViewRow": {
+      "description": "Single materialized row inside a `KbViewQueryResult`.",
+      "properties": {
+        "diagnostics": {
+          "items": {
+            "$ref": "#/$defs/KbPropertyDiagnostic"
+          },
+          "type": "array"
+        },
+        "note": {
+          "$ref": "#/$defs/KbNoteSummary"
+        },
+        "values": {
+          "additionalProperties": true,
+          "description": "Resolved column values keyed by column/property name (including `$` computed meta fields).",
+          "type": "object"
+        }
+      },
+      "required": [
+        "note",
+        "values"
+      ],
+      "type": "object"
+    },
+    "KbViewSource": {
+      "description": "Input scope narrowing which notes enter a `KbDataView`.",
+      "properties": {
+        "folderPrefix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "noteTypes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "KbViewUpsertParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "view": {
+          "$ref": "#/$defs/KbDataView"
+        }
+      },
+      "required": [
+        "kbId",
+        "view"
+      ],
+      "type": "object"
+    },
+    "KbViewUpsertResult": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "view": {
+          "$ref": "#/$defs/KbDataView"
+        }
+      },
+      "required": [
+        "kbId",
+        "view"
+      ],
+      "type": "object"
     },
     "McpDeleteParams": {
       "properties": {
@@ -13850,6 +17921,444 @@
     "initiatorKind": {
       "$ref": "#/$defs/InitiatorKind"
     },
+    "kbAgentPolicy": {
+      "$ref": "#/$defs/KbAgentPolicy"
+    },
+    "kbAnchor": {
+      "$ref": "#/$defs/KbAnchor"
+    },
+    "kbAnchorKind": {
+      "$ref": "#/$defs/KbAnchorKind"
+    },
+    "kbAssetConfig": {
+      "$ref": "#/$defs/KbAssetConfig"
+    },
+    "kbAssetReadChunkParams": {
+      "$ref": "#/$defs/KbAssetReadChunkParams"
+    },
+    "kbAssetReadChunkResult": {
+      "$ref": "#/$defs/KbAssetReadChunkResult"
+    },
+    "kbAssetStrategy": {
+      "$ref": "#/$defs/KbAssetStrategy"
+    },
+    "kbAssetSummary": {
+      "$ref": "#/$defs/KbAssetSummary"
+    },
+    "kbAssetUploadChunkParams": {
+      "$ref": "#/$defs/KbAssetUploadChunkParams"
+    },
+    "kbAssetUploadChunkResult": {
+      "$ref": "#/$defs/KbAssetUploadChunkResult"
+    },
+    "kbBacklinkItem": {
+      "$ref": "#/$defs/KbBacklinkItem"
+    },
+    "kbBookmarkItem": {
+      "$ref": "#/$defs/KbBookmarkItem"
+    },
+    "kbBookmarksListParams": {
+      "$ref": "#/$defs/KbBookmarksListParams"
+    },
+    "kbBookmarksListResult": {
+      "$ref": "#/$defs/KbBookmarksListResult"
+    },
+    "kbBookmarksSetParams": {
+      "$ref": "#/$defs/KbBookmarksSetParams"
+    },
+    "kbBookmarksSetResult": {
+      "$ref": "#/$defs/KbBookmarksSetResult"
+    },
+    "kbChangeKind": {
+      "$ref": "#/$defs/KbChangeKind"
+    },
+    "kbChangedParams": {
+      "$ref": "#/$defs/KbChangedParams"
+    },
+    "kbConfigureParams": {
+      "$ref": "#/$defs/KbConfigureParams"
+    },
+    "kbConfigureResult": {
+      "$ref": "#/$defs/KbConfigureResult"
+    },
+    "kbConflictDetail": {
+      "$ref": "#/$defs/KbConflictDetail"
+    },
+    "kbCreateParams": {
+      "$ref": "#/$defs/KbCreateParams"
+    },
+    "kbCreateResult": {
+      "$ref": "#/$defs/KbCreateResult"
+    },
+    "kbDailyNotesConfig": {
+      "$ref": "#/$defs/KbDailyNotesConfig"
+    },
+    "kbDailyOpenParams": {
+      "$ref": "#/$defs/KbDailyOpenParams"
+    },
+    "kbDailyOpenResult": {
+      "$ref": "#/$defs/KbDailyOpenResult"
+    },
+    "kbDataView": {
+      "$ref": "#/$defs/KbDataView"
+    },
+    "kbDiagnosticKind": {
+      "$ref": "#/$defs/KbDiagnosticKind"
+    },
+    "kbDistillCommitParams": {
+      "$ref": "#/$defs/KbDistillCommitParams"
+    },
+    "kbDistillCommitResult": {
+      "$ref": "#/$defs/KbDistillCommitResult"
+    },
+    "kbDistillDraft": {
+      "$ref": "#/$defs/KbDistillDraft"
+    },
+    "kbDistillPreviewParams": {
+      "$ref": "#/$defs/KbDistillPreviewParams"
+    },
+    "kbDistillPreviewResult": {
+      "$ref": "#/$defs/KbDistillPreviewResult"
+    },
+    "kbFieldDef": {
+      "$ref": "#/$defs/KbFieldDef"
+    },
+    "kbFieldKind": {
+      "$ref": "#/$defs/KbFieldKind"
+    },
+    "kbFilterExpr": {
+      "$ref": "#/$defs/KbFilterExpr"
+    },
+    "kbFilterOp": {
+      "$ref": "#/$defs/KbFilterOp"
+    },
+    "kbGraphCluster": {
+      "$ref": "#/$defs/KbGraphCluster"
+    },
+    "kbGraphEdge": {
+      "$ref": "#/$defs/KbGraphEdge"
+    },
+    "kbGraphGlobalParams": {
+      "$ref": "#/$defs/KbGraphGlobalParams"
+    },
+    "kbGraphLocalParams": {
+      "$ref": "#/$defs/KbGraphLocalParams"
+    },
+    "kbGraphNode": {
+      "$ref": "#/$defs/KbGraphNode"
+    },
+    "kbGraphResult": {
+      "$ref": "#/$defs/KbGraphResult"
+    },
+    "kbHistoryDiffParams": {
+      "$ref": "#/$defs/KbHistoryDiffParams"
+    },
+    "kbHistoryDiffResult": {
+      "$ref": "#/$defs/KbHistoryDiffResult"
+    },
+    "kbHistoryListParams": {
+      "$ref": "#/$defs/KbHistoryListParams"
+    },
+    "kbHistoryListResult": {
+      "$ref": "#/$defs/KbHistoryListResult"
+    },
+    "kbHistoryRestoreParams": {
+      "$ref": "#/$defs/KbHistoryRestoreParams"
+    },
+    "kbHistoryRestoreResult": {
+      "$ref": "#/$defs/KbHistoryRestoreResult"
+    },
+    "kbId": {
+      "$ref": "#/$defs/KbId"
+    },
+    "kbImportExternalParams": {
+      "$ref": "#/$defs/KbImportExternalParams"
+    },
+    "kbImportExternalResult": {
+      "$ref": "#/$defs/KbImportExternalResult"
+    },
+    "kbImportReport": {
+      "$ref": "#/$defs/KbImportReport"
+    },
+    "kbImportSourceKind": {
+      "$ref": "#/$defs/KbImportSourceKind"
+    },
+    "kbInboxConfig": {
+      "$ref": "#/$defs/KbInboxConfig"
+    },
+    "kbLinkKind": {
+      "$ref": "#/$defs/KbLinkKind"
+    },
+    "kbLinksBacklinksParams": {
+      "$ref": "#/$defs/KbLinksBacklinksParams"
+    },
+    "kbLinksBacklinksResult": {
+      "$ref": "#/$defs/KbLinksBacklinksResult"
+    },
+    "kbLinksConfig": {
+      "$ref": "#/$defs/KbLinksConfig"
+    },
+    "kbLinksOutlinksParams": {
+      "$ref": "#/$defs/KbLinksOutlinksParams"
+    },
+    "kbLinksOutlinksResult": {
+      "$ref": "#/$defs/KbLinksOutlinksResult"
+    },
+    "kbListParams": {
+      "$ref": "#/$defs/KbListParams"
+    },
+    "kbListResult": {
+      "$ref": "#/$defs/KbListResult"
+    },
+    "kbManifest": {
+      "$ref": "#/$defs/KbManifest"
+    },
+    "kbMountProjectParams": {
+      "$ref": "#/$defs/KbMountProjectParams"
+    },
+    "kbMountProjectResult": {
+      "$ref": "#/$defs/KbMountProjectResult"
+    },
+    "kbNoteChangeKind": {
+      "$ref": "#/$defs/KbNoteChangeKind"
+    },
+    "kbNoteChangedParams": {
+      "$ref": "#/$defs/KbNoteChangedParams"
+    },
+    "kbNoteCreateParams": {
+      "$ref": "#/$defs/KbNoteCreateParams"
+    },
+    "kbNoteCreateResult": {
+      "$ref": "#/$defs/KbNoteCreateResult"
+    },
+    "kbNoteDeleteParams": {
+      "$ref": "#/$defs/KbNoteDeleteParams"
+    },
+    "kbNoteDeleteResult": {
+      "$ref": "#/$defs/KbNoteDeleteResult"
+    },
+    "kbNoteDetail": {
+      "$ref": "#/$defs/KbNoteDetail"
+    },
+    "kbNoteReadParams": {
+      "$ref": "#/$defs/KbNoteReadParams"
+    },
+    "kbNoteReadResult": {
+      "$ref": "#/$defs/KbNoteReadResult"
+    },
+    "kbNoteRenameParams": {
+      "$ref": "#/$defs/KbNoteRenameParams"
+    },
+    "kbNoteRenameResult": {
+      "$ref": "#/$defs/KbNoteRenameResult"
+    },
+    "kbNoteRestoreParams": {
+      "$ref": "#/$defs/KbNoteRestoreParams"
+    },
+    "kbNoteRestoreResult": {
+      "$ref": "#/$defs/KbNoteRestoreResult"
+    },
+    "kbNoteSource": {
+      "$ref": "#/$defs/KbNoteSource"
+    },
+    "kbNoteSummary": {
+      "$ref": "#/$defs/KbNoteSummary"
+    },
+    "kbNoteType": {
+      "$ref": "#/$defs/KbNoteType"
+    },
+    "kbNoteUpdateParams": {
+      "$ref": "#/$defs/KbNoteUpdateParams"
+    },
+    "kbNoteUpdateResult": {
+      "$ref": "#/$defs/KbNoteUpdateResult"
+    },
+    "kbOutlinkItem": {
+      "$ref": "#/$defs/KbOutlinkItem"
+    },
+    "kbProjectMount": {
+      "$ref": "#/$defs/KbProjectMount"
+    },
+    "kbPropertyDiagnostic": {
+      "$ref": "#/$defs/KbPropertyDiagnostic"
+    },
+    "kbRegisterParams": {
+      "$ref": "#/$defs/KbRegisterParams"
+    },
+    "kbRegisterResult": {
+      "$ref": "#/$defs/KbRegisterResult"
+    },
+    "kbReindexParams": {
+      "$ref": "#/$defs/KbReindexParams"
+    },
+    "kbReindexResult": {
+      "$ref": "#/$defs/KbReindexResult"
+    },
+    "kbSchemaChangeKind": {
+      "$ref": "#/$defs/KbSchemaChangeKind"
+    },
+    "kbSchemaChangedParams": {
+      "$ref": "#/$defs/KbSchemaChangedParams"
+    },
+    "kbSearchHit": {
+      "$ref": "#/$defs/KbSearchHit"
+    },
+    "kbSearchParams": {
+      "$ref": "#/$defs/KbSearchParams"
+    },
+    "kbSearchQuery": {
+      "$ref": "#/$defs/KbSearchQuery"
+    },
+    "kbSearchResult": {
+      "$ref": "#/$defs/KbSearchResult"
+    },
+    "kbSelectOption": {
+      "$ref": "#/$defs/KbSelectOption"
+    },
+    "kbSnapshotId": {
+      "$ref": "#/$defs/KbSnapshotId"
+    },
+    "kbSnapshotReason": {
+      "$ref": "#/$defs/KbSnapshotReason"
+    },
+    "kbSnapshotSummary": {
+      "$ref": "#/$defs/KbSnapshotSummary"
+    },
+    "kbSortDirection": {
+      "$ref": "#/$defs/KbSortDirection"
+    },
+    "kbSortRule": {
+      "$ref": "#/$defs/KbSortRule"
+    },
+    "kbSubscribeParams": {
+      "$ref": "#/$defs/KbSubscribeParams"
+    },
+    "kbSubscribeResult": {
+      "$ref": "#/$defs/KbSubscribeResult"
+    },
+    "kbSummary": {
+      "$ref": "#/$defs/KbSummary"
+    },
+    "kbTemplateApplyParams": {
+      "$ref": "#/$defs/KbTemplateApplyParams"
+    },
+    "kbTemplateApplyResult": {
+      "$ref": "#/$defs/KbTemplateApplyResult"
+    },
+    "kbTemplateListParams": {
+      "$ref": "#/$defs/KbTemplateListParams"
+    },
+    "kbTemplateListResult": {
+      "$ref": "#/$defs/KbTemplateListResult"
+    },
+    "kbTemplateSummary": {
+      "$ref": "#/$defs/KbTemplateSummary"
+    },
+    "kbTrashId": {
+      "$ref": "#/$defs/KbTrashId"
+    },
+    "kbTrashItem": {
+      "$ref": "#/$defs/KbTrashItem"
+    },
+    "kbTrashItemKind": {
+      "$ref": "#/$defs/KbTrashItemKind"
+    },
+    "kbTrashListParams": {
+      "$ref": "#/$defs/KbTrashListParams"
+    },
+    "kbTrashListResult": {
+      "$ref": "#/$defs/KbTrashListResult"
+    },
+    "kbTrashPurgeParams": {
+      "$ref": "#/$defs/KbTrashPurgeParams"
+    },
+    "kbTrashPurgeResult": {
+      "$ref": "#/$defs/KbTrashPurgeResult"
+    },
+    "kbTreeNode": {
+      "$ref": "#/$defs/KbTreeNode"
+    },
+    "kbTreeNodeKind": {
+      "$ref": "#/$defs/KbTreeNodeKind"
+    },
+    "kbTreeParams": {
+      "$ref": "#/$defs/KbTreeParams"
+    },
+    "kbTreeResult": {
+      "$ref": "#/$defs/KbTreeResult"
+    },
+    "kbTypeDeleteParams": {
+      "$ref": "#/$defs/KbTypeDeleteParams"
+    },
+    "kbTypeDeleteResult": {
+      "$ref": "#/$defs/KbTypeDeleteResult"
+    },
+    "kbTypeListParams": {
+      "$ref": "#/$defs/KbTypeListParams"
+    },
+    "kbTypeListResult": {
+      "$ref": "#/$defs/KbTypeListResult"
+    },
+    "kbTypeUpsertParams": {
+      "$ref": "#/$defs/KbTypeUpsertParams"
+    },
+    "kbTypeUpsertResult": {
+      "$ref": "#/$defs/KbTypeUpsertResult"
+    },
+    "kbUnmountProjectParams": {
+      "$ref": "#/$defs/KbUnmountProjectParams"
+    },
+    "kbUnmountProjectResult": {
+      "$ref": "#/$defs/KbUnmountProjectResult"
+    },
+    "kbUnregisterParams": {
+      "$ref": "#/$defs/KbUnregisterParams"
+    },
+    "kbUnregisterResult": {
+      "$ref": "#/$defs/KbUnregisterResult"
+    },
+    "kbUnsubscribeParams": {
+      "$ref": "#/$defs/KbUnsubscribeParams"
+    },
+    "kbUnsubscribeResult": {
+      "$ref": "#/$defs/KbUnsubscribeResult"
+    },
+    "kbViewDeleteParams": {
+      "$ref": "#/$defs/KbViewDeleteParams"
+    },
+    "kbViewDeleteResult": {
+      "$ref": "#/$defs/KbViewDeleteResult"
+    },
+    "kbViewGroup": {
+      "$ref": "#/$defs/KbViewGroup"
+    },
+    "kbViewLayout": {
+      "$ref": "#/$defs/KbViewLayout"
+    },
+    "kbViewListParams": {
+      "$ref": "#/$defs/KbViewListParams"
+    },
+    "kbViewListResult": {
+      "$ref": "#/$defs/KbViewListResult"
+    },
+    "kbViewQueryParams": {
+      "$ref": "#/$defs/KbViewQueryParams"
+    },
+    "kbViewQueryResult": {
+      "$ref": "#/$defs/KbViewQueryResult"
+    },
+    "kbViewRow": {
+      "$ref": "#/$defs/KbViewRow"
+    },
+    "kbViewSource": {
+      "$ref": "#/$defs/KbViewSource"
+    },
+    "kbViewUpsertParams": {
+      "$ref": "#/$defs/KbViewUpsertParams"
+    },
+    "kbViewUpsertResult": {
+      "$ref": "#/$defs/KbViewUpsertResult"
+    },
     "mcpDeleteParams": {
       "$ref": "#/$defs/McpDeleteParams"
     },
@@ -14656,6 +19165,152 @@
     "hostSummary",
     "imageAttachmentRef",
     "initiatorKind",
+    "kbAgentPolicy",
+    "kbAnchor",
+    "kbAnchorKind",
+    "kbAssetConfig",
+    "kbAssetReadChunkParams",
+    "kbAssetReadChunkResult",
+    "kbAssetStrategy",
+    "kbAssetSummary",
+    "kbAssetUploadChunkParams",
+    "kbAssetUploadChunkResult",
+    "kbBacklinkItem",
+    "kbBookmarkItem",
+    "kbBookmarksListParams",
+    "kbBookmarksListResult",
+    "kbBookmarksSetParams",
+    "kbBookmarksSetResult",
+    "kbChangeKind",
+    "kbChangedParams",
+    "kbConfigureParams",
+    "kbConfigureResult",
+    "kbConflictDetail",
+    "kbCreateParams",
+    "kbCreateResult",
+    "kbDailyNotesConfig",
+    "kbDailyOpenParams",
+    "kbDailyOpenResult",
+    "kbDataView",
+    "kbDiagnosticKind",
+    "kbDistillCommitParams",
+    "kbDistillCommitResult",
+    "kbDistillDraft",
+    "kbDistillPreviewParams",
+    "kbDistillPreviewResult",
+    "kbFieldDef",
+    "kbFieldKind",
+    "kbFilterExpr",
+    "kbFilterOp",
+    "kbGraphCluster",
+    "kbGraphEdge",
+    "kbGraphGlobalParams",
+    "kbGraphLocalParams",
+    "kbGraphNode",
+    "kbGraphResult",
+    "kbHistoryDiffParams",
+    "kbHistoryDiffResult",
+    "kbHistoryListParams",
+    "kbHistoryListResult",
+    "kbHistoryRestoreParams",
+    "kbHistoryRestoreResult",
+    "kbId",
+    "kbImportExternalParams",
+    "kbImportExternalResult",
+    "kbImportReport",
+    "kbImportSourceKind",
+    "kbInboxConfig",
+    "kbLinkKind",
+    "kbLinksBacklinksParams",
+    "kbLinksBacklinksResult",
+    "kbLinksConfig",
+    "kbLinksOutlinksParams",
+    "kbLinksOutlinksResult",
+    "kbListParams",
+    "kbListResult",
+    "kbManifest",
+    "kbMountProjectParams",
+    "kbMountProjectResult",
+    "kbNoteChangeKind",
+    "kbNoteChangedParams",
+    "kbNoteCreateParams",
+    "kbNoteCreateResult",
+    "kbNoteDeleteParams",
+    "kbNoteDeleteResult",
+    "kbNoteDetail",
+    "kbNoteReadParams",
+    "kbNoteReadResult",
+    "kbNoteRenameParams",
+    "kbNoteRenameResult",
+    "kbNoteRestoreParams",
+    "kbNoteRestoreResult",
+    "kbNoteSource",
+    "kbNoteSummary",
+    "kbNoteType",
+    "kbNoteUpdateParams",
+    "kbNoteUpdateResult",
+    "kbOutlinkItem",
+    "kbProjectMount",
+    "kbPropertyDiagnostic",
+    "kbRegisterParams",
+    "kbRegisterResult",
+    "kbReindexParams",
+    "kbReindexResult",
+    "kbSchemaChangeKind",
+    "kbSchemaChangedParams",
+    "kbSearchHit",
+    "kbSearchParams",
+    "kbSearchQuery",
+    "kbSearchResult",
+    "kbSelectOption",
+    "kbSnapshotId",
+    "kbSnapshotReason",
+    "kbSnapshotSummary",
+    "kbSortDirection",
+    "kbSortRule",
+    "kbSubscribeParams",
+    "kbSubscribeResult",
+    "kbSummary",
+    "kbTemplateApplyParams",
+    "kbTemplateApplyResult",
+    "kbTemplateListParams",
+    "kbTemplateListResult",
+    "kbTemplateSummary",
+    "kbTrashId",
+    "kbTrashItem",
+    "kbTrashItemKind",
+    "kbTrashListParams",
+    "kbTrashListResult",
+    "kbTrashPurgeParams",
+    "kbTrashPurgeResult",
+    "kbTreeNode",
+    "kbTreeNodeKind",
+    "kbTreeParams",
+    "kbTreeResult",
+    "kbTypeDeleteParams",
+    "kbTypeDeleteResult",
+    "kbTypeListParams",
+    "kbTypeListResult",
+    "kbTypeUpsertParams",
+    "kbTypeUpsertResult",
+    "kbUnmountProjectParams",
+    "kbUnmountProjectResult",
+    "kbUnregisterParams",
+    "kbUnregisterResult",
+    "kbUnsubscribeParams",
+    "kbUnsubscribeResult",
+    "kbViewDeleteParams",
+    "kbViewDeleteResult",
+    "kbViewGroup",
+    "kbViewLayout",
+    "kbViewListParams",
+    "kbViewListResult",
+    "kbViewQueryParams",
+    "kbViewQueryResult",
+    "kbViewRow",
+    "kbViewSource",
+    "kbViewUpsertParams",
+    "kbViewUpsertResult",
     "mcpDeleteParams",
     "mcpDeleteResult",
     "mcpDiscoveredFile",

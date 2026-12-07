@@ -19,8 +19,9 @@ use pigcode_protocol::methods::{
     self, AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
     AgentDeleteParams, AgentDeleteResult, AgentProbeParams, AgentProbeResult,
-    CapabilitiesChangedParams, McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult,
-    McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
+    CapabilitiesChangedParams, KbChangedParams, KbNoteChangedParams, KbSchemaChangedParams,
+    McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult, McpListParams,
+    McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
     McpUpsertParams, McpUpsertResult, ProjectChangedParams, RequestPendingParams,
     RequestResolvedParams, SkillDeleteParams, SkillDeleteResult, SkillImportParams,
     SkillImportResult, SkillListParams, SkillListResult, SkillReadParams, SkillReadResult,
@@ -799,6 +800,38 @@ pub fn notification_to_host_event(notification: &RpcNotification) -> Option<Host
             let p: BotChannelDispatchChangedParams = serde_json::from_value(params).ok()?;
             Some(HostEvent::BotChannelDispatchChanged {
                 dispatch: p.dispatch,
+            })
+        }
+        notifications::KB_CHANGED => {
+            let p: KbChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::KbChanged {
+                kb_id: p.kb_id,
+                kind: p.kind,
+                kb: p.kb,
+                indexed_notes: p.indexed_notes,
+                total_notes: p.total_notes,
+            })
+        }
+        notifications::KB_NOTE_CHANGED => {
+            let p: KbNoteChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::KbNoteChanged {
+                kb_id: p.kb_id,
+                note_key: p.note_key,
+                rel_path: p.rel_path,
+                previous_rel_path: p.previous_rel_path,
+                revision: p.revision,
+                kind: p.kind,
+                actor: p.actor,
+                batch_group_id: p.batch_group_id,
+            })
+        }
+        notifications::KB_SCHEMA_CHANGED => {
+            let p: KbSchemaChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::KbSchemaChanged {
+                kb_id: p.kb_id,
+                kind: p.kind,
+                slug: p.slug,
+                removed: p.removed,
             })
         }
         _ => None,

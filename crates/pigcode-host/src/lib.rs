@@ -8,6 +8,7 @@ pub mod computer_use;
 pub mod config;
 pub mod crypto;
 pub mod git;
+pub mod kb;
 pub mod lock;
 pub mod push;
 pub mod rpc;
@@ -58,6 +59,7 @@ use crate::computer_use::{ComputerUseMountOverrides, ComputerUseSubsystem};
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
 use crate::git::{CheckpointEngine, GitCli};
+use crate::kb::{KnowledgeBaseManager, register_kb_mcp_tools};
 use crate::lock::{HostLockGuard, LockAcquireOptions, LockError};
 use crate::rpc::{
     DesktopRpcDeps, DesktopRpcDispatcher, InstanceSyncConfig, MobileRpcConfig, MobileRpcDispatcher,
@@ -325,6 +327,7 @@ struct RunningHost {
     acp_registry: AcpRegistryManager,
     computer_use: ComputerUseSubsystem,
     delegation: DelegationSubsystem,
+    kb_manager: KnowledgeBaseManager,
     mcp_bridge: McpBridge,
     storage: StorageHandle,
     git_cli: GitCli,
@@ -529,6 +532,13 @@ impl HostRuntime {
                 return Err(HostRuntimeError::McpBridge(err));
             }
         };
+        let kb_manager = KnowledgeBaseManager::start(
+            config.profile_dir.clone(),
+            storage.clone(),
+            host_id.clone(),
+        );
+        kb_manager.attach_persisted_kbs().await;
+        register_kb_mcp_tools(&mcp_bridge.handle(), kb_manager.clone());
         let mcp_manager = match options.mcp_scan_roots_override {
             Some(roots) => McpManager::with_scan_roots(
                 &config.profile_dir,
@@ -726,6 +736,7 @@ impl HostRuntime {
         );
         desktop_deps.acp_registry = acp_registry.clone();
         desktop_deps.disable_ambient_cli_discovery = options.disable_ambient_cli_discovery;
+        desktop_deps.kb_manager = kb_manager.clone();
         if let Some(instance_roots) = options.instance_scan_roots_override {
             desktop_deps.instance_auth = InstanceAuthManager::with_scan_roots(
                 &config.profile_dir,
@@ -792,6 +803,7 @@ impl HostRuntime {
             instances: initial_instances,
             terminals: Some(shared_terminals),
             disable_ambient_cli_discovery: options.disable_ambient_cli_discovery,
+            kb_manager: Some(kb_manager.clone()),
             ..MobileRpcConfig::default()
         };
         let mobile_rpc = MobileRpcDispatcher::new(
@@ -934,6 +946,7 @@ impl HostRuntime {
                 acp_registry,
                 computer_use,
                 delegation,
+                kb_manager,
                 mcp_bridge,
                 storage,
                 git_cli,
@@ -1133,6 +1146,12 @@ impl HostRuntime {
         self.running.as_ref().map(|r| &r.acp_registry)
     }
 
+    /// Returns the live Host [`KnowledgeBaseManager`] when running.
+    #[must_use]
+    pub fn kb_manager(&self) -> Option<&KnowledgeBaseManager> {
+        self.running.as_ref().map(|r| &r.kb_manager)
+    }
+
     /// Returns the live Host [`AcpAdapter`] (including its [`agents::acp::AcpExtensionRegistry`]).
     #[must_use]
     pub fn acp_adapter(&self) -> Option<&Arc<AcpAdapter>> {
@@ -1238,6 +1257,7 @@ impl HostRuntime {
         running.computer_use.shutdown().await;
         unregister_builtin_bot_tools(&running.mcp_bridge.handle());
         running.mcp_bridge.shutdown().await;
+        running.kb_manager.shutdown().await;
         running.admin_server.shutdown().await;
 
         // Step 4: Drain and close SQLite WAL DB actor (with TRUNCATE checkpoint).

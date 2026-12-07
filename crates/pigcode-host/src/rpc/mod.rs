@@ -693,8 +693,7 @@ async fn run_desktop_to_mobile_event_bridge(
                         mobile.publish_event(event);
                     }
                 }
-                // Strictly scheduler-bus-originated streams already consumed directly by
-                // MobileRpcDispatcher (`BotService` emits onto `scheduler.event_sender()`).
+                // Strictly scheduler- or KB-manager-originated streams already consumed directly by MobileRpcDispatcher.
                 HostEvent::ThreadEvent { .. }
                 | HostEvent::ThreadDelta { .. }
                 | HostEvent::ThreadContextUsageUpdated { .. }
@@ -711,7 +710,10 @@ async fn run_desktop_to_mobile_event_bridge(
                 | HostEvent::BotConnectorPairingChanged { .. }
                 | HostEvent::BotChannelChanged { .. }
                 | HostEvent::BotChannelMessageAppended { .. }
-                | HostEvent::BotChannelDispatchChanged { .. } => {}
+                | HostEvent::BotChannelDispatchChanged { .. }
+                | HostEvent::KbChanged { .. }
+                | HostEvent::KbNoteChanged { .. }
+                | HostEvent::KbSchemaChanged { .. } => {}
             },
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 warn!(

@@ -163,6 +163,40 @@ fn draft_2020_12_schema_is_deterministic_forward_compatible_and_complete() {
         "BotRoutineSummary",
         "BotRoutineRunSummary",
         "BotEstopStatus",
+        "KbId",
+        "KbSnapshotId",
+        "KbTrashId",
+        "KbAgentPolicy",
+        "KbNoteChangeKind",
+        "KbSchemaChangeKind",
+        "KbSummary",
+        "KbNoteType",
+        "KbFieldDef",
+        "KbFieldKind",
+        "KbSelectOption",
+        "KbPropertyDiagnostic",
+        "KbDiagnosticKind",
+        "KbDataView",
+        "KbViewLayout",
+        "KbFilterExpr",
+        "KbSortRule",
+        "KbViewQueryResult",
+        "KbGraphNode",
+        "KbGraphEdge",
+        "KbGraphResult",
+        "KbBacklinkItem",
+        "KbOutlinkItem",
+        "KbSearchQuery",
+        "KbSearchHit",
+        "KbSnapshotSummary",
+        "KbTrashItem",
+        "KbTreeNode",
+        "KbNoteDetail",
+        "KbNoteSummary",
+        "KbConflictDetail",
+        "KbAssetUploadChunkParams",
+        "KbAssetReadChunkResult",
+        "KbDistillDraft",
     ] {
         assert!(
             defs.contains_key(required_def),
@@ -176,7 +210,7 @@ fn generated_dart_files_are_deterministic_zero_dep_and_cover_all_constants() {
     let files_a = generate_dart_files().expect("generate dart a");
     let files_b = generate_dart_files().expect("generate dart b");
     assert_eq!(files_a, files_b, "Dart generation must be deterministic");
-    assert_eq!(files_a.len(), 9, "expected barrel + 8 src dart files");
+    assert_eq!(files_a.len(), 10, "expected barrel + 9 src dart files");
 
     for file in &files_a {
         assert!(
@@ -220,6 +254,9 @@ fn generated_dart_files_are_deterministic_zero_dep_and_cover_all_constants() {
         notifications::BOT_ITEM_CHANGED,
         notifications::BOT_ROUTINE_RUN_CHANGED,
         notifications::BOT_ESTOP_CHANGED,
+        notifications::KB_CHANGED,
+        notifications::KB_NOTE_CHANGED,
+        notifications::KB_SCHEMA_CHANGED,
     ] {
         assert!(
             constants.contents.contains(&format!("'{notif}'")),
@@ -252,7 +289,7 @@ fn workspace_snapshots_are_up_to_date_and_drift_detection_catches_mutations() {
     // Empty directory must fail `--check` with all files missing.
     let empty_report = check_workspace(root).expect("check empty dir");
     assert!(!empty_report.is_clean());
-    assert_eq!(empty_report.missing.len(), 10);
+    assert_eq!(empty_report.missing.len(), 11);
     let status = Command::new(bin)
         .args(["--check", "--root"])
         .arg(root)
@@ -453,8 +490,8 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
     let host_events = domain["hostEvents"].as_array().expect("hostEvents");
     assert_eq!(
         host_events.len(),
-        8,
-        "golden fixture must cover all 8 HostEvent variants"
+        11,
+        "golden fixture must cover all 11 HostEvent variants"
     );
     for case in host_events {
         let _: HostEvent = assert_roundtrip(case["name"].as_str().unwrap(), &case["value"]);
@@ -735,4 +772,1035 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
             other => panic!("unhandled forward-compat type `{other}`"),
         }
     }
+}
+
+#[test]
+fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
+    use pigcode_protocol::kb::{
+        KbAgentPolicy, KbChangeKind, KbChangedParams, KbId, KbProjectMount, KbSummary,
+    };
+    use pigcode_protocol::methods::{desktop_only, shared};
+    use pigcode_protocol::{DeviceRole, HostId, ProjectId, authorize_method};
+
+    // Every Desktop-only KB method MUST return Ok for Desktop and Forbidden for Mobile.
+    let kb_desktop_only = [
+        desktop_only::KB_CREATE,
+        desktop_only::KB_REGISTER,
+        desktop_only::KB_UNREGISTER,
+        desktop_only::KB_CONFIGURE,
+        desktop_only::KB_MOUNT_PROJECT,
+        desktop_only::KB_UNMOUNT_PROJECT,
+        desktop_only::KB_REINDEX,
+        desktop_only::KB_IMPORT_EXTERNAL,
+    ];
+    assert_eq!(kb_desktop_only.len(), 8);
+    for method in kb_desktop_only {
+        assert_eq!(
+            authorize_method(DeviceRole::Desktop, method),
+            Ok(()),
+            "desktop must be authorized for {method}"
+        );
+        assert_eq!(
+            authorize_method(DeviceRole::Mobile, method),
+            Err(ErrorCode::Forbidden),
+            "mobile MUST be forbidden from {method}"
+        );
+    }
+
+    // Every shared KB method MUST return Ok for BOTH Desktop and Mobile.
+    let kb_shared = [
+        shared::KB_LIST,
+        shared::KB_TREE,
+        shared::KB_SUBSCRIBE,
+        shared::KB_UNSUBSCRIBE,
+        shared::KB_NOTE_READ,
+        shared::KB_NOTE_CREATE,
+        shared::KB_NOTE_UPDATE,
+        shared::KB_NOTE_RENAME,
+        shared::KB_NOTE_DELETE,
+        shared::KB_NOTE_RESTORE,
+        shared::KB_TRASH_LIST,
+        shared::KB_TRASH_PURGE,
+        shared::KB_HISTORY_LIST,
+        shared::KB_HISTORY_DIFF,
+        shared::KB_HISTORY_RESTORE,
+        shared::KB_SEARCH,
+        shared::KB_LINKS_BACKLINKS,
+        shared::KB_LINKS_OUTLINKS,
+        shared::KB_GRAPH_LOCAL,
+        shared::KB_GRAPH_GLOBAL,
+        shared::KB_TYPE_LIST,
+        shared::KB_TYPE_UPSERT,
+        shared::KB_TYPE_DELETE,
+        shared::KB_VIEW_LIST,
+        shared::KB_VIEW_QUERY,
+        shared::KB_VIEW_UPSERT,
+        shared::KB_VIEW_DELETE,
+        shared::KB_TEMPLATE_LIST,
+        shared::KB_TEMPLATE_APPLY,
+        shared::KB_DAILY_OPEN,
+        shared::KB_BOOKMARKS_LIST,
+        shared::KB_BOOKMARKS_SET,
+        shared::KB_ASSET_UPLOAD_CHUNK,
+        shared::KB_ASSET_READ_CHUNK,
+        shared::KB_DISTILL_PREVIEW,
+        shared::KB_DISTILL_COMMIT,
+    ];
+    assert_eq!(kb_shared.len(), 36);
+    for method in kb_shared {
+        assert_eq!(
+            authorize_method(DeviceRole::Desktop, method),
+            Ok(()),
+            "desktop must be authorized for {method}"
+        );
+        assert_eq!(
+            authorize_method(DeviceRole::Mobile, method),
+            Ok(()),
+            "mobile must be authorized for {method}"
+        );
+    }
+
+    // KbSummary::for_role MUST strictly redact rootPath for Mobile and preserve for Desktop.
+    let summary = KbSummary {
+        id: KbId("kb_01JXYZ9A8B7C6D5E4F3G2H1J0K".into()),
+        host_id: HostId("local".into()),
+        name: "Engineering KB".into(),
+        root_path: Some("/Users/dev/notes/engineering".into()),
+        description: "ADRs and architecture specs".into(),
+        global_enabled: true,
+        default_agent_policy: KbAgentPolicy::ApprovalWrite,
+        trash_retention_days: 30,
+        has_meta_layer: true,
+        note_count: 128,
+        mounted_projects: vec![KbProjectMount {
+            project_id: ProjectId("proj_1".into()),
+            agent_policy_override: Some(KbAgentPolicy::AutoWrite),
+            mounted_at: "2026-12-07T10:00:00Z".into(),
+        }],
+        created_at: "2026-12-07T09:00:00Z".into(),
+        updated_at: "2026-12-07T12:00:00Z".into(),
+    };
+
+    let desktop_summary = summary.for_role(DeviceRole::Desktop);
+    assert_eq!(
+        desktop_summary.root_path.as_deref(),
+        Some("/Users/dev/notes/engineering")
+    );
+
+    let mobile_summary = summary.for_role(DeviceRole::Mobile);
+    assert_eq!(mobile_summary.root_path, None);
+    let mobile_json = serde_json::to_string(&mobile_summary).expect("serialize mobile KbSummary");
+    assert!(!mobile_json.contains("rootPath"));
+    assert!(!mobile_json.contains("/Users/dev"));
+
+    let changed = KbChangedParams {
+        kb_id: summary.id.clone(),
+        kind: KbChangeKind::Updated,
+        kb: Some(summary),
+        indexed_notes: Some(120),
+        total_notes: Some(128),
+    };
+    let mobile_changed = changed.for_role(DeviceRole::Mobile);
+    assert_eq!(
+        mobile_changed
+            .kb
+            .as_ref()
+            .and_then(|k| k.root_path.as_ref()),
+        None
+    );
+    let mobile_changed_json = serde_json::to_string(&mobile_changed).expect("serialize changed");
+    assert!(!mobile_changed_json.contains("rootPath"));
+    assert!(!mobile_changed_json.contains("/Users/dev"));
+}
+
+#[test]
+fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
+    use base64::Engine as _;
+    use pigcode_protocol::kb::*;
+    use pigcode_protocol::{HostId, ProjectId, RpcRequest, RpcSuccess, RunId, ThreadId};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn rt<T>(val: &T) -> Value
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let encoded = serde_json::to_value(val).expect("serialize KB DTO");
+        let decoded: T = serde_json::from_value(encoded.clone()).expect("deserialize KB DTO");
+        assert_eq!(&decoded, val, "roundtrip mismatch");
+        encoded
+    }
+
+    // 1. Canonical enum wire representations
+    assert_eq!(rt(&KbAgentPolicy::ReadOnly), json!("read_only"));
+    assert_eq!(rt(&KbAgentPolicy::ApprovalWrite), json!("approval_write"));
+    assert_eq!(rt(&KbAgentPolicy::AutoWrite), json!("auto_write"));
+    assert_eq!(rt(&KbNoteChangeKind::Created), json!("created"));
+    assert_eq!(rt(&KbNoteChangeKind::Updated), json!("updated"));
+    assert_eq!(rt(&KbNoteChangeKind::Renamed), json!("renamed"));
+    assert_eq!(rt(&KbNoteChangeKind::Deleted), json!("deleted"));
+    assert_eq!(rt(&KbNoteChangeKind::Restored), json!("restored"));
+    assert_eq!(rt(&KbNoteChangeKind::External), json!("external"));
+    assert_eq!(rt(&KbSchemaChangeKind::Manifest), json!("manifest"));
+    assert_eq!(rt(&KbSchemaChangeKind::NoteType), json!("note_type"));
+    assert_eq!(rt(&KbSchemaChangeKind::DataView), json!("data_view"));
+    assert_eq!(rt(&KbSchemaChangeKind::Template), json!("template"));
+    assert_eq!(rt(&KbFieldKind::MultiSelect), json!("multi_select"));
+    assert_eq!(
+        rt(&KbDiagnosticKind::BrokenRelation),
+        json!("broken_relation")
+    );
+    assert_eq!(rt(&KbViewLayout::Board), json!("board"));
+    assert_eq!(rt(&KbFilterOp::WithinDays), json!("within_days"));
+    assert_eq!(rt(&KbFilterOp::In), json!("in"));
+    assert_eq!(rt(&KbSortDirection::Desc), json!("desc"));
+    assert_eq!(rt(&KbLinkKind::MarkdownLink), json!("markdown_link"));
+    assert_eq!(rt(&KbAnchorKind::Heading), json!("heading"));
+    assert_eq!(
+        rt(&KbSnapshotReason::RenameRefactor),
+        json!("rename_refactor")
+    );
+    assert_eq!(rt(&KbTrashItemKind::Note), json!("note"));
+    assert_eq!(rt(&KbTreeNodeKind::Folder), json!("folder"));
+    assert_eq!(rt(&KbAssetStrategy::CentralFolder), json!("central_folder"));
+    assert_eq!(
+        rt(&KbImportSourceKind::ObsidianVault),
+        json!("obsidian_vault")
+    );
+
+    let kb_id = KbId("kb_01JXYZ9A8B7C6D5E4F3G2H1J0K".into());
+    let snap_id = KbSnapshotId("snap_01JXYZ9A8B7C6D5E4F3G2H1J0K".into());
+    let trash_id = KbTrashId("tr_01JXYZ9A8B7C6D5E4F3G2H1J0K".into());
+
+    let summary = KbSummary {
+        id: kb_id.clone(),
+        host_id: HostId("local".into()),
+        name: "Engineering KB".into(),
+        root_path: Some("/Users/dev/kb".into()),
+        description: "Specs and ADRs".into(),
+        global_enabled: true,
+        default_agent_policy: KbAgentPolicy::ApprovalWrite,
+        trash_retention_days: 30,
+        has_meta_layer: true,
+        note_count: 10,
+        mounted_projects: vec![KbProjectMount {
+            project_id: ProjectId("proj_1".into()),
+            agent_policy_override: Some(KbAgentPolicy::ReadOnly),
+            mounted_at: "2026-12-07T10:00:00Z".into(),
+        }],
+        created_at: "2026-12-07T10:00:00Z".into(),
+        updated_at: "2026-12-07T12:00:00Z".into(),
+    };
+    let manifest = KbManifest {
+        schema_version: KB_SCHEMA_VERSION,
+        format: "pigcode-kb/v1".into(),
+        name: "Engineering KB".into(),
+        description: "Specs and ADRs".into(),
+        assets: KbAssetConfig {
+            strategy: KbAssetStrategy::CentralFolder,
+            dir: "assets".into(),
+            dedup_by_hash: false,
+        },
+        daily_notes: KbDailyNotesConfig {
+            enabled: true,
+            dir: "daily".into(),
+            filename_pattern: "{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md".into(),
+            template: Some("daily".into()),
+        },
+        inbox: KbInboxConfig {
+            enabled: true,
+            dir: "inbox".into(),
+        },
+        links: KbLinksConfig {
+            auto_update_on_rename: true,
+        },
+        ignore_globs: vec![".git/**".into(), "target/**".into()],
+    };
+    rt(&manifest);
+
+    // 2. Schema, diagnostics, tree, note, conflict
+    let note_type = KbNoteType {
+        schema_version: KB_SCHEMA_VERSION,
+        slug: "adr".into(),
+        name: "ADR".into(),
+        icon: Some("scale".into()),
+        color: Some("amber".into()),
+        default_folder: Some("adr".into()),
+        default_template: Some("adr".into()),
+        fields: vec![KbFieldDef {
+            key: "status".into(),
+            label: "Status".into(),
+            kind: KbFieldKind::Select,
+            required: true,
+            multiple: false,
+            default_value: Some(json!("proposed")),
+            options: vec![KbSelectOption {
+                value: "accepted".into(),
+                label: "Accepted".into(),
+                color: Some("emerald".into()),
+            }],
+            target_types: Vec::new(),
+            description: Some("Decision status".into()),
+        }],
+    };
+    rt(&note_type);
+
+    let diag = KbPropertyDiagnostic {
+        field_key: "status".into(),
+        kind: KbDiagnosticKind::UnknownOption,
+        message: "Unknown option 'draft'".into(),
+        raw_value: Some(json!("draft")),
+        suggested_fix: Some("Use 'proposed'".into()),
+    };
+    let source = KbNoteSource {
+        host_id: Some(HostId("local".into())),
+        project_id: Some(ProjectId("proj_1".into())),
+        thread_id: Some(ThreadId("th_1".into())),
+        run_id: Some(RunId("run_1".into())),
+    };
+    let note_summary = KbNoteSummary {
+        note_key: "nt_01JXYZ9A8B7C6D5E4F3G2H1J0K".into(),
+        note_id: Some("nt_01JXYZ9A8B7C6D5E4F3G2H1J0K".into()),
+        rel_path: "adr/0003.md".into(),
+        folder: "adr".into(),
+        title: "ADR 0003".into(),
+        note_type: Some("adr".into()),
+        aliases: vec!["KB Format".into()],
+        tags: vec!["architecture/kb".into()],
+        revision: 3,
+        byte_size: 512,
+        word_count: 85,
+        backlink_count: 2,
+        outlink_count: 4,
+        has_frontmatter: true,
+        created_at: "2026-12-07T10:00:00Z".into(),
+        updated_at: "2026-12-07T12:00:00Z".into(),
+    };
+    let note_detail = KbNoteDetail {
+        summary: note_summary.clone(),
+        raw_content: "---\nid: nt_01JXYZ9A8B7C6D5E4F3G2H1J0K\n---\n# ADR 0003\n".into(),
+        body: "# ADR 0003\n".into(),
+        content_sha256: "a".repeat(64),
+        properties: BTreeMap::from([("status".into(), json!("accepted"))]),
+        source: Some(source.clone()),
+        diagnostics: vec![diag.clone()],
+        anchors: vec![KbAnchor {
+            kind: KbAnchorKind::Heading,
+            anchor_id: "adr-0003".into(),
+            label: "ADR 0003".into(),
+            level: Some(1),
+            line_no: 4,
+        }],
+    };
+    rt(&note_detail);
+
+    let conflict = KbConflictDetail {
+        kb_id: kb_id.clone(),
+        note_key: note_summary.note_key.clone(),
+        rel_path: note_summary.rel_path.clone(),
+        expected_revision: 2,
+        current_revision: 3,
+        remote_note: note_detail.clone(),
+    };
+    rt(&conflict);
+
+    let tree_node = KbTreeNode {
+        kind: KbTreeNodeKind::Folder,
+        name: "adr".into(),
+        rel_path: "adr".into(),
+        note_key: None,
+        note_id: None,
+        title: None,
+        note_type: None,
+        mime_type: None,
+        byte_size: None,
+        updated_at: None,
+        children: vec![KbTreeNode {
+            kind: KbTreeNodeKind::Note,
+            name: "0003.md".into(),
+            rel_path: "adr/0003.md".into(),
+            note_key: Some(note_summary.note_key.clone()),
+            note_id: note_summary.note_id.clone(),
+            title: Some("ADR 0003".into()),
+            note_type: Some("adr".into()),
+            mime_type: None,
+            byte_size: Some(512),
+            updated_at: Some("2026-12-07T12:00:00Z".into()),
+            children: Vec::new(),
+        }],
+    };
+    rt(&tree_node);
+
+    // 3. Declarative Filter AST & Data Views
+    let filter = KbFilterExpr::And {
+        conditions: vec![
+            KbFilterExpr::Condition {
+                field: "status".into(),
+                cmp: KbFilterOp::Neq,
+                value: Some(json!("deprecated")),
+            },
+            KbFilterExpr::Not {
+                condition: Box::new(KbFilterExpr::Or {
+                    conditions: vec![KbFilterExpr::Condition {
+                        field: "$tags".into(),
+                        cmp: KbFilterOp::IsEmpty,
+                        value: None,
+                    }],
+                }),
+            },
+        ],
+    };
+    let filter_val = rt(&filter);
+    assert_eq!(filter_val["kind"], "and");
+    assert_eq!(filter_val["conditions"][0]["kind"], "condition");
+    assert_eq!(filter_val["conditions"][1]["kind"], "not");
+
+    let view = KbDataView {
+        schema_version: KB_SCHEMA_VERSION,
+        slug: "adr-board".into(),
+        name: "ADR Board".into(),
+        layout: KbViewLayout::Board,
+        source: KbViewSource {
+            note_types: vec!["adr".into()],
+            folder_prefix: None,
+            tags: Vec::new(),
+        },
+        filter: Some(filter.clone()),
+        sort: vec![KbSortRule {
+            field: "$updated_at".into(),
+            dir: KbSortDirection::Desc,
+        }],
+        group_by: Some("status".into()),
+        columns: vec!["$title".into(), "status".into()],
+    };
+    let view_row = KbViewRow {
+        note: note_summary.clone(),
+        values: BTreeMap::from([("$title".into(), json!("ADR 0003"))]),
+        diagnostics: vec![diag.clone()],
+    };
+    let view_result = KbViewQueryResult {
+        view: Some(view.clone()),
+        columns: vec!["$title".into(), "status".into()],
+        total_count: 1,
+        rows: vec![view_row.clone()],
+        groups: vec![KbViewGroup {
+            key: Some("accepted".into()),
+            label: "Accepted".into(),
+            total_count: 1,
+            rows: vec![view_row],
+        }],
+        next_cursor: None,
+    };
+    rt(&view_result);
+
+    // 4. Graph, Links, Search, History, Trash, Templates, Bookmarks, Distill, Import
+    let graph = KbGraphResult {
+        kb_id: kb_id.clone(),
+        center_node_id: Some(note_summary.note_key.clone()),
+        nodes: vec![KbGraphNode {
+            id: note_summary.note_key.clone(),
+            note_key: Some(note_summary.note_key.clone()),
+            rel_path: Some(note_summary.rel_path.clone()),
+            label: "ADR 0003".into(),
+            note_type: Some("adr".into()),
+            folder: Some("adr".into()),
+            tags: vec!["architecture/kb".into()],
+            is_ghost: false,
+            degree: 2,
+            cluster_id: Some("adr".into()),
+        }],
+        edges: vec![KbGraphEdge {
+            source: note_summary.note_key.clone(),
+            target: "ghost:adr-0004".into(),
+            kind: KbLinkKind::Wikilink,
+            weight: 1,
+        }],
+        clusters: vec![KbGraphCluster {
+            id: "adr".into(),
+            label: "ADR".into(),
+            node_count: 1,
+            color: Some("amber".into()),
+        }],
+        truncated: false,
+    };
+    rt(&graph);
+
+    let snapshot = KbSnapshotSummary {
+        id: snap_id.clone(),
+        batch_group_id: Some("bg_1".into()),
+        note_key: note_summary.note_key.clone(),
+        rel_path: note_summary.rel_path.clone(),
+        revision: 2,
+        reason: KbSnapshotReason::RenameRefactor,
+        actor: "user_desktop".into(),
+        byte_size: 480,
+        created_at: "2026-12-07T11:00:00Z".into(),
+    };
+    let trash_item = KbTrashItem {
+        id: trash_id.clone(),
+        item_kind: KbTrashItemKind::Note,
+        original_path: "adr/0003.md".into(),
+        note_id: note_summary.note_id.clone(),
+        title: "ADR 0003".into(),
+        byte_size: 512,
+        deleted_by: "user_mobile".into(),
+        deleted_at: "2026-12-07T12:30:00Z".into(),
+        expires_at: "2027-01-06T12:30:00Z".into(),
+    };
+    let asset = KbAssetSummary {
+        rel_path: "assets/arch.png".into(),
+        mime_type: "image/png".into(),
+        byte_size: KB_ASSET_MAX_CHUNK_BYTES as u64,
+        sha256: "b".repeat(64),
+    };
+    let distill_draft = KbDistillDraft {
+        kb_id: kb_id.clone(),
+        suggested_rel_path: "inbox/distilled.md".into(),
+        title: "Distilled Note".into(),
+        note_type: Some("adr".into()),
+        tags: vec!["kb".into()],
+        properties: BTreeMap::from([("status".into(), json!("proposed"))]),
+        body: "Summary".into(),
+        source: source.clone(),
+        diagnostics: Vec::new(),
+    };
+
+    // 5. Roundtrip every RPC Params & Result type
+    rt(&KbCreateParams {
+        name: "Engineering KB".into(),
+        root_path: Some("/Users/dev/kb".into()),
+        description: Some("Specs".into()),
+        global_enabled: Some(true),
+        default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+        trash_retention_days: Some(30),
+    });
+    rt(&KbCreateResult {
+        kb: summary.clone(),
+    });
+    rt(&KbRegisterParams {
+        root_path: "/Users/dev/repo/docs".into(),
+        name: Some("Repo Docs".into()),
+        description: None,
+        global_enabled: Some(false),
+        default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+        trash_retention_days: None,
+    });
+    rt(&KbRegisterResult {
+        kb: summary.clone(),
+    });
+    rt(&KbUnregisterParams {
+        kb_id: kb_id.clone(),
+        delete_files: false,
+        confirm_name: None,
+    });
+    rt(&KbUnregisterResult {
+        unregistered: true,
+        deleted_files: false,
+    });
+    rt(&KbConfigureParams {
+        kb_id: kb_id.clone(),
+        name: Some("Updated KB".into()),
+        description: None,
+        global_enabled: Some(true),
+        default_agent_policy: Some(KbAgentPolicy::ApprovalWrite),
+        trash_retention_days: Some(60),
+        manifest: Some(manifest),
+    });
+    rt(&KbConfigureResult {
+        kb: summary.clone(),
+    });
+    rt(&KbMountProjectParams {
+        kb_id: kb_id.clone(),
+        project_id: ProjectId("proj_1".into()),
+        agent_policy_override: Some(KbAgentPolicy::AutoWrite),
+    });
+    rt(&KbMountProjectResult {
+        kb: summary.clone(),
+        mount: KbProjectMount {
+            project_id: ProjectId("proj_1".into()),
+            agent_policy_override: Some(KbAgentPolicy::AutoWrite),
+            mounted_at: "2026-12-07T10:00:00Z".into(),
+        },
+    });
+    rt(&KbUnmountProjectParams {
+        kb_id: kb_id.clone(),
+        project_id: ProjectId("proj_1".into()),
+    });
+    rt(&KbUnmountProjectResult {
+        unmounted: true,
+        kb: summary.clone(),
+    });
+    rt(&KbReindexParams {
+        kb_id: kb_id.clone(),
+        full_rebuild: true,
+    });
+    rt(&KbReindexResult {
+        kb_id: kb_id.clone(),
+        indexed_notes: 100,
+        indexed_assets: 12,
+        duration_ms: 18,
+    });
+    rt(&KbImportExternalParams {
+        source_path: "/Users/dev/old-vault".into(),
+        source_kind: KbImportSourceKind::ObsidianVault,
+        target_name: "Migrated KB".into(),
+        target_root_path: Some("/Users/dev/pigcode-kb".into()),
+        global_enabled: Some(false),
+        default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+    });
+    rt(&KbImportExternalResult {
+        report: KbImportReport {
+            kb: summary.clone(),
+            notes_imported: 200,
+            assets_imported: 15,
+            links_rewritten: 40,
+            warnings: vec!["Skipped .obsidian/".into()],
+        },
+    });
+    rt(&KbListParams {
+        project_id: Some(ProjectId("proj_1".into())),
+    });
+    rt(&KbListResult {
+        kbs: vec![summary.clone()],
+    });
+    rt(&KbTreeParams {
+        kb_id: kb_id.clone(),
+        folder_prefix: Some("adr".into()),
+        include_assets: Some(true),
+    });
+    rt(&KbTreeResult {
+        kb_id: kb_id.clone(),
+        root: vec![tree_node],
+        total_notes: 1,
+    });
+    rt(&KbSubscribeParams {
+        kb_id: kb_id.clone(),
+    });
+    rt(&KbSubscribeResult {
+        subscribed: true,
+        kb_id: kb_id.clone(),
+    });
+    rt(&KbUnsubscribeParams {
+        kb_id: kb_id.clone(),
+    });
+    rt(&KbUnsubscribeResult {
+        unsubscribed: true,
+        kb_id: kb_id.clone(),
+    });
+    rt(&KbNoteReadParams {
+        kb_id: kb_id.clone(),
+        rel_path: Some("adr/0003.md".into()),
+        note_key: None,
+        anchor: Some("#adr-0003".into()),
+    });
+    rt(&KbNoteReadResult {
+        note: note_detail.clone(),
+    });
+    rt(&KbNoteCreateParams {
+        kb_id: kb_id.clone(),
+        rel_path: "adr/0005.md".into(),
+        title: Some("ADR 0005".into()),
+        note_type: Some("adr".into()),
+        body: "# ADR 0005\n".into(),
+        properties: Some(BTreeMap::from([("status".into(), json!("proposed"))])),
+        tags: vec!["adr".into()],
+        aliases: vec!["ADR5".into()],
+        source: Some(source.clone()),
+    });
+    rt(&KbNoteCreateResult {
+        note: note_detail.clone(),
+    });
+    rt(&KbNoteUpdateParams {
+        kb_id: kb_id.clone(),
+        rel_path: "adr/0003.md".into(),
+        base_revision: 3,
+        raw_content: None,
+        body: Some("# Updated\n".into()),
+        properties: Some(BTreeMap::from([("status".into(), json!("accepted"))])),
+        note_type: Some("adr".into()),
+        expected_sha256: Some("a".repeat(64)),
+        snapshot_reason: Some(KbSnapshotReason::Manual),
+    });
+    rt(&KbNoteUpdateResult {
+        note: note_detail.clone(),
+        snapshot_id: Some(snap_id.clone()),
+    });
+    rt(&KbNoteRenameParams {
+        kb_id: kb_id.clone(),
+        from_rel_path: "adr/0003.md".into(),
+        to_rel_path: "adr/0003-native-format.md".into(),
+        base_revision: Some(3),
+        update_links: Some(true),
+    });
+    rt(&KbNoteRenameResult {
+        note: note_detail.clone(),
+        updated_backlinks: 5,
+        affected_paths: vec!["README.md".into()],
+        batch_group_id: Some("bg_rename_1".into()),
+    });
+    rt(&KbNoteDeleteParams {
+        kb_id: kb_id.clone(),
+        rel_path: "adr/0003.md".into(),
+        base_revision: Some(3),
+    });
+    rt(&KbNoteDeleteResult {
+        deleted: true,
+        trash_item: trash_item.clone(),
+        snapshot_id: Some(snap_id.clone()),
+    });
+    rt(&KbNoteRestoreParams {
+        kb_id: kb_id.clone(),
+        trash_id: trash_id.clone(),
+        target_rel_path: None,
+    });
+    rt(&KbNoteRestoreResult {
+        restored: true,
+        rel_path: "adr/0003.md".into(),
+        note: Some(note_detail.clone()),
+    });
+    rt(&KbTrashListParams {
+        kb_id: kb_id.clone(),
+    });
+    rt(&KbTrashListResult {
+        kb_id: kb_id.clone(),
+        items: vec![trash_item],
+    });
+    rt(&KbTrashPurgeParams {
+        kb_id: kb_id.clone(),
+        trash_id: Some(trash_id),
+        purge_expired_only: false,
+    });
+    rt(&KbTrashPurgeResult { purged_count: 1 });
+    rt(&KbHistoryListParams {
+        kb_id: kb_id.clone(),
+        note_key: Some(note_summary.note_key.clone()),
+        rel_path: None,
+        batch_group_id: None,
+        limit: Some(20),
+    });
+    rt(&KbHistoryListResult {
+        kb_id: kb_id.clone(),
+        snapshots: vec![snapshot.clone()],
+    });
+    rt(&KbHistoryDiffParams {
+        kb_id: kb_id.clone(),
+        snapshot_id: snap_id.clone(),
+        against_snapshot_id: None,
+    });
+    rt(&KbHistoryDiffResult {
+        snapshot,
+        against_snapshot_id: None,
+        unified_diff: "--- a\n+++ b\n".into(),
+        snapshot_content: "# Old\n".into(),
+    });
+    rt(&KbHistoryRestoreParams {
+        kb_id: kb_id.clone(),
+        snapshot_id: Some(snap_id),
+        batch_group_id: None,
+    });
+    rt(&KbHistoryRestoreResult {
+        restored_count: 1,
+        restored_paths: vec!["adr/0003.md".into()],
+        backup_batch_group_id: Some("bg_backup_1".into()),
+    });
+    rt(&KbSearchParams {
+        kb_id: Some(kb_id.clone()),
+        kb_ids: Vec::new(),
+        query: KbSearchQuery {
+            text: Some("知识库".into()),
+            note_types: vec!["adr".into()],
+            tags: vec!["architecture/kb".into()],
+            folder_prefix: Some("adr".into()),
+            filter: Some(filter),
+            near_note_key: Some(note_summary.note_key.clone()),
+            limit: Some(20),
+            cursor: None,
+        },
+    });
+    rt(&KbSearchResult {
+        hits: vec![KbSearchHit {
+            kb_id: kb_id.clone(),
+            note: note_summary.clone(),
+            score: 12.5,
+            snippet: Some("Pigcode 知识库".into()),
+            matched_fields: vec!["title".into(), "body".into()],
+            matched_anchor: Some("#adr-0003".into()),
+        }],
+        total_count: 1,
+        next_cursor: None,
+    });
+    rt(&KbLinksBacklinksParams {
+        kb_id: kb_id.clone(),
+        note_key: Some(note_summary.note_key.clone()),
+        rel_path: None,
+    });
+    rt(&KbLinksBacklinksResult {
+        kb_id: kb_id.clone(),
+        note_key: note_summary.note_key.clone(),
+        backlinks: vec![KbBacklinkItem {
+            source_note_key: "path:README.md".into(),
+            source_rel_path: "README.md".into(),
+            source_title: "README".into(),
+            raw_target: "adr/0003".into(),
+            subpath: Some("#decision".into()),
+            alias: Some("Format ADR".into()),
+            kind: KbLinkKind::Wikilink,
+            context_snippet: Some("See [[adr/0003#decision|Format ADR]].".into()),
+            line_no: Some(12),
+        }],
+    });
+    rt(&KbLinksOutlinksParams {
+        kb_id: kb_id.clone(),
+        note_key: None,
+        rel_path: Some("adr/0003.md".into()),
+    });
+    rt(&KbLinksOutlinksResult {
+        kb_id: kb_id.clone(),
+        note_key: note_summary.note_key.clone(),
+        outlinks: vec![KbOutlinkItem {
+            raw_target: "adr/0004".into(),
+            normalized_key: "adr/0004".into(),
+            target_note_key: None,
+            target_rel_path: None,
+            target_title: None,
+            subpath: None,
+            alias: None,
+            kind: KbLinkKind::Wikilink,
+            is_ghost: true,
+            byte_start: Some(10),
+            byte_end: Some(22),
+        }],
+    });
+    rt(&KbGraphLocalParams {
+        kb_id: kb_id.clone(),
+        note_key: Some(note_summary.note_key.clone()),
+        rel_path: None,
+        depth: Some(2),
+        include_ghosts: Some(true),
+        max_nodes: Some(100),
+    });
+    rt(&KbGraphGlobalParams {
+        kb_id: kb_id.clone(),
+        include_ghosts: Some(false),
+        note_types: vec!["adr".into()],
+        tags: Vec::new(),
+        folder_prefix: None,
+        max_nodes: Some(500),
+    });
+    rt(&KbTypeListParams {
+        kb_id: kb_id.clone(),
+    });
+    rt(&KbTypeListResult {
+        kb_id: kb_id.clone(),
+        types: vec![note_type.clone()],
+    });
+    rt(&KbTypeUpsertParams {
+        kb_id: kb_id.clone(),
+        note_type: note_type.clone(),
+    });
+    rt(&KbTypeUpsertResult {
+        kb_id: kb_id.clone(),
+        note_type,
+    });
+    rt(&KbTypeDeleteParams {
+        kb_id: kb_id.clone(),
+        slug: "adr".into(),
+    });
+    rt(&KbTypeDeleteResult {
+        deleted: true,
+        slug: "adr".into(),
+    });
+    rt(&KbViewListParams {
+        kb_id: kb_id.clone(),
+    });
+    rt(&KbViewListResult {
+        kb_id: kb_id.clone(),
+        views: vec![view.clone()],
+    });
+    rt(&KbViewQueryParams {
+        kb_id: kb_id.clone(),
+        slug: Some("adr-board".into()),
+        inline_view: None,
+        limit: Some(50),
+        cursor: None,
+    });
+    rt(&KbViewUpsertParams {
+        kb_id: kb_id.clone(),
+        view: view.clone(),
+    });
+    rt(&KbViewUpsertResult {
+        kb_id: kb_id.clone(),
+        view,
+    });
+    rt(&KbViewDeleteParams {
+        kb_id: kb_id.clone(),
+        slug: "adr-board".into(),
+    });
+    rt(&KbViewDeleteResult {
+        deleted: true,
+        slug: "adr-board".into(),
+    });
+    rt(&KbTemplateListParams {
+        kb_id: kb_id.clone(),
+    });
+    rt(&KbTemplateListResult {
+        kb_id: kb_id.clone(),
+        templates: vec![KbTemplateSummary {
+            slug: "daily".into(),
+            name: "Daily Note".into(),
+            rel_path: ".pigcode-kb/templates/daily.md".into(),
+            note_type: None,
+            variables: vec!["date".into(), "title".into()],
+        }],
+    });
+    rt(&KbTemplateApplyParams {
+        kb_id: kb_id.clone(),
+        slug: "daily".into(),
+        target_rel_path: "daily/2026/2026-12-07.md".into(),
+        title: Some("2026-12-07".into()),
+        variables: Some(BTreeMap::from([("project".into(), "pigcode".into())])),
+        create_note: Some(true),
+    });
+    rt(&KbTemplateApplyResult {
+        rel_path: "daily/2026/2026-12-07.md".into(),
+        rendered_content: "# 2026-12-07\n".into(),
+        note: Some(note_detail.clone()),
+    });
+    rt(&KbDailyOpenParams {
+        kb_id: kb_id.clone(),
+        date: Some("2026-12-07".into()),
+        create_if_missing: Some(true),
+    });
+    rt(&KbDailyOpenResult {
+        created: true,
+        note: note_detail.clone(),
+    });
+    rt(&KbBookmarksListParams {
+        kb_id: kb_id.clone(),
+    });
+    let bm = KbBookmarkItem {
+        target: "adr/0003.md".into(),
+        kind: "note".into(),
+        title: Some("ADR 0003".into()),
+        group: Some("Architecture".into()),
+    };
+    rt(&KbBookmarksListResult {
+        kb_id: kb_id.clone(),
+        items: vec![bm.clone()],
+    });
+    rt(&KbBookmarksSetParams {
+        kb_id: kb_id.clone(),
+        items: vec![bm.clone()],
+    });
+    rt(&KbBookmarksSetResult {
+        kb_id: kb_id.clone(),
+        items: vec![bm],
+    });
+    rt(&KbDistillPreviewParams {
+        kb_id: kb_id.clone(),
+        thread_id: ThreadId("th_1".into()),
+        run_id: Some(RunId("run_1".into())),
+        note_type: Some("adr".into()),
+        template_slug: Some("adr".into()),
+        title: Some("Distilled".into()),
+        instructions: None,
+    });
+    rt(&KbDistillPreviewResult {
+        draft: distill_draft,
+    });
+    rt(&KbDistillCommitParams {
+        kb_id: kb_id.clone(),
+        rel_path: "inbox/distilled.md".into(),
+        title: "Distilled".into(),
+        note_type: Some("adr".into()),
+        tags: vec!["kb".into()],
+        properties: Some(BTreeMap::from([("status".into(), json!("proposed"))])),
+        body: "Summary".into(),
+        source,
+    });
+    rt(&KbDistillCommitResult { note: note_detail });
+
+    // Notification payloads & HostEvent variants
+    rt(&KbChangedParams {
+        kb_id: kb_id.clone(),
+        kind: KbChangeKind::ReindexProgress,
+        kb: Some(summary),
+        indexed_notes: Some(50),
+        total_notes: Some(100),
+    });
+    rt(&KbNoteChangedParams {
+        kb_id: kb_id.clone(),
+        note_key: note_summary.note_key.clone(),
+        rel_path: "adr/0003.md".into(),
+        previous_rel_path: Some("adr/old.md".into()),
+        revision: 4,
+        kind: KbNoteChangeKind::Renamed,
+        actor: "user_desktop".into(),
+        batch_group_id: Some("bg_1".into()),
+    });
+    rt(&KbSchemaChangedParams {
+        kb_id: kb_id.clone(),
+        kind: KbSchemaChangeKind::DataView,
+        slug: Some("adr-board".into()),
+        removed: false,
+    });
+
+    // 6. Asset chunking fits comfortably within a SINGLE 64 KiB Noise frame (MAX_NOISE_PLAINTEXT_BYTES = 65,519)
+    assert_eq!(KB_ASSET_MAX_CHUNK_BYTES, 32 * 1024);
+    let max_chunk_b64 =
+        base64::engine::general_purpose::STANDARD.encode(vec![0xABu8; KB_ASSET_MAX_CHUNK_BYTES]);
+    let upload_chunk = KbAssetUploadChunkParams {
+        kb_id: kb_id.clone(),
+        upload_id: "upl_01".into(),
+        file_name: "architecture-diagram.png".into(),
+        mime_type: "image/png".into(),
+        total_bytes: KB_ASSET_MAX_CHUNK_BYTES as u64,
+        offset: 0,
+        data_base64: max_chunk_b64.clone(),
+        sha256: "b".repeat(64),
+        is_final: true,
+    };
+    rt(&upload_chunk);
+    let upload_req = RpcRequest::new(
+        "req-kb-chunk-1",
+        pigcode_protocol::methods::shared::KB_ASSET_UPLOAD_CHUNK,
+        Some(serde_json::to_value(&upload_chunk).expect("val")),
+    );
+    let upload_wire = serde_json::to_vec(&upload_req).expect("serialize upload req");
+    assert!(
+        upload_wire.len() < MAX_NOISE_PLAINTEXT_BYTES,
+        "max 32 KiB upload chunk RPC envelope ({} bytes) must fit inside a single Noise plaintext frame ({MAX_NOISE_PLAINTEXT_BYTES} bytes)",
+        upload_wire.len()
+    );
+
+    rt(&KbAssetUploadChunkResult {
+        upload_id: "upl_01".into(),
+        bytes_received: KB_ASSET_MAX_CHUNK_BYTES as u64,
+        completed: true,
+        asset: Some(asset.clone()),
+    });
+    rt(&KbAssetReadChunkParams {
+        kb_id,
+        rel_path: "assets/arch.png".into(),
+        offset: 0,
+        max_bytes: Some(KB_ASSET_MAX_CHUNK_BYTES as u32),
+        if_none_match_sha256: Some("b".repeat(64)),
+    });
+    let read_chunk_res = KbAssetReadChunkResult {
+        asset,
+        offset: 0,
+        chunk_bytes: KB_ASSET_MAX_CHUNK_BYTES as u32,
+        data_base64: max_chunk_b64,
+        has_more: false,
+        next_offset: None,
+        not_modified: false,
+    };
+    rt(&read_chunk_res);
+    let read_rpc = RpcSuccess::from_typed("req-kb-chunk-2", &read_chunk_res).expect("rpc");
+    let read_wire = serde_json::to_vec(&read_rpc).expect("serialize read resp");
+    assert!(
+        read_wire.len() < MAX_NOISE_PLAINTEXT_BYTES,
+        "max 32 KiB read chunk RPC envelope ({} bytes) must fit inside a single Noise plaintext frame ({MAX_NOISE_PLAINTEXT_BYTES} bytes)",
+        read_wire.len()
+    );
 }

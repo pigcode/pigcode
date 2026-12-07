@@ -16,6 +16,7 @@ pub mod db;
 pub mod delegation;
 pub mod events;
 pub mod items;
+pub mod kb;
 pub mod model_limits;
 pub mod projects;
 pub mod receipts;
@@ -80,6 +81,11 @@ pub use events::{
 };
 pub use items::{
     ItemAttribution, ThreadItem, ThreadItemKind, plan_item_id, subagent_item_id, tool_item_id,
+};
+pub use kb::{
+    DEFAULT_KB_TRASH_RETENTION_DAYS, KB_ADDITIVE_SCHEMA_HOOK, KB_TABLES_SQL, KbProjectMountRecord,
+    KbRecord, KnowledgeBasePatch, MAX_KB_TRASH_RETENTION_DAYS, NewKnowledgeBase,
+    StoredKbAgentPolicy, VisibleKbRecord, ensure_kb_tables, generate_kb_id,
 };
 pub use model_limits::{
     LocalContextCatalogRoots, LocalModelContextCatalog, resolve_catalog_model_context_window,

@@ -78,6 +78,40 @@ use crate::domain::{
     UsageTimeBucket, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
+use crate::kb::{
+    KB_ASSET_MAX_CHUNK_BYTES, KB_DEFAULT_SEARCH_LIMIT, KB_DEFAULT_TRASH_RETENTION_DAYS,
+    KB_DEFAULT_VIEW_PAGE_SIZE, KB_SCHEMA_VERSION, KbAgentPolicy, KbAnchor, KbAnchorKind,
+    KbAssetConfig, KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetStrategy, KbAssetSummary,
+    KbAssetUploadChunkParams, KbAssetUploadChunkResult, KbBacklinkItem, KbBookmarkItem,
+    KbBookmarksListParams, KbBookmarksListResult, KbBookmarksSetParams, KbBookmarksSetResult,
+    KbChangeKind, KbChangedParams, KbConfigureParams, KbConfigureResult, KbConflictDetail,
+    KbCreateParams, KbCreateResult, KbDailyNotesConfig, KbDailyOpenParams, KbDailyOpenResult,
+    KbDataView, KbDiagnosticKind, KbDistillCommitParams, KbDistillCommitResult, KbDistillDraft,
+    KbDistillPreviewParams, KbDistillPreviewResult, KbFieldDef, KbFieldKind, KbFilterExpr,
+    KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
+    KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult, KbHistoryListParams,
+    KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult, KbId,
+    KbImportExternalParams, KbImportExternalResult, KbImportReport, KbImportSourceKind,
+    KbInboxConfig, KbLinkKind, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksConfig,
+    KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult, KbManifest,
+    KbMountProjectParams, KbMountProjectResult, KbNoteChangeKind, KbNoteChangedParams,
+    KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail,
+    KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
+    KbNoteRestoreParams, KbNoteRestoreResult, KbNoteSource, KbNoteSummary, KbNoteType,
+    KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem, KbProjectMount, KbPropertyDiagnostic,
+    KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSchemaChangeKind,
+    KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchQuery, KbSearchResult,
+    KbSelectOption, KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbSortDirection, KbSortRule,
+    KbSubscribeParams, KbSubscribeResult, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
+    KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashId, KbTrashItem,
+    KbTrashItemKind, KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult,
+    KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult,
+    KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
+    KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
+    KbUnsubscribeParams, KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup,
+    KbViewLayout, KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult,
+    KbViewRow, KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
+};
 use crate::methods::AcpRegistryPrepareParams;
 use crate::methods::AcpRegistryPrepareResult;
 use crate::methods::AgentCreateParams;
@@ -695,6 +729,153 @@ struct ProtocolV1Schema {
     bot_channel_retry_result: BotChannelRetryResult,
     bot_topic_new_params: BotTopicNewParams,
     bot_topic_new_result: BotTopicNewResult,
+    // --- kb.rs ---
+    kb_id: KbId,
+    kb_snapshot_id: KbSnapshotId,
+    kb_trash_id: KbTrashId,
+    kb_agent_policy: KbAgentPolicy,
+    kb_change_kind: KbChangeKind,
+    kb_note_change_kind: KbNoteChangeKind,
+    kb_schema_change_kind: KbSchemaChangeKind,
+    kb_field_kind: KbFieldKind,
+    kb_diagnostic_kind: KbDiagnosticKind,
+    kb_view_layout: KbViewLayout,
+    kb_filter_op: KbFilterOp,
+    kb_sort_direction: KbSortDirection,
+    kb_link_kind: KbLinkKind,
+    kb_anchor_kind: KbAnchorKind,
+    kb_snapshot_reason: KbSnapshotReason,
+    kb_trash_item_kind: KbTrashItemKind,
+    kb_tree_node_kind: KbTreeNodeKind,
+    kb_asset_strategy: KbAssetStrategy,
+    kb_import_source_kind: KbImportSourceKind,
+    kb_project_mount: KbProjectMount,
+    kb_summary: KbSummary,
+    kb_asset_config: KbAssetConfig,
+    kb_daily_notes_config: KbDailyNotesConfig,
+    kb_inbox_config: KbInboxConfig,
+    kb_links_config: KbLinksConfig,
+    kb_manifest: KbManifest,
+    kb_select_option: KbSelectOption,
+    kb_field_def: KbFieldDef,
+    kb_note_type: KbNoteType,
+    kb_property_diagnostic: KbPropertyDiagnostic,
+    kb_note_source: KbNoteSource,
+    kb_anchor: KbAnchor,
+    kb_tree_node: KbTreeNode,
+    kb_note_summary: KbNoteSummary,
+    kb_note_detail: KbNoteDetail,
+    kb_conflict_detail: KbConflictDetail,
+    kb_view_source: KbViewSource,
+    kb_filter_expr: KbFilterExpr,
+    kb_sort_rule: KbSortRule,
+    kb_data_view: KbDataView,
+    kb_view_row: KbViewRow,
+    kb_view_group: KbViewGroup,
+    kb_view_query_result: KbViewQueryResult,
+    kb_backlink_item: KbBacklinkItem,
+    kb_outlink_item: KbOutlinkItem,
+    kb_graph_node: KbGraphNode,
+    kb_graph_edge: KbGraphEdge,
+    kb_graph_cluster: KbGraphCluster,
+    kb_graph_result: KbGraphResult,
+    kb_search_query: KbSearchQuery,
+    kb_search_hit: KbSearchHit,
+    kb_snapshot_summary: KbSnapshotSummary,
+    kb_trash_item: KbTrashItem,
+    kb_template_summary: KbTemplateSummary,
+    kb_bookmark_item: KbBookmarkItem,
+    kb_asset_summary: KbAssetSummary,
+    kb_distill_draft: KbDistillDraft,
+    kb_import_report: KbImportReport,
+    kb_create_params: KbCreateParams,
+    kb_create_result: KbCreateResult,
+    kb_register_params: KbRegisterParams,
+    kb_register_result: KbRegisterResult,
+    kb_unregister_params: KbUnregisterParams,
+    kb_unregister_result: KbUnregisterResult,
+    kb_configure_params: KbConfigureParams,
+    kb_configure_result: KbConfigureResult,
+    kb_mount_project_params: KbMountProjectParams,
+    kb_mount_project_result: KbMountProjectResult,
+    kb_unmount_project_params: KbUnmountProjectParams,
+    kb_unmount_project_result: KbUnmountProjectResult,
+    kb_reindex_params: KbReindexParams,
+    kb_reindex_result: KbReindexResult,
+    kb_import_external_params: KbImportExternalParams,
+    kb_import_external_result: KbImportExternalResult,
+    kb_list_params: KbListParams,
+    kb_list_result: KbListResult,
+    kb_tree_params: KbTreeParams,
+    kb_tree_result: KbTreeResult,
+    kb_subscribe_params: KbSubscribeParams,
+    kb_subscribe_result: KbSubscribeResult,
+    kb_unsubscribe_params: KbUnsubscribeParams,
+    kb_unsubscribe_result: KbUnsubscribeResult,
+    kb_note_read_params: KbNoteReadParams,
+    kb_note_read_result: KbNoteReadResult,
+    kb_note_create_params: KbNoteCreateParams,
+    kb_note_create_result: KbNoteCreateResult,
+    kb_note_update_params: KbNoteUpdateParams,
+    kb_note_update_result: KbNoteUpdateResult,
+    kb_note_rename_params: KbNoteRenameParams,
+    kb_note_rename_result: KbNoteRenameResult,
+    kb_note_delete_params: KbNoteDeleteParams,
+    kb_note_delete_result: KbNoteDeleteResult,
+    kb_note_restore_params: KbNoteRestoreParams,
+    kb_note_restore_result: KbNoteRestoreResult,
+    kb_trash_list_params: KbTrashListParams,
+    kb_trash_list_result: KbTrashListResult,
+    kb_trash_purge_params: KbTrashPurgeParams,
+    kb_trash_purge_result: KbTrashPurgeResult,
+    kb_history_list_params: KbHistoryListParams,
+    kb_history_list_result: KbHistoryListResult,
+    kb_history_diff_params: KbHistoryDiffParams,
+    kb_history_diff_result: KbHistoryDiffResult,
+    kb_history_restore_params: KbHistoryRestoreParams,
+    kb_history_restore_result: KbHistoryRestoreResult,
+    kb_search_params: KbSearchParams,
+    kb_search_result: KbSearchResult,
+    kb_links_backlinks_params: KbLinksBacklinksParams,
+    kb_links_backlinks_result: KbLinksBacklinksResult,
+    kb_links_outlinks_params: KbLinksOutlinksParams,
+    kb_links_outlinks_result: KbLinksOutlinksResult,
+    kb_graph_local_params: KbGraphLocalParams,
+    kb_graph_global_params: KbGraphGlobalParams,
+    kb_type_list_params: KbTypeListParams,
+    kb_type_list_result: KbTypeListResult,
+    kb_type_upsert_params: KbTypeUpsertParams,
+    kb_type_upsert_result: KbTypeUpsertResult,
+    kb_type_delete_params: KbTypeDeleteParams,
+    kb_type_delete_result: KbTypeDeleteResult,
+    kb_view_list_params: KbViewListParams,
+    kb_view_list_result: KbViewListResult,
+    kb_view_query_params: KbViewQueryParams,
+    kb_view_upsert_params: KbViewUpsertParams,
+    kb_view_upsert_result: KbViewUpsertResult,
+    kb_view_delete_params: KbViewDeleteParams,
+    kb_view_delete_result: KbViewDeleteResult,
+    kb_template_list_params: KbTemplateListParams,
+    kb_template_list_result: KbTemplateListResult,
+    kb_template_apply_params: KbTemplateApplyParams,
+    kb_template_apply_result: KbTemplateApplyResult,
+    kb_daily_open_params: KbDailyOpenParams,
+    kb_daily_open_result: KbDailyOpenResult,
+    kb_bookmarks_list_params: KbBookmarksListParams,
+    kb_bookmarks_list_result: KbBookmarksListResult,
+    kb_bookmarks_set_params: KbBookmarksSetParams,
+    kb_bookmarks_set_result: KbBookmarksSetResult,
+    kb_asset_upload_chunk_params: KbAssetUploadChunkParams,
+    kb_asset_upload_chunk_result: KbAssetUploadChunkResult,
+    kb_asset_read_chunk_params: KbAssetReadChunkParams,
+    kb_asset_read_chunk_result: KbAssetReadChunkResult,
+    kb_distill_preview_params: KbDistillPreviewParams,
+    kb_distill_preview_result: KbDistillPreviewResult,
+    kb_distill_commit_params: KbDistillCommitParams,
+    kb_distill_commit_result: KbDistillCommitResult,
+    kb_changed_params: KbChangedParams,
+    kb_note_changed_params: KbNoteChangedParams,
+    kb_schema_changed_params: KbSchemaChangedParams,
 }
 
 /// Builds the canonicalized Draft 2020-12 JSON Schema for all Pigcode v1 protocol types.
@@ -937,16 +1118,18 @@ enum DartModule {
     Relay,
     Pairing,
     Admin,
+    Kb,
 }
 
 impl DartModule {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Rpc,
         Self::Domain,
         Self::Methods,
         Self::Relay,
         Self::Pairing,
         Self::Admin,
+        Self::Kb,
     ];
 
     const fn file_name(self) -> &'static str {
@@ -957,6 +1140,7 @@ impl DartModule {
             Self::Relay => "relay.dart",
             Self::Pairing => "pairing.dart",
             Self::Admin => "admin.dart",
+            Self::Kb => "kb.dart",
         }
     }
 
@@ -968,6 +1152,9 @@ impl DartModule {
             Self::Relay => "Relay v1 control frames, healthz payload, and APNs extension slots.",
             Self::Pairing => "Pairing payloads and five-stage handshake control frames.",
             Self::Admin => "Local host.lock record and host.sock NDJSON control contracts.",
+            Self::Kb => {
+                "Pigcode Knowledge Base domain DTOs, filters, graph, and kb.* RPC payloads."
+            }
         }
     }
 }
@@ -1416,6 +1603,153 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
 
         "HostLockRecord" | "AdminErrorCode" | "AdminError" | "AdminRequest" | "AdminResponse"
         | "HostStopParams" | "HostStopResult" => DartModule::Admin,
+
+        "KbId"
+        | "KbSnapshotId"
+        | "KbTrashId"
+        | "KbAgentPolicy"
+        | "KbChangeKind"
+        | "KbNoteChangeKind"
+        | "KbSchemaChangeKind"
+        | "KbFieldKind"
+        | "KbDiagnosticKind"
+        | "KbViewLayout"
+        | "KbFilterOp"
+        | "KbSortDirection"
+        | "KbLinkKind"
+        | "KbAnchorKind"
+        | "KbSnapshotReason"
+        | "KbTrashItemKind"
+        | "KbTreeNodeKind"
+        | "KbAssetStrategy"
+        | "KbImportSourceKind"
+        | "KbProjectMount"
+        | "KbSummary"
+        | "KbAssetConfig"
+        | "KbDailyNotesConfig"
+        | "KbInboxConfig"
+        | "KbLinksConfig"
+        | "KbManifest"
+        | "KbSelectOption"
+        | "KbFieldDef"
+        | "KbNoteType"
+        | "KbPropertyDiagnostic"
+        | "KbNoteSource"
+        | "KbAnchor"
+        | "KbTreeNode"
+        | "KbNoteSummary"
+        | "KbNoteDetail"
+        | "KbConflictDetail"
+        | "KbViewSource"
+        | "KbFilterExpr"
+        | "KbSortRule"
+        | "KbDataView"
+        | "KbViewRow"
+        | "KbViewGroup"
+        | "KbViewQueryResult"
+        | "KbBacklinkItem"
+        | "KbOutlinkItem"
+        | "KbGraphNode"
+        | "KbGraphEdge"
+        | "KbGraphCluster"
+        | "KbGraphResult"
+        | "KbSearchQuery"
+        | "KbSearchHit"
+        | "KbSnapshotSummary"
+        | "KbTrashItem"
+        | "KbTemplateSummary"
+        | "KbBookmarkItem"
+        | "KbAssetSummary"
+        | "KbDistillDraft"
+        | "KbImportReport"
+        | "KbCreateParams"
+        | "KbCreateResult"
+        | "KbRegisterParams"
+        | "KbRegisterResult"
+        | "KbUnregisterParams"
+        | "KbUnregisterResult"
+        | "KbConfigureParams"
+        | "KbConfigureResult"
+        | "KbMountProjectParams"
+        | "KbMountProjectResult"
+        | "KbUnmountProjectParams"
+        | "KbUnmountProjectResult"
+        | "KbReindexParams"
+        | "KbReindexResult"
+        | "KbImportExternalParams"
+        | "KbImportExternalResult"
+        | "KbListParams"
+        | "KbListResult"
+        | "KbTreeParams"
+        | "KbTreeResult"
+        | "KbSubscribeParams"
+        | "KbSubscribeResult"
+        | "KbUnsubscribeParams"
+        | "KbUnsubscribeResult"
+        | "KbNoteReadParams"
+        | "KbNoteReadResult"
+        | "KbNoteCreateParams"
+        | "KbNoteCreateResult"
+        | "KbNoteUpdateParams"
+        | "KbNoteUpdateResult"
+        | "KbNoteRenameParams"
+        | "KbNoteRenameResult"
+        | "KbNoteDeleteParams"
+        | "KbNoteDeleteResult"
+        | "KbNoteRestoreParams"
+        | "KbNoteRestoreResult"
+        | "KbTrashListParams"
+        | "KbTrashListResult"
+        | "KbTrashPurgeParams"
+        | "KbTrashPurgeResult"
+        | "KbHistoryListParams"
+        | "KbHistoryListResult"
+        | "KbHistoryDiffParams"
+        | "KbHistoryDiffResult"
+        | "KbHistoryRestoreParams"
+        | "KbHistoryRestoreResult"
+        | "KbSearchParams"
+        | "KbSearchResult"
+        | "KbLinksBacklinksParams"
+        | "KbLinksBacklinksResult"
+        | "KbLinksOutlinksParams"
+        | "KbLinksOutlinksResult"
+        | "KbGraphLocalParams"
+        | "KbGraphGlobalParams"
+        | "KbTypeListParams"
+        | "KbTypeListResult"
+        | "KbTypeUpsertParams"
+        | "KbTypeUpsertResult"
+        | "KbTypeDeleteParams"
+        | "KbTypeDeleteResult"
+        | "KbViewListParams"
+        | "KbViewListResult"
+        | "KbViewQueryParams"
+        | "KbViewUpsertParams"
+        | "KbViewUpsertResult"
+        | "KbViewDeleteParams"
+        | "KbViewDeleteResult"
+        | "KbTemplateListParams"
+        | "KbTemplateListResult"
+        | "KbTemplateApplyParams"
+        | "KbTemplateApplyResult"
+        | "KbDailyOpenParams"
+        | "KbDailyOpenResult"
+        | "KbBookmarksListParams"
+        | "KbBookmarksListResult"
+        | "KbBookmarksSetParams"
+        | "KbBookmarksSetResult"
+        | "KbAssetUploadChunkParams"
+        | "KbAssetUploadChunkResult"
+        | "KbAssetReadChunkParams"
+        | "KbAssetReadChunkResult"
+        | "KbDistillPreviewParams"
+        | "KbDistillPreviewResult"
+        | "KbDistillCommitParams"
+        | "KbDistillCommitResult"
+        | "KbChangedParams"
+        | "KbNoteChangedParams"
+        | "KbSchemaChangedParams" => DartModule::Kb,
 
         other => {
             return Err(SchemaExportError::UnmappedDefinition {
@@ -2139,6 +2473,7 @@ fn render_dart_barrel() -> String {
     out.push_str("export 'src/admin.dart';\n");
     out.push_str("export 'src/constants.dart';\n");
     out.push_str("export 'src/domain.dart';\n");
+    out.push_str("export 'src/kb.dart';\n");
     out.push_str("export 'src/methods.dart';\n");
     out.push_str("export 'src/pairing.dart';\n");
     out.push_str("export 'src/relay.dart';\n");
@@ -2770,6 +3105,42 @@ fn render_dart_constants() -> String {
         ("botChannelSend", shared::BOT_CHANNEL_SEND),
         ("botTopicNew", shared::BOT_TOPIC_NEW),
         ("botChannelRetry", shared::BOT_CHANNEL_RETRY),
+        ("kbList", shared::KB_LIST),
+        ("kbTree", shared::KB_TREE),
+        ("kbSubscribe", shared::KB_SUBSCRIBE),
+        ("kbUnsubscribe", shared::KB_UNSUBSCRIBE),
+        ("kbNoteRead", shared::KB_NOTE_READ),
+        ("kbNoteCreate", shared::KB_NOTE_CREATE),
+        ("kbNoteUpdate", shared::KB_NOTE_UPDATE),
+        ("kbNoteRename", shared::KB_NOTE_RENAME),
+        ("kbNoteDelete", shared::KB_NOTE_DELETE),
+        ("kbNoteRestore", shared::KB_NOTE_RESTORE),
+        ("kbTrashList", shared::KB_TRASH_LIST),
+        ("kbTrashPurge", shared::KB_TRASH_PURGE),
+        ("kbHistoryList", shared::KB_HISTORY_LIST),
+        ("kbHistoryDiff", shared::KB_HISTORY_DIFF),
+        ("kbHistoryRestore", shared::KB_HISTORY_RESTORE),
+        ("kbSearch", shared::KB_SEARCH),
+        ("kbLinksBacklinks", shared::KB_LINKS_BACKLINKS),
+        ("kbLinksOutlinks", shared::KB_LINKS_OUTLINKS),
+        ("kbGraphLocal", shared::KB_GRAPH_LOCAL),
+        ("kbGraphGlobal", shared::KB_GRAPH_GLOBAL),
+        ("kbTypeList", shared::KB_TYPE_LIST),
+        ("kbTypeUpsert", shared::KB_TYPE_UPSERT),
+        ("kbTypeDelete", shared::KB_TYPE_DELETE),
+        ("kbViewList", shared::KB_VIEW_LIST),
+        ("kbViewQuery", shared::KB_VIEW_QUERY),
+        ("kbViewUpsert", shared::KB_VIEW_UPSERT),
+        ("kbViewDelete", shared::KB_VIEW_DELETE),
+        ("kbTemplateList", shared::KB_TEMPLATE_LIST),
+        ("kbTemplateApply", shared::KB_TEMPLATE_APPLY),
+        ("kbDailyOpen", shared::KB_DAILY_OPEN),
+        ("kbBookmarksList", shared::KB_BOOKMARKS_LIST),
+        ("kbBookmarksSet", shared::KB_BOOKMARKS_SET),
+        ("kbAssetUploadChunk", shared::KB_ASSET_UPLOAD_CHUNK),
+        ("kbAssetReadChunk", shared::KB_ASSET_READ_CHUNK),
+        ("kbDistillPreview", shared::KB_DISTILL_PREVIEW),
+        ("kbDistillCommit", shared::KB_DISTILL_COMMIT),
     ];
     writeln!(
         out,
@@ -2835,6 +3206,9 @@ fn render_dart_constants() -> String {
             "botChannelDispatchChanged",
             notifications::BOT_CHANNEL_DISPATCH_CHANGED,
         ),
+        ("kbChanged", notifications::KB_CHANGED),
+        ("kbNoteChanged", notifications::KB_NOTE_CHANGED),
+        ("kbSchemaChanged", notifications::KB_SCHEMA_CHANGED),
     ];
     writeln!(
         out,
@@ -2930,6 +3304,14 @@ fn render_dart_constants() -> String {
         ("botChannelCreate", desktop_only::BOT_CHANNEL_CREATE),
         ("botChannelUpdate", desktop_only::BOT_CHANNEL_UPDATE),
         ("botChannelDelete", desktop_only::BOT_CHANNEL_DELETE),
+        ("kbCreate", desktop_only::KB_CREATE),
+        ("kbRegister", desktop_only::KB_REGISTER),
+        ("kbUnregister", desktop_only::KB_UNREGISTER),
+        ("kbConfigure", desktop_only::KB_CONFIGURE),
+        ("kbMountProject", desktop_only::KB_MOUNT_PROJECT),
+        ("kbUnmountProject", desktop_only::KB_UNMOUNT_PROJECT),
+        ("kbReindex", desktop_only::KB_REINDEX),
+        ("kbImportExternal", desktop_only::KB_IMPORT_EXTERNAL),
     ];
     writeln!(
         out,
@@ -3046,6 +3428,39 @@ fn render_dart_constants() -> String {
         )
         .unwrap();
     }
+    writeln!(out, "}}\n").unwrap();
+
+    writeln!(
+        out,
+        "/// Knowledge Base chunking, schema version, and pagination constants."
+    )
+    .unwrap();
+    writeln!(out, "abstract final class KbConstants {{").unwrap();
+    writeln!(
+        out,
+        "  static const int schemaVersion = {KB_SCHEMA_VERSION};"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  static const int assetMaxChunkBytes = {KB_ASSET_MAX_CHUNK_BYTES};"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  static const int defaultTrashRetentionDays = {KB_DEFAULT_TRASH_RETENTION_DAYS};"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  static const int defaultSearchLimit = {KB_DEFAULT_SEARCH_LIMIT};"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  static const int defaultViewPageSize = {KB_DEFAULT_VIEW_PAGE_SIZE};"
+    )
+    .unwrap();
     writeln!(out, "}}").unwrap();
 
     out

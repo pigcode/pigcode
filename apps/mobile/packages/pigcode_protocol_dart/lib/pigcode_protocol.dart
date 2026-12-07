@@ -6,6 +6,7 @@
 export 'src/admin.dart';
 export 'src/constants.dart';
 export 'src/domain.dart';
+export 'src/kb.dart';
 export 'src/methods.dart';
 export 'src/pairing.dart';
 export 'src/relay.dart';

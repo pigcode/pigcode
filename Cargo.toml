@@ -49,6 +49,7 @@ hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "client"] }
 if-addrs = "0.15"
 memchr = "2"
+notify = "8"
 portable-pty = "0.9"
 qrcode = { version = "0.15", default-features = false }
 rand = "0.8"

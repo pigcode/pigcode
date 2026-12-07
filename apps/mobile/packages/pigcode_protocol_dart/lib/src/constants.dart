@@ -118,6 +118,42 @@ abstract final class RpcMethods {
   static const String botChannelSend = 'bot.channel.send';
   static const String botTopicNew = 'bot.topic.new';
   static const String botChannelRetry = 'bot.channel.retry';
+  static const String kbList = 'kb.list';
+  static const String kbTree = 'kb.tree';
+  static const String kbSubscribe = 'kb.subscribe';
+  static const String kbUnsubscribe = 'kb.unsubscribe';
+  static const String kbNoteRead = 'kb.note.read';
+  static const String kbNoteCreate = 'kb.note.create';
+  static const String kbNoteUpdate = 'kb.note.update';
+  static const String kbNoteRename = 'kb.note.rename';
+  static const String kbNoteDelete = 'kb.note.delete';
+  static const String kbNoteRestore = 'kb.note.restore';
+  static const String kbTrashList = 'kb.trash.list';
+  static const String kbTrashPurge = 'kb.trash.purge';
+  static const String kbHistoryList = 'kb.history.list';
+  static const String kbHistoryDiff = 'kb.history.diff';
+  static const String kbHistoryRestore = 'kb.history.restore';
+  static const String kbSearch = 'kb.search';
+  static const String kbLinksBacklinks = 'kb.links.backlinks';
+  static const String kbLinksOutlinks = 'kb.links.outlinks';
+  static const String kbGraphLocal = 'kb.graph.local';
+  static const String kbGraphGlobal = 'kb.graph.global';
+  static const String kbTypeList = 'kb.type.list';
+  static const String kbTypeUpsert = 'kb.type.upsert';
+  static const String kbTypeDelete = 'kb.type.delete';
+  static const String kbViewList = 'kb.view.list';
+  static const String kbViewQuery = 'kb.view.query';
+  static const String kbViewUpsert = 'kb.view.upsert';
+  static const String kbViewDelete = 'kb.view.delete';
+  static const String kbTemplateList = 'kb.template.list';
+  static const String kbTemplateApply = 'kb.template.apply';
+  static const String kbDailyOpen = 'kb.daily.open';
+  static const String kbBookmarksList = 'kb.bookmarks.list';
+  static const String kbBookmarksSet = 'kb.bookmarks.set';
+  static const String kbAssetUploadChunk = 'kb.asset.uploadChunk';
+  static const String kbAssetReadChunk = 'kb.asset.readChunk';
+  static const String kbDistillPreview = 'kb.distill.preview';
+  static const String kbDistillCommit = 'kb.distill.commit';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -174,6 +210,42 @@ abstract final class RpcMethods {
     'bot.channel.send',
     'bot.topic.new',
     'bot.channel.retry',
+    'kb.list',
+    'kb.tree',
+    'kb.subscribe',
+    'kb.unsubscribe',
+    'kb.note.read',
+    'kb.note.create',
+    'kb.note.update',
+    'kb.note.rename',
+    'kb.note.delete',
+    'kb.note.restore',
+    'kb.trash.list',
+    'kb.trash.purge',
+    'kb.history.list',
+    'kb.history.diff',
+    'kb.history.restore',
+    'kb.search',
+    'kb.links.backlinks',
+    'kb.links.outlinks',
+    'kb.graph.local',
+    'kb.graph.global',
+    'kb.type.list',
+    'kb.type.upsert',
+    'kb.type.delete',
+    'kb.view.list',
+    'kb.view.query',
+    'kb.view.upsert',
+    'kb.view.delete',
+    'kb.template.list',
+    'kb.template.apply',
+    'kb.daily.open',
+    'kb.bookmarks.list',
+    'kb.bookmarks.set',
+    'kb.asset.uploadChunk',
+    'kb.asset.readChunk',
+    'kb.distill.preview',
+    'kb.distill.commit',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.
@@ -189,6 +261,7 @@ abstract final class RpcMethods {
     'browser',
     'computer-use',
     'bots',
+    'kb',
   ];
 }
 
@@ -216,6 +289,9 @@ abstract final class RpcNotifications {
   static const String botChannelChanged = 'bot.channel.changed';
   static const String botChannelMessageAppended = 'bot.channel.messageAppended';
   static const String botChannelDispatchChanged = 'bot.channel.dispatchChanged';
+  static const String kbChanged = 'kb.changed';
+  static const String kbNoteChanged = 'kb.noteChanged';
+  static const String kbSchemaChanged = 'kb.schemaChanged';
 }
 
 /// Desktop-only full-control JSON-RPC 2.0 methods (rejected with `FORBIDDEN` for Mobile).
@@ -290,6 +366,14 @@ abstract final class DesktopOnlyRpcMethods {
   static const String botChannelCreate = 'bot.channel.create';
   static const String botChannelUpdate = 'bot.channel.update';
   static const String botChannelDelete = 'bot.channel.delete';
+  static const String kbCreate = 'kb.create';
+  static const String kbRegister = 'kb.register';
+  static const String kbUnregister = 'kb.unregister';
+  static const String kbConfigure = 'kb.configure';
+  static const String kbMountProject = 'kb.mountProject';
+  static const String kbUnmountProject = 'kb.unmountProject';
+  static const String kbReindex = 'kb.reindex';
+  static const String kbImportExternal = 'kb.importExternal';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -373,6 +457,14 @@ abstract final class DesktopOnlyRpcMethods {
     'agent.create',
     'agent.reset',
     'acp.registry.prepare',
+    'kb.create',
+    'kb.register',
+    'kb.unregister',
+    'kb.configure',
+    'kb.mountProject',
+    'kb.unmountProject',
+    'kb.reindex',
+    'kb.importExternal',
   ];
 }
 
@@ -435,4 +527,13 @@ abstract final class AdminErrorCodes {
   static const String invalidParams = 'INVALID_PARAMS';
   static const String requestTooLarge = 'REQUEST_TOO_LARGE';
   static const String internalError = 'INTERNAL_ERROR';
+}
+
+/// Knowledge Base chunking, schema version, and pagination constants.
+abstract final class KbConstants {
+  static const int schemaVersion = 1;
+  static const int assetMaxChunkBytes = 32768;
+  static const int defaultTrashRetentionDays = 30;
+  static const int defaultSearchLimit = 50;
+  static const int defaultViewPageSize = 100;
 }

@@ -94,7 +94,43 @@
       "bot.channel.messages",
       "bot.channel.send",
       "bot.topic.new",
-      "bot.channel.retry"
+      "bot.channel.retry",
+      "kb.list",
+      "kb.tree",
+      "kb.subscribe",
+      "kb.unsubscribe",
+      "kb.note.read",
+      "kb.note.create",
+      "kb.note.update",
+      "kb.note.rename",
+      "kb.note.delete",
+      "kb.note.restore",
+      "kb.trash.list",
+      "kb.trash.purge",
+      "kb.history.list",
+      "kb.history.diff",
+      "kb.history.restore",
+      "kb.search",
+      "kb.links.backlinks",
+      "kb.links.outlinks",
+      "kb.graph.local",
+      "kb.graph.global",
+      "kb.type.list",
+      "kb.type.upsert",
+      "kb.type.delete",
+      "kb.view.list",
+      "kb.view.query",
+      "kb.view.upsert",
+      "kb.view.delete",
+      "kb.template.list",
+      "kb.template.apply",
+      "kb.daily.open",
+      "kb.bookmarks.list",
+      "kb.bookmarks.set",
+      "kb.asset.uploadChunk",
+      "kb.asset.readChunk",
+      "kb.distill.preview",
+      "kb.distill.commit"
     ],
     "notifications": [
       "project.changed",
@@ -118,7 +154,10 @@
       "bot.connector.pairingChanged",
       "bot.channel.changed",
       "bot.channel.messageAppended",
-      "bot.channel.dispatchChanged"
+      "bot.channel.dispatchChanged",
+      "kb.changed",
+      "kb.noteChanged",
+      "kb.schemaChanged"
     ],
     "desktopOnly": [
       "project.add",
@@ -200,7 +239,15 @@
       "agent.catalog",
       "agent.create",
       "agent.reset",
-      "acp.registry.prepare"
+      "acp.registry.prepare",
+      "kb.create",
+      "kb.register",
+      "kb.unregister",
+      "kb.configure",
+      "kb.mountProject",
+      "kb.unmountProject",
+      "kb.reindex",
+      "kb.importExternal"
     ],
     "admin": [
       "host.status",
@@ -227,7 +274,8 @@
       "acp.registry",
       "browser",
       "computer-use",
-      "bots"
+      "bots",
+      "kb"
     ]
   },
   "rpcMessages": [
@@ -1037,6 +1085,49 @@
             "source": "live",
             "updatedAtMs": 1796196979366
           }
+        }
+      },
+      {
+        "name": "kb-changed",
+        "value": {
+          "type": "kb-changed",
+          "kbId": "kb_01JXYZ9A8B7C6D5E4F3G2H1J0K",
+          "kind": "updated",
+          "kb": {
+            "id": "kb_01JXYZ9A8B7C6D5E4F3G2H1J0K",
+            "hostId": "local",
+            "name": "Engineering KB",
+            "description": "Architecture notes and ADRs",
+            "globalEnabled": true,
+            "defaultAgentPolicy": "approval_write",
+            "trashRetentionDays": 30,
+            "hasMetaLayer": true,
+            "noteCount": 42,
+            "createdAt": "2026-12-07T10:00:00Z",
+            "updatedAt": "2026-12-07T18:00:00Z"
+          }
+        }
+      },
+      {
+        "name": "kb-note-changed",
+        "value": {
+          "type": "kb-note-changed",
+          "kbId": "kb_01JXYZ9A8B7C6D5E4F3G2H1J0K",
+          "noteKey": "nt_01JXYZ9A8B7C6D5E4F3G2H1J0K",
+          "relPath": "adr/0003-kb-format.md",
+          "revision": 4,
+          "kind": "updated",
+          "actor": "user_desktop"
+        }
+      },
+      {
+        "name": "kb-schema-changed",
+        "value": {
+          "type": "kb-schema-changed",
+          "kbId": "kb_01JXYZ9A8B7C6D5E4F3G2H1J0K",
+          "kind": "note_type",
+          "slug": "adr",
+          "removed": false
         }
       }
     ],
@@ -1929,7 +2020,14 @@
       "RelayApnsEnvironment": "staging",
       "RelayPushStatus": "throttled",
       "CapabilityChangeKind": "plugins",
-      "AcpDistributionKind": "docker"
+      "AcpDistributionKind": "docker",
+      "KbAgentPolicy": "admin_write",
+      "KbNoteChangeKind": "merged",
+      "KbSchemaChangeKind": "plugin",
+      "KbFieldKind": "formula",
+      "KbDiagnosticKind": "deprecated_field",
+      "KbViewLayout": "timeline",
+      "KbFilterOp": "regex"
     },
     "unknownTaggedUnions": {
       "ThreadEventPayload": {
@@ -1963,6 +2061,11 @@
       "NoiseMsg1Payload": {
         "type": "device.futureWarning",
         "reason": "quota"
+      },
+      "KbFilterExpr": {
+        "kind": "fuzzy_match",
+        "field": "$title",
+        "threshold": 0.8
       }
     }
   }

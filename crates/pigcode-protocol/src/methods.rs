@@ -77,6 +77,42 @@ pub mod shared {
     pub const BOT_CHANNEL_SEND: &str = "bot.channel.send";
     pub const BOT_TOPIC_NEW: &str = "bot.topic.new";
     pub const BOT_CHANNEL_RETRY: &str = "bot.channel.retry";
+    pub const KB_LIST: &str = "kb.list";
+    pub const KB_TREE: &str = "kb.tree";
+    pub const KB_SUBSCRIBE: &str = "kb.subscribe";
+    pub const KB_UNSUBSCRIBE: &str = "kb.unsubscribe";
+    pub const KB_NOTE_READ: &str = "kb.note.read";
+    pub const KB_NOTE_CREATE: &str = "kb.note.create";
+    pub const KB_NOTE_UPDATE: &str = "kb.note.update";
+    pub const KB_NOTE_RENAME: &str = "kb.note.rename";
+    pub const KB_NOTE_DELETE: &str = "kb.note.delete";
+    pub const KB_NOTE_RESTORE: &str = "kb.note.restore";
+    pub const KB_TRASH_LIST: &str = "kb.trash.list";
+    pub const KB_TRASH_PURGE: &str = "kb.trash.purge";
+    pub const KB_HISTORY_LIST: &str = "kb.history.list";
+    pub const KB_HISTORY_DIFF: &str = "kb.history.diff";
+    pub const KB_HISTORY_RESTORE: &str = "kb.history.restore";
+    pub const KB_SEARCH: &str = "kb.search";
+    pub const KB_LINKS_BACKLINKS: &str = "kb.links.backlinks";
+    pub const KB_LINKS_OUTLINKS: &str = "kb.links.outlinks";
+    pub const KB_GRAPH_LOCAL: &str = "kb.graph.local";
+    pub const KB_GRAPH_GLOBAL: &str = "kb.graph.global";
+    pub const KB_TYPE_LIST: &str = "kb.type.list";
+    pub const KB_TYPE_UPSERT: &str = "kb.type.upsert";
+    pub const KB_TYPE_DELETE: &str = "kb.type.delete";
+    pub const KB_VIEW_LIST: &str = "kb.view.list";
+    pub const KB_VIEW_QUERY: &str = "kb.view.query";
+    pub const KB_VIEW_UPSERT: &str = "kb.view.upsert";
+    pub const KB_VIEW_DELETE: &str = "kb.view.delete";
+    pub const KB_TEMPLATE_LIST: &str = "kb.template.list";
+    pub const KB_TEMPLATE_APPLY: &str = "kb.template.apply";
+    pub const KB_DAILY_OPEN: &str = "kb.daily.open";
+    pub const KB_BOOKMARKS_LIST: &str = "kb.bookmarks.list";
+    pub const KB_BOOKMARKS_SET: &str = "kb.bookmarks.set";
+    pub const KB_ASSET_UPLOAD_CHUNK: &str = "kb.asset.uploadChunk";
+    pub const KB_ASSET_READ_CHUNK: &str = "kb.asset.readChunk";
+    pub const KB_DISTILL_PREVIEW: &str = "kb.distill.preview";
+    pub const KB_DISTILL_COMMIT: &str = "kb.distill.commit";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -103,6 +139,9 @@ pub mod notifications {
     pub const BOT_CHANNEL_CHANGED: &str = "bot.channel.changed";
     pub const BOT_CHANNEL_MESSAGE_APPENDED: &str = "bot.channel.messageAppended";
     pub const BOT_CHANNEL_DISPATCH_CHANGED: &str = "bot.channel.dispatchChanged";
+    pub const KB_CHANGED: &str = "kb.changed";
+    pub const KB_NOTE_CHANGED: &str = "kb.noteChanged";
+    pub const KB_SCHEMA_CHANGED: &str = "kb.schemaChanged";
 }
 
 /// Desktop-only full-control method names (strictly rejected with `FORBIDDEN` for Mobile).
@@ -187,6 +226,14 @@ pub mod desktop_only {
     pub const AGENT_CREATE: &str = "agent.create";
     pub const AGENT_RESET: &str = "agent.reset";
     pub const ACP_REGISTRY_PREPARE: &str = "acp.registry.prepare";
+    pub const KB_CREATE: &str = "kb.create";
+    pub const KB_REGISTER: &str = "kb.register";
+    pub const KB_UNREGISTER: &str = "kb.unregister";
+    pub const KB_CONFIGURE: &str = "kb.configure";
+    pub const KB_MOUNT_PROJECT: &str = "kb.mountProject";
+    pub const KB_UNMOUNT_PROJECT: &str = "kb.unmountProject";
+    pub const KB_REINDEX: &str = "kb.reindex";
+    pub const KB_IMPORT_EXTERNAL: &str = "kb.importExternal";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -244,6 +291,42 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::BOT_CHANNEL_SEND,
     shared::BOT_TOPIC_NEW,
     shared::BOT_CHANNEL_RETRY,
+    shared::KB_LIST,
+    shared::KB_TREE,
+    shared::KB_SUBSCRIBE,
+    shared::KB_UNSUBSCRIBE,
+    shared::KB_NOTE_READ,
+    shared::KB_NOTE_CREATE,
+    shared::KB_NOTE_UPDATE,
+    shared::KB_NOTE_RENAME,
+    shared::KB_NOTE_DELETE,
+    shared::KB_NOTE_RESTORE,
+    shared::KB_TRASH_LIST,
+    shared::KB_TRASH_PURGE,
+    shared::KB_HISTORY_LIST,
+    shared::KB_HISTORY_DIFF,
+    shared::KB_HISTORY_RESTORE,
+    shared::KB_SEARCH,
+    shared::KB_LINKS_BACKLINKS,
+    shared::KB_LINKS_OUTLINKS,
+    shared::KB_GRAPH_LOCAL,
+    shared::KB_GRAPH_GLOBAL,
+    shared::KB_TYPE_LIST,
+    shared::KB_TYPE_UPSERT,
+    shared::KB_TYPE_DELETE,
+    shared::KB_VIEW_LIST,
+    shared::KB_VIEW_QUERY,
+    shared::KB_VIEW_UPSERT,
+    shared::KB_VIEW_DELETE,
+    shared::KB_TEMPLATE_LIST,
+    shared::KB_TEMPLATE_APPLY,
+    shared::KB_DAILY_OPEN,
+    shared::KB_BOOKMARKS_LIST,
+    shared::KB_BOOKMARKS_SET,
+    shared::KB_ASSET_UPLOAD_CHUNK,
+    shared::KB_ASSET_READ_CHUNK,
+    shared::KB_DISTILL_PREVIEW,
+    shared::KB_DISTILL_COMMIT,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.
@@ -328,6 +411,14 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::AGENT_CREATE,
     desktop_only::AGENT_RESET,
     desktop_only::ACP_REGISTRY_PREPARE,
+    desktop_only::KB_CREATE,
+    desktop_only::KB_REGISTER,
+    desktop_only::KB_UNREGISTER,
+    desktop_only::KB_CONFIGURE,
+    desktop_only::KB_MOUNT_PROJECT,
+    desktop_only::KB_UNMOUNT_PROJECT,
+    desktop_only::KB_REINDEX,
+    desktop_only::KB_IMPORT_EXTERNAL,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
@@ -343,6 +434,7 @@ pub const RESERVED_EXTENSION_NAMESPACES: &[&str] = &[
     "browser",
     "computer-use",
     "bots",
+    "kb",
 ];
 
 /// Checks whether a given [`DeviceRole`] is authorized to invoke `method`.
@@ -1822,3 +1914,27 @@ pub struct TerminalExitNotification {
 
 mod agent_catalog;
 pub use agent_catalog::*;
+// Re-export Knowledge Base RPC params, results, and notification payloads from `crate::kb`.
+pub use crate::kb::{
+    KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetUploadChunkParams,
+    KbAssetUploadChunkResult, KbBookmarksListParams, KbBookmarksListResult, KbBookmarksSetParams,
+    KbBookmarksSetResult, KbChangedParams, KbConfigureParams, KbConfigureResult, KbCreateParams,
+    KbCreateResult, KbDailyOpenParams, KbDailyOpenResult, KbDistillCommitParams,
+    KbDistillCommitResult, KbDistillPreviewParams, KbDistillPreviewResult, KbGraphGlobalParams,
+    KbGraphLocalParams, KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult,
+    KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult,
+    KbImportExternalParams, KbImportExternalResult, KbLinksBacklinksParams, KbLinksBacklinksResult,
+    KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams,
+    KbMountProjectResult, KbNoteChangedParams, KbNoteCreateParams, KbNoteCreateResult,
+    KbNoteDeleteParams, KbNoteDeleteResult, KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams,
+    KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteUpdateParams,
+    KbNoteUpdateResult, KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult,
+    KbSchemaChangedParams, KbSearchParams, KbSearchResult, KbSubscribeParams, KbSubscribeResult,
+    KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult,
+    KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeParams,
+    KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult,
+    KbTypeUpsertParams, KbTypeUpsertResult, KbUnmountProjectParams, KbUnmountProjectResult,
+    KbUnregisterParams, KbUnregisterResult, KbUnsubscribeParams, KbUnsubscribeResult,
+    KbViewDeleteParams, KbViewDeleteResult, KbViewListParams, KbViewListResult, KbViewQueryParams,
+    KbViewQueryResult, KbViewUpsertParams, KbViewUpsertResult,
+};

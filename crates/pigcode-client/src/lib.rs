@@ -888,6 +888,9 @@ impl ClientStore {
                     self.bots.apply_event(&hid, &event);
                 }
             }
+            HostEvent::KbChanged { .. }
+            | HostEvent::KbNoteChanged { .. }
+            | HostEvent::KbSchemaChanged { .. } => {}
         }
     }
 

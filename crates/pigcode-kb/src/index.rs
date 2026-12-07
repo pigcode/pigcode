@@ -1,0 +1,2167 @@
+//! Per-KB isolated WAL SQLite index (`<data_dir>/index.sqlite`) and pluggable `SearchProvider`.
+//!
+//! Strictly implements the physical index schema in `research/knowledge-base.md` §4.2,
+//! isolated from the host main database (`pigcode.db`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::error::EngineError;
+use crate::meta::{FieldKind, KbManifest, MetaStore, NoteTypeSchema, should_ignore_rel_path};
+use crate::model::{BlockKind, InlineNode};
+use crate::parser::parse_body_blocks;
+use crate::ulid::{folder_of_rel_path, normalize_folder_prefix, verified_rel_path_from_abs};
+use crate::yaml_fm::{PropertyDiagnostic, YamlFrontmatter, validate_note_properties};
+
+const INDEX_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS notes (
+    note_key         TEXT PRIMARY KEY,
+    note_id          TEXT UNIQUE,
+    rel_path         TEXT NOT NULL UNIQUE,
+    folder           TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    note_type        TEXT,
+    revision         INTEGER NOT NULL DEFAULT 1,
+    content_sha256   TEXT NOT NULL,
+    mtime_ms         INTEGER NOT NULL,
+    byte_size        INTEGER NOT NULL,
+    word_count       INTEGER NOT NULL DEFAULT 0,
+    has_frontmatter  INTEGER NOT NULL DEFAULT 0,
+    frontmatter_json TEXT,
+    diagnostics_json TEXT,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(folder);
+CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(note_type);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+    note_key UNINDEXED,
+    title,
+    aliases,
+    tags,
+    body,
+    tokenize = 'trigram case_sensitive 0'
+);
+
+CREATE TABLE IF NOT EXISTS note_properties (
+    note_key    TEXT NOT NULL REFERENCES notes(note_key) ON DELETE CASCADE,
+    prop_key    TEXT NOT NULL,
+    value_kind  TEXT NOT NULL,
+    text_val    TEXT NOT NULL DEFAULT '',
+    num_val     REAL,
+    PRIMARY KEY (note_key, prop_key, value_kind, text_val)
+);
+CREATE INDEX IF NOT EXISTS idx_props_key_text ON note_properties(prop_key, text_val);
+CREATE INDEX IF NOT EXISTS idx_props_key_num  ON note_properties(prop_key, num_val);
+
+CREATE TABLE IF NOT EXISTS note_tags (
+    note_key    TEXT NOT NULL REFERENCES notes(note_key) ON DELETE CASCADE,
+    tag         TEXT NOT NULL,
+    PRIMARY KEY (note_key, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag);
+
+CREATE TABLE IF NOT EXISTS links (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_note_key TEXT NOT NULL REFERENCES notes(note_key) ON DELETE CASCADE,
+    raw_target      TEXT NOT NULL,
+    normalized_key  TEXT NOT NULL,
+    target_note_key TEXT,
+    subpath         TEXT,
+    alias           TEXT,
+    kind            TEXT NOT NULL CHECK (kind IN ('wikilink', 'embed', 'relation', 'markdown_link')),
+    byte_start      INTEGER,
+    byte_end        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_note_key);
+CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_note_key);
+CREATE INDEX IF NOT EXISTS idx_links_norm   ON links(normalized_key);
+
+CREATE TABLE IF NOT EXISTS note_anchors (
+    note_key    TEXT NOT NULL REFERENCES notes(note_key) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CHECK (kind IN ('heading', 'block')),
+    anchor_id   TEXT NOT NULL,
+    label       TEXT NOT NULL,
+    level       INTEGER,
+    line_no     INTEGER NOT NULL,
+    PRIMARY KEY (note_key, kind, anchor_id, line_no)
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+    rel_path    TEXT PRIMARY KEY,
+    mime_type   TEXT NOT NULL,
+    byte_size   INTEGER NOT NULL,
+    sha256      TEXT NOT NULL,
+    mtime_ms    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS note_snapshots (
+    id              TEXT PRIMARY KEY,
+    batch_group_id  TEXT,
+    note_key        TEXT NOT NULL,
+    rel_path        TEXT NOT NULL,
+    revision        INTEGER NOT NULL,
+    reason          TEXT NOT NULL CHECK (reason IN ('periodic', 'agent_write', 'rename_refactor', 'pre_delete', 'manual')),
+    actor           TEXT NOT NULL,
+    blob_rel_path   TEXT NOT NULL,
+    byte_size       INTEGER NOT NULL,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_snapshots_note ON note_snapshots(note_key, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_snapshots_group ON note_snapshots(batch_group_id);
+
+CREATE TABLE IF NOT EXISTS trash_items (
+    id              TEXT PRIMARY KEY,
+    item_kind       TEXT NOT NULL CHECK (item_kind IN ('note', 'asset')),
+    original_path   TEXT NOT NULL,
+    note_id         TEXT,
+    title           TEXT NOT NULL,
+    byte_size       INTEGER NOT NULL,
+    deleted_by      TEXT NOT NULL,
+    deleted_at      TEXT NOT NULL,
+    expires_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kb_bookmarks (
+    rel_path    TEXT PRIMARY KEY,
+    position    INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_batch_moves (
+    batch_group_id TEXT NOT NULL,
+    old_rel_path   TEXT NOT NULL,
+    new_rel_path   TEXT NOT NULL,
+    PRIMARY KEY (batch_group_id, old_rel_path)
+);
+"#;
+
+/// Compact indexed metadata for a single note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteSummary {
+    pub note_key: String,
+    pub note_id: Option<String>,
+    pub rel_path: String,
+    pub folder: String,
+    pub title: String,
+    pub note_type: Option<String>,
+    pub revision: i64,
+    pub content_sha256: String,
+    pub byte_size: i64,
+    pub word_count: i64,
+    pub has_frontmatter: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Heading or explicit `^block-id` anchor indexed for a note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteAnchor {
+    pub kind: String,
+    pub anchor_id: String,
+    pub label: String,
+    pub level: Option<u8>,
+    pub line_no: usize,
+}
+
+/// Indexed binary/media asset metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetRecord {
+    pub rel_path: String,
+    pub mime_type: String,
+    pub byte_size: i64,
+    pub sha256: String,
+    pub mtime_ms: i64,
+}
+
+/// Summary statistics returned by full or incremental reindex runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReindexReport {
+    pub indexed_notes: usize,
+    pub skipped_unchanged_notes: usize,
+    pub removed_notes: usize,
+    pub indexed_assets: usize,
+    pub total_links: usize,
+    pub ghost_links: usize,
+}
+
+/// Structured + full-text search query.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchQuery {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub note_type: Option<String>,
+    #[serde(default)]
+    pub folder_prefix: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub properties: Vec<(String, String)>,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    /// Optional 1–2 hop graph neighborhood expansion from top lexical hits.
+    #[serde(default)]
+    pub expand_graph_hops: u8,
+}
+
+fn default_search_limit() -> usize {
+    50
+}
+
+/// A single ranked search result hit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub note_key: String,
+    pub rel_path: String,
+    pub title: String,
+    pub note_type: Option<String>,
+    pub score: f64,
+    pub snippet: String,
+    pub tags: Vec<String>,
+    pub matched_via_graph: bool,
+    pub updated_at: String,
+}
+
+/// Pluggable search provider interface (default: [`DeterministicSearchProvider`]).
+pub trait SearchProvider: Send + Sync {
+    fn search(&self, index: &KbIndex, query: &SearchQuery) -> Result<Vec<SearchHit>, EngineError>;
+}
+
+/// Reserved semantic retrieval extension point for future local embeddings / RRF reranking
+/// (per `research/knowledge-base.md` §4.3).
+pub trait SemanticSearchProvider: Send + Sync {
+    fn semantic_search(
+        &self,
+        index: &KbIndex,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>, EngineError>;
+}
+
+/// Built-in deterministic hybrid lexical + CJK/English + metadata + graph search provider.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DeterministicSearchProvider;
+
+impl SearchProvider for DeterministicSearchProvider {
+    fn search(&self, index: &KbIndex, query: &SearchQuery) -> Result<Vec<SearchHit>, EngineError> {
+        index.search_deterministic(query)
+    }
+}
+
+/// Extracted raw link before resolution against the KB note table.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedLink {
+    pub raw_target: String,
+    pub subpath: Option<String>,
+    pub alias: Option<String>,
+    pub kind: &'static str,
+    pub byte_start: Option<usize>,
+    pub byte_end: Option<usize>,
+}
+
+/// Per-KB isolated WAL SQLite index connection and operations.
+pub struct KbIndex {
+    conn: Connection,
+    db_path: PathBuf,
+}
+
+impl KbIndex {
+    /// Opens (or initializes) `<data_dir>/index.sqlite` in WAL mode with foreign keys enabled.
+    pub fn open(data_dir: &Path) -> Result<Self, EngineError> {
+        fs::create_dir_all(data_dir)?;
+        let db_path = data_dir.join("index.sqlite");
+        let conn = Connection::open(&db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.execute_batch(INDEX_DDL)?;
+        Ok(Self { conn, db_path })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Scans `kb_root` (read-only; NEVER modifies files or creates `.pigcode-kb/`),
+    /// incrementally updates `notes`, `notes_fts`, `note_properties`, `note_tags`, `note_anchors`,
+    /// `links`, and `assets`, removes deleted files, and resolves all links & soft schema diagnostics.
+    pub fn reindex_all(
+        &mut self,
+        kb_root: &Path,
+        manifest: &KbManifest,
+        force: bool,
+    ) -> Result<ReindexReport, EngineError> {
+        let canon_root = fs::canonicalize(kb_root)?;
+        let schemas = load_schema_map(kb_root)?;
+
+        // Collect all files on disk (strictly ignoring symlinks escaping kb_root & ignoreGlobs).
+        let mut disk_md: HashMap<String, PathBuf> = HashMap::new();
+        let mut disk_assets: HashMap<String, PathBuf> = HashMap::new();
+        walk_kb_files(
+            &canon_root,
+            &canon_root,
+            &manifest.ignore_globs,
+            &mut disk_md,
+            &mut disk_assets,
+        )?;
+
+        // Load existing note fingerprints so unchanged files are skipped when `!force`.
+        let existing_notes = self.load_existing_fingerprints()?;
+
+        let mut report = ReindexReport::default();
+        let tx = self.conn.unchecked_transaction()?;
+
+        // Remove notes that no longer exist on disk.
+        for (rel_path, existing) in &existing_notes {
+            if !disk_md.contains_key(rel_path) {
+                delete_note_rows(&tx, &existing.note_key)?;
+                report.removed_notes += 1;
+            }
+        }
+
+        // Index new or modified markdown notes.
+        let mut md_paths: Vec<String> = disk_md.keys().cloned().collect();
+        md_paths.sort();
+
+        for rel_path in &md_paths {
+            let abs = &disk_md[rel_path];
+            let meta = fs::metadata(abs)?;
+            let mtime_ms = system_time_to_ms(meta.modified().ok());
+            let byte_size = meta.len() as i64;
+
+            if !force
+                && let Some(prev) = existing_notes.get(rel_path)
+                && prev.mtime_ms == mtime_ms
+                && prev.byte_size == byte_size
+            {
+                report.skipped_unchanged_notes += 1;
+                continue;
+            }
+
+            let raw = match fs::read_to_string(abs) {
+                Ok(s) => s,
+                Err(_) => continue, // Skip non-UTF-8 files gracefully
+            };
+            let sha = sha256_hex(raw.as_bytes());
+            if !force
+                && let Some(prev) = existing_notes.get(rel_path)
+                && prev.content_sha256 == sha
+            {
+                tx.execute(
+                    "UPDATE notes SET mtime_ms = ?1, byte_size = ?2 WHERE note_key = ?3",
+                    params![mtime_ms, byte_size, prev.note_key],
+                )?;
+                report.skipped_unchanged_notes += 1;
+                continue;
+            }
+
+            let prev = existing_notes.get(rel_path);
+            let next_rev = prev.map_or(1, |p| p.revision + 1);
+            upsert_single_note_in_tx(
+                &tx,
+                rel_path,
+                &raw,
+                &sha,
+                mtime_ms,
+                byte_size,
+                next_rev,
+                prev.map(|p| p.note_key.as_str()),
+                &schemas,
+            )?;
+            report.indexed_notes += 1;
+        }
+
+        // Reconcile binary/media assets.
+        let existing_assets = load_existing_assets_in_tx(&tx)?;
+        for rel in existing_assets.keys() {
+            if !disk_assets.contains_key(rel) {
+                tx.execute("DELETE FROM assets WHERE rel_path = ?1", params![rel])?;
+            }
+        }
+        for (rel_path, abs) in &disk_assets {
+            let meta = fs::metadata(abs)?;
+            let mtime_ms = system_time_to_ms(meta.modified().ok());
+            let byte_size = meta.len() as i64;
+            if !force
+                && let Some(&(prev_mtime, prev_size)) = existing_assets.get(rel_path)
+                && prev_mtime == mtime_ms
+                && prev_size == byte_size
+            {
+                continue;
+            }
+            let bytes = fs::read(abs)?;
+            let sha = sha256_hex(&bytes);
+            let mime = guess_mime_type(rel_path);
+            tx.execute(
+                "INSERT INTO assets (rel_path, mime_type, byte_size, sha256, mtime_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(rel_path) DO UPDATE SET
+                   mime_type = excluded.mime_type,
+                   byte_size = excluded.byte_size,
+                   sha256 = excluded.sha256,
+                   mtime_ms = excluded.mtime_ms",
+                params![rel_path, mime, byte_size, sha, mtime_ms],
+            )?;
+            report.indexed_assets += 1;
+        }
+
+        // Resolve all link targets and update schema relation diagnostics in one fast pass.
+        let (total_links, ghost_links) = resolve_all_links_in_tx(&tx)?;
+        refresh_schema_diagnostics_in_tx(&tx, &schemas, None)?;
+        tx.commit()?;
+
+        report.total_links = total_links;
+        report.ghost_links = ghost_links;
+        Ok(report)
+    }
+
+    /// Incrementally reindexes a single `.md` file in O(local note + affected links) time.
+    /// Does NOT touch any file on disk.
+    pub fn reindex_single_file(
+        &mut self,
+        kb_root: &Path,
+        rel_path: &str,
+        explicit_revision: Option<i64>,
+    ) -> Result<Option<NoteSummary>, EngineError> {
+        let abs = crate::ulid::resolve_path_within_root(kb_root, rel_path)?;
+        if !abs.is_file() {
+            self.remove_note_by_path(rel_path)?;
+            return Ok(None);
+        }
+
+        let schemas = load_schema_map(kb_root)?;
+        let meta = fs::metadata(&abs)?;
+        let mtime_ms = system_time_to_ms(meta.modified().ok());
+        let byte_size = meta.len() as i64;
+        let raw = fs::read_to_string(&abs)?;
+        let sha = sha256_hex(raw.as_bytes());
+
+        let tx = self.conn.unchecked_transaction()?;
+        let prev: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT note_key, revision, content_sha256 FROM notes WHERE rel_path = ?1",
+                params![rel_path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let next_rev = match explicit_revision {
+            Some(r) => r,
+            None => match &prev {
+                Some((_, rev, old_sha)) if old_sha == &sha => *rev,
+                Some((_, rev, _)) => rev + 1,
+                None => 1,
+            },
+        };
+
+        let new_note_key = upsert_single_note_in_tx(
+            &tx,
+            rel_path,
+            &raw,
+            &sha,
+            mtime_ms,
+            byte_size,
+            next_rev,
+            prev.as_ref().map(|(k, _, _)| k.as_str()),
+            &schemas,
+        )?;
+
+        // Incrementally resolve links originating from this note AND any incoming links that
+        // might point to this note (or previously pointed to its old key).
+        resolve_incremental_links_in_tx(
+            &tx,
+            &new_note_key,
+            prev.as_ref().map(|(k, _, _)| k.as_str()),
+            rel_path,
+        )?;
+        refresh_schema_diagnostics_in_tx(&tx, &schemas, Some(&new_note_key))?;
+        tx.commit()?;
+
+        self.get_note_summary_by_path(rel_path)
+    }
+
+    /// Indexes or updates a single non-Markdown asset file.
+    pub fn index_single_asset(
+        &mut self,
+        kb_root: &Path,
+        rel_path: &str,
+    ) -> Result<Option<AssetRecord>, EngineError> {
+        let abs = crate::ulid::resolve_path_within_root(kb_root, rel_path)?;
+        if !abs.is_file() {
+            self.conn
+                .execute("DELETE FROM assets WHERE rel_path = ?1", params![rel_path])?;
+            return Ok(None);
+        }
+        let meta = fs::metadata(&abs)?;
+        let mtime_ms = system_time_to_ms(meta.modified().ok());
+        let byte_size = meta.len() as i64;
+        let bytes = fs::read(&abs)?;
+        let sha = sha256_hex(&bytes);
+        let mime = guess_mime_type(rel_path).to_string();
+        self.conn.execute(
+            "INSERT INTO assets (rel_path, mime_type, byte_size, sha256, mtime_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(rel_path) DO UPDATE SET
+               mime_type = excluded.mime_type,
+               byte_size = excluded.byte_size,
+               sha256 = excluded.sha256,
+               mtime_ms = excluded.mtime_ms",
+            params![rel_path, mime, byte_size, sha, mtime_ms],
+        )?;
+        Ok(Some(AssetRecord {
+            rel_path: rel_path.to_string(),
+            mime_type: mime,
+            byte_size,
+            sha256: sha,
+            mtime_ms,
+        }))
+    }
+
+    /// Removes a note from the index and turns incoming links to it into ghost links (`NULL`).
+    pub fn remove_note_by_path(&mut self, rel_path: &str) -> Result<bool, EngineError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let note_key: Option<String> = tx
+            .query_row(
+                "SELECT note_key FROM notes WHERE rel_path = ?1",
+                params![rel_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(note_key) = note_key else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE links SET target_note_key = NULL WHERE target_note_key = ?1",
+            params![note_key],
+        )?;
+        delete_note_rows(&tx, &note_key)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Re-runs soft schema validation across all notes (e.g. after `upsert_type` or `delete_type`).
+    pub fn refresh_all_diagnostics(&mut self, kb_root: &Path) -> Result<(), EngineError> {
+        let schemas = load_schema_map(kb_root)?;
+        let tx = self.conn.unchecked_transaction()?;
+        refresh_schema_diagnostics_in_tx(&tx, &schemas, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_note_summary_by_path(
+        &self,
+        rel_path: &str,
+    ) -> Result<Option<NoteSummary>, EngineError> {
+        self.conn
+            .query_row(
+                "SELECT note_key, note_id, rel_path, folder, title, note_type, revision,
+                        content_sha256, byte_size, word_count, has_frontmatter, created_at, updated_at
+                 FROM notes WHERE rel_path = ?1",
+                params![rel_path],
+                row_to_note_summary,
+            )
+            .optional()
+            .map_err(EngineError::Sqlite)
+    }
+
+    pub fn get_note_summary_by_key(
+        &self,
+        note_key: &str,
+    ) -> Result<Option<NoteSummary>, EngineError> {
+        self.conn
+            .query_row(
+                "SELECT note_key, note_id, rel_path, folder, title, note_type, revision,
+                        content_sha256, byte_size, word_count, has_frontmatter, created_at, updated_at
+                 FROM notes WHERE note_key = ?1 OR note_id = ?1 OR rel_path = ?1",
+                params![note_key],
+                row_to_note_summary,
+            )
+            .optional()
+            .map_err(EngineError::Sqlite)
+    }
+
+    pub fn list_notes(
+        &self,
+        folder_prefix: Option<&str>,
+    ) -> Result<Vec<NoteSummary>, EngineError> {
+        let mut out = Vec::new();
+        if let Some(prefix) = folder_prefix {
+            let clean = normalize_folder_prefix(prefix)?;
+            if clean.is_empty() {
+                return self.list_notes(None);
+            }
+            let like_pat = format!("{clean}/%");
+            let mut stmt = self.conn.prepare(
+                "SELECT note_key, note_id, rel_path, folder, title, note_type, revision,
+                        content_sha256, byte_size, word_count, has_frontmatter, created_at, updated_at
+                 FROM notes WHERE folder = ?1 OR rel_path LIKE ?2
+                 ORDER BY rel_path ASC",
+            )?;
+            let rows = stmt.query_map(params![clean, like_pat], row_to_note_summary)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT note_key, note_id, rel_path, folder, title, note_type, revision,
+                        content_sha256, byte_size, word_count, has_frontmatter, created_at, updated_at
+                 FROM notes ORDER BY rel_path ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_note_summary)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_assets(&self) -> Result<Vec<AssetRecord>, EngineError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rel_path, mime_type, byte_size, sha256, mtime_ms FROM assets ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AssetRecord {
+                rel_path: row.get(0)?,
+                mime_type: row.get(1)?,
+                byte_size: row.get(2)?,
+                sha256: row.get(3)?,
+                mtime_ms: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn note_anchors(&self, note_key: &str) -> Result<Vec<NoteAnchor>, EngineError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, anchor_id, label, level, line_no
+             FROM note_anchors WHERE note_key = ?1 ORDER BY line_no ASC",
+        )?;
+        let rows = stmt.query_map(params![note_key], |row| {
+            let level: Option<i64> = row.get(3)?;
+            let line_no: i64 = row.get(4)?;
+            Ok(NoteAnchor {
+                kind: row.get(0)?,
+                anchor_id: row.get(1)?,
+                label: row.get(2)?,
+                level: level.map(|v| v as u8),
+                line_no: line_no.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn note_diagnostics(
+        &self,
+        note_key: &str,
+    ) -> Result<Vec<PropertyDiagnostic>, EngineError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT diagnostics_json FROM notes WHERE note_key = ?1",
+                params![note_key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        match raw {
+            Some(s) if !s.is_empty() => Ok(serde_json::from_str(&s)?),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub fn note_tags(&self, note_key: &str) -> Result<Vec<String>, EngineError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM note_tags WHERE note_key = ?1 ORDER BY tag ASC")?;
+        let rows = stmt.query_map(params![note_key], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_bookmarks(&self) -> Result<Vec<String>, EngineError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path FROM kb_bookmarks ORDER BY position ASC, rel_path ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_bookmarks(&mut self, rel_paths: &[String]) -> Result<Vec<String>, EngineError> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM kb_bookmarks", [])?;
+        let mut deduped = Vec::new();
+        let mut seen = HashSet::new();
+        for p in rel_paths {
+            let clean = crate::ulid::normalize_user_rel_path(p)?;
+            if seen.insert(clean.clone()) {
+                tx.execute(
+                    "INSERT INTO kb_bookmarks (rel_path, position, created_at) VALUES (?1, ?2, ?3)",
+                    params![clean, deduped.len() as i64, now],
+                )?;
+                deduped.push(clean);
+            }
+        }
+        tx.commit()?;
+        Ok(deduped)
+    }
+
+    /// Hybrid FTS5 trigram + 1–2 char CJK/short-term + camelCase + structured + 1–2 hop graph search.
+    pub fn search_deterministic(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, EngineError> {
+        let limit = if query.limit == 0 { 50 } else { query.limit };
+        let trimmed_q = query.text.trim();
+        let terms = split_query_terms(trimmed_q);
+
+        // Step 1: Collect candidate note_keys via lexical index (FTS5 trigram + short-term LIKE).
+        let mut candidate_keys: Option<HashSet<String>> = None;
+        if !terms.is_empty() {
+            let mut matched = HashSet::new();
+            for term in &terms {
+                let mut term_hits = HashSet::new();
+                let char_len = term.chars().count();
+                if char_len >= 3 {
+                    let fts_expr = format!("\"{}\"", term.replace('"', "\"\""));
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT note_key FROM notes_fts WHERE notes_fts MATCH ?1")?;
+                    let rows = stmt.query_map(params![fts_expr], |r| r.get::<_, String>(0))?;
+                    for r in rows {
+                        term_hits.insert(r?);
+                    }
+                } else if char_len > 0 {
+                    // 1–2 char Chinese terms (e.g. "双链", "图") or short acronyms ("AI"):
+                    // trigram FTS5 cannot match < 3 chars, so match directly against notes_fts columns.
+                    let pat = format!("%{}%", escape_like(term));
+                    let mut stmt = self.conn.prepare(
+                        "SELECT note_key FROM notes_fts
+                         WHERE lower(title) LIKE lower(?1) ESCAPE '\\'
+                            OR lower(aliases) LIKE lower(?1) ESCAPE '\\'
+                            OR lower(tags) LIKE lower(?1) ESCAPE '\\'
+                            OR lower(body) LIKE lower(?1) ESCAPE '\\'",
+                    )?;
+                    let rows = stmt.query_map(params![pat], |r| r.get::<_, String>(0))?;
+                    for r in rows {
+                        term_hits.insert(r?);
+                    }
+                }
+                matched.extend(term_hits);
+            }
+            candidate_keys = Some(matched);
+        }
+
+        // Step 2: Load candidate rows with structured filters applied.
+        let folder_clean = match &query.folder_prefix {
+            Some(fp) if !fp.trim().is_empty() => Some(normalize_folder_prefix(fp)?),
+            _ => None,
+        };
+
+        let mut sql = String::from(
+            "SELECT n.note_key, n.rel_path, n.title, n.note_type, n.updated_at,
+                    f.aliases, f.tags, f.body
+             FROM notes n
+             JOIN notes_fts f ON f.note_key = n.note_key
+             WHERE 1=1",
+        );
+        let mut sql_params: Vec<String> = Vec::new();
+        if let Some(nt) = &query.note_type {
+            sql_params.push(nt.clone());
+            sql.push_str(&format!(" AND n.note_type = ?{}", sql_params.len()));
+        }
+        if let Some(fp) = &folder_clean
+            && !fp.is_empty()
+        {
+            sql_params.push(fp.clone());
+            let p1 = sql_params.len();
+            sql_params.push(format!("{fp}/%"));
+            let p2 = sql_params.len();
+            sql.push_str(&format!(" AND (n.folder = ?{p1} OR n.rel_path LIKE ?{p2})"));
+        }
+        for tag in &query.tags {
+            let clean_tag = tag.trim().trim_start_matches('#').to_string();
+            if !clean_tag.is_empty() {
+                sql_params.push(clean_tag);
+                let p = sql_params.len();
+                sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM note_tags t WHERE t.note_key = n.note_key AND t.tag = ?{p})"
+                ));
+            }
+        }
+        for (pk, pv) in &query.properties {
+            sql_params.push(pk.clone());
+            let p1 = sql_params.len();
+            sql_params.push(pv.clone());
+            let p2 = sql_params.len();
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM note_properties p WHERE p.note_key = n.note_key AND p.prop_key = ?{p1} AND lower(p.text_val) = lower(?{p2}))"
+            ));
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?;
+
+        let q_lower = trimmed_q.to_lowercase();
+        let primary_tokens: Vec<String> = trimmed_q
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        let expanded_tokens: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for row in rows {
+            let (note_key, rel_path, title, note_type, updated_at, aliases, tags_str, body) = row?;
+            if let Some(ref cands) = candidate_keys
+                && !cands.contains(&note_key)
+            {
+                continue;
+            }
+
+            let score = if trimmed_q.is_empty() {
+                1.0
+            } else {
+                score_candidate(
+                    &q_lower,
+                    &primary_tokens,
+                    &expanded_tokens,
+                    &title,
+                    &aliases,
+                    &tags_str,
+                    &body,
+                )
+            };
+            if !trimmed_q.is_empty() && score <= 0.0 {
+                continue;
+            }
+
+            let snippet = build_context_snippet(&body, &title, &expanded_tokens);
+            let tags = self.note_tags(&note_key)?;
+            hits.push(SearchHit {
+                note_key,
+                rel_path,
+                title,
+                note_type,
+                score,
+                snippet,
+                tags,
+                matched_via_graph: false,
+                updated_at,
+            });
+        }
+
+        // Step 3: Optional 1–2 hop graph neighborhood expansion from top lexical hits.
+        let hops = query.expand_graph_hops.min(2);
+        if hops > 0 && !hits.is_empty() {
+            hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| a.rel_path.cmp(&b.rel_path))
+            });
+            let existing: HashSet<String> = hits.iter().map(|h| h.note_key.clone()).collect();
+            let seeds: Vec<(String, f64)> = hits
+                .iter()
+                .take(5)
+                .map(|h| (h.note_key.clone(), h.score))
+                .collect();
+            let mut visited = existing.clone();
+            let mut frontier = seeds;
+
+            for hop in 1..=hops {
+                let decay = if hop == 1 { 0.35 } else { 0.15 };
+                let mut next_frontier = Vec::new();
+                for (src_key, src_score) in &frontier {
+                    let neighbors = self.direct_neighbor_keys(src_key)?;
+                    for nb_key in neighbors {
+                        if !visited.insert(nb_key.clone()) {
+                            continue;
+                        }
+                        if let Some(summary) = self.get_note_summary_by_key(&nb_key)? {
+                            if let Some(nt) = &query.note_type
+                                && summary.note_type.as_deref() != Some(nt.as_str())
+                            {
+                                continue;
+                            }
+                            let nb_tags = self.note_tags(&nb_key)?;
+                            if !query.tags.is_empty()
+                                && !query
+                                    .tags
+                                    .iter()
+                                    .all(|t| nb_tags.iter().any(|nt| nt == t.trim_start_matches('#')))
+                            {
+                                continue;
+                            }
+                            let nb_score = (src_score * decay).max(0.5);
+                            hits.push(SearchHit {
+                                note_key: summary.note_key.clone(),
+                                rel_path: summary.rel_path.clone(),
+                                title: summary.title.clone(),
+                                note_type: summary.note_type.clone(),
+                                score: nb_score,
+                                snippet: format!("Connected ({hop}-hop) to matching note"),
+                                tags: nb_tags,
+                                matched_via_graph: true,
+                                updated_at: summary.updated_at.clone(),
+                            });
+                            next_frontier.push((nb_key, nb_score));
+                        }
+                    }
+                }
+                frontier = next_frontier;
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    fn direct_neighbor_keys(&self, note_key: &str) -> Result<Vec<String>, EngineError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT target_note_key FROM links WHERE source_note_key = ?1 AND target_note_key IS NOT NULL
+             UNION
+             SELECT source_note_key FROM links WHERE target_note_key = ?1",
+        )?;
+        let rows = stmt.query_map(params![note_key], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn load_existing_fingerprints(&self) -> Result<HashMap<String, NoteFingerprint>, EngineError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rel_path, note_key, revision, content_sha256, mtime_ms, byte_size FROM notes",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NoteFingerprint {
+                rel_path: row.get(0)?,
+                note_key: row.get(1)?,
+                revision: row.get(2)?,
+                content_sha256: row.get(3)?,
+                mtime_ms: row.get(4)?,
+                byte_size: row.get(5)?,
+            })
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let fp = r?;
+            map.insert(fp.rel_path.clone(), fp);
+        }
+        Ok(map)
+    }
+}
+
+struct NoteFingerprint {
+    rel_path: String,
+    note_key: String,
+    revision: i64,
+    content_sha256: String,
+    mtime_ms: i64,
+    byte_size: i64,
+}
+
+fn row_to_note_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSummary> {
+    let has_fm: i64 = row.get(10)?;
+    Ok(NoteSummary {
+        note_key: row.get(0)?,
+        note_id: row.get(1)?,
+        rel_path: row.get(2)?,
+        folder: row.get(3)?,
+        title: row.get(4)?,
+        note_type: row.get(5)?,
+        revision: row.get(6)?,
+        content_sha256: row.get(7)?,
+        byte_size: row.get(8)?,
+        word_count: row.get(9)?,
+        has_frontmatter: has_fm != 0,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+fn load_schema_map(kb_root: &Path) -> Result<HashMap<String, NoteTypeSchema>, EngineError> {
+    let schemas = MetaStore::list_types(kb_root)?;
+    Ok(schemas.into_iter().map(|s| (s.slug.clone(), s)).collect())
+}
+
+fn walk_kb_files(
+    canon_root: &Path,
+    dir: &Path,
+    ignore_globs: &[String],
+    md_out: &mut HashMap<String, PathBuf>,
+    assets_out: &mut HashMap<String, PathBuf>,
+) -> Result<(), EngineError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            // Skip any symlink escaping kb_root or broken symlinks.
+            let Ok(target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !target.starts_with(canon_root) {
+                continue;
+            }
+            if target.is_dir() {
+                // Do not follow directory symlinks to prevent cycles.
+                continue;
+            }
+        }
+
+        let Ok(rel_path) = verified_rel_path_from_abs(canon_root, &path) else {
+            continue;
+        };
+        if should_ignore_rel_path(&rel_path, ignore_globs) {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_kb_files(canon_root, &path, ignore_globs, md_out, assets_out)?;
+        } else if meta.is_file() {
+            if rel_path.to_ascii_lowercase().ends_with(".md") {
+                md_out.insert(rel_path, path);
+            } else {
+                assets_out.insert(rel_path, path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn delete_note_rows(tx: &rusqlite::Transaction<'_>, note_key: &str) -> Result<(), EngineError> {
+    tx.execute("DELETE FROM notes_fts WHERE note_key = ?1", params![note_key])?;
+    tx.execute("DELETE FROM notes WHERE note_key = ?1", params![note_key])?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_single_note_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rel_path: &str,
+    raw: &str,
+    content_sha256: &str,
+    mtime_ms: i64,
+    byte_size: i64,
+    revision: i64,
+    prev_note_key: Option<&str>,
+    schemas: &HashMap<String, NoteTypeSchema>,
+) -> Result<String, EngineError> {
+    let (fm_opt, _sep, body) = YamlFrontmatter::split_markdown(raw);
+    let body_byte_offset = raw.len() - body.len();
+
+    let note_id = fm_opt.as_ref().and_then(|f| f.id().map(str::to_string));
+    let note_key = note_id
+        .clone()
+        .unwrap_or_else(|| format!("path:{rel_path}"));
+    let folder = folder_of_rel_path(rel_path);
+    let note_type = fm_opt
+        .as_ref()
+        .and_then(|f| f.note_type().map(str::to_string));
+    let has_frontmatter = fm_opt.is_some();
+
+    let blocks = parse_body_blocks(body);
+
+    // Determine title: frontmatter `title` -> first H1 heading -> filename stem.
+    let title = fm_opt
+        .as_ref()
+        .and_then(|f| f.title().map(str::to_string))
+        .or_else(|| {
+            blocks.iter().find_map(|b| match &b.kind {
+                BlockKind::Heading {
+                    level: 1,
+                    marker_range,
+                } => {
+                    let t = b.raw[marker_range.end..].trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| stem_of_rel_path(rel_path).to_string());
+
+    let now_iso = ms_to_rfc3339(mtime_ms);
+    let created_at = fm_opt
+        .as_ref()
+        .and_then(|f| f.created_at().map(str::to_string))
+        .unwrap_or_else(|| now_iso.clone());
+    let updated_at = fm_opt
+        .as_ref()
+        .and_then(|f| f.updated_at().map(str::to_string))
+        .unwrap_or(now_iso);
+
+    let word_count = count_mixed_words(body) as i64;
+    let fm_json = fm_opt.as_ref().map(|f| {
+        serde_json::to_string(&Value::Object(f.to_json_map())).unwrap_or_else(|_| "{}".to_string())
+    });
+
+    // If note_key migrated (e.g. `path:foo.md` -> `nt_<ulid>`), clean old rows cleanly.
+    if let Some(old_key) = prev_note_key
+        && old_key != note_key
+    {
+        delete_note_rows(tx, old_key)?;
+    }
+    delete_note_rows(tx, &note_key)?;
+
+    tx.execute(
+        "INSERT INTO notes (
+            note_key, note_id, rel_path, folder, title, note_type, revision,
+            content_sha256, mtime_ms, byte_size, word_count, has_frontmatter,
+            frontmatter_json, diagnostics_json, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15)",
+        params![
+            note_key,
+            note_id,
+            rel_path,
+            folder,
+            title,
+            note_type,
+            revision,
+            content_sha256,
+            mtime_ms,
+            byte_size,
+            word_count,
+            i64::from(has_frontmatter),
+            fm_json,
+            created_at,
+            updated_at,
+        ],
+    )?;
+
+    // Extract tags (frontmatter + body AST), anchors (headings + ^block-id), and links.
+    let mut raw_tags: HashSet<String> = HashSet::new();
+    if let Some(fm) = &fm_opt {
+        for t in fm.tags() {
+            raw_tags.insert(t);
+        }
+    }
+
+    let mut extracted_links: Vec<ExtractedLink> = Vec::new();
+    let mut anchors: Vec<NoteAnchor> = Vec::new();
+
+    // Calculate line number and byte offset of each parsed block inside `raw`.
+    let fm_line_offset = raw[..body_byte_offset].bytes().filter(|&b| b == b'\n').count();
+    let mut cur_line = fm_line_offset + 1;
+    let mut cur_byte = body_byte_offset;
+
+    for (b_idx, block) in blocks.iter().enumerate() {
+        if b_idx > 0 {
+            cur_byte += 1; // '\n' separator
+        }
+        let block_line_count = block.raw.bytes().filter(|&b| b == b'\n').count() + 1;
+
+        match &block.kind {
+            BlockKind::Heading {
+                level,
+                marker_range,
+            } => {
+                let heading_text = block.raw[marker_range.end..].trim();
+                if !heading_text.is_empty() {
+                    let (clean_label, blk_id) = strip_trailing_block_id(heading_text);
+                    anchors.push(NoteAnchor {
+                        kind: "heading".to_string(),
+                        anchor_id: clean_label.to_string(),
+                        label: clean_label.to_string(),
+                        level: Some(*level),
+                        line_no: cur_line,
+                    });
+                    if let Some(bid) = blk_id {
+                        anchors.push(NoteAnchor {
+                            kind: "block".to_string(),
+                            anchor_id: format!("^{bid}"),
+                            label: clean_label.to_string(),
+                            level: None,
+                            line_no: cur_line,
+                        });
+                    }
+                }
+            }
+            BlockKind::EmbedBlock {
+                note_path,
+                heading,
+                block_ref,
+                alias,
+                raw_range,
+                ..
+            } => {
+                let subpath = build_subpath(heading.as_deref(), block_ref.as_deref());
+                extracted_links.push(ExtractedLink {
+                    raw_target: note_path.clone(),
+                    subpath,
+                    alias: alias.clone(),
+                    kind: "embed",
+                    byte_start: Some(cur_byte + raw_range.start),
+                    byte_end: Some(cur_byte + raw_range.end),
+                });
+            }
+            BlockKind::Table { table } => {
+                for cell in &table.header {
+                    collect_inline_tags_and_links(
+                        &cell.inline,
+                        cur_byte,
+                        &mut raw_tags,
+                        &mut extracted_links,
+                    );
+                }
+                for row in &table.rows {
+                    for cell in row {
+                        collect_inline_tags_and_links(
+                            &cell.inline,
+                            cur_byte,
+                            &mut raw_tags,
+                            &mut extracted_links,
+                        );
+                    }
+                }
+            }
+            _ => {
+                // Detect explicit trailing `^block-id` on paragraphs, list items, quotes, etc.
+                if !matches!(
+                    block.kind,
+                    BlockKind::CodeFence { .. }
+                        | BlockKind::MermaidBlock { .. }
+                        | BlockKind::MathBlock { .. }
+                ) && let Some((snippet, bid)) = strip_trailing_block_id_option(&block.raw)
+                {
+                    anchors.push(NoteAnchor {
+                        kind: "block".to_string(),
+                        anchor_id: format!("^{bid}"),
+                        label: snippet.trim().chars().take(80).collect(),
+                        level: None,
+                        line_no: cur_line,
+                    });
+                }
+            }
+        }
+
+        collect_inline_tags_and_links(
+            &block.inline,
+            cur_byte,
+            &mut raw_tags,
+            &mut extracted_links,
+        );
+
+        cur_byte += block.raw.len();
+        cur_line += block_line_count;
+    }
+
+    // Insert expanded nested tags (`a/b/c` -> `a/b/c`, `a/b`, `a`).
+    let mut expanded_tags: HashSet<String> = HashSet::new();
+    for t in &raw_tags {
+        let mut parts = Vec::new();
+        for seg in t.split('/').filter(|s| !s.is_empty()) {
+            parts.push(seg);
+            expanded_tags.insert(parts.join("/"));
+        }
+    }
+    let mut sorted_tags: Vec<String> = expanded_tags.into_iter().collect();
+    sorted_tags.sort();
+    for tag in &sorted_tags {
+        tx.execute(
+            "INSERT OR IGNORE INTO note_tags (note_key, tag) VALUES (?1, ?2)",
+            params![note_key, tag],
+        )?;
+    }
+
+    // Insert anchors.
+    for anchor in &anchors {
+        tx.execute(
+            "INSERT OR IGNORE INTO note_anchors (note_key, kind, anchor_id, label, level, line_no)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                note_key,
+                anchor.kind,
+                anchor.anchor_id,
+                anchor.label,
+                anchor.level.map(i64::from),
+                anchor.line_no as i64,
+            ],
+        )?;
+    }
+
+    // Insert frontmatter properties + extract relation links.
+    let schema = note_type.as_deref().and_then(|slug| schemas.get(slug));
+    if let Some(fm) = &fm_opt {
+        for (prop_key, val) in fm.to_json_map() {
+            let field_kind = schema
+                .and_then(|s| s.fields.iter().find(|f| f.key == prop_key))
+                .map(|f| f.kind);
+            index_property_value(tx, &note_key, &prop_key, &val, field_kind, &mut extracted_links)?;
+        }
+    }
+
+    // Insert links (target_note_key resolved right after).
+    for lk in &extracted_links {
+        let norm = normalize_link_key(&lk.raw_target, &folder, lk.kind);
+        tx.execute(
+            "INSERT INTO links (
+                source_note_key, raw_target, normalized_key, target_note_key,
+                subpath, alias, kind, byte_start, byte_end
+             ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                note_key,
+                lk.raw_target,
+                norm,
+                lk.subpath,
+                lk.alias,
+                lk.kind,
+                lk.byte_start.map(|v| v as i64),
+                lk.byte_end.map(|v| v as i64),
+            ],
+        )?;
+    }
+
+    // Insert FTS5 document (including camelCase-split tokens in body for identifier recall).
+    let aliases_text = fm_opt
+        .as_ref()
+        .map(|f| f.aliases().join(" "))
+        .unwrap_or_default();
+    let tags_text = sorted_tags.join(" ");
+    tx.execute(
+        "INSERT INTO notes_fts (note_key, title, aliases, tags, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![note_key, title, aliases_text, tags_text, body],
+    )?;
+
+    Ok(note_key)
+}
+
+fn index_property_value(
+    tx: &rusqlite::Transaction<'_>,
+    note_key: &str,
+    prop_key: &str,
+    val: &Value,
+    field_kind: Option<FieldKind>,
+    extracted_links: &mut Vec<ExtractedLink>,
+) -> Result<(), EngineError> {
+    match val {
+        Value::Null | Value::Object(_) => {}
+        Value::Bool(b) => {
+            tx.execute(
+                "INSERT OR IGNORE INTO note_properties (note_key, prop_key, value_kind, text_val, num_val)
+                 VALUES (?1, ?2, 'boolean', ?3, ?4)",
+                params![note_key, prop_key, if *b { "true" } else { "false" }, if *b { 1.0 } else { 0.0 }],
+            )?;
+        }
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO note_properties (note_key, prop_key, value_kind, text_val, num_val)
+                     VALUES (?1, ?2, 'number', ?3, ?4)",
+                    params![note_key, prop_key, n.to_string(), f],
+                )?;
+            }
+        }
+        Value::String(s) => {
+            let is_relation = field_kind == Some(FieldKind::Relation)
+                || (prop_key != "id" && (s.starts_with("nt_") || s.starts_with("path:")));
+            let kind_str = if is_relation {
+                "relation"
+            } else if matches!(field_kind, Some(FieldKind::Date | FieldKind::Datetime)) {
+                "date"
+            } else {
+                "text"
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO note_properties (note_key, prop_key, value_kind, text_val, num_val)
+                 VALUES (?1, ?2, ?3, ?4, NULL)",
+                params![note_key, prop_key, kind_str, s],
+            )?;
+            if is_relation && !s.trim().is_empty() {
+                extracted_links.push(ExtractedLink {
+                    raw_target: s.trim().to_string(),
+                    subpath: None,
+                    alias: None,
+                    kind: "relation",
+                    byte_start: None,
+                    byte_end: None,
+                });
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                index_property_value(tx, note_key, prop_key, item, field_kind, extracted_links)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_inline_tags_and_links(
+    nodes: &[InlineNode],
+    block_byte_offset: usize,
+    tags_out: &mut HashSet<String>,
+    links_out: &mut Vec<ExtractedLink>,
+) {
+    for node in nodes {
+        match node {
+            InlineNode::Tag { name, .. } => {
+                tags_out.insert(name.clone());
+            }
+            InlineNode::Wikilink {
+                range,
+                note_path,
+                heading,
+                block_ref,
+                alias,
+                ..
+            } => {
+                links_out.push(ExtractedLink {
+                    raw_target: note_path.clone(),
+                    subpath: build_subpath(heading.as_deref(), block_ref.as_deref()),
+                    alias: alias.clone(),
+                    kind: "wikilink",
+                    byte_start: Some(block_byte_offset + range.start),
+                    byte_end: Some(block_byte_offset + range.end),
+                });
+            }
+            InlineNode::Embed {
+                range,
+                note_path,
+                heading,
+                block_ref,
+                alias,
+                ..
+            } => {
+                links_out.push(ExtractedLink {
+                    raw_target: note_path.clone(),
+                    subpath: build_subpath(heading.as_deref(), block_ref.as_deref()),
+                    alias: alias.clone(),
+                    kind: "embed",
+                    byte_start: Some(block_byte_offset + range.start),
+                    byte_end: Some(block_byte_offset + range.end),
+                });
+            }
+            InlineNode::Link {
+                range,
+                url,
+                children,
+                ..
+            } => {
+                if !is_external_url(url) && !url.starts_with('#') {
+                    let (path_part, frag) = match url.split_once('#') {
+                        Some((p, f)) => (p, Some(format!("#{f}"))),
+                        None => (url.as_str(), None),
+                    };
+                    if !path_part.is_empty() {
+                        links_out.push(ExtractedLink {
+                            raw_target: path_part.to_string(),
+                            subpath: frag,
+                            alias: None,
+                            kind: "markdown_link",
+                            byte_start: Some(block_byte_offset + range.start),
+                            byte_end: Some(block_byte_offset + range.end),
+                        });
+                    }
+                }
+                collect_inline_tags_and_links(children, block_byte_offset, tags_out, links_out);
+            }
+            InlineNode::Bold { children, .. }
+            | InlineNode::Italic { children, .. }
+            | InlineNode::Strikethrough { children, .. }
+            | InlineNode::Highlight { children, .. } => {
+                collect_inline_tags_and_links(children, block_byte_offset, tags_out, links_out);
+            }
+            InlineNode::InlineCode { .. }
+            | InlineNode::InlineMath { .. }
+            | InlineNode::AutoLink { .. }
+            | InlineNode::EscapedChar { .. } => {}
+        }
+    }
+}
+
+fn build_subpath(heading: Option<&str>, block_ref: Option<&str>) -> Option<String> {
+    match (heading, block_ref) {
+        (Some(h), Some(b)) => Some(format!("#{h}#^{b}")),
+        (Some(h), None) => Some(format!("#{h}")),
+        (None, Some(b)) => Some(format!("^{b}")),
+        (None, None) => None,
+    }
+}
+
+fn is_external_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("data:")
+        || lower.starts_with("ftp://")
+}
+
+/// In-memory lookup table for fast link target resolution (`exact id > exact path > unique stem > unique alias`).
+pub(crate) struct LinkLookup {
+    by_key: HashMap<String, String>,
+    by_rel_path: HashMap<String, String>,
+    by_rel_no_ext: HashMap<String, String>,
+    by_stem_exact: HashMap<String, Vec<String>>,
+    by_stem_lower: HashMap<String, Vec<String>>,
+    by_alias_lower: HashMap<String, Vec<String>>,
+    folder_by_key: HashMap<String, String>,
+}
+
+impl LinkLookup {
+    pub(crate) fn load(conn: &Connection) -> Result<Self, EngineError> {
+        let mut by_key = HashMap::new();
+        let mut by_rel_path = HashMap::new();
+        let mut by_rel_no_ext = HashMap::new();
+        let mut by_stem_exact: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_stem_lower: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_alias_lower: HashMap<String, Vec<String>> = HashMap::new();
+        let mut folder_by_key = HashMap::new();
+
+        let mut stmt = conn.prepare(
+            "SELECT note_key, note_id, rel_path, folder, frontmatter_json FROM notes",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (note_key, note_id, rel_path, folder, fm_json) = r?;
+            by_key.insert(note_key.clone(), note_key.clone());
+            if let Some(nid) = note_id {
+                by_key.insert(nid, note_key.clone());
+            }
+            by_key.insert(format!("path:{rel_path}"), note_key.clone());
+
+            by_rel_path.insert(rel_path.clone(), note_key.clone());
+            by_rel_path.insert(rel_path.to_lowercase(), note_key.clone());
+            let no_ext = strip_md_ext(&rel_path);
+            by_rel_no_ext.insert(no_ext.to_string(), note_key.clone());
+            by_rel_no_ext.insert(no_ext.to_lowercase(), note_key.clone());
+
+            let stem = stem_of_rel_path(&rel_path);
+            by_stem_exact
+                .entry(stem.to_string())
+                .or_default()
+                .push(note_key.clone());
+            by_stem_lower
+                .entry(stem.to_lowercase())
+                .or_default()
+                .push(note_key.clone());
+
+            if let Some(fm_str) = fm_json
+                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&fm_str)
+                && let Some(Value::Array(aliases)) = map.get("aliases")
+            {
+                for a in aliases.iter().filter_map(Value::as_str) {
+                    let key = a.trim().to_lowercase();
+                    if !key.is_empty() {
+                        by_alias_lower
+                            .entry(key)
+                            .or_default()
+                            .push(note_key.clone());
+                    }
+                }
+            }
+
+            folder_by_key.insert(note_key, folder);
+        }
+
+        Ok(Self {
+            by_key,
+            by_rel_path,
+            by_rel_no_ext,
+            by_stem_exact,
+            by_stem_lower,
+            by_alias_lower,
+            folder_by_key,
+        })
+    }
+
+    pub(crate) fn exists_relation(&self, target: &str) -> bool {
+        let trimmed = target.trim();
+        self.by_key.contains_key(trimmed)
+            || self.by_rel_path.contains_key(trimmed)
+            || self.by_rel_no_ext.contains_key(trimmed)
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        source_note_key: &str,
+        raw_target: &str,
+        kind: &str,
+    ) -> Option<String> {
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty() {
+            // Same-note `#heading` or `#^block` link resolves to self.
+            return Some(source_note_key.to_string());
+        }
+
+        // 1. Exact note_id / note_key (`nt_...` or `path:...`)
+        if let Some(k) = self.by_key.get(trimmed) {
+            return Some(k.clone());
+        }
+
+        // 2. Relative markdown link resolution against source folder
+        if kind == "markdown_link" {
+            let src_folder = self
+                .folder_by_key
+                .get(source_note_key)
+                .map(String::as_str)
+                .unwrap_or("");
+            if let Some(joined) = resolve_relative_posix(src_folder, trimmed) {
+                if let Some(k) = self.by_rel_path.get(&joined) {
+                    return Some(k.clone());
+                }
+                if let Some(k) = self.by_rel_no_ext.get(strip_md_ext(&joined)) {
+                    return Some(k.clone());
+                }
+            }
+        }
+
+        // 3. Exact relative path (with or without `.md`)
+        let clean = trimmed.trim_start_matches("./");
+        if let Some(k) = self.by_rel_path.get(clean) {
+            return Some(k.clone());
+        }
+        let no_ext = strip_md_ext(clean);
+        if let Some(k) = self.by_rel_no_ext.get(no_ext) {
+            return Some(k.clone());
+        }
+        if let Some(k) = self.by_rel_no_ext.get(&no_ext.to_lowercase()) {
+            return Some(k.clone());
+        }
+
+        // 4. Unique filename stem across KB (exact case first, then lowercase)
+        if !no_ext.contains('/') {
+            if let Some(matches) = self.by_stem_exact.get(no_ext)
+                && matches.len() == 1
+            {
+                return Some(matches[0].clone());
+            }
+            if let Some(matches) = self.by_stem_lower.get(&no_ext.to_lowercase())
+                && matches.len() == 1
+            {
+                return Some(matches[0].clone());
+            }
+            // 5. Unique alias match
+            if let Some(matches) = self.by_alias_lower.get(&no_ext.to_lowercase())
+                && matches.len() == 1
+            {
+                return Some(matches[0].clone());
+            }
+        }
+
+        None
+    }
+}
+
+fn resolve_all_links_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(usize, usize), EngineError> {
+    let lookup = LinkLookup::load(tx)?;
+    let rows: Vec<(i64, String, String, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, source_note_key, raw_target, kind FROM links")?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        let mut v = Vec::new();
+        for item in mapped {
+            v.push(item?);
+        }
+        v
+    };
+
+    let mut total = 0usize;
+    let mut ghosts = 0usize;
+    let mut update_stmt =
+        tx.prepare("UPDATE links SET target_note_key = ?1 WHERE id = ?2")?;
+    for (id, src_key, raw_target, kind) in rows {
+        total += 1;
+        let resolved = lookup.resolve(&src_key, &raw_target, &kind);
+        if resolved.is_none() {
+            ghosts += 1;
+        }
+        update_stmt.execute(params![resolved, id])?;
+    }
+    Ok((total, ghosts))
+}
+
+fn resolve_incremental_links_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    note_key: &str,
+    old_note_key: Option<&str>,
+    rel_path: &str,
+) -> Result<(), EngineError> {
+    let lookup = LinkLookup::load(tx)?;
+    let stem_lower = stem_of_rel_path(rel_path).to_lowercase();
+    let no_ext_lower = strip_md_ext(rel_path).to_lowercase();
+
+    // Only re-resolve:
+    // 1. Outgoing links of this note,
+    // 2. Incoming links currently pointing to `note_key` or `old_note_key`,
+    // 3. Unresolved links (`target_note_key IS NULL`) or stem-matching links that might now resolve/disambiguate.
+    let rows: Vec<(i64, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, source_note_key, raw_target, kind FROM links
+             WHERE source_note_key = ?1
+                OR target_note_key = ?1
+                OR (?2 IS NOT NULL AND target_note_key = ?2)
+                OR target_note_key IS NULL
+                OR normalized_key = ?3
+                OR normalized_key = ?4",
+        )?;
+        let mapped = stmt.query_map(
+            params![note_key, old_note_key, stem_lower, no_ext_lower],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let mut v = Vec::new();
+        for item in mapped {
+            v.push(item?);
+        }
+        v
+    };
+
+    let mut update_stmt =
+        tx.prepare("UPDATE links SET target_note_key = ?1 WHERE id = ?2")?;
+    for (id, src_key, raw_target, kind) in rows {
+        let resolved = lookup.resolve(&src_key, &raw_target, &kind);
+        update_stmt.execute(params![resolved, id])?;
+    }
+    Ok(())
+}
+
+fn refresh_schema_diagnostics_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    schemas: &HashMap<String, NoteTypeSchema>,
+    only_note_key: Option<&str>,
+) -> Result<(), EngineError> {
+    let lookup = LinkLookup::load(tx)?;
+    let notes_to_check: Vec<(String, Option<String>, Option<String>)> = match only_note_key {
+        Some(k) => {
+            let row = tx
+                .query_row(
+                    "SELECT note_key, note_type, frontmatter_json FROM notes WHERE note_key = ?1",
+                    params![k],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            row.into_iter().collect()
+        }
+        None => {
+            let mut stmt =
+                tx.prepare("SELECT note_key, note_type, frontmatter_json FROM notes")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        }
+    };
+
+    let mut upd =
+        tx.prepare("UPDATE notes SET diagnostics_json = ?1 WHERE note_key = ?2")?;
+    for (note_key, note_type, fm_json) in notes_to_check {
+        let diags_json = if let Some(slug) = note_type.as_deref()
+            && let Some(schema) = schemas.get(slug)
+        {
+            let fm = fm_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| match v {
+                    Value::Object(map) => {
+                        let mut yf = YamlFrontmatter::new();
+                        for (k, val) in map {
+                            yf.set(k, val);
+                        }
+                        Some(yf)
+                    }
+                    _ => None,
+                });
+            let diags = validate_note_properties(fm.as_ref(), schema, |target| {
+                lookup.exists_relation(target)
+            });
+            Some(serde_json::to_string(&diags)?)
+        } else {
+            Some("[]".to_string())
+        };
+        upd.execute(params![diags_json, note_key])?;
+    }
+    Ok(())
+}
+
+fn load_existing_assets_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<HashMap<String, (i64, i64)>, EngineError> {
+    let mut stmt = tx.prepare("SELECT rel_path, mtime_ms, byte_size FROM assets")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let (p, m, s) = r?;
+        map.insert(p, (m, s));
+    }
+    Ok(map)
+}
+
+// ---------------------------------------------------------------------------
+// Text, Path, Hashing & Search Scoring Helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn system_time_to_ms(st: Option<std::time::SystemTime>) -> i64 {
+    st.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn ms_to_rfc3339(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339()
+}
+
+pub(crate) fn strip_md_ext(path: &str) -> &str {
+    path.strip_suffix(".md")
+        .or_else(|| path.strip_suffix(".MD"))
+        .unwrap_or(path)
+}
+
+pub(crate) fn stem_of_rel_path(rel_path: &str) -> &str {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    strip_md_ext(file_name)
+}
+
+pub(crate) fn normalize_link_key(raw_target: &str, source_folder: &str, kind: &str) -> String {
+    let trimmed = raw_target.trim();
+    if kind == "markdown_link"
+        && let Some(resolved) = resolve_relative_posix(source_folder, trimmed)
+    {
+        return strip_md_ext(&resolved).to_lowercase();
+    }
+    strip_md_ext(trimmed.trim_start_matches("./")).to_lowercase()
+}
+
+pub(crate) fn resolve_relative_posix(base_folder: &str, rel: &str) -> Option<String> {
+    let mut stack: Vec<&str> = if base_folder.is_empty() {
+        Vec::new()
+    } else {
+        base_folder.split('/').collect()
+    };
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
+fn strip_trailing_block_id(s: &str) -> (&str, Option<&str>) {
+    match strip_trailing_block_id_option(s) {
+        Some((head, id)) => (head, Some(id)),
+        None => (s, None),
+    }
+}
+
+fn strip_trailing_block_id_option(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_end();
+    let idx = trimmed.rfind(" ^")?;
+    let id = &trimmed[idx + 2..];
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some((trimmed[..idx].trim_end(), id))
+    } else {
+        None
+    }
+}
+
+fn count_mixed_words(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_ascii_word = false;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            if in_ascii_word {
+                in_ascii_word = false;
+            }
+            count += 1;
+        } else if ch.is_alphanumeric() {
+            if !in_ascii_word {
+                count += 1;
+                in_ascii_word = true;
+            }
+        } else {
+            in_ascii_word = false;
+        }
+    }
+    count
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    )
+}
+
+/// Splits a query into whitespace terms plus camelCase sub-tokens (for code identifier recall).
+fn split_query_terms(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in query.split_whitespace() {
+        let cleaned = raw.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(cleaned.to_lowercase()) {
+            out.push(cleaned.to_string());
+        }
+        // Split camelCase / snake_case identifiers into sub-tokens (e.g. `DocumentBuffer` -> `Document`, `Buffer`)
+        let sub_tokens = split_identifier_parts(cleaned);
+        if sub_tokens.len() > 1 {
+            for part in sub_tokens {
+                if part.chars().count() >= 2 && seen.insert(part.to_lowercase()) {
+                    out.push(part);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn split_identifier_parts(token: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in token.chars() {
+        if ch == '_' || ch == '-' || ch == '/' || ch == '.' {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        } else if ch.is_ascii_uppercase() && prev_lower {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch);
+            prev_lower = false;
+        } else {
+            prev_lower = ch.is_ascii_lowercase();
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn score_candidate(
+    full_query_lower: &str,
+    primary_tokens: &[String],
+    expanded_tokens: &[String],
+    title: &str,
+    aliases: &str,
+    tags: &str,
+    body: &str,
+) -> f64 {
+    let title_l = title.to_lowercase();
+    let aliases_l = aliases.to_lowercase();
+    let tags_l = tags.to_lowercase();
+    let body_l = body.to_lowercase();
+
+    let mut score = 0.0f64;
+
+    if title_l == full_query_lower {
+        score += 120.0;
+    } else if title_l.contains(full_query_lower) {
+        score += 60.0;
+    }
+    if aliases_l.contains(full_query_lower) {
+        score += 45.0;
+    }
+    if tags_l.contains(full_query_lower) {
+        score += 30.0;
+    }
+    if body_l.contains(full_query_lower) {
+        let count = body_l.matches(full_query_lower).count().min(10) as f64;
+        score += 18.0 + count * 4.0;
+    }
+
+    let mut matched_primary = 0usize;
+    for tok in primary_tokens {
+        let mut hit = false;
+        if title_l.contains(tok.as_str()) {
+            score += 25.0;
+            hit = true;
+        }
+        if aliases_l.contains(tok.as_str()) {
+            score += 20.0;
+            hit = true;
+        }
+        if tags_l.contains(tok.as_str()) {
+            score += 15.0;
+            hit = true;
+        }
+        if body_l.contains(tok.as_str()) {
+            let count = body_l.matches(tok.as_str()).count().min(8) as f64;
+            score += 8.0 + count * 2.0;
+            hit = true;
+        }
+        if hit {
+            matched_primary += 1;
+        }
+    }
+
+    // Bonus when all primary query terms match.
+    if !primary_tokens.is_empty() && matched_primary == primary_tokens.len() {
+        score += 20.0;
+    }
+
+    // Sub-token recall bonus (camelCase / snake_case parts).
+    for tok in expanded_tokens {
+        if primary_tokens.contains(tok) {
+            continue;
+        }
+        if title_l.contains(tok.as_str()) {
+            score += 10.0;
+        } else if body_l.contains(tok.as_str()) {
+            score += 5.0;
+        }
+    }
+
+    score
+}
+
+fn build_context_snippet(body: &str, title: &str, terms_lower: &[String]) -> String {
+    if body.trim().is_empty() {
+        return title.to_string();
+    }
+    let body_lower = body.to_lowercase();
+    let match_pos = terms_lower
+        .iter()
+        .filter_map(|t| body_lower.find(t.as_str()))
+        .min();
+
+    let center = match match_pos {
+        Some(p) => {
+            // Note: lowercasing CJK/ASCII preserves UTF-8 lengths in almost all cases; clamp safely.
+            crate::model::clamp_to_char_boundary(body, p)
+        }
+        None => 0,
+    };
+
+    let start = crate::model::clamp_to_char_boundary(body, center.saturating_sub(60));
+    let end = crate::model::clamp_to_char_boundary(body, (center + 140).min(body.len()));
+    let slice = body[start..end].replace('\n', " ").trim().to_string();
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(&slice);
+    if end < body.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+pub fn guess_mime_type(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".txt") || lower.ends_with(".md") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}

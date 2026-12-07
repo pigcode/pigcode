@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::bots::{
     BotEstopStatus, BotId, BotItemSummary, BotRoutineRunSummary, BotSummary, BotTaskSummary,
 };
+use crate::kb::{KbChangeKind, KbId, KbNoteChangeKind, KbSchemaChangeKind, KbSummary};
 use crate::rpc::ErrorCode;
 use crate::{DESKTOP_MAX_MESSAGE_BYTES, MOBILE_MAX_MESSAGE_BYTES};
 
@@ -2650,5 +2651,35 @@ pub enum HostEvent {
     },
     BotChannelDispatchChanged {
         dispatch: crate::bots::BotChannelDispatch,
+    },
+    KbChanged {
+        kb_id: KbId,
+        kind: KbChangeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kb: Option<KbSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indexed_notes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_notes: Option<u64>,
+    },
+    KbNoteChanged {
+        kb_id: KbId,
+        note_key: String,
+        rel_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_rel_path: Option<String>,
+        revision: u64,
+        kind: KbNoteChangeKind,
+        actor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_group_id: Option<String>,
+    },
+    KbSchemaChanged {
+        kb_id: KbId,
+        kind: KbSchemaChangeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug: Option<String>,
+        #[serde(default)]
+        removed: bool,
     },
 }

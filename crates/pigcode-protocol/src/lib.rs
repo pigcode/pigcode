@@ -12,6 +12,7 @@ pub mod pairing;
 pub mod relay;
 pub mod rpc;
 pub mod schema;
+pub mod kb;
 
 /// Protocol major version negotiated during `session.hello` / `session.welcome`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -129,6 +130,40 @@ pub use relay::{
 pub use rpc::{
     ErrorCode, JSONRPC_VERSION, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest,
     RpcSuccess, RpcValidationError,
+};
+pub use kb::{
+    KB_ASSET_MAX_CHUNK_BYTES, KB_DEFAULT_SEARCH_LIMIT, KB_DEFAULT_TRASH_RETENTION_DAYS,
+    KB_DEFAULT_VIEW_PAGE_SIZE, KB_SCHEMA_VERSION, KbAgentPolicy, KbAnchor, KbAnchorKind,
+    KbAssetConfig, KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetStrategy, KbAssetSummary,
+    KbAssetUploadChunkParams, KbAssetUploadChunkResult, KbBacklinkItem, KbBookmarkItem,
+    KbBookmarksListParams, KbBookmarksListResult, KbBookmarksSetParams, KbBookmarksSetResult,
+    KbChangeKind, KbChangedParams, KbConfigureParams, KbConfigureResult, KbConflictDetail,
+    KbCreateParams, KbCreateResult, KbDailyNotesConfig, KbDailyOpenParams, KbDailyOpenResult,
+    KbDataView, KbDiagnosticKind, KbDistillCommitParams, KbDistillCommitResult, KbDistillDraft,
+    KbDistillPreviewParams, KbDistillPreviewResult, KbFieldDef, KbFieldKind, KbFilterExpr,
+    KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
+    KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult, KbHistoryListParams,
+    KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult, KbId, KbImportExternalParams,
+    KbImportExternalResult, KbImportReport, KbImportSourceKind, KbInboxConfig, KbLinkKind,
+    KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksConfig, KbLinksOutlinksParams,
+    KbLinksOutlinksResult, KbListParams, KbListResult, KbManifest, KbMountProjectParams,
+    KbMountProjectResult, KbNoteChangeKind, KbNoteChangedParams, KbNoteCreateParams,
+    KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams,
+    KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult, KbNoteRestoreParams,
+    KbNoteRestoreResult, KbNoteSource, KbNoteSummary, KbNoteType, KbNoteUpdateParams,
+    KbNoteUpdateResult, KbOutlinkItem, KbProjectMount, KbPropertyDiagnostic, KbRegisterParams,
+    KbRegisterResult, KbReindexParams, KbReindexResult, KbSchemaChangeKind, KbSchemaChangedParams,
+    KbSearchHit, KbSearchParams, KbSearchQuery, KbSearchResult, KbSelectOption, KbSnapshotId,
+    KbSnapshotReason, KbSnapshotSummary, KbSortDirection, KbSortRule, KbSubscribeParams,
+    KbSubscribeResult, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
+    KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashId, KbTrashItem,
+    KbTrashItemKind, KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult,
+    KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult,
+    KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
+    KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
+    KbUnsubscribeParams, KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup,
+    KbViewLayout, KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult,
+    KbViewRow, KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
 };
 
 #[cfg(test)]
