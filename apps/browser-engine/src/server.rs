@@ -22,9 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::time::timeout;
-#[cfg(unix)]
-use tracing::warn;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::cdp::{CdpEvent, DiagnosticsBuffer};
 use crate::cef_runtime::CefOsrConfig;
@@ -385,6 +383,17 @@ pub async fn start_browser_engine_server(
         listener
     };
 
+    #[cfg(windows)]
+    let (pipe_name, mut next_server) = {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let pipe_name = crate::transport::windows_pipe_name(&socket_path);
+        let server = ServerOptions::new()
+            .reject_remote_clients(true)
+            .first_pipe_instance(true)
+            .create(&pipe_name)?;
+        (pipe_name, server)
+    };
+
     let state_loop = Arc::clone(&state);
     let sock_clone = socket_path.clone();
 
@@ -421,25 +430,31 @@ pub async fn start_browser_engine_server(
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ServerOptions;
-            let pipe_name = crate::transport::windows_pipe_name(&sock_clone);
-            let mut first = true;
             loop {
-                let mut opts = ServerOptions::new();
-                opts.reject_remote_clients(true);
-                if first {
-                    opts.first_pipe_instance(true);
-                    first = false;
-                }
-                let Ok(server) = opts.create(&pipe_name) else {
-                    break;
-                };
                 tokio::select! {
                     () = state_loop.shutdown.notified() => break,
-                    res = server.connect() => {
+                    res = next_server.connect() => {
+                        let connected = next_server;
+                        let mut opts = ServerOptions::new();
+                        opts.reject_remote_clients(true);
+                        match opts.create(&pipe_name) {
+                            Ok(replacement) => next_server = replacement,
+                            Err(err) => {
+                                warn!(error = %err, "browser engine named pipe create error");
+                                if res.is_ok() {
+                                    let st = Arc::clone(&state_loop);
+                                    tokio::spawn(async move {
+                                        let (reader, writer) = tokio::io::split(connected);
+                                        handle_client_connection(st, reader, writer).await;
+                                    });
+                                }
+                                break;
+                            }
+                        }
                         if res.is_ok() {
                             let st = Arc::clone(&state_loop);
                             tokio::spawn(async move {
-                                let (reader, writer) = tokio::io::split(server);
+                                let (reader, writer) = tokio::io::split(connected);
                                 handle_client_connection(st, reader, writer).await;
                             });
                         }
