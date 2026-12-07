@@ -47,12 +47,24 @@ impl FrameContext {
     }
 
     pub fn matches(&self, current: &Self) -> bool {
-        self.displays == current.displays
-            && match (&self.window, &current.window) {
-                (Some(a), Some(b)) => a.same_window(b) && a.bounds == b.bounds,
-                (None, None) => true,
-                _ => false,
+        if self.displays != current.displays {
+            return false;
+        }
+        match (&self.window, &current.window) {
+            (Some(a), Some(b)) => a.same_window(b) && a.bounds == b.bounds,
+            (None, None) => {
+                let mut before = self.visible.iter().filter(|w| !w.is_minimized);
+                let mut after = current.visible.iter().filter(|w| !w.is_minimized);
+                loop {
+                    match (before.next(), after.next()) {
+                        (None, None) => return true,
+                        (Some(a), Some(b)) if a.same_window(b) && a.bounds == b.bounds => continue,
+                        _ => return false,
+                    }
+                }
             }
+            _ => false,
+        }
     }
 }
 

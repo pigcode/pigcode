@@ -181,9 +181,8 @@ impl WindowInput<'_> {
                 Ok(format!("向目标窗口发送 {} 个字符", text.chars().count()))
             }
             ComputerAction::Paste { text, format } => {
-                // Swap system clipboard with formatted payload, send background Cmd+V to the
-                // verified target window, give the app a brief window to consume NSPasteboard,
-                // and unconditionally restore the user's previous clipboard on drop.
+                // Verify target window and foreground guard BEFORE touching the host clipboard.
+                (self.verify)()?;
                 let _clipboard_guard = crate::ClipboardGuard::swap_for_paste(text, *format)?;
                 let (code, flags) = parse_background_key_combo("Cmd+V")?;
                 let down = self.key(code, flags, true, &[])?;

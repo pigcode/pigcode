@@ -246,6 +246,9 @@ pub fn encode_screenshot_guarded(
 /// Used by `pigcode-desktop` to stream live Computer Use preview screenshots onto `rune::Pixels`
 /// without extra image-crate dependencies or `unsafe` code.
 pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImagingError> {
+    const MAX_PNG_DECODE_DIM: u32 = 16_384;
+    const MAX_PNG_DECODE_BYTES: usize = 64 * 1024 * 1024;
+
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     decoder.set_transformations(
         png::Transformations::EXPAND
@@ -255,12 +258,26 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Imagi
     let mut reader = decoder
         .read_info()
         .map_err(|e| ImagingError::PngDecode(e.to_string()))?;
-    let mut buf = vec![
-        0u8;
-        reader
-            .output_buffer_size()
-            .ok_or_else(|| ImagingError::PngDecode("PNG output buffer size overflow".to_owned()))?
-    ];
+    let header = reader.info();
+    if header.width == 0
+        || header.height == 0
+        || header.width > MAX_PNG_DECODE_DIM
+        || header.height > MAX_PNG_DECODE_DIM
+    {
+        return Err(ImagingError::PngDecode(format!(
+            "PNG dimensions {}x{} exceed safety cap ({MAX_PNG_DECODE_DIM})",
+            header.width, header.height
+        )));
+    }
+    let output_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| ImagingError::PngDecode("PNG output buffer size overflow".to_owned()))?;
+    if output_size > MAX_PNG_DECODE_BYTES {
+        return Err(ImagingError::PngDecode(format!(
+            "PNG decoded buffer ({output_size} bytes) exceeds safety cap ({MAX_PNG_DECODE_BYTES} bytes)"
+        )));
+    }
+    let mut buf = vec![0u8; output_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| ImagingError::PngDecode(e.to_string()))?;

@@ -162,10 +162,18 @@ impl CaptureTransform {
     /// Maps a point in VLM image coordinates (`0..vlm_width`, `0..vlm_height`) to global OS logical coordinates.
     #[must_use]
     pub fn vlm_to_global_logical(&self, x_vlm: f64, y_vlm: f64) -> [i32; 2] {
-        let clamped_x = x_vlm.clamp(0.0, self.vlm_width as f64);
-        let clamped_y = y_vlm.clamp(0.0, self.vlm_height as f64);
-        let local_x = (clamped_x * (self.logical_width as f64) / (self.vlm_width as f64)).round();
-        let local_y = (clamped_y * (self.logical_height as f64) / (self.vlm_height as f64)).round();
+        let vlm_w = f64::from(self.vlm_width.max(1));
+        let vlm_h = f64::from(self.vlm_height.max(1));
+        let safe_x = if x_vlm.is_finite() { x_vlm } else { 0.0 };
+        let safe_y = if y_vlm.is_finite() { y_vlm } else { 0.0 };
+        let clamped_x = safe_x.clamp(0.0, vlm_w);
+        let clamped_y = safe_y.clamp(0.0, vlm_h);
+        let max_local_x = self.logical_width.saturating_sub(1);
+        let max_local_y = self.logical_height.saturating_sub(1);
+        let local_x = ((clamped_x * f64::from(self.logical_width) / vlm_w).round() as u32)
+            .min(max_local_x);
+        let local_y = ((clamped_y * f64::from(self.logical_height) / vlm_h).round() as u32)
+            .min(max_local_y);
         [
             self.origin_x.saturating_add(local_x as i32),
             self.origin_y.saturating_add(local_y as i32),
@@ -175,10 +183,14 @@ impl CaptureTransform {
     /// Maps Gemini's `0..=999` normalized grid coordinate to global OS logical coordinates.
     #[must_use]
     pub fn gemini_grid_to_global_logical(&self, u: u32, v: u32) -> [i32; 2] {
-        let clamped_u = u.min(999) as f64;
-        let clamped_v = v.min(999) as f64;
-        let local_x = (clamped_u * (self.logical_width as f64) / 1000.0).round();
-        let local_y = (clamped_v * (self.logical_height as f64) / 1000.0).round();
+        let clamped_u = f64::from(u.min(999));
+        let clamped_v = f64::from(v.min(999));
+        let max_local_x = self.logical_width.saturating_sub(1);
+        let max_local_y = self.logical_height.saturating_sub(1);
+        let local_x = ((clamped_u * f64::from(self.logical_width) / 1000.0).round() as u32)
+            .min(max_local_x);
+        let local_y = ((clamped_v * f64::from(self.logical_height) / 1000.0).round() as u32)
+            .min(max_local_y);
         [
             self.origin_x.saturating_add(local_x as i32),
             self.origin_y.saturating_add(local_y as i32),
@@ -188,13 +200,15 @@ impl CaptureTransform {
     /// Projects a VLM-space `zoom` region `[x0, y0, x1, y1]` onto the native full-resolution physical buffer.
     #[must_use]
     pub fn zoom_region_to_capture_rect(&self, region_vlm: [u32; 4]) -> RectU32 {
-        let x0 = region_vlm[0].min(region_vlm[2]).min(self.vlm_width);
-        let y0 = region_vlm[1].min(region_vlm[3]).min(self.vlm_height);
-        let x1 = region_vlm[0].max(region_vlm[2]).min(self.vlm_width);
-        let y1 = region_vlm[1].max(region_vlm[3]).min(self.vlm_height);
+        let vlm_w = self.vlm_width.max(1);
+        let vlm_h = self.vlm_height.max(1);
+        let x0 = region_vlm[0].min(region_vlm[2]).min(vlm_w);
+        let y0 = region_vlm[1].min(region_vlm[3]).min(vlm_h);
+        let x1 = region_vlm[0].max(region_vlm[2]).min(vlm_w);
+        let y1 = region_vlm[1].max(region_vlm[3]).min(vlm_h);
 
-        let scale_x = self.capture_phys_width as f64 / self.vlm_width as f64;
-        let scale_y = self.capture_phys_height as f64 / self.vlm_height as f64;
+        let scale_x = f64::from(self.capture_phys_width.max(1)) / f64::from(vlm_w);
+        let scale_y = f64::from(self.capture_phys_height.max(1)) / f64::from(vlm_h);
 
         let px0 = ((x0 as f64) * scale_x).floor() as u32;
         let py0 = ((y0 as f64) * scale_y).floor() as u32;
@@ -226,10 +240,8 @@ pub fn fit_dimensions_within(width: u32, height: u32, max_long_edge: u32) -> (u3
     let h = height.max(1);
     let cap = max_long_edge.max(1);
     let long_edge = w.max(h);
-    let enforce_tiles = cap >= MAX_VISION_TILES;
-    let fits_tiles = |cw: u32, ch: u32| {
-        !enforce_tiles || cw.div_ceil(VISION_TILE_PX) * ch.div_ceil(VISION_TILE_PX) <= MAX_VISION_TILES
-    };
+    let fits_tiles =
+        |cw: u32, ch: u32| cw.div_ceil(VISION_TILE_PX) * ch.div_ceil(VISION_TILE_PX) <= MAX_VISION_TILES;
 
     if long_edge <= cap && fits_tiles(w, h) {
         return (w, h);
@@ -240,12 +252,8 @@ pub fn fit_dimensions_within(width: u32, height: u32, max_long_edge: u32) -> (u3
     } else {
         1.0
     };
-    let tile_ratio = if enforce_tiles {
-        let max_area = f64::from(MAX_VISION_TILES) * f64::from(VISION_TILE_PX * VISION_TILE_PX);
-        (max_area / (f64::from(w) * f64::from(h))).sqrt()
-    } else {
-        1.0
-    };
+    let max_area = f64::from(MAX_VISION_TILES) * f64::from(VISION_TILE_PX * VISION_TILE_PX);
+    let tile_ratio = (max_area / (f64::from(w) * f64::from(h))).sqrt();
     let mut scale = edge_ratio.min(tile_ratio).min(1.0);
     loop {
         let dst_w = ((f64::from(w) * scale).floor().max(1.0) as u32).min(cap);

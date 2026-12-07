@@ -463,6 +463,9 @@ pub struct AxTreeDiff {
     pub changed: Vec<AxNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_ids: Vec<String>,
+    /// `(old_id, new_id)` mapping for unchanged nodes whose backend snapshot ID rotated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchanged_id_remaps: Vec<(String, String)>,
 }
 
 /// Computes a structural diff between `previous` and `current` AX snapshots keyed by `(role, name, bounds)`
@@ -484,6 +487,7 @@ pub fn compute_ax_diff(
             added: Vec::new(),
             changed: Vec::new(),
             removed_ids: Vec::new(),
+            unchanged_id_remaps: Vec::new(),
         };
     };
 
@@ -494,6 +498,9 @@ pub fn compute_ax_diff(
         value: Option<&'a str>,
         enabled: bool,
         focused: bool,
+        is_password: bool,
+        supports_press: bool,
+        supports_set_value: bool,
         checked: Option<bool>,
         expanded: Option<bool>,
         bounds: Option<RectI32>,
@@ -515,6 +522,9 @@ pub fn compute_ax_diff(
             value: n.value.as_deref(),
             enabled: n.enabled,
             focused: n.focused,
+            is_password: n.is_password,
+            supports_press: n.supports_press,
+            supports_set_value: n.supports_set_value,
             checked: n.checked,
             expanded: n.expanded,
             bounds: n.bounds,
@@ -542,6 +552,7 @@ pub fn compute_ax_diff(
     let mut matched_prev = std::collections::HashSet::new();
     let mut added = Vec::new();
     let mut changed = Vec::new();
+    let mut unchanged_id_remaps = Vec::new();
     let mut unchanged_count = 0usize;
 
     for (idx, node) in current.iter().enumerate() {
@@ -550,6 +561,9 @@ pub fn compute_ax_diff(
             matched_prev.insert(old.id.as_str());
             if ax_fingerprint(old) == ax_fingerprint(node) {
                 unchanged_count += 1;
+                if old.id != node.id {
+                    unchanged_id_remaps.push((old.id.clone(), node.id.clone()));
+                }
             } else {
                 changed.push(node.clone());
             }
@@ -573,6 +587,7 @@ pub fn compute_ax_diff(
         added,
         changed,
         removed_ids,
+        unchanged_id_remaps,
     }
 }
 

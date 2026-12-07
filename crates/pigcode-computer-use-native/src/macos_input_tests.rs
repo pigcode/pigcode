@@ -405,11 +405,9 @@ fn standalone_buttons_and_desktop_switches_are_rejected_before_window_lookup() {
 #[test]
 fn ordinary_user_typing_and_pointer_activity_do_not_trip_background_actions() {
     let switch = KillSwitch::new("Ctrl+Shift+Esc");
-    let leases = DesktopLeaseManager::new();
-    let _lease = leases.acquire("fixture").unwrap();
     let mut context = TapContext {
         kill_switch: switch.clone(),
-        leases: Some(leases),
+        tap: std::sync::atomic::AtomicPtr::new(ptr::null_mut()),
     };
     let event =
         CfOwned::new(unsafe { CGEventCreateKeyboardEvent(ptr::null(), 0, true).cast_const() })
@@ -427,10 +425,24 @@ fn ordinary_user_typing_and_pointer_activity_do_not_trip_background_actions() {
         }
         assert!(!switch.is_tripped());
     }
-    // Escape remains an explicit takeover mechanism while a desktop lease is active.
+    // Bare Esc (e.g., exiting insert mode in Vim or dismissing a menu in Figma) must NOT trip.
     unsafe {
         CGEventSetIntegerValueField(raw, K_CG_KEYBOARD_EVENT_KEYCODE, MACOS_KEYCODE_ESCAPE);
+        CGEventSetFlags(raw, 0);
+        hardware_kill_switch_tap_cb(ptr::null_mut(), K_CG_EVENT_KEY_DOWN, raw, context_ptr);
+    }
+    assert!(!switch.is_tripped());
+    // Explicit Ctrl+Shift+Esc emergency stop hotkey MUST trip immediately.
+    unsafe {
+        CGEventSetFlags(
+            raw,
+            K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_SHIFT,
+        );
         hardware_kill_switch_tap_cb(ptr::null_mut(), K_CG_EVENT_KEY_DOWN, raw, context_ptr);
     }
     assert!(switch.is_tripped());
+    assert_eq!(
+        switch.snapshot().reason,
+        Some(KillSwitchReason::UserHotkey)
+    );
 }

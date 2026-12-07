@@ -177,13 +177,17 @@ impl WindowsNativeBackend {
                 ..Default::default()
             });
         }
-        let window = match input_window(windows, window_id, coordinate) {
-            Ok(window) => window,
-            Err(BackendError::NotFound(_)) if matches!(action, ComputerAction::OpenApp { .. }) => {
-                return Ok(TargetContext::default());
+        if let ComputerAction::OpenApp { app } = action {
+            let (_launch, identity) = resolve_windows_launch_target(app)?;
+            if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+                return Err(BackendError::PermissionDenied(reason));
             }
-            Err(err) => return Err(err),
-        };
+            return Ok(TargetContext {
+                app_identity: Some(identity),
+                ..Default::default()
+            });
+        }
+        let window = input_window(windows, window_id, coordinate)?;
         if let Some(point) = coordinate {
             verify_pointer_window(&window, point)?;
         }
@@ -323,7 +327,8 @@ impl WindowsNativeBackend {
             unsafe {
                 GetWindowThreadProcessId(hwnd, &mut pid);
             }
-            let (exe_path, aumid, authenticode_verified) = inspect_win32_process(pid);
+            let (exe_path, aumid, authenticode_verified, signature_tampered) =
+                inspect_win32_process(pid);
             let original_filename = exe_path
                 .as_deref()
                 .and_then(|p| Path::new(p).file_name())
@@ -341,7 +346,7 @@ impl WindowsNativeBackend {
                     product_name: Some(app_name.clone()),
                     original_filename,
                     signature_verified: authenticode_verified,
-                    signature_tampered: false,
+                    signature_tampered,
                 }
             };
             let wid_num = hwnd as usize as u64;
@@ -380,14 +385,11 @@ impl WindowsNativeBackend {
         let _dpi = PhysicalDpi::enter();
         let windows = self.list_windows_sync().unwrap_or_default();
         if let Some(wid_str) = window_id {
-            let wid_num = wid_str
+            let win = input_window(windows, Some(wid_str), None)?;
+            let wid_num = win
+                .window_id
                 .parse::<u64>()
                 .map_err(|_| BackendError::NotFound(format!("invalid HWND `{wid_str}`")))?;
-            if self.excluded.contains(wid_num) {
-                return Err(BackendError::PermissionDenied(
-                    "拒绝截取 Pigcode 自身窗口（防自拍递归保护）".to_owned(),
-                ));
-            }
             let hwnd = wid_num as usize as HWND;
             let mut rect = RECT {
                 left: 0,
@@ -395,9 +397,11 @@ impl WindowsNativeBackend {
                 right: 0,
                 bottom: 0,
             };
-            // SAFETY: queries target window bounding rectangle.
-            unsafe {
-                GetWindowRect(hwnd, &mut rect);
+            // SAFETY: queries target window bounding rectangle and checks return code.
+            if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+                return Err(BackendError::NotFound(format!(
+                    "无法读取 Windows 窗口 `{wid_str}` 几何边界"
+                )));
             }
             let w = (rect.right - rect.left).max(1) as u32;
             let h = (rect.bottom - rect.top).max(1) as u32;
@@ -483,6 +487,7 @@ impl WindowsNativeBackend {
             if matches!(
                 action,
                 ComputerAction::Type { .. }
+                    | ComputerAction::Paste { .. }
                     | ComputerAction::Key { .. }
                     | ComputerAction::HoldKey { .. }
             ) && !live.window.as_ref().is_some_and(|window| window.is_focused)
@@ -697,6 +702,12 @@ impl WindowsNativeBackend {
                 Ok(format!("typed {} chars", text.chars().count()))
             }
             ComputerAction::Paste { text, format } => {
+                if target.is_password_field {
+                    return Err(BackendError::PermissionDenied(
+                        "目标控件为密码输入框，禁止通过剪贴板粘贴内容".to_owned(),
+                    )
+                    .before_delivery());
+                }
                 let _guard = crate::ClipboardGuard::swap_for_paste(text, *format)?;
                 let (mods, vk) = parse_windows_key_combo("Ctrl+V")?;
                 send_vk_chord(&mods, vk, extra)?;
@@ -750,21 +761,29 @@ impl WindowsNativeBackend {
                 ))
             }
             ComputerAction::OpenApp { app } => {
-                let trimmed = app.trim();
-                if trimmed.is_empty()
-                    || trimmed
-                        .chars()
-                        .any(|c| matches!(c, '\0' | '\n' | '\r' | '&' | '|' | ';'))
-                {
-                    return Err(BackendError::Execution(format!(
-                        "invalid Windows app target `{app}`"
-                    )));
+                let (launch, identity) = resolve_windows_launch_target(app)?;
+                if target.app_identity.as_ref() != Some(&identity) {
+                    return Err(
+                        BackendError::NotFound("Windows 启动目标已变化，请重新观察".to_owned())
+                            .before_delivery(),
+                    );
                 }
-                std::process::Command::new("cmd")
-                    .args(["/C", "start", "", trimmed])
-                    .spawn()
-                    .map_err(|e| BackendError::Execution(format!("start app failed: {e}")))?;
-                Ok(format!("launched `{trimmed}`"))
+                match launch {
+                    WindowsLaunchTarget::Exe(exe_path) => {
+                        std::process::Command::new(&exe_path).spawn().map_err(|e| {
+                            BackendError::Execution(format!("start app failed: {e}"))
+                        })?;
+                    }
+                    WindowsLaunchTarget::Aumid(aumid) => {
+                        std::process::Command::new("explorer.exe")
+                            .arg(format!("shell:AppsFolder\\{aumid}"))
+                            .spawn()
+                            .map_err(|e| {
+                                BackendError::Execution(format!("start app failed: {e}"))
+                            })?;
+                    }
+                }
+                Ok(format!("launched `{}`", app.trim()))
             }
             ComputerAction::Wait { duration_ms } => {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
@@ -948,11 +967,79 @@ fn is_process_elevated() -> bool {
     }
 }
 
-fn inspect_win32_process(pid: u32) -> (Option<String>, Option<String>, bool) {
+enum WindowsLaunchTarget {
+    Exe(std::path::PathBuf),
+    Aumid(String),
+}
+
+fn resolve_windows_launch_target(
+    raw: &str,
+) -> Result<(WindowsLaunchTarget, AppIdentity), BackendError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '\0' | '\n' | '\r' | '&' | '|' | ';' | '^' | '%' | '>' | '<' | '(' | ')' | '"' | '`'
+            )
+        })
+    {
+        return Err(BackendError::PermissionDenied(format!(
+            "非法的 Windows 应用标识 `{raw}`"
+        )));
+    }
+    if let Some(reason) = PolicyEngine::hard_block_app_query(trimmed) {
+        return Err(BackendError::PermissionDenied(reason));
+    }
+    if trimmed.contains('!')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!'))
+    {
+        let identity = AppIdentity::WindowsMsix {
+            aumid: trimmed.to_owned(),
+        };
+        return Ok((WindowsLaunchTarget::Aumid(trimmed.to_owned()), identity));
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute()
+        || !candidate
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        || !candidate.is_file()
+    {
+        return Err(BackendError::NotFound(format!(
+            "Windows 启动应用需要合法的本地 .exe 绝对路径或已安装 AUMID：`{trimmed}`"
+        )));
+    }
+    let canonical = std::fs::canonicalize(candidate).map_err(|e| {
+        BackendError::NotFound(format!("无法解析 Windows 可执行路径 `{trimmed}`: {e}"))
+    })?;
+    let canon_str = canonical.to_string_lossy().into_owned();
+    let (signature_verified, signature_tampered) = verify_authenticode_file(&canon_str);
+    let original_filename = canonical
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned());
+    let product_name = canonical
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned());
+    let identity = AppIdentity::WindowsExe {
+        publisher_name: None,
+        product_name,
+        original_filename,
+        signature_verified,
+        signature_tampered,
+    };
+    Ok((WindowsLaunchTarget::Exe(canonical), identity))
+}
+
+fn inspect_win32_process(pid: u32) -> (Option<String>, Option<String>, bool, bool) {
     // SAFETY: opens process with limited query rights and always closes handle.
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc_handle.is_null() {
-        return (None, None, false);
+        return (None, None, false, false);
     }
 
     let mut path_buf = vec![0u16; 1024];
@@ -995,11 +1082,14 @@ fn inspect_win32_process(pid: u32) -> (Option<String>, Option<String>, bool) {
         CloseHandle(proc_handle);
     }
 
-    let authenticode_verified = exe_path.as_deref().is_some_and(verify_authenticode_file);
-    (exe_path, aumid, authenticode_verified)
+    let (authenticode_verified, signature_tampered) = exe_path
+        .as_deref()
+        .map(verify_authenticode_file)
+        .unwrap_or((false, false));
+    (exe_path, aumid, authenticode_verified, signature_tampered)
 }
 
-fn verify_authenticode_file(path: &str) -> bool {
+fn verify_authenticode_file(path: &str) -> (bool, bool) {
     let mut wide: Vec<u16> = Path::new(path).as_os_str().encode_wide().collect();
     wide.push(0);
     let mut file_info: WINTRUST_FILE_INFO = unsafe { std::mem::zeroed() };
@@ -1033,25 +1123,49 @@ fn verify_authenticode_file(path: &str) -> bool {
             (&mut data as *mut WINTRUST_DATA).cast(),
         );
     }
-    status == 0
+    // TRUST_E_BAD_DIGEST (0x80096010), TRUST_E_EXPLICIT_DISTRUST (0x800B0111),
+    // TRUST_E_SUBJECT_NOT_TRUSTED (0x800B0004), CERT_E_REVOKED (0x800B010C),
+    // CRYPT_E_SECURITY_SETTINGS (0x80092026) indicate tampered or explicitly distrusted binaries.
+    let tampered = matches!(
+        status as u32,
+        0x8009_6010 | 0x800B_0111 | 0x800B_0004 | 0x800B_010C | 0x8009_2026
+    );
+    (status == 0, tampered)
 }
 
 fn capture_hwnd_print_window(hwnd: HWND, width: u32, height: u32) -> Result<Vec<u8>, BackendError> {
-    // SAFETY: GDI DC/bitmap lifecycle is strictly paired with DeleteObject/DeleteDC/ReleaseDC.
+    // SAFETY: GDI handles are null-checked and deselected before `GetDIBits` per Win32 contract.
     unsafe {
         let screen_dc = GetDC(ptr::null_mut());
+        if screen_dc.is_null() {
+            return Err(BackendError::Execution("GetDC returned null".to_owned()));
+        }
         let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return Err(BackendError::Execution(
+                "CreateCompatibleDC returned null".to_owned(),
+            ));
+        }
         let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+        if bmp.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return Err(BackendError::Execution(
+                "CreateCompatibleBitmap returned null".to_owned(),
+            ));
+        }
         let old = SelectObject(mem_dc, bmp);
         let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
+        // Win32 contract: bitmap MUST NOT be selected into any DC when calling `GetDIBits`.
+        SelectObject(mem_dc, old);
         let rgba = if ok {
-            read_bitmap_rgba(mem_dc, bmp, width, height)
+            read_bitmap_rgba(screen_dc, bmp, width, height)
         } else {
             Err(BackendError::Execution(
                 "PrintWindow(PW_RENDERFULLCONTENT) failed".to_owned(),
             ))
         };
-        SelectObject(mem_dc, old);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
         ReleaseDC(ptr::null_mut(), screen_dc);
@@ -1065,11 +1179,27 @@ fn capture_virtual_desktop_bitblt(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, BackendError> {
-    // SAFETY: GDI DC/bitmap lifecycle is strictly paired with DeleteObject/DeleteDC/ReleaseDC.
+    // SAFETY: GDI handles are null-checked and deselected before `GetDIBits` per Win32 contract.
     unsafe {
         let screen_dc = GetDC(ptr::null_mut());
+        if screen_dc.is_null() {
+            return Err(BackendError::Execution("GetDC returned null".to_owned()));
+        }
         let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return Err(BackendError::Execution(
+                "CreateCompatibleDC returned null".to_owned(),
+            ));
+        }
         let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+        if bmp.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return Err(BackendError::Execution(
+                "CreateCompatibleBitmap returned null".to_owned(),
+            ));
+        }
         let old = SelectObject(mem_dc, bmp);
         let ok = BitBlt(
             mem_dc,
@@ -1082,12 +1212,12 @@ fn capture_virtual_desktop_bitblt(
             vy,
             SRCCOPY,
         ) != 0;
+        SelectObject(mem_dc, old);
         let rgba = if ok {
-            read_bitmap_rgba(mem_dc, bmp, width, height)
+            read_bitmap_rgba(screen_dc, bmp, width, height)
         } else {
             Err(BackendError::Execution("BitBlt capture failed".to_owned()))
         };
-        SelectObject(mem_dc, old);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
         ReleaseDC(ptr::null_mut(), screen_dc);
@@ -1109,7 +1239,11 @@ unsafe fn read_bitmap_rgba(
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
 
-    let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| BackendError::Execution("bitmap dimensions overflow".to_owned()))?;
+    let mut buf = vec![0u8; byte_len];
     let lines = unsafe {
         GetDIBits(
             dc,

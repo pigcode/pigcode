@@ -723,7 +723,7 @@ pub(super) async fn execute(
             } else {
                 String::new()
             };
-            let (loc, len) = pigcode_computer_use::resolve_text_selection_range(
+            let (utf16_loc, utf16_len) = pigcode_computer_use::resolve_text_selection_range(
                 &haystack,
                 text,
                 prefix.as_deref(),
@@ -731,13 +731,32 @@ pub(super) async fn execute(
                 *selection_type,
             )
             .map_err(|msg| BackendError::NotFound(msg).before_delivery())?;
+            // AT-SPI `set_selection` uses Unicode code point (`char`) offsets, while
+            // `resolve_text_selection_range` returns UTF-16 code-unit offsets/lengths.
+            let mut u16_acc = 0usize;
+            let mut char_start = None;
+            let mut char_end = None;
+            let total_chars = haystack.chars().count();
+            for (char_idx, ch) in haystack.chars().enumerate() {
+                if char_start.is_none() && u16_acc >= utf16_loc {
+                    char_start = Some(char_idx);
+                }
+                if char_end.is_none() && u16_acc >= utf16_loc + utf16_len {
+                    char_end = Some(char_idx);
+                    break;
+                }
+                u16_acc += ch.len_utf16();
+            }
+            let start = char_start.unwrap_or(total_chars);
+            let end = char_end.unwrap_or(total_chars);
             let ok = proxy
-                .set_selection(0, loc as i32, (loc + len) as i32)
+                .set_selection(0, start as i32, end as i32)
                 .await
                 .map_err(atspi_error)?;
             if ok {
                 Ok(ActionExecution::submitted(format!(
-                    "ax_select_text(loc={loc}, len={len})"
+                    "ax_select_text(loc={start}, len={})",
+                    end.saturating_sub(start)
                 )))
             } else {
                 Err(BackendError::Execution("AT-SPI 拒绝设置文本选区".to_owned()))

@@ -341,7 +341,12 @@ pub fn read_system_clipboard() -> Result<String, BackendError> {
     #[cfg(target_os = "windows")]
     {
         let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ])
             .output()
             .map_err(|e| BackendError::Execution(format!("Get-Clipboard failed: {e}")))?;
         if !out.status.success() {
@@ -351,11 +356,22 @@ pub fn read_system_clipboard() -> Result<String, BackendError> {
     }
     #[cfg(target_os = "linux")]
     {
-        for (bin, args) in [
-            ("wl-paste", &["--no-newline"][..]),
-            ("xclip", &["-selection", "clipboard", "-o"][..]),
-            ("xsel", &["--clipboard", "--output"][..]),
-        ] {
+        let prefer_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty());
+        let candidates: &[(&str, &[&str])] = if prefer_x11 {
+            &[
+                ("xclip", &["-selection", "clipboard", "-o"]),
+                ("xsel", &["--clipboard", "--output"]),
+                ("wl-paste", &["--no-newline"]),
+            ]
+        } else {
+            &[
+                ("wl-paste", &["--no-newline"]),
+                ("xclip", &["-selection", "clipboard", "-o"]),
+                ("xsel", &["--clipboard", "--output"]),
+            ]
+        };
+        for &(bin, args) in candidates {
             if let Ok(out) = std::process::Command::new(bin).args(args).output()
                 && out.status.success()
             {
@@ -397,37 +413,61 @@ pub fn write_system_clipboard(text: &str) -> Result<(), BackendError> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut child = std::process::Command::new("clip")
+        // Use UTF-8 stdin + `Set-Clipboard` instead of OEM-codepage `clip.exe` so CJK text never mojibakes.
+        let mut child = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
+            ])
             .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|e| BackendError::Execution(format!("clip.exe failed: {e}")))?;
+            .map_err(|e| BackendError::Execution(format!("Set-Clipboard failed: {e}")))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(text.as_bytes())
-                .map_err(|e| BackendError::Execution(format!("clip write failed: {e}")))?;
+                .map_err(|e| BackendError::Execution(format!("Set-Clipboard write failed: {e}")))?;
         }
         let status = child
             .wait()
-            .map_err(|e| BackendError::Execution(format!("clip wait failed: {e}")))?;
+            .map_err(|e| BackendError::Execution(format!("Set-Clipboard wait failed: {e}")))?;
         if !status.success() {
-            return Err(BackendError::Execution("clip.exe exited with error".into()));
+            return Err(BackendError::Execution(
+                "Set-Clipboard exited with error".into(),
+            ));
         }
         Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        for (bin, args) in [
-            ("wl-copy", &[][..]),
-            ("xclip", &["-selection", "clipboard"][..]),
-            ("xsel", &["--clipboard", "--input"][..]),
-        ] {
+        let prefer_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty());
+        let candidates: &[(&str, &[&str])] = if prefer_x11 {
+            &[
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+                ("wl-copy", &[]),
+            ]
+        } else {
+            &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        };
+        for &(bin, args) in candidates {
             if let Ok(mut child) = std::process::Command::new(bin)
                 .args(args)
                 .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
             {
                 if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
+                    drop(stdin.write_all(text.as_bytes()));
                 }
                 if child.wait().is_ok_and(|s| s.success()) {
                     return Ok(());
@@ -493,9 +533,8 @@ fn write_html_clipboard(html: &str, plain_fallback: &str) -> Result<(), BackendE
     use std::io::Write as _;
     #[cfg(target_os = "macos")]
     {
-        // Convert HTML to RTF using macOS's built-in `textutil`, then pipe to `pbcopy -Prefer rtf`
-        // so native Cocoa/AppKit rich-text editors (Notes, Pages, Slack, Mail, Chrome) receive
-        // structured formatting cleanly without ObjC pasteboard hazards.
+        // Convert HTML to RTF using macOS's built-in `textutil`, feeding stdin on a helper thread so
+        // payloads >64 KiB cannot deadlock the stdout pipe before `wait_with_output()`.
         if let Ok(mut tu) = std::process::Command::new("/usr/bin/textutil")
             .args(["-stdin", "-format", "html", "-convert", "rtf", "-stdout"])
             .stdin(std::process::Stdio::piped())
@@ -503,15 +542,24 @@ fn write_html_clipboard(html: &str, plain_fallback: &str) -> Result<(), BackendE
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            if let Some(mut stdin) = tu.stdin.take() {
-                drop(stdin.write_all(html.as_bytes()));
+            let writer = tu.stdin.take().map(|mut stdin| {
+                let bytes = html.as_bytes().to_vec();
+                std::thread::spawn(move || {
+                    drop(stdin.write_all(&bytes));
+                })
+            });
+            let out_res = tu.wait_with_output();
+            if let Some(handle) = writer {
+                drop(handle.join());
             }
-            if let Ok(out) = tu.wait_with_output()
+            if let Ok(out) = out_res
                 && out.status.success()
                 && !out.stdout.is_empty()
                 && let Ok(mut pb) = std::process::Command::new("/usr/bin/pbcopy")
                     .args(["-Prefer", "rtf"])
                     .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .spawn()
             {
                 if let Some(mut stdin) = pb.stdin.take() {
@@ -526,16 +574,25 @@ fn write_html_clipboard(html: &str, plain_fallback: &str) -> Result<(), BackendE
     }
     #[cfg(target_os = "linux")]
     {
-        for (bin, args) in [
-            ("wl-copy", &["--type", "text/html"][..]),
-            (
-                "xclip",
-                &["-selection", "clipboard", "-t", "text/html"][..],
-            ),
-        ] {
+        let prefer_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty());
+        let candidates: &[(&str, &[&str])] = if prefer_x11 {
+            &[
+                ("xclip", &["-selection", "clipboard", "-t", "text/html"]),
+                ("wl-copy", &["--type", "text/html"]),
+            ]
+        } else {
+            &[
+                ("wl-copy", &["--type", "text/html"]),
+                ("xclip", &["-selection", "clipboard", "-t", "text/html"]),
+            ]
+        };
+        for &(bin, args) in candidates {
             if let Ok(mut child) = std::process::Command::new(bin)
                 .args(args)
                 .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
             {
                 if let Some(mut stdin) = child.stdin.take() {

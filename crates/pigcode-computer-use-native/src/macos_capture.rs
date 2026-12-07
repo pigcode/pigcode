@@ -273,7 +273,21 @@ fn capture_on_worker(
         Err(_) => Err(capture_error("未收到截图请求之后生成的画面，请重新观察")),
     };
     output.ivars().complete.store(true, Ordering::Release);
-    unsafe { stream.stopCaptureWithCompletionHandler(None) };
+    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+    let stop_handler = RcBlock::new(move |_error: *mut NSError| {
+        let _sent = stop_tx.try_send(()).is_ok();
+    });
+    // SAFETY: wait briefly for ScreenCaptureKit's async stop callback and detach output before dropping
+    // `stream`/`output`/`queue` so no in-flight callback races teardown.
+    unsafe {
+        stream.stopCaptureWithCompletionHandler(Some(&stop_handler));
+    }
+    let _stopped = stop_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+    unsafe {
+        let _removed = stream
+            .removeStreamOutput_type_error(protocol, SCStreamOutputType::Screen)
+            .is_ok();
+    }
     result
 }
 

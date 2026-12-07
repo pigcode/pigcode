@@ -184,6 +184,36 @@ pub enum AppIdentity {
 }
 
 impl AppIdentity {
+    /// Returns `false` for unverified Windows EXEs that carry no cryptographic or PE metadata,
+    /// preventing unrelated unsigned binaries from colliding on a shared session grant key.
+    #[must_use]
+    pub fn can_persist_session_grant(&self) -> bool {
+        match self {
+            Self::WindowsExe {
+                publisher_name,
+                product_name,
+                original_filename,
+                signature_verified,
+                signature_tampered,
+            } => {
+                if *signature_tampered {
+                    return false;
+                }
+                *signature_verified
+                    || publisher_name
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || product_name
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || original_filename
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+            }
+            _ => true,
+        }
+    }
+
     /// Stable canonical key used for per-session approval caching.
     #[must_use]
     pub fn canonical_key(&self) -> String {
@@ -194,9 +224,15 @@ impl AppIdentity {
                 publisher_name,
                 product_name,
                 original_filename,
+                signature_verified,
                 ..
             } => format!(
-                "win-exe:{}|{}|{}",
+                "win-exe:{}|{}|{}|{}",
+                if *signature_verified {
+                    "signed"
+                } else {
+                    "unsigned"
+                },
                 publisher_name.as_deref().unwrap_or(""),
                 product_name.as_deref().unwrap_or(""),
                 original_filename
@@ -261,6 +297,9 @@ const HARD_BLOCKED_MACOS_BUNDLES: &[&str] = &[
     "co.zeit.hyper",
     "com.apple.securityagent",
     "com.apple.keychainaccess",
+    "com.apple.passwords",
+    "com.apple.localauthentication.uiagent",
+    "com.apple.authorizationhost",
     "com.apple.coreservicesuiagent",
     "com.apple.usernotificationcenter",
     "com.agilebits.onepassword7",
@@ -273,15 +312,20 @@ const HARD_BLOCKED_MACOS_BUNDLES: &[&str] = &[
 const HARD_BLOCKED_WINDOWS_EXES: &[&str] = &[
     "wt.exe",
     "windowsterminal.exe",
+    "openconsole.exe",
     "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
     "conhost.exe",
+    "wsl.exe",
+    "wslhost.exe",
     "alacritty.exe",
     "wezterm-gui.exe",
     "consent.exe",
     "credentialuibroker.exe",
     "logonui.exe",
+    "sechealthui.exe",
+    "lockapp.exe",
     "1password.exe",
     "bitwarden.exe",
     "keepassxc.exe",
@@ -289,27 +333,33 @@ const HARD_BLOCKED_WINDOWS_EXES: &[&str] = &[
 ];
 
 const HARD_BLOCKED_LINUX_NAMES: &[&str] = &[
-    "org.gnome.terminal.desktop",
-    "org.gnome.console.desktop",
-    "org.kde.konsole.desktop",
-    "alacritty.desktop",
-    "kitty.desktop",
-    "org.wezfurlong.wezterm.desktop",
-    "com.mitchellh.ghostty.desktop",
-    "foot.desktop",
-    "xterm.desktop",
-    "tilix.desktop",
-    "gnome-terminal",
-    "gnome-terminal-server",
-    "konsole",
+    "org.gnome.terminal",
+    "org.gnome.console",
+    "org.kde.konsole",
+    "org.wezfurlong.wezterm",
+    "com.mitchellh.ghostty",
+    "org.keepassxc.keepassxc",
+    "com.bitwarden.desktop",
+    "com.onepassword.onepassword",
     "alacritty",
     "kitty",
     "wezterm-gui",
     "ghostty",
     "foot",
     "xterm",
+    "tilix",
+    "kgx",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "konsole",
+    "bash",
+    "zsh",
+    "sh",
+    "dash",
+    "fish",
     "polkit-gnome-authentication-agent-1",
     "polkit-kde-authentication-agent-1",
+    "pinentry",
     "1password",
     "bitwarden",
     "keepassxc",
@@ -352,19 +402,49 @@ impl PolicyEngine {
     }
 
     /// Deterministic policy loader reading user JSON config and optional enterprise TOML policy.
+    ///
+    /// Security invariant (Fail-Closed): missing files (`ErrorKind::NotFound`) use defaults, while
+    /// any unreadable or malformed existing policy file fails closed instead of silently widening access.
     #[must_use]
     pub fn load_from_paths(
         user_json_path: &std::path::Path,
         enterprise_toml_path: Option<&std::path::Path>,
     ) -> Self {
-        let config = std::fs::read_to_string(user_json_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<ComputerUseConfig>(&raw).ok())
-            .unwrap_or_default();
-        let requirements = enterprise_toml_path
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|raw| toml::from_str::<ComputerUseRequirements>(&raw).ok())
-            .unwrap_or_default();
+        let config = match std::fs::read_to_string(user_json_path) {
+            Ok(raw) => serde_json::from_str::<ComputerUseConfig>(&raw).unwrap_or_else(|_| {
+                ComputerUseConfig {
+                    default_app_access: AllowDeny::Deny,
+                    ..Default::default()
+                }
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ComputerUseConfig::default(),
+            Err(_) => ComputerUseConfig {
+                default_app_access: AllowDeny::Deny,
+                ..Default::default()
+            },
+        };
+        let requirements = match enterprise_toml_path {
+            None => ComputerUseRequirements::default(),
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(raw) => {
+                    toml::from_str::<ComputerUseRequirements>(&raw).unwrap_or_else(|_| {
+                        ComputerUseRequirements {
+                            allow_computer_use: false,
+                            default_app_access: AllowDeny::Deny,
+                            ..Default::default()
+                        }
+                    })
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    ComputerUseRequirements::default()
+                }
+                Err(_) => ComputerUseRequirements {
+                    allow_computer_use: false,
+                    default_app_access: AllowDeny::Deny,
+                    ..Default::default()
+                },
+            },
+        };
         Self::new(requirements, config)
     }
 
@@ -376,6 +456,7 @@ impl PolicyEngine {
         if lower.is_empty() {
             return Some("应用标识不能为空".to_owned());
         }
+        let normalized_linux = normalize_linux_app_name(&lower);
         const FORBIDDEN_KEYWORDS: &[&str] = &[
             "terminal",
             "iterm",
@@ -387,24 +468,39 @@ impl PolicyEngine {
             "hyper",
             "konsole",
             "xterm",
+            "openconsole",
             "cmd.exe",
             "powershell",
             "pwsh",
             "conhost",
+            "wsl.exe",
+            "wslhost",
+            "sechealthui",
+            "lockapp",
             "keychain",
+            "passwords",
             "securityagent",
+            "authorizationhost",
+            "localauthentication",
             "1password",
             "bitwarden",
             "keepass",
             "lastpass",
             "dashlane",
             "polkit",
+            "policykit",
+            "pinentry",
             "pigcode",
             "dev.pigcode",
+            "com.pigcode",
         ];
         if HARD_BLOCKED_MACOS_BUNDLES.contains(&lower.as_str())
             || HARD_BLOCKED_WINDOWS_EXES.contains(&lower.as_str())
-            || HARD_BLOCKED_LINUX_NAMES.contains(&lower.as_str())
+            || HARD_BLOCKED_LINUX_NAMES.contains(&normalized_linux.as_str())
+            || matches!(
+                normalized_linux.as_str(),
+                "cmd" | "wsl" | "sh" | "bash" | "zsh" | "fish" | "dash" | "kgx"
+            )
             || FORBIDDEN_KEYWORDS.iter().any(|kw| lower.contains(kw))
         {
             return Some(format!(
@@ -431,6 +527,9 @@ impl PolicyEngine {
 
     /// Only the chat whose user approved the application may reuse the grant.
     pub fn grant_for_thread(&mut self, thread: &str, identity: &AppIdentity) {
+        if !identity.can_persist_session_grant() {
+            return;
+        }
         self.session_grants
             .insert((thread.to_owned(), identity.canonical_key()));
     }
@@ -443,6 +542,7 @@ impl PolicyEngine {
                 let lower = bundle_id.trim().to_ascii_lowercase();
                 if HARD_BLOCKED_MACOS_BUNDLES.contains(&lower.as_str())
                     || lower.starts_with("dev.pigcode.")
+                    || lower.starts_with("com.pigcode.")
                 {
                     return Some(format!("macOS 应用 `{bundle_id}` 属于硬阻断安全目标"));
                 }
@@ -450,7 +550,12 @@ impl PolicyEngine {
             }
             AppIdentity::WindowsMsix { aumid } => {
                 let lower = aumid.trim().to_ascii_lowercase();
-                if lower.contains("windowsterminal") || lower.contains("pigcode") {
+                if lower.contains("windowsterminal")
+                    || lower.contains("pigcode")
+                    || lower.contains("sechealthui")
+                    || lower.contains("lockapp")
+                    || lower.contains("credentialdialog")
+                {
                     return Some(format!("Windows 打包应用 `{aumid}` 属于硬阻断安全目标"));
                 }
                 None
@@ -484,9 +589,12 @@ impl PolicyEngine {
                 .into_iter()
                 .flatten()
                 {
-                    let lower = candidate.trim().to_ascii_lowercase();
-                    if HARD_BLOCKED_LINUX_NAMES.contains(&lower.as_str())
-                        || lower.contains("polkit")
+                    let normalized = normalize_linux_app_name(candidate);
+                    if HARD_BLOCKED_LINUX_NAMES.contains(&normalized.as_str())
+                        || normalized.contains("polkit")
+                        || normalized.contains("policykit")
+                        || normalized.contains("pinentry")
+                        || normalized.contains("pigcode")
                     {
                         return Some(format!("Linux 应用 `{candidate}` 属于硬阻断安全目标"));
                     }
@@ -573,15 +681,17 @@ impl PolicyEngine {
 
         // Explicitly allowlisted by user config or already granted in this session -> Allow.
         if cfg_match == Some(AllowDeny::Allow)
-            || self
-                .session_grants
-                .contains(&(thread.to_owned(), identity.canonical_key()))
+            || (identity.can_persist_session_grant()
+                && self
+                    .session_grants
+                    .contains(&(thread.to_owned(), identity.canonical_key())))
         {
             return PolicyDecision::Allow;
         }
 
         PolicyDecision::PromptUser {
-            can_persist: self.requirements.allow_persistent_approval,
+            can_persist: self.requirements.allow_persistent_approval
+                && identity.can_persist_session_grant(),
         }
     }
 
@@ -621,7 +731,9 @@ impl PolicyEngine {
                     RiskLevel::L2MediumInteract
                 }
             }
-            ComputerAction::Type { .. } | ComputerAction::Paste { .. } => {
+            ComputerAction::Type { .. }
+            | ComputerAction::Paste { .. }
+            | ComputerAction::AxSetValue { .. } => {
                 if target_is_code_or_script_host {
                     RiskLevel::L3HighRisk
                 } else {
@@ -644,7 +756,6 @@ impl PolicyEngine {
             | ComputerAction::ResizeWindow { .. }
             | ComputerAction::AxPress { .. }
             | ComputerAction::AxPerformAction { .. }
-            | ComputerAction::AxSetValue { .. }
             | ComputerAction::AxSelectText { .. }
             | ComputerAction::MouseDown { .. }
             | ComputerAction::MouseUp { .. }
@@ -673,18 +784,44 @@ fn default_enterprise_requirements_path() -> Option<std::path::PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("ProgramData")
-            .filter(|v| !v.is_empty())
-            .map(|p| {
-                std::path::PathBuf::from(p)
-                    .join("Pigcode")
-                    .join("requirements.toml")
-            })
+        // Use the fixed system-drive ProgramData path rather than the mutable `%ProgramData%`
+        // environment variable so a child process cannot redirect enterprise `requirements.toml`.
+        let drive = std::env::var_os("SystemDrive")
+            .and_then(|v| v.into_string().ok())
+            .filter(|s| s.len() == 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic())
+            .unwrap_or_else(|| "C:".to_owned());
+        Some(
+            std::path::PathBuf::from(format!(r"{drive}\ProgramData"))
+                .join("Pigcode")
+                .join("requirements.toml"),
+        )
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         Some(std::path::PathBuf::from("/etc/pigcode/requirements.toml"))
     }
+}
+
+fn normalize_linux_app_name(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(&trimmed);
+    base.strip_suffix(".desktop").unwrap_or(base).to_owned()
+}
+
+fn lookup_case_insensitive_deny_wins(
+    map: &BTreeMap<String, AllowDeny>,
+    target: &str,
+) -> Option<AllowDeny> {
+    let mut matched: Option<AllowDeny> = None;
+    for (k, v) in map {
+        if k.eq_ignore_ascii_case(target) {
+            if *v == AllowDeny::Deny {
+                return Some(AllowDeny::Deny);
+            }
+            matched = Some(AllowDeny::Allow);
+        }
+    }
+    matched
 }
 
 fn match_layer_rule(
@@ -695,20 +832,10 @@ fn match_layer_rule(
 ) -> Option<AllowDeny> {
     match identity {
         AppIdentity::MacOs { bundle_id, .. } => {
-            let target = bundle_id.trim();
-            macos
-                .bundle_ids
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(target))
-                .map(|(_, v)| *v)
+            lookup_case_insensitive_deny_wins(&macos.bundle_ids, bundle_id.trim())
         }
         AppIdentity::WindowsMsix { aumid } => {
-            let target = aumid.trim();
-            windows
-                .aumids
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(target))
-                .map(|(_, v)| *v)
+            lookup_case_insensitive_deny_wins(&windows.aumids, aumid.trim())
         }
         AppIdentity::WindowsExe {
             publisher_name,
@@ -729,7 +856,9 @@ fn match_layer_rule(
             // Evaluate all matching rules; Deny wins if multiple match.
             let mut matched: Option<AllowDeny> = None;
             for rule in &windows.exes {
-                if rule.publisher_name != pub_name || rule.product_name != prod_name {
+                if !rule.publisher_name.eq_ignore_ascii_case(pub_name)
+                    || !rule.product_name.eq_ignore_ascii_case(prod_name)
+                {
                     continue;
                 }
                 if let Some(expected_bin) = rule.binary_name.as_deref() {
@@ -746,17 +875,7 @@ fn match_layer_rule(
                 }
                 matched = Some(AllowDeny::Allow);
             }
-            if matched.is_some() {
-                return matched;
-            }
-            if let Some(actual_bin) = original_filename.as_deref() {
-                return windows
-                    .aumids
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(actual_bin))
-                    .map(|(_, v)| *v);
-            }
-            None
+            matched
         }
         AppIdentity::Linux {
             desktop_id,
@@ -765,23 +884,17 @@ fn match_layer_rule(
         } => {
             let mut matched: Option<AllowDeny> = None;
             if let Some(id) = flatpak_id.as_deref()
-                && let Some((_, v)) = linux
-                    .flatpak_ids
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(id))
+                && let Some(v) = lookup_case_insensitive_deny_wins(&linux.flatpak_ids, id.trim())
             {
-                if *v == AllowDeny::Deny {
+                if v == AllowDeny::Deny {
                     return Some(AllowDeny::Deny);
                 }
                 matched = Some(AllowDeny::Allow);
             }
             if let Some(id) = desktop_id.as_deref()
-                && let Some((_, v)) = linux
-                    .desktop_ids
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(id))
+                && let Some(v) = lookup_case_insensitive_deny_wins(&linux.desktop_ids, id.trim())
             {
-                if *v == AllowDeny::Deny {
+                if v == AllowDeny::Deny {
                     return Some(AllowDeny::Deny);
                 }
                 matched = Some(AllowDeny::Allow);
@@ -885,6 +998,7 @@ pub fn is_high_risk_shortcut(combo: &str) -> bool {
     let has_ctrl = has("ctrl") || has("control") || has("lctrl") || has("rctrl");
     let has_shift = has("shift") || has("lshift") || has("rshift");
 
+    let has_delete = has("delete") || has("del") || has("forwarddelete");
     // Quit / app-switcher / launcher / run dialog / show-desktop / force-close / lock / secure attention.
     (has_meta
         && (has("q")
@@ -892,11 +1006,14 @@ pub fn is_high_risk_shortcut(combo: &str) -> bool {
             || has("space")
             || has("r")
             || has("l")
-            || has("d")))
+            || has("d")
+            || has("x")))
         || (has_alt && (has("f4") || has("space") || has("tab")))
         || (has_meta && has_alt && (has("escape") || has("esc")))
-        || (has_ctrl && has_alt && (has("delete") || has("del") || has("backspace")))
-        || (has_meta && has_shift && (has("delete") || has("backspace") || has("q")))
+        || (has_ctrl && has_alt && (has_delete || has("backspace") || has("t")))
+        || (has_meta && has_shift && (has_delete || has("backspace") || has("q")))
+        || (has_shift && has_delete)
+        || (has_ctrl && has("q"))
 }
 
 #[cfg(test)]

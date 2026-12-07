@@ -199,13 +199,17 @@ impl LinuxNativeBackend {
                 ..Default::default()
             });
         }
-        let window = match input_window(windows, window_id, coordinate) {
-            Ok(window) => window,
-            Err(BackendError::NotFound(_)) if matches!(action, ComputerAction::OpenApp { .. }) => {
-                return Ok(TargetContext::default());
+        if let ComputerAction::OpenApp { app } = action {
+            let (_launch, identity) = resolve_linux_launch_target(app)?;
+            if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+                return Err(BackendError::PermissionDenied(reason));
             }
-            Err(err) => return Err(err),
-        };
+            return Ok(TargetContext {
+                app_identity: Some(identity),
+                ..Default::default()
+            });
+        }
+        let window = input_window(windows, window_id, coordinate)?;
         if let Some(point) = coordinate {
             self.verify_pointer_window(&window, point)?;
         }
@@ -520,15 +524,10 @@ impl LinuxNativeBackend {
         let (conn, screen_num) = self.connect_x11()?;
         let root = conn.setup().roots[screen_num].root;
         let target_win = if let Some(wid_str) = window_id {
-            let wid = wid_str.parse::<u32>().map_err(|_| {
+            let win = input_window(self.list_windows_sync()?, Some(wid_str), None)?;
+            win.window_id.parse::<u32>().map_err(|_| {
                 BackendError::NotFound(format!("invalid X11 window ID `{wid_str}`"))
-            })?;
-            if self.excluded.contains(u64::from(wid)) {
-                return Err(BackendError::PermissionDenied(
-                    "拒绝截取 Pigcode 自身窗口（防自拍递归保护）".to_owned(),
-                ));
-            }
-            wid
+            })?
         } else {
             root
         };
@@ -645,6 +644,19 @@ impl LinuxNativeBackend {
                         .before_delivery(),
                 );
             }
+            if matches!(
+                action,
+                ComputerAction::Type { .. }
+                    | ComputerAction::Paste { .. }
+                    | ComputerAction::Key { .. }
+                    | ComputerAction::HoldKey { .. }
+            ) && !live.window.as_ref().is_some_and(|w| w.is_focused)
+            {
+                return Err(BackendError::PermissionDenied(
+                    "Linux X11 全局键盘/粘贴需要目标窗口位于前台".to_owned(),
+                )
+                .before_delivery());
+            }
         }
         let (conn, screen_num) = self.connect_x11().map_err(BackendError::before_delivery)?;
         let root = conn.setup().roots[screen_num].root;
@@ -731,29 +743,31 @@ impl LinuxNativeBackend {
                 Ok(format!("scrolled {direction:?} {amount}"))
             }
             ComputerAction::OpenApp { app } => {
-                let trimmed = app.trim();
-                if trimmed.is_empty()
-                    || trimmed
-                        .chars()
-                        .any(|c| matches!(c, '\0' | '\n' | '\r' | ';' | '&' | '|' | '`'))
-                {
-                    return Err(BackendError::Execution(format!(
-                        "invalid Linux app target `{app}`"
-                    )));
+                let (launch, identity) = resolve_linux_launch_target(app)?;
+                if target.app_identity.as_ref() != Some(&identity) {
+                    return Err(
+                        BackendError::NotFound("Linux 启动目标已变化，请重新观察".to_owned())
+                            .before_delivery(),
+                    );
                 }
-                let mut cmd = if trimmed.ends_with(".desktop") {
-                    let mut c = std::process::Command::new("gtk-launch");
-                    c.arg(trimmed);
-                    c
-                } else {
-                    std::process::Command::new(trimmed)
+                let mut cmd = match launch {
+                    LinuxLaunchTarget::DesktopId(id) => {
+                        let mut c = std::process::Command::new("gtk-launch");
+                        c.args(["--", &id]);
+                        c
+                    }
+                    LinuxLaunchTarget::FlatpakId(id) => {
+                        let mut c = std::process::Command::new("flatpak");
+                        c.args(["run", "--", &id]);
+                        c
+                    }
                 };
                 if let Some(disp) = &self.display_name {
                     cmd.env("DISPLAY", disp);
                 }
                 cmd.spawn()
                     .map_err(|e| BackendError::Execution(format!("启动 Linux 应用失败: {e}")))?;
-                Ok(format!("launched `{trimmed}`"))
+                Ok(format!("launched `{}`", app.trim()))
             }
             ComputerAction::FocusApp { .. } => {
                 let win = target
@@ -850,6 +864,12 @@ impl LinuxNativeBackend {
                 Ok(format!("typed {} chars", text.chars().count()))
             }
             ComputerAction::Paste { text, format } => {
+                if target.is_password_field {
+                    return Err(BackendError::PermissionDenied(
+                        "目标控件为密码输入框，禁止通过剪贴板粘贴内容".to_owned(),
+                    )
+                    .before_delivery());
+                }
                 let _guard = crate::ClipboardGuard::swap_for_paste(text, *format)?;
                 let mut xdo = std::process::Command::new("xdotool");
                 if let Some(disp) = &self.display_name {
@@ -1357,6 +1377,58 @@ fn intern_atom(
         .and_then(|c| c.reply())
         .map(|r| r.atom)
         .map_err(|e| BackendError::Execution(format!("X11 InternAtom failed: {e}")))
+}
+
+enum LinuxLaunchTarget {
+    DesktopId(String),
+    FlatpakId(String),
+}
+
+fn resolve_linux_launch_target(
+    raw: &str,
+) -> Result<(LinuxLaunchTarget, AppIdentity), BackendError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(BackendError::PermissionDenied(format!(
+            "Linux 启动应用仅支持合法 .desktop ID 或 Flatpak ID，已拒绝 `{raw}`"
+        )));
+    }
+    if let Some(reason) = PolicyEngine::hard_block_app_query(trimmed) {
+        return Err(BackendError::PermissionDenied(reason));
+    }
+    if trimmed.ends_with(".desktop") {
+        let exe_stem = trimmed
+            .strip_suffix(".desktop")
+            .unwrap_or(trimmed)
+            .to_owned();
+        let identity = AppIdentity::Linux {
+            desktop_id: Some(trimmed.to_owned()),
+            flatpak_id: None,
+            exe_name: exe_stem,
+        };
+        return Ok((LinuxLaunchTarget::DesktopId(trimmed.to_owned()), identity));
+    }
+    // Reverse-DNS Flatpak ID (e.g. `org.mozilla.firefox`) requires at least 3 dot-separated segments.
+    let segments: Vec<&str> = trimmed.split('.').collect();
+    if segments.len() >= 3 && segments.iter().all(|s| !s.is_empty()) {
+        let identity = AppIdentity::Linux {
+            desktop_id: None,
+            flatpak_id: Some(trimmed.to_owned()),
+            exe_name: segments.last().copied().unwrap_or(trimmed).to_owned(),
+        };
+        return Ok((LinuxLaunchTarget::FlatpakId(trimmed.to_owned()), identity));
+    }
+    Err(BackendError::PermissionDenied(format!(
+        "Linux 禁止通过 open_app 直接执行裸二进制 `{raw}`，请传入 .desktop ID 或 Flatpak ID"
+    )))
 }
 
 fn read_x11_string(

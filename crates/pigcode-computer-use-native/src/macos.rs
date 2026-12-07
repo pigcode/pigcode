@@ -180,8 +180,10 @@ unsafe extern "C" {
         port: CFMachPortRef,
         order: CFIndex,
     ) -> CFRunLoopSourceRef;
+    fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRunInMode(
         mode: CFStringRef,
         seconds: c_double,
@@ -213,7 +215,7 @@ unsafe extern "C" {
     fn CGDisplayModeGetPixelHeight(mode: CFTypeRef) -> usize;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
-    fn CGDisplayIsMain(display: CGDirectDisplayID) -> bool;
+    fn CGDisplayIsMain(display: CGDirectDisplayID) -> c_int;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: CGWindowID) -> CFArrayRef;
     fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
@@ -260,10 +262,12 @@ unsafe extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
-    fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
+    fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCreateApplication(pid: c_int) -> AXUIElementRef;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut c_int) -> i32;
     fn AXUIElementCopyElementAtPosition(
         application: AXUIElementRef,
@@ -288,8 +292,23 @@ unsafe extern "C" {
     ) -> i32;
     fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> i32;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+    fn AXValueGetTypeID() -> usize;
     fn AXValueCreate(kind: u32, value: *const c_void) -> AXValueRef;
-    fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
+    fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> u8;
+}
+
+fn ax_is_trusted() -> bool {
+    // SAFETY: pure Accessibility trust preflight returning 8-bit macOS `Boolean`.
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+fn ax_app_element(pid: c_int) -> Option<CfOwned> {
+    // SAFETY: creates a retained AXUIElementRef and caps IPC waits to 500ms so hung apps never stall.
+    let app = CfOwned::new(unsafe { AXUIElementCreateApplication(pid) })?;
+    unsafe {
+        let _ = AXUIElementSetMessagingTimeout(app.as_ptr(), 0.5);
+    }
+    Some(app)
 }
 
 /// Owned wrapper over a retained `CFTypeRef` releasing cleanly on `Drop`.
@@ -362,11 +381,11 @@ fn cf_dict_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
     let k = cf_str(key)?;
     // SAFETY: `dict` is a valid CFDictionaryRef and `k` is a live CFStringRef.
     let val = unsafe { CFDictionaryGetValue(dict, k.as_ptr()) };
-    if val.is_null() {
+    if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
         return None;
     }
     let mut out: i64 = 0;
-    // SAFETY: reads i64 into aligned stack slot.
+    // SAFETY: verified CFNumberRef; reads i64 into aligned stack slot.
     let ok =
         unsafe { CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, (&mut out as *mut i64).cast()) };
     (ok != 0).then_some(out)
@@ -465,20 +484,26 @@ fn ax_attr_bounds(elem: AXUIElementRef) -> Option<RectI32> {
     let size_val = ax_copy_attr(elem, "AXSize")?;
     let mut pt = CGPoint::default();
     let mut sz = CGSize::default();
-    // SAFETY: AXValueGetValue writes CGPoint / CGSize when type tag matches.
+    // SAFETY: verify AXValueRef type ID before calling AXValueGetValue on untrusted app IPC values.
+    let ax_val_ty = unsafe { AXValueGetTypeID() };
+    if unsafe {
+        CFGetTypeID(pos_val.as_ptr()) != ax_val_ty || CFGetTypeID(size_val.as_ptr()) != ax_val_ty
+    } {
+        return None;
+    }
     let ok_p = unsafe {
         AXValueGetValue(
             pos_val.as_ptr(),
             K_AX_VALUE_CGPOINT_TYPE,
             (&mut pt as *mut CGPoint).cast(),
-        )
+        ) != 0
     };
     let ok_s = unsafe {
         AXValueGetValue(
             size_val.as_ptr(),
             K_AX_VALUE_CGSIZE_TYPE,
             (&mut sz as *mut CGSize).cast(),
-        )
+        ) != 0
     };
     (ok_p && ok_s).then(|| {
         RectI32::new(
@@ -503,11 +528,10 @@ fn ax_password_field(elem: AXUIElementRef) -> bool {
 }
 
 fn focused_or_hit_password(window: &WindowInfo, coordinate: Option<[i32; 2]>) -> bool {
-    // SAFETY: only read accessibility attributes after checking the process's TCC grant.
-    if !unsafe { AXIsProcessTrusted() } {
+    if !ax_is_trusted() {
         return false;
     }
-    let Some(app) = CfOwned::new(unsafe { AXUIElementCreateApplication(window.pid as i32) }) else {
+    let Some(app) = ax_app_element(window.pid as i32) else {
         return false;
     };
     if let Some([x, y]) = coordinate {
@@ -645,13 +669,12 @@ fn ax_belongs_to_window(element: AXUIElementRef, window: AXUIElementRef) -> bool
 }
 
 fn ax_window_for(window: &WindowInfo) -> Result<CfOwned, BackendError> {
-    // SAFETY: preflights the caller and creates an owned AX application handle.
-    if !unsafe { AXIsProcessTrusted() } {
+    if !ax_is_trusted() {
         return Err(BackendError::PermissionDenied(
             "需要 macOS 辅助功能权限".to_owned(),
         ));
     }
-    let app = CfOwned::new(unsafe { AXUIElementCreateApplication(window.pid as i32) })
+    let app = ax_app_element(window.pid as i32)
         .ok_or_else(|| BackendError::NotFound("目标应用已退出".to_owned()))?;
     let not_found = || BackendError::NotFound("无法唯一匹配目标窗口的辅助功能对象".to_owned());
     let list = ax_copy_attr(app.as_ptr(), "AXWindows").ok_or_else(not_found)?;
@@ -659,10 +682,11 @@ fn ax_window_for(window: &WindowInfo) -> Result<CfOwned, BackendError> {
     if unsafe { CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() } {
         return Err(not_found());
     }
+    let ax_elem_ty = unsafe { AXUIElementGetTypeID() };
     let mut candidates = Vec::new();
     for index in 0..unsafe { CFArrayGetCount(list.as_ptr()) } {
         let element = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), index) };
-        if !element.is_null()
+        if !element.is_null() && unsafe { CFGetTypeID(element) == ax_elem_ty }
             && ax_attr_bounds(element).is_some_and(|bounds| {
                 bounds.x.abs_diff(window.bounds.x) <= 2
                     && bounds.y.abs_diff(window.bounds.y) <= 2
@@ -697,17 +721,20 @@ fn bundle_id_for_pid(pid: i32) -> String {
 fn frontmost_pid() -> Option<i32> {
     // NSWorkspace's cached state can lag when queried by the headless Host.
     // SAFETY: the returned AX elements are retained and released by CfOwned.
-    if unsafe { AXIsProcessTrusted() }
+    if ax_is_trusted()
         && let Some(system) = CfOwned::new(unsafe { AXUIElementCreateSystemWide() })
         && let Some(app) = ax_copy_attr(system.as_ptr(), "AXFocusedApplication")
+        && unsafe { CFGetTypeID(app.as_ptr()) == AXUIElementGetTypeID() }
     {
         let mut pid = 0;
         if unsafe { AXUIElementGetPid(app.as_ptr(), &mut pid) } == K_AX_ERROR_SUCCESS {
             return Some(pid);
         }
     }
-    let ws = NSWorkspace::sharedWorkspace();
-    ws.frontmostApplication().map(|app| app.processIdentifier())
+    objc2::rc::autoreleasepool(|_| {
+        let ws = NSWorkspace::sharedWorkspace();
+        ws.frontmostApplication().map(|app| app.processIdentifier())
+    })
 }
 
 fn validate_app_query(app: &str) -> Result<&str, BackendError> {
@@ -800,7 +827,7 @@ use input_tests::capture_pid as CGEventPostToPid;
 /// Concrete macOS [`PlatformBackend`].
 pub struct MacOsNativeBackend {
     excluded: ExcludedWindowRegistry,
-    ax_cache: Mutex<Option<MacAxSnapshot>>,
+    ax_cache: Mutex<std::collections::VecDeque<MacAxSnapshot>>,
     directed_cursor: Mutex<Option<(ProcessInstance, WindowInfo, [i32; 2])>>,
 }
 
@@ -843,7 +870,7 @@ impl MacOsNativeBackend {
     pub fn new(excluded: ExcludedWindowRegistry) -> Self {
         Self {
             excluded,
-            ax_cache: Mutex::new(None),
+            ax_cache: Mutex::new(std::collections::VecDeque::new()),
             directed_cursor: Mutex::new(None),
         }
     }
@@ -895,7 +922,7 @@ impl MacOsNativeBackend {
                     CGDisplayBounds(did),
                     width as u32,
                     height as u32,
-                    CGDisplayIsMain(did),
+                    CGDisplayIsMain(did) != 0,
                 )
             };
             let lw = bounds.size.width.round().max(1.0) as u32;
@@ -926,7 +953,11 @@ impl MacOsNativeBackend {
     }
 
     fn list_windows_sync(&self) -> Result<Vec<WindowInfo>, BackendError> {
-        self.window_info(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, 0)
+        self.window_info(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, 0, false)
+    }
+
+    fn redaction_windows_sync(&self) -> Result<Vec<WindowInfo>, BackendError> {
+        self.window_info(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, 0, true)
     }
 
     fn target_window(&self, id: &str) -> Result<WindowInfo, BackendError> {
@@ -934,13 +965,18 @@ impl MacOsNativeBackend {
             .parse()
             .map_err(|_| BackendError::NotFound("无效的 macOS 窗口 ID".to_owned()))?;
         input_window(
-            self.window_info(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, number)?,
+            self.window_info(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, number, false)?,
             Some(id),
             None,
         )
     }
 
-    fn window_info(&self, options: u32, relative: u32) -> Result<Vec<WindowInfo>, BackendError> {
+    fn window_info(
+        &self,
+        options: u32,
+        relative: u32,
+        include_overlay_sensitive: bool,
+    ) -> Result<Vec<WindowInfo>, BackendError> {
         // SAFETY: CoreGraphics returns retained CFArrayRef of CFDictionaryRef window entries.
         let Some(arr) = CfOwned::new(unsafe {
             CGWindowListCopyWindowInfo(
@@ -950,20 +986,24 @@ impl MacOsNativeBackend {
         }) else {
             return Ok(Vec::new());
         };
+        if unsafe { CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() } {
+            return Ok(Vec::new());
+        }
         let active_pid = frontmost_pid();
         let my_pid = std::process::id();
         let count = unsafe { CFArrayGetCount(arr.as_ptr()) };
+        let dict_ty = unsafe { CFDictionaryGetTypeID() };
         let mut out = Vec::new();
         let mut bundle_cache: HashMap<i32, String> = HashMap::new();
 
         for i in 0..count {
-            // SAFETY: index is within `[0, count)` of valid CFArrayRef.
+            // SAFETY: index is within `[0, count)` of verified CFArrayRef.
             let dict = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), i) };
-            if dict.is_null() {
+            if dict.is_null() || unsafe { CFGetTypeID(dict) != dict_ty } {
                 continue;
             }
             let layer = cf_dict_i64(dict, "kCGWindowLayer").unwrap_or(-1);
-            if layer != 0 {
+            if layer != 0 && (!include_overlay_sensitive || layer < 0) {
                 continue;
             }
             let Some(wid) =
@@ -995,6 +1035,9 @@ impl MacOsNativeBackend {
             let is_sensitive_excluded = pid == my_pid
                 || self.excluded.contains(wid)
                 || PolicyEngine::hard_block_reason(&identity).is_some();
+            if layer != 0 && !is_sensitive_excluded {
+                continue;
+            }
             let onscreen = cf_dict_bool(dict, "kCGWindowIsOnscreen")
                 .unwrap_or((options & K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY) != 0);
             let is_focused = active_pid.is_some_and(|fp| fp as u32 == pid);
@@ -1102,7 +1145,7 @@ impl MacOsNativeBackend {
             .filter_map(|id| u32::try_from(id).ok())
             .collect();
         let redaction_before = if window.is_none() {
-            self.list_windows_sync()?
+            self.redaction_windows_sync()?
                 .into_iter()
                 .filter(|w| {
                     !w.window_id
@@ -1139,7 +1182,7 @@ impl MacOsNativeBackend {
             compute_sensitive_rects(&redaction_before, &display, frame.width, frame.height);
         if window.is_none() {
             let after: Vec<WindowInfo> = self
-                .list_windows_sync()?
+                .redaction_windows_sync()?
                 .into_iter()
                 .filter(|w| {
                     !w.window_id
@@ -1188,11 +1231,17 @@ impl MacOsNativeBackend {
             &mut nodes,
             &mut elements,
         );
-        *self.ax_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(MacAxSnapshot {
-            window,
-            root,
-            elements,
-        });
+        {
+            let mut cache = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.push_front(MacAxSnapshot {
+                window,
+                root,
+                elements,
+            });
+            while cache.len() > 4 {
+                cache.pop_back();
+            }
+        }
         Ok(nodes)
     }
 
@@ -1203,8 +1252,8 @@ impl MacOsNativeBackend {
     ) -> Result<T, BackendError> {
         let guard = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
         let (snapshot, element) = guard
-            .as_ref()
-            .and_then(|snapshot| snapshot.elements.get(id).map(|element| (snapshot, element)))
+            .iter()
+            .find_map(|snapshot| snapshot.elements.get(id).map(|element| (snapshot, element)))
             .ok_or_else(|| {
                 BackendError::NotFound("元素引用已过期，请重新获取无障碍快照".to_owned())
             })?;
@@ -1339,8 +1388,7 @@ impl MacOsNativeBackend {
         let process = process_instance(pid)?;
         let guard = ForegroundGuard::begin(Some(pid))?;
         let root = ax_window_for(window).map_err(BackendError::before_delivery)?;
-        // SAFETY: the PID comes from the verified window.
-        let app = CfOwned::new(unsafe { AXUIElementCreateApplication(pid) })
+        let app = ax_app_element(pid)
             .ok_or_else(|| BackendError::NotFound("目标应用已退出".into()).before_delivery())?;
         let verify = || {
             guard.verify_before_dispatch()?;
@@ -1408,7 +1456,7 @@ impl MacOsNativeBackend {
     fn wait_for_app_window(&self, pid: u32) -> Result<WindowInfo, BackendError> {
         for _ in 0..25 {
             if let Some(window) = self
-                .window_info(0, 0)?
+                .window_info(0, 0, false)?
                 .into_iter()
                 .find(|window| window.pid == pid)
             {
@@ -1455,6 +1503,12 @@ impl MacOsNativeBackend {
             ComputerAction::Wait { duration_ms } => {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
                 return Ok(ActionExecution::unchanged("已完成等待", None));
+            }
+            ComputerAction::Paste { .. } if target.is_password_field => {
+                return Err(BackendError::PermissionDenied(
+                    "目标控件为密码输入框，禁止通过剪贴板粘贴内容".to_owned(),
+                )
+                .before_delivery());
             }
             _ if is_window_input(action) => {
                 return self.execute_window_input(action, target, magic);
@@ -1768,7 +1822,9 @@ impl MacOsNativeBackend {
                     BackendError::NotFound("控件没有可读的 AXValue 文本".to_owned())
                         .before_delivery()
                 })?;
-                let (char_loc, char_len) = resolve_text_selection_range(
+                // `resolve_text_selection_range` already returns UTF-16 code-unit offsets/lengths
+                // matching macOS `AXSelectedTextRange`.
+                let (utf16_loc, utf16_len) = resolve_text_selection_range(
                     &haystack,
                     text,
                     prefix.as_deref(),
@@ -1776,18 +1832,6 @@ impl MacOsNativeBackend {
                     *selection_type,
                 )
                 .map_err(|msg| BackendError::NotFound(msg).before_delivery())?;
-                // macOS AXSelectedTextRange uses UTF-16 code unit indices.
-                let utf16_loc: usize = haystack
-                    .chars()
-                    .take(char_loc)
-                    .map(char::len_utf16)
-                    .sum();
-                let utf16_len: usize = haystack
-                    .chars()
-                    .skip(char_loc)
-                    .take(char_len)
-                    .map(char::len_utf16)
-                    .sum();
                 let range = CFRange {
                     location: utf16_loc as CFIndex,
                     length: utf16_len as CFIndex,
@@ -1820,13 +1864,14 @@ impl MacOsNativeBackend {
                 }
                 if let Some(after) = ax_copy_attr(elem.handle.as_ptr(), "AXSelectedTextRange") {
                     let mut readback = CFRange::default();
-                    // SAFETY: AXValueGetValue verifies K_AX_VALUE_CFRANGE_TYPE before writing.
+                    // SAFETY: verify AXValueRef type ID before calling AXValueGetValue.
                     if unsafe {
-                        AXValueGetValue(
-                            after.as_ptr(),
-                            K_AX_VALUE_CFRANGE_TYPE,
-                            (&raw mut readback).cast(),
-                        )
+                        CFGetTypeID(after.as_ptr()) == AXValueGetTypeID()
+                            && AXValueGetValue(
+                                after.as_ptr(),
+                                K_AX_VALUE_CFRANGE_TYPE,
+                                (&raw mut readback).cast(),
+                            ) != 0
                     } && readback.location == range.location
                         && readback.length == range.length
                     {
@@ -1858,7 +1903,7 @@ impl PlatformBackend for MacOsNativeBackend {
             let (screen_ok, ax_ok, input_ok) = unsafe {
                 (
                     CGPreflightScreenCaptureAccess(),
-                    AXIsProcessTrusted(),
+                    AXIsProcessTrusted() != 0,
                     CGPreflightListenEventAccess(),
                 )
             };
@@ -2284,9 +2329,9 @@ pub(crate) fn ax_check_trusted_with_prompt(prompt: bool) -> bool {
             (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
         );
         if dict.is_null() {
-            return AXIsProcessTrusted();
+            return AXIsProcessTrusted() != 0;
         }
-        let trusted = AXIsProcessTrustedWithOptions(dict);
+        let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
         CFRelease(dict);
         trusted
     }
@@ -2437,8 +2482,11 @@ pub(crate) fn request_permission_macos(kind: OsPermissionKind) -> Result<String,
 
 struct TapContext {
     kill_switch: KillSwitch,
-    leases: Option<DesktopLeaseManager>,
+    tap: std::sync::atomic::AtomicPtr<c_void>,
 }
+
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 unsafe extern "C" fn hardware_kill_switch_tap_cb(
     _proxy: CGEventTapProxy,
@@ -2446,11 +2494,24 @@ unsafe extern "C" fn hardware_kill_switch_tap_cb(
     event: CGEventRef,
     user_info: *mut c_void,
 ) -> CGEventRef {
-    if event.is_null() || user_info.is_null() {
+    if user_info.is_null() {
         return event;
     }
     // SAFETY: `user_info` stays valid for the lifetime of the CFRunLoop in `start_hardware_kill_switch_macos`.
     let ctx = unsafe { &*(user_info as *const TapContext) };
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        let tap = ctx.tap.load(Ordering::Acquire);
+        if !tap.is_null() {
+            // SAFETY: re-enables our own listen-only CGEventTap after macOS timeout disable.
+            unsafe { CGEventTapEnable(tap, true) };
+        }
+        return event;
+    }
+    if event.is_null() {
+        return event;
+    }
     // SAFETY: CoreGraphics guarantees `event` is a valid `CGEventRef` during callback execution.
     let user_data =
         unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) } as u64;
@@ -2473,29 +2534,21 @@ unsafe extern "C" fn hardware_kill_switch_tap_cb(
             ctx.kill_switch.trip(KillSwitchReason::UserHotkey);
             return event;
         }
-        if keycode == MACOS_KEYCODE_ESCAPE
-            && ctx
-                .leases
-                .as_ref()
-                .is_some_and(DesktopLeaseManager::has_any_active_lease)
-        {
-            ctx.kill_switch.observe_os_input(user_data, false);
-            return event;
-        }
     }
 
     event
 }
 
 /// Installs a listen-only macOS `CGEventTap` that trips `kill_switch` immediately on physical
-/// `Ctrl+Shift+Esc` (always) or Escape during an active Agent desktop lease. Ordinary user input in another application stays independent.
+/// `Ctrl+Shift+Esc` or the configured emergency-stop hotkey. Ordinary user input (including bare
+/// `Esc` in foreground editors like Vim/Figma) stays independent.
 pub(crate) fn start_hardware_kill_switch_macos(
     kill_switch: KillSwitch,
-    leases: Option<DesktopLeaseManager>,
+    _leases: Option<DesktopLeaseManager>,
 ) -> Option<HardwareKillSwitchGuard> {
     // Avoid blocking or failing in environments without ListenEvent / Accessibility permissions.
     // SAFETY: pure preflight boolean query.
-    let can_listen = unsafe { CGPreflightListenEventAccess() || AXIsProcessTrusted() };
+    let can_listen = unsafe { CGPreflightListenEventAccess() || AXIsProcessTrusted() != 0 };
     if !can_listen {
         return None;
     }
@@ -2509,13 +2562,13 @@ pub(crate) fn start_hardware_kill_switch_macos(
         .spawn(move || {
             let ctx = Box::new(TapContext {
                 kill_switch,
-                leases,
+                tap: std::sync::atomic::AtomicPtr::new(ptr::null_mut()),
             });
             let ctx_ptr = Box::into_raw(ctx);
             let mask: u64 = 1u64 << K_CG_EVENT_KEY_DOWN;
 
             // SAFETY: listen-only tap created on this thread's own CFRunLoop; `ctx_ptr` is freed
-            // strictly after the run loop exits and tap is disabled & released.
+            // strictly after the run loop exits and tap is invalidated & released.
             let tap = unsafe {
                 CGEventTapCreate(
                     K_CG_SESSION_EVENT_TAP,
@@ -2532,20 +2585,23 @@ pub(crate) fn start_hardware_kill_switch_macos(
                 drop(unsafe { Box::from_raw(ctx_ptr) });
                 return;
             }
+            // SAFETY: `ctx_ptr` is live on this thread until after `CFMachPortInvalidate`.
+            unsafe { (*ctx_ptr).tap.store(tap, Ordering::Release) };
 
             // SAFETY: valid CFMachPortRef; attach to this thread's CFRunLoop.
             let source = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
             if source.is_null() {
                 ready_tx.send(false).ok();
                 unsafe {
+                    CFMachPortInvalidate(tap);
                     CFRelease(tap.cast());
                     drop(Box::from_raw(ctx_ptr));
                 }
                 return;
             }
 
+            let rl = unsafe { CFRunLoopGetCurrent() };
             unsafe {
-                let rl = CFRunLoopGetCurrent();
                 CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
                 CGEventTapEnable(tap, true);
             }
@@ -2558,9 +2614,11 @@ pub(crate) fn start_hardware_kill_switch_macos(
                 }
             }
 
-            // SAFETY: disable tap before releasing run-loop source, mach port, and TapContext.
+            // SAFETY: disable, detach from run loop, and invalidate mach port before releasing context.
             unsafe {
                 CGEventTapEnable(tap, false);
+                CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+                CFMachPortInvalidate(tap);
                 CFRelease(source.cast());
                 CFRelease(tap.cast());
                 drop(Box::from_raw(ctx_ptr));
@@ -2644,7 +2702,7 @@ mod tests {
     fn ax_check_trusted_with_prompt_false_matches_read_only_api() {
         let with_opts = ax_check_trusted_with_prompt(false);
         // SAFETY: read-only Accessibility trust check.
-        let direct = unsafe { AXIsProcessTrusted() };
+        let direct = unsafe { AXIsProcessTrusted() != 0 };
         assert_eq!(with_opts, direct);
         let target = detect_permission_target_macos();
         assert!(!target.display_name.is_empty());
