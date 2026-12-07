@@ -27,6 +27,8 @@ def check_browser(cli, staging, package_root):
         env.update(USERPROFILE=str(home), LOCALAPPDATA=str(home / "Local"), APPDATA=str(home / "Roaming"))
     else:
         env.update(XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"))
+    if sys.platform == "darwin":
+        env["PIGCODE_CEF_MOCK_KEYCHAIN"] = "1"
     command = [str(cli), "--profile-dir", str(staging / "check-profile"), "--json", "browser-check"]
     if sys.platform.startswith("linux") and not env.get("DISPLAY") and shutil.which("xvfb-run"):
         command = ["xvfb-run", "-a", *command]

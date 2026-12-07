@@ -14,10 +14,10 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::ptr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::geometry::{VirtualDesktopBounds, global_to_windows_sendinput_abs};
@@ -26,20 +26,39 @@ use pigcode_computer_use::{
     ComputerAction, DisplayInfo, ExecutionTier, MouseButton, PermissionState, PermissionStatus,
     PlatformBackend, PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
-    HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows_sys::Win32::Security::Cryptography::Catalog::{
+    CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+    CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+    CertGetNameStringW, CryptMsgClose, CryptMsgGetParam, CryptQueryObject, HCERTSTORE,
+    PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
 };
 use windows_sys::Win32::Security::WinTrust::{
-    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-    WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    WinVerifyTrust,
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0,
+    WINTRUST_FILE_INFO, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileVersionInfoSizeW, GetFileVersionInfoW, OPEN_EXISTING, VerQueryValueW,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows_sys::Win32::Storage::Xps::PrintWindow;
@@ -191,17 +210,26 @@ impl WindowsNativeBackend {
         if let Some(point) = coordinate {
             verify_pointer_window(&window, point)?;
         }
-        if let ComputerAction::Drag { end: [x, y], .. } = action
-            && !window.bounds.contains(*x, *y)
-        {
-            return Err(BackendError::Execution(
-                "拖拽的起点和终点必须在同一个窗口内".to_owned(),
-            ));
+        if let ComputerAction::Drag { end, .. } = action {
+            if !window.bounds.contains(end[0], end[1]) {
+                return Err(BackendError::Execution(
+                    "拖拽的起点和终点必须在同一个窗口内".to_owned(),
+                ));
+            }
+            verify_pointer_window(&window, *end)?;
         }
+        let is_password_field = matches!(
+            action,
+            ComputerAction::Type { .. }
+                | ComputerAction::Paste { .. }
+                | ComputerAction::Key { .. }
+                | ComputerAction::HoldKey { .. }
+        ) && uia::focused_is_password(&window);
         Ok(TargetContext {
             window: Some(window),
             coordinate,
             window_scoped: window_id.is_some(),
+            is_password_field,
             ..Default::default()
         })
     }
@@ -327,30 +355,42 @@ impl WindowsNativeBackend {
             unsafe {
                 GetWindowThreadProcessId(hwnd, &mut pid);
             }
-            let (exe_path, aumid, authenticode_verified, signature_tampered) =
-                inspect_win32_process(pid);
-            let original_filename = exe_path
+            let inspected = inspect_win32_process(pid);
+            let identity_unverified =
+                pid == 0 || (inspected.exe_path.is_none() && inspected.aumid.is_none());
+            let fallback_filename = inspected
+                .exe_path
                 .as_deref()
                 .and_then(|p| Path::new(p).file_name())
                 .map(|s| s.to_string_lossy().into_owned());
-            let app_name = exe_path
+            let fallback_stem = inspected
+                .exe_path
                 .as_deref()
                 .and_then(|p| Path::new(p).file_stem())
-                .map(|s| s.to_string_lossy().into_owned())
+                .map(|s| s.to_string_lossy().into_owned());
+            let app_name = inspected
+                .binary_info
+                .product_name
+                .clone()
+                .or(fallback_stem.clone())
                 .unwrap_or_else(|| title.clone());
-            let identity = if let Some(aumid_val) = aumid {
+            let identity = if let Some(aumid_val) = inspected.aumid {
                 AppIdentity::WindowsMsix { aumid: aumid_val }
             } else {
                 AppIdentity::WindowsExe {
-                    publisher_name: None,
-                    product_name: Some(app_name.clone()),
-                    original_filename,
-                    signature_verified: authenticode_verified,
-                    signature_tampered,
+                    publisher_name: inspected.binary_info.publisher_name,
+                    product_name: inspected.binary_info.product_name.or(fallback_stem),
+                    original_filename: inspected
+                        .binary_info
+                        .original_filename
+                        .or(fallback_filename),
+                    signature_verified: inspected.binary_info.signature_verified,
+                    signature_tampered: inspected.binary_info.signature_tampered,
                 }
             };
             let wid_num = hwnd as usize as u64;
-            let is_sensitive_excluded = pid == ctx.my_pid
+            let is_sensitive_excluded = identity_unverified
+                || pid == ctx.my_pid
                 || ctx.excluded.contains(wid_num)
                 || PolicyEngine::hard_block_reason(&identity).is_some();
 
@@ -383,7 +423,7 @@ impl WindowsNativeBackend {
 
     fn capture_rgba_sync(&self, window_id: Option<&str>) -> Result<RawCaptureFrame, BackendError> {
         let _dpi = PhysicalDpi::enter();
-        let windows = self.list_windows_sync().unwrap_or_default();
+        let windows = self.list_windows_sync()?;
         if let Some(wid_str) = window_id {
             let win = input_window(windows, Some(wid_str), None)?;
             let wid_num = win
@@ -397,8 +437,16 @@ impl WindowsNativeBackend {
                 right: 0,
                 bottom: 0,
             };
+            let dwm_ok = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                    (&mut rect as *mut RECT).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+            } == 0;
             // SAFETY: queries target window bounding rectangle and checks return code.
-            if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            if !dwm_ok && unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
                 return Err(BackendError::NotFound(format!(
                     "无法读取 Windows 窗口 `{wid_str}` 几何边界"
                 )));
@@ -708,11 +756,37 @@ impl WindowsNativeBackend {
                     )
                     .before_delivery());
                 }
-                let _guard = crate::ClipboardGuard::swap_for_paste(text, *format)?;
-                let (mods, vk) = parse_windows_key_combo("Ctrl+V")?;
+                let expected_hwnd = target
+                    .window
+                    .as_ref()
+                    .and_then(|w| w.window_id.parse::<usize>().ok())
+                    .map(|raw| raw as HWND)
+                    .ok_or_else(|| {
+                        BackendError::NotFound("缺少已验证的前台 Windows 窗口".to_owned())
+                            .before_delivery()
+                    })?;
+                let _guard = crate::ClipboardGuard::swap_for_paste(text, *format)
+                    .map_err(BackendError::before_delivery)?;
+                if unsafe { GetForegroundWindow() } != expected_hwnd {
+                    return Err(BackendError::PermissionDenied(
+                        "Windows 前台窗口已切换，已取消粘贴并恢复剪贴板".to_owned(),
+                    )
+                    .before_delivery());
+                }
+                if target.window.as_ref().is_some_and(uia::focused_is_password) {
+                    return Err(BackendError::PermissionDenied(
+                        "目标控件已切换为密码输入框，已取消粘贴并恢复剪贴板".to_owned(),
+                    )
+                    .before_delivery());
+                }
+                let (mods, vk) =
+                    parse_windows_key_combo("Ctrl+V").map_err(BackendError::before_delivery)?;
                 send_vk_chord(&mods, vk, extra)?;
                 std::thread::sleep(Duration::from_millis(80));
-                Ok(format!("pasted {} chars ({format:?})", text.chars().count()))
+                Ok(format!(
+                    "pasted {} chars ({format:?})",
+                    text.chars().count()
+                ))
             }
             ComputerAction::Key { combo, repeat } => {
                 let (mods, vk) = parse_windows_key_combo(combo)?;
@@ -761,12 +835,13 @@ impl WindowsNativeBackend {
                 ))
             }
             ComputerAction::OpenApp { app } => {
-                let (launch, identity) = resolve_windows_launch_target(app)?;
+                let (launch, identity) =
+                    resolve_windows_launch_target(app).map_err(BackendError::before_delivery)?;
                 if target.app_identity.as_ref() != Some(&identity) {
-                    return Err(
-                        BackendError::NotFound("Windows 启动目标已变化，请重新观察".to_owned())
-                            .before_delivery(),
-                    );
+                    return Err(BackendError::NotFound(
+                        "Windows 启动目标已变化，请重新观察".to_owned(),
+                    )
+                    .before_delivery());
                 }
                 match launch {
                     WindowsLaunchTarget::Exe(exe_path) => {
@@ -817,6 +892,7 @@ impl PlatformBackend for WindowsNativeBackend {
                 screen_capture: PermissionState::Granted,
                 accessibility: PermissionState::Granted,
                 input_injection: PermissionState::Granted,
+                input_monitoring: PermissionState::NotApplicable,
                 recommended_tier: ExecutionTier::DirectHost,
                 guidance,
             })
@@ -938,6 +1014,16 @@ impl PlatformBackend for WindowsNativeBackend {
             Ok(ActionExecution::new(message, verification))
         })
     }
+
+    fn release_held_inputs(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            drop(send_vk_slice(
+                &[VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN],
+                true,
+                0,
+            ));
+        })
+    }
 }
 
 fn approved_point(target: &TargetContext) -> Result<[i32; 2], BackendError> {
@@ -979,10 +1065,24 @@ fn resolve_windows_launch_target(
     if trimmed.is_empty()
         || trimmed.starts_with(r"\\")
         || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\/")
+        || trimmed.starts_with(r"/\")
         || trimmed.chars().any(|c| {
             matches!(
                 c,
-                '\0' | '\n' | '\r' | '&' | '|' | ';' | '^' | '%' | '>' | '<' | '(' | ')' | '"' | '`'
+                '\0' | '\n'
+                    | '\r'
+                    | '&'
+                    | '|'
+                    | ';'
+                    | '^'
+                    | '%'
+                    | '>'
+                    | '<'
+                    | '('
+                    | ')'
+                    | '"'
+                    | '`'
             )
         })
     {
@@ -1001,6 +1101,9 @@ fn resolve_windows_launch_target(
         let identity = AppIdentity::WindowsMsix {
             aumid: trimmed.to_owned(),
         };
+        if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+            return Err(BackendError::PermissionDenied(reason));
+        }
         return Ok((WindowsLaunchTarget::Aumid(trimmed.to_owned()), identity));
     }
     let candidate = Path::new(trimmed);
@@ -1017,29 +1120,68 @@ fn resolve_windows_launch_target(
     let canonical = std::fs::canonicalize(candidate).map_err(|e| {
         BackendError::NotFound(format!("无法解析 Windows 可执行路径 `{trimmed}`: {e}"))
     })?;
+    let is_local_disk = matches!(
+        canonical.components().next(),
+        Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !is_local_disk {
+        return Err(BackendError::PermissionDenied(format!(
+            "Windows 仅允许启动本地磁盘 .exe（拒绝网络 UNC/设备路径）：`{trimmed}`"
+        )));
+    }
     let canon_str = canonical.to_string_lossy().into_owned();
-    let (signature_verified, signature_tampered) = verify_authenticode_file(&canon_str);
-    let original_filename = canonical
+    let binary_info = verify_authenticode_and_metadata(&canon_str);
+    let fallback_filename = canonical
         .file_name()
         .map(|s| s.to_string_lossy().into_owned());
-    let product_name = canonical
+    let fallback_stem = canonical
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned());
     let identity = AppIdentity::WindowsExe {
-        publisher_name: None,
-        product_name,
-        original_filename,
-        signature_verified,
-        signature_tampered,
+        publisher_name: binary_info.publisher_name,
+        product_name: binary_info.product_name.or(fallback_stem),
+        original_filename: binary_info.original_filename.or(fallback_filename),
+        signature_verified: binary_info.signature_verified,
+        signature_tampered: binary_info.signature_tampered,
     };
+    if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+        return Err(BackendError::PermissionDenied(reason));
+    }
     Ok((WindowsLaunchTarget::Exe(canonical), identity))
 }
 
-fn inspect_win32_process(pid: u32) -> (Option<String>, Option<String>, bool, bool) {
+#[derive(Debug, Clone, Default)]
+struct VerifiedBinaryInfo {
+    publisher_name: Option<String>,
+    product_name: Option<String>,
+    original_filename: Option<String>,
+    signature_verified: bool,
+    signature_tampered: bool,
+}
+
+struct InspectedWin32Process {
+    exe_path: Option<String>,
+    aumid: Option<String>,
+    binary_info: VerifiedBinaryInfo,
+}
+
+fn inspect_win32_process(pid: u32) -> InspectedWin32Process {
+    if pid == 0 {
+        return InspectedWin32Process {
+            exe_path: None,
+            aumid: None,
+            binary_info: VerifiedBinaryInfo::default(),
+        };
+    }
     // SAFETY: opens process with limited query rights and always closes handle.
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc_handle.is_null() {
-        return (None, None, false, false);
+        return InspectedWin32Process {
+            exe_path: None,
+            aumid: None,
+            binary_info: VerifiedBinaryInfo::default(),
+        };
     }
 
     let mut path_buf = vec![0u16; 1024];
@@ -1082,19 +1224,73 @@ fn inspect_win32_process(pid: u32) -> (Option<String>, Option<String>, bool, boo
         CloseHandle(proc_handle);
     }
 
-    let (authenticode_verified, signature_tampered) = exe_path
+    let binary_info = exe_path
         .as_deref()
-        .map(verify_authenticode_file)
-        .unwrap_or((false, false));
-    (exe_path, aumid, authenticode_verified, signature_tampered)
+        .map(verify_authenticode_and_metadata)
+        .unwrap_or_default();
+    InspectedWin32Process {
+        exe_path,
+        aumid,
+        binary_info,
+    }
 }
 
-fn verify_authenticode_file(path: &str) -> (bool, bool) {
+type BinaryCacheKey = (String, u64, Option<SystemTime>);
+
+fn verify_authenticode_and_metadata(path: &str) -> VerifiedBinaryInfo {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryCacheKey, VerifiedBinaryInfo>>> = OnceLock::new();
+    let cache_key = std::fs::metadata(path)
+        .ok()
+        .map(|meta| (path.to_owned(), meta.len(), meta.modified().ok()));
+    if let Some(key) = &cache_key {
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
+        {
+            return cached;
+        }
+    }
+
     let mut wide: Vec<u16> = Path::new(path).as_os_str().encode_wide().collect();
     wide.push(0);
+
+    let (signature_verified, signature_tampered, signer_source_wide) =
+        verify_embedded_or_catalog_signature(&wide);
+    let publisher_name = if signature_verified {
+        extract_signer_publisher_name(signer_source_wide.as_deref().unwrap_or(&wide))
+    } else {
+        None
+    };
+    let (product_name, original_filename) = extract_pe_version_strings(&wide);
+
+    let info = VerifiedBinaryInfo {
+        publisher_name,
+        product_name,
+        original_filename,
+        signature_verified,
+        signature_tampered,
+    };
+
+    if let Some(key) = cache_key {
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, info.clone());
+    }
+    info
+}
+
+const TRUST_E_NOSIGNATURE: u32 = 0x800B_0100;
+
+fn verify_embedded_or_catalog_signature(wide_path: &[u16]) -> (bool, bool, Option<Vec<u16>>) {
     let mut file_info: WINTRUST_FILE_INFO = unsafe { std::mem::zeroed() };
     file_info.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
-    file_info.pcwszFilePath = wide.as_ptr();
+    file_info.pcwszFilePath = wide_path.as_ptr();
 
     let mut data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
     data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
@@ -1107,10 +1303,11 @@ fn verify_authenticode_file(path: &str) -> (bool, bool) {
     data.dwStateAction = WTD_STATEACTION_VERIFY;
 
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    // SAFETY: verifies Authenticode signature without UI and closes verification state handle.
+    // SAFETY: verifies Authenticode signature without UI (`INVALID_HANDLE_VALUE` per MSDN)
+    // and closes verification state handle.
     let status = unsafe {
         WinVerifyTrust(
-            ptr::null_mut(),
+            INVALID_HANDLE_VALUE,
             &mut action,
             (&mut data as *mut WINTRUST_DATA).cast(),
         )
@@ -1118,58 +1315,515 @@ fn verify_authenticode_file(path: &str) -> (bool, bool) {
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     unsafe {
         WinVerifyTrust(
-            ptr::null_mut(),
+            INVALID_HANDLE_VALUE,
             &mut action,
             (&mut data as *mut WINTRUST_DATA).cast(),
         );
     }
-    // TRUST_E_BAD_DIGEST (0x80096010), TRUST_E_EXPLICIT_DISTRUST (0x800B0111),
-    // TRUST_E_SUBJECT_NOT_TRUSTED (0x800B0004), CERT_E_REVOKED (0x800B010C),
-    // CRYPT_E_SECURITY_SETTINGS (0x80092026) indicate tampered or explicitly distrusted binaries.
-    let tampered = matches!(
-        status as u32,
-        0x8009_6010 | 0x800B_0111 | 0x800B_0004 | 0x800B_010C | 0x8009_2026
-    );
-    (status == 0, tampered)
+    if status == 0 {
+        return (true, false, None);
+    }
+    if status as u32 == TRUST_E_NOSIGNATURE
+        && let Some((cat_status, cat_wide)) = verify_catalog_signature(wide_path)
+    {
+        let verified = cat_status == 0;
+        let tampered = !verified && (cat_status as u32) != TRUST_E_NOSIGNATURE;
+        return (verified, tampered, verified.then_some(cat_wide));
+    }
+    let tampered = (status as u32) != TRUST_E_NOSIGNATURE;
+    (false, tampered, None)
+}
+
+struct OwnedWinHandle(HANDLE);
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedCatAdmin(isize);
+impl Drop for OwnedCatAdmin {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                CryptCATAdminReleaseContext(self.0, 0);
+            }
+        }
+    }
+}
+
+struct OwnedCatInfo {
+    admin: isize,
+    info: isize,
+}
+impl Drop for OwnedCatInfo {
+    fn drop(&mut self) {
+        if self.admin != 0 && self.info != 0 {
+            unsafe {
+                CryptCATAdminReleaseCatalogContext(self.admin, self.info, 0);
+            }
+        }
+    }
+}
+
+fn verify_catalog_signature(wide_path: &[u16]) -> Option<(i32, Vec<u16>)> {
+    // SAFETY: opens read-only file handle and verifies system catalog signatures via WinTrust.
+    let file_handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if file_handle.is_null() || file_handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let file_guard = OwnedWinHandle(file_handle);
+
+    let sha256_wide: Vec<u16> = "SHA256\0".encode_utf16().collect();
+    let mut cat_admin: isize = 0;
+    let acquired = unsafe {
+        CryptCATAdminAcquireContext2(
+            &mut cat_admin,
+            ptr::null(),
+            sha256_wide.as_ptr(),
+            ptr::null(),
+            0,
+        ) != 0
+            || CryptCATAdminAcquireContext2(
+                &mut cat_admin,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+            ) != 0
+    };
+    if !acquired || cat_admin == 0 {
+        return None;
+    }
+    let admin_guard = OwnedCatAdmin(cat_admin);
+
+    let mut hash_len: u32 = 0;
+    let _ = unsafe {
+        CryptCATAdminCalcHashFromFileHandle2(
+            admin_guard.0,
+            file_guard.0,
+            &mut hash_len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if hash_len == 0 || hash_len > 256 {
+        return None;
+    }
+    let mut hash = vec![0u8; hash_len as usize];
+    if unsafe {
+        CryptCATAdminCalcHashFromFileHandle2(
+            admin_guard.0,
+            file_guard.0,
+            &mut hash_len,
+            hash.as_mut_ptr(),
+            0,
+        )
+    } == 0
+    {
+        return None;
+    }
+    hash.truncate(hash_len as usize);
+
+    let mut prev_cat: isize = 0;
+    let cat_info = unsafe {
+        CryptCATAdminEnumCatalogFromHash(
+            admin_guard.0,
+            hash.as_ptr(),
+            hash.len() as u32,
+            0,
+            &mut prev_cat,
+        )
+    };
+    if cat_info == 0 {
+        return None;
+    }
+    let cat_info_guard = OwnedCatInfo {
+        admin: admin_guard.0,
+        info: cat_info,
+    };
+
+    let mut ci: CATALOG_INFO = unsafe { std::mem::zeroed() };
+    ci.cbStruct = std::mem::size_of::<CATALOG_INFO>() as u32;
+    if unsafe { CryptCATCatalogInfoFromContext(cat_info_guard.info, &mut ci, 0) } == 0 {
+        return None;
+    }
+    let cat_len = ci
+        .wszCatalogFile
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(ci.wszCatalogFile.len());
+    let mut cat_wide = ci.wszCatalogFile[..cat_len].to_vec();
+    cat_wide.push(0);
+
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut tag_str = String::with_capacity(hash.len() * 2);
+    for &b in &hash {
+        tag_str.push(HEX[(b >> 4) as usize] as char);
+        tag_str.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    let mut tag_wide: Vec<u16> = tag_str.encode_utf16().collect();
+    tag_wide.push(0);
+
+    let mut wci: WINTRUST_CATALOG_INFO = unsafe { std::mem::zeroed() };
+    wci.cbStruct = std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32;
+    wci.pcwszCatalogFilePath = cat_wide.as_ptr();
+    wci.pcwszMemberTag = tag_wide.as_ptr();
+    wci.pcwszMemberFilePath = wide_path.as_ptr();
+    wci.hMemberFile = file_guard.0;
+    wci.pbCalculatedFileHash = hash.as_mut_ptr();
+    wci.cbCalculatedFileHash = hash.len() as u32;
+    wci.hCatAdmin = admin_guard.0;
+
+    let mut data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_CATALOG;
+    data.Anonymous = WINTRUST_DATA_0 { pCatalog: &mut wci };
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe {
+        WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast(),
+        );
+    }
+    Some((status, cat_wide))
+}
+
+struct OwnedCertStore(HCERTSTORE);
+impl Drop for OwnedCertStore {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CertCloseStore(self.0, 0);
+            }
+        }
+    }
+}
+
+struct OwnedCryptMsg(*mut core::ffi::c_void);
+impl Drop for OwnedCryptMsg {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CryptMsgClose(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedCertContext(*const CERT_CONTEXT);
+impl Drop for OwnedCertContext {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CertFreeCertificateContext(self.0);
+            }
+        }
+    }
+}
+
+fn extract_signer_publisher_name(wide_path: &[u16]) -> Option<String> {
+    let mut encoding: u32 = 0;
+    let mut content_type: u32 = 0;
+    let mut format_type: u32 = 0;
+    let mut store: HCERTSTORE = ptr::null_mut();
+    let mut msg: *mut core::ffi::c_void = ptr::null_mut();
+
+    // SAFETY: queries PKCS#7 embedded or catalog signature object and wraps handles in RAII guards.
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide_path.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            &mut encoding,
+            &mut content_type,
+            &mut format_type,
+            &mut store,
+            &mut msg,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || store.is_null() || msg.is_null() {
+        if !msg.is_null() {
+            unsafe {
+                CryptMsgClose(msg);
+            }
+        }
+        if !store.is_null() {
+            unsafe {
+                CertCloseStore(store, 0);
+            }
+        }
+        return None;
+    }
+    let _store_guard = OwnedCertStore(store);
+    let _msg_guard = OwnedCryptMsg(msg);
+
+    let mut signer_size: u32 = 0;
+    if unsafe {
+        CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            ptr::null_mut(),
+            &mut signer_size,
+        )
+    } == 0
+        || (signer_size as usize) < std::mem::size_of::<CMSG_SIGNER_INFO>()
+    {
+        return None;
+    }
+    // Allocate 8-byte aligned storage so casting to `*const CMSG_SIGNER_INFO` satisfies alignment.
+    let words = (signer_size as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut signer_buf = vec![0u64; words];
+    if unsafe {
+        CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            signer_buf.as_mut_ptr().cast(),
+            &mut signer_size,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let signer = unsafe { &*(signer_buf.as_ptr().cast::<CMSG_SIGNER_INFO>()) };
+    let mut cert_info: CERT_INFO = unsafe { std::mem::zeroed() };
+    cert_info.Issuer = signer.Issuer;
+    cert_info.SerialNumber = signer.SerialNumber;
+
+    let cert_ctx = unsafe {
+        CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            (&cert_info as *const CERT_INFO).cast(),
+            ptr::null(),
+        )
+    };
+    if cert_ctx.is_null() {
+        return None;
+    }
+    let _cert_guard = OwnedCertContext(cert_ctx);
+
+    let len = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            ptr::null(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if len <= 1 || len > 1024 {
+        return None;
+    }
+    let mut name_buf = vec![0u16; len as usize];
+    let written = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            ptr::null(),
+            name_buf.as_mut_ptr(),
+            len,
+        )
+    };
+    if written <= 1 {
+        return None;
+    }
+    let text = OsString::from_wide(&name_buf[..(written - 1) as usize])
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn extract_pe_version_strings(wide_path: &[u16]) -> (Option<String>, Option<String>) {
+    let mut dummy: u32 = 0;
+    // SAFETY: queries PE version resource size and reads it into a heap buffer.
+    let size = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut dummy) };
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return (None, None);
+    }
+    let mut block = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(wide_path.as_ptr(), 0, size, block.as_mut_ptr().cast()) } == 0 {
+        return (None, None);
+    }
+
+    let mut translations: Vec<(u16, u16)> = Vec::new();
+    let trans_key: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+    let mut trans_ptr: *mut core::ffi::c_void = ptr::null_mut();
+    let mut trans_len: u32 = 0;
+    if unsafe {
+        VerQueryValueW(
+            block.as_ptr().cast(),
+            trans_key.as_ptr(),
+            &mut trans_ptr,
+            &mut trans_len,
+        )
+    } != 0
+        && !trans_ptr.is_null()
+        && trans_len >= 4
+    {
+        let count = (trans_len as usize / 4).min(8);
+        let pairs = unsafe { std::slice::from_raw_parts(trans_ptr.cast::<[u16; 2]>(), count) };
+        for &[lang, cp] in pairs {
+            translations.push((lang, cp));
+        }
+    }
+    translations.push((0x0409, 0x04b0));
+    translations.push((0x0409, 0x04e4));
+
+    let query_field = |field: &str| -> Option<String> {
+        for &(lang, cp) in &translations {
+            let sub = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}\0");
+            let sub_wide: Vec<u16> = sub.encode_utf16().collect();
+            let mut val_ptr: *mut core::ffi::c_void = ptr::null_mut();
+            let mut val_len: u32 = 0;
+            if unsafe {
+                VerQueryValueW(
+                    block.as_ptr().cast(),
+                    sub_wide.as_ptr(),
+                    &mut val_ptr,
+                    &mut val_len,
+                )
+            } != 0
+                && !val_ptr.is_null()
+                && val_len > 0
+            {
+                let slice =
+                    unsafe { std::slice::from_raw_parts(val_ptr.cast::<u16>(), val_len as usize) };
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let text = OsString::from_wide(&slice[..end])
+                    .to_string_lossy()
+                    .trim()
+                    .to_owned();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    };
+
+    (query_field("ProductName"), query_field("OriginalFilename"))
+}
+
+const HGDI_ERROR: HGDIOBJ = -1isize as HGDIOBJ;
+
+struct OwnedScreenDc(HDC);
+impl OwnedScreenDc {
+    fn acquire() -> Result<Self, BackendError> {
+        let dc = unsafe { GetDC(ptr::null_mut()) };
+        if dc.is_null() {
+            Err(BackendError::Execution("GetDC returned null".to_owned()))
+        } else {
+            Ok(Self(dc))
+        }
+    }
+}
+impl Drop for OwnedScreenDc {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseDC(ptr::null_mut(), self.0);
+        }
+    }
+}
+
+struct OwnedMemDc(HDC);
+impl OwnedMemDc {
+    fn create(compat: HDC) -> Result<Self, BackendError> {
+        let dc = unsafe { CreateCompatibleDC(compat) };
+        if dc.is_null() {
+            Err(BackendError::Execution(
+                "CreateCompatibleDC returned null".to_owned(),
+            ))
+        } else {
+            Ok(Self(dc))
+        }
+    }
+}
+impl Drop for OwnedMemDc {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteDC(self.0);
+        }
+    }
+}
+
+struct OwnedBitmap(HBITMAP);
+impl OwnedBitmap {
+    fn create(compat: HDC, width: u32, height: u32) -> Result<Self, BackendError> {
+        let bmp = unsafe { CreateCompatibleBitmap(compat, width as i32, height as i32) };
+        if bmp.is_null() {
+            Err(BackendError::Execution(
+                "CreateCompatibleBitmap returned null".to_owned(),
+            ))
+        } else {
+            Ok(Self(bmp))
+        }
+    }
+}
+impl Drop for OwnedBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
 }
 
 fn capture_hwnd_print_window(hwnd: HWND, width: u32, height: u32) -> Result<Vec<u8>, BackendError> {
-    // SAFETY: GDI handles are null-checked and deselected before `GetDIBits` per Win32 contract.
+    let screen_dc = OwnedScreenDc::acquire()?;
+    let mem_dc = OwnedMemDc::create(screen_dc.0)?;
+    let bmp = OwnedBitmap::create(screen_dc.0, width, height)?;
+    // SAFETY: GDI handles are RAII-owned and deselected before `GetDIBits` per Win32 contract.
     unsafe {
-        let screen_dc = GetDC(ptr::null_mut());
-        if screen_dc.is_null() {
-            return Err(BackendError::Execution("GetDC returned null".to_owned()));
+        let old = SelectObject(mem_dc.0, bmp.0);
+        if old.is_null() || old == HGDI_ERROR {
+            return Err(BackendError::Execution("SelectObject failed".to_owned()));
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            return Err(BackendError::Execution(
-                "CreateCompatibleDC returned null".to_owned(),
-            ));
-        }
-        let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
-        if bmp.is_null() {
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            return Err(BackendError::Execution(
-                "CreateCompatibleBitmap returned null".to_owned(),
-            ));
-        }
-        let old = SelectObject(mem_dc, bmp);
-        let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
-        // Win32 contract: bitmap MUST NOT be selected into any DC when calling `GetDIBits`.
-        SelectObject(mem_dc, old);
-        let rgba = if ok {
-            read_bitmap_rgba(screen_dc, bmp, width, height)
+        let ok = PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) != 0;
+        SelectObject(mem_dc.0, old);
+        if ok {
+            read_bitmap_rgba(screen_dc.0, bmp.0, width, height)
         } else {
             Err(BackendError::Execution(
                 "PrintWindow(PW_RENDERFULLCONTENT) failed".to_owned(),
             ))
-        };
-        DeleteObject(bmp);
-        DeleteDC(mem_dc);
-        ReleaseDC(ptr::null_mut(), screen_dc);
-        rgba
+        }
     }
 }
 
@@ -1179,49 +1833,32 @@ fn capture_virtual_desktop_bitblt(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, BackendError> {
-    // SAFETY: GDI handles are null-checked and deselected before `GetDIBits` per Win32 contract.
+    let screen_dc = OwnedScreenDc::acquire()?;
+    let mem_dc = OwnedMemDc::create(screen_dc.0)?;
+    let bmp = OwnedBitmap::create(screen_dc.0, width, height)?;
+    // SAFETY: GDI handles are RAII-owned and deselected before `GetDIBits` per Win32 contract.
     unsafe {
-        let screen_dc = GetDC(ptr::null_mut());
-        if screen_dc.is_null() {
-            return Err(BackendError::Execution("GetDC returned null".to_owned()));
+        let old = SelectObject(mem_dc.0, bmp.0);
+        if old.is_null() || old == HGDI_ERROR {
+            return Err(BackendError::Execution("SelectObject failed".to_owned()));
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            return Err(BackendError::Execution(
-                "CreateCompatibleDC returned null".to_owned(),
-            ));
-        }
-        let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
-        if bmp.is_null() {
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            return Err(BackendError::Execution(
-                "CreateCompatibleBitmap returned null".to_owned(),
-            ));
-        }
-        let old = SelectObject(mem_dc, bmp);
         let ok = BitBlt(
-            mem_dc,
+            mem_dc.0,
             0,
             0,
             width as i32,
             height as i32,
-            screen_dc,
+            screen_dc.0,
             vx,
             vy,
             SRCCOPY,
         ) != 0;
-        SelectObject(mem_dc, old);
-        let rgba = if ok {
-            read_bitmap_rgba(screen_dc, bmp, width, height)
+        SelectObject(mem_dc.0, old);
+        if ok {
+            read_bitmap_rgba(screen_dc.0, bmp.0, width, height)
         } else {
             Err(BackendError::Execution("BitBlt capture failed".to_owned()))
-        };
-        DeleteObject(bmp);
-        DeleteDC(mem_dc);
-        ReleaseDC(ptr::null_mut(), screen_dc);
-        rgba
+        }
     }
 }
 

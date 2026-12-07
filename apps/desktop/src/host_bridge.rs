@@ -37,16 +37,15 @@ use pigcode_protocol::methods::{
     PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams,
     RelayClearResult, RelayTestAndSaveParams, RelayTestAndSaveResult, RelayViewResult,
     RunAnswerQuestionParams, RunInterruptParams, RunRespondApprovalParams, RunStartParams,
-    RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
-    SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
-    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadCompactParams,
-    ThreadCompactResult, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsParams,
-    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadForkParams,
-    ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindParams, ThreadRewindResult,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams, UsageSummaryParams,
-    UsageSummaryResult,
-    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
-    desktop_only, shared,
+    RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams, SkillDeleteResult,
+    SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
+    SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
+    ThreadCompactParams, ThreadCompactResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult,
+    ThreadForkParams, ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindParams,
+    ThreadRewindResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
+    UsageSummaryParams, UsageSummaryResult, WorktreeCreateParams, WorktreeCreateResult,
+    WorktreeListParams, WorktreeListResult, desktop_only, shared,
 };
 use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
@@ -1691,25 +1690,19 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             images,
             skill_refs,
         } => {
-            let attachment_ids = match upload_images_to_host(
-                ctx,
-                &host_id,
-                Some(thread_id.clone()),
-                images,
-            )
-            .await
-            {
-                Ok(ids) => ids,
-                Err(err) => {
-                    ctx.emitter.send(BridgeEvent::RunSteerOutcome {
-                        local_steer_id,
-                        thread_id,
-                        steered: false,
-                        error: Some(format!("上传插话图片失败: {err}")),
-                    });
-                    return;
-                }
-            };
+            let attachment_ids =
+                match upload_images_to_host(ctx, &host_id, Some(thread_id.clone()), images).await {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        ctx.emitter.send(BridgeEvent::RunSteerOutcome {
+                            local_steer_id,
+                            thread_id,
+                            steered: false,
+                            error: Some(format!("上传插话图片失败: {err}")),
+                        });
+                        return;
+                    }
+                };
             let res: Result<RunSteerResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
@@ -1943,7 +1936,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             match res {
                 Ok(result) => {
-                    ctx.emitter.send(BridgeEvent::ThreadRewoundResult { thread_id, result });
+                    ctx.emitter
+                        .send(BridgeEvent::ThreadRewoundResult { thread_id, result });
                 }
                 Err(err) => ctx
                     .emitter
@@ -1996,7 +1990,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             match res {
                 Ok(result) => {
-                    ctx.emitter.send(BridgeEvent::ThreadCompacted { thread_id, result });
+                    ctx.emitter
+                        .send(BridgeEvent::ThreadCompacted { thread_id, result });
                 }
                 Err(err) => ctx
                     .emitter
@@ -2413,32 +2408,34 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 result: Err(err),
             }),
         },
-        BridgeCommand::UsageSummary { host_id, params } => match resolve_rpc_target(ctx, &host_id) {
-            Ok(target) => {
-                let emitter = ctx.emitter.clone();
-                drop(tokio::spawn(async move {
-                    let result = match &target {
-                        RpcTarget::Local(_) => {
-                            target
-                                .call_typed::<_, UsageSummaryResult>(
-                                    desktop_only::USAGE_SUMMARY,
-                                    Some(&params),
-                                )
+        BridgeCommand::UsageSummary { host_id, params } => {
+            match resolve_rpc_target(ctx, &host_id) {
+                Ok(target) => {
+                    let emitter = ctx.emitter.clone();
+                    drop(tokio::spawn(async move {
+                        let result = match &target {
+                            RpcTarget::Local(_) => {
+                                target
+                                    .call_typed::<_, UsageSummaryResult>(
+                                        desktop_only::USAGE_SUMMARY,
+                                        Some(&params),
+                                    )
+                                    .await
+                            }
+                            RpcTarget::Remote(remote) => remote
+                                .usage_summary(&params)
                                 .await
-                        }
-                        RpcTarget::Remote(remote) => remote
-                            .usage_summary(&params)
-                            .await
-                            .map_err(|e| e.to_string()),
-                    };
-                    emitter.send(BridgeEvent::UsageSummaryLoaded { host_id, result });
-                }));
+                                .map_err(|e| e.to_string()),
+                        };
+                        emitter.send(BridgeEvent::UsageSummaryLoaded { host_id, result });
+                    }));
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::UsageSummaryLoaded {
+                    host_id,
+                    result: Err(err),
+                }),
             }
-            Err(err) => ctx.emitter.send(BridgeEvent::UsageSummaryLoaded {
-                host_id,
-                result: Err(err),
-            }),
-        },
+        }
         BridgeCommand::AgentDefaultsGet { host_id } => match resolve_rpc_target(ctx, &host_id) {
             Ok(target) => {
                 let emitter = ctx.emitter.clone();
@@ -3654,14 +3651,11 @@ async fn hydrate_local_host(
                 default_model_id: None,
                 fallback_notice: None,
             });
-    let agent_defaults = local_call::<Value, AgentDefaultsGetResult>(
-        rpc,
-        desktop_only::AGENT_DEFAULTS_GET,
-        None,
-    )
-    .await
-    .map(|r| r.defaults)
-    .unwrap_or_default();
+    let agent_defaults =
+        local_call::<Value, AgentDefaultsGetResult>(rpc, desktop_only::AGENT_DEFAULTS_GET, None)
+            .await
+            .map(|r| r.defaults)
+            .unwrap_or_default();
     let relay_view = local_call::<Value, RelayViewResult>(rpc, desktop_only::RELAY_VIEW, None)
         .await
         .ok();

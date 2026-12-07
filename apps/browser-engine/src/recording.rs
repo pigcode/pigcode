@@ -51,7 +51,13 @@ pub struct ActiveRecording {
 
 impl ActiveRecording {
     #[must_use]
-    pub fn new(tab_id: impl Into<String>, format: RecordingFormat, fps: u8, show_cursor: bool, max_width: u32) -> Self {
+    pub fn new(
+        tab_id: impl Into<String>,
+        format: RecordingFormat,
+        fps: u8,
+        show_cursor: bool,
+        max_width: u32,
+    ) -> Self {
         Self {
             tab_id: tab_id.into(),
             format,
@@ -64,7 +70,13 @@ impl ActiveRecording {
         }
     }
 
-    pub fn push_frame(&mut self, png_bytes: Vec<u8>, delay_ms: u32, cursor: Option<[f64; 2]>, clicked: bool) {
+    pub fn push_frame(
+        &mut self,
+        png_bytes: Vec<u8>,
+        delay_ms: u32,
+        cursor: Option<[f64; 2]>,
+        clicked: bool,
+    ) {
         if self.frames.len() >= 180 {
             return;
         }
@@ -253,11 +265,10 @@ pub async fn encode_recording_to_file(
     let frames = recording.frames.clone();
     let show_cursor = recording.show_cursor;
     let max_width = recording.max_width;
-    let gif_bytes = tokio::task::spawn_blocking(move || {
-        encode_animated_gif(&frames, show_cursor, max_width)
-    })
-    .await
-    .map_err(|e| format!("GIF 编码后台线程异常：{e}"))??;
+    let gif_bytes =
+        tokio::task::spawn_blocking(move || encode_animated_gif(&frames, show_cursor, max_width))
+            .await
+            .map_err(|e| format!("GIF 编码后台线程异常：{e}"))??;
     if let Some(parent) = final_dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("无法创建录屏输出目录：{e}"))?;
     }
@@ -272,9 +283,13 @@ async fn try_encode_webm_in_chromium(
     if recording.frames.is_empty() {
         return Err("empty recording".into());
     }
-    // Prepare compact JSON payload of frame data URLs + delays + cursor overlays.
+    // Prepare compact JSON payload of frame data URLs + delays + cursor overlays,
+    // staying comfortably under the 16 MiB IPC frame limit (auto-fallback to GIF if larger).
+    const MAX_WEBM_IPC_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
     let mut payload_frames = Vec::with_capacity(recording.frames.len());
+    let mut total_delay_ms: u64 = 0;
     for f in &recording.frames {
+        total_delay_ms = total_delay_ms.saturating_add(u64::from(f.delay_ms.clamp(50, 2_000)));
         payload_frames.push(json!({
             "b64": base64::engine::general_purpose::STANDARD.encode(&f.png_bytes),
             "delay": f.delay_ms,
@@ -283,6 +298,9 @@ async fn try_encode_webm_in_chromium(
         }));
     }
     let payload_json = serde_json::to_string(&payload_frames).map_err(|e| e.to_string())?;
+    if payload_json.len() > MAX_WEBM_IPC_PAYLOAD_BYTES {
+        return Err("WebM 帧载荷超出单次 IPC 限制，将回退到 GIF 编码".into());
+    }
     let fps = recording.fps.clamp(1, 15);
     let max_w = recording.max_width;
     let expr = format!(
@@ -308,33 +326,41 @@ async fn try_encode_webm_in_chromium(
             rec.ondataavailable = (ev) => {{ if (ev.data && ev.data.size > 0) chunks.push(ev.data); }};
             const done = new Promise((resolve) => {{ rec.onstop = resolve; }});
             rec.start();
-            for (const f of frames) {{
-                const img = await loadImg(f.b64);
-                ctx.clearRect(0, 0, canvas.width, canvas.height);
-                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                if (f.cursor) {{
-                    const x = f.cursor[0] * scale, y = f.cursor[1] * scale;
-                    if (f.clicked) {{
+            try {{
+                for (const f of frames) {{
+                    const img = await loadImg(f.b64);
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    if (f.cursor) {{
+                        const x = f.cursor[0] * scale, y = f.cursor[1] * scale;
+                        if (f.clicked) {{
+                            ctx.beginPath();
+                            ctx.arc(x, y, 16, 0, Math.PI * 2);
+                            ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+                            ctx.lineWidth = 3;
+                            ctx.stroke();
+                        }}
                         ctx.beginPath();
-                        ctx.arc(x, y, 16, 0, Math.PI * 2);
-                        ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
-                        ctx.lineWidth = 3;
+                        ctx.arc(x, y, 6, 0, Math.PI * 2);
+                        ctx.fillStyle = '#111827';
+                        ctx.fill();
+                        ctx.strokeStyle = '#FFFFFF';
+                        ctx.lineWidth = 2;
                         ctx.stroke();
                     }}
-                    ctx.beginPath();
-                    ctx.arc(x, y, 6, 0, Math.PI * 2);
-                    ctx.fillStyle = '#111827';
-                    ctx.fill();
-                    ctx.strokeStyle = '#FFFFFF';
-                    ctx.lineWidth = 2;
-                    ctx.stroke();
+                    await new Promise((r) => setTimeout(r, Math.max(50, Math.min(2000, f.delay || 160))));
                 }}
-                await new Promise((r) => setTimeout(r, Math.max(50, Math.min(2000, f.delay || 160))));
+            }} finally {{
+                if (rec.state !== 'inactive') {{
+                    rec.stop();
+                }}
             }}
-            rec.stop();
             await done;
             const blob = new Blob(chunks, {{ type: 'video/webm' }});
             const buf = new Uint8Array(await blob.arrayBuffer());
+            if (buf.byteLength > 10 * 1024 * 1024) {{
+                return {{ error: 'encoded WebM exceeds 10 MiB IPC budget' }};
+            }}
             let bin = '';
             for (let i = 0; i < buf.length; i += 0x8000) {{
                 bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
@@ -342,7 +368,10 @@ async fn try_encode_webm_in_chromium(
             return {{ base64: btoa(bin) }};
         }})({payload_json}, {fps}, {max_w})"#
     );
-    let val = runner.eval_in_isolated_world("pigcode-webm-encoder", &expr, true).await?;
+    let timeout = std::time::Duration::from_secs(((total_delay_ms / 1000) + 25).clamp(30, 180));
+    let val = runner
+        .eval_in_isolated_world_with_timeout("pigcode-webm-encoder", &expr, true, timeout)
+        .await?;
     if let Some(err) = val.get("error").and_then(Value::as_str) {
         return Err(err.to_owned());
     }
@@ -372,6 +401,7 @@ pub async fn record_scripted_demo(
     workspace_root: &Path,
     approval: &dyn BrowserApprovalGate,
 ) -> Result<Value, String> {
+    validate_workspace_write_path(output_path, workspace_root)?;
     let mut rec = ActiveRecording::new(tab_id, format, fps, show_cursor, max_width);
     let base_delay = (1000u32 / u32::from(rec.fps)).max(80);
     if let Ok(png) = runner.capture_png_bytes().await {

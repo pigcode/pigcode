@@ -148,6 +148,82 @@ async fn bounds(connection: &Connection, object: &ObjectRefOwned) -> Option<Rect
     ))
 }
 
+pub(super) fn read_linux_flatpak_id(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let path = format!("/proc/{pid}/root/.flatpak-info");
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut in_app_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_app_section = trimmed == "[Application]";
+            continue;
+        }
+        if in_app_section && let Some(val) = trimmed.strip_prefix("name=") {
+            let id = val.trim();
+            if !id.is_empty() {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(super) async fn focused_is_password(target_pid: u32) -> bool {
+    if target_pid == 0 {
+        return false;
+    }
+    let Ok(connection) = connect().await else {
+        return false;
+    };
+    let Ok(windows) = windows_on_bus(&connection, Some(target_pid)).await else {
+        return false;
+    };
+    let Some(entry) = windows
+        .into_iter()
+        .find(|w| w.window.is_focused)
+        .or_else(|| None)
+    else {
+        return false;
+    };
+    let root = entry.object;
+    let mut stack = vec![(root.clone(), 0u8)];
+    for _ in 0..MAX_NODES {
+        let Some((object, depth)) = stack.pop() else {
+            break;
+        };
+        if object.name() != root.name() {
+            continue;
+        }
+        let Ok(proxy) = object.as_accessible_proxy(&connection).await else {
+            continue;
+        };
+        let Ok(state) = proxy.get_state().await else {
+            continue;
+        };
+        if state.contains(State::Defunct) {
+            continue;
+        }
+        if state.contains(State::Focused) {
+            return matches!(proxy.get_role().await, Ok(Role::PasswordText));
+        }
+        if depth < 12
+            && let Ok(children) = proxy.get_children().await
+        {
+            stack.extend(
+                children
+                    .into_iter()
+                    .take(64)
+                    .rev()
+                    .map(|child| (child, depth + 1)),
+            );
+        }
+    }
+    false
+}
+
 async fn windows_on_bus(
     connection: &Connection,
     matching_pid: Option<u32>,
@@ -172,9 +248,10 @@ async fn windows_on_bus(
             continue;
         };
         let exe_name = executable.to_string_lossy().into_owned();
+        let flatpak_id = read_linux_flatpak_id(pid);
         let identity = AppIdentity::Linux {
             desktop_id: None,
-            flatpak_id: None,
+            flatpak_id,
             exe_name: exe_name.clone(),
         };
         let excluded =
@@ -357,7 +434,9 @@ pub(super) async fn snapshot(
         }
         let name = proxy.name().await.unwrap_or_default();
         let password = role == Role::PasswordText;
-        let interfaces = proxy.get_interfaces().await.map_err(atspi_error)?;
+        let Ok(interfaces) = proxy.get_interfaces().await else {
+            continue;
+        };
         let id = format!("{prefix}:{}", nodes.len() + 1);
         let supports_press = interfaces.contains(Interface::Action);
         let supports_set_value = !password
@@ -675,7 +754,9 @@ pub(super) async fn execute(
                 ))
             }
         }
-        ComputerAction::AxPerformAction { ax_action, .. } if interfaces.contains(Interface::Action) => {
+        ComputerAction::AxPerformAction { ax_action, .. }
+            if interfaces.contains(Interface::Action) =>
+        {
             let proxy = ActionProxy::builder(conn)
                 .destination(object_name(&reference.object).map_err(BackendError::before_delivery)?)
                 .map_err(atspi_preflight)?
@@ -686,7 +767,12 @@ pub(super) async fn execute(
                 .await
                 .map_err(atspi_preflight)?;
             let want = ax_action.trim().to_ascii_lowercase();
-            let count = proxy.get_actions().await.map_err(atspi_preflight)?.len().min(16) as i32;
+            let count = proxy
+                .get_actions()
+                .await
+                .map_err(atspi_preflight)?
+                .len()
+                .min(16) as i32;
             let mut matched = None;
             for idx in 0..count {
                 let name = proxy.get_name(idx).await.map_err(atspi_preflight)?;
@@ -700,7 +786,9 @@ pub(super) async fn execute(
                     .before_delivery()
             })?;
             if proxy.do_action(idx).await.map_err(atspi_error)? {
-                Ok(ActionExecution::submitted(format!("ax_perform_action({ax_action})")))
+                Ok(ActionExecution::submitted(format!(
+                    "ax_perform_action({ax_action})"
+                )))
             } else {
                 Err(BackendError::Execution(format!(
                     "AT-SPI 控件拒绝了动作 `{ax_action}`"
@@ -714,9 +802,9 @@ pub(super) async fn execute(
             selection_type,
             ..
         } if !reference.password && interfaces.contains(Interface::Text) => {
-            let proxy = text_proxy(conn, &reference.object)
-                .await
-                .ok_or_else(|| BackendError::NotFound("无法获取 AT-SPI 文本接口".into()).before_delivery())?;
+            let proxy = text_proxy(conn, &reference.object).await.ok_or_else(|| {
+                BackendError::NotFound("无法获取 AT-SPI 文本接口".into()).before_delivery()
+            })?;
             let count = proxy.character_count().await.map_err(atspi_preflight)?;
             let haystack = if count > 0 {
                 proxy.get_text(0, count).await.map_err(atspi_preflight)?
@@ -749,17 +837,39 @@ pub(super) async fn execute(
             }
             let start = char_start.unwrap_or(total_chars);
             let end = char_end.unwrap_or(total_chars);
-            let ok = proxy
-                .set_selection(0, start as i32, end as i32)
-                .await
-                .map_err(atspi_error)?;
+            let ok = if start == end {
+                proxy
+                    .set_caret_offset(start as i32)
+                    .await
+                    .map_err(atspi_error)?
+            } else if proxy.get_nselections().await.unwrap_or(0) > 0 {
+                if proxy
+                    .set_selection(0, start as i32, end as i32)
+                    .await
+                    .unwrap_or(false)
+                {
+                    true
+                } else {
+                    proxy
+                        .add_selection(start as i32, end as i32)
+                        .await
+                        .map_err(atspi_error)?
+                }
+            } else {
+                proxy
+                    .add_selection(start as i32, end as i32)
+                    .await
+                    .map_err(atspi_error)?
+            };
             if ok {
                 Ok(ActionExecution::submitted(format!(
                     "ax_select_text(loc={start}, len={})",
                     end.saturating_sub(start)
                 )))
             } else {
-                Err(BackendError::Execution("AT-SPI 拒绝设置文本选区".to_owned()))
+                Err(BackendError::Execution(
+                    "AT-SPI 拒绝设置文本选区".to_owned(),
+                ))
             }
         }
         _ => Err(

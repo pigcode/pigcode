@@ -101,6 +101,12 @@ pub fn prepare_sidecar_runtime_dir(socket_path: &Path) -> io::Result<()> {
                     "browser IPC directory must not be a symlink",
                 ));
             }
+            if meta.uid() != rustix::process::geteuid().as_raw() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "browser IPC directory must be owned by the current user",
+                ));
+            }
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             return Ok(());
         }
@@ -173,6 +179,78 @@ pub fn write_shm_frame(frame_dir: &Path, shm_key: &str, rgba: &[u8]) -> Result<P
 pub fn read_shm_frame(frame_dir: &Path, shm_key: &str) -> Result<Vec<u8>, String> {
     let target = resolve_shm_frame_path(frame_dir, shm_key)?;
     std::fs::read(&target).map_err(|e| format!("read frame `{}`: {e}", target.display()))
+}
+
+/// Resolves the per-launch IPC auth token file next to `socket_path`.
+#[must_use]
+pub fn ipc_token_path(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".token");
+    PathBuf::from(os)
+}
+
+/// Generates a fresh 256-bit random IPC auth token and atomically writes it (`0o600` on Unix)
+/// beside `socket_path`.
+pub fn write_ipc_auth_token(socket_path: &Path) -> io::Result<String> {
+    use std::io::Write as _;
+    prepare_sidecar_runtime_dir(socket_path)?;
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let path = ipc_token_path(socket_path);
+    let tmp = path.with_extension(format!(
+        "token.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        drop(std::fs::remove_file(&tmp));
+        return Err(err);
+    }
+    Ok(token)
+}
+
+/// Reads the current Sidecar IPC auth token written next to `socket_path`, if present.
+#[must_use]
+pub fn read_ipc_auth_token(socket_path: &Path) -> Option<String> {
+    let path = ipc_token_path(socket_path);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Best-effort cleanup of the per-launch IPC auth token file on Sidecar shutdown.
+pub fn remove_ipc_auth_token(socket_path: &Path) {
+    drop(std::fs::remove_file(ipc_token_path(socket_path)));
+}
+
+/// Constant-time byte comparison for IPC auth tokens.
+#[must_use]
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Derives a deterministic Windows Named Pipe path from any logical `socket_path`.
@@ -277,6 +355,8 @@ impl SidecarClient {
         let cdp_sessions: Arc<Mutex<HashMap<String, Arc<CdpSession>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
+        let auth_token = read_ipc_auth_token(&socket_path);
+
         #[cfg(unix)]
         {
             if let Some(parent) = socket_path
@@ -287,6 +367,9 @@ impl SidecarClient {
             }
             let stream = tokio::net::UnixStream::connect(&socket_path).await?;
             let (mut reader, mut writer) = stream.into_split();
+            if let Some(token) = auth_token {
+                write_ipc_frame(&mut writer, &BrowserCommand::Authenticate { token }).await?;
+            }
             let ev_tx = events_tx.clone();
             let sessions = Arc::clone(&cdp_sessions);
 
@@ -325,6 +408,9 @@ impl SidecarClient {
             let pipe_name = windows_pipe_name(&socket_path);
             let client = ClientOptions::new().open(&pipe_name)?;
             let (mut reader, mut writer) = tokio::io::split(client);
+            if let Some(token) = auth_token {
+                write_ipc_frame(&mut writer, &BrowserCommand::Authenticate { token }).await?;
+            }
             let ev_tx = events_tx.clone();
             let sessions = Arc::clone(&cdp_sessions);
 

@@ -210,11 +210,13 @@ impl DiagnosticsBuffer {
                         .and_then(Value::as_str)
                         .unwrap_or("GET")
                         .to_owned();
-                    let url = req
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("<unknown>")
-                        .to_owned();
+                    let url = Self::truncate_diag_str(
+                        req.get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("<unknown>")
+                            .to_owned(),
+                        512,
+                    );
                     if self.pending_requests.len() >= self.max_entries * 4 {
                         self.pending_requests.pop_front();
                     }

@@ -838,16 +838,17 @@ impl InstanceAuthManager {
                 env.extend(user_env);
                 let has_secrets = !input.secret_env.is_empty()
                     || input.legacy_api_key.is_some_and(|v| !v.trim().is_empty());
-                let auth_json_path = input
-                    .config_dir
-                    .map(|dir| dir.join("auth.json"))
-                    .or_else(|| {
-                        self.inner
-                            .scan_roots
-                            .opencode_data_dir
-                            .as_ref()
-                            .map(|dir| dir.join("auth.json"))
-                    });
+                let auth_json_path =
+                    input
+                        .config_dir
+                        .map(|dir| dir.join("auth.json"))
+                        .or_else(|| {
+                            self.inner
+                                .scan_roots
+                                .opencode_data_dir
+                                .as_ref()
+                                .map(|dir| dir.join("auth.json"))
+                        });
                 if let Some(ref path) = auth_json_path {
                     auth_files_for_fp.push(path.clone());
                 }
@@ -3235,9 +3236,12 @@ fn read_opencode_auth_providers(auth_json_path: &Path) -> Vec<String> {
         let Some(entry_obj) = entry.as_object() else {
             continue;
         };
-        let has_cred = ["key", "access", "refresh", "token"]
-            .iter()
-            .any(|k| entry_obj.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
+        let has_cred = ["key", "access", "refresh", "token"].iter().any(|k| {
+            entry_obj
+                .get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
         if !has_cred {
             continue;
         }
@@ -4005,7 +4009,10 @@ mod tests {
                 extra: &agy_extra,
             })
             .expect("resolve agy");
-        assert_eq!(agy_resolved.inspection.auth_state, AgentAuthState::Authenticated);
+        assert_eq!(
+            agy_resolved.inspection.auth_state,
+            AgentAuthState::Authenticated
+        );
         assert_eq!(
             agy_resolved.inspection.auth_summary.as_deref(),
             Some("已登录 · alice@gmail.com")
@@ -4030,7 +4037,10 @@ mod tests {
                 extra: &oc_extra,
             })
             .expect("resolve opencode");
-        assert_eq!(oc_resolved.inspection.auth_state, AgentAuthState::Configured);
+        assert_eq!(
+            oc_resolved.inspection.auth_state,
+            AgentAuthState::Configured
+        );
         assert_eq!(
             oc_resolved.inspection.auth_summary.as_deref(),
             Some("已配置 · OpenCode Go / DeepSeek +1")

@@ -66,7 +66,11 @@ impl DialogSlot {
                 .take(4096)
                 .collect(),
         };
-        if let Some((_, old_cb)) = self.pending.borrow_mut().replace((state.clone(), callback.clone())) {
+        if let Some((_, old_cb)) = self
+            .pending
+            .borrow_mut()
+            .replace((state.clone(), callback.clone()))
+        {
             let empty = CefString::from("");
             old_cb.cont(0, Some(&empty));
         }

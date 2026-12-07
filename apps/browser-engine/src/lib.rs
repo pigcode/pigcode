@@ -40,9 +40,9 @@ pub use ipc::{
     MAX_IPC_FRAME_BYTES, PopupOverlayFrame, bgra_to_rgba_in_place,
 };
 pub use profile::{
-    BrowserProfileKind, BrowserSitePermissionsStore, RemoteLoopbackProxyConfig,
-    SiteAccessDecision, SitePermissionDecision, SitePermissionKind, SitePermissionRule, SitePolicy,
-    TabControlState, TabState, resolve_profile_cache_dir,
+    BrowserProfileKind, BrowserSitePermissionsStore, RemoteLoopbackProxyConfig, SiteAccessDecision,
+    SitePermissionDecision, SitePermissionKind, SitePermissionRule, SitePolicy, TabControlState,
+    TabState, resolve_profile_cache_dir, strip_windows_verbatim_prefix,
 };
 pub use recorder::{RecordedAction, RecordingSession, SkillDraft, compile_recording_to_skill_md};
 pub use recording::{
@@ -56,6 +56,7 @@ pub use runner::{
 };
 pub use server::{BrowserEngineServerHandle, start_browser_engine_server};
 pub use transport::{
-    SidecarClient, default_sidecar_socket_path, frame_buffer_dir, prepare_sidecar_runtime_dir,
-    read_shm_frame, resolve_shm_frame_path, windows_pipe_name, write_shm_frame,
+    SidecarClient, constant_time_eq, default_sidecar_socket_path, frame_buffer_dir, ipc_token_path,
+    prepare_sidecar_runtime_dir, read_ipc_auth_token, read_shm_frame, remove_ipc_auth_token,
+    resolve_shm_frame_path, windows_pipe_name, write_ipc_auth_token, write_shm_frame,
 };

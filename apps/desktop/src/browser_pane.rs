@@ -24,11 +24,14 @@ use pigcode_browser_engine::{
     read_shm_frame, spawn_cef_sidecar,
 };
 use rune::{
-    Cursor, Drag, Ime, Key, KeyEvent, NativeSurface, Phase, Pixels, PointerEvent, Tx, WheelEvent,
+    Cursor, Drag, Ime, Key, KeyEvent, Mods, NativeSurface, Phase, Pixels, PointerEvent, Tx,
+    WheelEvent,
 };
 
 /// Maximum Console/Network diagnostic entries retained in the Workbench Browser drawer.
 const MAX_UI_DIAGNOSTICS: usize = 64;
+/// Maximum queued Sidecar events buffered before dropping oldest frames/notifications.
+const MAX_PENDING_EVENTS: usize = 256;
 
 /// One webpage tab inside the Workbench built-in CEF Browser pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,14 +369,22 @@ impl BrowserPaneState {
 
                         drop(client.send_command(BrowserCommand::ListTabs).await);
                         let mut clean_shutdown = false;
+                        let mut explicit_shutdown = false;
                         let mut last_notified_use_native: Option<bool> = None;
                         let mut last_popup_layout: Option<(String, bool, [i32; 4])> = None;
                         loop {
                             tokio::select! {
-                                Some(cmd) = rx.recv() => {
+                                cmd = rx.recv() => {
+                                    let Some(cmd) = cmd else {
+                                        // UI dropped `BrowserPaneState`: exit cleanly without leaking
+                                        // this worker thread or killing a shared CEF sidecar.
+                                        clean_shutdown = true;
+                                        break;
+                                    };
                                     let shutdown = matches!(cmd, BrowserCommand::Shutdown);
                                     if shutdown {
                                         clean_shutdown = true;
+                                        explicit_shutdown = true;
                                     }
                                     if client.send_command(cmd).await.is_err() || shutdown {
                                         break;
@@ -513,6 +524,43 @@ impl BrowserPaneState {
                                                 }
                                             }
                                         }
+                                        BrowserEvent::CdpEvent { .. }
+                                        | BrowserEvent::CdpResult { .. }
+                                        | BrowserEvent::AgentControlResult { .. }
+                                        | BrowserEvent::WorkbenchReturned { .. }
+                                        | BrowserEvent::DiagnosticsUpdated {
+                                            request_id: Some(_),
+                                            ..
+                                        } => {
+                                            should_push_to_ui = false;
+                                        }
+                                        BrowserEvent::CursorChanged { tab_id: evt_tab, .. }
+                                        | BrowserEvent::ImeCursorRectChanged {
+                                            tab_id: evt_tab,
+                                            ..
+                                        }
+                                        | BrowserEvent::TargetHighlightChanged {
+                                            tab_id: evt_tab,
+                                            ..
+                                        }
+                                        | BrowserEvent::DiagnosticsUpdated {
+                                            tab_id: evt_tab,
+                                            request_id: None,
+                                            ..
+                                        }
+                                        | BrowserEvent::DownloadUpdated {
+                                            tab_id: evt_tab,
+                                            ..
+                                        } => {
+                                            let is_active = active_tab_shared
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .as_str()
+                                                == evt_tab.as_str();
+                                            if !is_active {
+                                                should_push_to_ui = false;
+                                            }
+                                        }
                                         _ => {}
                                     }
                                     if should_push_to_ui {
@@ -533,7 +581,9 @@ impl BrowserPaneState {
                                 wake.as_ref(),
                             );
                         }
-                        if let Some(mut ch) = owned_child.take() {
+                        if (explicit_shutdown || !clean_shutdown)
+                            && let Some(mut ch) = owned_child.take()
+                        {
                             drop(ch.kill());
                             drop(ch.wait());
                         }
@@ -681,8 +731,19 @@ impl BrowserPaneState {
         });
     }
 
+    fn cancel_ime_on(&mut self, tab_id: &str) {
+        if self.ime_preedit.take().is_some() {
+            self.send(BrowserCommand::ForwardInput {
+                tab_id: tab_id.to_owned(),
+                event: InputForwardEvent::ImeCancel,
+            });
+        }
+    }
+
     /// Gracefully shuts down the active CEF sidecar connection so on-disk browser data can be cleared cleanly.
     pub fn disconnect_sidecar(&mut self) {
+        let active_tab = self.tab_id.clone();
+        self.cancel_ime_on(&active_tab);
         if self.cmd_tx.is_some() {
             self.send(BrowserCommand::Shutdown);
         }
@@ -690,6 +751,16 @@ impl BrowserPaneState {
         self.connected = false;
         self.is_loading = false;
         self.recording = false;
+        self.focused = false;
+        self.frame_count = 0;
+        self.ime_preedit = None;
+        self.target_highlight = None;
+        self.console_errors.clear();
+        self.network_failures.clear();
+        self.pending_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.control_state = TabControlState::Idle;
         self.open_tabs.clear();
         self.desktop_owned_tabs.clear();
@@ -702,6 +773,7 @@ impl BrowserPaneState {
     /// Opens a fresh webpage tab inside the built-in CEF browser and switches focus to it.
     pub fn open_new_webpage_tab(&mut self, initial_url: &str) {
         let prev = self.tab_id.clone();
+        self.cancel_ime_on(&prev);
         let next_id = format!("workbench-browser-{}", self.next_tab_seq);
         self.next_tab_seq = self.next_tab_seq.saturating_add(1);
         self.desktop_owned_tabs.insert(next_id.clone());
@@ -785,16 +857,19 @@ impl BrowserPaneState {
                 control_state: TabControlState::Idle,
                 tab_id: target_tab.to_owned(),
                 title: "Agent 浏览器".to_owned(),
-                url: clean_url.clone().unwrap_or_else(|| "about:blank".to_owned()),
+                url: clean_url
+                    .clone()
+                    .unwrap_or_else(|| "about:blank".to_owned()),
             });
         }
 
         self.desktop_owned_tabs.remove(target_tab);
-        self.tab_id = target_tab.to_owned();
         if prev != target_tab {
+            self.cancel_ime_on(&prev);
             self.clear_rendered_tab();
             self.target_highlight = None;
         }
+        self.tab_id = target_tab.to_owned();
         self.sync_dialog_input();
         *self
             .active_tab_shared
@@ -860,6 +935,7 @@ impl BrowserPaneState {
             return;
         };
         let prev = self.tab_id.clone();
+        self.cancel_ime_on(&prev);
         self.send(BrowserCommand::SetVisibility {
             tab_id: prev,
             visible: false,
@@ -899,6 +975,9 @@ impl BrowserPaneState {
         let Some(idx) = self.open_tabs.iter().position(|t| t.tab_id == target_id) else {
             return;
         };
+        if self.tab_id == target_id {
+            self.cancel_ime_on(target_id);
+        }
         self.send(BrowserCommand::CloseTab {
             tab_id: target_id.to_owned(),
         });
@@ -911,6 +990,8 @@ impl BrowserPaneState {
     }
 
     pub fn toggle_profile(&mut self) {
+        let active_tab = self.tab_id.clone();
+        self.cancel_ime_on(&active_tab);
         self.shared_profile = !self.shared_profile;
         let url = self.url.clone();
         self.clear_rendered_tab();
@@ -1017,7 +1098,7 @@ impl BrowserPaneState {
         }
     }
 
-    pub fn handle_pointer_move(&mut self, ev: PointerEvent) {
+    pub fn handle_pointer_move(&mut self, ev: PointerEvent, mods: Mods) {
         let (x, y) = self.map_pointer_coords(ev.x, ev.y);
         self.last_mouse_x = x;
         self.last_mouse_y = y;
@@ -1027,12 +1108,12 @@ impl BrowserPaneState {
                 x,
                 y,
                 mouse_leave: false,
-                modifiers: 0,
+                modifiers: cef_modifiers(mods, false),
             },
         });
     }
 
-    pub fn handle_drag(&mut self, drag: &Drag) {
+    pub fn handle_drag(&mut self, drag: &Drag, mods: Mods) {
         match drag.phase {
             Phase::Down => {
                 self.handle_focus_change(true);
@@ -1044,7 +1125,11 @@ impl BrowserPaneState {
                     self.recorded_steps.push(RecordedAction::ClickElement {
                         role: "interactive".to_owned(),
                         name: format!("元素({:.0},{:.0})", x.round(), y.round()),
-                        selector_hint: Some(format!("viewport_pt:{:.0},{:.0}", x.round(), y.round())),
+                        selector_hint: Some(format!(
+                            "viewport_pt:{:.0},{:.0}",
+                            x.round(),
+                            y.round()
+                        )),
                     });
                 }
                 self.send(BrowserCommand::ForwardInput {
@@ -1055,7 +1140,7 @@ impl BrowserPaneState {
                         button: "left".to_owned(),
                         pressed: true,
                         click_count: drag.clicks.clamp(1, 3) as u8,
-                        modifiers: 0,
+                        modifiers: cef_modifiers(mods, true),
                     },
                 });
             }
@@ -1069,7 +1154,7 @@ impl BrowserPaneState {
                         x,
                         y,
                         mouse_leave: false,
-                        modifiers: 0,
+                        modifiers: cef_modifiers(mods, true),
                     },
                 });
             }
@@ -1085,17 +1170,18 @@ impl BrowserPaneState {
                         button: "left".to_owned(),
                         pressed: false,
                         click_count: 1,
-                        modifiers: 0,
+                        modifiers: cef_modifiers(mods, false),
                     },
                 });
             }
         }
     }
 
-    pub fn handle_secondary_click(&mut self) {
+    pub fn handle_secondary_click(&mut self, mods: Mods) {
         self.handle_focus_change(true);
         let x = self.last_mouse_x;
         let y = self.last_mouse_y;
+        let modifiers = cef_modifiers(mods, false);
         self.send(BrowserCommand::ForwardInput {
             tab_id: self.tab_id.clone(),
             event: InputForwardEvent::MouseClick {
@@ -1104,7 +1190,7 @@ impl BrowserPaneState {
                 button: "right".to_owned(),
                 pressed: true,
                 click_count: 1,
-                modifiers: 0,
+                modifiers,
             },
         });
         self.send(BrowserCommand::ForwardInput {
@@ -1115,12 +1201,12 @@ impl BrowserPaneState {
                 button: "right".to_owned(),
                 pressed: false,
                 click_count: 1,
-                modifiers: 0,
+                modifiers,
             },
         });
     }
 
-    pub fn handle_wheel(&self, wheel: WheelEvent) -> bool {
+    pub fn handle_wheel(&self, wheel: WheelEvent, mods: Mods) -> bool {
         self.send(BrowserCommand::ForwardInput {
             tab_id: self.tab_id.clone(),
             event: InputForwardEvent::MouseWheel {
@@ -1128,7 +1214,7 @@ impl BrowserPaneState {
                 y: self.last_mouse_y,
                 delta_x: wheel.dx * 2.0,
                 delta_y: wheel.dy * 2.0,
-                modifiers: 0,
+                modifiers: cef_modifiers(mods, false),
             },
         });
         true
@@ -1138,62 +1224,86 @@ impl BrowserPaneState {
         if !self.focused {
             return false;
         }
-        // While CJK IME preedit is active, avoid forwarding duplicate character keys.
-        if self.ime_preedit.is_some() && matches!(ev.key, Key::Text(_)) {
+        // While CJK IME preedit is active, suppress character and editing/navigation keys so
+        // Backspace/arrows/Enter/Escape operate strictly on the IME candidate session rather than
+        // leaking into the webpage DOM.
+        if self.ime_preedit.is_some()
+            && matches!(
+                ev.key,
+                Key::Text(_)
+                    | Key::Backspace
+                    | Key::Delete
+                    | Key::Up
+                    | Key::Down
+                    | Key::Left
+                    | Key::Right
+                    | Key::Home
+                    | Key::End
+                    | Key::Tab
+                    | Key::Enter
+                    | Key::Escape
+            )
+        {
             return true;
         }
-        let mut cef_mods: u32 = 0;
-        if ev.mods.shift {
-            cef_mods |= 1 << 1; // EVENTFLAG_SHIFT_DOWN
-        }
-        if ev.mods.ctrl || (!cfg!(target_os = "macos") && ev.mods.cmd) {
-            cef_mods |= 1 << 2; // EVENTFLAG_CONTROL_DOWN
-        }
-        if ev.mods.alt {
-            cef_mods |= 1 << 3; // EVENTFLAG_ALT_DOWN
-        }
-        if ev.mods.logo || (cfg!(target_os = "macos") && ev.mods.cmd) {
-            cef_mods |= 1 << 7; // EVENTFLAG_COMMAND_DOWN
-        }
+        let cef_mods = cef_modifiers(ev.mods, false);
 
         // Rune dispatches primary shortcuts (Cmd on macOS, Ctrl on Windows/Linux) as
-        // `Key::Command(ch)` — also accept `Key::Text(s)` when `ev.mods.cmd` is set.
-        let shortcut_char = match &ev.key {
-            Key::Command(ch) => Some(ch.to_ascii_lowercase()),
-            Key::Text(s) if ev.mods.cmd => {
-                let mut chars = s.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(ch), None) => Some(ch.to_ascii_lowercase()),
-                    _ => None,
+        // `Key::Command(ch)` — also accept `Key::Text(s)` when `ev.mods.cmd` is set WITHOUT Alt
+        // (so Windows `AltGr` = Ctrl+Alt international characters are never hijacked as shortcuts).
+        let shortcut_char = if ev.mods.alt {
+            None
+        } else {
+            match &ev.key {
+                Key::Command(ch) => Some(ch.to_ascii_lowercase()),
+                Key::Text(s) if ev.mods.cmd => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => Some(ch.to_ascii_lowercase()),
+                        _ => None,
+                    }
                 }
+                _ => None,
             }
-            _ => None,
         };
         if let Some(ch) = shortcut_char {
             match ch {
-                'r' => {
+                'r' if !ev.mods.shift => {
                     self.reload();
                     return true;
                 }
-                'l' => {
+                'l' if !ev.mods.shift => {
                     self.handle_focus_change(false);
                     tx.focus("wb-browser-url-input", true);
                     return true;
                 }
-                '[' => {
+                '[' if !ev.mods.shift => {
                     self.go_back();
                     return true;
                 }
-                ']' => {
+                ']' if !ev.mods.shift => {
                     self.go_forward();
                     return true;
                 }
-                't' => {
+                't' if !ev.mods.shift => {
                     let home = self.effective_homepage();
                     self.open_new_webpage_tab(&home);
                     return true;
                 }
-                'a' | 'c' | 'v' | 'x' | 'z' => {
+                'a' | 'c' | 'v' | 'x' if !ev.mods.shift => {
+                    self.send(BrowserCommand::ForwardInput {
+                        tab_id: self.tab_id.clone(),
+                        event: InputForwardEvent::PhysicalKey {
+                            dom_code: ch.to_string(),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: cef_mods,
+                            text: None,
+                        },
+                    });
+                    return true;
+                }
+                'z' => {
                     self.send(BrowserCommand::ForwardInput {
                         tab_id: self.tab_id.clone(),
                         event: InputForwardEvent::PhysicalKey {
@@ -1210,7 +1320,19 @@ impl BrowserPaneState {
             }
         }
 
-        let has_non_shift_mod = ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd;
+        // Preserve printable text for macOS Option (`Alt` without `Cmd`/`Ctrl`) and Windows/Linux
+        // AltGr (`Ctrl+Alt` without `Logo`), suppressing `text` only for non-AltGr control chords.
+        let is_altgr = !cfg!(target_os = "macos") && ev.mods.ctrl && ev.mods.alt && !ev.mods.logo;
+        let is_macos_option_char = cfg!(target_os = "macos")
+            && ev.mods.alt
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.logo;
+        let suppress_text = if is_altgr || is_macos_option_char {
+            false
+        } else {
+            ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd
+        };
         let (dom_code, text) = match &ev.key {
             Key::Enter => ("Enter".to_owned(), None),
             Key::Backspace => ("Backspace".to_owned(), None),
@@ -1225,7 +1347,7 @@ impl BrowserPaneState {
             Key::End => ("End".to_owned(), None),
             Key::PageUp => ("PageUp".to_owned(), None),
             Key::PageDown => ("PageDown".to_owned(), None),
-            Key::Text(s) => (s.clone(), (!has_non_shift_mod).then(|| s.clone())),
+            Key::Text(s) => (s.clone(), (!suppress_text).then(|| s.clone())),
             _ => return false,
         };
         if self.recording {
@@ -1258,10 +1380,13 @@ impl BrowserPaneState {
         }
         match ime {
             Ime::Preedit(text, range, _) => {
-                // On macOS, an empty `Preedit("")` immediately precedes `Commit`; clear local
-                // preedit without forwarding an empty preedit that would cancel CEF composition.
                 if text.is_empty() {
-                    self.ime_preedit = None;
+                    if self.ime_preedit.take().is_some() {
+                        self.send(BrowserCommand::ForwardInput {
+                            tab_id: self.tab_id.clone(),
+                            event: InputForwardEvent::ImeCancel,
+                        });
+                    }
                     return true;
                 }
                 self.ime_preedit = Some(text.clone());
@@ -1312,6 +1437,7 @@ impl BrowserPaneState {
         if drained.is_empty() {
             return false;
         }
+        let mut changed = false;
         for evt in drained {
             match evt {
                 BrowserEvent::JavascriptDialog { tab_id, dialog } => {
@@ -1321,6 +1447,7 @@ impl BrowserPaneState {
                         self.dialogs.remove(&tab_id);
                     }
                     self.sync_dialog_input();
+                    changed = true;
                 }
                 BrowserEvent::EngineReady {
                     cef_runtime_linked, ..
@@ -1332,6 +1459,7 @@ impl BrowserPaneState {
                     } else {
                         "内置 OSR 浏览器已连接（零端口 CDP）".to_owned()
                     };
+                    changed = true;
                 }
                 BrowserEvent::FrameReady { tab_id, frame } => {
                     self.connected = true;
@@ -1343,25 +1471,29 @@ impl BrowserPaneState {
                         self.rendered_tab_id = Some(tab_id);
                         self.use_native_surface =
                             !matches!(frame, FrameDelivery::SoftwareDirtyRects { .. });
+                        changed = true;
                     }
                 }
                 BrowserEvent::PopupUpdated { tab_id, popup } => {
                     if tab_id == self.tab_id {
                         self.popup_visible = popup.visible;
                         self.popup_rect = popup.rect;
+                        changed = true;
                     }
                 }
                 BrowserEvent::CursorChanged {
                     tab_id,
                     cursor_name,
                 } => {
-                    if tab_id == self.tab_id {
+                    if tab_id == self.tab_id && self.cursor_name != cursor_name {
                         self.cursor_name = cursor_name;
+                        changed = true;
                     }
                 }
                 BrowserEvent::ImeCursorRectChanged { tab_id, rect } => {
-                    if tab_id == self.tab_id {
+                    if tab_id == self.tab_id && self.ime_cursor != rect {
                         self.ime_cursor = rect;
+                        changed = true;
                     }
                 }
                 BrowserEvent::NavigationStateChanged {
@@ -1399,6 +1531,7 @@ impl BrowserPaneState {
                         self.can_go_forward = can_go_forward;
                         self.is_loading = is_loading;
                     }
+                    changed = true;
                 }
                 BrowserEvent::ControlStateChanged { tab_id, state } => {
                     if let Some(entry) = self
@@ -1416,13 +1549,14 @@ impl BrowserPaneState {
                     if self.tab_id == tab_id {
                         self.control_state = state;
                     }
+                    changed = true;
                 }
                 BrowserEvent::DiagnosticsUpdated {
                     tab_id,
                     delta,
                     request_id: None,
                 } => {
-                    if tab_id == self.tab_id {
+                    if tab_id == self.tab_id && !delta.is_empty() {
                         for e in delta.console_errors {
                             if self.console_errors.len() >= MAX_UI_DIAGNOSTICS {
                                 self.console_errors.pop_front();
@@ -1435,6 +1569,7 @@ impl BrowserPaneState {
                             }
                             self.network_failures.push_back(n);
                         }
+                        changed = true;
                     }
                 }
                 BrowserEvent::TargetHighlightChanged {
@@ -1444,15 +1579,21 @@ impl BrowserPaneState {
                 } => {
                     if tab_id == self.tab_id {
                         self.target_highlight = rect.map(|r| (r, label));
+                        changed = true;
                     }
                 }
                 BrowserEvent::Error { tab_id, message } => {
-                    self.is_loading = false;
                     if tab_id.is_none() {
                         self.connected = false;
                         self.cmd_tx = None;
+                        self.is_loading = false;
+                        self.status_message = message;
+                        changed = true;
+                    } else if tab_id.as_deref() == Some(self.tab_id.as_str()) {
+                        self.is_loading = false;
+                        self.status_message = message;
+                        changed = true;
                     }
-                    self.status_message = message;
                 }
                 BrowserEvent::TabList { tabs } => {
                     for tab in tabs {
@@ -1476,6 +1617,7 @@ impl BrowserPaneState {
                         if self.tab_id == tab.tab_id {
                             self.control_state = tab.control_state;
                         }
+                        changed = true;
                     }
                 }
                 BrowserEvent::DownloadUpdated { tab_id, download } => {
@@ -1483,9 +1625,11 @@ impl BrowserPaneState {
                         if download.state == "completed" {
                             self.status_message =
                                 format!("已下载：{}", download.suggested_filename);
+                            changed = true;
                         } else if download.state == "in_progress" {
                             self.status_message =
                                 format!("正在下载：{}", download.suggested_filename);
+                            changed = true;
                         }
                     }
                 }
@@ -1496,7 +1640,7 @@ impl BrowserPaneState {
                 | BrowserEvent::CdpEvent { .. } => {}
             }
         }
-        true
+        changed
     }
 
     #[must_use]
@@ -1528,6 +1672,26 @@ impl Drop for BrowserPaneState {
     }
 }
 
+fn cef_modifiers(mods: Mods, left_down: bool) -> u32 {
+    let mut flags: u32 = 0;
+    if mods.shift {
+        flags |= 1 << 1; // EVENTFLAG_SHIFT_DOWN
+    }
+    if mods.ctrl || (!cfg!(target_os = "macos") && mods.cmd) {
+        flags |= 1 << 2; // EVENTFLAG_CONTROL_DOWN
+    }
+    if mods.alt {
+        flags |= 1 << 3; // EVENTFLAG_ALT_DOWN
+    }
+    if left_down {
+        flags |= 1 << 4; // EVENTFLAG_LEFT_MOUSE_BUTTON
+    }
+    if mods.logo || (cfg!(target_os = "macos") && mods.cmd) {
+        flags |= 1 << 7; // EVENTFLAG_COMMAND_DOWN
+    }
+    flags
+}
+
 fn push_event(
     pending: &Arc<Mutex<VecDeque<BrowserEvent>>>,
     evt: BrowserEvent,
@@ -1535,6 +1699,9 @@ fn push_event(
 ) {
     {
         let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.len() >= MAX_PENDING_EVENTS {
+            guard.pop_front();
+        }
         guard.push_back(evt);
     }
     if let Some(cb) = wake {
@@ -1676,7 +1843,10 @@ mod dialog_tests {
             },
             &mut tx
         ));
-        assert!(matches!(rx_cmd.try_recv(), Ok(BrowserCommand::Reload { .. })));
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(BrowserCommand::Reload { .. })
+        ));
 
         assert!(pane.handle_key(
             &KeyEvent {
@@ -1721,7 +1891,8 @@ mod dialog_tests {
             ));
         }
 
-        // 3. macOS empty Preedit("") clears local preedit without sending empty ImePreedit to CEF.
+        // 3. Empty Preedit("") cancels active CEF composition so Backspace/Esc cancel never leaves
+        //    ghost preedit stuck in CEF, while Backspace during preedit is suppressed from the DOM.
         assert!(pane.handle_ime(&Ime::Preedit("ni".to_owned(), Some((0, 2)), Vec::new())));
         assert!(matches!(
             rx_cmd.try_recv(),
@@ -1730,9 +1901,26 @@ mod dialog_tests {
                 ..
             }) if text == "ni"
         ));
+        assert!(pane.handle_key(
+            &KeyEvent {
+                key: Key::Backspace,
+                mods: rune::Mods::default(),
+            },
+            &mut tx
+        ));
+        assert!(
+            rx_cmd.try_recv().is_err(),
+            "Backspace during IME preedit must not leak into DOM"
+        );
         assert!(pane.handle_ime(&Ime::Preedit(String::new(), None, Vec::new())));
         assert!(pane.ime_preedit.is_none());
-        assert!(rx_cmd.try_recv().is_err(), "empty Preedit must not cancel CEF composition");
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(BrowserCommand::ForwardInput {
+                event: InputForwardEvent::ImeCancel,
+                ..
+            })
+        ));
 
         // 4. Focus loss cancels IME, notifies CEF Focus(false), and stops intercepting future IME.
         pane.handle_focus_change(false);
@@ -1754,7 +1942,11 @@ mod dialog_tests {
         assert!(!pane.handle_ime(&Ime::Commit("你".to_owned())));
 
         // 5. Dropping BrowserPaneState closes ONLY desktop-owned tabs, never broadcasts Shutdown.
-        pane.attach_agent_tab("agent-tab-99", Some("th_agent"), Some("https://example.com"));
+        pane.attach_agent_tab(
+            "agent-tab-99",
+            Some("th_agent"),
+            Some("https://example.com"),
+        );
         while rx_cmd.try_recv().is_ok() {}
         drop(pane);
         let mut cmds = Vec::new();
@@ -1771,9 +1963,100 @@ mod dialog_tests {
             "Drop should close desktop-owned tab: {cmds:?}"
         );
         assert!(
-            cmds.iter()
-                .all(|c| !matches!(c, BrowserCommand::CloseTab { tab_id } if tab_id == "agent-tab-99")),
+            cmds.iter().all(
+                |c| !matches!(c, BrowserCommand::CloseTab { tab_id } if tab_id == "agent-tab-99")
+            ),
             "Drop must NOT close agent-owned tabs: {cmds:?}"
         );
+    }
+
+    #[test]
+    fn audit_round3_altgr_option_mouse_modifiers_tab_ime_cancel_and_inactive_error_isolation() {
+        let mut pane = BrowserPaneState::default();
+        let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::unbounded_channel();
+        pane.cmd_tx = Some(tx_cmd);
+        pane.connected = true;
+        pane.focused = true;
+        pane.is_loading = true;
+        pane.status_message = "加载中".to_owned();
+        let mut tx = Tx::default();
+
+        // 1. AltGr / Option printable characters must preserve `text: Some(...)` and never trigger shortcuts.
+        let intl_mods = if cfg!(target_os = "macos") {
+            rune::Mods {
+                alt: true,
+                ..Default::default()
+            }
+        } else {
+            rune::Mods {
+                ctrl: true,
+                alt: true,
+                cmd: true,
+                ..Default::default()
+            }
+        };
+        assert!(pane.handle_key(
+            &KeyEvent {
+                key: Key::Text("[".to_owned()),
+                mods: intl_mods,
+            },
+            &mut tx
+        ));
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(BrowserCommand::ForwardInput {
+                event: InputForwardEvent::PhysicalKey {
+                    text: Some(ref s),
+                    ..
+                },
+                ..
+            }) if s == "["
+        ));
+
+        // 2. Mouse events forward non-zero CEF modifier flags.
+        let shift_mods = rune::Mods {
+            shift: true,
+            ..Default::default()
+        };
+        pane.handle_secondary_click(shift_mods);
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(BrowserCommand::ForwardInput {
+                event: InputForwardEvent::MouseClick { modifiers, .. },
+                ..
+            }) if (modifiers & (1 << 1)) != 0
+        ));
+        while rx_cmd.try_recv().is_ok() {}
+
+        // 3. Switching tabs while IME preedit is active sends ImeCancel to the previous tab.
+        assert!(pane.handle_ime(&Ime::Preedit("zhong".to_owned(), Some((0, 5)), Vec::new())));
+        while rx_cmd.try_recv().is_ok() {}
+        pane.open_new_webpage_tab("https://example.org");
+        let mut switched_cmds = Vec::new();
+        while let Ok(c) = rx_cmd.try_recv() {
+            switched_cmds.push(c);
+        }
+        assert!(pane.ime_preedit.is_none());
+        assert!(switched_cmds.iter().any(|c| matches!(
+            c,
+            BrowserCommand::ForwardInput {
+                tab_id,
+                event: InputForwardEvent::ImeCancel
+            } if tab_id == "workbench-browser"
+        )));
+
+        // 4. Error for an inactive tab must not clobber the active tab's loading/status state.
+        pane.is_loading = true;
+        pane.status_message = "正在加载当前标签".to_owned();
+        pane.pending_events
+            .lock()
+            .unwrap()
+            .push_back(BrowserEvent::Error {
+                tab_id: Some("other-inactive-tab".to_owned()),
+                message: "其他标签报错".to_owned(),
+            });
+        assert!(!pane.poll_updates());
+        assert!(pane.is_loading);
+        assert_eq!(pane.status_message, "正在加载当前标签");
     }
 }

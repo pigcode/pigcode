@@ -212,7 +212,7 @@ impl McpToolOutput {
 }
 
 /// Per-run execution context bound to a session-scoped MCP endpoint (`/mcp/<uuid>/s/<session_token>`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolCallContext {
     pub host_id: HostId,
     pub thread_id: ThreadId,
@@ -225,6 +225,34 @@ pub struct ToolCallContext {
     pub plan_mode: bool,
     pub workspace_path: Option<PathBuf>,
     pub cancel: CancelSignal,
+    pub activity_heartbeat: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl fmt::Debug for ToolCallContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolCallContext")
+            .field("host_id", &self.host_id)
+            .field("thread_id", &self.thread_id)
+            .field("run_id", &self.run_id)
+            .field("bot_id", &self.bot_id)
+            .field("initiator_kind", &self.initiator_kind)
+            .field("root_run_id", &self.root_run_id)
+            .field("handoff_depth", &self.handoff_depth)
+            .field("permission_mode", &self.permission_mode)
+            .field("plan_mode", &self.plan_mode)
+            .field("workspace_path", &self.workspace_path)
+            .field("has_activity_heartbeat", &self.activity_heartbeat.is_some())
+            .finish()
+    }
+}
+
+impl ToolCallContext {
+    /// Signals host run liveness so long-running MCP tool calls do not trigger false stall alarms.
+    pub fn touch_activity(&self) {
+        if let Some(ref hb) = self.activity_heartbeat {
+            hb();
+        }
+    }
 }
 
 /// Extensible async tool handler registered on [`McpBridge`].
@@ -660,6 +688,91 @@ impl McpBridgeHandle {
         })
     }
 
+    /// Updates `permission_mode` / `plan_mode` on all active thread-stable subroute slots for
+    /// `thread_id` so mid-turn policy transitions take effect immediately for subsequent MCP calls.
+    pub fn update_thread_subroute_policy(
+        &self,
+        thread_id: &ThreadId,
+        permission_mode: Option<PermissionMode>,
+        plan_mode: Option<bool>,
+    ) {
+        let tokens: Vec<String> = {
+            let guard = self
+                .shared
+                .thread_subroute_tokens
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .filter(|((tid, _), _)| tid == &thread_id.0)
+                .map(|(_, tok)| tok.clone())
+                .collect()
+        };
+        if tokens.is_empty() {
+            return;
+        }
+        let slots: Vec<ThreadSubrouteSlot> = {
+            let guard = self
+                .shared
+                .thread_subroute_slots
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            tokens
+                .iter()
+                .filter_map(|tok| guard.get(tok).cloned())
+                .collect()
+        };
+        for slot in slots {
+            let mut active = slot.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(reg) = active.as_mut() {
+                if let Some(mode) = permission_mode {
+                    reg.context.permission_mode = Some(mode);
+                }
+                if let Some(plan) = plan_mode {
+                    reg.context.plan_mode = plan;
+                }
+            }
+        }
+    }
+
+    /// Removes all thread-stable subroute tokens and slots associated with `thread_id`, revoking
+    /// any still-active turn contexts.
+    pub fn remove_thread_subroutes(&self, thread_id: &ThreadId) {
+        let removed_tokens: Vec<String> = {
+            let mut tokens = self
+                .shared
+                .thread_subroute_tokens
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let keys: Vec<(String, String)> = tokens
+                .keys()
+                .filter(|(tid, _)| tid == &thread_id.0)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| tokens.remove(&k)).collect()
+        };
+        if removed_tokens.is_empty() {
+            return;
+        }
+        let removed_slots: Vec<ThreadSubrouteSlot> = {
+            let mut slots = self
+                .shared
+                .thread_subroute_slots
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            removed_tokens
+                .iter()
+                .filter_map(|tok| slots.remove(tok))
+                .collect()
+        };
+        for slot in removed_slots {
+            let mut active = slot.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(run) = active.take() {
+                let _notified = run.revoked.send(()).is_ok();
+            }
+        }
+    }
+
     fn register_run(&self, ctx: ToolCallContext, subroute: Option<&str>) -> McpSessionLease {
         let token = Uuid::new_v4().simple().to_string();
         let mut endpoint = self.endpoint.for_session_token(&token);
@@ -990,10 +1103,7 @@ enum ResolvedBridgeRoute {
     },
 }
 
-fn resolve_bridge_route(
-    path: &str,
-    shared: &BridgeSharedState,
-) -> Option<ResolvedBridgeRoute> {
+fn resolve_bridge_route(path: &str, shared: &BridgeSharedState) -> Option<ResolvedBridgeRoute> {
     let suffix = path.strip_prefix(&shared.expected_path)?;
     if suffix.is_empty() {
         return Some(ResolvedBridgeRoute::BaseMcp);
@@ -1097,9 +1207,7 @@ async fn handle_http_request(
         // On a closing HTTP/1 connection, unread POST bytes can turn the 404
         // into a TCP reset on Windows. Discard bounded input without dispatch.
         let mut body = Limited::new(req.into_body(), MAX_MCP_REQUEST_BODY_BYTES);
-        let discard = async {
-            while let Some(Ok(_)) = body.frame().await {}
-        };
+        let discard = async { while let Some(Ok(_)) = body.frame().await {} };
         if tokio::time::timeout(std::time::Duration::from_secs(1), discard)
             .await
             .is_err()
@@ -1150,12 +1258,31 @@ async fn handle_http_request(
                 }
             };
             if let Some((ctx, mut revocation)) = session {
-                return tokio::select! {
-                    biased;
-                    () = ctx.cancel.cancelled() => json_error_response(StatusCode::FORBIDDEN, "运行已取消"),
-                    _ = revocation.changed() => json_error_response(StatusCode::FORBIDDEN, "运行授权已结束"),
-                    response = handler.handle_in_session(&ctx, method, collected.to_bytes()) => response,
+                ctx.touch_activity();
+                let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
+                heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                heartbeat.tick().await;
+                let call = handler.handle_in_session(&ctx, method, collected.to_bytes());
+                tokio::pin!(call);
+                let resp = loop {
+                    tokio::select! {
+                        biased;
+                        () = ctx.cancel.cancelled() => {
+                            break json_error_response(StatusCode::FORBIDDEN, "运行已取消");
+                        }
+                        _ = revocation.changed() => {
+                            break json_error_response(StatusCode::FORBIDDEN, "运行授权已结束");
+                        }
+                        _ = heartbeat.tick() => {
+                            ctx.touch_activity();
+                        }
+                        response = &mut call => {
+                            break response;
+                        }
+                    }
                 };
+                ctx.touch_activity();
+                return resp;
             }
             handler
                 .handle(method, &subpath, &headers, collected.to_bytes())
@@ -1457,7 +1584,9 @@ mod tests {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
-                    return Ok(McpToolOutput::ok("x".repeat(MAX_MCP_RESPONSE_BODY_BYTES + 64)));
+                    return Ok(McpToolOutput::ok(
+                        "x".repeat(MAX_MCP_RESPONSE_BODY_BYTES + 64),
+                    ));
                 }
                 Ok(McpToolOutput::ok("no-context"))
             })
@@ -1516,11 +1645,7 @@ mod tests {
         }
     }
 
-    async fn send_raw_http_post(
-        addr: SocketAddr,
-        path: &str,
-        body: &str,
-    ) -> (u16, Value) {
+    async fn send_raw_http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, Value) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(addr)
             .await
@@ -1598,6 +1723,7 @@ mod tests {
             plan_mode: false,
             workspace_path: None,
             cancel,
+            activity_heartbeat: None,
         });
         let session_path = lease.endpoint().path.clone();
         let (status, resp) = send_raw_http_post(ep.addr, &session_path, &call_body).await;

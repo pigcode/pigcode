@@ -153,6 +153,28 @@ pub enum SiteAccessDecision {
     Deny { reason: String },
 }
 
+/// Strips Windows `\\?\` extended-length prefix ONLY when followed by a local drive (`X:\`),
+/// preserving UNC paths (`\\?\UNC\...`) untouched so CEF and Windows path comparisons work reliably.
+#[must_use]
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(rest) = s.strip_prefix(r"\\?\")
+        {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 impl SitePolicy {
     /// Evaluates whether the Agent may navigate to `raw_url`.
     pub fn evaluate_url(&self, raw_url: &str) -> Result<SiteAccessDecision, ProfilePolicyError> {
@@ -163,22 +185,27 @@ impl SitePolicy {
             .map_err(|e| ProfilePolicyError::InvalidUrl(raw_url.to_owned(), e.to_string()))?;
 
         let scheme = parsed.scheme();
+        if scheme == "file" {
+            return Ok(SiteAccessDecision::Deny {
+                reason: "内置浏览器策略禁止访问本地 `file:` 协议".to_owned(),
+            });
+        }
         if self.http_https_only && !matches!(scheme, "http" | "https") {
             return Ok(SiteAccessDecision::Deny {
                 reason: format!("内置浏览器策略禁止访问非 HTTP(S) 协议 `{scheme}:`"),
             });
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Ok(SiteAccessDecision::Deny {
+                reason: "安全策略拒绝包含内嵌用户名/密码（userinfo）的 URL".to_owned(),
+            });
+        }
 
-        let host = parsed
-            .host_str()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if host.is_empty() {
+        let Some((host, is_loopback_host)) = canonicalize_url_host(&parsed) else {
             return Ok(SiteAccessDecision::Deny {
                 reason: "目标 URL 缺少合法主机名".to_owned(),
             });
-        }
+        };
 
         if self.denied_domains.iter().any(|d| host_matches(&host, d)) {
             return Ok(SiteAccessDecision::Deny {
@@ -196,7 +223,7 @@ impl SitePolicy {
             });
         }
 
-        let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+        let is_loopback = matches!(scheme, "http" | "https") && is_loopback_host;
         if !self.allowed_domains.is_empty()
             && !is_loopback
             && !self.allowed_domains.iter().any(|d| host_matches(&host, d))
@@ -236,18 +263,20 @@ impl SitePolicy {
         workspace_root: &Path,
         candidate_file: &Path,
     ) -> Result<PathBuf, ProfilePolicyError> {
-        let canon_root = std::fs::canonicalize(workspace_root).map_err(|_| {
-            ProfilePolicyError::UploadOutsideWorkspace {
-                path: candidate_file.display().to_string(),
-                workspace: workspace_root.display().to_string(),
-            }
-        })?;
-        let canon_file = std::fs::canonicalize(candidate_file).map_err(|_| {
-            ProfilePolicyError::UploadOutsideWorkspace {
-                path: candidate_file.display().to_string(),
-                workspace: workspace_root.display().to_string(),
-            }
-        })?;
+        let canon_root =
+            strip_windows_verbatim_prefix(std::fs::canonicalize(workspace_root).map_err(|_| {
+                ProfilePolicyError::UploadOutsideWorkspace {
+                    path: candidate_file.display().to_string(),
+                    workspace: workspace_root.display().to_string(),
+                }
+            })?);
+        let canon_file =
+            strip_windows_verbatim_prefix(std::fs::canonicalize(candidate_file).map_err(|_| {
+                ProfilePolicyError::UploadOutsideWorkspace {
+                    path: candidate_file.display().to_string(),
+                    workspace: workspace_root.display().to_string(),
+                }
+            })?);
         if !canon_file.starts_with(&canon_root) {
             return Err(ProfilePolicyError::UploadOutsideWorkspace {
                 path: candidate_file.display().to_string(),
@@ -258,19 +287,78 @@ impl SitePolicy {
     }
 }
 
-fn host_matches(host: &str, pattern: &str) -> bool {
-    let p = pattern.trim().to_ascii_lowercase();
-    if p == "*" {
-        return !host.trim().is_empty();
+fn canonicalize_url_host(parsed: &Url) -> Option<(String, bool)> {
+    match parsed.host()? {
+        url::Host::Domain(d) => {
+            let clean = d.trim_end_matches('.').to_ascii_lowercase();
+            if clean.is_empty() {
+                return None;
+            }
+            let loopback = clean == "localhost" || clean.ends_with(".localhost");
+            Some((clean, loopback))
+        }
+        url::Host::Ipv4(ip) => {
+            let loopback = ip.is_loopback() || ip.is_unspecified();
+            Some((ip.to_string(), loopback))
+        }
+        url::Host::Ipv6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                let loopback = v4.is_loopback() || v4.is_unspecified();
+                return Some((v4.to_string(), loopback));
+            }
+            let loopback = ip.is_loopback() || ip.is_unspecified();
+            Some((ip.to_string(), loopback))
+        }
     }
-    let p = p
+}
+
+fn normalize_host_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
         .trim_start_matches("*.")
         .trim_start_matches('.')
         .trim_end_matches('.');
-    if p.is_empty() {
-        return false;
+    if trimmed.is_empty() {
+        return None;
     }
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return Some(match ip {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
+        });
+    }
+    let parse_input = if unbracketed.contains(':') {
+        format!("[{unbracketed}]")
+    } else {
+        unbracketed.to_owned()
+    };
+    if let Ok(parsed) = url::Host::parse(&parse_input) {
+        return Some(match parsed {
+            url::Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+            url::Host::Ipv4(v4) => v4.to_string(),
+            url::Host::Ipv6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
+        });
+    }
+    Some(unbracketed.to_ascii_lowercase())
+}
+
+fn host_matches(host: &str, pattern: &str) -> bool {
+    let p_raw = pattern.trim();
+    if p_raw == "*" {
+        return !host.trim().is_empty();
+    }
+    let Some(p) = normalize_host_pattern(p_raw) else {
+        return false;
+    };
+    let h = normalize_host_pattern(host).unwrap_or_else(|| host.trim().to_ascii_lowercase());
     h == p || h.ends_with(&format!(".{p}"))
 }
 
@@ -305,7 +393,9 @@ pub fn remote_cdp_endpoint(raw: &str) -> Result<url::Url, String> {
 }
 
 /// Persistent browser site permission categories (`<profileDir>/browser-site-permissions.json`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SitePermissionKind {
     Camera,
@@ -467,8 +557,9 @@ impl BrowserSitePermissionsStore {
     pub fn remove(&mut self, origin: &str, permission: SitePermissionKind) -> bool {
         let normalized = Self::normalize_origin(origin).unwrap_or_else(|| origin.trim().to_owned());
         let before = self.rules.len();
-        self.rules
-            .retain(|r| !(r.origin.eq_ignore_ascii_case(&normalized) && r.permission == permission));
+        self.rules.retain(|r| {
+            !(r.origin.eq_ignore_ascii_case(&normalized) && r.permission == permission)
+        });
         self.rules.len() != before
     }
 }
@@ -561,7 +652,9 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            policy.evaluate_url("https://sub.evil.example./secret").unwrap(),
+            policy
+                .evaluate_url("https://sub.evil.example./secret")
+                .unwrap(),
             SiteAccessDecision::Deny { .. }
         ));
         assert!(matches!(
@@ -569,13 +662,19 @@ mod tests {
             SiteAccessDecision::Deny { .. }
         ));
         assert!(matches!(
-            policy.evaluate_url("https://dashboard.stripe.com./pay").unwrap(),
+            policy
+                .evaluate_url("https://dashboard.stripe.com./pay")
+                .unwrap(),
             SiteAccessDecision::RequireConfirmation { .. }
         ));
 
         // 2. Malformed browser-site-policy.json must fail-closed.
         let prof = tempfile::tempdir().unwrap();
-        std::fs::write(prof.path().join("browser-site-policy.json"), "{ broken json").unwrap();
+        std::fs::write(
+            prof.path().join("browser-site-policy.json"),
+            "{ broken json",
+        )
+        .unwrap();
         let loaded = SitePolicy::load_from_profile(prof.path());
         assert!(matches!(
             loaded.evaluate_url("https://example.com").unwrap(),

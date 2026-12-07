@@ -31,7 +31,8 @@ use pigcode_computer_use::{
     ActionDelivery, ActionExecution, ActionVerification, AppIdentity, AxNode, BackendError,
     CaptureFreshness, ComputerAction, DesktopLeaseManager, DisplayInfo, ExecutionTier, KillSwitch,
     KillSwitchReason, MouseButton, PermissionState, PermissionStatus, PlatformBackend,
-    PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo, resolve_text_selection_range,
+    PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
+    resolve_text_selection_range,
 };
 
 use crate::{
@@ -302,12 +303,49 @@ fn ax_is_trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
+fn set_system_ax_timeout_once() {
+    static CONFIGURED: OnceLock<()> = OnceLock::new();
+    CONFIGURED.get_or_init(|| {
+        // SAFETY: sets global default AX IPC timeout on the system-wide element so every
+        // subsequent AXUIElement query inherits a 500ms ceiling instead of hanging 6s+.
+        if let Some(sys) = CfOwned::new(unsafe { AXUIElementCreateSystemWide() }) {
+            unsafe {
+                let _ = AXUIElementSetMessagingTimeout(sys.as_ptr(), 0.5);
+            }
+        }
+    });
+}
+
+fn enable_manual_accessibility_once(pid: c_int, app: AXUIElementRef) {
+    static ENABLED_PIDS: OnceLock<Mutex<std::collections::HashSet<c_int>>> = OnceLock::new();
+    let set = ENABLED_PIDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        if !guard.insert(pid) {
+            return;
+        }
+    }
+    // Best-effort opt-in for Chromium / Electron / WebKit apps without enabling
+    // `AXEnhancedUserInterface` (which can degrade window animations / focus behavior).
+    if let Some(attr) = cf_str("AXManualAccessibility") {
+        // SAFETY: `app` is a retained AXUIElementRef with a 500ms timeout; `kCFBooleanTrue` is a static CFBoolean.
+        unsafe {
+            let _ = AXUIElementSetAttributeValue(app, attr.as_ptr(), kCFBooleanTrue);
+        }
+    }
+}
+
 fn ax_app_element(pid: c_int) -> Option<CfOwned> {
+    set_system_ax_timeout_once();
     // SAFETY: creates a retained AXUIElementRef and caps IPC waits to 500ms so hung apps never stall.
     let app = CfOwned::new(unsafe { AXUIElementCreateApplication(pid) })?;
     unsafe {
         let _ = AXUIElementSetMessagingTimeout(app.as_ptr(), 0.5);
     }
+    enable_manual_accessibility_once(pid, app.as_ptr());
     Some(app)
 }
 
@@ -550,8 +588,10 @@ fn focused_or_hit_password(window: &WindowInfo, coordinate: Option<[i32; 2]>) ->
             }
         }
     }
-    ax_copy_attr(app.as_ptr(), "AXFocusedUIElement")
-        .is_some_and(|element| ax_password_field(element.as_ptr()))
+    ax_copy_attr(app.as_ptr(), "AXFocusedUIElement").is_some_and(|element| {
+        let is_ax = unsafe { CFGetTypeID(element.as_ptr()) == AXUIElementGetTypeID() };
+        is_ax && ax_password_field(element.as_ptr())
+    })
 }
 
 fn approved_point(target: &TargetContext) -> Result<CGPoint, BackendError> {
@@ -654,12 +694,18 @@ fn ax_belongs_to_window(element: AXUIElementRef, window: AXUIElementRef) -> bool
     if ax_equal(element, window) {
         return true;
     }
-    if let Some(root) = ax_copy_attr(element, "AXWindow") {
+    let ax_ty = unsafe { AXUIElementGetTypeID() };
+    if let Some(root) = ax_copy_attr(element, "AXWindow")
+        && unsafe { CFGetTypeID(root.as_ptr()) == ax_ty }
+    {
         return ax_equal(root.as_ptr(), window);
     }
     let mut parent = ax_copy_attr(element, "AXParent");
     for _ in 0..24 {
         let Some(node) = parent else { break };
+        if unsafe { CFGetTypeID(node.as_ptr()) != ax_ty } {
+            break;
+        }
         if ax_equal(node.as_ptr(), window) {
             return true;
         }
@@ -686,7 +732,8 @@ fn ax_window_for(window: &WindowInfo) -> Result<CfOwned, BackendError> {
     let mut candidates = Vec::new();
     for index in 0..unsafe { CFArrayGetCount(list.as_ptr()) } {
         let element = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), index) };
-        if !element.is_null() && unsafe { CFGetTypeID(element) == ax_elem_ty }
+        if !element.is_null()
+            && unsafe { CFGetTypeID(element) == ax_elem_ty }
             && ax_attr_bounds(element).is_some_and(|bounds| {
                 bounds.x.abs_diff(window.bounds.x) <= 2
                     && bounds.y.abs_diff(window.bounds.y) <= 2
@@ -709,13 +756,15 @@ fn ax_window_for(window: &WindowInfo) -> Result<CfOwned, BackendError> {
 }
 
 fn bundle_id_for_pid(pid: i32) -> String {
-    // SAFETY: NSRunningApplication::runningApplicationWithProcessIdentifier is thread-safe.
-    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-        && let Some(bid) = app.bundleIdentifier()
-    {
-        return bid.to_string();
-    }
-    String::new()
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: NSRunningApplication::runningApplicationWithProcessIdentifier is thread-safe.
+        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            && let Some(bid) = app.bundleIdentifier()
+        {
+            return bid.to_string();
+        }
+        String::new()
+    })
 }
 
 fn frontmost_pid() -> Option<i32> {
@@ -755,35 +804,37 @@ fn validate_app_query(app: &str) -> Result<&str, BackendError> {
 
 fn resolve_launch_app(query: &str) -> Result<(String, AppIdentity), BackendError> {
     let query = validate_app_query(query)?;
-    let selector = NSString::from_str(query);
-    let workspace = NSWorkspace::sharedWorkspace();
-    let url = workspace
-        .URLForApplicationWithBundleIdentifier(&selector)
-        .or_else(|| {
-            // Launch Services' name lookup is the compatibility path for the existing app-name API.
-            #[allow(deprecated)]
-            workspace
-                .fullPathForApplication(&selector)
-                .map(|path| NSURL::fileURLWithPath(&path))
-        })
-        .ok_or_else(|| BackendError::NotFound(format!("找不到 macOS 应用 {query}")))?;
-    let path = url
-        .path()
-        .map(|path| path.to_string())
-        .ok_or_else(|| BackendError::NotFound("无法核实应用包路径".into()))?;
-    let bundle_id = NSBundle::bundleWithURL(&url)
-        .and_then(|bundle| bundle.bundleIdentifier())
-        .ok_or_else(|| BackendError::NotFound("无法核实应用包标识".into()))?
-        .to_string();
-    let identity = AppIdentity::MacOs {
-        bundle_id,
-        team_id: None,
-        code_signed: false,
-    };
-    if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
-        return Err(BackendError::PermissionDenied(reason));
-    }
-    Ok((path, identity))
+    objc2::rc::autoreleasepool(|_| {
+        let selector = NSString::from_str(query);
+        let workspace = NSWorkspace::sharedWorkspace();
+        let url = workspace
+            .URLForApplicationWithBundleIdentifier(&selector)
+            .or_else(|| {
+                // Launch Services' name lookup is the compatibility path for the existing app-name API.
+                #[allow(deprecated)]
+                workspace
+                    .fullPathForApplication(&selector)
+                    .map(|path| NSURL::fileURLWithPath(&path))
+            })
+            .ok_or_else(|| BackendError::NotFound(format!("找不到 macOS 应用 {query}")))?;
+        let path = url
+            .path()
+            .map(|path| path.to_string())
+            .ok_or_else(|| BackendError::NotFound("无法核实应用包路径".into()))?;
+        let bundle_id = NSBundle::bundleWithURL(&url)
+            .and_then(|bundle| bundle.bundleIdentifier())
+            .ok_or_else(|| BackendError::NotFound("无法核实应用包标识".into()))?
+            .to_string();
+        let identity = AppIdentity::MacOs {
+            bundle_id,
+            team_id: None,
+            code_signed: false,
+        };
+        if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+            return Err(BackendError::PermissionDenied(reason));
+        }
+        Ok((path, identity))
+    })
 }
 
 fn launch_background_app(path: &str) -> Result<String, BackendError> {
@@ -798,16 +849,18 @@ fn launch_background_app(path: &str) -> Result<String, BackendError> {
 }
 
 fn running_app(query: &str) -> Option<Retained<NSRunningApplication>> {
-    NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .iter()
-        .find(|app| {
-            app.bundleIdentifier()
-                .is_some_and(|id| id.to_string().eq_ignore_ascii_case(query))
-                || app
-                    .localizedName()
-                    .is_some_and(|name| name.to_string().eq_ignore_ascii_case(query))
-        })
+    objc2::rc::autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .find(|app| {
+                app.bundleIdentifier()
+                    .is_some_and(|id| id.to_string().eq_ignore_ascii_case(query))
+                    || app
+                        .localizedName()
+                        .is_some_and(|name| name.to_string().eq_ignore_ascii_case(query))
+            })
+    })
 }
 
 #[path = "macos_foreground.rs"]
@@ -868,6 +921,7 @@ fn set_window_location() -> Option<SetWindowLocation> {
 impl MacOsNativeBackend {
     #[must_use]
     pub fn new(excluded: ExcludedWindowRegistry) -> Self {
+        set_system_ax_timeout_once();
         Self {
             excluded,
             ax_cache: Mutex::new(std::collections::VecDeque::new()),
@@ -1057,7 +1111,7 @@ impl MacOsNativeBackend {
                 is_main: is_focused,
                 onscreen,
             };
-            if out.len() < 12 && !is_sensitive_excluded {
+            if !include_overlay_sensitive && out.len() < 12 && !is_sensitive_excluded {
                 let (subrole, text_preview, is_main) = ax_window_metadata_preview(&info);
                 info.subrole = subrole;
                 info.text_preview = text_preview;
@@ -1942,6 +1996,11 @@ impl PlatformBackend for MacOsNativeBackend {
                 } else {
                     PermissionState::Denied
                 },
+                input_monitoring: if input_ok {
+                    PermissionState::Granted
+                } else {
+                    PermissionState::Denied
+                },
                 recommended_tier: ExecutionTier::DirectHost,
                 guidance,
             })
@@ -2292,13 +2351,16 @@ fn walk_ax_tree(
         // SAFETY: verifies CFArray type ID before iterating child AXUIElementRefs.
         unsafe {
             if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                let ax_ty = AXUIElementGetTypeID();
                 let count = CFArrayGetCount(children.as_ptr());
                 for i in 0..count {
                     if nodes.len() >= MAX_NODES {
                         break;
                     }
                     let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
-                    walk_ax_tree(child, depth + 1, max_depth, prefix, nodes, cache);
+                    if !child.is_null() && CFGetTypeID(child) == ax_ty {
+                        walk_ax_tree(child, depth + 1, max_depth, prefix, nodes, cache);
+                    }
                 }
             }
         }
@@ -2499,14 +2561,16 @@ unsafe extern "C" fn hardware_kill_switch_tap_cb(
     }
     // SAFETY: `user_info` stays valid for the lifetime of the CFRunLoop in `start_hardware_kill_switch_macos`.
     let ctx = unsafe { &*(user_info as *const TapContext) };
-    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
-        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
-    {
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
         let tap = ctx.tap.load(Ordering::Acquire);
         if !tap.is_null() {
             // SAFETY: re-enables our own listen-only CGEventTap after macOS timeout disable.
+            // Intentionally does NOT fight `K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT` (e.g. Secure Input).
             unsafe { CGEventTapEnable(tap, true) };
         }
+        return event;
+    }
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
         return event;
     }
     if event.is_null() {
@@ -2527,7 +2591,9 @@ unsafe extern "C" fn hardware_kill_switch_tap_cb(
             && (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
         let configured_match = parse_macos_key_combo(&ctx.kill_switch.hotkey()).is_ok_and(
             |(want_code, want_flags)| {
-                want_flags != 0 && keycode == i64::from(want_code) && (flags & want_flags) == want_flags
+                want_flags != 0
+                    && keycode == i64::from(want_code)
+                    && (flags & want_flags) == want_flags
             },
         );
         if (keycode == MACOS_KEYCODE_ESCAPE && ctrl_shift) || configured_match {

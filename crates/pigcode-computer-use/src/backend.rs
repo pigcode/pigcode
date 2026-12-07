@@ -294,6 +294,11 @@ pub trait PlatformBackend: Send + Sync {
         target: &'a TargetContext,
         synthetic_event_magic: u64,
     ) -> BoxFuture<'a, Result<ActionExecution, BackendError>>;
+
+    /// Best-effort release of any held OS modifier keys / mouse buttons after an abort or kill-switch.
+    fn release_held_inputs(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Default compile-safe platform backend reporting OS-specific tier recommendations before
@@ -362,6 +367,11 @@ impl PlatformBackend for StubPlatformBackend {
                 screen_capture: PermissionState::NotDetermined,
                 accessibility: PermissionState::NotDetermined,
                 input_injection: PermissionState::NotDetermined,
+                input_monitoring: if Self::current_os() == "macos" {
+                    PermissionState::NotDetermined
+                } else {
+                    PermissionState::NotApplicable
+                },
                 recommended_tier: Self::recommended_tier_for_current_os(),
                 guidance,
             })

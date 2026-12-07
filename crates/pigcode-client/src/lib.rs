@@ -302,7 +302,10 @@ pub trait CapabilityRpcExt: HostRpcCaller {
     ) -> ClientRpcFuture<'a, Result<AgentDefaultsGetResult, Self::Error>> {
         Box::pin(async move {
             let raw = self
-                .call_json_rpc(desktop_only::AGENT_DEFAULTS_GET, Some(serde_json::json!({})))
+                .call_json_rpc(
+                    desktop_only::AGENT_DEFAULTS_GET,
+                    Some(serde_json::json!({})),
+                )
                 .await?;
             Ok(serde_json::from_value(raw)?)
         })

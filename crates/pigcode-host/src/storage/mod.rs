@@ -63,6 +63,9 @@ pub use recovery::{
 pub use requests::{
     NewPendingRequest, PendingRequestRecord, PendingRequestStatus, ResolveRequestOutcome,
 };
+pub(crate) use requests::{
+    is_private_chrome_picker_question_id, payload_has_private_chrome_picker,
+};
 pub use runs::{NewRun, RunRecord, RunStatusUpdate, is_terminal_run_status};
 pub use sessions::{
     AgentSessionRecord, AgentSessionStatus, HandoffDelivery, HandoffStrategy, NewAgentSession,

@@ -9,7 +9,7 @@
 //! - Settings pages (General, Appearance, Mobile, Remote Hosts, Agent) & `⌘K` command palette.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -389,7 +389,7 @@ impl SettingsSection {
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
             Self::BrowserUse => "浏览器控制",
-            Self::ComputerUse => "电脑控制",
+            Self::ComputerUse => "桌面控制",
             Self::Daemon => "守护进程与中继",
         }
     }
@@ -849,6 +849,7 @@ impl WorkbenchState {
 
     /// Opens a fresh `"新标签页"` launcher tab and resets its search/URL input.
     pub fn open_new_tab(&mut self) {
+        self.browser_pane.handle_focus_change(false);
         let seq = self.next_new_tab_seq;
         self.next_new_tab_seq += 1;
         let id = format!("tab:new:{seq}");
@@ -870,6 +871,9 @@ impl WorkbenchState {
     /// already-open singleton tab and closing the `"新标签页"`), falling back to `open_or_focus`
     /// when the active tab is not a `NewTab`.
     pub fn open_or_replace_new_tab(&mut self, tab: WorkbenchTab) {
+        if tab.kind != WorkbenchTabKind::Browser {
+            self.browser_pane.handle_focus_change(false);
+        }
         self.open = true;
         self.add_menu_open = false;
         if let WorkbenchTabKind::FilePreview(ref path) = tab.kind {
@@ -895,6 +899,9 @@ impl WorkbenchState {
     }
 
     pub fn open_or_focus(&mut self, tab: WorkbenchTab) {
+        if tab.kind != WorkbenchTabKind::Browser {
+            self.browser_pane.handle_focus_change(false);
+        }
         self.open = true;
         if let WorkbenchTabKind::FilePreview(ref path) = tab.kind {
             self.files.ensure_loaded(path);
@@ -973,11 +980,18 @@ impl WorkbenchState {
             self.maximized = false;
             self.add_menu_open = false;
             self.active_tab_id = None;
+            self.browser_pane.handle_focus_change(false);
             return;
         }
         if self.active_tab_id.as_deref() == Some(id) {
             let next_idx = idx.min(self.tabs.len().saturating_sub(1));
             self.active_tab_id = self.tabs.get(next_idx).map(|t| t.id.clone());
+            if !self
+                .active_tab()
+                .is_some_and(|t| t.kind == WorkbenchTabKind::Browser)
+            {
+                self.browser_pane.handle_focus_change(false);
+            }
         }
     }
 
@@ -3493,7 +3507,8 @@ impl SettingsState {
             browser_managed_binary_edit: TextEdit::new(""),
             browser_remote_cdp_edit: TextEdit::new(""),
             browser_route_agent_to_builtin: true,
-            browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore::default(),
+            browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore::default(
+            ),
             browser_perm_origin_edit: TextEdit::new(""),
             browser_perm_kind: pigcode_browser_engine::SitePermissionKind::Camera,
             browser_perm_kind_menu_open: false,
@@ -4105,6 +4120,10 @@ pub struct DesktopState {
     pub active_automation_preview: Option<AutomationLivePreview>,
     /// Last measured `[width, height]` of `thread-conversation-col` used to clamp the floating PiP.
     pub conversation_col_size: [f32; 2],
+    /// Last measured height of the bottom composer dock so dragged PiP cards never cover it.
+    pub composer_dock_height: f32,
+    /// Completion toasts pushed by off-UI-thread maintenance workers (e.g. browser data wipe).
+    pub pending_background_toasts: Arc<Mutex<VecDeque<String>>>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -4593,6 +4612,8 @@ impl Default for DesktopState {
             composer_context_popover_open: false,
             active_automation_preview: None,
             conversation_col_size: [760.0, 740.0],
+            composer_dock_height: 136.0,
+            pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -4843,6 +4864,8 @@ impl DesktopState {
             composer_context_popover_open: false,
             active_automation_preview: None,
             conversation_col_size: [760.0, 740.0],
+            composer_dock_height: 136.0,
+            pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -5020,6 +5043,7 @@ impl DesktopState {
         self.composer_attach_menu_open = false;
         self.composer_context_popover_open = false;
         self.usage.ring_menu_open = false;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.unfocus_all_terminals();
         self.composer.edit.focused = true;
         self.request_draft_options_for_active_project();
@@ -5069,6 +5093,7 @@ impl DesktopState {
         tx: &mut Tx,
     ) {
         self.user_message_menu = None;
+        self.workbench.browser_pane.handle_focus_change(false);
         if self.live_mode {
             if self.is_active_thread_running() {
                 self.show_toast("请先停止当前运行后再撤销消息");
@@ -5163,6 +5188,7 @@ impl DesktopState {
         self.thread_details_popover_open = false;
         self.composer_context_popover_open = false;
         self.user_message_menu = None;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.unfocus_all_terminals();
     }
 
@@ -5639,6 +5665,9 @@ impl DesktopState {
     }
 
     pub fn on_ime(&mut self, ime: &Ime, _tx: &mut Tx) -> bool {
+        if self.palette.open || self.onboarding.open || self.image_lightbox.is_some() {
+            return false;
+        }
         let browser_visible = self.nav == PrimaryNav::Home
             && self.workbench.open
             && self

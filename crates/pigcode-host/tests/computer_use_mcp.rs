@@ -45,6 +45,7 @@ impl PlatformBackend for TestCuBackend {
                 screen_capture: PermissionState::Granted,
                 accessibility: PermissionState::Granted,
                 input_injection: PermissionState::Granted,
+                input_monitoring: PermissionState::Granted,
                 recommended_tier: ExecutionTier::DirectHost,
                 guidance: Vec::new(),
             })
@@ -58,21 +59,38 @@ impl PlatformBackend for TestCuBackend {
     fn list_windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, BackendError>> {
         let app = self.app.clone();
         Box::pin(async move {
-            Ok(vec![WindowInfo {
-                window_id: "win_notes".to_owned(),
-                pid: 4242,
-                title: "Notes".to_owned(),
-                app_name: "Notes".to_owned(),
-                identity: app,
-                bounds: RectI32::new(0, 0, 800, 600),
-                is_focused: true,
-                is_minimized: false,
-                is_sensitive_excluded: false,
-                subrole: Some("AXStandardWindow".to_owned()),
-                text_preview: None,
-                is_main: true,
-                onscreen: true,
-            }])
+            Ok(vec![
+                WindowInfo {
+                    window_id: "win_notes".to_owned(),
+                    pid: 4242,
+                    title: "Notes".to_owned(),
+                    app_name: "Notes".to_owned(),
+                    identity: app.clone(),
+                    bounds: RectI32::new(0, 0, 800, 600),
+                    is_focused: true,
+                    is_minimized: false,
+                    is_sensitive_excluded: false,
+                    subrole: Some("AXStandardWindow".to_owned()),
+                    text_preview: None,
+                    is_main: true,
+                    onscreen: true,
+                },
+                WindowInfo {
+                    window_id: "atspi:fixture".to_owned(),
+                    pid: 4243,
+                    title: "Wayland Fixture".to_owned(),
+                    app_name: "Notes".to_owned(),
+                    identity: app,
+                    bounds: RectI32::new(0, 0, 800, 600),
+                    is_focused: false,
+                    is_minimized: false,
+                    is_sensitive_excluded: false,
+                    subrole: None,
+                    text_preview: None,
+                    is_main: false,
+                    onscreen: true,
+                },
+            ])
         })
     }
 
@@ -414,6 +432,7 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         plan_mode: false,
         workspace_path: Some(dir.path().to_path_buf()),
         cancel,
+        activity_heartbeat: None,
     };
     let lease = bridge
         .issue_subroute_session(ctx.clone(), "browser-use")
@@ -973,6 +992,7 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
             action_kind: "browser_eval".to_owned(),
             origin: Some("https://example.com".to_owned()),
             can_persist: true,
+            hard_high_risk: false,
             reason: "在页面内执行自定义 JS 表达式需要确认".to_owned(),
         },
     )
@@ -990,7 +1010,10 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
             "actions":[{"action":"click","coordinate":[16,16],"button":"left"}]}}}),
     )
     .await;
-    assert_eq!(full_access_cu["result"]["isError"], false, "{full_access_cu}");
+    assert_eq!(
+        full_access_cu["result"]["isError"], false,
+        "{full_access_cu}"
+    );
 
     // 6b. Switch thread to `ApprovalRequired`: HostApprovalGate must now suspend on
     // ApprovalBridge::request_host_tool_approval and resume cleanly once approved.
@@ -1226,8 +1249,12 @@ fn acp_normalizer_formats_image_placeholder_without_raw_base64() {
 
 #[tokio::test]
 async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_switch() {
-    use pigcode_browser_engine::{BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt};
-    use pigcode_computer_use::{ApprovalGate, ApprovalOutcome, ApprovalPrompt, KillSwitchReason, RiskLevel};
+    use pigcode_browser_engine::{
+        BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
+    };
+    use pigcode_computer_use::{
+        ApprovalGate, ApprovalOutcome, ApprovalPrompt, KillSwitchReason, RiskLevel,
+    };
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = HostConfig::local_default();
@@ -1301,7 +1328,8 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
     let approvals = runtime.scheduler().expect("scheduler").approvals().clone();
     let mut events = runtime.scheduler().expect("scheduler").subscribe_events();
     let (_owner, cancel) = pigcode_host::agents::CancelSignal::channel();
-    let base_gate = HostApprovalGate::new(approvals.clone(), cancel.clone()).with_storage(storage.clone());
+    let base_gate =
+        HostApprovalGate::new(approvals.clone(), cancel.clone()).with_storage(storage.clone());
 
     async fn next_pending_id(
         events: &mut tokio::sync::broadcast::Receiver<pigcode_protocol::HostEvent>,
@@ -1319,20 +1347,29 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
         .expect("expected RequestPending event")
     }
 
-    // 1. Under FullAccess, hard L3 redline (`upload_file`) MUST still require explicit user approval.
-    let gate_full = base_gate.with_run_policy(cancel.clone(), Some(PermissionMode::FullAccess), false);
+    // 1. Under FullAccess, real `BrowserAction::UploadFile::kind_name()` (`"browser_upload_file"`)
+    //    and sensitive `BrowserAction::Navigate::kind_name()` (`"browser_navigate"`) with
+    //    `hard_high_risk: true` MUST still require explicit user approval.
+    let gate_full =
+        base_gate.with_run_policy(cancel.clone(), Some(PermissionMode::FullAccess), false);
+    let real_upload_action = pigcode_browser_engine::BrowserAction::UploadFile {
+        ref_id: "r1".to_owned(),
+        paths: vec!["report.pdf".to_owned()],
+    };
     let upload_prompt = BrowserApprovalPrompt {
         thread_id: thread.id.0.clone(),
         run_id: run.id.0.clone(),
         tab_id: "tab_1".to_owned(),
-        action_kind: "upload_file".to_owned(),
+        action_kind: real_upload_action.kind_name().to_owned(),
         origin: Some("https://a.example".to_owned()),
         reason: "upload file".to_owned(),
         can_persist: false,
+        hard_high_risk: true,
     };
     let gate_clone = gate_full.clone();
-    let upload_task =
-        tokio::spawn(async move { BrowserApprovalGate::request_approval(&gate_clone, upload_prompt).await });
+    let upload_task = tokio::spawn(async move {
+        BrowserApprovalGate::request_approval(&gate_clone, upload_prompt).await
+    });
     let pending_req = next_pending_id(&mut events).await;
     let state = approvals
         .respond_approval(&pending_req, ApprovalDecision::Deny, Some("blocked".into()))
@@ -1344,8 +1381,36 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
         BrowserApprovalOutcome::Deny
     );
 
+    let real_nav_action = pigcode_browser_engine::BrowserAction::Navigate {
+        url: "https://bank.example/login".to_owned(),
+    };
+    let nav_prompt = BrowserApprovalPrompt {
+        thread_id: thread.id.0.clone(),
+        run_id: run.id.0.clone(),
+        tab_id: "tab_1".to_owned(),
+        action_kind: real_nav_action.kind_name().to_owned(),
+        origin: Some("https://bank.example".to_owned()),
+        reason: "sensitive domain confirmation".to_owned(),
+        can_persist: false,
+        hard_high_risk: true,
+    };
+    let gate_clone = gate_full.clone();
+    let nav_task = tokio::spawn(async move {
+        BrowserApprovalGate::request_approval(&gate_clone, nav_prompt).await
+    });
+    let pending_nav = next_pending_id(&mut events).await;
+    approvals
+        .respond_approval(&pending_nav, ApprovalDecision::Deny, None)
+        .await
+        .expect("respond deny nav");
+    assert_eq!(
+        nav_task.await.expect("join").expect("outcome"),
+        BrowserApprovalOutcome::Deny
+    );
+
     // 2. Plan Mode forces approval even for `browser_eval` when thread is FullAccess.
-    let gate_plan = base_gate.with_run_policy(cancel.clone(), Some(PermissionMode::FullAccess), true);
+    let gate_plan =
+        base_gate.with_run_policy(cancel.clone(), Some(PermissionMode::FullAccess), true);
     let eval_prompt = BrowserApprovalPrompt {
         thread_id: thread.id.0.clone(),
         run_id: run.id.0.clone(),
@@ -1354,10 +1419,12 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
         origin: Some("https://a.example".to_owned()),
         reason: "eval in plan mode".to_owned(),
         can_persist: true,
+        hard_high_risk: false,
     };
     let gate_clone = gate_plan.clone();
-    let plan_task =
-        tokio::spawn(async move { BrowserApprovalGate::request_approval(&gate_clone, eval_prompt).await });
+    let plan_task = tokio::spawn(async move {
+        BrowserApprovalGate::request_approval(&gate_clone, eval_prompt).await
+    });
     let pending_plan = next_pending_id(&mut events).await;
     approvals
         .respond_approval(&pending_plan, ApprovalDecision::Deny, None)
@@ -1370,8 +1437,11 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
 
     // 3. Per-run downgrade (`PermissionMode::ApprovalRequired`) overrides thread `FullAccess`, and
     //    session grants are strictly scoped by origin (`https://a.example` does NOT authorize `https://b.example`).
-    let gate_ask =
-        base_gate.with_run_policy(cancel.clone(), Some(PermissionMode::ApprovalRequired), false);
+    let gate_ask = base_gate.with_run_policy(
+        cancel.clone(),
+        Some(PermissionMode::ApprovalRequired),
+        false,
+    );
     let grant_a = BrowserApprovalPrompt {
         thread_id: thread.id.0.clone(),
         run_id: run.id.0.clone(),
@@ -1380,10 +1450,13 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
         origin: Some("https://a.example".to_owned()),
         reason: "eval on A".to_owned(),
         can_persist: true,
+        hard_high_risk: false,
     };
     let gate_clone = gate_ask.clone();
     let task_a =
-        tokio::spawn(async move { BrowserApprovalGate::request_approval(&gate_clone, grant_a).await });
+        tokio::spawn(
+            async move { BrowserApprovalGate::request_approval(&gate_clone, grant_a).await },
+        );
     let pending_a = next_pending_id(&mut events).await;
     approvals
         .respond_approval(&pending_a, ApprovalDecision::AllowForSession, None)
@@ -1405,6 +1478,7 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
             origin: Some("https://a.example".to_owned()),
             reason: "eval on A again".to_owned(),
             can_persist: true,
+            hard_high_risk: false,
         },
     )
     .await
@@ -1420,10 +1494,13 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
         origin: Some("https://b.example".to_owned()),
         reason: "eval on B".to_owned(),
         can_persist: true,
+        hard_high_risk: false,
     };
     let gate_clone = gate_ask.clone();
     let task_b =
-        tokio::spawn(async move { BrowserApprovalGate::request_approval(&gate_clone, grant_b).await });
+        tokio::spawn(
+            async move { BrowserApprovalGate::request_approval(&gate_clone, grant_b).await },
+        );
     let pending_b = next_pending_id(&mut events).await;
     approvals
         .respond_approval(&pending_b, ApprovalDecision::Deny, None)
@@ -1477,6 +1554,7 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
         plan_mode: false,
         workspace_path: Some(dir.path().to_path_buf()),
         cancel,
+        activity_heartbeat: None,
     };
     let cu_lease = bridge
         .issue_subroute_session(ctx.clone(), "computer-use")
@@ -1517,5 +1595,596 @@ async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_swit
         "tripped KillSwitch must reject browser_open: {bu_resp}"
     );
 
+    runtime.shutdown().await;
+}
+
+struct MockDynamicPolicyTransport {
+    current_url: std::sync::Mutex<String>,
+    session: std::sync::Mutex<Option<std::sync::Weak<pigcode_browser_engine::CdpSession>>>,
+}
+
+impl pigcode_browser_engine::CdpTransport for MockDynamicPolicyTransport {
+    fn send_cdp_json(&self, utf8_json: &[u8]) -> Result<(), String> {
+        let req: Value = serde_json::from_slice(utf8_json).map_err(|e| e.to_string())?;
+        let id = req["id"].as_i64().unwrap_or(0);
+        let method = req["method"].as_str().unwrap_or_default();
+        let params = &req["params"];
+        let result = match method {
+            "Page.navigate" => {
+                if let Some(u) = params.get("url").and_then(Value::as_str) {
+                    *self.current_url.lock().unwrap() = u.to_owned();
+                }
+                json!({ "frameId": "main", "loaderId": "l1" })
+            }
+            "Page.getFrameTree" => {
+                let url = self.current_url.lock().unwrap().clone();
+                json!({
+                    "frameTree": {
+                        "frame": { "id": "main", "url": url, "loaderId": "l1" }
+                    }
+                })
+            }
+            "Page.captureScreenshot" => json!({ "data": "iVBORw0KGgo=" }),
+            "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+            "Runtime.evaluate" => json!({ "result": { "value": "ok" } }),
+            _ => json!({}),
+        };
+        if let Some(session) = self
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            session.handle_method_result(id as i32, true, result);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn audit_round3_live_policy_reload_privacy_redaction_and_plan_mode() {
+    use pigcode_browser_engine::{
+        BrowserAction, BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
+        BrowserBatchRequest, BrowserRunner, CdpSession, SitePolicy,
+    };
+    use pigcode_host::transport::AuthenticatedPeer;
+    use pigcode_protocol::PROTOCOL_VERSION;
+    use pigcode_protocol::domain::{
+        DeviceId, DevicePlatform, DeviceRole, QuestionItem, QuestionOption,
+    };
+    use pigcode_protocol::methods::McpListResult;
+    use pigcode_protocol::pairing::TransportChannel;
+    use pigcode_protocol::rpc::{ErrorCode, RpcMessage, RpcNotification, RpcRequest};
+
+    // 1. Live SitePolicy reload on an ALREADY-OPEN BrowserRunner must immediately block an
+    //    existing tab once its domain is added to `denied_domains`.
+    struct AllowAllGate;
+    impl BrowserApprovalGate for AllowAllGate {
+        fn request_approval<'a>(
+            &'a self,
+            _prompt: BrowserApprovalPrompt,
+        ) -> BoxFuture<'a, Result<BrowserApprovalOutcome, String>> {
+            Box::pin(async { Ok(BrowserApprovalOutcome::Allow) })
+        }
+    }
+    let shared_policy = Arc::new(std::sync::RwLock::new(SitePolicy::default()));
+    let transport = Arc::new(MockDynamicPolicyTransport {
+        current_url: std::sync::Mutex::new("https://dynamic-deny.example/dashboard".to_owned()),
+        session: std::sync::Mutex::new(None),
+    });
+    let cdp = Arc::new(CdpSession::new(
+        Arc::clone(&transport) as Arc<dyn pigcode_browser_engine::CdpTransport>
+    ));
+    *transport.session.lock().unwrap() = Some(Arc::downgrade(&cdp));
+    let runner = BrowserRunner::new_with_shared_policy(
+        cdp,
+        Arc::clone(&shared_policy),
+        Arc::new(AllowAllGate),
+    );
+    let before = runner
+        .run_batch(BrowserBatchRequest {
+            thread_id: "th-live".into(),
+            run_id: "run-live".into(),
+            tab_id: "tab-live".into(),
+            actions: vec![BrowserAction::Screenshot {
+                full_page: false,
+                clip: None,
+                ref_id: None,
+            }],
+            stop_on_navigation: false,
+            workspace_root: None,
+        })
+        .await;
+    assert!(
+        before.completed,
+        "allowed domain should succeed before reload: {before:?}"
+    );
+
+    // Hot-reload policy to deny `dynamic-deny.example`.
+    {
+        let mut guard = shared_policy.write().unwrap();
+        guard.denied_domains.push("dynamic-deny.example".to_owned());
+    }
+    let after = runner
+        .run_batch(BrowserBatchRequest {
+            thread_id: "th-live".into(),
+            run_id: "run-live".into(),
+            tab_id: "tab-live".into(),
+            actions: vec![BrowserAction::Screenshot {
+                full_page: false,
+                clip: None,
+                ref_id: None,
+            }],
+            stop_on_navigation: false,
+            workspace_root: None,
+        })
+        .await;
+    assert!(
+        !after.completed && !after.steps[0].ok,
+        "already-open BrowserRunner must immediately reject newly denied domain: {after:?}"
+    );
+
+    // Boot a real HostRuntime for Mobile RPC, SQLite, plan_mode, and thread-stable subroute checks.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::write(workspace.join("inside.png"), b"\x89PNG\r\n\x1a\n").expect("write inside.png");
+    std::fs::write(dir.path().join("outside.png"), b"\x89PNG\r\n\x1a\n")
+        .expect("write outside.png");
+
+    let mut config = HostConfig::local_default();
+    config.profile_dir = dir.path().join("profile");
+    config.db_path = None;
+    let mut opts = HostStartOptions::new(config);
+    opts.lan_config_override = Some(None);
+    opts.mcp_scan_roots_override = Some(McpScanRoots::default());
+    opts.skill_scan_roots_override = Some(SkillScanRoots::default());
+    opts.computer_use_backend_override = Some(Arc::new(TestCuBackend {
+        app: AppIdentity::MacOs {
+            bundle_id: "com.apple.Notes".to_owned(),
+            team_id: Some("APPLE".to_owned()),
+            code_signed: true,
+        },
+    }));
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start runtime");
+
+    let storage = runtime.storage().expect("storage").clone();
+    let approvals = runtime.scheduler().expect("scheduler").approvals().clone();
+    let mobile = runtime.mobile_rpc().expect("mobile rpc").clone();
+    let bridge = runtime.mcp_bridge_handle().expect("bridge");
+
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "Round3".to_owned(),
+            root_path: workspace.to_string_lossy().into_owned(),
+            created_at: None,
+        })
+        .await
+        .expect("project");
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Round3 Thread".to_owned(),
+            default_agent_id: "claude".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("thread");
+    let session = storage
+        .create_agent_session(NewAgentSession {
+            id: None,
+            thread_id: thread.id.clone(),
+            agent_id: "claude".to_owned(),
+            instance_id: None,
+            native_session_id: None,
+            cwd: workspace.to_string_lossy().into_owned(),
+            status: AgentSessionStatus::Active,
+            created_at: None,
+        })
+        .await
+        .expect("session");
+    let run = storage
+        .create_run(NewRun {
+            id: None,
+            thread_id: thread.id.clone(),
+            agent_session_id: session.id,
+            status: RunStatus::Running,
+            started_at: None,
+        })
+        .await
+        .expect("run");
+
+    // 2. Mobile `mcp.list` must redact built-in HTTP bridge UUID URLs.
+    let mobile_peer = AuthenticatedPeer {
+        connection_id: uuid::Uuid::new_v4(),
+        device_id: DeviceId("dev-mobile-r3".to_owned()),
+        device_name: "iPhone".to_owned(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Relay,
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: vec!["status".to_owned()],
+    };
+    let (notif_tx, mut notif_rx) = tokio::sync::mpsc::channel::<RpcNotification>(32);
+    mobile.attach_channel(mobile_peer.clone(), notif_tx).await;
+
+    let mcp_list_resp = mobile
+        .dispatch(
+            &mobile_peer,
+            RpcRequest::new("r-mcp", "mcp.list", Some(json!({}))),
+        )
+        .await;
+    let RpcMessage::Success(mcp_ok) = mcp_list_resp else {
+        panic!("expected mcp.list success, got {mcp_list_resp:?}");
+    };
+    let mcp_list: McpListResult =
+        serde_json::from_value(mcp_ok.result).expect("parse McpListResult");
+    for server in &mcp_list.servers {
+        if let pigcode_protocol::McpTransport::Http { url, .. } = &server.transport {
+            assert!(
+                !url.contains("127.0.0.1") && !url.contains("/mcp/"),
+                "Mobile mcp.list must not expose loopback bridge UUID URL for {}: {url}",
+                server.id
+            );
+            assert!(
+                url.starts_with("builtin://"),
+                "Expected redacted builtin:// URL for {}, got {url}",
+                server.id
+            );
+        }
+    }
+
+    // 3. Private Chrome tab picker: Mobile RequestPending + request.details redact BOTH label &
+    //    description, Mobile run.answerQuestion is rejected with Forbidden, Desktop answer reaches
+    //    the in-memory waiter intact, and SQLite pending_requests + thread_events stay clean.
+    let (_cancel_ctrl, cancel_sig) = pigcode_host::agents::CancelSignal::channel();
+    let secret_title = "1 · Confidential Payroll 2026";
+    let secret_url = "https://payroll.corp.internal/employees/secret";
+    let q_id = "select_local-chrome-deadbeef".to_owned();
+    let question = QuestionItem {
+        id: q_id.clone(),
+        header: Some("本机 Chrome 标签页".to_owned()),
+        question: "请选择标签页".to_owned(),
+        multi_select: false,
+        options: vec![
+            QuestionOption {
+                label: secret_title.to_owned(),
+                description: Some(secret_url.to_owned()),
+            },
+            QuestionOption {
+                label: "取消接入".to_owned(),
+                description: None,
+            },
+        ],
+    };
+    let approvals_clone = approvals.clone();
+    let tid_clone = thread.id.clone();
+    let rid_clone = run.id.clone();
+    let picker_task = tokio::spawn(async move {
+        approvals_clone
+            .request_host_question(&tid_clone, &rid_clone, vec![question], None, &cancel_sig)
+            .await
+    });
+
+    // Wait for Mobile's pushed `request.pending` notification and inspect it.
+    let pending_req_id = timeout(Duration::from_secs(3), async {
+        while let Some(notif) = notif_rx.recv().await {
+            if notif.method == "request.pending" {
+                let raw = serde_json::to_string(&notif).expect("serialize notification");
+                assert!(
+                    !raw.contains("Payroll") && !raw.contains("payroll.corp.internal"),
+                    "Mobile request.pending leaked private Chrome tab title/URL: {raw}"
+                );
+                let req_id = notif.params["request"]["id"]
+                    .as_str()
+                    .expect("request id")
+                    .to_owned();
+                return pigcode_protocol::RequestId(req_id);
+            }
+        }
+        panic!("mobile channel closed before request.pending");
+    })
+    .await
+    .expect("timeout waiting for request.pending on mobile");
+
+    // Mobile `request.details` must also redact BOTH label and description.
+    let details_msg = mobile
+        .dispatch(
+            &mobile_peer,
+            RpcRequest::new(
+                "r-det",
+                "request.details",
+                Some(json!({ "requestId": pending_req_id.0 })),
+            ),
+        )
+        .await;
+    let details_raw = serde_json::to_string(&details_msg).unwrap();
+    assert!(
+        !details_raw.contains("Payroll") && !details_raw.contains("payroll.corp.internal"),
+        "Mobile request.details leaked private Chrome tab title/URL: {details_raw}"
+    );
+
+    // Mobile `run.answerQuestion` on a private Chrome picker MUST be rejected with Forbidden.
+    let mobile_answer_msg = mobile
+        .dispatch(
+            &mobile_peer,
+            RpcRequest::new(
+                "r-ans",
+                "run.answerQuestion",
+                Some(json!({
+                    "requestId": pending_req_id.0,
+                    "answers": [{
+                        "questionId": q_id,
+                        "selected": ["桌面浏览器标签页 #1"]
+                    }]
+                })),
+            ),
+        )
+        .await;
+    match mobile_answer_msg {
+        RpcMessage::Failure(fail) => {
+            assert_eq!(fail.error.code, ErrorCode::Forbidden);
+        }
+        other => {
+            panic!("expected Forbidden for Mobile answering private Chrome picker, got {other:?}")
+        }
+    }
+
+    // Desktop answers with the real tab label; waiter receives the real label while SQLite stays scrubbed.
+    let state = approvals
+        .answer_question(
+            &pending_req_id,
+            vec![QuestionAnswer {
+                question_id: q_id.clone(),
+                selected: vec![secret_title.to_owned()],
+                custom_text: None,
+            }],
+        )
+        .await
+        .expect("desktop answer");
+    assert_eq!(state, RequestActionState::Applied);
+
+    let resolution = picker_task.await.expect("join picker").expect("picker ok");
+    assert!(resolution.answered);
+    assert_eq!(
+        resolution.answers[0].selected,
+        vec![secret_title.to_owned()]
+    );
+
+    let stored_req = storage
+        .get_pending_request(pending_req_id.clone())
+        .await
+        .expect("get pending")
+        .expect("exists");
+    let stored_req_json = serde_json::to_string(&json!({
+        "payload": stored_req.payload,
+        "resolution": stored_req.resolution,
+    }))
+    .unwrap();
+    assert!(
+        !stored_req_json.contains("Payroll") && !stored_req_json.contains("payroll.corp.internal"),
+        "SQLite pending_requests still contains private Chrome tab info: {stored_req_json}"
+    );
+    let events_page = storage
+        .query_events(pigcode_host::storage::ThreadEventsQuery {
+            thread_id: thread.id.clone(),
+            after_seq: Some(0),
+            before_seq: None,
+            limit: Some(100),
+        })
+        .await
+        .expect("query events");
+    let answered_events_json = serde_json::to_string(
+        &events_page
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.payload,
+                    pigcode_protocol::ThreadEventPayload::QuestionAnswered { .. }
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(
+        !answered_events_json.contains("Payroll")
+            && !answered_events_json.contains("payroll.corp.internal"),
+        "SQLite QuestionAnswered event leaked private Chrome tab title/URL: {answered_events_json}"
+    );
+
+    // 4. Plan Mode enforcement + relative path `browser_upload_image` + thread-stable subroute
+    //    multi-turn stability (and 404 between turns).
+    let (_owner2, cancel2) = pigcode_host::agents::CancelSignal::channel();
+    let plan_ctx = pigcode_host::agents::ToolCallContext {
+        host_id: runtime.host_id(),
+        thread_id: thread.id.clone(),
+        run_id: run.id.clone(),
+        bot_id: None,
+        initiator_kind: "audit".into(),
+        root_run_id: None,
+        handoff_depth: 0,
+        permission_mode: Some(PermissionMode::FullAccess),
+        plan_mode: true,
+        workspace_path: Some(workspace.clone()),
+        cancel: cancel2.clone(),
+        activity_heartbeat: None,
+    };
+    let cu_guard_1 = bridge
+        .activate_thread_subroute(plan_ctx.clone(), "computer-use")
+        .expect("cu turn 1");
+    let bu_guard_1 = bridge
+        .activate_thread_subroute(plan_ctx.clone(), "browser-use")
+        .expect("bu turn 1");
+    let cu_url_1 = cu_guard_1.endpoint().url.clone();
+    let bu_url_1 = bu_guard_1.endpoint().url.clone();
+
+    let clip_plan = post_mcp_jsonrpc(
+        &cu_url_1,
+        json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "computer_write_clipboard", "arguments": { "text": "nope" } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        clip_plan["result"]["isError"],
+        json!(true),
+        "plan_mode must block computer_write_clipboard"
+    );
+
+    let cu_click_plan = post_mcp_jsonrpc(
+        &cu_url_1,
+        json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {
+                "name": "computer_run",
+                "arguments": {
+                    "windowId": "win_notes",
+                    "actions": [{ "action": "click", "coordinate": [10, 10], "button": "left" }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        cu_click_plan["result"]["isError"],
+        json!(true),
+        "plan_mode must block computer_run click"
+    );
+
+    let bu_click_plan = post_mcp_jsonrpc(
+        &bu_url_1,
+        json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {
+                "name": "browser_run",
+                "arguments": { "actions": [{ "action": "click", "coordinate": [10.0, 10.0] }] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bu_click_plan["result"]["isError"],
+        json!(true),
+        "plan_mode must block browser_run click"
+    );
+
+    let bu_dl_plan = post_mcp_jsonrpc(
+        &bu_url_1,
+        json!({
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": {
+                "name": "browser_download_media",
+                "arguments": { "url": "https://example.com/a.png", "saveTo": "a.png" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bu_dl_plan["result"]["isError"],
+        json!(true),
+        "plan_mode must block browser_download_media"
+    );
+
+    // Drop turn-1 guards -> route MUST return HTTP 404 between turns.
+    drop(cu_guard_1);
+    drop(bu_guard_1);
+    let uri: Uri = cu_url_1.parse().expect("parse uri");
+    let host_hdr = format!("{}:{}", uri.host().unwrap(), uri.port_u16().unwrap());
+    let stream = TcpStream::connect(&host_hdr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    drop(tokio::spawn(async move {
+        drop(conn.await);
+    }));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri.path())
+        .header(header::HOST, host_hdr)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(
+            json!({"jsonrpc":"2.0","id":14,"method":"tools/list"}).to_string(),
+        )))
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send between turns");
+    assert_eq!(
+        resp.status(),
+        hyper::StatusCode::NOT_FOUND,
+        "thread-stable subroute must return 404 between turns"
+    );
+
+    // Turn 2 with plan_mode=false must receive the EXACT SAME URL, succeed on tools/list,
+    // reject `../outside.png`, and resolve relative `inside.png` against workspace root.
+    let turn2_ctx = pigcode_host::agents::ToolCallContext {
+        plan_mode: false,
+        ..plan_ctx
+    };
+    let cu_guard_2 = bridge
+        .activate_thread_subroute(turn2_ctx.clone(), "computer-use")
+        .expect("cu turn 2");
+    let bu_guard_2 = bridge
+        .activate_thread_subroute(turn2_ctx, "browser-use")
+        .expect("bu turn 2");
+    assert_eq!(cu_guard_2.endpoint().url, cu_url_1);
+    assert_eq!(bu_guard_2.endpoint().url, bu_url_1);
+
+    let escape_upload = post_mcp_jsonrpc(
+        &bu_url_1,
+        json!({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": {
+                "name": "browser_upload_image",
+                "arguments": { "tabId": "local-chrome-missing", "refId": "e1", "path": "../outside.png" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(escape_upload["result"]["isError"], json!(true));
+    let escape_text = escape_upload["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        escape_text.contains("工作区")
+            || escape_text.contains("escape")
+            || escape_text.contains("不允许"),
+        "expected workspace path escape error, got: {escape_text}"
+    );
+
+    let rel_upload = post_mcp_jsonrpc(
+        &bu_url_1,
+        json!({
+            "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+            "params": {
+                "name": "browser_upload_image",
+                "arguments": { "tabId": "local-chrome-missing", "refId": "e1", "path": "inside.png" }
+            }
+        }),
+    )
+    .await;
+    let rel_text = rel_upload["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !rel_text.contains("无法读取")
+            && !rel_text.contains("工作区")
+            && !rel_text.contains("escape"),
+        "relative path inside workspace must pass validation and read file (fail later on missing tab grant), got: {rel_text}"
+    );
+
+    drop(cu_guard_2);
+    drop(bu_guard_2);
     runtime.shutdown().await;
 }

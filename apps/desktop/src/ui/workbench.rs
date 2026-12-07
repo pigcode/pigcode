@@ -14,7 +14,7 @@
 //! - Live Diff tab (`rune_kit::diff::DiffView` Unified/Split + git refresh) & Checkpoints with
 //!   two-step restore confirmation.
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(not(test))]
 use std::process::Command;
 
 use pigcode_browser_engine::TabControlState;
@@ -196,6 +196,10 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
+        .cursor(t.interactive_cursor())
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(if maximized {
             t.selected
         } else {
@@ -231,6 +235,10 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
+        .cursor(t.interactive_cursor())
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(t.selected)
         .on_press(|s: &mut DesktopState| {
             s.toggle_workbench();
@@ -1972,19 +1980,19 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             .on_focus_change(|s: &mut DesktopState, focused, _tx| {
                 s.workbench.browser_pane.handle_focus_change(focused);
             })
-            .on_pointer_move_local(|s: &mut DesktopState, ev, _tx| {
-                s.workbench.browser_pane.handle_pointer_move(ev);
+            .on_pointer_move_local(|s: &mut DesktopState, ev, tx| {
+                s.workbench.browser_pane.handle_pointer_move(ev, tx.mods());
             })
             .on_drag(|s: &mut DesktopState, drag, tx| {
                 tx.focus("wb-browser-osr-canvas", false);
-                s.workbench.browser_pane.handle_drag(drag);
+                s.workbench.browser_pane.handle_drag(drag, tx.mods());
             })
             .on_secondary_press(|s: &mut DesktopState, _point, tx| {
                 tx.focus("wb-browser-osr-canvas", false);
-                s.workbench.browser_pane.handle_secondary_click();
+                s.workbench.browser_pane.handle_secondary_click(tx.mods());
             })
-            .on_wheel(|s: &mut DesktopState, wheel, _tx| {
-                s.workbench.browser_pane.handle_wheel(wheel)
+            .on_wheel(|s: &mut DesktopState, wheel, tx| {
+                s.workbench.browser_pane.handle_wheel(wheel, tx.mods())
             })
             .on_key(|s: &mut DesktopState, ev, tx| s.workbench.browser_pane.handle_key(ev, tx))
             .child(surface_node)
@@ -2584,7 +2592,7 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     // Permissions + capture controls row
     let (scr_st, ax_st, inp_st) = match &cu.permissions {
-        Some(p) => (p.screen_capture, p.accessibility, p.input_injection),
+        Some(p) => (p.screen_capture, p.accessibility, p.input_monitoring),
         None => (
             PermissionState::NotDetermined,
             PermissionState::NotDetermined,
@@ -2606,7 +2614,6 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         );
         let mut b = row()
             .key(key)
-            .role("button")
             .help(if needs_grant {
                 "点击申请系统权限或打开系统隐私设置"
             } else {
@@ -2625,13 +2632,9 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     t.hairline
                 },
             )
-            .cursor(t.interactive_cursor())
-            .hover(t.hover)
-            .on_press(move |s: &mut DesktopState| {
-                let msg = s.workbench.computer_use_pane.request_permission(kind);
-                s.show_toast(msg);
-                s.workbench.computer_use_pane.refresh_environment();
-            })
+            .transition(Transition::none())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
             .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
             .child(
                 text(format!("{label}: {}", permission_state_label(st)))
@@ -2644,7 +2647,17 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .single_line(),
             );
         if needs_grant {
-            b = b.child(icon(&icons::EXTERNAL_LINK, 10.0).color(t.text_muted));
+            b = b
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    let msg = s.workbench.computer_use_pane.request_permission(kind);
+                    s.show_toast(msg);
+                    s.workbench.computer_use_pane.refresh_environment();
+                })
+                .child(icon(&icons::EXTERNAL_LINK, 10.0).color(t.text_muted));
         }
         b
     };
@@ -2688,6 +2701,10 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .border(0.5, t.control_border)
                 .cursor(t.interactive_cursor())
                 .hover(t.hover)
+                .press(t.selected)
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     s.workbench.computer_use_pane.refresh_environment();
                 })
@@ -2821,34 +2838,40 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .scroll_x();
 
     let whole_active = cu.selected_window_id.is_none();
-    win_strip = win_strip.child(
-        el().key("wb-cu-win-all")
-            .role("button")
-            .h(22.0)
-            .px(8.0)
-            .radius(5.0)
-            .center()
-            .border(0.5, t.hairline)
-            .fill(if whole_active {
-                t.surface_active
-            } else {
-                Color::TRANSPARENT
-            })
-            .cursor(t.interactive_cursor())
-            .on_press(|s: &mut DesktopState| {
-                s.workbench.computer_use_pane.selected_window_id = None;
-            })
-            .child(
-                text("主显示器")
-                    .font(t.ty_small)
-                    .color(if whole_active {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    })
-                    .single_line(),
-            ),
-    );
+    let mut whole_chip = el()
+        .key("wb-cu-win-all")
+        .role("button")
+        .h(22.0)
+        .px(8.0)
+        .radius(5.0)
+        .center()
+        .border(0.5, t.hairline)
+        .fill(if whole_active {
+            t.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .cursor(t.interactive_cursor())
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(|s: &mut DesktopState| {
+            s.workbench.computer_use_pane.selected_window_id = None;
+        })
+        .child(
+            text("主显示器")
+                .font(t.ty_small)
+                .color(if whole_active {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                })
+                .single_line(),
+        );
+    if !whole_active {
+        whole_chip = whole_chip.hover(t.hover).press(t.selected);
+    }
+    win_strip = win_strip.child(whole_chip);
     for win in cu
         .windows
         .iter()
@@ -2862,35 +2885,41 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         } else {
             win.app_name.clone()
         };
-        win_strip = win_strip.child(
-            el().key(format!("wb-cu-win-{wid}"))
-                .role("button")
-                .h(22.0)
-                .px(8.0)
-                .max_w(140.0)
-                .radius(5.0)
-                .center()
-                .border(0.5, t.hairline)
-                .fill(if active {
-                    t.surface_active
-                } else {
-                    Color::TRANSPARENT
-                })
-                .cursor(t.interactive_cursor())
-                .on_press(move |s: &mut DesktopState| {
-                    s.workbench.computer_use_pane.selected_window_id = Some(wid.clone());
-                })
-                .child(
-                    text(label)
-                        .font(t.ty_small)
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        })
-                        .truncate(),
-                ),
-        );
+        let mut chip = el()
+            .key(format!("wb-cu-win-{wid}"))
+            .role("button")
+            .h(22.0)
+            .px(8.0)
+            .max_w(140.0)
+            .radius(5.0)
+            .center()
+            .border(0.5, t.hairline)
+            .fill(if active {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .cursor(t.interactive_cursor())
+            .transition(Transition::none())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                s.workbench.computer_use_pane.selected_window_id = Some(wid.clone());
+            })
+            .child(
+                text(label)
+                    .font(t.ty_small)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .truncate(),
+            );
+        if !active {
+            chip = chip.hover(t.hover).press(t.selected);
+        }
+        win_strip = win_strip.child(chip);
     }
 
     // Preview canvas or onboarding / guidance card

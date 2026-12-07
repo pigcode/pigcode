@@ -2,6 +2,74 @@
 
 use super::*;
 
+#[repr(C)]
+struct ProcBsdInfo {
+    pbi_flags: u32,
+    pbi_status: u32,
+    pbi_xstatus: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    pbi_uid: u32,
+    pbi_gid: u32,
+    pbi_ruid: u32,
+    pbi_rgid: u32,
+    pbi_svuid: u32,
+    pbi_svgid: u32,
+    rfu_1: u32,
+    pbi_comm: [u8; 16],
+    pbi_name: [u8; 32],
+    pbi_nfiles: u32,
+    pbi_pgid: u32,
+    pbi_pjobc: u32,
+    e_tdev: u32,
+    e_tpgid: u32,
+    pbi_nice: i32,
+    pbi_start_tvsec: u64,
+    pbi_start_tvusec: u64,
+}
+
+unsafe extern "C" {
+    fn proc_pidinfo(
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        buffer: *mut std::ffi::c_void,
+        buffersize: i32,
+    ) -> i32;
+}
+
+/// Reads the immutable kernel process start timestamp (µs since Unix epoch) via `PROC_PIDTBSDINFO`.
+/// Unlike `NSRunningApplication::launchDate()`, this works for processes launched directly via
+/// `fork`/`exec`, `cargo run`, CLI wrappers, or XPC view services where AppKit returns `nil`.
+fn kernel_process_start_us(pid: i32) -> Option<u64> {
+    const PROC_PIDTBSDINFO: i32 = 3;
+    if pid <= 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
+    let expected = i32::try_from(std::mem::size_of::<ProcBsdInfo>()).ok()?;
+    // SAFETY: `info` points to a valid `ProcBsdInfo` buffer of length `expected`.
+    let written = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast::<std::ffi::c_void>(),
+            expected,
+        )
+    };
+    if written != expected {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` initialized the entire `ProcBsdInfo` struct when `written == expected`.
+    let info = unsafe { info.assume_init() };
+    Some(
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ProcessInstance {
     pub(super) pid: i32,
@@ -14,10 +82,11 @@ impl ProcessInstance {
         if app.isTerminated() {
             return None;
         }
-        Some(Self {
-            pid,
-            launch: app.launchDate()?.timeIntervalSince1970().to_bits(),
-        })
+        let launch = kernel_process_start_us(pid).or_else(|| {
+            app.launchDate()
+                .map(|d| d.timeIntervalSince1970().to_bits())
+        })?;
+        Some(Self { pid, launch })
     }
 
     pub(super) fn is_current(self) -> bool {
@@ -272,5 +341,16 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn kernel_process_start_time_reads_current_process() {
+        assert_eq!(std::mem::size_of::<ProcBsdInfo>(), 136);
+        let pid = i32::try_from(std::process::id()).expect("pid fits i32");
+        let t1 = kernel_process_start_us(pid).expect("current process start time");
+        let t2 = kernel_process_start_us(pid).expect("stable start time");
+        assert!(t1 > 0);
+        assert_eq!(t1, t2);
+        assert_eq!(kernel_process_start_us(0), None);
     }
 }

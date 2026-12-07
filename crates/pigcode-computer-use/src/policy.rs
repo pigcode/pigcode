@@ -26,7 +26,7 @@ pub enum AllowDeny {
 
 /// macOS app policy keyed by Bundle ID (`com.apple.calculator`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MacOsPolicyConfig {
     #[serde(default, alias = "bundle_ids")]
     pub bundle_ids: BTreeMap<String, AllowDeny>,
@@ -34,7 +34,7 @@ pub struct MacOsPolicyConfig {
 
 /// Cryptographically verified Windows desktop EXE rule (mirrors Codex `windows.exes`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowsExeIdentity {
     /// Exact X.500 Distinguished Name from the trusted Authenticode certificate.
     #[serde(alias = "publisher_name")]
@@ -54,7 +54,7 @@ pub struct WindowsExeIdentity {
 
 /// Windows app policy covering packaged AUMIDs and Authenticode-verified EXEs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowsPolicyConfig {
     #[serde(default)]
     pub aumids: BTreeMap<String, AllowDeny>,
@@ -64,7 +64,7 @@ pub struct WindowsPolicyConfig {
 
 /// Linux app policy extending Codex schema with `.desktop` IDs and Flatpak App IDs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinuxPolicyConfig {
     #[serde(default, alias = "desktop_ids")]
     pub desktop_ids: BTreeMap<String, AllowDeny>,
@@ -74,7 +74,7 @@ pub struct LinuxPolicyConfig {
 
 /// User/project-level Computer Use configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ComputerUseConfig {
     #[serde(default = "default_allow", alias = "default_app_access")]
     pub default_app_access: AllowDeny,
@@ -103,7 +103,7 @@ impl Default for ComputerUseConfig {
 
 /// Enterprise/admin-enforced requirements layer intersected with [`ComputerUseConfig`] (deny-wins).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ComputerUseRequirements {
     #[serde(default = "default_true", alias = "allow_computer_use")]
     pub allow_computer_use: bool,
@@ -231,31 +231,56 @@ impl AppIdentity {
                 original_filename,
                 signature_verified,
                 ..
-            } => format!(
-                "win-exe:{}|{}|{}|{}",
-                if *signature_verified {
-                    "signed"
-                } else {
-                    "unsigned"
-                },
-                publisher_name.as_deref().unwrap_or(""),
-                product_name.as_deref().unwrap_or(""),
-                original_filename
+            } => {
+                let pub_norm = publisher_name
                     .as_deref()
                     .unwrap_or("")
-                    .to_ascii_lowercase()
-            ),
+                    .trim()
+                    .to_ascii_lowercase();
+                let prod_norm = product_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let bin_norm = original_filename
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                format!(
+                    "win-exe:{}:{}:{}|{}:{}|{}:{}",
+                    if *signature_verified {
+                        "signed"
+                    } else {
+                        "unsigned"
+                    },
+                    pub_norm.len(),
+                    pub_norm,
+                    prod_norm.len(),
+                    prod_norm,
+                    bin_norm.len(),
+                    bin_norm,
+                )
+            }
             Self::Linux {
                 desktop_id,
                 flatpak_id,
                 exe_name,
             } => {
-                if let Some(id) = flatpak_id {
+                if let Some(id) = flatpak_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     format!("linux-flatpak:{}", id.to_ascii_lowercase())
-                } else if let Some(id) = desktop_id {
-                    format!("linux-desktop:{}", id.to_ascii_lowercase())
+                } else if let Some(id) = desktop_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("linux-desktop:{}", normalize_linux_app_name(id))
                 } else {
-                    format!("linux-exe:{}", exe_name.to_ascii_lowercase())
+                    format!("linux-exe:{}", normalize_linux_app_name(exe_name))
                 }
             }
         }
@@ -299,17 +324,23 @@ const HARD_BLOCKED_MACOS_BUNDLES: &[&str] = &[
     "com.github.wez.wezterm",
     "net.kovidgoyal.kitty",
     "dev.warp.warp-stable",
+    "dev.warp.warp-preview",
     "co.zeit.hyper",
     "com.apple.securityagent",
     "com.apple.keychainaccess",
     "com.apple.passwords",
     "com.apple.localauthentication.uiagent",
     "com.apple.authorizationhost",
+    "com.apple.coreservices.uiagent",
     "com.apple.coreservicesuiagent",
+    "com.apple.notificationcenterui",
     "com.apple.usernotificationcenter",
     "com.agilebits.onepassword7",
     "com.1password.1password",
     "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+    "com.lastpass.lastpass",
+    "com.dashlane.dashlane",
     "dev.pigcode.desktop",
     "com.pigcode.desktop",
 ];
@@ -324,36 +355,61 @@ const HARD_BLOCKED_WINDOWS_EXES: &[&str] = &[
     "conhost.exe",
     "wsl.exe",
     "wslhost.exe",
+    "mintty.exe",
+    "bash.exe",
+    "git-bash.exe",
     "alacritty.exe",
     "wezterm-gui.exe",
+    "hyper.exe",
+    "kitty.exe",
+    "ghostty.exe",
+    "warp.exe",
     "consent.exe",
     "credentialuibroker.exe",
     "logonui.exe",
     "sechealthui.exe",
     "lockapp.exe",
+    "runas.exe",
+    "taskmgr.exe",
+    "regedit.exe",
     "1password.exe",
     "bitwarden.exe",
+    "keepass.exe",
     "keepassxc.exe",
+    "lastpass.exe",
+    "dashlane.exe",
     "pigcode-desktop.exe",
 ];
 
 const HARD_BLOCKED_LINUX_NAMES: &[&str] = &[
     "org.gnome.terminal",
     "org.gnome.console",
+    "org.gnome.ptyxis",
     "org.kde.konsole",
     "org.wezfurlong.wezterm",
     "com.mitchellh.ghostty",
+    "com.raggesilver.blackbox",
     "org.keepassxc.keepassxc",
     "com.bitwarden.desktop",
     "com.onepassword.onepassword",
     "alacritty",
     "kitty",
+    "wezterm",
     "wezterm-gui",
     "ghostty",
+    "warp-terminal",
     "foot",
     "xterm",
+    "urxvt",
+    "st",
     "tilix",
+    "terminator",
+    "ptyxis",
     "kgx",
+    "xfce4-terminal",
+    "mate-terminal",
+    "lxterminal",
+    "qterminal",
     "gnome-terminal",
     "gnome-terminal-server",
     "konsole",
@@ -364,6 +420,10 @@ const HARD_BLOCKED_LINUX_NAMES: &[&str] = &[
     "fish",
     "polkit-gnome-authentication-agent-1",
     "polkit-kde-authentication-agent-1",
+    "gnome-keyring-daemon",
+    "kwalletd5",
+    "kwalletd6",
+    "ssh-askpass",
     "pinentry",
     "1password",
     "bitwarden",
@@ -416,38 +476,53 @@ impl PolicyEngine {
         enterprise_toml_path: Option<&std::path::Path>,
     ) -> Self {
         let config = match std::fs::read_to_string(user_json_path) {
-            Ok(raw) => serde_json::from_str::<ComputerUseConfig>(&raw).unwrap_or_else(|_| {
+            Ok(raw) => serde_json::from_str::<ComputerUseConfig>(&raw).unwrap_or_else(|err| {
+                tracing::warn!(path = %user_json_path.display(), %err, "failed to parse computer-use.json; failing closed");
                 ComputerUseConfig {
                     default_app_access: AllowDeny::Deny,
                     ..Default::default()
                 }
             }),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => ComputerUseConfig::default(),
-            Err(_) => ComputerUseConfig {
-                default_app_access: AllowDeny::Deny,
-                ..Default::default()
-            },
+            Err(err) => {
+                tracing::warn!(path = %user_json_path.display(), %err, "failed to read computer-use.json; failing closed");
+                ComputerUseConfig {
+                    default_app_access: AllowDeny::Deny,
+                    ..Default::default()
+                }
+            }
+        };
+        let fail_closed_requirements = || ComputerUseRequirements {
+            allow_computer_use: false,
+            allow_locked_computer_use: false,
+            allow_persistent_approval: false,
+            default_app_access: AllowDeny::Deny,
+            ..Default::default()
         };
         let requirements = match enterprise_toml_path {
             None => ComputerUseRequirements::default(),
             Some(path) => match std::fs::read_to_string(path) {
                 Ok(raw) => {
-                    toml::from_str::<ComputerUseRequirements>(&raw).unwrap_or_else(|_| {
-                        ComputerUseRequirements {
-                            allow_computer_use: false,
-                            default_app_access: AllowDeny::Deny,
-                            ..Default::default()
-                        }
-                    })
+                    let has_effective_line = raw
+                        .lines()
+                        .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+                    if !has_effective_line {
+                        tracing::warn!(path = %path.display(), "enterprise requirements.toml is empty; failing closed");
+                        fail_closed_requirements()
+                    } else {
+                        toml::from_str::<ComputerUseRequirements>(&raw).unwrap_or_else(|err| {
+                            tracing::warn!(path = %path.display(), %err, "failed to parse enterprise requirements.toml; failing closed");
+                            fail_closed_requirements()
+                        })
+                    }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     ComputerUseRequirements::default()
                 }
-                Err(_) => ComputerUseRequirements {
-                    allow_computer_use: false,
-                    default_app_access: AllowDeny::Deny,
-                    ..Default::default()
-                },
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), %err, "failed to read enterprise requirements.toml; failing closed");
+                    fail_closed_requirements()
+                }
             },
         };
         Self::new(requirements, config)
@@ -461,7 +536,17 @@ impl PolicyEngine {
         if lower.is_empty() {
             return Some("应用标识不能为空".to_owned());
         }
-        let normalized_linux = normalize_linux_app_name(&lower);
+        let first_token = lower
+            .trim_start_matches(['"', '\''])
+            .split_whitespace()
+            .next()
+            .unwrap_or(&lower)
+            .trim_matches(['"', '\'']);
+        let normalized_linux = normalize_linux_app_name(first_token);
+        let normalized_win = normalize_windows_exe_name(first_token);
+        let normalized_win_stem = normalized_win
+            .strip_suffix(".exe")
+            .unwrap_or(&normalized_win);
         const FORBIDDEN_KEYWORDS: &[&str] = &[
             "terminal",
             "iterm",
@@ -482,6 +567,9 @@ impl PolicyEngine {
             "wslhost",
             "sechealthui",
             "lockapp",
+            "creddialoghost",
+            "credentialuibroker",
+            "logonui",
             "keychain",
             "passwords",
             "securityagent",
@@ -501,10 +589,16 @@ impl PolicyEngine {
         ];
         if HARD_BLOCKED_MACOS_BUNDLES.contains(&lower.as_str())
             || HARD_BLOCKED_WINDOWS_EXES.contains(&lower.as_str())
+            || HARD_BLOCKED_WINDOWS_EXES.contains(&normalized_win.as_str())
+            || HARD_BLOCKED_WINDOWS_EXES.contains(&format!("{normalized_win_stem}.exe").as_str())
             || HARD_BLOCKED_LINUX_NAMES.contains(&normalized_linux.as_str())
             || matches!(
                 normalized_linux.as_str(),
-                "cmd" | "wsl" | "sh" | "bash" | "zsh" | "fish" | "dash" | "kgx"
+                "cmd" | "wt" | "wsl" | "consent" | "sh" | "bash" | "zsh" | "fish" | "dash" | "kgx"
+            )
+            || matches!(
+                normalized_win_stem,
+                "cmd" | "wt" | "wsl" | "consent" | "runas" | "taskmgr" | "regedit" | "bash"
             )
             || FORBIDDEN_KEYWORDS.iter().any(|kw| lower.contains(kw))
         {
@@ -546,8 +640,21 @@ impl PolicyEngine {
             AppIdentity::MacOs { bundle_id, .. } => {
                 let lower = bundle_id.trim().to_ascii_lowercase();
                 if HARD_BLOCKED_MACOS_BUNDLES.contains(&lower.as_str())
+                    || lower == "dev.pigcode"
+                    || lower == "com.pigcode"
                     || lower.starts_with("dev.pigcode.")
                     || lower.starts_with("com.pigcode.")
+                    || lower.contains("1password")
+                    || lower.contains("lastpass")
+                    || lower.contains("dashlane")
+                    || matches!(
+                        lower.as_str(),
+                        "securityagent"
+                            | "notification center"
+                            | "notificationcenter"
+                            | "coreservicesuiagent"
+                            | "coreautha"
+                    )
                 {
                     return Some(format!("macOS 应用 `{bundle_id}` 属于硬阻断安全目标"));
                 }
@@ -556,10 +663,16 @@ impl PolicyEngine {
             AppIdentity::WindowsMsix { aumid } => {
                 let lower = aumid.trim().to_ascii_lowercase();
                 if lower.contains("windowsterminal")
+                    || lower.contains("windowssubsystemforlinux")
+                    || lower.contains("microsoft.powershell")
                     || lower.contains("pigcode")
                     || lower.contains("sechealthui")
                     || lower.contains("lockapp")
+                    || lower.contains("creddialoghost")
                     || lower.contains("credentialdialog")
+                    || lower.contains("1password")
+                    || lower.contains("bitwarden")
+                    || lower.contains("keepass")
                 {
                     return Some(format!("Windows 打包应用 `{aumid}` 属于硬阻断安全目标"));
                 }
@@ -574,8 +687,8 @@ impl PolicyEngine {
                     return Some("Windows 可执行文件签名校验失败，已强制阻断".to_owned());
                 }
                 if let Some(name) = original_filename {
-                    let lower = name.trim().to_ascii_lowercase();
-                    if HARD_BLOCKED_WINDOWS_EXES.contains(&lower.as_str()) {
+                    let normalized = normalize_windows_exe_name(name);
+                    if HARD_BLOCKED_WINDOWS_EXES.contains(&normalized.as_str()) {
                         return Some(format!("Windows 应用 `{name}` 属于硬阻断安全目标"));
                     }
                 }
@@ -600,6 +713,9 @@ impl PolicyEngine {
                         || normalized.contains("policykit")
                         || normalized.contains("pinentry")
                         || normalized.contains("pigcode")
+                        || normalized.contains("1password")
+                        || normalized.contains("bitwarden")
+                        || normalized.contains("keepass")
                     {
                         return Some(format!("Linux 应用 `{candidate}` 属于硬阻断安全目标"));
                     }
@@ -789,14 +905,10 @@ fn default_enterprise_requirements_path() -> Option<std::path::PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        // Use the fixed system-drive ProgramData path rather than the mutable `%ProgramData%`
-        // environment variable so a child process cannot redirect enterprise `requirements.toml`.
-        let drive = std::env::var_os("SystemDrive")
-            .and_then(|v| v.into_string().ok())
-            .filter(|s| s.len() == 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic())
-            .unwrap_or_else(|| "C:".to_owned());
+        // Use the fixed `C:\ProgramData` enterprise path without reading mutable `%ProgramData%`
+        // or `%SystemDrive%` process environment variables.
         Some(
-            std::path::PathBuf::from(format!(r"{drive}\ProgramData"))
+            std::path::PathBuf::from(r"C:\ProgramData")
                 .join("Pigcode")
                 .join("requirements.toml"),
         )
@@ -813,13 +925,36 @@ fn normalize_linux_app_name(raw: &str) -> String {
     base.strip_suffix(".desktop").unwrap_or(base).to_owned()
 }
 
+fn normalize_windows_exe_name(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(&trimmed);
+    base.strip_suffix(".mui").unwrap_or(base).to_owned()
+}
+
 fn lookup_case_insensitive_deny_wins(
     map: &BTreeMap<String, AllowDeny>,
     target: &str,
 ) -> Option<AllowDeny> {
     let mut matched: Option<AllowDeny> = None;
     for (k, v) in map {
-        if k.eq_ignore_ascii_case(target) {
+        if k.trim().eq_ignore_ascii_case(target) {
+            if *v == AllowDeny::Deny {
+                return Some(AllowDeny::Deny);
+            }
+            matched = Some(AllowDeny::Allow);
+        }
+    }
+    matched
+}
+
+fn lookup_linux_desktop_deny_wins(
+    map: &BTreeMap<String, AllowDeny>,
+    target: &str,
+) -> Option<AllowDeny> {
+    let norm_target = normalize_linux_app_name(target);
+    let mut matched: Option<AllowDeny> = None;
+    for (k, v) in map {
+        if normalize_linux_app_name(k) == norm_target {
             if *v == AllowDeny::Deny {
                 return Some(AllowDeny::Deny);
             }
@@ -849,34 +984,77 @@ fn match_layer_rule(
             signature_verified,
             ..
         } => {
-            if !signature_verified {
-                // Unsigned EXEs never match cryptographic allow/deny rules; fall back to default.
-                return None;
-            }
-            let (Some(pub_name), Some(prod_name)) =
-                (publisher_name.as_deref(), product_name.as_deref())
-            else {
-                return None;
-            };
-            // Evaluate all matching rules; Deny wins if multiple match.
+            // Evaluate all matching rules; Deny wins. Unsigned or missing-publisher binaries can
+            // NEVER satisfy an `Allow` rule, but MUST still match explicit `Deny` rules by
+            // available product/binary metadata so stripping a signature cannot evade a Deny.
             let mut matched: Option<AllowDeny> = None;
+            let actual_bin_norm = original_filename
+                .as_deref()
+                .map(normalize_windows_exe_name)
+                .filter(|s| !s.is_empty());
             for rule in &windows.exes {
-                if !rule.publisher_name.eq_ignore_ascii_case(pub_name)
-                    || !rule.product_name.eq_ignore_ascii_case(prod_name)
+                if rule.access == AllowDeny::Deny {
+                    let pub_ok = match publisher_name.as_deref().map(str::trim) {
+                        Some(pub_name) if !pub_name.is_empty() => {
+                            rule.publisher_name.trim().eq_ignore_ascii_case(pub_name)
+                        }
+                        // Missing/unverified publisher: still enforce Deny if product or binary matches.
+                        _ => true,
+                    };
+                    let prod_matches = product_name.as_deref().map(str::trim).is_some_and(|p| {
+                        !p.is_empty() && rule.product_name.trim().eq_ignore_ascii_case(p)
+                    });
+                    let bin_matches = rule
+                        .binary_name
+                        .as_deref()
+                        .map(normalize_windows_exe_name)
+                        .is_some_and(|expected| {
+                            actual_bin_norm
+                                .as_deref()
+                                .is_some_and(|actual| actual == expected)
+                        });
+                    if pub_ok && (prod_matches || bin_matches) {
+                        if let Some(expected_bin) = rule.binary_name.as_deref() {
+                            if actual_bin_norm.is_none()
+                                || actual_bin_norm.as_deref()
+                                    == Some(normalize_windows_exe_name(expected_bin).as_str())
+                            {
+                                return Some(AllowDeny::Deny);
+                            }
+                        } else {
+                            return Some(AllowDeny::Deny);
+                        }
+                    }
+                    continue;
+                }
+                // `Allow` rules strictly require a verified signature + exact publisher + product.
+                if !signature_verified {
+                    continue;
+                }
+                let (Some(pub_name), Some(prod_name)) =
+                    (publisher_name.as_deref(), product_name.as_deref())
+                else {
+                    continue;
+                };
+                if !rule
+                    .publisher_name
+                    .trim()
+                    .eq_ignore_ascii_case(pub_name.trim())
+                    || !rule
+                        .product_name
+                        .trim()
+                        .eq_ignore_ascii_case(prod_name.trim())
                 {
                     continue;
                 }
                 if let Some(expected_bin) = rule.binary_name.as_deref() {
-                    let Some(actual_bin) = original_filename.as_deref() else {
+                    let Some(actual_bin) = actual_bin_norm.as_deref() else {
                         // Codex invariant: rule requires binary_name, missing metadata => hard deny.
                         return Some(AllowDeny::Deny);
                     };
-                    if !actual_bin.eq_ignore_ascii_case(expected_bin) {
+                    if actual_bin != normalize_windows_exe_name(expected_bin) {
                         continue;
                     }
-                }
-                if rule.access == AllowDeny::Deny {
-                    return Some(AllowDeny::Deny);
                 }
                 matched = Some(AllowDeny::Allow);
             }
@@ -888,16 +1066,22 @@ fn match_layer_rule(
             ..
         } => {
             let mut matched: Option<AllowDeny> = None;
-            if let Some(id) = flatpak_id.as_deref()
-                && let Some(v) = lookup_case_insensitive_deny_wins(&linux.flatpak_ids, id.trim())
+            if let Some(id) = flatpak_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(v) = lookup_case_insensitive_deny_wins(&linux.flatpak_ids, id)
             {
                 if v == AllowDeny::Deny {
                     return Some(AllowDeny::Deny);
                 }
                 matched = Some(AllowDeny::Allow);
             }
-            if let Some(id) = desktop_id.as_deref()
-                && let Some(v) = lookup_case_insensitive_deny_wins(&linux.desktop_ids, id.trim())
+            if let Some(id) = desktop_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(v) = lookup_linux_desktop_deny_wins(&linux.desktop_ids, id)
             {
                 if v == AllowDeny::Deny {
                     return Some(AllowDeny::Deny);
@@ -932,6 +1116,15 @@ fn is_code_or_script_editor_identity(identity: &AppIdentity) -> bool {
         "zed.exe",
         "devenv.exe",
         "idea64.exe",
+        "pycharm64.exe",
+        "clion64.exe",
+        "goland64.exe",
+        "webstorm64.exe",
+        "rustrover64.exe",
+        "rider64.exe",
+        "phpstorm64.exe",
+        "rubymine64.exe",
+        "datagrip64.exe",
     ];
     match identity {
         AppIdentity::MacOs { bundle_id, .. } => {
@@ -945,9 +1138,8 @@ fn is_code_or_script_editor_identity(identity: &AppIdentity) -> bool {
         } => {
             let file_name = original_filename
                 .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+                .map(normalize_windows_exe_name)
+                .unwrap_or_default();
             let prod = product_name
                 .as_deref()
                 .unwrap_or("")
@@ -956,6 +1148,7 @@ fn is_code_or_script_editor_identity(identity: &AppIdentity) -> bool {
             IDE_EXES.contains(&file_name.as_str())
                 || prod.contains("visual studio code")
                 || prod.contains("cursor")
+                || prod.contains("jetbrains")
         }
         AppIdentity::WindowsMsix { aumid } => {
             let low = aumid.to_ascii_lowercase();
@@ -966,14 +1159,38 @@ fn is_code_or_script_editor_identity(identity: &AppIdentity) -> bool {
             flatpak_id,
             exe_name,
         } => {
-            let d = desktop_id.as_deref().unwrap_or("").to_ascii_lowercase();
-            let f = flatpak_id.as_deref().unwrap_or("").to_ascii_lowercase();
-            let e = exe_name.trim().to_ascii_lowercase();
-            d.contains("code")
-                || d.contains("cursor")
-                || d.contains("zed")
+            let d = desktop_id
+                .as_deref()
+                .map(normalize_linux_app_name)
+                .unwrap_or_default();
+            let f = flatpak_id
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let e = normalize_linux_app_name(exe_name);
+            matches!(
+                d.as_str(),
+                "code" | "code-insiders" | "codium" | "cursor" | "dev.zed.zed" | "windsurf"
+            ) || d.starts_with("jetbrains-")
                 || f.contains("visualstudio.code")
-                || matches!(e.as_str(), "code" | "cursor" | "zed" | "windsurf")
+                || f.starts_with("com.jetbrains.")
+                || matches!(
+                    e.as_str(),
+                    "code"
+                        | "code-insiders"
+                        | "codium"
+                        | "cursor"
+                        | "zed"
+                        | "windsurf"
+                        | "idea"
+                        | "pycharm"
+                        | "clion"
+                        | "goland"
+                        | "webstorm"
+                        | "rustrover"
+                        | "rider"
+                )
         }
     }
 }
@@ -994,27 +1211,39 @@ pub fn is_high_risk_shortcut(combo: &str) -> bool {
     let has_meta = has("cmd")
         || has("command")
         || has("super")
+        || has("super_l")
+        || has("super_r")
         || has("meta")
+        || has("meta_l")
+        || has("meta_r")
         || has("win")
         || has("windows")
         || has("lwin")
         || has("rwin");
-    let has_alt = has("alt") || has("option") || has("opt") || has("lalt") || has("ralt");
-    let has_ctrl = has("ctrl") || has("control") || has("lctrl") || has("rctrl");
-    let has_shift = has("shift") || has("lshift") || has("rshift");
+    let has_alt = has("alt")
+        || has("alt_l")
+        || has("alt_r")
+        || has("option")
+        || has("opt")
+        || has("lalt")
+        || has("ralt");
+    let has_ctrl = has("ctrl")
+        || has("control")
+        || has("control_l")
+        || has("control_r")
+        || has("lctrl")
+        || has("rctrl");
+    let has_shift =
+        has("shift") || has("shift_l") || has("shift_r") || has("lshift") || has("rshift");
 
     let has_delete = has("delete") || has("del") || has("forwarddelete");
+    let has_esc = has("escape") || has("esc");
     // Quit / app-switcher / launcher / run dialog / show-desktop / force-close / lock / secure attention.
     (has_meta
-        && (has("q")
-            || has("tab")
-            || has("space")
-            || has("r")
-            || has("l")
-            || has("d")
-            || has("x")))
-        || (has_alt && (has("f4") || has("space") || has("tab")))
-        || (has_meta && has_alt && (has("escape") || has("esc")))
+        && (has("q") || has("tab") || has("space") || has("r") || has("l") || has("d") || has("x")))
+        || (has_alt && (has("f4") || has("f2") || has("space") || has("tab")))
+        || (has_meta && has_alt && has_esc)
+        || (has_ctrl && has_shift && has_esc)
         || (has_ctrl && has_alt && (has_delete || has("backspace") || has("t")))
         || (has_meta && has_shift && (has_delete || has("backspace") || has("q")))
         || (has_shift && has_delete)
@@ -1257,7 +1486,8 @@ mod tests {
         let bad_ent = tmp.path().join("bad-ent.toml");
         std::fs::write(&bad_user, "{ invalid json").expect("write bad json");
         std::fs::write(&bad_ent, "allow_computer_use = [not valid toml").expect("write bad toml");
-        let loaded_ent = PolicyEngine::load_from_paths(&tmp.path().join("missing.json"), Some(&bad_ent));
+        let loaded_ent =
+            PolicyEngine::load_from_paths(&tmp.path().join("missing.json"), Some(&bad_ent));
         assert!(
             !loaded_ent.requirements().allow_computer_use,
             "corrupted enterprise TOML must fail-closed"

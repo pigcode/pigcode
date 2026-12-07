@@ -197,22 +197,29 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     --sign "${APPLE_SIGNING_IDENTITY}" \
     "${DMG_PATH}"
 
-  if [[ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
-    echo "Submitting ${DMG_NAME} for Apple notarization (keychain profile)..."
-    xcrun notarytool submit "${DMG_PATH}" \
-      --keychain-profile "${APPLE_NOTARY_KEYCHAIN_PROFILE}" \
-      --wait
+  if [[ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" || ( -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ) ]]; then
+    if [[ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+      echo "Submitting ${DMG_NAME} for Apple notarization (keychain profile)..."
+      DMG_NOTARY_JSON="$(xcrun notarytool submit "${DMG_PATH}" \
+        --keychain-profile "${APPLE_NOTARY_KEYCHAIN_PROFILE}" \
+        --output-format json \
+        --wait)"
+    else
+      echo "Submitting ${DMG_NAME} for Apple notarization (Apple ID)..."
+      DMG_NOTARY_JSON="$(xcrun notarytool submit "${DMG_PATH}" \
+        --apple-id "${APPLE_ID}" \
+        --team-id "${APPLE_TEAM_ID}" \
+        --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+        --output-format json \
+        --wait)"
+    fi
+    DMG_NOTARY_STATUS="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status",""))' "${DMG_NOTARY_JSON}")"
+    if [[ "${DMG_NOTARY_STATUS}" != "Accepted" ]]; then
+      echo "Apple notarization failed for ${DMG_NAME}: ${DMG_NOTARY_JSON}" >&2
+      exit 1
+    fi
     xcrun stapler staple "${DMG_PATH}"
-    xcrun stapler staple "${APP_DIR}" || true
-  elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
-    echo "Submitting ${DMG_NAME} for Apple notarization (Apple ID)..."
-    xcrun notarytool submit "${DMG_PATH}" \
-      --apple-id "${APPLE_ID}" \
-      --team-id "${APPLE_TEAM_ID}" \
-      --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
-      --wait
-    xcrun stapler staple "${DMG_PATH}"
-    xcrun stapler staple "${APP_DIR}" || true
+    xcrun stapler staple "${APP_DIR}"
   else
     echo "Notarization credentials not set; skipping xcrun notarytool submission."
   fi
@@ -241,18 +248,26 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     ditto -c -k --keepParent "${CLI_STAGE}" "${CLI_NOTARY_ZIP}"
     if [[ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
       echo "Submitting ${CLI_DIR_NAME} CLI bundle for Apple notarization (keychain profile)..."
-      xcrun notarytool submit "${CLI_NOTARY_ZIP}" \
+      NOTARY_JSON="$(xcrun notarytool submit "${CLI_NOTARY_ZIP}" \
         --keychain-profile "${APPLE_NOTARY_KEYCHAIN_PROFILE}" \
-        --wait
+        --output-format json \
+        --wait)"
     else
       echo "Submitting ${CLI_DIR_NAME} CLI bundle for Apple notarization (Apple ID)..."
-      xcrun notarytool submit "${CLI_NOTARY_ZIP}" \
+      NOTARY_JSON="$(xcrun notarytool submit "${CLI_NOTARY_ZIP}" \
         --apple-id "${APPLE_ID}" \
         --team-id "${APPLE_TEAM_ID}" \
         --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
-        --wait
+        --output-format json \
+        --wait)"
     fi
-    xcrun stapler staple "${CLI_STAGE}/browser-engine/Pigcode Browser Engine.app" || true
+    NOTARY_STATUS="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status",""))' "${NOTARY_JSON}")"
+    if [[ "${NOTARY_STATUS}" != "Accepted" ]]; then
+      echo "Apple notarization failed for ${CLI_DIR_NAME}: ${NOTARY_JSON}" >&2
+      rm -f "${CLI_NOTARY_ZIP}"
+      exit 1
+    fi
+    xcrun stapler staple "${CLI_STAGE}/browser-engine/Pigcode Browser Engine.app"
     rm -f "${CLI_NOTARY_ZIP}"
   fi
 fi

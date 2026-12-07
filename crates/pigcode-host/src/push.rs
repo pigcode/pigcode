@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
-use pigcode_protocol::domain::{HostEvent, PendingRequestKind, RequestId, ThreadEventPayload, ThreadId};
+use pigcode_protocol::domain::{
+    HostEvent, PendingRequestKind, RequestId, ThreadEventPayload, ThreadId,
+};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -458,12 +460,7 @@ pub fn spawn_offline_apns_dispatcher_with_options(
             }
 
             dispatch_push_for_event(
-                &transport,
-                &storage,
-                push_event,
-                thread_id,
-                run_id,
-                request_id,
+                &transport, &storage, push_event, thread_id, run_id, request_id,
             )
             .await;
         }

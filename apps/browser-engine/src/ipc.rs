@@ -263,6 +263,10 @@ impl AgentTabGuard {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum BrowserCommand {
+    /// Per-launch local IPC bearer token handshake (sent as the first frame by every client).
+    Authenticate {
+        token: String,
+    },
     ReplyToDialog {
         tab_id: String,
         dialog_id: u64,

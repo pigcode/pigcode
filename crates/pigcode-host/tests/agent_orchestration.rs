@@ -73,9 +73,8 @@ type CreateSessionBehaviorFn = Arc<
         + Sync,
 >;
 
-type SteerBehaviorFn = Arc<
-    dyn Fn(SteerTurnRequest) -> BoxFuture<'static, Result<bool, AgentError>> + Send + Sync,
->;
+type SteerBehaviorFn =
+    Arc<dyn Fn(SteerTurnRequest) -> BoxFuture<'static, Result<bool, AgentError>> + Send + Sync>;
 
 type CompactBehaviorFn = Arc<
     dyn Fn(
@@ -143,11 +142,7 @@ impl MockAdapter {
         self
     }
 
-    fn with_compaction(
-        mut self,
-        support: AgentCompactionSupport,
-        f: CompactBehaviorFn,
-    ) -> Self {
+    fn with_compaction(mut self, support: AgentCompactionSupport, f: CompactBehaviorFn) -> Self {
         self.compaction_support = support;
         self.compact_fn = Some(f);
         self
@@ -2520,7 +2515,12 @@ async fn run_scheduler_steer_run_supports_native_steer_and_non_steerable_fallbac
         )
         .await;
     let plain_tid = harness
-        .create_thread("steer-plain", "mock-plain", PermissionMode::FullAccess, false)
+        .create_thread(
+            "steer-plain",
+            "mock-plain",
+            PermissionMode::FullAccess,
+            false,
+        )
         .await;
 
     // 1. Steering an idle thread returns `steered: false, run_id: None`.
@@ -2878,15 +2878,14 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
     assert!(fork_res.copied_events > 0);
     let forked_tid = fork_res.thread.id.clone();
     let r_fork = scheduler
-        .start_run(StartRunRequest::new(forked_tid.clone(), "Try alternative B"))
+        .start_run(StartRunRequest::new(
+            forked_tid.clone(),
+            "Try alternative B",
+        ))
         .await
         .expect("start forked run");
     assert_eq!(
-        scheduler
-            .wait_for_run(&r_fork.run_id)
-            .await
-            .unwrap()
-            .status,
+        scheduler.wait_for_run(&r_fork.run_id).await.unwrap().status,
         RunStatus::Completed
     );
     {
@@ -3008,7 +3007,12 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
     // 6. Agents where `supports_instructions == false` (Codex / OpenCode / Antigravity) must
     //    reject focus instructions cleanly while succeeding on bare `/compact` (and clearing stale usage).
     let no_focus_tid = harness
-        .create_thread("no-focus-thread", "mock-no-focus", PermissionMode::FullAccess, false)
+        .create_thread(
+            "no-focus-thread",
+            "mock-no-focus",
+            PermissionMode::FullAccess,
+            false,
+        )
         .await;
     let noop_res = scheduler
         .compact_thread(CompactThreadRequest::new(no_focus_tid.clone()))
@@ -3022,7 +3026,11 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
         .await
         .expect("start nf turn");
     assert_eq!(
-        scheduler.wait_for_run(&nf_turn.run_id).await.unwrap().status,
+        scheduler
+            .wait_for_run(&nf_turn.run_id)
+            .await
+            .unwrap()
+            .status,
         RunStatus::Completed
     );
     let mut bad_focus_req = CompactThreadRequest::new(no_focus_tid.clone());
@@ -3259,7 +3267,8 @@ async fn desktop_and_browser_endpoints_are_issued_by_the_scheduler_and_expire_wi
 }
 
 #[tokio::test]
-async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enabled_reuses_fingerprint() {
+async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enabled_reuses_fingerprint()
+ {
     use pigcode_host::capabilities::{McpScanRoots, SkillScanRoots};
     use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
     use pigcode_protocol::methods::McpToggleParams;
@@ -3361,7 +3370,9 @@ async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enab
 
     let (mounted, _, _) = seen.recv().await.expect("adapter create_session called");
     assert!(
-        !mounted.iter().any(|id| id == "builtin:browser-use" || id == "builtin:computer-use"),
+        !mounted
+            .iter()
+            .any(|id| id == "builtin:browser-use" || id == "builtin:computer-use"),
         "disabled built-in UI MCP must never be mounted via prompt substring, got {mounted:?}"
     );
 
@@ -3385,7 +3396,10 @@ async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enab
     scheduler.wait_for_run(&r1.run_id).await.unwrap();
     let (m1, fp1, url1) = seen.recv().await.expect("turn 1 session");
     assert!(m1.iter().any(|id| id == "builtin:browser-use"));
-    assert!(!fp1.contains("|ui-run:"), "fingerprint must not contain run_id: {fp1}");
+    assert!(
+        !fp1.contains("|ui-run:"),
+        "fingerprint must not contain run_id: {fp1}"
+    );
     assert!(url1.is_some());
 
     let mut req2 = StartRunRequest::new(thread.id.clone(), "turn 2");
@@ -3395,7 +3409,10 @@ async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enab
     let (m2, fp2, url2) = seen.recv().await.expect("turn 2 session");
     assert!(m2.iter().any(|id| id == "builtin:browser-use"));
     assert_eq!(fp1, fp2, "mcp_fingerprint must remain stable across turns");
-    assert_eq!(url1, url2, "thread-scoped browser subroute URL must remain stable across turns");
+    assert_eq!(
+        url1, url2,
+        "thread-scoped browser subroute URL must remain stable across turns"
+    );
 
     host.shutdown().await;
 }

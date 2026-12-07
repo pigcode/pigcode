@@ -10,7 +10,7 @@ mod handlers;
 #[cfg(target_os = "macos")]
 mod mac_app;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 #[cfg(unix)]
 use std::io::{Read, Write};
@@ -29,15 +29,17 @@ use clap::Parser;
 use pigcode_browser_engine::ipc::{decode_ipc_frame, encode_ipc_frame};
 use pigcode_browser_engine::{
     BrowserCommand, BrowserEvent, BrowserProfileKind, DiagnosticsBuffer, InputForwardEvent,
-    MAX_IPC_FRAME_BYTES, TabControlState, TabState, frame_buffer_dir, prepare_sidecar_runtime_dir,
-    resolve_profile_cache_dir,
+    MAX_IPC_FRAME_BYTES, TabControlState, TabState, constant_time_eq, default_sidecar_socket_path,
+    frame_buffer_dir, prepare_sidecar_runtime_dir, remove_ipc_auth_token,
+    resolve_profile_cache_dir, strip_windows_verbatim_prefix, write_ipc_auth_token,
 };
 
 use crate::handlers::{
     EventSink, FIRST_DIAGNOSTIC_CDP_ID, PigcodeBrowserProcessHandler, PigcodeCdpObserver,
     PigcodeCefApp, PigcodeContextMenuHandler, PigcodeDisplayHandler, PigcodeDownloadHandler,
     PigcodeFileDialogHandler, PigcodeLifeSpanHandler, PigcodeLoadHandler, PigcodePermissionHandler,
-    PigcodeRenderHandler, PigcodeTabClient, RequestContextReady, TabHandlers, TabShared,
+    PigcodeRenderHandler, PigcodeRequestHandler, PigcodeTabClient, RequestContextReady,
+    TabHandlers, TabShared,
 };
 
 #[cfg(unix)]
@@ -51,10 +53,7 @@ extern "C" fn handle_termination_signal(_sig: std::os::raw::c_int) {
 #[cfg(unix)]
 fn install_unix_signal_handlers() {
     unsafe extern "C" {
-        fn signal(
-            sig: std::os::raw::c_int,
-            handler: extern "C" fn(std::os::raw::c_int),
-        ) -> usize;
+        fn signal(sig: std::os::raw::c_int, handler: extern "C" fn(std::os::raw::c_int)) -> usize;
     }
     const SIGINT: std::os::raw::c_int = 2;
     const SIGTERM: std::os::raw::c_int = 15;
@@ -145,13 +144,129 @@ struct PendingTab {
 }
 
 const TAB_CONTEXT_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_CLIENT_EVENT_QUEUE: usize = 512;
+const MAX_CLIENT_CTRL_QUEUE: usize = 1024;
+
+#[derive(Default)]
+struct ClientQueueInner {
+    ctrl: VecDeque<Vec<u8>>,
+    latest_frame: Option<Vec<u8>>,
+    closed: bool,
+}
 
 #[cfg(unix)]
-type EventSender = mpsc::SyncSender<Vec<u8>>;
+struct ClientQueue {
+    inner: Mutex<ClientQueueInner>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(unix)]
+impl ClientQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ClientQueueInner::default()),
+            ready: std::sync::Condvar::new(),
+        })
+    }
+
+    fn push(&self, bytes: Vec<u8>, is_frame: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.closed {
+            return false;
+        }
+        if is_frame {
+            inner.latest_frame = Some(bytes);
+        } else {
+            if inner.ctrl.len() >= MAX_CLIENT_CTRL_QUEUE {
+                inner.ctrl.pop_front();
+            }
+            inner.ctrl.push_back(bytes);
+        }
+        self.ready.notify_one();
+        true
+    }
+
+    fn pop_blocking(&self) -> Option<Vec<u8>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(ctrl) = inner.ctrl.pop_front() {
+                return Some(ctrl);
+            }
+            if let Some(frame) = inner.latest_frame.take() {
+                return Some(frame);
+            }
+            if inner.closed {
+                return None;
+            }
+            inner = self.ready.wait(inner).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.closed = true;
+        self.ready.notify_all();
+    }
+}
+
 #[cfg(windows)]
-type EventSender = tokio::sync::mpsc::Sender<Vec<u8>>;
-type Clients = Arc<Mutex<Vec<EventSender>>>;
+struct ClientQueue {
+    inner: Mutex<ClientQueueInner>,
+    ready: tokio::sync::Notify,
+}
+
+#[cfg(windows)]
+impl ClientQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ClientQueueInner::default()),
+            ready: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn push(&self, bytes: Vec<u8>, is_frame: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.closed {
+            return false;
+        }
+        if is_frame {
+            inner.latest_frame = Some(bytes);
+        } else {
+            if inner.ctrl.len() >= MAX_CLIENT_CTRL_QUEUE {
+                inner.ctrl.pop_front();
+            }
+            inner.ctrl.push_back(bytes);
+        }
+        self.ready.notify_one();
+        true
+    }
+
+    async fn pop_async(&self) -> Option<Vec<u8>> {
+        loop {
+            let notified = self.ready.notified();
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ctrl) = inner.ctrl.pop_front() {
+                    return Some(ctrl);
+                }
+                if let Some(frame) = inner.latest_frame.take() {
+                    return Some(frame);
+                }
+                if inner.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.closed = true;
+        self.ready.notify_waiters();
+    }
+}
+
+type Clients = Arc<Mutex<Vec<Arc<ClientQueue>>>>;
 
 struct ActiveClientGuard(Arc<AtomicUsize>);
 
@@ -258,20 +373,26 @@ pub extern "C" fn RunWinMain(
 
 fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
     #[cfg(unix)]
-    install_unix_signal_handlers();
-    #[cfg(unix)]
     let initial_ppid = current_parent_pid();
 
-    let socket_path = cli
-        .socket
-        .unwrap_or_else(|| std::env::temp_dir().join("pigcode-browser-engine.sock"));
     let raw_root_cache_path = cli
         .root_cache_path
         .unwrap_or_else(|| std::env::temp_dir().join("pigcode-cef-cache"));
+    let socket_path = cli
+        .socket
+        .unwrap_or_else(|| default_sidecar_socket_path(&raw_root_cache_path));
     std::fs::create_dir_all(&raw_root_cache_path).expect("create CEF root cache dir");
-    // CEF M128+ requires an absolute canonical `root_cache_path` (and `cache_path` inside it).
-    let root_cache_path =
-        std::fs::canonicalize(&raw_root_cache_path).unwrap_or(raw_root_cache_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&raw_root_cache_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod CEF root cache dir 0700");
+    }
+    // CEF M128+ requires an absolute canonical `root_cache_path` (and `cache_path` inside it),
+    // without Windows' `\\?\` extended-length verbatim prefix.
+    let root_cache_path = strip_windows_verbatim_prefix(
+        std::fs::canonicalize(&raw_root_cache_path).unwrap_or(raw_root_cache_path),
+    );
     let default_cache_path = root_cache_path.join("default");
     std::fs::create_dir_all(&default_cache_path).expect("create CEF default cache dir");
     prepare_sidecar_runtime_dir(&socket_path).expect("prepare browser IPC directory");
@@ -357,6 +478,11 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
         sandbox_info.cast(),
     );
     assert_eq!(init_ok, 1, "cef::initialize failed");
+    // Install signal handlers AFTER Chromium/CEF initialization so Chromium does not overwrite them.
+    #[cfg(unix)]
+    install_unix_signal_handlers();
+
+    let auth_token = write_ipc_auth_token(&socket_path).expect("write CEF IPC auth token");
 
     // Start local multi-client IPC server thread.
     let (cmd_tx, cmd_rx) = mpsc::channel::<BrowserCommand>();
@@ -366,25 +492,18 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
     let sink: EventSink = {
         let clients = Arc::clone(&clients);
         Arc::new(move |evt: BrowserEvent| {
+            let is_frame = matches!(evt, BrowserEvent::FrameReady { .. });
             let Ok(encoded) = encode_ipc_frame(&evt) else {
                 return;
             };
             let mut guard = clients.lock().unwrap_or_else(|p| p.into_inner());
-            #[cfg(unix)]
-            guard.retain(|tx| match tx.try_send(encoded.clone()) {
-                Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
-                Err(mpsc::TrySendError::Disconnected(_)) => false,
-            });
-            #[cfg(windows)]
-            guard.retain(|tx| match tx.try_send(encoded.clone()) {
-                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
-            });
+            guard.retain(|q| q.push(encoded.clone(), is_frame));
         })
     };
 
     start_ipc_listener(
         &socket_path,
+        auth_token,
         cmd_tx,
         Arc::clone(&clients),
         Arc::clone(&active_clients),
@@ -395,6 +514,7 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
     let mut pending_tabs: HashMap<String, PendingTab> = HashMap::new();
     let mut last_pump = Instant::now();
     let mut pump_at: Option<Instant> = Some(Instant::now());
+    let mut no_clients_since: Option<Instant> = None;
     #[cfg(unix)]
     let mut orphan_since: Option<Instant> = None;
     let mut running = true;
@@ -403,6 +523,16 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
         #[cfg(unix)]
         if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
             break;
+        }
+        if active_clients.load(Ordering::Acquire) == 0 {
+            let since = *no_clients_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(1) {
+                for tab in tabs.values() {
+                    tab.dialog.reset();
+                }
+            }
+        } else {
+            no_clients_since = None;
         }
         #[cfg(unix)]
         if initial_ppid > 1 {
@@ -427,8 +557,11 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 BrowserCommand::Shutdown => {
-                    running = false;
-                    break;
+                    // Only terminate the shared Sidecar when no other IPC client remains connected.
+                    if active_clients.load(Ordering::Acquire) <= 1 {
+                        running = false;
+                        break;
+                    }
                 }
                 other => {
                     handle_command(
@@ -503,6 +636,7 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
         std::thread::sleep(Duration::from_millis(5));
     }
     cef::shutdown();
+    remove_ipc_auth_token(&socket_path);
 
     #[cfg(unix)]
     {
@@ -579,18 +713,17 @@ fn create_tab(
         Arc::clone(open_browsers),
     );
     let context_menu = PigcodeContextMenuHandler::new();
-    let dialog = dialogs::DialogSlot::new(
-        tab_id.clone(),
-        Arc::clone(sink),
-        Arc::clone(active_clients),
-    );
+    let dialog =
+        dialogs::DialogSlot::new(tab_id.clone(), Arc::clone(sink), Arc::clone(active_clients));
     let file_dialog = PigcodeFileDialogHandler::new();
     let download = PigcodeDownloadHandler::new(
         tab_id.clone(),
         frame_dir.join("downloads").join(&safe_id),
         Arc::clone(sink),
     );
-    let permission = PigcodePermissionHandler::new(permission_profile_dir);
+    let permission = PigcodePermissionHandler::new(permission_profile_dir.clone());
+    let request =
+        PigcodeRequestHandler::new(tab_id.clone(), permission_profile_dir, Arc::clone(sink));
     let mut client = PigcodeTabClient::new(TabHandlers {
         render,
         display,
@@ -601,6 +734,7 @@ fn create_tab(
         file_dialog,
         download,
         permission,
+        request,
     });
 
     let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
@@ -1154,7 +1288,8 @@ fn handle_command(
                 label,
             });
         }
-        BrowserCommand::AgentControl { .. }
+        BrowserCommand::Authenticate { .. }
+        | BrowserCommand::AgentControl { .. }
         | BrowserCommand::AgentCdpCall { .. }
         | BrowserCommand::Shutdown => {}
     }
@@ -1358,12 +1493,40 @@ fn dispatch_input(browser: &cef::Browser, host: &BrowserHost, event: InputForwar
             };
             host.send_key_event(Some(&up));
         }
-        InputForwardEvent::ImePreedit { text, .. } => {
+        InputForwardEvent::ImePreedit { text, cursor_range } => {
             if text.is_empty() {
                 host.ime_cancel_composition();
             } else {
-                let end = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
-                let sel = Range { from: end, to: end };
+                let total_u16 = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+                let byte_to_u16 = |byte_idx: usize| -> u32 {
+                    let clamped = byte_idx.min(text.len());
+                    let prefix_end = text
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .take_while(|&i| i <= clamped)
+                        .last()
+                        .unwrap_or(0);
+                    let end = if clamped == text.len() {
+                        text.len()
+                    } else {
+                        prefix_end
+                    };
+                    u32::try_from(text[..end].encode_utf16().count()).unwrap_or(total_u16)
+                };
+                let sel = match cursor_range {
+                    Some((start, end)) => {
+                        let a = byte_to_u16(start);
+                        let b = byte_to_u16(end);
+                        Range {
+                            from: a.min(b),
+                            to: a.max(b),
+                        }
+                    }
+                    None => Range {
+                        from: total_u16,
+                        to: total_u16,
+                    },
+                };
                 host.ime_set_composition(
                     Some(&CefString::from(text.as_str())),
                     None,
@@ -1389,8 +1552,30 @@ fn dispatch_input(browser: &cef::Browser, host: &BrowserHost, event: InputForwar
 }
 
 #[cfg(unix)]
+fn read_unix_ipc_cmd(stream: &mut std::os::unix::net::UnixStream) -> Option<BrowserCommand> {
+    let mut header = [0u8; 4];
+    if stream.read_exact(&mut header).is_err() {
+        return None;
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_IPC_FRAME_BYTES {
+        return None;
+    }
+    let mut frame = vec![0u8; 4 + len];
+    frame[..4].copy_from_slice(&header);
+    if stream.read_exact(&mut frame[4..]).is_err() {
+        return None;
+    }
+    match decode_ipc_frame::<BrowserCommand>(&frame, MAX_IPC_FRAME_BYTES) {
+        Ok(Some((cmd, _))) => Some(cmd),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
 fn start_ipc_listener(
     socket_path: &std::path::Path,
+    auth_token: String,
     cmd_tx: mpsc::Sender<BrowserCommand>,
     clients: Clients,
     active_clients: Arc<AtomicUsize>,
@@ -1409,70 +1594,61 @@ fn start_ipc_listener(
         .name("pigcode-cef-ipc-accept".to_owned())
         .spawn(move || {
             for incoming in listener.incoming() {
-                let Ok(stream) = incoming else { break };
-                let Ok(mut write_stream) = stream.try_clone() else {
-                    continue;
-                };
-                let (ev_tx, ev_rx) = mpsc::sync_channel::<Vec<u8>>(MAX_CLIENT_EVENT_QUEUE);
-
-                // Send EngineReady immediately to the new client.
-                if let Ok(ready) = encode_ipc_frame(&BrowserEvent::EngineReady {
-                    run_scoped_control: true,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                    cef_runtime_linked: true,
-                    zero_port_cdp: true,
-                }) {
-                    let _ = ev_tx.try_send(ready);
-                }
-
-                clients
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(ev_tx);
-
-                // Per-client writer thread
-                std::thread::spawn(move || {
-                    while let Ok(bytes) = ev_rx.recv() {
-                        if write_stream.write_all(&bytes).is_err() || write_stream.flush().is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-
-                // Per-client reader thread
+                let Ok(mut stream) = incoming else { break };
                 let cmd_tx_c = cmd_tx.clone();
-                let client_guard = ActiveClientGuard::enter(Arc::clone(&active_clients));
+                let clients_c = Arc::clone(&clients);
+                let active_c = Arc::clone(&active_clients);
+                let expected_token = auth_token.clone();
+
                 std::thread::spawn(move || {
-                    let _guard = client_guard;
-                    let mut read_stream = stream;
-                    let mut header = [0u8; 4];
-                    loop {
-                        if read_stream.read_exact(&mut header).is_err() {
-                            break;
-                        }
-                        let len = u32::from_be_bytes(header) as usize;
-                        if len > MAX_IPC_FRAME_BYTES {
-                            break;
-                        }
-                        let mut frame = vec![0u8; 4 + len];
-                        frame[..4].copy_from_slice(&header);
-                        if read_stream.read_exact(&mut frame[4..]).is_err() {
-                            break;
-                        }
-                        match decode_ipc_frame::<BrowserCommand>(&frame, MAX_IPC_FRAME_BYTES) {
-                            Ok(Some((cmd, _))) => {
-                                let is_shut = matches!(cmd, BrowserCommand::Shutdown);
-                                if cmd_tx_c.send(cmd).is_err() || is_shut {
-                                    break;
-                                }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let Some(BrowserCommand::Authenticate { token }) =
+                        read_unix_ipc_cmd(&mut stream)
+                    else {
+                        return;
+                    };
+                    if !constant_time_eq(&token, &expected_token) {
+                        return;
+                    }
+                    let _ = stream.set_read_timeout(None);
+                    let Ok(mut write_stream) = stream.try_clone() else {
+                        return;
+                    };
+
+                    let queue = ClientQueue::new();
+                    if let Ok(ready) = encode_ipc_frame(&BrowserEvent::EngineReady {
+                        run_scoped_control: true,
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                        cef_runtime_linked: true,
+                        zero_port_cdp: true,
+                    }) {
+                        let _ = queue.push(ready, false);
+                    }
+                    clients_c
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(Arc::clone(&queue));
+
+                    let writer_queue = Arc::clone(&queue);
+                    std::thread::spawn(move || {
+                        while let Some(bytes) = writer_queue.pop_blocking() {
+                            if write_stream.write_all(&bytes).is_err()
+                                || write_stream.flush().is_err()
+                            {
+                                break;
                             }
-                            Ok(None) => {}
-                            Err(err) => {
-                                eprintln!("[pigcode-cef-engine] IPC decode error: {err}");
-                            }
+                        }
+                        writer_queue.close();
+                    });
+
+                    let _guard = ActiveClientGuard::enter(active_c);
+                    while let Some(cmd) = read_unix_ipc_cmd(&mut stream) {
+                        let is_shut = matches!(cmd, BrowserCommand::Shutdown);
+                        if cmd_tx_c.send(cmd).is_err() || is_shut {
+                            break;
                         }
                     }
+                    queue.close();
                 });
             }
         })
@@ -1480,14 +1656,92 @@ fn start_ipc_listener(
 }
 
 #[cfg(windows)]
+struct OwnerOnlyPipeSecurity {
+    sd: *mut core::ffi::c_void,
+    sa: windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+}
+
+#[cfg(windows)]
+impl OwnerOnlyPipeSecurity {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        // Owner (OW) + SYSTEM (SY) full access; denies all other local users and network callers.
+        let sddl: Vec<u16> = "D:(A;;GA;;;OW)(A;;GA;;;SY)\0".encode_utf16().collect();
+        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: converts a NUL-terminated static SDDL string into a LocalAlloc security descriptor.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return None;
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        Some(Self { sd, sa })
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut core::ffi::c_void {
+        (&mut self.sa as *mut windows_sys::Win32::Security::SECURITY_ATTRIBUTES).cast()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnerOnlyPipeSecurity {
+    fn drop(&mut self) {
+        if !self.sd.is_null() {
+            // SAFETY: frees security descriptor allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.sd);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn read_pipe_ipc_cmd<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Option<BrowserCommand> {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0u8; 4];
+    if reader.read_exact(&mut header).await.is_err() {
+        return None;
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_IPC_FRAME_BYTES {
+        return None;
+    }
+    let mut frame = vec![0u8; 4 + len];
+    frame[..4].copy_from_slice(&header);
+    if reader.read_exact(&mut frame[4..]).await.is_err() {
+        return None;
+    }
+    match decode_ipc_frame::<BrowserCommand>(&frame, MAX_IPC_FRAME_BYTES) {
+        Ok(Some((cmd, _))) => Some(cmd),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 fn start_ipc_listener(
     socket_path: &std::path::Path,
+    auth_token: String,
     cmd_tx: mpsc::Sender<BrowserCommand>,
     clients: Clients,
     active_clients: Arc<AtomicUsize>,
 ) {
     use pigcode_browser_engine::windows_pipe_name;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let pipe_name = windows_pipe_name(socket_path);
@@ -1504,73 +1758,77 @@ fn start_ipc_listener(
                 let mut first = true;
                 loop {
                     let mut opts = ServerOptions::new();
+                    opts.reject_remote_clients(true);
                     if first {
                         opts.first_pipe_instance(true);
                         first = false;
                     }
-                    let Ok(server) = opts.create(&pipe_name) else {
+                    let server = if let Some(mut sec) = OwnerOnlyPipeSecurity::new() {
+                        // SAFETY: `sec` holds a valid Win32 SECURITY_ATTRIBUTES for the duration of create().
+                        unsafe {
+                            opts.create_with_security_attributes_raw(&pipe_name, sec.as_mut_ptr())
+                        }
+                    } else {
+                        opts.create(&pipe_name)
+                    };
+                    let Ok(server) = server else {
                         break;
                     };
                     if server.connect().await.is_err() {
                         continue;
                     }
-                    let (mut reader, mut writer) = tokio::io::split(server);
-                    let (ev_tx, mut ev_rx) =
-                        tokio::sync::mpsc::channel::<Vec<u8>>(MAX_CLIENT_EVENT_QUEUE);
-                    if let Ok(ready) = encode_ipc_frame(&BrowserEvent::EngineReady {
-                        run_scoped_control: true,
-                        version: env!("CARGO_PKG_VERSION").to_owned(),
-                        cef_runtime_linked: true,
-                        zero_port_cdp: true,
-                    }) {
-                        let _ = ev_tx.try_send(ready);
-                    }
-                    clients
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(ev_tx);
-
-                    tokio::spawn(async move {
-                        while let Some(bytes) = ev_rx.recv().await {
-                            if writer.write_all(&bytes).await.is_err()
-                                || writer.flush().await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
-
                     let cmd_tx_c = cmd_tx.clone();
-                    let client_guard = ActiveClientGuard::enter(Arc::clone(&active_clients));
+                    let clients_c = Arc::clone(&clients);
+                    let active_c = Arc::clone(&active_clients);
+                    let expected_token = auth_token.clone();
+
                     tokio::spawn(async move {
-                        let _guard = client_guard;
-                        let mut header = [0u8; 4];
-                        loop {
-                            if reader.read_exact(&mut header).await.is_err() {
-                                break;
-                            }
-                            let len = u32::from_be_bytes(header) as usize;
-                            if len > MAX_IPC_FRAME_BYTES {
-                                break;
-                            }
-                            let mut frame = vec![0u8; 4 + len];
-                            frame[..4].copy_from_slice(&header);
-                            if reader.read_exact(&mut frame[4..]).await.is_err() {
-                                break;
-                            }
-                            match decode_ipc_frame::<BrowserCommand>(&frame, MAX_IPC_FRAME_BYTES) {
-                                Ok(Some((cmd, _))) => {
-                                    let is_shut = matches!(cmd, BrowserCommand::Shutdown);
-                                    if cmd_tx_c.send(cmd).is_err() || is_shut {
-                                        break;
-                                    }
+                        let (mut reader, mut writer) = tokio::io::split(server);
+                        let auth = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            read_pipe_ipc_cmd(&mut reader),
+                        )
+                        .await;
+                        match auth {
+                            Ok(Some(BrowserCommand::Authenticate { token }))
+                                if constant_time_eq(&token, &expected_token) => {}
+                            _ => return,
+                        }
+
+                        let queue = ClientQueue::new();
+                        if let Ok(ready) = encode_ipc_frame(&BrowserEvent::EngineReady {
+                            run_scoped_control: true,
+                            version: env!("CARGO_PKG_VERSION").to_owned(),
+                            cef_runtime_linked: true,
+                            zero_port_cdp: true,
+                        }) {
+                            let _ = queue.push(ready, false);
+                        }
+                        clients_c
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(Arc::clone(&queue));
+
+                        let writer_queue = Arc::clone(&queue);
+                        tokio::spawn(async move {
+                            while let Some(bytes) = writer_queue.pop_async().await {
+                                if writer.write_all(&bytes).await.is_err()
+                                    || writer.flush().await.is_err()
+                                {
+                                    break;
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    eprintln!("[pigcode-cef-engine] IPC decode error: {err}");
-                                }
+                            }
+                            writer_queue.close();
+                        });
+
+                        let _guard = ActiveClientGuard::enter(active_c);
+                        while let Some(cmd) = read_pipe_ipc_cmd(&mut reader).await {
+                            let is_shut = matches!(cmd, BrowserCommand::Shutdown);
+                            if cmd_tx_c.send(cmd).is_err() || is_shut {
+                                break;
                             }
                         }
+                        queue.close();
                     });
                 }
             });

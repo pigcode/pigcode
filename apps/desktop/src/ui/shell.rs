@@ -567,8 +567,8 @@ pub fn build_usage_ring_icon(
 
     let full_ring: Vec<[f32; 2]> = (0..segments)
         .map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2
-                + (i as f32 / segments as f32) * std::f32::consts::TAU;
+            let a =
+                -std::f32::consts::FRAC_PI_2 + (i as f32 / segments as f32) * std::f32::consts::TAU;
             [cx + r * a.cos(), cy + r * a.sin()]
         })
         .collect();
@@ -694,24 +694,19 @@ fn rail_usage_item(
         } else {
             ring.instance_name.clone()
         };
-        let mut r = btn
-            .w_full()
-            .px(8.0)
-            .gap(10.0)
-            .child(ring_icon)
-            .child(
-                text(title_str)
-                    .font(t.ty_ui)
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    })
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            );
+        let mut r = btn.w_full().px(8.0).gap(10.0).child(ring_icon).child(
+            text(title_str)
+                .font(t.ty_ui)
+                .color(if active {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                })
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
         if let Some(rem) = ring.remaining_pct {
             let pct_color = if rem <= 10.0 {
                 t.danger
@@ -937,11 +932,7 @@ fn mount_usage_ring_hover_card(
     ));
 }
 
-fn mount_usage_ring_account_menu(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) {
+fn mount_usage_ring_account_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     let cursor = t.interactive_cursor();
     let agents = state.usage_host_agents();
     let pinned_id = state.usage_ring_instance_id.as_deref();

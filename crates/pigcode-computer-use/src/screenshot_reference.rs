@@ -22,7 +22,12 @@ impl FrameContext {
             Some(id) => Some(
                 windows
                     .iter()
-                    .find(|w| w.window_id == id && !w.is_minimized && !w.is_sensitive_excluded)?
+                    .find(|w| {
+                        w.window_id == id
+                            && w.onscreen
+                            && !w.is_minimized
+                            && !w.is_sensitive_excluded
+                    })?
                     .clone(),
             ),
             None => None,
@@ -30,19 +35,15 @@ impl FrameContext {
         Some(Self {
             displays,
             window,
-            visible: if window_id.is_some() {
-                Vec::new()
-            } else {
-                windows
-            },
+            visible: windows,
         })
     }
 
     pub fn target_at(&self, [x, y]: [i32; 2]) -> Option<&WindowInfo> {
         self.window.as_ref().or_else(|| {
-            self.visible
-                .iter()
-                .find(|window| !window.is_minimized && window.bounds.contains(x, y))
+            self.visible.iter().find(|window| {
+                window.onscreen && !window.is_minimized && window.bounds.contains(x, y)
+            })
         })
     }
 
@@ -50,15 +51,61 @@ impl FrameContext {
         if self.displays != current.displays {
             return false;
         }
+        fn rects_overlap(a: crate::RectI32, b: crate::RectI32) -> bool {
+            let a_r = i64::from(a.x) + i64::from(a.width);
+            let a_b = i64::from(a.y) + i64::from(a.height);
+            let b_r = i64::from(b.x) + i64::from(b.width);
+            let b_b = i64::from(b.y) + i64::from(b.height);
+            i64::from(a.x) < b_r
+                && a_r > i64::from(b.x)
+                && i64::from(a.y) < b_b
+                && a_b > i64::from(b.y)
+        }
+        fn collect_occluders<'a>(
+            list: &'a [WindowInfo],
+            target: &WindowInfo,
+        ) -> Vec<&'a WindowInfo> {
+            list.iter()
+                .take_while(|w| w.window_id != target.window_id)
+                .filter(|w| w.onscreen && !w.is_minimized && rects_overlap(w.bounds, target.bounds))
+                .collect()
+        }
         match (&self.window, &current.window) {
-            (Some(a), Some(b)) => a.same_window(b) && a.bounds == b.bounds,
+            (Some(a), Some(b)) => {
+                if !(a.same_window(b)
+                    && a.onscreen == b.onscreen
+                    && a.is_minimized == b.is_minimized
+                    && a.bounds == b.bounds)
+                {
+                    return false;
+                }
+                // Guard window-scoped ClickImage against new/moved overlay windows occluding `a`.
+                let before = collect_occluders(&self.visible, a);
+                let after = collect_occluders(&current.visible, b);
+                before.len() == after.len()
+                    && before.iter().zip(after.iter()).all(|(x, y)| {
+                        x.same_window(y) && x.onscreen == y.onscreen && x.bounds == y.bounds
+                    })
+            }
             (None, None) => {
-                let mut before = self.visible.iter().filter(|w| !w.is_minimized);
-                let mut after = current.visible.iter().filter(|w| !w.is_minimized);
+                let mut before = self
+                    .visible
+                    .iter()
+                    .filter(|w| w.onscreen && !w.is_minimized);
+                let mut after = current
+                    .visible
+                    .iter()
+                    .filter(|w| w.onscreen && !w.is_minimized);
                 loop {
                     match (before.next(), after.next()) {
                         (None, None) => return true,
-                        (Some(a), Some(b)) if a.same_window(b) && a.bounds == b.bounds => continue,
+                        (Some(a), Some(b))
+                            if a.same_window(b)
+                                && a.onscreen == b.onscreen
+                                && a.bounds == b.bounds =>
+                        {
+                            continue;
+                        }
                         _ => return false,
                     }
                 }
@@ -120,12 +167,15 @@ impl FrameReference {
         }
         let axis =
             |p: u32, image: u32, start: u32, span: u32, full: u32, logical: u32, origin: i32| {
+                if image == 0 || full == 0 || logical == 0 {
+                    return None;
+                }
                 let source =
                     f64::from(start) + (f64::from(p) + 0.5) * f64::from(span) / f64::from(image);
                 origin.checked_add_unsigned(
                     (source * f64::from(logical) / f64::from(full))
                         .floor()
-                        .min(f64::from(logical - 1)) as u32,
+                        .min(f64::from(logical.saturating_sub(1))) as u32,
                 )
             };
         Some([
@@ -156,8 +206,9 @@ pub(crate) struct FrameReferences(VecDeque<FrameReference>);
 impl FrameReferences {
     pub fn insert(&mut self, reference: FrameReference) {
         if !reference.is_zoom {
-            self.0
-                .retain(|r| !(r.thread == reference.thread && r.source == reference.source && !r.is_zoom));
+            self.0.retain(|r| {
+                !(r.thread == reference.thread && r.source == reference.source && !r.is_zoom)
+            });
         }
         if self.0.len() >= 128 {
             self.0.pop_front();

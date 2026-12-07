@@ -2498,9 +2498,7 @@ fn seed_showcase_thread_context_usage(s: &mut DesktopState, used: u64, window: u
     let tid = pigcode_protocol::ThreadId("th_showcase".to_owned());
     let cache_read = used.saturating_mul(84) / 100;
     let cache_create = used.saturating_mul(10) / 100;
-    let fresh_input = used
-        .saturating_sub(cache_read)
-        .saturating_sub(cache_create);
+    let fresh_input = used.saturating_sub(cache_read).saturating_sub(cache_create);
     s.store
         .apply_event(pigcode_protocol::HostEvent::ThreadContextUsageUpdated {
             thread_id: tid,
@@ -3491,7 +3489,10 @@ fn main() {
             "composer-context-popover-dark",
             scene_composer_context_popover_dark,
         ),
-        ("composer-context-high-light", scene_composer_context_high_light),
+        (
+            "composer-context-high-light",
+            scene_composer_context_high_light,
+        ),
         (
             "automation-live-preview-light",
             scene_automation_live_preview_light,
@@ -3608,6 +3609,9 @@ fn main() {
         .on_focus(|s: &mut DesktopState, focused, _tx| {
             let became_focused = focused && !s.window_focused;
             s.window_focused = focused;
+            if !focused {
+                s.workbench.browser_pane.handle_focus_change(false);
+            }
             if became_focused
                 && ((s.nav == state::PrimaryNav::Settings
                     && s.settings.section == SettingsSection::ComputerUse)
@@ -4749,7 +4753,9 @@ mod tests {
                 sink.emit(AgentEvent::ContextCompacted {
                     pre_tokens: Some(36_000),
                     post_tokens: Some(8_400),
-                    summary: request.instructions.map(|f| format!("已按「{f}」压缩上下文")),
+                    summary: request
+                        .instructions
+                        .map(|f| format!("已按「{f}」压缩上下文")),
                     usage_fresh: true,
                 })
                 .await?;
@@ -15125,10 +15131,7 @@ new file mode 100644
         rt.pointer_up(dx, dy);
         rt.frame(0.05);
         assert_eq!(rt.state.usage.top_tab, crate::state::UsageTopTab::Analytics);
-        assert_eq!(
-            rt.state.usage.instance_filter.as_deref(),
-            Some("opencode")
-        );
+        assert_eq!(rt.state.usage.instance_filter.as_deref(), Some("opencode"));
         let (allx, ally) = rt.find("usage-brand-all").expect("all brands icon filter");
         rt.pointer_down(allx, ally);
         rt.pointer_up(allx, ally);
@@ -16419,11 +16422,7 @@ new file mode 100644
             "Turn 2 must complete"
         );
 
-        let turn2_seq = rt
-            .state
-            .active_timeline()
-            .unwrap()
-            .projected_turns()[1]
+        let turn2_seq = rt.state.active_timeline().unwrap().projected_turns()[1]
             .user_seq
             .expect("turn 2 user_seq");
 
@@ -16447,10 +16446,7 @@ new file mode 100644
             "thread.rewind must immediately truncate Turn 2 from live timeline"
         );
         assert!(
-            rt.state
-                .active_timeline()
-                .unwrap()
-                .projected_turns()[0]
+            rt.state.active_timeline().unwrap().projected_turns()[0]
                 .user_text
                 .as_deref()
                 == Some("第一轮：分析核心架构"),
@@ -16666,10 +16662,13 @@ new file mode 100644
             );
         });
         assert!(rt.state.workbench.open);
-        assert!(rt.state.workbench.tabs.iter().any(|t| matches!(
-            t.kind,
-            crate::state::WorkbenchTabKind::ComputerUse
-        )));
+        assert!(
+            rt.state
+                .workbench
+                .tabs
+                .iter()
+                .any(|t| matches!(t.kind, crate::state::WorkbenchTabKind::ComputerUse))
+        );
 
         rt.update(|s, _| {
             s.composer.edit.replace_text("/chr");
@@ -16697,7 +16696,7 @@ new file mode 100644
         });
         let pal = crate::ui::command_palette::filtered_entries(&rt.state);
         assert!(pal.iter().any(|e| e.title.contains("桌面接管")));
-        assert!(pal.iter().any(|e| e.title.contains("电脑控制设置")));
+        assert!(pal.iter().any(|e| e.title.contains("桌面控制设置")));
         rt.update(|s, _| s.palette.query.replace_text("browser"));
         let pal_bu = crate::ui::command_palette::filtered_entries(&rt.state);
         assert!(pal_bu.iter().any(|e| e.title.contains("浏览器控制设置")));
@@ -16787,7 +16786,10 @@ new file mode 100644
         rt.update(|s, _| s.observe_automation_thread_event(&snap_ev));
         rt.frame(0.0);
         assert_eq!(
-            rt.state.active_automation_preview.as_ref().and_then(|p| p.pos),
+            rt.state
+                .active_automation_preview
+                .as_ref()
+                .and_then(|p| p.pos),
             Some(dragged_pos),
             "subsequent tool calls must keep user's dragged preview position"
         );
@@ -16807,9 +16809,12 @@ new file mode 100644
         rt.frame(0.0);
         assert!(rt.state.workbench.open);
         assert_eq!(rt.state.workbench.browser_pane.tab_id, agent_tab);
-        assert!(rt.state.workbench.active_tab().is_some_and(|t| {
-            t.kind == crate::state::WorkbenchTabKind::Browser
-        }));
+        assert!(
+            rt.state
+                .workbench
+                .active_tab()
+                .is_some_and(|t| { t.kind == crate::state::WorkbenchTabKind::Browser })
+        );
         assert!(
             rt.find("automation-live-preview-card").is_none(),
             "floating PiP yields while right-hand Workbench already displays the same tab"
@@ -16890,7 +16895,12 @@ new file mode 100644
         rt.update(|s, _| {
             s.observe_automation_thread_event_for_host(&HostId("host_local".into()), &run1_ev1);
         });
-        assert!(rt.state.active_automation_preview.as_ref().is_some_and(|p| p.active && !p.dismissed));
+        assert!(
+            rt.state
+                .active_automation_preview
+                .as_ref()
+                .is_some_and(|p| p.active && !p.dismissed)
+        );
 
         rt.update(|s, _| s.dismiss_active_automation_preview());
         let run1_ev2 = ThreadEvent {
@@ -16908,7 +16918,10 @@ new file mode 100644
         };
         rt.update(|s, _| s.observe_automation_thread_event(&run1_ev2));
         assert!(
-            rt.state.active_automation_preview.as_ref().is_some_and(|p| p.dismissed),
+            rt.state
+                .active_automation_preview
+                .as_ref()
+                .is_some_and(|p| p.dismissed),
             "dismissing PiP must remain dismissed for subsequent tools in the same run"
         );
 
@@ -16927,7 +16940,10 @@ new file mode 100644
         };
         rt.update(|s, _| s.observe_automation_thread_event(&run2_ev));
         assert!(
-            rt.state.active_automation_preview.as_ref().is_some_and(|p| p.active && !p.dismissed),
+            rt.state
+                .active_automation_preview
+                .as_ref()
+                .is_some_and(|p| p.active && !p.dismissed),
             "new run_id must re-enable PiP visibility"
         );
 
@@ -16944,14 +16960,19 @@ new file mode 100644
         };
         rt.update(|s, _| s.observe_automation_thread_event(&done_ev));
         assert!(
-            rt.state.active_automation_preview.as_ref().is_some_and(|p| !p.active),
+            rt.state
+                .active_automation_preview
+                .as_ref()
+                .is_some_and(|p| !p.active),
             "background thread RunCompleted must clear LIVE active state"
         );
 
-        // 4. Kill-switch hotkey validation rejects bare/malformed keys and accepts modifier+key.
+        // 4. Kill-switch hotkey validation rejects bare/malformed/duplicate/unsupported keys.
         assert!(crate::state_sync::validate_kill_switch_hotkey("").is_err());
         assert!(crate::state_sync::validate_kill_switch_hotkey("a").is_err());
         assert!(crate::state_sync::validate_kill_switch_hotkey("Ctrl+").is_err());
+        assert!(crate::state_sync::validate_kill_switch_hotkey("Ctrl+Ctrl+Esc").is_err());
+        assert!(crate::state_sync::validate_kill_switch_hotkey("Ctrl+Shift+FooBarKey").is_err());
         assert!(crate::state_sync::validate_kill_switch_hotkey("Ctrl+Shift+Esc").is_ok());
 
         // 5. Settings -> BrowserUse advanced view uses Capsule Dropdown for 5-option SitePermissionKind.

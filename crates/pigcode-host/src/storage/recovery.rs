@@ -74,6 +74,7 @@ pub(crate) fn recover_in_tx(
             params![now],
         )
         .map_err(|err| map_sqlite_err(err, "pending_request"))?;
+        super::requests::scrub_orphaned_private_questions_in_tx(tx, &report.orphaned_requests)?;
     }
 
     // 2. Interrupt all non-terminal runs and append recovery timeline events.

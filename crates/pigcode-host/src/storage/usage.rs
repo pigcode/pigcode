@@ -193,7 +193,12 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
     if m.contains("gpt-5") {
         return Some(400_000);
     }
-    if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("-o3") || m.contains("-o4") {
+    if m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.contains("-o3")
+        || m.contains("-o4")
+    {
         return Some(200_000);
     }
     if m.contains("gpt-4o") || m.contains("gpt-4-turbo") || m.contains("chatgpt-4o") {
@@ -222,7 +227,11 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
         if m.contains("glm-5.2") || m.contains("glm-5.3") || m.contains("glm-5.4") {
             return Some(1_000_000);
         }
-        if m.contains("glm-5") || m.contains("glm-4.5") || m.contains("glm-4.6") || m.contains("glm-4.7") {
+        if m.contains("glm-5")
+            || m.contains("glm-4.5")
+            || m.contains("glm-4.6")
+            || m.contains("glm-4.7")
+        {
             return Some(200_000);
         }
         return Some(128_000);
@@ -461,14 +470,16 @@ pub(crate) fn get_thread_context_usage_conn(
                     .input_tokens
                     .saturating_add(ext.cached_input_tokens)
                     .saturating_add(ext.cache_creation_tokens);
-                (ext_ctx > 0 && (missing_single_call_context || ext_ctx < context_used)).then_some((
-                    ext_ctx,
-                    ext.input_tokens,
-                    ext.cached_input_tokens,
-                    ext.cache_creation_tokens,
-                    ext.output_tokens,
-                    ext.reasoning_tokens,
-                ))
+                (ext_ctx > 0 && (missing_single_call_context || ext_ctx < context_used)).then_some(
+                    (
+                        ext_ctx,
+                        ext.input_tokens,
+                        ext.cached_input_tokens,
+                        ext.cache_creation_tokens,
+                        ext.output_tokens,
+                        ext.reasoning_tokens,
+                    ),
+                )
             });
             if let Some((ctx, inp, cr, cc, out, reas)) = ext_candidate {
                 context_used = ctx;
@@ -1152,7 +1163,11 @@ fn build_time_buckets(
             let end_aligned = ((now_ms / hour_ms) + 1) * hour_ms;
             let start_aligned = end_aligned - 24 * hour_ms;
             let specs = build_hourly_buckets(start_aligned, end_aligned, false);
-            (Some(now_ms.saturating_sub(ROLLING_DAY_MS)), Some(now_ms + 1), specs)
+            (
+                Some(now_ms.saturating_sub(ROLLING_DAY_MS)),
+                Some(now_ms + 1),
+                specs,
+            )
         }
         UsageRange::Last7Days => build_recent_days_window(now_ms, 7),
         UsageRange::Last14Days => build_recent_days_window(now_ms, 14),
@@ -1170,8 +1185,13 @@ fn build_time_buckets(
                 let hour_ms = 60 * 60 * 1000_i64;
                 let aligned_start = (start_ms / hour_ms) * hour_ms;
                 let aligned_end = ((end_ms + hour_ms - 1) / hour_ms) * hour_ms;
-                let multi_day = local_day_start_ms(start_ms, 0) != local_day_start_ms(end_ms.saturating_sub(1), 0);
-                build_hourly_buckets(aligned_start, aligned_end.max(aligned_start + hour_ms), multi_day)
+                let multi_day = local_day_start_ms(start_ms, 0)
+                    != local_day_start_ms(end_ms.saturating_sub(1), 0);
+                build_hourly_buckets(
+                    aligned_start,
+                    aligned_end.max(aligned_start + hour_ms),
+                    multi_day,
+                )
             } else {
                 build_day_span_buckets(start_ms, end_ms)
             };
@@ -1244,13 +1264,8 @@ pub(crate) fn query_usage_summary_conn(
         .map(|m| (m.instance_id.as_str(), m))
         .collect();
 
-    let (range_start_ms, range_end_ms, _) = build_time_buckets(
-        params.range,
-        params.start_ms,
-        params.end_ms,
-        now_ms,
-        None,
-    );
+    let (range_start_ms, range_end_ms, _) =
+        build_time_buckets(params.range, params.start_ms, params.end_ms, now_ms, None);
     let min_ts = range_start_ms.unwrap_or(0);
     let max_ts = range_end_ms.unwrap_or(i64::MAX);
 
@@ -1288,8 +1303,18 @@ pub(crate) fn query_usage_summary_conn(
             ))
         })?;
         for row in rows {
-            let (run_id, thread_id, instance_id, agent_id, model_id, input, output, cached, cost, ts) =
-                row?;
+            let (
+                run_id,
+                thread_id,
+                instance_id,
+                agent_id,
+                model_id,
+                input,
+                output,
+                cached,
+                cost,
+                ts,
+            ) = row?;
             let provider_kind = meta_by_id
                 .get(instance_id.as_str())
                 .map(|m| m.provider_kind.clone())
@@ -1331,7 +1356,11 @@ pub(crate) fn query_usage_summary_conn(
         run_dedup
             .entry((r.instance_id.clone(), r.total_tokens()))
             .or_default()
-            .push((normalize_model_for_dedup(&r.model_id), r.created_at_ms, false));
+            .push((
+                normalize_model_for_dedup(&r.model_id),
+                r.created_at_ms,
+                false,
+            ));
     }
 
     // 2. Load cached `external_usage_records` in window and deduplicate against `run_usage`.
@@ -1636,10 +1665,12 @@ pub(crate) fn query_usage_summary_conn(
         0.0
     };
     kpis.estimated_cost_usd = kpi_has_cost.then(|| round_usd(kpi_cost));
-    kpis.avg_latency_ms = (kpi_lat_count > 0).then(|| round_1dp(kpi_lat_sum / kpi_lat_count as f64));
+    kpis.avg_latency_ms =
+        (kpi_lat_count > 0).then(|| round_1dp(kpi_lat_sum / kpi_lat_count as f64));
     kpis.avg_first_token_ms =
         (kpi_ttft_count > 0).then(|| round_1dp(kpi_ttft_sum / kpi_ttft_count as f64));
-    kpis.avg_output_tps = (kpi_tps_count > 0).then(|| round_1dp(kpi_tps_sum / kpi_tps_count as f64));
+    kpis.avg_output_tps =
+        (kpi_tps_count > 0).then(|| round_1dp(kpi_tps_sum / kpi_tps_count as f64));
 
     let buckets: Vec<UsageTimeBucket> = bucket_specs
         .into_iter()
@@ -1648,12 +1679,14 @@ pub(crate) fn query_usage_summary_conn(
             let mut by_instance: Vec<UsageBucketSlice> = acc
                 .slices
                 .into_iter()
-                .map(|(instance_id, (provider_kind, total_tokens, cost_usd))| UsageBucketSlice {
-                    instance_id,
-                    provider_kind,
-                    total_tokens,
-                    cost_usd: round_usd(cost_usd),
-                })
+                .map(
+                    |(instance_id, (provider_kind, total_tokens, cost_usd))| UsageBucketSlice {
+                        instance_id,
+                        provider_kind,
+                        total_tokens,
+                        cost_usd: round_usd(cost_usd),
+                    },
+                )
                 .collect();
             by_instance.sort_by(|a, b| {
                 b.total_tokens
@@ -1870,7 +1903,10 @@ mod thread_context_usage_tests {
 
     #[test]
     fn infers_known_model_context_windows_and_returns_none_for_unknown() {
-        assert_eq!(infer_model_context_window("claude-sonnet-4-6"), Some(200_000));
+        assert_eq!(
+            infer_model_context_window("claude-sonnet-4-6"),
+            Some(200_000)
+        );
         assert_eq!(
             infer_model_context_window("claude-opus-4-6[1m]"),
             Some(1_000_000)

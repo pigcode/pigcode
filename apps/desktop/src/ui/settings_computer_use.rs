@@ -1,5 +1,5 @@
 //! Dedicated `Settings → 浏览器控制` (`SettingsSection::BrowserUse`) and
-//! `Settings → 电脑控制` (`SettingsSection::ComputerUse`) views.
+//! `Settings → 桌面控制` (`SettingsSection::ComputerUse`) views.
 //!
 //! Strictly follows `agents/desktop-settings-style.md` (ChatGPT flat hairline style) while keeping
 //! the default views ultra-clean and focused (matching ZCode's minimalist layout):
@@ -36,6 +36,51 @@ pub fn build_browser_use_section(
     let bp = &state.workbench.browser_pane;
     let cef_ready = state.settings.cef_runtime_ready;
 
+    if state.is_configuring_remote_host() {
+        let remote_group = col()
+            .key("settings-bu-remote-group")
+            .w_full()
+            .child(settings_group_header("远程主机开关", None, t))
+            .child(settings_flat_row(
+                "启用浏览器控制",
+                "控制当前所选远程主机是否启用 builtin:browser-use MCP 能力",
+                Switch::new(bu_enabled)
+                    .flat()
+                    .label("启用浏览器控制")
+                    .hide_label()
+                    .on_toggle(|s: &mut DesktopState| {
+                        let next = !s.is_builtin_mcp_enabled("builtin:browser-use");
+                        s.toggle_mcp_server("builtin:browser-use", next);
+                        s.show_toast(if next {
+                            "已在所选主机启用浏览器控制（Browser Use）"
+                        } else {
+                            "已在所选主机关闭浏览器控制（Browser Use）"
+                        });
+                    })
+                    .build(&t.kit)
+                    .key("settings-bu-master-toggle"),
+                t,
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "本机专属配置已隔离",
+                "内置浏览器缓存、书签、Profile 与站点权限仅作用于本机主机；如需调整请将上方「当前配置主机」切换为本机。",
+                quiet_badge("仅限本机", t.text_muted, t),
+                t,
+            ));
+        return col()
+            .key("settings-browser-use-page")
+            .w_full()
+            .gap(20.0)
+            .child(section_header(
+                "浏览器控制",
+                "管理所选远程主机的 Browser Use 能力开关",
+                None,
+                t,
+            ))
+            .child(remote_group);
+    }
+
     let open_browser_btn = pill_secondary_btn(
         "settings-bu-open-pane-btn",
         "打开内置浏览器",
@@ -61,7 +106,7 @@ pub fn build_browser_use_section(
         |s, use_builtin| {
             let prev = s.settings.browser_route_agent_to_builtin;
             s.settings.browser_route_agent_to_builtin = use_builtin;
-            if let Err(err) = s.save_computer_use_settings_to_disk() {
+            if let Err(err) = s.save_browser_settings_to_disk() {
                 s.settings.browser_route_agent_to_builtin = prev;
                 s.show_toast(err);
                 return;
@@ -121,7 +166,11 @@ pub fn build_browser_use_section(
     };
     let import_bm_btn = pill_secondary_btn(
         "settings-bu-import-bookmarks-btn",
-        if bm_count > 0 { "重新导入" } else { "导入书签" },
+        if bm_count > 0 {
+            "重新导入"
+        } else {
+            "导入书签"
+        },
         None,
         false,
         t,
@@ -243,7 +292,7 @@ fn build_browser_advanced_group(
             if s.workbench.browser_pane.shared_profile != want_shared {
                 let prev = s.workbench.browser_pane.shared_profile;
                 s.workbench.browser_pane.shared_profile = want_shared;
-                if let Err(err) = s.save_computer_use_settings_to_disk() {
+                if let Err(err) = s.save_browser_settings_to_disk() {
                     s.workbench.browser_pane.shared_profile = prev;
                     s.show_toast(err);
                     return;
@@ -315,7 +364,7 @@ fn build_browser_advanced_group(
                     &raw
                 });
                 s.settings.browser_homepage_edit.replace_text(&normalized);
-                match s.save_computer_use_settings_to_disk() {
+                match s.save_browser_settings_to_disk() {
                     Ok(()) => s.show_toast(format!("默认起始网址已更新为 {normalized}")),
                     Err(err) => s.show_toast(err),
                 }
@@ -333,7 +382,7 @@ fn build_browser_advanced_group(
                 } else {
                     &raw
                 });
-                if let Err(err) = s.save_computer_use_settings_to_disk() {
+                if let Err(err) = s.save_browser_settings_to_disk() {
                     s.show_toast(err);
                     return;
                 }
@@ -358,7 +407,7 @@ fn build_browser_advanced_group(
             "保存",
             t.text_primary,
             t,
-            |s| match s.save_computer_use_settings_to_disk() {
+            |s| match s.save_browser_settings_to_disk() {
                 Ok(()) => s.show_toast("托管 Chrome 路径已保存"),
                 Err(err) => s.show_toast(err),
             },
@@ -381,7 +430,7 @@ fn build_browser_advanced_group(
             "保存",
             t.text_primary,
             t,
-            |s| match s.save_computer_use_settings_to_disk() {
+            |s| match s.save_browser_settings_to_disk() {
                 Ok(()) => s.show_toast("远端 CDP 地址已保存"),
                 Err(err) => s.show_toast(err),
             },
@@ -431,12 +480,57 @@ fn build_browser_advanced_group(
 }
 
 // ============================================================================
-// Settings → 电脑控制 (Computer Use)
+// Settings → 桌面控制 (Computer Use)
 // ============================================================================
 
 pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El {
     let cu_enabled = state.is_builtin_mcp_enabled("builtin:computer-use");
     let cu_pane = &state.workbench.computer_use_pane;
+
+    if state.is_configuring_remote_host() {
+        let remote_group = col()
+            .key("settings-cu-remote-group")
+            .w_full()
+            .child(settings_group_header("远程主机开关", None, t))
+            .child(settings_flat_row(
+                "启用桌面控制",
+                "控制当前所选远程主机是否启用 builtin:computer-use MCP 能力",
+                Switch::new(cu_enabled)
+                    .flat()
+                    .label("启用桌面控制")
+                    .hide_label()
+                    .on_toggle(|s: &mut DesktopState| {
+                        let next = !s.is_builtin_mcp_enabled("builtin:computer-use");
+                        s.toggle_mcp_server("builtin:computer-use", next);
+                        s.show_toast(if next {
+                            "已在所选主机启用桌面控制（Computer Use）"
+                        } else {
+                            "已在所选主机关闭桌面控制（Computer Use）"
+                        });
+                    })
+                    .build(&t.kit)
+                    .key("settings-cu-master-toggle"),
+                t,
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "本机专属配置已隔离",
+                "系统辅助功能/屏幕录制权限、硬件急停快捷键与应用黑白名单仅作用于本机主机；如需管理请将上方「当前配置主机」切换为本机。",
+                quiet_badge("仅限本机", t.text_muted, t),
+                t,
+            ));
+        return col()
+            .key("settings-computer-use-page")
+            .w_full()
+            .gap(20.0)
+            .child(section_header(
+                "桌面控制",
+                "管理所选远程主机的 Computer Use 能力开关",
+                None,
+                t,
+            ))
+            .child(remote_group);
+    }
 
     let open_cu_btn = pill_secondary_btn(
         "settings-cu-open-pane-btn",
@@ -452,19 +546,19 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         .w_full()
         .child(settings_group_header("基本设置", None, t))
         .child(settings_flat_row(
-            "启用电脑控制",
+            "启用桌面控制",
             "启用后可操控本机桌面应用、读取语义 UI 树与后台截图",
             Switch::new(cu_enabled)
                 .flat()
-                .label("启用电脑控制")
+                .label("启用桌面控制")
                 .hide_label()
                 .on_toggle(|s: &mut DesktopState| {
                     let next = !s.is_builtin_mcp_enabled("builtin:computer-use");
                     s.toggle_mcp_server("builtin:computer-use", next);
                     s.show_toast(if next {
-                        "已启用电脑控制（Computer Use）"
+                        "已启用桌面控制（Computer Use）"
                     } else {
-                        "已关闭电脑控制（Computer Use）"
+                        "已关闭桌面控制（Computer Use）"
                     });
                 })
                 .build(&t.kit)
@@ -489,9 +583,9 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
             t,
         ));
 
-    // ---- 系统权限（与 ZCode 一致：辅助功能 + 屏幕录制两行清晰状态） ----
+    // ---- 系统权限（辅助功能 + 屏幕录制 + 输入监控） ----
     let (scr_st, ax_st, inp_st) = match &cu_pane.permissions {
-        Some(p) => (p.screen_capture, p.accessibility, p.input_injection),
+        Some(p) => (p.screen_capture, p.accessibility, p.input_monitoring),
         None => (
             PermissionState::NotDetermined,
             PermissionState::NotDetermined,
@@ -542,47 +636,61 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         )
     };
 
-    let perm_status_control = |btn_key: &'static str, st: PermissionState, kind: OsPermissionKind| {
-        if matches!(
-            st,
-            PermissionState::Granted | PermissionState::NotApplicable
-        ) {
-            status_dot_label(Some(t.success), "已授权", t.text_secondary, t)
-        } else {
-            let is_waiting = awaiting_kind == Some(kind);
-            let (dot_color, status_text, btn_label) = if is_waiting {
-                (t.primary_bg, "等待开启…", "打开系统设置")
-            } else if matches!(st, PermissionState::Denied) {
-                (t.danger, permission_state_label(st), "去授权")
+    let perm_status_control =
+        |btn_key: &'static str, st: PermissionState, kind: OsPermissionKind| {
+            if matches!(
+                st,
+                PermissionState::Granted | PermissionState::NotApplicable
+            ) {
+                status_dot_label(Some(t.success), "已授权", t.text_secondary, t)
             } else {
-                (t.text_muted, permission_state_label(st), "去授权")
-            };
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(status_dot_label(Some(dot_color), status_text, t.text_muted, t))
-                .child(pill_secondary_btn(
-                    btn_key,
-                    btn_label,
-                    None,
-                    false,
-                    t,
-                    move |s| {
-                        let msg = s.workbench.computer_use_pane.request_permission(kind);
-                        s.show_toast(msg);
-                    },
-                ))
-        }
-    };
+                let is_waiting = awaiting_kind == Some(kind);
+                let (dot_color, status_text, btn_label) = if is_waiting {
+                    (t.primary_bg, "等待开启…", "打开系统设置")
+                } else if matches!(st, PermissionState::Denied) {
+                    (t.danger, permission_state_label(st), "去授权")
+                } else {
+                    (t.text_muted, permission_state_label(st), "去授权")
+                };
+                row()
+                    .gap(10.0)
+                    .center_y()
+                    .child(status_dot_label(
+                        Some(dot_color),
+                        status_text,
+                        t.text_muted,
+                        t,
+                    ))
+                    .child(pill_secondary_btn(
+                        btn_key,
+                        btn_label,
+                        None,
+                        false,
+                        t,
+                        move |s| {
+                            let msg = s.workbench.computer_use_pane.request_permission(kind);
+                            s.show_toast(msg);
+                        },
+                    ))
+            }
+        };
 
     let mut perms_group = col()
         .key("settings-cu-perms-group")
         .w_full()
-        .child(settings_group_header("系统权限", Some(perms_refresh_btn), t))
+        .child(settings_group_header(
+            "系统权限",
+            Some(perms_refresh_btn),
+            t,
+        ))
         .child(settings_flat_row(
             "辅助功能 (Accessibility)",
             "用于读取应用 UI 元素与后台键鼠输入",
-            perm_status_control("settings-cu-grant-ax", ax_st, OsPermissionKind::Accessibility),
+            perm_status_control(
+                "settings-cu-grant-ax",
+                ax_st,
+                OsPermissionKind::Accessibility,
+            ),
             t,
         ))
         .child(hairline(t.hairline).w_full())
@@ -778,8 +886,8 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         .w_full()
         .gap(20.0)
         .child(section_header(
-            "电脑控制",
-            "管理本机桌面操控开关与 macOS / 系统级辅助权限",
+            "桌面控制",
+            "管理本机桌面操控开关与系统级辅助权限",
             Some(open_cu_btn),
             t,
         ))
@@ -788,7 +896,12 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         .child(adv_toggle);
 
     if adv_open {
-        page = page.child(build_computer_advanced_group(state, inp_st, t));
+        let input_perm_control = perm_status_control(
+            "settings-cu-grant-input",
+            inp_st,
+            OsPermissionKind::InputMonitoring,
+        );
+        page = page.child(build_computer_advanced_group(state, input_perm_control, t));
     }
 
     page
@@ -796,7 +909,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
 
 fn build_computer_advanced_group(
     state: &DesktopState,
-    inp_st: PermissionState,
+    input_perm_control: El,
     t: &PigcodeTheme,
 ) -> El {
     let default_access_pill = build_inline_choice_pill(
@@ -810,7 +923,7 @@ fn build_computer_advanced_group(
         |s, choice| {
             let prev = s.settings.cu_config.default_app_access;
             s.settings.cu_config.default_app_access = choice;
-            if let Err(err) = s.save_computer_use_settings_to_disk() {
+            if let Err(err) = s.save_computer_use_config_to_disk() {
                 s.settings.cu_config.default_app_access = prev;
                 s.show_toast(err);
                 return;
@@ -842,7 +955,7 @@ fn build_computer_advanced_group(
                     s.show_toast(err);
                     return;
                 }
-                match s.save_computer_use_settings_to_disk() {
+                match s.save_computer_use_config_to_disk() {
                     Ok(()) => s.show_toast(format!("已更新硬件急停快捷键为 {hk}")),
                     Err(err) => s.show_toast(err),
                 }
@@ -884,29 +997,6 @@ fn build_computer_advanced_group(
             t,
             |s| s.add_computer_use_app_rule(AllowDeny::Deny),
         ));
-
-    let input_perm_control = if matches!(
-        inp_st,
-        PermissionState::Granted | PermissionState::NotApplicable
-    ) {
-        status_dot_label(Some(t.success), "已授权", t.text_secondary, t)
-    } else {
-        pill_secondary_btn(
-            "settings-cu-grant-input",
-            "去授权",
-            None,
-            false,
-            t,
-            |s| {
-                let msg = s
-                    .workbench
-                    .computer_use_pane
-                    .request_permission(OsPermissionKind::InputMonitoring);
-                s.show_toast(msg);
-                s.workbench.computer_use_pane.refresh_environment();
-            },
-        )
-    };
 
     let current_os_rules: Vec<(String, AllowDeny)> = {
         #[cfg(target_os = "macos")]
@@ -1025,31 +1115,28 @@ fn build_advanced_disclosure(
     } else {
         &icons::CHEVRON_RIGHT
     };
-    col()
-        .w_full()
-        .child(hairline(t.hairline).w_full())
-        .child(
-            row()
-                .key(key)
-                .role("button")
-                .label(label)
-                .cursor(t.interactive_cursor())
-                .w_full()
-                .h(44.0)
-                .px(4.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .fill(Color::TRANSPARENT)
-                .hover(t.hover)
-                .press(t.selected)
-                .transition(Transition::none())
-                .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                .press_motion(Anim::INSTANT, Anim::INSTANT)
-                .on_press(on_toggle)
-                .child(icon(chevron, 13.0).color(t.text_muted))
-                .child(text(label).font(t.ty_caption).color(t.text_secondary)),
-        )
+    col().w_full().child(hairline(t.hairline).w_full()).child(
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .cursor(t.interactive_cursor())
+            .w_full()
+            .h(44.0)
+            .px(4.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(Color::TRANSPARENT)
+            .hover(t.hover)
+            .press(t.selected)
+            .transition(Transition::none())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(on_toggle)
+            .child(icon(chevron, 13.0).color(t.text_muted))
+            .child(text(label).font(t.ty_caption).color(t.text_secondary)),
+    )
 }
 
 fn site_permission_kind_label(kind: SitePermissionKind) -> &'static str {
@@ -1205,7 +1292,13 @@ fn append_site_permissions_rows(
         t,
     ));
 
-    for (idx, rule) in state.settings.browser_site_permissions.rules.iter().enumerate() {
+    for (idx, rule) in state
+        .settings
+        .browser_site_permissions
+        .rules
+        .iter()
+        .enumerate()
+    {
         let rm_origin = rule.origin.clone();
         let rm_kind = rule.permission;
         let (badge_label, badge_fg) = match rule.decision {

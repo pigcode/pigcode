@@ -828,12 +828,9 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                 t,
             ));
         }
-        column = column.child(
-            el().key("pending-thread-status")
-                .w_full()
-                .pt(20.0)
-                .child(render_active_turn_status(TurnStatus::Running, None, false, t)),
-        );
+        column = column.child(el().key("pending-thread-status").w_full().pt(20.0).child(
+            render_active_turn_status(TurnStatus::Running, None, false, t),
+        ));
         return (
             column.child(
                 el().key("transcript-bottom-spacer")
@@ -894,12 +891,9 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                 ));
             }
             if state.is_active_thread_running() {
-                column = column.child(
-                    el().key("pending-thread-status")
-                        .w_full()
-                        .pt(20.0)
-                        .child(render_active_turn_status(TurnStatus::Running, None, false, t)),
-                );
+                column = column.child(el().key("pending-thread-status").w_full().pt(20.0).child(
+                    render_active_turn_status(TurnStatus::Running, None, false, t),
+                ));
             }
             return (
                 column.child(
@@ -3797,17 +3791,22 @@ fn mount_user_message_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
                 ),
             )
             .child(
-                menu_item("user-menu-undo-chat-only", &icons::UNDO, "仅撤销对话", false)
-                    .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                        s.undo_user_message(
-                            &body_undo_chat,
-                            user_seq,
-                            None,
-                            &skills_undo_chat,
-                            false,
-                            tx,
-                        );
-                    }),
+                menu_item(
+                    "user-menu-undo-chat-only",
+                    &icons::UNDO,
+                    "仅撤销对话",
+                    false,
+                )
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.undo_user_message(
+                        &body_undo_chat,
+                        user_seq,
+                        None,
+                        &skills_undo_chat,
+                        false,
+                        tx,
+                    );
+                }),
             );
     } else {
         card = card.child(
@@ -5303,7 +5302,7 @@ fn render_subagent_block(
                 col()
                     .w_full()
                     .gap(4.0)
-                    .child(text("任务").font(t.ty_cv_sm).color(t.cv_subtle))
+                    .child(text("指令").font(t.ty_cv_sm).color(t.cv_subtle))
                     .child(
                         text(p.to_owned())
                             .font(t.ty_transcript)

@@ -1500,6 +1500,11 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .pt(8.0)
         .pb(12.0)
         .items_center()
+        .on_layout(|s: &mut DesktopState, rect| {
+            if rect[3] > 20.0 {
+                s.composer_dock_height = rect[3];
+            }
+        })
         .child(dock_inner);
 
     let floating_automation_preview = build_floating_automation_preview_window(state, t);
@@ -2117,25 +2122,21 @@ fn build_live_pending_request_card(
                 deny_feedback_btn = deny_feedback_btn.hover(t.hover).press(t.selected);
             }
 
-            buttons = buttons
-                .child(deny_feedback_btn)
-                .child(
-                    instant_interactive(
-                        el().key("approval-deny-btn")
-                            .role("button")
-                            .h(24.0)
-                            .px(10.0)
-                            .radius(12.0)
-                            .center()
-                            .cursor(t.interactive_cursor())
-                            .hover(t.hover)
-                            .press(t.selected)
-                            .on_press(|s: &mut DesktopState| {
-                                s.respond_pending_approval(ProtoApprovalDecision::Deny);
-                            })
-                            .child(text("拒绝").font(t.ty_caption).color(t.text_secondary)),
-                    ),
-                );
+            buttons = buttons.child(deny_feedback_btn).child(instant_interactive(
+                el().key("approval-deny-btn")
+                    .role("button")
+                    .h(24.0)
+                    .px(10.0)
+                    .radius(12.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(|s: &mut DesktopState| {
+                        s.respond_pending_approval(ProtoApprovalDecision::Deny);
+                    })
+                    .child(text("拒绝").font(t.ty_caption).color(t.text_secondary)),
+            ));
 
             let actions = row()
                 .w_full()
@@ -2203,22 +2204,20 @@ fn build_live_pending_request_card(
                                     .key("approval-deny-feedback-input"),
                             ),
                     )
-                    .child(
-                        instant_interactive(
-                            el().key("approval-deny-feedback-submit-btn")
-                                .role("button")
-                                .h(28.0)
-                                .px(12.0)
-                                .radius(14.0)
-                                .center()
-                                .cursor(t.interactive_cursor())
-                                .fill(t.primary_bg)
-                                .on_press(|s: &mut DesktopState| {
-                                    s.submit_pending_approval_deny_feedback();
-                                })
-                                .child(text("发送并拒绝").font(t.ty_caption).color(t.primary_fg)),
-                        ),
-                    );
+                    .child(instant_interactive(
+                        el().key("approval-deny-feedback-submit-btn")
+                            .role("button")
+                            .h(28.0)
+                            .px(12.0)
+                            .radius(14.0)
+                            .center()
+                            .cursor(t.interactive_cursor())
+                            .fill(t.primary_bg)
+                            .on_press(|s: &mut DesktopState| {
+                                s.submit_pending_approval_deny_feedback();
+                            })
+                            .child(text("发送并拒绝").font(t.ty_caption).color(t.primary_fg)),
+                    ));
                 card = card.child(feedback_row);
             }
 
@@ -2263,7 +2262,10 @@ fn push_diff_lines_capped(
     }
 }
 
-fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Option<ApprovalDiffPreview> {
+fn extract_approval_diff_preview(
+    tool_name: &str,
+    input: Option<&Value>,
+) -> Option<ApprovalDiffPreview> {
     const MAX_PREVIEW_LINES: usize = 40;
     let obj = input?.as_object()?;
     let file_path = obj
@@ -2318,7 +2320,10 @@ fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Opti
             }
             matched_any = true;
             if idx > 0 && lines.len() < MAX_PREVIEW_LINES {
-                lines.push((ApprovalDiffLineKind::Header, format!("@@ 修改 #{} @@", idx + 1)));
+                lines.push((
+                    ApprovalDiffLineKind::Header,
+                    format!("@@ 修改 #{} @@", idx + 1),
+                ));
             }
             push_diff_lines_capped(
                 &mut lines,
@@ -2358,7 +2363,8 @@ fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Opti
                 truncated += 1;
                 continue;
             }
-            let kind = if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@") {
+            let kind = if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@")
+            {
                 ApprovalDiffLineKind::Header
             } else if raw.starts_with('+') {
                 ApprovalDiffLineKind::Added
@@ -2384,14 +2390,12 @@ fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Opti
                               lines: &mut Vec<(ApprovalDiffLineKind, String)>,
                               truncated: &mut usize|
          -> bool {
-            let diff_str = val
-                .as_str()
-                .or_else(|| {
-                    val.get("diff")
-                        .or_else(|| val.get("unified_diff"))
-                        .or_else(|| val.get("patch"))
-                        .and_then(Value::as_str)
-                });
+            let diff_str = val.as_str().or_else(|| {
+                val.get("diff")
+                    .or_else(|| val.get("unified_diff"))
+                    .or_else(|| val.get("patch"))
+                    .and_then(Value::as_str)
+            });
             let Some(diff_text) = diff_str else {
                 return false;
             };
@@ -2516,18 +2520,14 @@ fn build_approval_diff_preview_box(
             ApprovalDiffLineKind::Context => (Color::TRANSPARENT, t.text_primary),
         };
         diff_lines = diff_lines.child(
-            el().w_full()
-                .px(10.0)
-                .py(1.5)
-                .fill(bg)
-                .child(
-                    text(line)
-                        .font(t.ty_cv_mono)
-                        .color(fg)
-                        .wrap()
-                        .selectable(true)
-                        .selection_color(t.selection_bg),
-                ),
+            el().w_full().px(10.0).py(1.5).fill(bg).child(
+                text(line)
+                    .font(t.ty_cv_mono)
+                    .color(fg)
+                    .wrap()
+                    .selectable(true)
+                    .selection_color(t.selection_bg),
+            ),
         );
     }
     if diff.truncated_lines > 0 {
@@ -2633,7 +2633,11 @@ fn build_live_plan_approval_card(
                             s.selected_plan_mode = false;
                             s.respond_pending_approval(ProtoApprovalDecision::AllowOnce);
                         })
-                        .child(text("批准并开始执行").font(t.ty_caption).color(t.primary_fg)),
+                        .child(
+                            text("批准并开始执行")
+                                .font(t.ty_caption)
+                                .color(t.primary_fg),
+                        ),
                 )
                 .child(
                     el().key("approval-session-btn")
@@ -2795,9 +2799,10 @@ fn build_sticky_plan_progress_bar(state: &DesktopState, t: &PigcodeTheme) -> Opt
             let dot = match step.status {
                 PlanStepStatus::Completed => icon(&icons::CHECK, 11.5).color(t.success),
                 PlanStepStatus::InProgress => el().size(6.0, 6.0).radius(3.0).fill(t.warning),
-                PlanStepStatus::Pending | PlanStepStatus::Skipped => {
-                    el().size(6.0, 6.0).radius(3.0).border(1.0, t.control_border)
-                }
+                PlanStepStatus::Pending | PlanStepStatus::Skipped => el()
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .border(1.0, t.control_border),
             };
             list = list.child(
                 row()
@@ -2855,22 +2860,20 @@ fn build_plan_execute_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> 
                 .truncate()
                 .grow(1.0),
         )
-        .child(
-            instant_interactive(
-                el().key("plan-execute-now-btn")
-                    .role("button")
-                    .h(24.0)
-                    .px(12.0)
-                    .radius(12.0)
-                    .center()
-                    .cursor(t.interactive_cursor())
-                    .fill(t.primary_bg)
-                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                        s.execute_current_plan_tx(tx);
-                    })
-                    .child(text("按此计划执行").font(t.ty_caption).color(t.primary_fg)),
-            ),
-        );
+        .child(instant_interactive(
+            el().key("plan-execute-now-btn")
+                .role("button")
+                .h(24.0)
+                .px(12.0)
+                .radius(12.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .fill(t.primary_bg)
+                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.execute_current_plan_tx(tx);
+                })
+                .child(text("按此计划执行").font(t.ty_caption).color(t.primary_fg)),
+        ));
     Some(bar)
 }
 
@@ -2899,7 +2902,10 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
     let status_dot_color = if !is_browser && cu.kill_switch.is_tripped() {
         t.danger
     } else if is_browser
-        && matches!(bp.control_state, TabControlState::AwaitingHumanTakeover { .. })
+        && matches!(
+            bp.control_state,
+            TabControlState::AwaitingHumanTakeover { .. }
+        )
     {
         t.warning
     } else if preview.active {
@@ -2913,7 +2919,7 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
     } else if is_browser {
         "浏览器实时预览".to_owned()
     } else {
-        "电脑控制实时预览".to_owned()
+        "桌面控制实时预览".to_owned()
     };
 
     let drag_grip = row()
@@ -2960,11 +2966,15 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
     let jump_icon_btn = el()
         .key("automation-preview-jump-btn")
         .role("button")
-        .label(if is_browser { "直达浏览器" } else { "直达桌面画面" })
+        .label(if is_browser {
+            "直达浏览器"
+        } else {
+            "直达桌面画面"
+        })
         .help(if is_browser {
             "打开右侧真实交互式浏览器"
         } else {
-            "打开右侧电脑控制实时画面"
+            "打开右侧桌面控制实时画面"
         })
         .size(22.0, 22.0)
         .radius(6.0)
@@ -2998,7 +3008,11 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
         } else {
             "折叠实时预览窗口"
         })
-        .help(if preview.minimized { "展开预览" } else { "折叠为小条" })
+        .help(if preview.minimized {
+            "展开预览"
+        } else {
+            "折叠为小条"
+        })
         .size(22.0, 22.0)
         .radius(6.0)
         .center()
@@ -3110,7 +3124,12 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
                 .fill(t.elevated_bg.alpha(if t.dark { 0.86 } else { 0.92 }))
                 .border(0.5, t.hairline)
                 .child(el().size(5.5, 5.5).radius(3.0).fill(status_dot_color))
-                .child(text(badge_text).font(t.ty_small).color(t.text_primary).single_line()),
+                .child(
+                    text(badge_text)
+                        .font(t.ty_small)
+                        .color(t.text_primary)
+                        .single_line(),
+                ),
         );
     if preview.active && !preview.action_label.is_empty() {
         overlay_badges = overlay_badges.child(
@@ -3140,7 +3159,7 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
         .label(if is_browser {
             "点击直达真实内置浏览器画面"
         } else {
-            "点击直达电脑控制实时画面"
+            "点击直达桌面控制实时画面"
         })
         .w_full()
         .h(158.0)
@@ -3219,7 +3238,11 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
         footer_actions = footer_actions.child(
             el().key("automation-preview-cu-kill-btn")
                 .role("button")
-                .label(if tripped { "恢复桌面操控" } else { "紧急停止桌面操控" })
+                .label(if tripped {
+                    "恢复桌面操控"
+                } else {
+                    "紧急停止桌面操控"
+                })
                 .h(24.0)
                 .px(8.0)
                 .radius(12.0)
@@ -3248,7 +3271,11 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
         row()
             .key("automation-preview-open-pill")
             .role("button")
-            .label(if is_browser { "直达浏览器" } else { "直达桌面画面" })
+            .label(if is_browser {
+                "直达浏览器"
+            } else {
+                "直达桌面画面"
+            })
             .h(24.0)
             .px(9.0)
             .gap(4.0)
@@ -3347,40 +3374,34 @@ fn build_composer_follow_up_queue_strip(state: &DesktopState, t: &PigcodeTheme) 
         );
 
     if total > 3 {
-        header = header.child(
-            instant_interactive(
-                el().key("follow-up-queue-toggle-btn")
-                    .role("button")
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(5.0)
-                    .cursor(cursor)
-                    .hover(t.hover)
-                    .on_press(|s: &mut DesktopState| {
-                        s.follow_up_queue_expanded = !s.follow_up_queue_expanded;
+        header = header.child(instant_interactive(
+            el().key("follow-up-queue-toggle-btn")
+                .role("button")
+                .px(6.0)
+                .py(2.0)
+                .radius(5.0)
+                .cursor(cursor)
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.follow_up_queue_expanded = !s.follow_up_queue_expanded;
+                })
+                .child(
+                    text(if state.follow_up_queue_expanded {
+                        "收起"
+                    } else {
+                        "展开全部"
                     })
-                    .child(
-                        text(if state.follow_up_queue_expanded {
-                            "收起"
-                        } else {
-                            "展开全部"
-                        })
-                        .font(t.ty_small)
-                        .color(t.text_secondary),
-                    ),
-            ),
-        );
+                    .font(t.ty_small)
+                    .color(t.text_secondary),
+                ),
+        ));
     }
 
     let mut rows_col = col().w_full().pb(4.0);
     for (idx, item) in items.iter().take(visible_len).enumerate() {
         let item_id = item.id;
         let preview = {
-            let collapsed: String = item
-                .text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let collapsed: String = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
             if !collapsed.is_empty() {
                 collapsed
             } else if !item.attachments.is_empty() {
@@ -3432,67 +3453,61 @@ fn build_composer_follow_up_queue_strip(state: &DesktopState, t: &PigcodeTheme) 
             item_row = item_row.child(text(meta).font(t.ty_small).color(t.text_muted));
         }
         item_row = item_row
-            .child(
-                instant_interactive(
-                    el().key(format!("follow-up-steer-{item_id}"))
-                        .role("button")
-                        .label(steer_help)
-                        .help(steer_help)
-                        .help_above()
-                        .h(20.0)
-                        .px(7.0)
-                        .radius(10.0)
-                        .center()
-                        .cursor(cursor)
-                        .fill(t.content_bg)
-                        .border(0.5, t.control_border)
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.steer_queued_follow_up(item_id);
-                        })
-                        .child(text(steer_label).font(t.ty_small).color(t.text_primary)),
-                ),
-            )
-            .child(
-                instant_interactive(
-                    el().key(format!("follow-up-edit-{item_id}"))
-                        .role("button")
-                        .label("编辑待发消息")
-                        .help("移回输入框编辑")
-                        .help_above()
-                        .size(20.0, 20.0)
-                        .radius(5.0)
-                        .center()
-                        .cursor(cursor)
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                            s.edit_queued_follow_up(item_id);
-                            tx.focus_when_shown("composer_input", false);
-                        })
-                        .child(icon(&icons::PENCIL, 11.5).color(t.text_secondary)),
-                ),
-            )
-            .child(
-                instant_interactive(
-                    el().key(format!("follow-up-remove-{item_id}"))
-                        .role("button")
-                        .label("移除待发消息")
-                        .help("从队列移除")
-                        .help_above()
-                        .size(20.0, 20.0)
-                        .radius(5.0)
-                        .center()
-                        .cursor(cursor)
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.remove_queued_follow_up(item_id);
-                        })
-                        .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
-                ),
-            );
+            .child(instant_interactive(
+                el().key(format!("follow-up-steer-{item_id}"))
+                    .role("button")
+                    .label(steer_help)
+                    .help(steer_help)
+                    .help_above()
+                    .h(20.0)
+                    .px(7.0)
+                    .radius(10.0)
+                    .center()
+                    .cursor(cursor)
+                    .fill(t.content_bg)
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.steer_queued_follow_up(item_id);
+                    })
+                    .child(text(steer_label).font(t.ty_small).color(t.text_primary)),
+            ))
+            .child(instant_interactive(
+                el().key(format!("follow-up-edit-{item_id}"))
+                    .role("button")
+                    .label("编辑待发消息")
+                    .help("移回输入框编辑")
+                    .help_above()
+                    .size(20.0, 20.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(cursor)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.edit_queued_follow_up(item_id);
+                        tx.focus_when_shown("composer_input", false);
+                    })
+                    .child(icon(&icons::PENCIL, 11.5).color(t.text_secondary)),
+            ))
+            .child(instant_interactive(
+                el().key(format!("follow-up-remove-{item_id}"))
+                    .role("button")
+                    .label("移除待发消息")
+                    .help("从队列移除")
+                    .help_above()
+                    .size(20.0, 20.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(cursor)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.remove_queued_follow_up(item_id);
+                    })
+                    .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+            ));
 
         rows_col = rows_col.child(item_row);
     }
@@ -3613,15 +3628,13 @@ fn build_live_question_card(
                                 } else {
                                     t.field_bg
                                 })
-                                .child(
-                                    text(format!("{}", opt_idx + 1))
-                                        .font(t.ty_small)
-                                        .color(if is_sel {
-                                            t.primary_fg
-                                        } else {
-                                            t.text_secondary
-                                        }),
-                                ),
+                                .child(text(format!("{}", opt_idx + 1)).font(t.ty_small).color(
+                                    if is_sel {
+                                        t.primary_fg
+                                    } else {
+                                        t.text_secondary
+                                    },
+                                )),
                         )
                         .child(body);
                     if !is_sel {
@@ -3658,15 +3671,13 @@ fn build_live_question_card(
                         .on_press(move |s: &mut DesktopState| {
                             s.toggle_question_option(&qid, &lbl, multi);
                         })
-                        .child(
-                            text(format!("{}.", opt_idx + 1))
-                                .font(t.ty_small)
-                                .color(if is_sel {
-                                    t.primary_fg.alpha(0.78)
-                                } else {
-                                    t.text_muted
-                                }),
-                        )
+                        .child(text(format!("{}.", opt_idx + 1)).font(t.ty_small).color(
+                            if is_sel {
+                                t.primary_fg.alpha(0.78)
+                            } else {
+                                t.text_muted
+                            },
+                        ))
                         .child(text(opt.label.clone()).font(t.ty_caption).color(if is_sel {
                             t.primary_fg
                         } else {
@@ -4406,7 +4417,11 @@ fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                 .on_press(|s: &mut DesktopState| {
                     s.open_usage_page();
                 })
-                .child(text("查看用量 →").font(t.ty_caption).color(t.text_secondary)),
+                .child(
+                    text("查看用量 →")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
         ))
         .child(instant_interactive(
             el().key("composer-quota-dismiss-btn")
@@ -4487,7 +4502,11 @@ fn build_draft_fallback_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                             .on_press(|s: &mut DesktopState| {
                                 s.open_usage_page();
                             })
-                            .child(text("查看用量 →").font(t.ty_caption).color(t.text_secondary)),
+                            .child(
+                                text("查看用量 →")
+                                    .font(t.ty_caption)
+                                    .color(t.text_secondary),
+                            ),
                     ))
                     .child(instant_interactive(
                         el().key("composer-fallback-dismiss-btn")
@@ -4804,7 +4823,11 @@ fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &
                     .child(icon(&icons::ARROW_UP, 11.0).color(t.text_primary))
                     .child(text(pill_label).font(t.ty_caption).color(t.text_primary)),
             );
-            row().gap(5.0).center_y().child(running_send_btn).child(stop_btn)
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(running_send_btn)
+                .child(stop_btn)
         } else {
             stop_btn
         }
@@ -4898,8 +4921,8 @@ fn build_context_ring_icon(
 
     let full_ring: Vec<[f32; 2]> = (0..segments)
         .map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2
-                + (i as f32 / segments as f32) * std::f32::consts::TAU;
+            let a =
+                -std::f32::consts::FRAC_PI_2 + (i as f32 / segments as f32) * std::f32::consts::TAU;
             [cx + r * a.cos(), cy + r * a.sin()]
         })
         .collect();
@@ -4953,12 +4976,7 @@ fn build_composer_context_indicator(
         _ => t.text_secondary,
     };
     let track_color = t.text_muted.alpha(if t.dark { 0.28 } else { 0.22 });
-    let ring = build_context_ring_icon(
-        used_pct.map(|p| p as f32),
-        accent_color,
-        track_color,
-        13.0,
-    );
+    let ring = build_context_ring_icon(used_pct.map(|p| p as f32), accent_color, track_color, 13.0);
 
     let chip_label = match used_pct {
         Some(p) if p > 0.0 && p < 1.0 => "<1%".to_owned(),
@@ -5027,7 +5045,12 @@ fn build_segmented_context_bar(
     colors: [Color; 4],
     height: f32,
 ) -> El {
-    let [cache_read_color, cache_write_color, fresh_color, track_color] = colors;
+    let [
+        cache_read_color,
+        cache_write_color,
+        fresh_color,
+        track_color,
+    ] = colors;
     let win = context_window.max(1) as f32;
     let total_frac = (usage.context_used_tokens as f32 / win).clamp(0.0, 1.0);
     let breakdown_sum = usage
@@ -5081,7 +5104,10 @@ fn build_segmented_context_bar(
             } else if idx == 0 {
                 shape = shape.rounded_rect([0.0, 0.0, (seg_w + r).min(eff_w), h], r, color);
                 if seg_w < eff_w {
-                    shape = shape.rect([seg_w.max(r), 0.0, r.min((eff_w - seg_w).max(0.0)), h], track_color);
+                    shape = shape.rect(
+                        [seg_w.max(r), 0.0, r.min((eff_w - seg_w).max(0.0)), h],
+                        track_color,
+                    );
                 }
             } else if idx + 1 == seg_count {
                 shape = shape.rounded_rect([x, 0.0, seg_w, h], r, color);
@@ -5133,16 +5159,11 @@ fn mount_composer_context_popover(
     });
 
     // Header row: 「上下文」 + 「已用 X%」 + 「1M 上限」 cap pill (OpenBot-aligned).
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(6.0)
-        .child(
-            text("当前上下文")
-                .font(t.ty_ui_medium)
-                .color(t.text_primary),
-        );
+    let mut header = row().w_full().min_w(0.0).center_y().gap(6.0).child(
+        text("当前上下文")
+            .font(t.ty_ui_medium)
+            .color(t.text_primary),
+    );
     if let Some(ref pct) = pct_str {
         header = header.child(
             el().px(5.5)
@@ -5159,15 +5180,11 @@ fn mount_composer_context_popover(
     header = header.child(el().grow(1.0).shrink().min_w(0.0));
     if let Some(win) = usage.context_window.filter(|&w| w > 0) {
         header = header.child(
-            el().px(5.0)
-                .py(1.5)
-                .radius(4.0)
-                .fill(t.field_bg)
-                .child(
-                    text(format!("{} 上限", format_context_window_cap(win)))
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
+            el().px(5.0).py(1.5).radius(4.0).fill(t.field_bg).child(
+                text(format!("{} 上限", format_context_window_cap(win)))
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            ),
         );
     }
 
@@ -5177,52 +5194,48 @@ fn mount_composer_context_popover(
             format_compact_tokens(usage.context_used_tokens),
             format_context_window_cap(win)
         ),
-        None => format!("{} tokens", format_compact_tokens(usage.context_used_tokens)),
+        None => format!(
+            "{} tokens",
+            format_compact_tokens(usage.context_used_tokens)
+        ),
     };
-    let mut hero_row = row()
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(8.0)
-        .child(
-            text(hero_left)
-                .font(t.ty_ui_semibold)
-                .color(t.text_primary)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
+    let mut hero_row = row().w_full().min_w(0.0).center_y().gap(8.0).child(
+        text(hero_left)
+            .font(t.ty_ui_semibold)
+            .color(t.text_primary)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
     if let Some(model) = usage
         .model_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        hero_row = hero_row.child(
-            text(model)
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .truncate(),
-        );
+        hero_row = hero_row.child(text(model).font(t.ty_small).color(t.text_muted).truncate());
     }
 
-    let mut summary_sec = col().w_full().min_w(0.0).gap(6.0).child(header).child(hero_row);
+    let mut summary_sec = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(header)
+        .child(hero_row);
     if let Some(win) = usage.context_window.filter(|&w| w > 0) {
-        summary_sec = summary_sec.child(
-            el().key("composer-context-segmented-bar")
-                .w_full()
-                .child(build_segmented_context_bar(
-                    usage,
-                    win,
-                    [
-                        cache_read_color,
-                        cache_write_color,
-                        fresh_bar_color,
-                        track_color,
-                    ],
-                    6.0,
-                )),
-        );
+        summary_sec = summary_sec.child(el().key("composer-context-segmented-bar").w_full().child(
+            build_segmented_context_bar(
+                usage,
+                win,
+                [
+                    cache_read_color,
+                    cache_write_color,
+                    fresh_bar_color,
+                    track_color,
+                ],
+                6.0,
+            ),
+        ));
         let remaining = win.saturating_sub(usage.context_used_tokens);
         summary_sec = summary_sec.child(
             row()
@@ -5238,11 +5251,7 @@ fn mount_composer_context_popover(
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(
-                    text("单次窗口占用")
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
+                .child(text("单次窗口占用").font(t.ty_small).color(t.text_muted)),
         );
     } else {
         summary_sec = summary_sec.child(
@@ -5382,7 +5391,12 @@ fn mount_composer_context_popover(
             t.text_primary,
         ))
         .child(kv_row(None, "累计消耗", total_display, t.text_primary))
-        .child(kv_row(None, "数据来源", source_label.to_owned(), t.text_muted));
+        .child(kv_row(
+            None,
+            "数据来源",
+            source_label.to_owned(),
+            t.text_muted,
+        ));
 
     let mut body = col()
         .key("composer-context-popover")

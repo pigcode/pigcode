@@ -82,7 +82,9 @@ pub struct ComputerUsePaneState {
     awaiting_permission_since: Option<Instant>,
     pub newly_granted_toast: Option<String>,
     last_perm_watch_poll: Option<Instant>,
+    settings_perm_watch_since: Option<Instant>,
     perm_poll_in_flight: Arc<AtomicBool>,
+    perm_worker_tx: Option<std::sync::mpsc::SyncSender<()>>,
     pub displays: Vec<DisplayInfo>,
     pub windows: Vec<WindowInfo>,
     pub selected_window_id: Option<String>,
@@ -91,6 +93,7 @@ pub struct ComputerUsePaneState {
     pub last_frame_size: Option<(u32, u32)>,
     pub last_capture_label: String,
     last_agent_preview_sig: Option<(PathBuf, std::time::SystemTime, u64)>,
+    last_agent_preview_check: Option<Instant>,
     preview_load_in_flight: Arc<AtomicBool>,
     audit_load_in_flight: Arc<AtomicBool>,
     pub last_redacted_regions: Option<usize>,
@@ -127,7 +130,9 @@ impl Default for ComputerUsePaneState {
             awaiting_permission_since: None,
             newly_granted_toast: None,
             last_perm_watch_poll: None,
+            settings_perm_watch_since: None,
             perm_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            perm_worker_tx: None,
             displays: Vec::new(),
             windows: Vec::new(),
             selected_window_id: None,
@@ -136,6 +141,7 @@ impl Default for ComputerUsePaneState {
             last_frame_size: None,
             last_capture_label: "尚未抓取桌面画面".to_owned(),
             last_agent_preview_sig: None,
+            last_agent_preview_check: None,
             preview_load_in_flight: Arc::new(AtomicBool::new(false)),
             audit_load_in_flight: Arc::new(AtomicBool::new(false)),
             last_redacted_regions: None,
@@ -171,7 +177,7 @@ impl ComputerUsePaneState {
     ) {
         let wake_for_ks = Arc::clone(&wake_cb);
         self.kill_switch
-            .register_on_trip(Arc::new(move |_reason| wake_for_ks()));
+            .register_on_change(Arc::new(move |_tripped| wake_for_ks()));
         self.wake_cb = Some(wake_cb);
         if let Some(wn) = window_number {
             self.own_window_number = Some(wn);
@@ -194,27 +200,34 @@ impl ComputerUsePaneState {
         self.rendered_thread_id.as_deref() == Some(thread_id) && self.frame_count > 0
     }
 
-    /// Schedules an off-UI-thread load & PNG decode of the latest Host-persisted redacted preview
-    /// for `thread_id`, uploading directly into `self.pixels` and waking the UI upon completion.
+    /// Schedules an off-UI-thread stat, load, and PNG decode of the latest Host-persisted redacted
+    /// preview for `thread_id`, uploading directly into `self.pixels` and waking the UI on change.
     pub fn load_agent_preview_png(
         &mut self,
         thread_id: &str,
         path: &std::path::Path,
         label: &str,
     ) -> bool {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
-        };
-        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        let sig = (path.to_path_buf(), modified, meta.len());
-        if self.last_agent_preview_sig.as_ref() == Some(&sig)
-            && self.rendered_thread_id.as_deref() == Some(thread_id)
+        let same_thread = self.rendered_thread_id.as_deref() == Some(thread_id);
+        let same_path = self
+            .last_agent_preview_sig
+            .as_ref()
+            .is_some_and(|(p, _, _)| p == path);
+        if same_thread
+            && same_path
+            && self
+                .last_agent_preview_check
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
         {
             return false;
         }
         if self.preview_load_in_flight.swap(true, Ordering::AcqRel) {
             return false;
         }
+        self.last_agent_preview_check = Some(Instant::now());
+        let prev_sig = same_thread
+            .then(|| self.last_agent_preview_sig.clone())
+            .flatten();
         let in_flight = Arc::clone(&self.preview_load_in_flight);
         let pixels = self.pixels.clone();
         let updates = Arc::clone(&self.updates);
@@ -226,6 +239,14 @@ impl ComputerUsePaneState {
             .name("pigcode-cu-preview".to_owned())
             .spawn(move || {
                 let _reset = AtomicFlagReset(in_flight);
+                let Ok(meta) = std::fs::metadata(&path_owned) else {
+                    return;
+                };
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                let sig = (path_owned.clone(), modified, meta.len());
+                if prev_sig.as_ref() == Some(&sig) {
+                    return;
+                }
                 let Ok(bytes) = std::fs::read(&path_owned) else {
                     return;
                 };
@@ -305,7 +326,7 @@ impl ComputerUsePaneState {
             let state = match kind {
                 OsPermissionKind::Accessibility => p.accessibility,
                 OsPermissionKind::ScreenCapture => p.screen_capture,
-                OsPermissionKind::InputMonitoring => p.input_injection,
+                OsPermissionKind::InputMonitoring => p.input_monitoring,
             };
             matches!(
                 state,
@@ -314,45 +335,65 @@ impl ComputerUsePaneState {
         })
     }
 
-    /// Lightweight background refresh of OS permission flags only (no window enumeration).
-    /// Coalesces overlapping requests so slow OS calls never pile up threads.
+    /// Lightweight background refresh of OS permission flags using ONE reusable worker thread
+    /// (avoiding spawning a fresh OS thread + Tokio runtime every 1.2s).
     pub fn refresh_permissions_only(&mut self) {
         if self.perm_poll_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         self.last_perm_watch_poll = Some(Instant::now());
-        let in_flight = Arc::clone(&self.perm_poll_in_flight);
-        let backend = Arc::clone(&self.backend);
-        let updates = Arc::clone(&self.updates);
-        let wake = self.wake_cb.clone();
-        let spawned = std::thread::Builder::new()
-            .name("pigcode-cu-perm-poll".to_owned())
-            .spawn(move || {
-                let _reset = AtomicFlagReset(in_flight);
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(async move {
-                    if let Ok(perms) = backend.check_permissions().await {
-                        push_update(
-                            &updates,
-                            CuWorkerUpdate::PermissionsOnly(perms),
-                            wake.as_ref(),
-                        );
+        if self.perm_worker_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let in_flight = Arc::clone(&self.perm_poll_in_flight);
+            let backend = Arc::clone(&self.backend);
+            let updates = Arc::clone(&self.updates);
+            let wake = self.wake_cb.clone();
+            let spawned = std::thread::Builder::new()
+                .name("pigcode-cu-perm-poll".to_owned())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        in_flight.store(false, Ordering::Release);
+                        return;
+                    };
+                    while rx.recv().is_ok() {
+                        let _reset = AtomicFlagReset(Arc::clone(&in_flight));
+                        rt.block_on(async {
+                            if let Ok(perms) = backend.check_permissions().await {
+                                push_update(
+                                    &updates,
+                                    CuWorkerUpdate::PermissionsOnly(perms),
+                                    wake.as_ref(),
+                                );
+                            }
+                        });
                     }
+                    in_flight.store(false, Ordering::Release);
                 });
-            });
-        if spawned.is_err() {
-            self.perm_poll_in_flight.store(false, Ordering::Release);
+            if spawned.is_ok() {
+                self.perm_worker_tx = Some(tx);
+            } else {
+                self.perm_poll_in_flight.store(false, Ordering::Release);
+                return;
+            }
+        }
+        if let Some(tx) = &self.perm_worker_tx {
+            match tx.try_send(()) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(())) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(())) => {
+                    self.perm_worker_tx = None;
+                    self.perm_poll_in_flight.store(false, Ordering::Release);
+                }
+            }
         }
     }
 
-    /// Gently polls OS TCC status every ~1.2s while the Computer Control settings page is open
-    /// (or while awaiting a specific grant, including `InputMonitoring`) with a 120s watchdog
-    /// timeout so background polling never runs indefinitely.
+    /// Gently polls OS TCC status every ~1.2s while the Desktop Control settings page is open
+    /// (or while awaiting a specific grant, including `InputMonitoring`) with a bounded 120s
+    /// watchdog timeout on both so background polling never runs indefinitely.
     pub fn poll_permissions_if_needed(&mut self, active_on_settings_page: bool) {
         if let Some(since) = self.awaiting_permission_since
             && since.elapsed() >= PERMISSION_WATCH_TIMEOUT
@@ -366,11 +407,16 @@ impl ComputerUsePaneState {
             self.awaiting_permission = None;
             self.awaiting_permission_since = None;
         }
-        let need_poll = if self.awaiting_permission.is_some() {
-            true
+        if active_on_settings_page && !self.has_core_permissions() {
+            self.settings_perm_watch_since
+                .get_or_insert_with(Instant::now);
         } else {
-            active_on_settings_page && !self.has_core_permissions()
-        };
+            self.settings_perm_watch_since = None;
+        }
+        let settings_watch_active = self
+            .settings_perm_watch_since
+            .is_some_and(|since| since.elapsed() < PERMISSION_WATCH_TIMEOUT);
+        let need_poll = self.awaiting_permission.is_some() || settings_watch_active;
         if !need_poll {
             return;
         }
@@ -472,7 +518,11 @@ impl ComputerUsePaneState {
             .spawn(move || {
                 let _reset = AtomicFlagReset(in_flight);
                 let lines = read_audit_tail_lines(&path, MAX_AUDIT_TAIL_BYTES, 24);
-                push_update(&updates, CuWorkerUpdate::AuditTailLoaded(lines), wake.as_ref());
+                push_update(
+                    &updates,
+                    CuWorkerUpdate::AuditTailLoaded(lines),
+                    wake.as_ref(),
+                );
             });
         if spawned.is_err() {
             self.audit_load_in_flight.store(false, Ordering::Release);
@@ -708,6 +758,7 @@ impl ComputerUsePaneState {
                     match frame {
                         Ok(frame) => {
                             self.frame_count = self.frame_count.saturating_add(1);
+                            self.rendered_thread_id = None;
                             self.last_frame_size = Some(frame.size);
                             self.last_capture_label = frame.target_label;
                             self.last_redacted_regions = frame.redacted_count;
@@ -778,7 +829,7 @@ impl ComputerUsePaneState {
         });
         let was_inp = self.permissions.as_ref().is_some_and(|p| {
             matches!(
-                p.input_injection,
+                p.input_monitoring,
                 PermissionState::Granted | PermissionState::NotApplicable
             )
         });
@@ -791,7 +842,7 @@ impl ComputerUsePaneState {
             PermissionState::Granted | PermissionState::NotApplicable
         );
         let now_inp = matches!(
-            permissions.input_injection,
+            permissions.input_monitoring,
             PermissionState::Granted | PermissionState::NotApplicable
         );
 

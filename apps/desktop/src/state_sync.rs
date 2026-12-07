@@ -149,6 +149,17 @@ impl DesktopState {
         if self.expire_toast_if_needed() {
             changed = true;
         }
+        let bg_toasts: Vec<String> = {
+            let mut guard = self
+                .pending_background_toasts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.drain(..).collect()
+        };
+        for msg in bg_toasts {
+            self.show_toast(msg);
+            changed = true;
+        }
         if self.sync_turn_nav_active_from_scroll() {
             changed = true;
         }
@@ -3148,7 +3159,7 @@ impl DesktopState {
                     return Some(None);
                 }
                 let target_host = self.active_thread_host_id();
-                if !self.is_builtin_mcp_enabled("builtin:computer-use") {
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:computer-use") {
                     self.toggle_mcp_server_on_host(target_host, "builtin:computer-use", true);
                     self.show_toast("已自动启用内置 Computer Use 能力（桌面接管）");
                 }
@@ -3170,7 +3181,7 @@ impl DesktopState {
                 }
                 self.open_workbench_browser(None);
                 let target_host = self.active_thread_host_id();
-                if !self.is_builtin_mcp_enabled("builtin:browser-use") {
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
                     self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
                     self.show_toast("已自动启用内置 Browser Use 能力（CEF 浏览器控制）");
                 }
@@ -3193,7 +3204,7 @@ impl DesktopState {
                     return Some(None);
                 }
                 let target_host = self.active_thread_host_id();
-                if !self.is_builtin_mcp_enabled("builtin:browser-use") {
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
                     self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
                     self.show_toast("已自动启用内置 Browser Use 能力（支持附着本机 Chrome 144+）");
                 }
@@ -5032,6 +5043,7 @@ impl DesktopState {
 
     /// Opens the full-window zoomable `rune_kit::Preview` image lightbox.
     pub fn open_image_lightbox(&mut self, title: String, image: Image) {
+        self.workbench.browser_pane.handle_focus_change(false);
         let natural_size = image
             .intrinsic_size()
             .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]))
@@ -6581,9 +6593,30 @@ impl DesktopState {
     }
 
     #[must_use]
+    pub fn is_configuring_remote_host(&self) -> bool {
+        self.live_mode
+            && self
+                .local_host_id
+                .as_ref()
+                .is_some_and(|local| *local != self.settings_target_host_id())
+    }
+
+    #[must_use]
     pub fn is_builtin_mcp_enabled(&self, id: &str) -> bool {
         self.settings
             .mcp_servers
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.enabled)
+    }
+
+    #[must_use]
+    pub fn is_builtin_mcp_enabled_on_host(&self, host_id: &HostId, id: &str) -> bool {
+        if *host_id == self.settings_target_host_id() {
+            return self.is_builtin_mcp_enabled(id);
+        }
+        self.composer
+            .available_mcps
             .iter()
             .find(|s| s.id == id)
             .is_some_and(|s| s.enabled)
@@ -6671,18 +6704,17 @@ impl DesktopState {
 
         let preview = self.active_thread_automation_preview()?;
         let wb_showing_same = self.workbench.open
-            && self.workbench.active_tab().is_some_and(|tab| match preview.kind {
-                AutomationPreviewKind::Browser => {
-                    tab.kind == WorkbenchTabKind::Browser
-                        && self.workbench.browser_pane.tab_id == preview.tab_id
-                }
-                AutomationPreviewKind::ComputerUse => tab.kind == WorkbenchTabKind::ComputerUse,
-            });
-        if wb_showing_same {
-            None
-        } else {
-            Some(preview)
-        }
+            && self
+                .workbench
+                .active_tab()
+                .is_some_and(|tab| match preview.kind {
+                    AutomationPreviewKind::Browser => {
+                        tab.kind == WorkbenchTabKind::Browser
+                            && self.workbench.browser_pane.tab_id == preview.tab_id
+                    }
+                    AutomationPreviewKind::ComputerUse => tab.kind == WorkbenchTabKind::ComputerUse,
+                });
+        if wb_showing_same { None } else { Some(preview) }
     }
 
     /// Computes the clamped `[x, y, width, height]` of the floating draggable PiP preview window
@@ -6701,8 +6733,9 @@ impl DesktopState {
         };
         let h = if preview.minimized { 34.0 } else { 242.0 };
         let margin = 16.0_f32;
+        let dock_reserve = self.composer_dock_height.max(0.0);
         let max_x = (col_w - w - 12.0).max(12.0);
-        let max_y = (col_h - h - 12.0).max(12.0);
+        let max_y = (col_h - dock_reserve - h - 12.0).max(12.0);
         let (raw_x, raw_y) = match preview.pos {
             Some([px, py]) => (px, py),
             None => (col_w - w - margin, margin),
@@ -6711,16 +6744,17 @@ impl DesktopState {
     }
 
     /// Updates the floating preview position during a drag gesture, clamping strictly inside
-    /// `thread-conversation-col`.
+    /// `thread-conversation-col` and above the bottom composer dock.
     pub fn drag_automation_preview(&mut self, dx: f32, dy: f32, phase: rune::Phase) {
         let Some(preview_snapshot) = self.active_automation_preview.clone() else {
             return;
         };
         let rect = self.floating_automation_preview_rect(&preview_snapshot);
-        let col_w = self.conversation_col_size[0].max(320.0);
+        let col_w = self.conversation_col_size[0].max(220.0);
         let col_h = self.conversation_col_size[1].max(260.0);
+        let dock_reserve = self.composer_dock_height.max(0.0);
         let max_x = (col_w - rect[2] - 12.0).max(12.0);
-        let max_y = (col_h - rect[3] - 12.0).max(12.0);
+        let max_y = (col_h - dock_reserve - rect[3] - 12.0).max(12.0);
 
         let Some(preview) = self.active_automation_preview.as_mut() else {
             return;
@@ -6768,19 +6802,18 @@ impl DesktopState {
         }
     }
 
-    /// Host-scoped entry point: ignores automation preview events emitted by remote Hosts so
-    /// remote Agent runs never hijack the local CEF Sidecar or local Computer Use preview pane.
+    /// Host-scoped entry point: ignores automation preview events emitted by remote Hosts (or
+    /// before `local_host_id` is established in live mode) so remote Agent runs never hijack the
+    /// local CEF Sidecar or local Computer Use preview pane.
     pub fn observe_automation_thread_event_for_host(
         &mut self,
         host_id: &HostId,
         ev: &pigcode_protocol::ThreadEvent,
     ) {
-        if self
-            .local_host_id
-            .as_ref()
-            .is_some_and(|local_id| local_id != host_id)
-        {
-            return;
+        match self.local_host_id.as_ref() {
+            Some(local_id) if local_id != host_id => return,
+            None if self.live_mode => return,
+            _ => {}
         }
         self.observe_automation_thread_event(ev);
     }
@@ -6955,7 +6988,7 @@ impl DesktopState {
                             run_id,
                             kind: AutomationPreviewKind::ComputerUse,
                             tab_id: format!("cu-{}", ev.thread_id.0),
-                            title: "电脑控制 · 实时画面".to_owned(),
+                            title: "桌面控制 · 实时画面".to_owned(),
                             subtitle: target_hint,
                             action_label,
                             active: true,
@@ -7080,18 +7113,13 @@ impl DesktopState {
                 }
                 let mut changed = false;
                 let bp_title = self.workbench.browser_pane.title.trim();
-                if !bp_title.is_empty()
-                    && bp_title != "内置浏览器"
-                    && preview.title != bp_title
+                if !bp_title.is_empty() && bp_title != "内置浏览器" && preview.title != bp_title
                 {
                     preview.title = bp_title.to_owned();
                     changed = true;
                 }
                 let bp_url = self.workbench.browser_pane.url.trim();
-                if !bp_url.is_empty()
-                    && bp_url != "about:blank"
-                    && preview.subtitle != bp_url
-                {
+                if !bp_url.is_empty() && bp_url != "about:blank" && preview.subtitle != bp_url {
                     preview.subtitle = bp_url.to_owned();
                     changed = true;
                 }
@@ -7118,9 +7146,9 @@ impl DesktopState {
     /// and refreshes cached runtime probes (never polled synchronously during `view()`).
     pub fn load_computer_use_settings_from_disk(&mut self) {
         let cef_probe = pigcode_browser_engine::probe_cef_runtime();
-        self.settings.cef_runtime_ready =
-            pigcode_browser_engine::discover_cef_sidecar_executable().is_some()
-                && cef_probe.cef_feature_compiled;
+        self.settings.cef_runtime_ready = pigcode_browser_engine::discover_cef_sidecar_executable()
+            .is_some()
+            && cef_probe.cef_feature_compiled;
         self.settings.local_chrome_devtools_ready =
             pigcode_host::computer_use::has_local_chrome_devtools_port();
 
@@ -7171,33 +7199,42 @@ impl DesktopState {
         }
     }
 
-    /// Persists `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` atomically,
-    /// returning an error on validation or disk failure so callers never show a false success toast.
-    pub fn save_computer_use_settings_to_disk(&mut self) -> Result<(), String> {
+    /// Persists `<profileDir>/computer-use.json` atomically without touching browser settings,
+    /// rolling back in-memory hotkey mutations if writing fails.
+    pub fn save_computer_use_config_to_disk(&mut self) -> Result<(), String> {
         use std::io::Write as _;
 
         let hotkey = self.settings.cu_hotkey_edit.text.trim().to_owned();
+        let prev_hotkey = self.settings.cu_config.kill_switch_hotkey.clone();
         if !hotkey.is_empty() {
             validate_kill_switch_hotkey(&hotkey)?;
             self.settings.cu_config.kill_switch_hotkey = hotkey.clone();
+        }
+        let dir = self.resolve_cu_profile_dir();
+        let write_res: Result<(), String> = (|| {
+            std::fs::create_dir_all(&dir).map_err(|err| format!("创建配置目录失败：{err}"))?;
+            let json = serde_json::to_vec_pretty(&self.settings.cu_config)
+                .map_err(|err| format!("序列化桌面接管策略失败：{err}"))?;
+            let mut cu_tmp = tempfile::NamedTempFile::new_in(&dir)
+                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+            cu_tmp
+                .write_all(&json)
+                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+            cu_tmp
+                .persist(dir.join("computer-use.json"))
+                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            self.settings.cu_config.kill_switch_hotkey = prev_hotkey;
+            return Err(err);
+        }
+        if !hotkey.is_empty() {
             self.workbench
                 .computer_use_pane
                 .kill_switch
                 .set_hotkey(&hotkey);
         }
-        let dir = self.resolve_cu_profile_dir();
-        std::fs::create_dir_all(&dir).map_err(|err| format!("创建配置目录失败：{err}"))?;
-        let json = serde_json::to_vec_pretty(&self.settings.cu_config)
-            .map_err(|err| format!("序列化桌面接管策略失败：{err}"))?;
-        let mut cu_tmp = tempfile::NamedTempFile::new_in(&dir)
-            .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
-        cu_tmp
-            .write_all(&json)
-            .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
-        cu_tmp
-            .persist(dir.join("computer-use.json"))
-            .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
-        self.save_browser_settings_to_disk()?;
         Ok(())
     }
 
@@ -7215,7 +7252,7 @@ impl DesktopState {
             return Err("请选择宿主上 Chrome 可执行文件的绝对路径".into());
         }
         let homepage_raw = self.settings.browser_homepage_edit.text.trim().to_owned();
-        self.workbench.browser_pane.default_homepage = if homepage_raw.is_empty() {
+        let next_homepage = if homepage_raw.is_empty() {
             "https://www.baidu.com".to_owned()
         } else {
             crate::ui::workbench::normalize_browser_url(&homepage_raw)
@@ -7234,6 +7271,7 @@ impl DesktopState {
         file.write_all(&bytes).map_err(|e| e.to_string())?;
         file.persist(dir.join("browser-settings.json"))
             .map_err(|e| format!("保存浏览器连接设置失败：{e}"))?;
+        self.workbench.browser_pane.default_homepage = next_homepage;
         Ok(())
     }
 
@@ -7246,7 +7284,8 @@ impl DesktopState {
             .profile_dir
     }
 
-    /// Adds an app identifier to the OS-specific allowlist or denylist (`Allow` / `Deny`).
+    /// Adds an app identifier to the OS-specific allowlist or denylist (`Allow` / `Deny`),
+    /// rolling back in-memory state if persisting to disk fails.
     pub fn add_computer_use_app_rule(&mut self, decision: pigcode_computer_use::AllowDeny) {
         let raw = self.settings.cu_allow_app_edit.text.trim().to_owned();
         if raw.is_empty() {
@@ -7258,35 +7297,61 @@ impl DesktopState {
             self.show_toast(reason);
             return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.settings
-                .cu_config
-                .macos
-                .bundle_ids
-                .insert(raw.clone(), decision);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.settings
-                .cu_config
-                .windows
-                .aumids
-                .insert(raw.clone(), decision);
-        }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-        {
-            self.settings
-                .cu_config
-                .linux
-                .desktop_ids
-                .insert(raw.clone(), decision);
-        }
-        self.settings.cu_allow_app_edit.clear();
-        if let Err(err) = self.save_computer_use_settings_to_disk() {
+        let prev_entry = {
+            #[cfg(target_os = "macos")]
+            {
+                self.settings
+                    .cu_config
+                    .macos
+                    .bundle_ids
+                    .insert(raw.clone(), decision)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                self.settings
+                    .cu_config
+                    .windows
+                    .aumids
+                    .insert(raw.clone(), decision)
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                self.settings
+                    .cu_config
+                    .linux
+                    .desktop_ids
+                    .insert(raw.clone(), decision)
+            }
+        };
+        if let Err(err) = self.save_computer_use_config_to_disk() {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(prev) = prev_entry {
+                    self.settings.cu_config.macos.bundle_ids.insert(raw, prev);
+                } else {
+                    self.settings.cu_config.macos.bundle_ids.remove(&raw);
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(prev) = prev_entry {
+                    self.settings.cu_config.windows.aumids.insert(raw, prev);
+                } else {
+                    self.settings.cu_config.windows.aumids.remove(&raw);
+                }
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                if let Some(prev) = prev_entry {
+                    self.settings.cu_config.linux.desktop_ids.insert(raw, prev);
+                } else {
+                    self.settings.cu_config.linux.desktop_ids.remove(&raw);
+                }
+            }
             self.show_toast(err);
             return;
         }
+        self.settings.cu_allow_app_edit.clear();
         match decision {
             pigcode_computer_use::AllowDeny::Allow => {
                 self.show_toast(format!("已加入始终允许列表：{raw}"));
@@ -7297,21 +7362,50 @@ impl DesktopState {
         }
     }
 
-    /// Removes an app identifier from the current OS's allowlist/denylist map.
+    /// Removes an app identifier from the current OS's allowlist/denylist map, rolling back on
+    /// disk write failure.
     pub fn remove_computer_use_app_rule(&mut self, key: &str) {
-        #[cfg(target_os = "macos")]
-        {
-            self.settings.cu_config.macos.bundle_ids.remove(key);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.settings.cu_config.windows.aumids.remove(key);
-        }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-        {
-            self.settings.cu_config.linux.desktop_ids.remove(key);
-        }
-        if let Err(err) = self.save_computer_use_settings_to_disk() {
+        let prev_entry = {
+            #[cfg(target_os = "macos")]
+            {
+                self.settings.cu_config.macos.bundle_ids.remove(key)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                self.settings.cu_config.windows.aumids.remove(key)
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                self.settings.cu_config.linux.desktop_ids.remove(key)
+            }
+        };
+        if let Err(err) = self.save_computer_use_config_to_disk() {
+            if let Some(prev) = prev_entry {
+                #[cfg(target_os = "macos")]
+                {
+                    self.settings
+                        .cu_config
+                        .macos
+                        .bundle_ids
+                        .insert(key.to_owned(), prev);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    self.settings
+                        .cu_config
+                        .windows
+                        .aumids
+                        .insert(key.to_owned(), prev);
+                }
+                #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+                {
+                    self.settings
+                        .cu_config
+                        .linux
+                        .desktop_ids
+                        .insert(key.to_owned(), prev);
+                }
+            }
             self.show_toast(err);
             return;
         }
@@ -7323,7 +7417,12 @@ impl DesktopState {
         &mut self,
         decision: pigcode_browser_engine::SitePermissionDecision,
     ) {
-        let origin = self.settings.browser_perm_origin_edit.text.trim().to_owned();
+        let origin = self
+            .settings
+            .browser_perm_origin_edit
+            .text
+            .trim()
+            .to_owned();
         if origin.is_empty() {
             self.show_toast("请先输入站点域名（如 https://example.com）");
             return;
@@ -7359,16 +7458,15 @@ impl DesktopState {
         origin: &str,
         kind: pigcode_browser_engine::SitePermissionKind,
     ) {
-        if self
-            .settings
-            .browser_site_permissions
-            .remove(origin, kind)
-        {
+        if self.settings.browser_site_permissions.remove(origin, kind) {
             let dir = self.resolve_cu_profile_dir();
             if let Err(err) = self.settings.browser_site_permissions.save(&dir) {
                 self.show_toast(err);
             } else {
-                self.show_toast(format!("已移除站点权限：{origin} · {}", kind.display_label()));
+                self.show_toast(format!(
+                    "已移除站点权限：{origin} · {}",
+                    kind.display_label()
+                ));
             }
         }
     }
@@ -7426,8 +7524,14 @@ impl DesktopState {
         }
         #[cfg(target_os = "windows")]
         if let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
-            candidates.push(("Chrome", local.join(r"Google\Chrome\User Data\Default\Bookmarks")));
-            candidates.push(("Edge", local.join(r"Microsoft\Edge\User Data\Default\Bookmarks")));
+            candidates.push((
+                "Chrome",
+                local.join(r"Google\Chrome\User Data\Default\Bookmarks"),
+            ));
+            candidates.push((
+                "Edge",
+                local.join(r"Microsoft\Edge\User Data\Default\Bookmarks"),
+            ));
             candidates.push((
                 "Brave",
                 local.join(r"BraveSoftware\Brave-Browser\User Data\Default\Bookmarks"),
@@ -7439,7 +7543,10 @@ impl DesktopState {
             candidates.push(("Chrome", cfg.join("google-chrome/Default/Bookmarks")));
             candidates.push(("Chromium", cfg.join("chromium/Default/Bookmarks")));
             candidates.push(("Edge", cfg.join("microsoft-edge/Default/Bookmarks")));
-            candidates.push(("Brave", cfg.join("BraveSoftware/Brave-Browser/Default/Bookmarks")));
+            candidates.push((
+                "Brave",
+                cfg.join("BraveSoftware/Brave-Browser/Default/Bookmarks"),
+            ));
         }
 
         let mut seen = std::collections::HashSet::new();
@@ -7514,55 +7621,78 @@ impl DesktopState {
     }
 
     /// Gracefully disconnects the built-in CEF browser and wipes all cached profile data (Cookies,
-    /// site storage, history, caches, and silent downloads), waiting briefly for CEF file locks
-    /// to release and surfacing any remaining deletion error.
+    /// site storage, history, caches, and silent downloads) asynchronously off the UI thread so
+    /// waiting for CEF file locks never freezes the UI frame loop.
     pub fn clear_all_builtin_browser_data(&mut self) {
         self.workbench.browser_pane.disconnect_sidecar();
         let profile_dir = self.resolve_cu_profile_dir();
-        let socket_path = pigcode_browser_engine::default_sidecar_socket_path(&profile_dir);
-        for _ in 0..10 {
-            if !socket_path.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        let cache_root = profile_dir.join("browser-cache");
-        let downloads_root = profile_dir.join("run").join("browser-frames").join("downloads");
-        let mut cleared_any = false;
-        let mut errors: Vec<String> = Vec::new();
-        for (label, target) in [("浏览器缓存与站点数据", cache_root), ("下载目录", downloads_root)] {
-            if !target.exists() {
-                continue;
-            }
-            let mut last_err = None;
-            for attempt in 0..5 {
-                match std::fs::remove_dir_all(&target) {
-                    Ok(()) => {
-                        cleared_any = true;
-                        last_err = None;
+        let toasts = Arc::clone(&self.pending_background_toasts);
+        let wake = self.wake_cb.clone();
+        self.show_toast("正在后台清除内置浏览器数据…");
+        let spawned = std::thread::Builder::new()
+            .name("pigcode-browser-wipe".to_owned())
+            .spawn(move || {
+                let socket_path = pigcode_browser_engine::default_sidecar_socket_path(&profile_dir);
+                for _ in 0..10 {
+                    if !socket_path.exists() {
                         break;
                     }
-                    Err(err) => {
-                        last_err = Some(err);
-                        if attempt < 4 {
-                            std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                let cache_root = profile_dir.join("browser-cache");
+                let downloads_root = profile_dir
+                    .join("run")
+                    .join("browser-frames")
+                    .join("downloads");
+                let mut cleared_any = false;
+                let mut errors: Vec<String> = Vec::new();
+                for (label, target) in [
+                    ("浏览器缓存与站点数据", cache_root),
+                    ("下载目录", downloads_root),
+                ] {
+                    if !target.exists() {
+                        continue;
+                    }
+                    let mut last_err = None;
+                    for attempt in 0..5 {
+                        match std::fs::remove_dir_all(&target) {
+                            Ok(()) => {
+                                cleared_any = true;
+                                last_err = None;
+                                break;
+                            }
+                            Err(err) => {
+                                last_err = Some(err);
+                                if attempt < 4 {
+                                    std::thread::sleep(Duration::from_millis(80));
+                                }
+                            }
                         }
                     }
+                    if let Some(err) = last_err {
+                        errors.push(format!("{label}（{err}）"));
+                    }
                 }
-            }
-            if let Some(err) = last_err {
-                errors.push(format!("{label}（{err}）"));
-            }
-        }
-        if !errors.is_empty() {
-            self.show_toast(format!(
-                "部分浏览器数据未能清除，请关闭占用进程后重试：{}",
-                errors.join("；")
-            ));
-        } else if cleared_any {
-            self.show_toast("已清除全部内置浏览器数据（Cookie、站点数据与缓存）");
-        } else {
-            self.show_toast("内置浏览器暂无本地数据可清除");
+                let msg = if !errors.is_empty() {
+                    format!(
+                        "部分浏览器数据未能清除，请关闭占用进程后重试：{}",
+                        errors.join("；")
+                    )
+                } else if cleared_any {
+                    "已清除全部内置浏览器数据（Cookie、站点数据与缓存）".to_owned()
+                } else {
+                    "内置浏览器暂无本地数据可清除".to_owned()
+                };
+                toasts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_back(msg);
+                if let Some(cb) = wake {
+                    cb();
+                }
+            });
+        if let Err(err) = spawned {
+            self.show_toast(format!("启动后台清理线程失败：{err}"));
         }
     }
 
@@ -9042,6 +9172,7 @@ impl DesktopState {
     /// Navigates to the dedicated full-width「用量」page and refreshes telemetry + limits.
     pub fn open_usage_page(&mut self) {
         self.nav = PrimaryNav::Usage;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.rail_hovered = None;
         self.usage.ring_menu_open = false;
         self.usage.open_dropdown = None;
@@ -13660,7 +13791,9 @@ const fn default_true_bool() -> bool {
     true
 }
 
-fn classify_automation_tool(tool_name: &str) -> Option<(crate::state::AutomationPreviewKind, &str)> {
+fn classify_automation_tool(
+    tool_name: &str,
+) -> Option<(crate::state::AutomationPreviewKind, &str)> {
     use crate::state::AutomationPreviewKind;
 
     let trimmed = tool_name.trim();
@@ -13749,7 +13882,7 @@ fn computer_tool_action_label(bare: &str) -> &'static str {
         "computer_open_app" | "computer_focus_app" => "正在切换目标应用",
         "computer_run" => "正在执行桌面操作",
         "computer_windows" | "computer_displays" => "正在扫描桌面窗口",
-        _ => "正在执行电脑控制",
+        _ => "正在执行桌面控制",
     }
 }
 
@@ -13762,22 +13895,63 @@ pub(crate) fn validate_kill_switch_hotkey(hotkey: &str) -> Result<(), String> {
     if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
         return Err("急停快捷键格式无效，需包含修饰键与主键（如 Ctrl+Shift+Esc）".to_owned());
     }
-    let mut mod_count = 0usize;
+    let mut seen_mods: HashSet<&'static str> = HashSet::new();
     let mut key_count = 0usize;
     for part in parts {
         let lower = part.to_ascii_lowercase();
-        if matches!(
+        let canonical_mod = match lower.as_str() {
+            "ctrl" | "control" => Some("ctrl"),
+            "cmd" | "command" | "meta" | "super" => Some("meta"),
+            "alt" | "option" => Some("alt"),
+            "shift" => Some("shift"),
+            _ => None,
+        };
+        if let Some(m) = canonical_mod {
+            if !seen_mods.insert(m) {
+                return Err(format!("急停快捷键包含重复修饰键：{part}"));
+            }
+            continue;
+        }
+        let supported_key = matches!(
             lower.as_str(),
-            "ctrl" | "control" | "cmd" | "command" | "meta" | "super" | "alt" | "option" | "shift"
-        ) {
-            mod_count += 1;
-        } else if part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            "esc"
+                | "escape"
+                | "space"
+                | "tab"
+                | "enter"
+                | "return"
+                | "backspace"
+                | "delete"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "pause"
+                | "break"
+                | "f1"
+                | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        ) || (part.len() == 1 && part.as_bytes()[0].is_ascii_alphanumeric());
+        if supported_key {
             key_count += 1;
         } else {
             return Err(format!("急停快捷键包含不支持的按键：{part}"));
         }
     }
-    if mod_count == 0 || key_count != 1 {
+    if seen_mods.is_empty() || key_count != 1 {
         return Err("急停快捷键须由至少一个修饰键加一个主键组成（如 Ctrl+Shift+Esc）".to_owned());
     }
     Ok(())

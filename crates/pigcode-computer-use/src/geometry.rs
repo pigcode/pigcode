@@ -170,13 +170,13 @@ impl CaptureTransform {
         let clamped_y = safe_y.clamp(0.0, vlm_h);
         let max_local_x = self.logical_width.saturating_sub(1);
         let max_local_y = self.logical_height.saturating_sub(1);
-        let local_x = ((clamped_x * f64::from(self.logical_width) / vlm_w).round() as u32)
-            .min(max_local_x);
-        let local_y = ((clamped_y * f64::from(self.logical_height) / vlm_h).round() as u32)
-            .min(max_local_y);
+        let local_x =
+            ((clamped_x * f64::from(self.logical_width) / vlm_w).round() as u32).min(max_local_x);
+        let local_y =
+            ((clamped_y * f64::from(self.logical_height) / vlm_h).round() as u32).min(max_local_y);
         [
-            self.origin_x.saturating_add(local_x as i32),
-            self.origin_y.saturating_add(local_y as i32),
+            self.origin_x.saturating_add_unsigned(local_x),
+            self.origin_y.saturating_add_unsigned(local_y),
         ]
     }
 
@@ -187,13 +187,13 @@ impl CaptureTransform {
         let clamped_v = f64::from(v.min(999));
         let max_local_x = self.logical_width.saturating_sub(1);
         let max_local_y = self.logical_height.saturating_sub(1);
-        let local_x = ((clamped_u * f64::from(self.logical_width) / 1000.0).round() as u32)
-            .min(max_local_x);
-        let local_y = ((clamped_v * f64::from(self.logical_height) / 1000.0).round() as u32)
-            .min(max_local_y);
+        let local_x =
+            ((clamped_u * f64::from(self.logical_width) / 1000.0).round() as u32).min(max_local_x);
+        let local_y =
+            ((clamped_v * f64::from(self.logical_height) / 1000.0).round() as u32).min(max_local_y);
         [
-            self.origin_x.saturating_add(local_x as i32),
-            self.origin_y.saturating_add(local_y as i32),
+            self.origin_x.saturating_add_unsigned(local_x),
+            self.origin_y.saturating_add_unsigned(local_y),
         ]
     }
 
@@ -229,19 +229,22 @@ impl CaptureTransform {
 }
 
 /// Computes exact target dimensions scaled proportionally so `max(w, h) <= max_long_edge`
-/// AND (when `max_long_edge >= 1568`) `ceil(w / 28) * ceil(h / 28) <= 1568` Vision tiles,
-/// matching `cc-haha` / Anthropic vision scaling so API servers never rescale behind our back.
+/// AND `ceil(w / 28) * ceil(h / 28) <= 1568` Vision tiles, matching `cc-haha` / Anthropic vision
+/// scaling so API servers never rescale behind our back.
 #[must_use]
 pub fn fit_dimensions_within(width: u32, height: u32, max_long_edge: u32) -> (u32, u32) {
     const VISION_TILE_PX: u32 = 28;
-    const MAX_VISION_TILES: u32 = 1568;
+    const MAX_VISION_TILES: u64 = 1568;
 
     let w = width.max(1);
     let h = height.max(1);
     let cap = max_long_edge.max(1);
     let long_edge = w.max(h);
-    let fits_tiles =
-        |cw: u32, ch: u32| cw.div_ceil(VISION_TILE_PX) * ch.div_ceil(VISION_TILE_PX) <= MAX_VISION_TILES;
+    let fits_tiles = |cw: u32, ch: u32| {
+        u64::from(cw.div_ceil(VISION_TILE_PX))
+            .saturating_mul(u64::from(ch.div_ceil(VISION_TILE_PX)))
+            <= MAX_VISION_TILES
+    };
 
     if long_edge <= cap && fits_tiles(w, h) {
         return (w, h);
@@ -252,7 +255,7 @@ pub fn fit_dimensions_within(width: u32, height: u32, max_long_edge: u32) -> (u3
     } else {
         1.0
     };
-    let max_area = f64::from(MAX_VISION_TILES) * f64::from(VISION_TILE_PX * VISION_TILE_PX);
+    let max_area = (MAX_VISION_TILES as f64) * f64::from(VISION_TILE_PX * VISION_TILE_PX);
     let tile_ratio = (max_area / (f64::from(w) * f64::from(h))).sqrt();
     let mut scale = edge_ratio.min(tile_ratio).min(1.0);
     loop {

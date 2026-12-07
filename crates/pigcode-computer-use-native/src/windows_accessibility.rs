@@ -50,22 +50,32 @@ struct ElementIdentity {
     password: bool,
 }
 
-struct Apartment;
+struct Apartment {
+    needs_uninit: bool,
+}
 
 impl Apartment {
     fn enter() -> Result<Self, BackendError> {
+        const RPC_E_CHANGED_MODE: windows::core::HRESULT =
+            windows::core::HRESULT(0x8001_0106u32 as i32);
         // SAFETY: this is called on a blocking worker; the guard balances COM on that thread.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(uia_error)?;
-        Ok(Self)
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            return Ok(Self {
+                needs_uninit: false,
+            });
+        }
+        hr.ok().map_err(uia_error)?;
+        Ok(Self { needs_uninit: true })
     }
 }
 
 impl Drop for Apartment {
     fn drop(&mut self) {
-        // SAFETY: apartment initialization succeeded on this thread.
-        unsafe { CoUninitialize() };
+        if self.needs_uninit {
+            // SAFETY: apartment initialization succeeded on this thread.
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -206,8 +216,7 @@ impl Snapshot<'_> {
         );
         let supports_press = press_pattern(element).is_some();
         let supports_set_value = value_source.as_ref().is_some_and(is_writable)
-            && (!is_native_winforms_control(element, "EDIT")
-                || legacy_pattern(element).is_some());
+            && (!is_native_winforms_control(element, "EDIT") || legacy_pattern(element).is_some());
         let mut actions = Vec::new();
         if supports_press {
             actions.push("Invoke".to_owned());
@@ -261,6 +270,34 @@ impl Snapshot<'_> {
             child = unsafe { walker.GetNextSiblingElement(&node) };
         }
     }
+}
+
+pub(super) fn focused_is_password(window: &WindowInfo) -> bool {
+    let Ok(_apartment) = Apartment::enter() else {
+        return false;
+    };
+    // SAFETY: queries the currently focused UIA element inside a live COM apartment with bounded timeouts.
+    let Ok(automation): Result<IUIAutomation, _> =
+        (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return false;
+    };
+    if let Ok(automation2) = automation.cast::<IUIAutomation2>() {
+        unsafe {
+            drop(automation2.SetConnectionTimeout(500));
+            drop(automation2.SetTransactionTimeout(500));
+        }
+    }
+    let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
+        return false;
+    };
+    let Ok(pid) = (unsafe { focused.CurrentProcessId() }) else {
+        return false;
+    };
+    if pid as u32 != window.pid {
+        return false;
+    }
+    unsafe { focused.CurrentIsPassword() }.is_ok_and(|v| v.as_bool())
 }
 
 pub(super) fn snapshot(
@@ -589,9 +626,12 @@ pub(super) fn execute(
         ComputerAction::AxPerformAction { ax_action, .. } => {
             let normalized = ax_action.trim().to_ascii_lowercase();
             match normalized.as_str() {
-                "invoke" | "axpress" | "press" | "click" | "default" => {
-                    execute(reference, &ComputerAction::AxPress { element_id: String::new() })
-                }
+                "invoke" | "axpress" | "press" | "click" | "default" => execute(
+                    reference,
+                    &ComputerAction::AxPress {
+                        element_id: String::new(),
+                    },
+                ),
                 "expand" => set_state(&element, true, true, native_tree),
                 "collapse" => set_state(&element, true, false, native_tree),
                 "toggle" => {

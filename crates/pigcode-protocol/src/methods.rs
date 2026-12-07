@@ -11,12 +11,12 @@ use crate::domain::{
     AgentFallbackNotice, AgentInstanceOption, AgentInstanceUsageSnapshot, AgentModelSelection,
     AgentVersionInfo, ApprovalDecision, AttachmentId, CapabilityChangeKind, CheckpointId,
     CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary,
-    HostId, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
-    McpServerScope, McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary,
-    QuestionAnswer, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
-    SkillRef, SkillScope, SkillSummary, ThreadContextUsage, ThreadEvent, ThreadId, ThreadSummary,
-    UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown,
-    UsageRange, UsageTimeBucket, WorktreeId, WorktreeSummary,
+    HostId, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary, QuestionAnswer,
+    RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope,
+    SkillSummary, ThreadContextUsage, ThreadEvent, ThreadId, ThreadSummary, UsageInstanceBreakdown,
+    UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange,
+    UsageTimeBucket, WorktreeId, WorktreeSummary,
 };
 use crate::pairing::HandshakeStage;
 use crate::relay::RelayApnsEnvironment;

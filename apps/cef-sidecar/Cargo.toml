@@ -30,4 +30,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 objc2-foundation = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-tokio = { version = "1", features = ["rt", "net", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }

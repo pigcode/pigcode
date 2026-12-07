@@ -95,32 +95,67 @@ impl BrowserRunner {
         &self,
         node: i64,
         doc: &DocumentVersion,
+        frame_id: Option<&str>,
         function: &str,
         args: Value,
         input: bool,
     ) -> Result<Option<Value>, String> {
+        let target_frame = frame_id
+            .filter(|f| !f.is_empty())
+            .unwrap_or(doc.frame_id.as_str());
+        let world = self
+            .cdp
+            .call(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": target_frame, "worldName": "pigcode-interactions" }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let ctx_id = world["executionContextId"]
+            .as_i64()
+            .ok_or("缺少交互脚本隔离执行上下文")?;
         let resolved = self
             .cdp
             .call(
                 "DOM.resolveNode",
-                json!({"backendNodeId":node,"objectGroup":"pigcode-interactions"}),
+                json!({
+                    "backendNodeId": node,
+                    "executionContextId": ctx_id,
+                    "objectGroup": "pigcode-interactions",
+                }),
             )
             .await
             .map_err(|e| e.to_string())?;
         let object = resolved["object"]["objectId"]
             .as_str()
             .ok_or("目标节点已失效，请重新观察")?;
-        let result=async {
+        let result = async {
             self.require_document(doc).await?;
-            let params=json!({"objectId":object,"functionDeclaration":function,"arguments":args,"returnByValue":true});
-            let reply=if input {self.cdp.input("Runtime.callFunctionOn",params).await?}
-                else {Some(self.cdp.call("Runtime.callFunctionOn",params).await.map_err(|e|e.to_string())?)};
+            let params = json!({
+                "objectId": object,
+                "functionDeclaration": function,
+                "arguments": args,
+                "returnByValue": true,
+            });
+            let reply = if input {
+                self.cdp.input("Runtime.callFunctionOn", params).await?
+            } else {
+                Some(
+                    self.cdp
+                        .call("Runtime.callFunctionOn", params)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                )
+            };
             match reply {
-                None=>Ok(None),
-                Some(res) if res.get("exceptionDetails").is_some()=>Err("页面控件无法执行该操作，请重新观察".to_owned()),
-                Some(mut res)=>Ok(Some(res["result"]["value"].take())),
+                None => Ok(None),
+                Some(res) if res.get("exceptionDetails").is_some() => {
+                    Err("页面控件无法执行该操作，请重新观察".to_owned())
+                }
+                Some(mut res) => Ok(Some(res["result"]["value"].take())),
             }
-        }.await;
+        }
+        .await;
         // V8 cannot release a remote object while JS is suspended in a dialog.
         // A fresh document also releases the handles automatically.
         if !self.cdp.dialog_open() {
@@ -150,6 +185,7 @@ impl BrowserRunner {
             .node_call(
                 target.id,
                 &target.document,
+                target.frame_id.as_deref(),
                 if select { SELECT_OPTION } else { FILL_CONTROL },
                 json!([{"value":value}]),
                 true,
@@ -222,7 +258,9 @@ impl BrowserRunner {
                 loop {
                     let ctx_id = self.isolated_world_context_id("pigcode-wait").await;
                     let params = match ctx_id {
-                        Some(id) => json!({ "expression": expr, "contextId": id, "returnByValue": true }),
+                        Some(id) => {
+                            json!({ "expression": expr, "contextId": id, "returnByValue": true })
+                        }
                         None => json!({ "expression": expr, "returnByValue": true }),
                     };
                     let res = self
@@ -270,7 +308,9 @@ impl BrowserRunner {
                 self.require_document(&doc).await?;
                 let ctx_id = self.isolated_world_context_id("pigcode-wait").await;
                 let params = match ctx_id {
-                    Some(id) => json!({"expression":expression,"contextId":id,"returnByValue":true}),
+                    Some(id) => {
+                        json!({"expression":expression,"contextId":id,"returnByValue":true})
+                    }
                     None => json!({"expression":expression,"returnByValue":true}),
                 };
                 let res = self
@@ -337,6 +377,7 @@ impl BrowserRunner {
         if let Some(origin) = &self.local_chrome_origin {
             Self::require_chrome_origin(origin, &dialog.url)?;
         }
+        self.enforce_document_site_policy(&dialog.url)?;
         if text.is_some() && (!accept || dialog.kind != "prompt") {
             return Err("只有确认 prompt 对话框时可以提供 prompt_text".into());
         }
@@ -403,9 +444,12 @@ impl BrowserRunner {
             return Ok(None);
         }
         let reference = match action {
-            BrowserAction::Click { ref_id, .. }
-            | BrowserAction::TripleClick { ref_id, .. } => ref_id.as_deref(),
-            BrowserAction::Type { ref_id, .. } => ref_id.as_deref().filter(|s| !s.is_empty()),
+            BrowserAction::Click { ref_id, .. } | BrowserAction::TripleClick { ref_id, .. } => {
+                ref_id.as_deref()
+            }
+            BrowserAction::Type { ref_id, .. } => {
+                ref_id.as_deref().filter(|s| !s.trim().is_empty())
+            }
             BrowserAction::DoubleClick { ref_id, .. }
             | BrowserAction::Fill { ref_id, .. }
             | BrowserAction::Select { ref_id, .. } => Some(ref_id.as_str()),
@@ -440,6 +484,7 @@ impl BrowserRunner {
                 .node_call(
                     id,
                     &doc,
+                    target.frame_id.as_deref(),
                     CONTROL_INFO,
                     json!([{"value":target.source==crate::BrowserNodeSource::Dom}]),
                     false,

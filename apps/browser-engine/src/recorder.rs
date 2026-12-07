@@ -100,7 +100,10 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
                 is_sensitive,
                 parameter_name,
             } => {
-                if *is_sensitive || is_sensitive_field_name(field_name) {
+                if *is_sensitive
+                    || is_sensitive_field_name(field_name)
+                    || looks_like_secret_value(value)
+                {
                     steps_md.push_str(&format!(
                         "{num}. 定位敏感字段「{field_name}」后，**严禁代填明文凭据**，调用 `browser_request_human` 请用户在内置浏览器中人工完成输入。\n"
                     ));
@@ -142,9 +145,11 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
     };
 
     let markdown = format!(
-        "---\nname: {name}\ndescription: {desc}\ncompatibility: pigcode-browser-use\nmetadata:\n  generated_by: pigcode-record-replay\n  created_at: \"{created}\"\n---\n\n# {name}\n\n{desc}\n{params_section}\n## 执行步骤\n\n{steps_md}\n## 安全与异常处理\n\n- 优先使用 `builtin:browser-use` 在内置 CEF 浏览器中按 ARIA `ref` 语义执行，每步核对 Console 与 Network 失败增量。\n- 遇到登录态过期、2FA 或 CAPTCHA 时，立即调用 `browser_request_human` 交由人工接管。\n",
-        name = escape_yaml_scalar(&session.display_name),
-        desc = escape_yaml_scalar(&session.description),
+        "---\nname: {yaml_name}\ndescription: {yaml_desc}\ncompatibility: pigcode-browser-use\nmetadata:\n  generated_by: pigcode-record-replay\n  created_at: \"{created}\"\n---\n\n# {heading_name}\n\n{body_desc}\n{params_section}\n## 执行步骤\n\n{steps_md}\n## 安全与异常处理\n\n- 优先使用 `builtin:browser-use` 在内置 CEF 浏览器中按 ARIA `ref` 语义执行，每步核对 Console 与 Network 失败增量。\n- 遇到登录态过期、2FA 或 CAPTCHA 时，立即调用 `browser_request_human` 交由人工接管。\n",
+        yaml_name = escape_yaml_scalar(&session.display_name),
+        yaml_desc = escape_yaml_scalar(&session.description),
+        heading_name = sanitize_markdown_inline(&session.display_name),
+        body_desc = sanitize_markdown_inline(&session.description),
     );
 
     Ok(SkillDraft {
@@ -172,27 +177,27 @@ fn sanitize_slug(raw: &str) -> Result<String, String> {
 fn strip_url_query_and_fragment(raw: &str) -> String {
     match url::Url::parse(raw) {
         Ok(mut parsed) => {
+            parsed.set_username("").ok();
+            parsed.set_password(None).ok();
             parsed.set_query(None);
             parsed.set_fragment(None);
             parsed.to_string()
         }
-        Err(_) => raw
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(raw)
-            .to_owned(),
+        Err(_) => raw.split(['?', '#']).next().unwrap_or(raw).to_owned(),
     }
 }
 
 fn is_sensitive_field_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    [
+    if [
         "password",
         "passwd",
         "secret",
         "token",
         "api_key",
         "apikey",
+        "passcode",
+        "authorization",
         "otp",
         "2fa",
         "cvv",
@@ -200,17 +205,62 @@ fn is_sensitive_field_name(name: &str) -> bool {
         "口令",
         "验证码",
         "私钥",
+        "密钥",
+        "秘钥",
         "令牌",
     ]
     .iter()
     .any(|kw| low.contains(kw))
+    {
+        return true;
+    }
+    low.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == "pin")
+}
+
+fn looks_like_secret_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("bearer ")
+        || trimmed.starts_with("sk-")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("gho_")
+        || trimmed.starts_with("github_pat_")
+        || trimmed.starts_with("AKIA")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("xoxp-")
+    {
+        return true;
+    }
+    // JWT shape (`eyJ... . eyJ... . ...`)
+    trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 && trimmed.len() >= 36
+}
+
+fn sanitize_markdown_inline(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}') || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn escape_yaml_scalar(raw: &str) -> String {
-    let cleaned = raw.replace(['\r', '\n'], " ");
-    let trimmed = cleaned.trim();
+    let cleaned = sanitize_markdown_inline(raw);
+    let trimmed = cleaned.as_str();
     let needs_quote = trimmed.is_empty()
-        || trimmed.starts_with(['-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'])
+        || trimmed.starts_with([
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
+            '@', '`',
+        ])
         || trimmed.contains([':', '#', '"', '\\', '\t', '{', '}', '[', ']'])
         || matches!(
             trimmed.to_ascii_lowercase().as_str(),

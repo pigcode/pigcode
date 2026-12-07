@@ -179,10 +179,9 @@ impl CodexProcess {
                                     .unwrap_or_else(|p| p.into_inner())
                                     .clone();
                                 if let Some(tx) = tx_opt {
-                                    drop(tx.send(InboundCodexEvent::Notification {
-                                        method,
-                                        params,
-                                    }));
+                                    drop(
+                                        tx.send(InboundCodexEvent::Notification { method, params }),
+                                    );
                                 }
                             }
                             CodexWireMessage::ServerRequest { id, method, params } => {
@@ -242,8 +241,7 @@ impl CodexProcess {
                             }
                             let line = String::from_utf8_lossy(&buf).trim().to_owned();
                             if !line.is_empty() {
-                                let mut guard =
-                                    tail_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut guard = tail_ref.lock().unwrap_or_else(|p| p.into_inner());
                                 if guard.len() >= MAX_STDERR_TAIL_LINES {
                                     guard.pop_front();
                                 }
@@ -405,14 +403,9 @@ impl CodexProcess {
 
         if !exited_gracefully {
             if let Some(rec) = self.tracked_record.as_ref() {
-                terminate_process_tree(
-                    rec.pid,
-                    rec.start_time_secs,
-                    rec.pgid,
-                    terminate_grace,
-                )
-                .await
-                .ok();
+                terminate_process_tree(rec.pid, rec.start_time_secs, rec.pgid, terminate_grace)
+                    .await
+                    .ok();
             } else {
                 let mut child = self.child.lock().await;
                 child.kill().await.ok();
@@ -638,10 +631,7 @@ impl CodexSession {
             .and_then(Value::as_str)
         {
             normalizer.set_active_turn_id(turn_id.to_owned());
-            *self
-                .active_turn
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(ActiveCodexTurn {
+            *self.active_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveCodexTurn {
                 process: Arc::clone(&process),
                 thread_id: thread_id.clone(),
                 turn_id: turn_id.to_owned(),
@@ -759,15 +749,16 @@ impl CodexSession {
 
         pending_requests.abort_all();
         process.clear_turn_channel();
-        *self
-            .active_turn
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+        *self.active_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
         // If the process died or we escalated past graceful interrupt, tear down & clear
         // so the next turn respawns cleanly and resumes the thread.
         let should_drop_process = match &turn_result {
-            Err(AgentError::Interrupted { .. }) if interrupt_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) => true,
+            Err(AgentError::Interrupted { .. })
+                if interrupt_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) =>
+            {
+                true
+            }
             Err(AgentError::Process { .. }) => true,
             _ => false,
         };
@@ -939,10 +930,7 @@ impl CodexSession {
             .or_else(|| start_res.get("turnId").and_then(Value::as_str))
         {
             normalizer.set_active_turn_id(turn_id.to_owned());
-            *self
-                .active_turn
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(ActiveCodexTurn {
+            *self.active_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveCodexTurn {
                 process: Arc::clone(&process),
                 thread_id: thread_id.clone(),
                 turn_id: turn_id.to_owned(),
@@ -1078,10 +1066,7 @@ impl CodexSession {
 
         pending_requests.abort_all();
         process.clear_turn_channel();
-        *self
-            .active_turn
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+        *self.active_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
         let should_drop_process = match &turn_result {
             Err(AgentError::Interrupted { .. })
@@ -1228,9 +1213,11 @@ async fn handle_codex_server_request(
             };
             build_rpc_response(id, build_user_input_result_payload(&resolution))
         }
-        InboundCodexServerRequest::Unsupported { method } => {
-            build_rpc_error_response(id, -32601, &format!("unsupported codex server request: {method}"))
-        }
+        InboundCodexServerRequest::Unsupported { method } => build_rpc_error_response(
+            id,
+            -32601,
+            &format!("unsupported codex server request: {method}"),
+        ),
     };
 
     if let Err(err) = process.write_json(&reply).await {

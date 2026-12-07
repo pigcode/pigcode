@@ -346,7 +346,10 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
     let cursor = t.interactive_cursor();
     let (dot_color, status_label) = if cu_tripped {
         (t.danger, "桌面接管已急停")
-    } else if matches!(bp.control_state, TabControlState::AwaitingHumanTakeover { .. }) {
+    } else if matches!(
+        bp.control_state,
+        TabControlState::AwaitingHumanTakeover { .. }
+    ) {
         (t.warning, "浏览器等待人工接管")
     } else if matches!(bp.control_state, TabControlState::AgentControlled { .. }) {
         (t.primary_bg, "Agent 正在操控内置浏览器")
@@ -360,27 +363,25 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
         (t.success, "桌面实时观察中")
     };
 
-    let pill_btn = |key: &'static str,
-                    label: &'static str,
-                    fg: Color,
-                    on_click: fn(&mut DesktopState)| {
-        el().key(key)
-            .role("button")
-            .label(label)
-            .cursor(cursor)
-            .h(24.0)
-            .px(9.0)
-            .radius(12.0)
-            .center()
-            .fill(Color::TRANSPARENT)
-            .hover(t.hover)
-            .press(t.selected)
-            .transition(Transition::none())
-            .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-            .press_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-            .on_press(on_click)
-            .child(text(label).font(t.ty_small).color(fg))
-    };
+    let pill_btn =
+        |key: &'static str, label: &'static str, fg: Color, on_click: fn(&mut DesktopState)| {
+            el().key(key)
+                .role("button")
+                .label(label)
+                .cursor(cursor)
+                .h(24.0)
+                .px(9.0)
+                .radius(12.0)
+                .center()
+                .fill(Color::TRANSPARENT)
+                .hover(t.hover)
+                .press(t.selected)
+                .transition(Transition::none())
+                .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .press_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .on_press(on_click)
+                .child(text(label).font(t.ty_small).color(fg))
+        };
 
     let mut capsule = row()
         .key("automation-pip-capsule")
@@ -446,7 +447,11 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
             }))
             .child(pill_btn(
                 "pip-cu-kill",
-                if cu_tripped { "恢复操控" } else { "紧急停止" },
+                if cu_tripped {
+                    "恢复操控"
+                } else {
+                    "紧急停止"
+                },
                 if cu_tripped { t.primary_bg } else { t.danger },
                 |s| s.workbench.computer_use_pane.trip_or_reset_kill_switch(),
             ));
@@ -454,7 +459,7 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
 
     let wrapper = row()
         .key("automation-pip-wrap")
-        .pin(Some(0.0), Some(12.0), Some(0.0), None)
+        .pin(Some(0.0), Some(shell::TOPBAR_H + 8.0), Some(0.0), None)
         .justify_center()
         .child(capsule);
     layer.push(wrapper);
@@ -811,6 +816,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.settings.default_host_menu_open
             || state.settings.mcp_project_menu_open
             || state.settings.skills_project_menu_open
+            || state.settings.browser_perm_kind_menu_open
             || state.usage.ring_menu_open
             || state.usage.open_dropdown.is_some()
             || state.general_defaults_menu.is_some()
@@ -828,6 +834,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.default_host_menu_open = false;
             state.settings.mcp_project_menu_open = false;
             state.settings.skills_project_menu_open = false;
+            state.settings.browser_perm_kind_menu_open = false;
             state.usage.ring_menu_open = false;
             state.usage.open_dropdown = None;
             state.general_defaults_menu = None;

@@ -441,8 +441,5 @@ fn ordinary_user_typing_and_pointer_activity_do_not_trip_background_actions() {
         hardware_kill_switch_tap_cb(ptr::null_mut(), K_CG_EVENT_KEY_DOWN, raw, context_ptr);
     }
     assert!(switch.is_tripped());
-    assert_eq!(
-        switch.snapshot().reason,
-        Some(KillSwitchReason::UserHotkey)
-    );
+    assert_eq!(switch.snapshot().reason, Some(KillSwitchReason::UserHotkey));
 }

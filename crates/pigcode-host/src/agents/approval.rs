@@ -348,11 +348,18 @@ impl ApprovalBridge {
             return Ok(ApprovalResolution::denied("host shutting down"));
         }
 
+        let mut sanitized_payload = request.payload;
+        if let Some(input) = sanitized_payload.input.take() {
+            sanitized_payload.input = Some(
+                crate::agents::claude::normalize::strip_large_base64_fields(&input),
+            );
+        }
+
         let new_req = NewPendingRequest::approval(
             thread_id.clone(),
             run_id.clone(),
             request.agent_request_id.clone(),
-            &request.payload,
+            &sanitized_payload,
         )?;
         let record = self.storage.create_pending_request(new_req).await?;
         let request_id = record.id.clone();
@@ -411,7 +418,7 @@ impl ApprovalBridge {
                     Some(run_id.clone()),
                     ThreadEventPayload::ApprovalRequested {
                         request_id: request_id.clone(),
-                        approval: request.payload,
+                        approval: sanitized_payload,
                     },
                 )
                 .with_attribution(attribution.clone()),
@@ -761,13 +768,54 @@ impl ApprovalBridge {
             });
         }
 
+        let waiter_wants_scrub = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .waiters
+                .get(request_id)
+                .is_some_and(|w| w.scrub_options_on_finish)
+        };
+        let is_private_picker = waiter_wants_scrub
+            || crate::storage::payload_has_private_chrome_picker(&existing.payload)
+            || answers
+                .iter()
+                .any(|a| crate::storage::is_private_chrome_picker_question_id(&a.question_id));
+
+        // Never persist or broadcast host Chrome tab titles/URLs selected by the user; keep the
+        // real selection strictly in memory for the waiting desktop picker.
+        let persisted_answers: Vec<QuestionAnswer> = if is_private_picker {
+            answers
+                .iter()
+                .map(|a| QuestionAnswer {
+                    question_id: a.question_id.clone(),
+                    selected: a
+                        .selected
+                        .iter()
+                        .map(|choice| {
+                            if choice == "取消接入" {
+                                choice.clone()
+                            } else {
+                                "已选择桌面浏览器标签页".to_owned()
+                            }
+                        })
+                        .collect(),
+                    custom_text: None,
+                })
+                .collect()
+        } else {
+            answers.clone()
+        };
+
         let outcome = self
             .storage
             .resolve_pending_request(
                 request_id.clone(),
                 json!({
                     "answered": true,
-                    "answers": answers,
+                    "answers": persisted_answers,
                 }),
             )
             .await?;
@@ -784,9 +832,8 @@ impl ApprovalBridge {
             guard.waiters.remove(request_id)
         };
 
-        let scrub_options = waiter
-            .as_ref()
-            .is_some_and(|w| w.scrub_options_on_finish);
+        let scrub_options =
+            is_private_picker || waiter.as_ref().is_some_and(|w| w.scrub_options_on_finish);
         if scrub_options
             && let Err(err) = self
                 .storage
@@ -803,7 +850,7 @@ impl ApprovalBridge {
                 Some(outcome.record.run_id.clone()),
                 ThreadEventPayload::QuestionAnswered {
                     request_id: request_id.clone(),
-                    answers: answers.clone(),
+                    answers: persisted_answers,
                 },
             ))
             .await?;

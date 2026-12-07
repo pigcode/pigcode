@@ -130,7 +130,7 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
         id: "cmd:plan",
         label: "/plan",
         insert_text: "/plan ",
-        description: "切换计划模式，或在后方输入任务以计划模式执行",
+        description: "切换计划模式，或在后方输入内容以计划模式执行",
         badge: Some("命令"),
         kind: TriggerKind::Command,
     },

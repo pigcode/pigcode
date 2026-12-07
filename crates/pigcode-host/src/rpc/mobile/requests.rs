@@ -1,6 +1,7 @@
 //! Mobile interactive approval and user-question RPC handlers
 //! (`request.details`, `run.respondApproval`, `run.answerQuestion`).
 
+use pigcode_protocol::PendingRequestView;
 use pigcode_protocol::methods::{
     RequestDetailsParams, RequestDetailsResult, RunAnswerQuestionParams, RunAnswerQuestionResult,
     RunRespondApprovalParams, RunRespondApprovalResult,
@@ -9,6 +10,26 @@ use pigcode_protocol::rpc::{ErrorCode, RpcMessage};
 use serde_json::Value;
 
 use super::{MobileRpcDispatcher, map_approval_error, parse_required_params, rpc_err, rpc_ok};
+
+/// Redacts private host-local Chrome tab picker options (both tab titles in `label` and URLs in
+/// `description`) before any `PendingRequestView` leaves the host for Mobile clients.
+pub(crate) fn redact_private_request_view_for_mobile(view: &mut PendingRequestView) {
+    let Some(ref mut questions) = view.questions else {
+        return;
+    };
+    for question in questions.iter_mut() {
+        if crate::storage::is_private_chrome_picker_question_id(&question.id) {
+            for (idx, opt) in question.options.iter_mut().enumerate() {
+                if opt.label != "取消接入" {
+                    opt.label = format!("桌面浏览器标签页 #{}", idx + 1);
+                }
+                if opt.description.is_some() {
+                    opt.description = Some("请在桌面端确认目标浏览器标签页".to_owned());
+                }
+            }
+        }
+    }
+}
 
 /// Handles `request.details`.
 pub(crate) async fn handle_request_details(
@@ -37,21 +58,8 @@ pub(crate) async fn handle_request_details(
 
     // Never expose host Chrome tab titles/URLs to Mobile clients; local Chrome tab selection
     // stays private to the desktop host.
-    if let Some(ref mut view) = request
-        && let Some(ref mut questions) = view.questions
-    {
-        for question in questions.iter_mut() {
-            let is_private_chrome_picker = question.id.starts_with("select_local-chrome-")
-                || question.id.starts_with("select_managed-chrome-")
-                || question.id.starts_with("select_remote-cdp-");
-            if is_private_chrome_picker {
-                for opt in &mut question.options {
-                    if opt.description.is_some() {
-                        opt.description = Some("请在桌面端确认目标浏览器标签页".to_owned());
-                    }
-                }
-            }
-        }
+    if let Some(ref mut view) = request {
+        redact_private_request_view_for_mobile(view);
     }
 
     let result = RequestDetailsResult { request };
@@ -106,6 +114,37 @@ pub(crate) async fn handle_answer_question(
             id,
             ErrorCode::InvalidParams,
             "every answer must include a non-empty questionId",
+        );
+    }
+
+    // Host-local Chrome tab selection stays strictly desktop-local; Mobile cannot answer it.
+    let answer_targets_private_picker = parsed
+        .answers
+        .iter()
+        .any(|answer| crate::storage::is_private_chrome_picker_question_id(&answer.question_id));
+    if answer_targets_private_picker {
+        return rpc_err(
+            id,
+            ErrorCode::Forbidden,
+            "本机浏览器标签页选择仅允许在桌面端确认",
+        );
+    }
+    if let Ok(Some(view)) = dispatcher
+        .inner()
+        .scheduler
+        .approvals()
+        .get_request_view(&parsed.request_id)
+        .await
+        && view.questions.as_ref().is_some_and(|questions| {
+            questions
+                .iter()
+                .any(|q| crate::storage::is_private_chrome_picker_question_id(&q.id))
+        })
+    {
+        return rpc_err(
+            id,
+            ErrorCode::Forbidden,
+            "本机浏览器标签页选择仅允许在桌面端确认",
         );
     }
 

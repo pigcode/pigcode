@@ -17,16 +17,17 @@ use cef::{
     ImplDevToolsMessageObserver, ImplDialogHandler, ImplDisplayHandler, ImplDownloadHandler,
     ImplDownloadItem, ImplFileDialogCallback, ImplFrame, ImplLifeSpanHandler, ImplLoadHandler,
     ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler, ImplPermissionPromptCallback,
-    ImplRenderHandler, LifeSpanHandler, LoadHandler, LogSeverity, MediaAccessCallback, MenuModel,
-    PaintElementType, PermissionHandler, PermissionPromptCallback, PermissionRequestResult,
-    PopupFeatures, Range, Rect, RenderHandler, RunContextMenuCallback, ScreenInfo, WindowInfo,
-    WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
-    WrapDevToolsMessageObserver, WrapDialogHandler, WrapDisplayHandler, WrapDownloadHandler,
-    WrapLifeSpanHandler, WrapLoadHandler, WrapPermissionHandler, WrapRenderHandler, sys, wrap_app,
+    ImplRenderHandler, ImplRequest, ImplRequestHandler, LifeSpanHandler, LoadHandler, LogSeverity,
+    MediaAccessCallback, MenuModel, PaintElementType, PermissionHandler, PermissionPromptCallback,
+    PermissionRequestResult, PopupFeatures, Range, Rect, RenderHandler, Request, RequestHandler,
+    RunContextMenuCallback, ScreenInfo, WindowInfo, WindowOpenDisposition, WrapApp,
+    WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler, WrapDevToolsMessageObserver,
+    WrapDialogHandler, WrapDisplayHandler, WrapDownloadHandler, WrapLifeSpanHandler,
+    WrapLoadHandler, WrapPermissionHandler, WrapRenderHandler, WrapRequestHandler, sys, wrap_app,
     wrap_browser_process_handler, wrap_client, wrap_context_menu_handler,
     wrap_dev_tools_message_observer, wrap_dialog_handler, wrap_display_handler,
     wrap_download_handler, wrap_life_span_handler, wrap_load_handler, wrap_permission_handler,
-    wrap_render_handler,
+    wrap_render_handler, wrap_request_handler,
 };
 use cef::{
     ImplRequestContextHandler, RequestContext, RequestContextHandler, WrapRequestContextHandler,
@@ -854,6 +855,46 @@ wrap_permission_handler! {
     }
 }
 
+wrap_request_handler! {
+    pub struct PigcodeRequestHandler {
+        tab_id: String,
+        profile_dir: PathBuf,
+        sink: EventSink,
+    }
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let Some(req) = request else { return 0 };
+            let url = CefString::from(&req.url()).to_string();
+            if url.is_empty() || url.eq_ignore_ascii_case("about:blank") {
+                return 0;
+            }
+            let is_main = frame.as_ref().is_none_or(|f| f.is_main() != 0);
+            if !is_main && (url.starts_with("data:") || url.starts_with("blob:")) {
+                return 0;
+            }
+            let policy = SitePolicy::load_from_profile(&self.profile_dir);
+            if let Ok(SiteAccessDecision::Deny { reason }) = policy.evaluate_url(&url) {
+                if is_main {
+                    (self.sink)(BrowserEvent::Error {
+                        tab_id: Some(self.tab_id.clone()),
+                        message: reason,
+                    });
+                }
+                return 1;
+            }
+            0
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TabHandlers {
     pub render: RenderHandler,
@@ -865,6 +906,7 @@ pub struct TabHandlers {
     pub file_dialog: DialogHandler,
     pub download: DownloadHandler,
     pub permission: PermissionHandler,
+    pub request: RequestHandler,
 }
 
 wrap_client! {
@@ -884,6 +926,9 @@ wrap_client! {
         }
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(self.handlers.permission.clone())
+        }
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.handlers.request.clone())
         }
         fn render_handler(&self) -> Option<RenderHandler> {
             Some(self.handlers.render.clone())

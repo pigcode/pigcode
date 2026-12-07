@@ -37,6 +37,7 @@ impl KillSwitchReason {
 }
 
 type OnTripCallback = Arc<dyn Fn(&KillSwitchReason) + Send + Sync>;
+type OnChangeCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
 fn generate_synthetic_magic() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -45,7 +46,7 @@ fn generate_synthetic_magic() -> u64 {
     hasher.write_i64(Utc::now().timestamp_nanos_opt().unwrap_or(0));
     hasher.write_u32(std::process::id());
     let candidate = hasher.finish();
-    if candidate == 0 {
+    if candidate == 0 || (candidate as u32) == 0 {
         KillSwitch::DEFAULT_SYNTHETIC_MAGIC
     } else {
         candidate
@@ -73,6 +74,7 @@ pub struct KillSwitch {
     /// Dedicated 64-bit random magic tag stamped onto Pigcode synthetic input events (`CGEventField.eventSourceUserData`).
     synthetic_event_magic: u64,
     on_trip: Arc<Mutex<Vec<OnTripCallback>>>,
+    on_change: Arc<Mutex<Vec<OnChangeCallback>>>,
 }
 
 impl std::fmt::Debug for KillSwitch {
@@ -97,6 +99,7 @@ impl KillSwitch {
             hotkey: Arc::new(Mutex::new(hotkey.into())),
             synthetic_event_magic: generate_synthetic_magic(),
             on_trip: Arc::new(Mutex::new(Vec::new())),
+            on_change: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -109,23 +112,43 @@ impl KillSwitch {
             .push(callback);
     }
 
+    /// Registers a callback invoked on any tripped/cleared transition (`true` = tripped, `false` = reset/cleared).
+    pub fn register_on_change(&self, callback: OnChangeCallback) {
+        self.on_change
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(callback);
+    }
+
+    fn notify_change(&self, tripped: bool) {
+        let callbacks: Vec<OnChangeCallback> = self
+            .on_change
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for cb in callbacks {
+            cb(tripped);
+        }
+    }
+
     #[must_use]
     pub const fn synthetic_event_magic(&self) -> u64 {
         self.synthetic_event_magic
     }
 
-    /// Returns `true` if a raw OS event originated from physical user hardware (not Pigcode synthesis).
+    /// Returns `true` if a raw OS event originated from external human input (physical hardware or
+    /// remote Screen Sharing/VNC/RDP) rather than Pigcode's own stamped synthesis.
     #[must_use]
     pub const fn is_physical_hardware_event(
         &self,
         event_user_data: u64,
-        injected_flag: bool,
+        _injected_flag: bool,
     ) -> bool {
-        !injected_flag && event_user_data != self.synthetic_event_magic
+        event_user_data != self.synthetic_event_magic
     }
 
     /// Invoked by macOS `CGEventTap` / Windows `WH_MOUSE_LL` hooks on any incoming pointer/key event.
-    /// Trips immediately on genuine physical user input; ignores Pigcode's own synthetic events.
+    /// Trips immediately on genuine user input (including VNC/RDP); ignores Pigcode's own synthetic events.
     pub fn observe_os_input(&self, event_user_data: u64, injected_flag: bool) -> bool {
         if self.is_physical_hardware_event(event_user_data, injected_flag) {
             self.trip(KillSwitchReason::HardwareInputTakeover);
@@ -135,7 +158,6 @@ impl KillSwitch {
     }
 
     pub fn trip(&self, reason: KillSwitchReason) {
-        self.tripped.store(true, Ordering::SeqCst);
         {
             let mut guard = self
                 .reason
@@ -148,6 +170,8 @@ impl KillSwitch {
             if should_update {
                 *guard = Some(reason.clone());
             }
+            // Mutate `tripped` strictly inside `reason` lock so `trip`/`reset`/`clear_turn_takeover` never race.
+            self.tripped.store(true, Ordering::SeqCst);
         }
         let callbacks: Vec<OnTripCallback> = self
             .on_trip
@@ -157,31 +181,44 @@ impl KillSwitch {
         for cb in callbacks {
             cb(&reason);
         }
+        self.notify_change(true);
     }
 
     pub fn reset(&self) {
-        self.tripped.store(false, Ordering::SeqCst);
-        let mut guard = self
-            .reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = None;
+        let was_tripped = {
+            let mut guard = self
+                .reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = self.tripped.swap(false, Ordering::SeqCst);
+            *guard = None;
+            prev
+        };
+        if was_tripped {
+            self.notify_change(false);
+        }
     }
 
-    /// Clears a single-turn `HardwareInputTakeover` (e.g. pressing `Escape` during an Agent turn)
-    /// when the turn finishes, while keeping an explicit global `UserHotkey` (`Ctrl+Shift+Esc`)
-    /// latched until the user resets it.
+    /// Clears a single-turn `HardwareInputTakeover` when the turn finishes, while keeping an
+    /// explicit global `UserHotkey` (`Ctrl+Shift+Esc`) or `RemoteAbort` latched until reset.
     pub fn clear_turn_takeover(&self) -> bool {
-        let mut guard = self
-            .reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *guard == Some(KillSwitchReason::HardwareInputTakeover) {
-            self.tripped.store(false, Ordering::SeqCst);
-            *guard = None;
-            return true;
+        let cleared = {
+            let mut guard = self
+                .reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard == Some(KillSwitchReason::HardwareInputTakeover) {
+                self.tripped.store(false, Ordering::SeqCst);
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.notify_change(false);
         }
-        false
+        cleared
     }
 
     /// Updates the configured emergency stop hotkey combo at runtime.
@@ -210,18 +247,20 @@ impl KillSwitch {
 
     #[must_use]
     pub fn snapshot(&self) -> KillSwitchState {
-        let reason = self
-            .reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let (tripped, reason) = {
+            let guard = self
+                .reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (self.is_tripped(), guard.clone())
+        };
         let hotkey = self
             .hotkey
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         KillSwitchState {
-            tripped: self.is_tripped(),
+            tripped,
             reason,
             hotkey,
             modifiers_to_release: vec![
@@ -354,7 +393,15 @@ impl AuditLogger {
         if entry.timestamp_ms == 0 {
             entry.timestamp_ms = Utc::now().timestamp_millis();
         }
-        if let Some(parent) = self.path.parent() {
+        let line = serde_json::to_string(&entry).map_err(std::io::Error::other)?;
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            #[cfg(unix)]
             let existed = parent.exists();
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
@@ -363,19 +410,44 @@ impl AuditLogger {
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
         }
-        let line = serde_json::to_string(&entry).map_err(std::io::Error::other)?;
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to append audit log through a symlink",
+            ));
+        }
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "ios"))]
+            const O_NOFOLLOW: i32 = 0x0100;
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            const O_NOFOLLOW: i32 = 0o100_000;
+            #[cfg(all(
+                target_os = "linux",
+                not(any(target_arch = "aarch64", target_arch = "arm"))
+            ))]
+            const O_NOFOLLOW: i32 = 0o400_000;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "ios",
+                target_os = "linux"
+            )))]
+            const O_NOFOLLOW: i32 = 0;
+            opts.mode(0o600).custom_flags(O_NOFOLLOW);
         }
         let mut file = opts.open(&self.path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "audit log target is not a regular file",
+            ));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -393,12 +465,15 @@ mod tests {
     #[test]
     fn kill_switch_ignores_synthetic_events_and_trips_on_hardware_input() {
         let ks = KillSwitch::new("Ctrl+Shift+Esc");
-        // Pigcode's own CGEvent stamped with magic -> ignored.
+        // Pigcode's own CGEvent / SendInput stamped with magic -> ignored.
         assert!(!ks.observe_os_input(ks.synthetic_event_magic(), false));
+        assert!(!ks.observe_os_input(ks.synthetic_event_magic(), true));
         assert!(!ks.is_tripped());
 
-        // Windows SendInput with LLMHF_INJECTED -> ignored.
-        assert!(!ks.observe_os_input(0, true));
+        // Remote desktop (VNC/RDP/Screen Sharing) injected human input (magic == 0) -> trips!
+        assert!(ks.observe_os_input(0, true));
+        assert!(ks.is_tripped());
+        ks.reset();
         assert!(!ks.is_tripped());
 
         // Genuine physical mouse move -> trips immediately!
@@ -408,6 +483,12 @@ mod tests {
             ks.snapshot().reason,
             Some(KillSwitchReason::HardwareInputTakeover)
         );
+
+        // Priority upgrade: UserHotkey overrides HardwareInputTakeover and survives clear_turn_takeover.
+        ks.trip(KillSwitchReason::UserHotkey);
+        assert!(!ks.clear_turn_takeover());
+        assert!(ks.is_tripped());
+        assert_eq!(ks.snapshot().reason, Some(KillSwitchReason::UserHotkey));
     }
 
     #[test]

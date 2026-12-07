@@ -334,7 +334,7 @@ impl McpManager {
             .clone();
 
         let mut entries: Vec<McpServerEntry> = Vec::new();
-        entries.push(self.builtin_entry());
+        entries.push(self.builtin_entry(redact_paths));
         for builtin in self.snapshot_toggleable_builtins() {
             let enabled = state
                 .overrides
@@ -345,6 +345,7 @@ impl McpManager {
                 &builtin,
                 enabled,
                 cache.get(&builtin.id).cloned(),
+                redact_paths,
             ));
         }
 
@@ -651,6 +652,7 @@ impl McpManager {
                 &builtin,
                 params.enabled,
                 cached,
+                false,
             ));
         }
 
@@ -1131,15 +1133,18 @@ impl McpManager {
             .clone()
     }
 
-    fn builtin_entry(&self) -> McpServerEntry {
-        let url = self
-            .inner
-            .bridge_endpoint
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|e| e.url.clone())
-            .unwrap_or_else(|| "http://127.0.0.1/mcp/pigcode".to_owned());
+    fn builtin_entry(&self, redact_paths: bool) -> McpServerEntry {
+        let url = if redact_paths {
+            "builtin://pigcode".to_owned()
+        } else {
+            self.inner
+                .bridge_endpoint
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|e| e.url.clone())
+                .unwrap_or_else(|| "http://127.0.0.1/mcp/pigcode".to_owned())
+        };
 
         McpServerEntry {
             id: BUILTIN_MCP_ID.to_owned(),
@@ -1577,6 +1582,7 @@ fn toggleable_builtin_to_entry(
     builtin: &ToggleableBuiltinMcp,
     enabled: bool,
     cached_probe: Option<McpProbeSummary>,
+    redact_paths: bool,
 ) -> McpServerEntry {
     let last_probe = cached_probe.or_else(|| {
         Some(McpProbeSummary {
@@ -1590,6 +1596,11 @@ fn toggleable_builtin_to_entry(
             probed_at_ms: Utc::now().timestamp_millis(),
         })
     });
+    let url = if redact_paths {
+        format!("builtin://{}", builtin.name)
+    } else {
+        builtin.endpoint.url.clone()
+    };
     McpServerEntry {
         id: builtin.id.clone(),
         name: builtin.name.clone(),
@@ -1597,7 +1608,7 @@ fn toggleable_builtin_to_entry(
         source: McpServerSource::Builtin {},
         pack: None,
         transport: McpTransport::Http {
-            url: builtin.endpoint.url.clone(),
+            url,
             headers: BTreeMap::new(),
             secret_header_keys: Vec::new(),
         },

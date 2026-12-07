@@ -761,7 +761,9 @@ impl StreamNormalizer {
                 if parent_tool_use_id.is_none()
                     && let Some(u) = usage.as_ref()
                 {
-                    let cur = self.current_stream_usage.get_or_insert_with(Default::default);
+                    let cur = self
+                        .current_stream_usage
+                        .get_or_insert_with(Default::default);
                     cur.merge_value(u);
                     if let Some(stats) = cur.to_turn_usage_stats(self.model_id.as_deref()) {
                         self.last_context_usage = Some(stats.clone());
@@ -1285,7 +1287,10 @@ pub(crate) fn read_last_claude_session_context_usage_in_dirs(
                 && meta.is_file()
             {
                 let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                if best_match.as_ref().is_none_or(|(prev, _)| modified >= *prev) {
+                if best_match
+                    .as_ref()
+                    .is_none_or(|(prev, _)| modified >= *prev)
+                {
                     best_match = Some((modified, candidate));
                 }
             }
@@ -1393,18 +1398,23 @@ fn extract_claude_result_usage(
             let sum = input_tokens.saturating_add(cached_input_tokens);
             (sum > 0).then_some(sum)
         });
-    let last_input_tokens = last_context
-        .and_then(|c| c.last_input_tokens)
-        .or_else(|| (allow_result_fallback && (input_tokens > 0 || cached_input_tokens > 0)).then_some(input_tokens));
-    let last_cache_read_tokens = last_context
-        .and_then(|c| c.last_cache_read_tokens)
-        .or_else(|| {
-            (allow_result_fallback && (cache_read > 0 || cache_create > 0 || input_tokens > 0))
-                .then_some(cache_read)
-        });
+    let last_input_tokens = last_context.and_then(|c| c.last_input_tokens).or_else(|| {
+        (allow_result_fallback && (input_tokens > 0 || cached_input_tokens > 0))
+            .then_some(input_tokens)
+    });
+    let last_cache_read_tokens =
+        last_context
+            .and_then(|c| c.last_cache_read_tokens)
+            .or_else(|| {
+                (allow_result_fallback && (cache_read > 0 || cache_create > 0 || input_tokens > 0))
+                    .then_some(cache_read)
+            });
     let last_cache_creation_tokens = last_context
         .and_then(|c| c.last_cache_creation_tokens)
-        .or_else(|| (allow_result_fallback && (input_tokens > 0 || cached_input_tokens > 0)).then_some(cache_create));
+        .or_else(|| {
+            (allow_result_fallback && (input_tokens > 0 || cached_input_tokens > 0))
+                .then_some(cache_create)
+        });
     let last_output_tokens = last_context
         .and_then(|c| c.last_output_tokens)
         .or_else(|| (allow_result_fallback && output_tokens > 0).then_some(output_tokens));
@@ -1790,8 +1800,16 @@ fn flatten_tool_result_content(value: &Value) -> Option<String> {
     }
 }
 
-fn strip_large_base64_fields(value: &Value) -> Value {
+pub(crate) fn strip_large_base64_fields(value: &Value) -> Value {
     match value {
+        Value::String(s)
+            if s.len() > 2048
+                && s.starts_with("data:")
+                && s[..s.len().min(128)].contains(";base64,") =>
+        {
+            let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
+            Value::String(format!("[binary payload omitted, ~{approx_kib} KiB]"))
+        }
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
@@ -1805,7 +1823,9 @@ fn strip_large_base64_fields(value: &Value) -> Value {
                         || k.eq_ignore_ascii_case("image_base64")
                         || k.eq_ignore_ascii_case("imageBase64")
                         || k.eq_ignore_ascii_case("data_url")
-                        || k.eq_ignore_ascii_case("dataUrl"))
+                        || k.eq_ignore_ascii_case("dataUrl")
+                        || ((k.eq_ignore_ascii_case("url") || k.eq_ignore_ascii_case("uri"))
+                            && s.starts_with("data:")))
                 {
                     let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
                     out.insert(
@@ -1857,7 +1877,17 @@ fn extract_error_value_string(val: &Value) -> Option<String> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.len() > 2048
+                && trimmed.starts_with("data:")
+                && trimmed[..trimmed.len().min(128)].contains(";base64,")
+            {
+                let approx_kib = ((trimmed.len() * 3) / 4).div_ceil(1024);
+                return Some(format!("[binary payload omitted, ~{approx_kib} KiB]"));
+            }
+            Some(trimmed.to_owned())
         }
         Value::Object(map) => map
             .get("message")
@@ -1866,7 +1896,7 @@ fn extract_error_value_string(val: &Value) -> Option<String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| serde_json::to_string(val).ok()),
+            .or_else(|| serde_json::to_string(&strip_large_base64_fields(val)).ok()),
         Value::Null => None,
         other => serde_json::to_string(&strip_large_base64_fields(other)).ok(),
     }

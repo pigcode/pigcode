@@ -4,7 +4,7 @@ use pigcode_protocol::{
     ApprovalPayload, PendingRequestKind, PendingRequestView, QuestionItem, RequestActionState,
     RequestId, RunId, ThreadId,
 };
-use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -322,6 +322,78 @@ pub(crate) fn resolve_pending_request_in_tx(
             })
         }
     }
+}
+
+/// Returns `true` when `question_id` identifies a host-local Chrome tab selection picker whose
+/// tab titles/URLs must remain private to the desktop host and never persist or sync to Mobile.
+#[must_use]
+pub(crate) fn is_private_chrome_picker_question_id(question_id: &str) -> bool {
+    question_id.starts_with("select_local-chrome-")
+        || question_id.starts_with("select_managed-chrome-")
+        || question_id.starts_with("select_remote-cdp-")
+}
+
+/// Returns `true` when a persisted question request `payload` contains any private Chrome tab
+/// picker question.
+#[must_use]
+pub(crate) fn payload_has_private_chrome_picker(payload: &Value) -> bool {
+    let target = payload.get("questions").unwrap_or(payload);
+    serde_json::from_value::<Vec<QuestionItem>>(target.clone())
+        .map(|questions| {
+            questions
+                .iter()
+                .any(|q| is_private_chrome_picker_question_id(&q.id))
+        })
+        .unwrap_or(false)
+}
+
+/// Scrubs private option lists from `payload_json` on any orphaned question row in `ids` inside an
+/// open SQLite write transaction (used by crash recovery).
+pub(crate) fn scrub_orphaned_private_questions_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[RequestId],
+) -> Result<(), StorageError> {
+    for id in ids {
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT kind, payload_json FROM pending_requests WHERE id = ?1",
+                params![id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err(err, "pending_request"))?;
+        let Some((kind, payload_json)) = row else {
+            continue;
+        };
+        if kind != "question" {
+            continue;
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+            continue;
+        };
+        let target = payload.get("questions").cloned().unwrap_or(payload);
+        let Ok(mut questions) = serde_json::from_value::<Vec<QuestionItem>>(target) else {
+            continue;
+        };
+        if !questions
+            .iter()
+            .any(|q| is_private_chrome_picker_question_id(&q.id) && !q.options.is_empty())
+        {
+            continue;
+        }
+        for q in &mut questions {
+            if is_private_chrome_picker_question_id(&q.id) {
+                q.options.clear();
+            }
+        }
+        let scrubbed = serde_json::to_string(&json!({ "questions": questions }))?;
+        tx.execute(
+            "UPDATE pending_requests SET payload_json = ?1 WHERE id = ?2",
+            params![scrubbed, id.0],
+        )
+        .map_err(|err| map_sqlite_err(err, "pending_request"))?;
+    }
+    Ok(())
 }
 
 impl StorageHandle {

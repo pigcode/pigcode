@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use base64::Engine as _;
 use crate::agents::mcp_bridge::ToolCallContext;
+use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{HeaderMap, Method, Response, StatusCode, header};
@@ -37,8 +37,8 @@ use pigcode_computer_use::{
     RiskLevel, TextSelectionType,
 };
 use pigcode_computer_use_native::{
-    ExcludedWindowRegistry, HardwareKillSwitchGuard, default_native_backend,
-    read_system_clipboard, start_hardware_kill_switch_monitor, write_system_clipboard,
+    ExcludedWindowRegistry, HardwareKillSwitchGuard, default_native_backend, read_system_clipboard,
+    start_hardware_kill_switch_monitor, write_system_clipboard,
 };
 use pigcode_protocol::{
     ApprovalDecision, ApprovalPayload, McpToolSummary, PermissionMode, QuestionAnswer,
@@ -100,6 +100,7 @@ pub struct HostApprovalGate {
     approvals: ApprovalBridge,
     cancel: CancelSignal,
     storage: Option<StorageHandle>,
+    kill_switch: Option<KillSwitch>,
     permission_mode: Option<PermissionMode>,
     plan_mode: bool,
     browser_session_grants: BrowserSessionGrants,
@@ -112,6 +113,7 @@ impl HostApprovalGate {
             approvals,
             cancel,
             storage: None,
+            kill_switch: None,
             permission_mode: None,
             plan_mode: false,
             browser_session_grants: Arc::new(std::sync::Mutex::new(HashSet::new())),
@@ -119,10 +121,18 @@ impl HostApprovalGate {
     }
 
     /// Attaches `storage` so the gate can resolve each thread's live `PermissionMode` / `plan_mode`
-    /// when per-run policy overrides were not explicitly passed.
+    /// when per-run policy overrides were not explicitly passed or were downgraded mid-run.
     #[must_use]
     pub fn with_storage(mut self, storage: StorageHandle) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Attaches the shared [`KillSwitch`] so any pending approval denies immediately if emergency
+    /// stop trips while awaiting human confirmation.
+    #[must_use]
+    pub fn with_kill_switch(mut self, kill_switch: KillSwitch) -> Self {
+        self.kill_switch = Some(kill_switch);
         self
     }
 
@@ -146,6 +156,7 @@ impl HostApprovalGate {
             approvals: self.approvals.clone(),
             cancel,
             storage: self.storage.clone(),
+            kill_switch: self.kill_switch.clone(),
             permission_mode,
             plan_mode,
             browser_session_grants: Arc::clone(&self.browser_session_grants),
@@ -156,18 +167,21 @@ impl HostApprovalGate {
         if self.plan_mode {
             return false;
         }
-        if let Some(mode) = self.permission_mode {
-            return mode == PermissionMode::FullAccess;
-        }
-        let Some(storage) = self.storage.as_ref() else {
+        if let Some(mode) = self.permission_mode
+            && mode != PermissionMode::FullAccess
+        {
             return false;
-        };
-        match storage.get_thread(thread_id.clone()).await {
-            Ok(Some(thread)) => {
-                !thread.plan_mode && thread.permission_mode == PermissionMode::FullAccess
-            }
-            _ => false,
         }
+        if let Some(storage) = self.storage.as_ref() {
+            return match storage.get_thread(thread_id.clone()).await {
+                Ok(Some(thread)) => {
+                    !thread.plan_mode && thread.permission_mode == PermissionMode::FullAccess
+                }
+                Ok(None) => self.permission_mode == Some(PermissionMode::FullAccess),
+                Err(_) => false,
+            };
+        }
+        self.permission_mode == Some(PermissionMode::FullAccess)
     }
 
     /// Suspends the run using Phase 0's `request_host_question` for interactive human takeover
@@ -229,11 +243,22 @@ impl ApprovalGate for HostApprovalGate {
         self.cancel.is_cancelled()
     }
 
+    fn is_plan_mode(&self) -> bool {
+        self.plan_mode
+    }
+
     fn request_approval<'a>(
         &'a self,
         prompt: ApprovalPrompt,
     ) -> BoxFuture<'a, Result<ApprovalOutcome, String>> {
         Box::pin(async move {
+            if self
+                .kill_switch
+                .as_ref()
+                .is_some_and(KillSwitch::is_tripped)
+            {
+                return Ok(ApprovalOutcome::Deny);
+            }
             let tid = ThreadId(prompt.thread_id);
             let rid = RunId(prompt.run_id);
             // Hard L3 redlines (OS clipboard, password/payment fields, IDE AX edits, high-risk
@@ -248,6 +273,7 @@ impl ApprovalGate for HostApprovalGate {
                 RiskLevel::L2MediumInteract => "medium",
                 RiskLevel::L1LowNav | RiskLevel::L0ReadOnly => "low",
             };
+            let allows_session_grant = !self.plan_mode && prompt.can_persist_app_grant;
             let payload = ApprovalPayload {
                 tool_name: format!("computer_use::{}", prompt.action_kind),
                 summary: Some(prompt.summary),
@@ -258,16 +284,26 @@ impl ApprovalGate for HostApprovalGate {
                     "appIdentity": prompt.app_identity,
                 })),
                 risk_level: Some(risk_str.to_owned()),
-                allows_session_grant: prompt.can_persist_app_grant,
+                allows_session_grant,
             };
             let resolution = self
                 .approvals
                 .request_host_tool_approval(&tid, &rid, payload, None, &self.cancel)
                 .await
                 .map_err(|e| e.to_string())?;
+            if self
+                .kill_switch
+                .as_ref()
+                .is_some_and(KillSwitch::is_tripped)
+            {
+                return Ok(ApprovalOutcome::Deny);
+            }
             Ok(match resolution.decision {
                 ApprovalDecision::AllowOnce => ApprovalOutcome::AllowOnce,
-                ApprovalDecision::AllowForSession => ApprovalOutcome::AllowForSession,
+                ApprovalDecision::AllowForSession if allows_session_grant => {
+                    ApprovalOutcome::AllowForSession
+                }
+                ApprovalDecision::AllowForSession => ApprovalOutcome::AllowOnce,
                 ApprovalDecision::Deny => ApprovalOutcome::Deny,
             })
         })
@@ -280,27 +316,42 @@ impl BrowserApprovalGate for HostApprovalGate {
         prompt: BrowserApprovalPrompt,
     ) -> BoxFuture<'a, Result<BrowserApprovalOutcome, String>> {
         Box::pin(async move {
+            if self
+                .kill_switch
+                .as_ref()
+                .is_some_and(KillSwitch::is_tripped)
+            {
+                return Ok(BrowserApprovalOutcome::Deny);
+            }
             let tid = ThreadId(prompt.thread_id.clone());
             let rid = RunId(prompt.run_id);
-            // Uploads, Chrome attachment, sensitive banking/auth domains, and upfront domain plan
-            // approvals ALWAYS require explicit user confirmation even under FullAccess.
-            let is_hard_high_risk = matches!(
-                prompt.action_kind.as_str(),
-                "upload_file"
-                    | "upload_image"
-                    | "browser_attach_chrome"
-                    | "navigate_sensitive"
-                    | "browser_update_plan"
-            );
+            // Uploads, Chrome attachment, sensitive banking/auth domains, arbitrary eval, and
+            // upfront domain plan approvals ALWAYS require explicit user confirmation even under
+            // FullAccess, and must never be bypassed by a reusable session grant.
+            let is_hard_high_risk = prompt.hard_high_risk
+                || matches!(
+                    prompt.action_kind.as_str(),
+                    "upload_file"
+                        | "upload_image"
+                        | "browser_upload_file"
+                        | "browser_upload_image"
+                        | "browser_attach_chrome"
+                        | "navigate_sensitive"
+                        | "browser_update_plan"
+                );
             if !is_hard_high_risk && self.is_full_access(&tid).await {
                 return Ok(BrowserApprovalOutcome::Allow);
             }
+            let can_use_session_grant = !self.plan_mode
+                && !is_hard_high_risk
+                && prompt.can_persist
+                && prompt.origin.is_some();
             let grant_key = (
                 prompt.thread_id.clone(),
                 prompt.action_kind.clone(),
                 prompt.origin.clone(),
             );
-            if prompt.can_persist
+            if can_use_session_grant
                 && self
                     .browser_session_grants
                     .lock()
@@ -319,16 +370,23 @@ impl BrowserApprovalGate for HostApprovalGate {
                     "origin": prompt.origin,
                 })),
                 risk_level: Some("high".to_owned()),
-                allows_session_grant: prompt.can_persist,
+                allows_session_grant: can_use_session_grant,
             };
             let resolution = self
                 .approvals
                 .request_host_tool_approval(&tid, &rid, payload, None, &self.cancel)
                 .await
                 .map_err(|e| e.to_string())?;
+            if self
+                .kill_switch
+                .as_ref()
+                .is_some_and(KillSwitch::is_tripped)
+            {
+                return Ok(BrowserApprovalOutcome::Deny);
+            }
             match resolution.decision {
                 ApprovalDecision::AllowForSession => {
-                    if prompt.can_persist {
+                    if can_use_session_grant {
                         self.browser_session_grants
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -486,14 +544,14 @@ struct BrowserSidecarManager {
     client: Mutex<Option<SidecarClient>>,
     owned_cef_child: Mutex<Option<std::process::Child>>,
     runners: Mutex<HashMap<String, Arc<CefTab>>>,
-    site_policy: Arc<Mutex<SitePolicy>>,
+    site_policy: Arc<std::sync::RwLock<SitePolicy>>,
     approval_gate: Arc<HostApprovalGate>,
 }
 
 impl BrowserSidecarManager {
     fn new(
         profile_dir: &Path,
-        site_policy: Arc<Mutex<SitePolicy>>,
+        site_policy: Arc<std::sync::RwLock<SitePolicy>>,
         approval_gate: Arc<HostApprovalGate>,
     ) -> Self {
         Self {
@@ -632,13 +690,12 @@ impl BrowserSidecarManager {
         }
         let ticket = Arc::new(std::sync::Mutex::new(None));
         let cdp = client.agent_cdp_session(tab_id, Arc::clone(&ticket));
-        let policy = self.site_policy.lock().await.clone();
         let hl_client = client.clone();
         let hl_tab = tab_id.to_owned();
         let runner = Arc::new(
-            BrowserRunner::new(
+            BrowserRunner::new_with_shared_policy(
                 cdp,
-                policy,
+                Arc::clone(&self.site_policy),
                 Arc::clone(&self.approval_gate) as Arc<dyn BrowserApprovalGate>,
             )
             .with_highlight_sink(Arc::new(move |rect, label| {
@@ -788,9 +845,13 @@ impl ComputerUseSubsystem {
         };
         let (cancel_controller, cancel_signal) = CancelSignal::channel();
         let approval_gate = Arc::new(
-            HostApprovalGate::new(approvals, cancel_signal).with_storage(storage.clone()),
+            HostApprovalGate::new(approvals, cancel_signal)
+                .with_storage(storage.clone())
+                .with_kill_switch(kill_switch.clone()),
         );
-        let site_policy = Arc::new(Mutex::new(SitePolicy::load_from_profile(profile_dir)));
+        let site_policy = Arc::new(std::sync::RwLock::new(SitePolicy::load_from_profile(
+            profile_dir,
+        )));
         let browser_sidecar = Arc::new(BrowserSidecarManager::new(
             profile_dir,
             Arc::clone(&site_policy),
@@ -816,7 +877,7 @@ impl ComputerUseSubsystem {
             backend: Arc::clone(&backend),
             runtime,
             kill_switch: kill_switch.clone(),
-            last_run_by_thread: Mutex::new(HashMap::new()),
+            last_active_run: Mutex::new(None),
             storage: storage.clone(),
         });
         let cu_endpoint = mcp_bridge.mount_subroute(COMPUTER_USE_SUBROUTE_PREFIX, cu_handler)?;
@@ -1051,6 +1112,27 @@ impl ComputerUseSubsystem {
     }
 }
 
+fn browser_action_is_mutating(action: &BrowserAction) -> bool {
+    matches!(
+        action,
+        BrowserAction::Click { .. }
+            | BrowserAction::DoubleClick { .. }
+            | BrowserAction::TripleClick { .. }
+            | BrowserAction::Drag { .. }
+            | BrowserAction::Select { .. }
+            | BrowserAction::Fill { .. }
+            | BrowserAction::Type { .. }
+            | BrowserAction::PressKey { .. }
+            | BrowserAction::UploadFile { .. }
+            | BrowserAction::Dialog { .. }
+            | BrowserAction::Eval { .. }
+            | BrowserAction::WaitForDownload {
+                save_to: Some(_),
+                ..
+            }
+    )
+}
+
 fn validate_run_arguments(args: &Value, ctx: &ToolCallContext) -> Result<(), String> {
     let thread = ctx.thread_id.0.as_str();
     let run = ctx.run_id.0.as_str();
@@ -1074,7 +1156,7 @@ struct ComputerUseMcpSubroute {
     backend: Arc<dyn PlatformBackend>,
     runtime: Arc<BatchRuntime>,
     kill_switch: KillSwitch,
-    last_run_by_thread: Mutex<HashMap<String, String>>,
+    last_active_run: Mutex<Option<(String, String)>>,
     storage: StorageHandle,
 }
 
@@ -1161,15 +1243,21 @@ impl ComputerUseMcpSubroute {
         validate_run_arguments(&args, ctx)?;
         let gate = HostApprovalGate::new(self.approvals.clone(), ctx.cancel.clone())
             .with_storage(self.storage.clone())
+            .with_kill_switch(self.kill_switch.clone())
             .with_run_policy(ctx.cancel.clone(), ctx.permission_mode, ctx.plan_mode);
-        // Auto-clear single-turn `Escape` (`HardwareInputTakeover`) when a new Run starts, while
-        // keeping global `Ctrl+Shift+Esc` (`UserHotkey`) latched until explicitly reset.
-        {
-            let mut seen = self.last_run_by_thread.lock().await;
-            let prev = seen.insert(ctx.thread_id.0.clone(), ctx.run_id.0.clone());
-            if prev.as_deref().is_some_and(|old| old != ctx.run_id.0) {
+        // Auto-clear single-turn `Escape` (`HardwareInputTakeover`) ONLY when a non-probe tool
+        // starts a new Run on the SAME thread that last used desktop control, while keeping global
+        // `Ctrl+Shift+Esc` (`UserHotkey`) latched until explicitly reset and preventing other
+        // threads or `computer_permissions` probes from clearing an active stop.
+        if tool_name != "computer_permissions" {
+            let mut last = self.last_active_run.lock().await;
+            if let Some((prev_thread, prev_run)) = last.as_ref()
+                && prev_thread == &ctx.thread_id.0
+                && prev_run != &ctx.run_id.0
+            {
                 self.kill_switch.clear_turn_takeover();
             }
+            *last = Some((ctx.thread_id.0.clone(), ctx.run_id.0.clone()));
         }
         // Pick up any policy updates written by Desktop Settings -> 桌面与浏览器 immediately.
         self.runtime
@@ -1209,13 +1297,16 @@ impl ComputerUseMcpSubroute {
                     .map(str::to_owned)
                     .collect();
                 if apps.is_empty() {
-                    return Err("`apps` must contain at least one application name or bundle ID".into());
+                    return Err(
+                        "`apps` must contain at least one application name or bundle ID".into(),
+                    );
                 }
                 let windows = self.backend.list_windows().await.unwrap_or_default();
                 let mut results = Vec::with_capacity(apps.len());
                 for app_query in apps {
                     if let Some(reason) = PolicyEngine::hard_block_app_query(&app_query) {
-                        results.push(json!({ "app": app_query, "granted": false, "reason": reason }));
+                        results
+                            .push(json!({ "app": app_query, "granted": false, "reason": reason }));
                         continue;
                     }
                     let matched_win = windows.iter().find(|w| {
@@ -1262,7 +1353,9 @@ impl ComputerUseMcpSubroute {
                         }
                         PolicyDecision::HardBlocked { reason }
                         | PolicyDecision::Denied { reason } => {
-                            results.push(json!({ "app": app_query, "granted": false, "reason": reason }));
+                            results.push(
+                                json!({ "app": app_query, "granted": false, "reason": reason }),
+                            );
                         }
                         PolicyDecision::PromptUser { can_persist } => {
                             let outcome = ApprovalGate::request_approval(
@@ -1279,6 +1372,9 @@ impl ComputerUseMcpSubroute {
                             )
                             .await
                             .map_err(|e| e.to_string())?;
+                            if self.kill_switch.is_tripped() {
+                                return Err("全局急停已激活，已中止应用授权".to_owned());
+                            }
                             match outcome {
                                 ApprovalOutcome::AllowForSession => {
                                     self.runtime
@@ -1333,6 +1429,9 @@ impl ComputerUseMcpSubroute {
                 if outcome == ApprovalOutcome::Deny {
                     return Err("用户拒绝了读取剪贴板请求".into());
                 }
+                if self.kill_switch.is_tripped() {
+                    return Err("全局急停已激活，已阻止读取剪贴板".into());
+                }
                 let text = read_system_clipboard().map_err(|e| e.to_string())?;
                 Ok(McpToolOutput::ok(
                     serde_json::to_string_pretty(&json!({ "text": text }))
@@ -1340,6 +1439,9 @@ impl ComputerUseMcpSubroute {
                 ))
             }
             "computer_write_clipboard" => {
+                if ctx.plan_mode {
+                    return Err("当前处于计划模式，已禁止写入剪贴板".into());
+                }
                 let text = args
                     .get("text")
                     .and_then(Value::as_str)
@@ -1361,6 +1463,9 @@ impl ComputerUseMcpSubroute {
                 if outcome == ApprovalOutcome::Deny {
                     return Err("用户拒绝了写入剪贴板请求".into());
                 }
+                if self.kill_switch.is_tripped() {
+                    return Err("全局急停已激活，已阻止写入剪贴板".into());
+                }
                 write_system_clipboard(text).map_err(|e| e.to_string())?;
                 Ok(McpToolOutput::ok(
                     json!({ "writtenChars": text.chars().count() }).to_string(),
@@ -1376,11 +1481,23 @@ impl ComputerUseMcpSubroute {
                 Ok(McpToolOutput::ok(json_str))
             }
             "computer_windows" => {
-                let windows = self
+                let mut windows = self
                     .backend
                     .list_windows()
                     .await
                     .map_err(|e| e.to_string())?;
+                for win in &mut windows {
+                    let blocked = win.is_sensitive_excluded
+                        || matches!(
+                            self.runtime
+                                .evaluate_app_for_thread(&ctx.thread_id.0, &win.identity)
+                                .await,
+                            PolicyDecision::HardBlocked { .. } | PolicyDecision::Denied { .. }
+                        );
+                    if blocked {
+                        win.title.clear();
+                    }
+                }
                 let json_str = serde_json::to_string_pretty(&windows).map_err(|e| e.to_string())?;
                 Ok(McpToolOutput::ok(json_str))
             }
@@ -1415,10 +1532,9 @@ impl ComputerUseMcpSubroute {
                     .await
                     .map_err(|err| err.to_string())?;
                 if let Some(id) = display_id {
-                    let matched = displays
-                        .iter()
-                        .find(|d| d.id == id)
-                        .ok_or_else(|| format!("找不到显示器 `{id}`，请先调用 computer_displays 查看可用列表"))?;
+                    let matched = displays.iter().find(|d| d.id == id).ok_or_else(|| {
+                        format!("找不到显示器 `{id}`，请先调用 computer_displays 查看可用列表")
+                    })?;
                     self.runtime
                         .set_thread_display(&ctx.thread_id.0, Some(matched.id.clone()), isolate)
                         .await;
@@ -1550,10 +1666,8 @@ impl ComputerUseMcpSubroute {
                     .get("maxDepth")
                     .and_then(Value::as_u64)
                     .map_or(12u8, |d| d.clamp(1, 16) as u8);
-                let wanted_ids: Option<Vec<String>> = args
-                    .get("elementIds")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
+                let wanted_ids: Option<Vec<String>> =
+                    args.get("elementIds").and_then(Value::as_array).map(|arr| {
                         arr.iter()
                             .filter_map(Value::as_str)
                             .map(str::to_owned)
@@ -1589,7 +1703,10 @@ impl ComputerUseMcpSubroute {
                     .get("axAction")
                     .or_else(|| args.get("action"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| "missing required `axAction` (or `action`) name (e.g. AXPress, AXShowMenu)".to_owned())?
+                    .ok_or_else(|| {
+                        "missing required `axAction` (or `action`) name (e.g. AXPress, AXShowMenu)"
+                            .to_owned()
+                    })?
                     .to_owned();
                 let report = self
                     .runtime
@@ -2122,7 +2239,7 @@ impl ScreenshotCache {
 
 struct BrowserUseMcpSubroute {
     profile_dir: PathBuf,
-    site_policy: Arc<Mutex<SitePolicy>>,
+    site_policy: Arc<std::sync::RwLock<SitePolicy>>,
     approval_gate: Arc<HostApprovalGate>,
     kill_switch: KillSwitch,
     storage: StorageHandle,
@@ -2167,7 +2284,7 @@ impl BrowserUseMcpSubroute {
 
     async fn reload_site_policy(&self) -> SitePolicy {
         let fresh = SitePolicy::load_from_profile(&self.profile_dir);
-        *self.site_policy.lock().await = fresh.clone();
+        *self.site_policy.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
         fresh
     }
     fn default_browser_profile(&self) -> BrowserProfileKind {
@@ -2278,7 +2395,7 @@ impl BrowserUseMcpSubroute {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing required `url` string".to_owned())?;
                 let decision = {
-                    let guard = self.site_policy.lock().await;
+                    let guard = self.site_policy.read().unwrap_or_else(|p| p.into_inner());
                     guard.evaluate_url(url).map_err(|e| e.to_string())?
                 };
                 let probe = probe_cef_runtime();
@@ -2298,7 +2415,6 @@ impl BrowserUseMcpSubroute {
                 ))
             }
             "browser_attach_chrome" => {
-                let policy = self.site_policy.lock().await.clone();
                 if args.as_object().is_some_and(|a| {
                     a.keys()
                         .any(|k| !matches!(k.as_str(), "source" | "url" | "threadId" | "runId"))
@@ -2316,8 +2432,9 @@ impl BrowserUseMcpSubroute {
                         run,
                         source,
                         args.get("url").and_then(Value::as_str),
-                        policy,
+                        Arc::clone(&self.site_policy),
                         &gate,
+                        &self.kill_switch,
                     )
                     .await?;
                 Ok(McpToolOutput::ok(tab.to_string()))
@@ -2337,8 +2454,8 @@ impl BrowserUseMcpSubroute {
                     .unwrap_or_else(|| "about:blank".to_owned());
                 if let SiteAccessDecision::Deny { reason } = self
                     .site_policy
-                    .lock()
-                    .await
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
                     .evaluate_url(&url)
                     .map_err(|e| e.to_string())?
                 {
@@ -2618,12 +2735,16 @@ impl BrowserUseMcpSubroute {
                     let width = args
                         .get("width")
                         .and_then(Value::as_u64)
-                        .ok_or_else(|| "missing required `width` integer (or set reset=true)".to_owned())?
+                        .ok_or_else(|| {
+                            "missing required `width` integer (or set reset=true)".to_owned()
+                        })?
                         .clamp(320, 1920) as u32;
                     let height = args
                         .get("height")
                         .and_then(Value::as_u64)
-                        .ok_or_else(|| "missing required `height` integer (or set reset=true)".to_owned())?
+                        .ok_or_else(|| {
+                            "missing required `height` integer (or set reset=true)".to_owned()
+                        })?
                         .clamp(200, 1280) as u32;
                     let dpr = args
                         .get("deviceScaleFactor")
@@ -2662,6 +2783,9 @@ impl BrowserUseMcpSubroute {
                 ))
             }
             "browser_upload_image" => {
+                if ctx.plan_mode {
+                    return Err("当前处于计划模式，已禁止向网页上传图片".into());
+                }
                 let ref_id = args
                     .get("refId")
                     .or_else(|| args.get("ref_id"))
@@ -2671,23 +2795,29 @@ impl BrowserUseMcpSubroute {
                     .get("filename")
                     .and_then(Value::as_str)
                     .unwrap_or("screenshot.png");
-                let bytes = if let Some(shot_id) = args.get("screenshotId").and_then(Value::as_str) {
+                let bytes = if let Some(shot_id) = args.get("screenshotId").and_then(Value::as_str)
+                {
                     self.screenshot_cache
                         .lock()
                         .await
                         .get(thread, shot_id)
-                        .ok_or_else(|| format!("找不到缓存的截图 `{shot_id}`，请先执行 browser_screenshot"))?
+                        .ok_or_else(|| {
+                            format!("找不到缓存的截图 `{shot_id}`，请先执行 browser_screenshot")
+                        })?
                 } else if let Some(b64) = args.get("base64").and_then(Value::as_str) {
-                    let clean = b64
-                        .split_once(',')
-                        .map(|(_, rest)| rest)
-                        .unwrap_or(b64);
+                    let clean = b64.split_once(',').map(|(_, rest)| rest).unwrap_or(b64);
                     base64::engine::general_purpose::STANDARD
                         .decode(clean.as_bytes())
                         .map_err(|e| format!("base64 图片解码失败：{e}"))?
                 } else if let Some(path_str) = args.get("path").and_then(Value::as_str) {
                     let root = self.resolve_workspace_root(ctx).await?;
-                    let valid = SitePolicy::validate_upload_path(&root, Path::new(path_str))
+                    let raw_path = Path::new(path_str);
+                    let candidate = if raw_path.is_absolute() {
+                        raw_path.to_path_buf()
+                    } else {
+                        root.join(raw_path)
+                    };
+                    let valid = SitePolicy::validate_upload_path(&root, &candidate)
                         .map_err(|e| e.to_string())?;
                     std::fs::read(&valid).map_err(|e| format!("无法读取图片文件：{e}"))?
                 } else {
@@ -2712,7 +2842,15 @@ impl BrowserUseMcpSubroute {
                         .await?;
                     turn.tab
                         .runner
-                        .upload_image_bytes(ref_id, &bytes, filename, thread, run, id, gate.as_ref())
+                        .upload_image_bytes(
+                            ref_id,
+                            &bytes,
+                            filename,
+                            thread,
+                            run,
+                            id,
+                            gate.as_ref(),
+                        )
                         .await?
                 };
                 Ok(McpToolOutput::ok(
@@ -2720,10 +2858,10 @@ impl BrowserUseMcpSubroute {
                 ))
             }
             "browser_recording" => {
-                let rec_action = args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing required `action` (start|capture|status|stop|cancel|scripted)".to_owned())?;
+                let rec_action = args.get("action").and_then(Value::as_str).ok_or_else(|| {
+                    "missing required `action` (start|capture|status|stop|cancel|scripted)"
+                        .to_owned()
+                })?;
                 let format = match args.get("format").and_then(Value::as_str) {
                     Some("webm") => RecordingFormat::Webm,
                     _ => RecordingFormat::Gif,
@@ -2744,7 +2882,8 @@ impl BrowserUseMcpSubroute {
 
                 match rec_action {
                     "start" => {
-                        let mut session = ActiveRecording::new(id, format, fps, show_cursor, max_width);
+                        let mut session =
+                            ActiveRecording::new(id, format, fps, show_cursor, max_width);
                         let initial_png = if local_chrome::is_grant(id) {
                             self.local_chrome
                                 .find(id, thread, run)
@@ -2780,7 +2919,10 @@ impl BrowserUseMcpSubroute {
                             .and_then(Value::as_array)
                             .filter(|a| a.len() == 2)
                             .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?]));
-                        let clicked = args.get("clicked").and_then(Value::as_bool).unwrap_or(false);
+                        let clicked = args
+                            .get("clicked")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let delay_ms = args
                             .get("delayMs")
                             .and_then(Value::as_u64)
@@ -2805,9 +2947,9 @@ impl BrowserUseMcpSubroute {
                             turn.tab.runner.capture_png_bytes().await?
                         };
                         let mut map = self.recordings.lock().await;
-                        let rec = map
-                            .get_mut(&rec_key)
-                            .ok_or_else(|| "当前标签页未处于录屏状态，请先调用 action=start".to_owned())?;
+                        let rec = map.get_mut(&rec_key).ok_or_else(|| {
+                            "当前标签页未处于录屏状态，请先调用 action=start".to_owned()
+                        })?;
                         rec.push_frame(png, delay_ms, cursor, clicked);
                         Ok(McpToolOutput::ok(
                             serde_json::to_string_pretty(&rec.status_json())
@@ -2831,6 +2973,9 @@ impl BrowserUseMcpSubroute {
                         ))
                     }
                     "stop" => {
+                        if ctx.plan_mode {
+                            return Err("当前处于计划模式，已禁止将录屏写入工作区".into());
+                        }
                         let output_path = args
                             .get("outputPath")
                             .and_then(Value::as_str)
@@ -2842,35 +2987,52 @@ impl BrowserUseMcpSubroute {
                             .await
                             .remove(&rec_key)
                             .ok_or_else(|| "当前标签页没有进行中的录屏".to_owned())?;
-                        let (saved, actual_fmt, bytes) = if local_chrome::is_grant(id) {
-                            let tab = self.local_chrome.find(id, thread, run).await?;
-                            tab.encode_recording_to_file(
-                                &mut session,
-                                Path::new(output_path),
-                                &root,
-                            )
-                            .await?
-                        } else {
-                            let turn = self
-                                .sidecar
-                                .acquire_cef_turn(
-                                    id,
-                                    self.default_browser_profile(),
-                                    thread,
-                                    run,
-                                    AgentControlOp::Begin,
-                                )
-                                .await?;
-                            if let Ok(png) = turn.tab.runner.capture_png_bytes().await {
-                                session.push_frame(png, 250, None, false);
+                        let encode_res: Result<(PathBuf, RecordingFormat, usize), String> =
+                            if local_chrome::is_grant(id) {
+                                match self.local_chrome.find(id, thread, run).await {
+                                    Ok(tab) => {
+                                        tab.encode_recording_to_file(
+                                            &mut session,
+                                            Path::new(output_path),
+                                            &root,
+                                        )
+                                        .await
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            } else {
+                                match self
+                                    .sidecar
+                                    .acquire_cef_turn(
+                                        id,
+                                        self.default_browser_profile(),
+                                        thread,
+                                        run,
+                                        AgentControlOp::Begin,
+                                    )
+                                    .await
+                                {
+                                    Ok(turn) => {
+                                        if let Ok(png) = turn.tab.runner.capture_png_bytes().await {
+                                            session.push_frame(png, 250, None, false);
+                                        }
+                                        encode_recording_to_file(
+                                            &turn.tab.runner,
+                                            &session,
+                                            Path::new(output_path),
+                                            &root,
+                                        )
+                                        .await
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            };
+                        let (saved, actual_fmt, bytes) = match encode_res {
+                            Ok(result) => result,
+                            Err(err) => {
+                                self.recordings.lock().await.insert(rec_key, session);
+                                return Err(err);
                             }
-                            encode_recording_to_file(
-                                &turn.tab.runner,
-                                &session,
-                                Path::new(output_path),
-                                &root,
-                            )
-                            .await?
                         };
                         Ok(McpToolOutput::ok(
                             serde_json::to_string_pretty(&json!({
@@ -2884,10 +3046,15 @@ impl BrowserUseMcpSubroute {
                         ))
                     }
                     "scripted" => {
+                        if ctx.plan_mode {
+                            return Err("当前处于计划模式，已禁止执行脚本化录屏写入工作区".into());
+                        }
                         let output_path = args
                             .get("outputPath")
                             .and_then(Value::as_str)
-                            .ok_or_else(|| "scripted 需要提供工作区内输出路径 `outputPath`".to_owned())?;
+                            .ok_or_else(|| {
+                                "scripted 需要提供工作区内输出路径 `outputPath`".to_owned()
+                            })?;
                         let steps_val = args
                             .get("steps")
                             .cloned()
@@ -2983,6 +3150,9 @@ impl BrowserUseMcpSubroute {
                         ))
                     }
                     "paste" => {
+                        if ctx.plan_mode {
+                            return Err("当前处于计划模式，已禁止向网页粘贴内容".into());
+                        }
                         let text = self
                             .virtual_clipboards
                             .lock()
@@ -3047,7 +3217,11 @@ impl BrowserUseMcpSubroute {
                     .get("summary")
                     .and_then(Value::as_str)
                     .unwrap_or("批量授权本次运行的浏览器访问域名");
-                let policy = self.site_policy.lock().await.clone();
+                let policy = self
+                    .site_policy
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 let mut denied = Vec::new();
                 let mut candidate_domains = Vec::new();
                 for domain in &domains {
@@ -3079,13 +3253,14 @@ impl BrowserUseMcpSubroute {
                         action_kind: "browser_update_plan".to_owned(),
                         origin: None,
                         can_persist: false,
-                        reason: format!(
-                            "{summary}\n拟访问域名：{}",
-                            candidate_domains.join(", ")
-                        ),
+                        hard_high_risk: true,
+                        reason: format!("{summary}\n拟访问域名：{}", candidate_domains.join(", ")),
                     },
                 )
                 .await?;
+                if self.kill_switch.is_tripped() {
+                    return Err("全局急停已激活，已中止域名访问授权".to_owned());
+                }
                 let approved = decision == BrowserApprovalOutcome::Allow;
                 Ok(McpToolOutput::ok(
                     serde_json::to_string_pretty(&json!({
@@ -3133,7 +3308,10 @@ impl BrowserUseMcpSubroute {
             }
             "browser_query" => {
                 let query = BrowserElementQuery {
-                    selector: args.get("selector").and_then(Value::as_str).map(str::to_owned),
+                    selector: args
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     role: args.get("role").and_then(Value::as_str).map(str::to_owned),
                     text: args.get("text").and_then(Value::as_str).map(str::to_owned),
                     label: args.get("label").and_then(Value::as_str).map(str::to_owned),
@@ -3141,7 +3319,10 @@ impl BrowserUseMcpSubroute {
                         .get("placeholder")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
-                    test_id: args.get("testId").and_then(Value::as_str).map(str::to_owned),
+                    test_id: args
+                        .get("testId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     frame_selector: args
                         .get("frameSelector")
                         .and_then(Value::as_str)
@@ -3238,6 +3419,9 @@ impl BrowserUseMcpSubroute {
                 ))
             }
             "browser_download_media" => {
+                if ctx.plan_mode {
+                    return Err("当前处于计划模式，已禁止下载并写入工作区文件".into());
+                }
                 let ref_id = args
                     .get("refId")
                     .or_else(|| args.get("ref_id"))
@@ -3248,7 +3432,9 @@ impl BrowserUseMcpSubroute {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing required `saveTo` workspace file path".to_owned())?;
                 if args.get("workspaceRoot").is_some() {
-                    return Err("工作区根目录由宿主决定，不允许调用方传入 `workspaceRoot`".to_owned());
+                    return Err(
+                        "工作区根目录由宿主决定，不允许调用方传入 `workspaceRoot`".to_owned()
+                    );
                 }
                 let root = self.resolve_workspace_root(ctx).await?;
                 let result = if local_chrome::is_grant(id) {
@@ -3316,9 +3502,9 @@ impl BrowserUseMcpSubroute {
                                         tab_id: tid.clone(),
                                         state: TabControlState::AwaitingHumanTakeover {
                                             thread_id: thread.to_owned(),
-                                            reason: note
-                                                .clone()
-                                                .unwrap_or_else(|| "Agent 已交接该标签页供人工查看".into()),
+                                            reason: note.clone().unwrap_or_else(|| {
+                                                "Agent 已交接该标签页供人工查看".into()
+                                            }),
                                         },
                                     })
                                     .await,
@@ -3330,18 +3516,43 @@ impl BrowserUseMcpSubroute {
                             "note": note,
                         }));
                     } else {
-                        if let Some(tab) = self.sidecar.runners.lock().await.remove(&tid)
-                            && let Ok(turn) =
-                                CefTurn::acquire(client.clone(), tab, &tid, run, AgentControlOp::Begin)
+                        let tab = self.sidecar.runners.lock().await.get(&tid).cloned();
+                        let close_result = if let Some(tab) = tab {
+                            match CefTurn::acquire(
+                                client.clone(),
+                                tab,
+                                &tid,
+                                run,
+                                AgentControlOp::Begin,
+                            )
+                            .await
+                            {
+                                Ok(turn) => {
+                                    turn.control(
+                                        AgentControlOp::Close,
+                                        uuid::Uuid::new_v4().to_string(),
+                                    )
                                     .await
-                        {
-                            drop(
-                                turn.control(AgentControlOp::Close, uuid::Uuid::new_v4().to_string())
-                                    .await,
-                            );
+                                }
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            Ok(())
+                        };
+                        match close_result {
+                            Ok(()) => {
+                                self.sidecar.runners.lock().await.remove(&tid);
+                                client.detach_cdp_session(&tid);
+                                closed.push(tid);
+                            }
+                            Err(err) => {
+                                kept.push(json!({
+                                    "tabId": tid,
+                                    "status": "kept_on_error",
+                                    "note": err,
+                                }));
+                            }
                         }
-                        client.detach_cdp_session(&tid);
-                        closed.push(tid);
                     }
                 }
                 Ok(McpToolOutput::ok(
@@ -3530,18 +3741,18 @@ impl BrowserUseMcpSubroute {
                     .ok_or_else(|| "missing required `actions` array".to_owned())?;
                 let actions: Vec<BrowserAction> = serde_json::from_value(raw_actions)
                     .map_err(|e| format!("invalid browser actions payload: {e}"))?;
+                if ctx.plan_mode && actions.iter().any(browser_action_is_mutating) {
+                    return Err(
+                        "当前处于计划模式，仅允许只读浏览与观察，已禁止点击、输入、上传或脚本执行操作"
+                            .into(),
+                    );
+                }
                 let stop_on_navigation = match args.get("stopOnNavigation") {
                     None => true,
                     Some(value) => value.as_bool().ok_or("stopOnNavigation 必须是布尔值")?,
                 };
-                self.execute_browser_batch(
-                    id,
-                    ctx,
-                    actions,
-                    stop_on_navigation,
-                    gate.as_ref(),
-                )
-                .await
+                self.execute_browser_batch(id, ctx, actions, stop_on_navigation, gate.as_ref())
+                    .await
             }
             other => Err(format!("unknown browser-use tool: {other}")),
         }
@@ -3660,7 +3871,9 @@ impl BrowserUseMcpSubroute {
         for step in report.steps {
             let mut screenshot_id: Option<String> = None;
             if let Some(b64) = step.screenshot_base64 {
-                if let Ok(raw_png) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                if let Ok(raw_png) =
+                    base64::engine::general_purpose::STANDARD.decode(b64.as_bytes())
+                {
                     let sid = format!("bshot_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
                     self.screenshot_cache
                         .lock()
@@ -3670,7 +3883,9 @@ impl BrowserUseMcpSubroute {
                 }
                 blocks.push(McpContentBlock::Image {
                     data_base64: b64,
-                    mime_type: "image/png".to_owned(),
+                    mime_type: step
+                        .screenshot_mime_type
+                        .unwrap_or_else(|| "image/png".to_owned()),
                 });
             }
             steps_json.push(json!({

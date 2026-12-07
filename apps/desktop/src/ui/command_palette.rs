@@ -109,7 +109,7 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
         let commands = [
             (
                 "新建会话",
-                "回到空白引导页并开始新任务",
+                "回到空白引导页并开始新会话",
                 if cfg!(target_os = "macos") {
                     "⌘N"
                 } else {
@@ -208,8 +208,8 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::OpenBrowserUseSettings,
             ),
             (
-                "电脑控制设置（Computer Use）",
-                "开关电脑控制、查看辅助功能与屏幕录制权限",
+                "桌面控制设置（Computer Use）",
+                "开关桌面控制、查看辅助功能与屏幕录制权限",
                 "",
                 &icons::LAPTOP,
                 PaletteAction::OpenComputerUseSettings,

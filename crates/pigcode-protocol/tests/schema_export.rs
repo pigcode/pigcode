@@ -14,13 +14,11 @@ use pigcode_protocol::methods::{
     RelayAcknowledgeParams, RelayAcknowledgeResult, RequestResolvedParams, RunAnswerQuestionParams,
     RunAnswerQuestionResult, RunInterruptParams, RunInterruptResult, RunRespondApprovalParams,
     RunRespondApprovalResult, RunStartParams, RunStartResult, RunSteerParams, RunSteerResult,
-    ThreadCompactParams, ThreadCompactResult, ThreadForkParams, ThreadRewindParams,
-    ThreadRewindResult, ThreadRewoundParams,
-    SkillListResult,
-    TerminalExitNotification, TerminalOpenParams, TerminalOpenResult, TerminalOutputNotification,
-    ThreadCreateParams, ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsParams,
-    ThreadListParams, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
-    notifications,
+    SkillListResult, TerminalExitNotification, TerminalOpenParams, TerminalOpenResult,
+    TerminalOutputNotification, ThreadCompactParams, ThreadCompactResult, ThreadCreateParams,
+    ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsParams, ThreadForkParams,
+    ThreadListParams, ThreadRewindParams, ThreadRewindResult, ThreadRewoundParams,
+    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams, notifications,
 };
 use pigcode_protocol::schema::{
     DART_SRC_RELATIVE_DIR, PROTOCOL_SCHEMA_ID, PROTOCOL_SCHEMA_RELATIVE_PATH, check_workspace,

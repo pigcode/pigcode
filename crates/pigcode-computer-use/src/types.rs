@@ -96,10 +96,7 @@ pub fn resolve_text_selection_range(
                 "文本 `{text}` 在控件中出现多次，请提供 `prefix` 或 `suffix` 消歧"
             ));
         }
-        let step = haystack[abs..]
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
         offset = abs + step;
     }
     let Some(byte_start) = matches.first().copied() else {
@@ -531,32 +528,49 @@ pub fn compute_ax_diff(
             actions: n.actions.as_slice(),
         }
     }
-    fn ax_identity_key(n: &AxNode, ordinal: usize) -> AxIdentityKey<'_> {
-        AxIdentityKey {
-            role: n.role.as_str(),
-            name: n.name.as_deref().unwrap_or(""),
-            bounds: n.bounds.map(|b| (b.x, b.y, b.width, b.height)),
-            ordinal: if n.name.is_none() && n.bounds.is_none() {
-                ordinal
-            } else {
-                0
-            },
-        }
-    }
-
+    type BaseKey<'a> = (&'a str, &'a str, Option<(i32, i32, u32, u32)>);
+    let mut prev_counts: std::collections::HashMap<BaseKey<'_>, usize> =
+        std::collections::HashMap::with_capacity(prev.len());
     let mut prev_map = std::collections::HashMap::with_capacity(prev.len());
-    for (idx, node) in prev.iter().enumerate() {
-        prev_map.insert(ax_identity_key(node, idx), node);
+    for node in prev {
+        let base: BaseKey<'_> = (
+            node.role.as_str(),
+            node.name.as_deref().unwrap_or(""),
+            node.bounds.map(|b| (b.x, b.y, b.width, b.height)),
+        );
+        let ord = prev_counts.entry(base).or_insert(0);
+        let key = AxIdentityKey {
+            role: base.0,
+            name: base.1,
+            bounds: base.2,
+            ordinal: *ord,
+        };
+        *ord += 1;
+        prev_map.insert(key, node);
     }
 
+    let mut curr_counts: std::collections::HashMap<BaseKey<'_>, usize> =
+        std::collections::HashMap::with_capacity(current.len());
     let mut matched_prev = std::collections::HashSet::new();
     let mut added = Vec::new();
     let mut changed = Vec::new();
     let mut unchanged_id_remaps = Vec::new();
     let mut unchanged_count = 0usize;
 
-    for (idx, node) in current.iter().enumerate() {
-        let key = ax_identity_key(node, idx);
+    for node in current {
+        let base = (
+            node.role.as_str(),
+            node.name.as_deref().unwrap_or(""),
+            node.bounds.map(|b| (b.x, b.y, b.width, b.height)),
+        );
+        let ord = curr_counts.entry(base).or_insert(0);
+        let key = AxIdentityKey {
+            role: base.0,
+            name: base.1,
+            bounds: base.2,
+            ordinal: *ord,
+        };
+        *ord += 1;
         if let Some(old) = prev_map.get(&key) {
             matched_prev.insert(old.id.as_str());
             if ax_fingerprint(old) == ax_fingerprint(node) {
@@ -613,6 +627,8 @@ impl TargetContext {
         let same_window = match (&self.window, &current.window) {
             (Some(expected), Some(current)) => {
                 expected.same_window(current)
+                    && expected.onscreen == current.onscreen
+                    && expected.is_minimized == current.is_minimized
                     && (self.coordinate.is_none() || expected.bounds == current.bounds)
             }
             (None, None) => true,
@@ -637,6 +653,10 @@ pub enum PermissionState {
     NotApplicable,
 }
 
+const fn default_not_applicable() -> PermissionState {
+    PermissionState::NotApplicable
+}
+
 /// Cross-platform OS permission diagnostic snapshot shown in Settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -645,6 +665,9 @@ pub struct PermissionStatus {
     pub screen_capture: PermissionState,
     pub accessibility: PermissionState,
     pub input_injection: PermissionState,
+    /// Dedicated Input Monitoring status (`CGPreflightListenEventAccess` on macOS, `NotApplicable` elsewhere).
+    #[serde(default = "default_not_applicable")]
+    pub input_monitoring: PermissionState,
     pub recommended_tier: ExecutionTier,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guidance: Vec<String>,

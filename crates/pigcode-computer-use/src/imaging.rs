@@ -126,7 +126,16 @@ pub fn downsample_rgba_exact(
         return Ok(src.to_vec());
     }
 
-    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let expected_dst = (dw as usize)
+        .checked_mul(dh as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(ImagingError::InvalidBufferLength {
+            width: dw,
+            height: dh,
+            expected: usize::MAX,
+            actual: 0,
+        })?;
+    let mut dst = vec![0u8; expected_dst];
     let scale_x = f64::from(src_w) / f64::from(dw);
     let scale_y = f64::from(src_h) / f64::from(dh);
 
@@ -251,9 +260,7 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Imagi
 
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     decoder.set_transformations(
-        png::Transformations::EXPAND
-            | png::Transformations::STRIP_16
-            | png::Transformations::ALPHA,
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
     );
     let mut reader = decoder
         .read_info()
@@ -267,6 +274,15 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Imagi
         return Err(ImagingError::PngDecode(format!(
             "PNG dimensions {}x{} exceed safety cap ({MAX_PNG_DECODE_DIM})",
             header.width, header.height
+        )));
+    }
+    let expanded_rgba_bytes = (header.width as usize)
+        .checked_mul(header.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| ImagingError::PngDecode("PNG RGBA buffer size overflow".to_owned()))?;
+    if expanded_rgba_bytes > MAX_PNG_DECODE_BYTES {
+        return Err(ImagingError::PngDecode(format!(
+            "PNG expanded RGBA buffer ({expanded_rgba_bytes} bytes) exceeds safety cap ({MAX_PNG_DECODE_BYTES} bytes)"
         )));
     }
     let output_size = reader

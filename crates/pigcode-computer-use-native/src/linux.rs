@@ -172,6 +172,16 @@ impl LinuxNativeBackend {
                 "请在窗口绑定批次之外打开应用".to_owned(),
             ));
         }
+        if let ComputerAction::OpenApp { app } = action {
+            let (_launch, identity) = resolve_linux_launch_target(app)?;
+            if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+                return Err(BackendError::PermissionDenied(reason));
+            }
+            return Ok(TargetContext {
+                app_identity: Some(identity),
+                ..Default::default()
+            });
+        }
         let coordinate = if action.uses_cursor_position() {
             Some(self.cursor_position_sync()?)
         } else {
@@ -199,26 +209,17 @@ impl LinuxNativeBackend {
                 ..Default::default()
             });
         }
-        if let ComputerAction::OpenApp { app } = action {
-            let (_launch, identity) = resolve_linux_launch_target(app)?;
-            if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
-                return Err(BackendError::PermissionDenied(reason));
-            }
-            return Ok(TargetContext {
-                app_identity: Some(identity),
-                ..Default::default()
-            });
-        }
         let window = input_window(windows, window_id, coordinate)?;
         if let Some(point) = coordinate {
             self.verify_pointer_window(&window, point)?;
         }
-        if let ComputerAction::Drag { end: [x, y], .. } = action
-            && !window.bounds.contains(*x, *y)
-        {
-            return Err(BackendError::Execution(
-                "拖拽的起点和终点必须在同一个窗口内".to_owned(),
-            ));
+        if let ComputerAction::Drag { end, .. } = action {
+            if !window.bounds.contains(end[0], end[1]) {
+                return Err(BackendError::Execution(
+                    "拖拽的起点和终点必须在同一个窗口内".to_owned(),
+                ));
+            }
+            self.verify_pointer_window(&window, *end)?;
         }
         Ok(TargetContext {
             window: Some(window),
@@ -393,13 +394,15 @@ impl LinuxNativeBackend {
         let atom_active_win = intern_atom(&conn, b"_NET_ACTIVE_WINDOW")?;
         let atom_wm_name = intern_atom(&conn, b"_NET_WM_NAME")?;
         let atom_wm_pid = intern_atom(&conn, b"_NET_WM_PID")?;
+        let atom_gtk_app_id = intern_atom(&conn, b"_GTK_APPLICATION_ID")?;
         let atom_utf8 = intern_atom(&conn, b"UTF8_STRING")?;
 
-        let active_wid = conn
+        let mut active_wid = conn
             .get_property(false, root, atom_active_win, AtomEnum::WINDOW, 0, 1)
             .ok()
             .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32()?.next());
+            .and_then(|r| r.value32()?.next())
+            .filter(|&w| w != 0);
 
         let read_windows = |atom| -> Option<Vec<Window>> {
             let reply = conn
@@ -410,7 +413,7 @@ impl LinuxNativeBackend {
             Some(reply.value32()?.collect())
         };
         // EWMH reports the stacking list bottom-to-top. Hit matching needs the frontmost window first.
-        let client_wids =
+        let mut client_wids =
             if let Some(mut stacking) = read_windows(atom_stacking).filter(|w| !w.is_empty()) {
                 stacking.reverse();
                 stacking
@@ -418,11 +421,51 @@ impl LinuxNativeBackend {
                 read_windows(atom_client_list).unwrap_or_default()
             };
 
+        // Bare Xvfb (no EWMH window manager) leaves `_NET_CLIENT_LIST*` empty; fall back to
+        // querying viewable top-level windows directly from the root tree.
+        if client_wids.is_empty()
+            && let Ok(Ok(tree)) = conn.query_tree(root).map(|c| c.reply())
+        {
+            use x11rb::protocol::xproto::MapState;
+            let mut viewable = Vec::new();
+            for wid in tree.children.into_iter().rev() {
+                if let Ok(Ok(attrs)) = conn.get_window_attributes(wid).map(|c| c.reply())
+                    && attrs.map_state == MapState::VIEWABLE
+                    && !attrs.override_redirect
+                {
+                    viewable.push(wid);
+                }
+            }
+            client_wids = viewable;
+        }
+        if active_wid.is_none()
+            && let Ok(Ok(focus)) = conn.get_input_focus().map(|c| c.reply())
+            && focus.focus > 1
+        {
+            let mut cur = focus.focus;
+            for _ in 0..16 {
+                if client_wids.contains(&cur) {
+                    active_wid = Some(cur);
+                    break;
+                }
+                let Ok(Ok(tree)) = conn.query_tree(cur).map(|c| c.reply()) else {
+                    break;
+                };
+                if tree.parent == 0 || tree.parent == root || tree.parent == cur {
+                    break;
+                }
+                cur = tree.parent;
+            }
+        }
+
         let mut out = Vec::new();
         for wid in client_wids {
             let Some(geom) = conn.get_geometry(wid).ok().and_then(|c| c.reply().ok()) else {
                 continue;
             };
+            if geom.width < 10 || geom.height < 10 {
+                continue;
+            }
             let coords = conn
                 .translate_coordinates(wid, root, 0, 0)
                 .ok()
@@ -453,21 +496,41 @@ impl LinuxNativeBackend {
                 .and_then(|c| c.reply().ok())
                 .and_then(|r| r.value32()?.next())
                 .unwrap_or(0);
-            let exe_name = std::fs::read_link(format!("/proc/{pid}/exe"))
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| "unknown".to_owned());
-            let desktop_id = wm_class
-                .split('\0')
-                .rfind(|s| !s.is_empty())
-                .map(|s| format!("{}.desktop", s.to_ascii_lowercase()));
+            let verified_exe = if pid != 0 {
+                std::fs::read_link(format!("/proc/{pid}/exe"))
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            } else {
+                None
+            };
+            let identity_unverified = verified_exe.is_none();
+            let exe_name = verified_exe.unwrap_or_else(|| "unknown".to_owned());
+            let gtk_app_id = read_x11_string(&conn, wid, atom_gtk_app_id, atom_utf8)
+                .map(|s| s.trim_matches('\0').trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let desktop_id = gtk_app_id
+                .map(|id| {
+                    if id.ends_with(".desktop") {
+                        id
+                    } else {
+                        format!("{id}.desktop")
+                    }
+                })
+                .or_else(|| {
+                    wm_class
+                        .split('\0')
+                        .rfind(|s| !s.is_empty())
+                        .map(|s| format!("{}.desktop", s.to_ascii_lowercase()))
+                });
+            let flatpak_id = atspi::read_linux_flatpak_id(pid);
 
             let identity = AppIdentity::Linux {
                 desktop_id,
-                flatpak_id: None,
+                flatpak_id,
                 exe_name,
             };
-            let is_sensitive_excluded = pid == my_pid
+            let is_sensitive_excluded = identity_unverified
+                || pid == my_pid
                 || self.excluded.contains(u64::from(wid))
                 || PolicyEngine::hard_block_reason(&identity).is_some();
 
@@ -525,9 +588,9 @@ impl LinuxNativeBackend {
         let root = conn.setup().roots[screen_num].root;
         let target_win = if let Some(wid_str) = window_id {
             let win = input_window(self.list_windows_sync()?, Some(wid_str), None)?;
-            win.window_id.parse::<u32>().map_err(|_| {
-                BackendError::NotFound(format!("invalid X11 window ID `{wid_str}`"))
-            })?
+            win.window_id
+                .parse::<u32>()
+                .map_err(|_| BackendError::NotFound(format!("invalid X11 window ID `{wid_str}`")))?
         } else {
             root
         };
@@ -605,7 +668,7 @@ impl LinuxNativeBackend {
         let sensitive_rects = if window_id.is_some() {
             Vec::new()
         } else {
-            let wins = self.list_windows_sync().unwrap_or_default();
+            let wins = self.list_windows_sync()?;
             compute_sensitive_rects(&wins, &display, w, h)
         };
 
@@ -629,7 +692,35 @@ impl LinuxNativeBackend {
         action: &ComputerAction,
         target: &TargetContext,
     ) -> Result<String, BackendError> {
-        if !action.is_read_only() && !matches!(action, ComputerAction::OpenApp { .. }) {
+        if let ComputerAction::OpenApp { app } = action {
+            let (launch, identity) =
+                resolve_linux_launch_target(app).map_err(BackendError::before_delivery)?;
+            if target.app_identity.as_ref() != Some(&identity) {
+                return Err(
+                    BackendError::NotFound("Linux 启动目标已变化，请重新观察".to_owned())
+                        .before_delivery(),
+                );
+            }
+            let mut cmd = match launch {
+                LinuxLaunchTarget::DesktopId(id) => {
+                    let mut c = std::process::Command::new("gtk-launch");
+                    c.args(["--", &id]);
+                    c
+                }
+                LinuxLaunchTarget::FlatpakId(id) => {
+                    let mut c = std::process::Command::new("flatpak");
+                    c.args(["run", "--", &id]);
+                    c
+                }
+            };
+            if let Some(disp) = &self.display_name {
+                cmd.env("DISPLAY", disp);
+            }
+            cmd.spawn()
+                .map_err(|e| BackendError::Execution(format!("启动 Linux 应用失败: {e}")))?;
+            return Ok(format!("launched `{}`", app.trim()));
+        }
+        if !action.is_read_only() {
             let window_id = target
                 .window
                 .as_ref()
@@ -742,33 +833,6 @@ impl LinuxNativeBackend {
                 }
                 Ok(format!("scrolled {direction:?} {amount}"))
             }
-            ComputerAction::OpenApp { app } => {
-                let (launch, identity) = resolve_linux_launch_target(app)?;
-                if target.app_identity.as_ref() != Some(&identity) {
-                    return Err(
-                        BackendError::NotFound("Linux 启动目标已变化，请重新观察".to_owned())
-                            .before_delivery(),
-                    );
-                }
-                let mut cmd = match launch {
-                    LinuxLaunchTarget::DesktopId(id) => {
-                        let mut c = std::process::Command::new("gtk-launch");
-                        c.args(["--", &id]);
-                        c
-                    }
-                    LinuxLaunchTarget::FlatpakId(id) => {
-                        let mut c = std::process::Command::new("flatpak");
-                        c.args(["run", "--", &id]);
-                        c
-                    }
-                };
-                if let Some(disp) = &self.display_name {
-                    cmd.env("DISPLAY", disp);
-                }
-                cmd.spawn()
-                    .map_err(|e| BackendError::Execution(format!("启动 Linux 应用失败: {e}")))?;
-                Ok(format!("launched `{}`", app.trim()))
-            }
             ComputerAction::FocusApp { .. } => {
                 let win = target
                     .window
@@ -821,7 +885,10 @@ impl LinuxNativeBackend {
                     std::thread::sleep(Duration::from_millis(8));
                 }
                 send_pointer_event(&conn, root, BUTTON_RELEASE_EVENT, 1, [0, 0])?;
-                Ok(format!("dragged ({}, {}) -> ({}, {})", start[0], start[1], end[0], end[1]))
+                Ok(format!(
+                    "dragged ({}, {}) -> ({}, {})",
+                    start[0], start[1], end[0], end[1]
+                ))
             }
             ComputerAction::MouseDown { button } => {
                 if let Some(point) = target.coordinate {
@@ -870,16 +937,28 @@ impl LinuxNativeBackend {
                     )
                     .before_delivery());
                 }
-                let _guard = crate::ClipboardGuard::swap_for_paste(text, *format)?;
+                let _guard = crate::ClipboardGuard::swap_for_paste_for_display(
+                    text,
+                    *format,
+                    self.display_name.as_deref(),
+                )
+                .map_err(BackendError::before_delivery)?;
                 let mut xdo = std::process::Command::new("xdotool");
                 if let Some(disp) = &self.display_name {
                     xdo.env("DISPLAY", disp);
                 }
-                if !xdo.args(["key", "--", "ctrl+v"]).status().is_ok_and(|s| s.success()) {
+                if !xdo
+                    .args(["key", "--", "ctrl+v"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
                     send_x11_key_combo_fallback(&conn, root, "Ctrl+V", 1)?;
                 }
                 std::thread::sleep(Duration::from_millis(80));
-                Ok(format!("pasted {} chars ({format:?})", text.chars().count()))
+                Ok(format!(
+                    "pasted {} chars ({format:?})",
+                    text.chars().count()
+                ))
             }
             ComputerAction::Key { combo, repeat } => {
                 let times = (*repeat).clamp(1, 100);
@@ -891,7 +970,7 @@ impl LinuxNativeBackend {
                 if xdo.status().is_ok_and(|s| s.success()) {
                     return Ok(format!("pressed `{combo}` x{times}"));
                 }
-                send_x11_key_combo_fallback(&conn, root, combo, times)?;
+                send_x11_key_combo_fallback(&conn, root, combo, u32::from(times))?;
                 Ok(format!("pressed `{combo}` x{times}"))
             }
             ComputerAction::HoldKey { combo, duration_ms } => {
@@ -900,13 +979,17 @@ impl LinuxNativeBackend {
                 if let Some(disp) = &self.display_name {
                     down.env("DISPLAY", disp);
                 }
-                if down.args(["keydown", "--", combo]).status().is_ok_and(|s| s.success()) {
+                if down
+                    .args(["keydown", "--", combo])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
                     std::thread::sleep(Duration::from_millis(ms));
                     let mut up = std::process::Command::new("xdotool");
                     if let Some(disp) = &self.display_name {
                         up.env("DISPLAY", disp);
                     }
-                    let _ = up.args(["keyup", "--", combo]).status();
+                    drop(up.args(["keyup", "--", combo]).status());
                     return Ok(format!("held `{combo}` for {ms}ms"));
                 }
                 send_x11_hold_key_fallback(&conn, root, combo, ms)?;
@@ -971,6 +1054,7 @@ impl PlatformBackend for LinuxNativeBackend {
                 } else {
                     PermissionState::NotDetermined
                 },
+                input_monitoring: PermissionState::NotApplicable,
                 recommended_tier: ExecutionTier::HeadlessCompositor,
                 guidance,
             })
@@ -1026,7 +1110,24 @@ impl PlatformBackend for LinuxNativeBackend {
                     ..Default::default()
                 });
             }
-            self.inspect_physical_target(action, window_id)
+            let mut ctx = self.inspect_physical_target(action, window_id)?;
+            if matches!(
+                action,
+                ComputerAction::Type { .. }
+                    | ComputerAction::Paste { .. }
+                    | ComputerAction::Key { .. }
+                    | ComputerAction::HoldKey { .. }
+            ) && let Some(win) = &ctx.window
+                && tokio::time::timeout(
+                    Duration::from_millis(400),
+                    atspi::focused_is_password(win.pid),
+                )
+                .await
+                .unwrap_or(false)
+            {
+                ctx.is_password_field = true;
+            }
+            Ok(ctx)
         })
     }
 
@@ -1127,6 +1228,17 @@ impl PlatformBackend for LinuxNativeBackend {
                 _ => None,
             };
             Ok(ActionExecution::new(message, verification))
+        })
+    }
+
+    fn release_held_inputs(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            if let Ok((conn, screen_num)) = self.connect_x11() {
+                let root = conn.setup().roots[screen_num].root;
+                for code in [50u8, 37u8, 64u8, 133u8] {
+                    drop(send_x11_key_event(&conn, root, KEY_RELEASE_EVENT, code));
+                }
+            }
         })
     }
 }
@@ -1266,7 +1378,9 @@ fn parse_x11_combo(combo: &str) -> Result<(Vec<u8>, u8), BackendError> {
     }
     let key_str = parts[parts.len() - 1].to_ascii_lowercase();
     let (key, need_shift) = parse_evdev_x11_key(&key_str).ok_or_else(|| {
-        BackendError::Execution(format!("unsupported Linux X11 key `{key_str}` (install xdotool for extended keys)"))
+        BackendError::Execution(format!(
+            "unsupported Linux X11 key `{key_str}` (install xdotool for extended keys)"
+        ))
     })?;
     if need_shift && !mods.contains(&50) {
         mods.push(50);
@@ -1306,9 +1420,9 @@ fn send_x11_hold_key_fallback(
     }
     send_x11_key_event(conn, root, KEY_PRESS_EVENT, key)?;
     std::thread::sleep(Duration::from_millis(ms));
-    let _ = send_x11_key_event(conn, root, KEY_RELEASE_EVENT, key);
+    drop(send_x11_key_event(conn, root, KEY_RELEASE_EVENT, key));
     for &m in mods.iter().rev() {
-        let _ = send_x11_key_event(conn, root, KEY_RELEASE_EVENT, m);
+        drop(send_x11_key_event(conn, root, KEY_RELEASE_EVENT, m));
     }
     Ok(())
 }
@@ -1384,6 +1498,143 @@ enum LinuxLaunchTarget {
     FlatpakId(String),
 }
 
+fn locate_desktop_file(desktop_id: &str) -> Option<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home_data) = std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
+        dirs.push(std::path::PathBuf::from(home_data).join("applications"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        let h = std::path::PathBuf::from(home);
+        dirs.push(h.join(".local/share/applications"));
+        dirs.push(h.join(".local/share/flatpak/exports/share/applications"));
+    }
+    if let Some(xdg_dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|s| !s.is_empty()) {
+        for dir in std::env::split_paths(&xdg_dirs) {
+            dirs.push(dir.join("applications"));
+        }
+    } else {
+        dirs.push(std::path::PathBuf::from("/usr/local/share/applications"));
+        dirs.push(std::path::PathBuf::from("/usr/share/applications"));
+    }
+    dirs.push(std::path::PathBuf::from(
+        "/var/lib/flatpak/exports/share/applications",
+    ));
+    for dir in dirs {
+        let candidate = dir.join(desktop_id);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn extract_desktop_exec_token(raw_exec: &str) -> Option<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw_exec.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    for tok in tokens {
+        let base = std::path::Path::new(&tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&tok);
+        if base.eq_ignore_ascii_case("env")
+            || (tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('.'))
+        {
+            continue;
+        }
+        if !base.is_empty() {
+            return Some(base.to_owned());
+        }
+    }
+    None
+}
+
+fn inspect_desktop_entry(path: &std::path::Path) -> Result<String, BackendError> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| BackendError::NotFound(format!("无法读取 .desktop 文件: {e}")))?;
+    let mut in_entry = false;
+    let mut exec_val: Option<String> = None;
+    let mut try_exec_val: Option<String> = None;
+    let mut terminal = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Terminal=") {
+            terminal = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = line.strip_prefix("Exec=") {
+            exec_val = Some(v.trim().to_owned());
+        } else if let Some(v) = line.strip_prefix("TryExec=") {
+            try_exec_val = Some(v.trim().to_owned());
+        }
+    }
+    if terminal {
+        return Err(BackendError::PermissionDenied(
+            "拒绝启动 `Terminal=true` 的 .desktop 应用（终端应用受桌面操作保护）".to_owned(),
+        ));
+    }
+    for candidate in [try_exec_val.as_deref(), exec_val.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(reason) = PolicyEngine::hard_block_app_query(candidate) {
+            return Err(BackendError::PermissionDenied(reason));
+        }
+        if let Some(tok) = extract_desktop_exec_token(candidate)
+            && let Some(reason) = PolicyEngine::hard_block_app_query(&tok)
+        {
+            return Err(BackendError::PermissionDenied(reason));
+        }
+    }
+    let exe_name = exec_val
+        .as_deref()
+        .and_then(extract_desktop_exec_token)
+        .or_else(|| try_exec_val.as_deref().and_then(extract_desktop_exec_token))
+        .ok_or_else(|| {
+            BackendError::PermissionDenied("目标 .desktop 文件缺少可验证的 Exec= 定义".to_owned())
+        })?;
+    Ok(exe_name)
+}
+
 fn resolve_linux_launch_target(
     raw: &str,
 ) -> Result<(LinuxLaunchTarget, AppIdentity), BackendError> {
@@ -1404,26 +1655,41 @@ fn resolve_linux_launch_target(
     if let Some(reason) = PolicyEngine::hard_block_app_query(trimmed) {
         return Err(BackendError::PermissionDenied(reason));
     }
-    if trimmed.ends_with(".desktop") {
-        let exe_stem = trimmed
-            .strip_suffix(".desktop")
-            .unwrap_or(trimmed)
-            .to_owned();
+    if let Some(stem) = trimmed.strip_suffix(".desktop") {
+        if stem.is_empty() || stem.starts_with('.') {
+            return Err(BackendError::PermissionDenied(format!(
+                "非法的 .desktop 标识 `{raw}`"
+            )));
+        }
+        let desktop_path = locate_desktop_file(trimmed).ok_or_else(|| {
+            BackendError::NotFound(format!("未找到已安装的桌面入口文件 `{trimmed}`"))
+        })?;
+        let exe_name = inspect_desktop_entry(&desktop_path)?;
         let identity = AppIdentity::Linux {
             desktop_id: Some(trimmed.to_owned()),
             flatpak_id: None,
-            exe_name: exe_stem,
+            exe_name,
         };
+        if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+            return Err(BackendError::PermissionDenied(reason));
+        }
         return Ok((LinuxLaunchTarget::DesktopId(trimmed.to_owned()), identity));
     }
     // Reverse-DNS Flatpak ID (e.g. `org.mozilla.firefox`) requires at least 3 dot-separated segments.
     let segments: Vec<&str> = trimmed.split('.').collect();
     if segments.len() >= 3 && segments.iter().all(|s| !s.is_empty()) {
+        let mut exe_name = segments.last().copied().unwrap_or(trimmed).to_owned();
+        if let Some(desktop_path) = locate_desktop_file(&format!("{trimmed}.desktop")) {
+            exe_name = inspect_desktop_entry(&desktop_path)?;
+        }
         let identity = AppIdentity::Linux {
             desktop_id: None,
             flatpak_id: Some(trimmed.to_owned()),
-            exe_name: segments.last().copied().unwrap_or(trimmed).to_owned(),
+            exe_name,
         };
+        if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+            return Err(BackendError::PermissionDenied(reason));
+        }
         return Ok((LinuxLaunchTarget::FlatpakId(trimmed.to_owned()), identity));
     }
     Err(BackendError::PermissionDenied(format!(

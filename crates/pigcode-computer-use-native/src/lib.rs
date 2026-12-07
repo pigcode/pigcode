@@ -327,38 +327,33 @@ pub fn default_native_backend(excluded: ExcludedWindowRegistry) -> Arc<dyn Platf
 
 /// Reads UTF-8 plain text from the host OS clipboard (aligned with `cc-haha` `read_clipboard`).
 pub fn read_system_clipboard() -> Result<String, BackendError> {
+    read_system_clipboard_for_display(None)
+}
+
+fn read_system_clipboard_for_display(display: Option<&str>) -> Result<String, BackendError> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = display;
+
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("/usr/bin/pbpaste")
-            .env("LANG", "en_US.UTF-8")
-            .output()
-            .map_err(|e| BackendError::Execution(format!("pbpaste failed: {e}")))?;
-        if !out.status.success() {
-            return Err(BackendError::Execution("pbpaste exited with error".into()));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(macos_pasteboard::read_plain_text().unwrap_or_default())
     }
     #[cfg(target_os = "windows")]
     {
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
-            ])
-            .output()
-            .map_err(|e| BackendError::Execution(format!("Get-Clipboard failed: {e}")))?;
-        if !out.status.success() {
-            return Err(BackendError::Execution("Get-Clipboard exited with error".into()));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        win32_clipboard::read_plain_text()
     }
     #[cfg(target_os = "linux")]
     {
-        let prefer_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty());
-        let candidates: &[(&str, &[&str])] = if prefer_x11 {
+        let force_x11 = display.is_some();
+        let prefer_x11 = force_x11
+            || (std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()));
+        let candidates: &[(&str, &[&str])] = if force_x11 {
+            &[
+                ("xclip", &["-selection", "clipboard", "-o"]),
+                ("xsel", &["--clipboard", "--output"]),
+            ]
+        } else if prefer_x11 {
             &[
                 ("xclip", &["-selection", "clipboard", "-o"]),
                 ("xsel", &["--clipboard", "--output"]),
@@ -372,7 +367,12 @@ pub fn read_system_clipboard() -> Result<String, BackendError> {
             ]
         };
         for &(bin, args) in candidates {
-            if let Ok(out) = std::process::Command::new(bin).args(args).output()
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(args);
+            if let Some(d) = display {
+                cmd.env("DISPLAY", d).env_remove("WAYLAND_DISPLAY");
+            }
+            if let Ok(out) = cmd.output()
                 && out.status.success()
             {
                 return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
@@ -384,68 +384,45 @@ pub fn read_system_clipboard() -> Result<String, BackendError> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        Err(BackendError::Execution("clipboard unsupported on this OS".into()))
+        Err(BackendError::Execution(
+            "clipboard unsupported on this OS".into(),
+        ))
     }
 }
 
 /// Writes UTF-8 plain text into the host OS clipboard (aligned with `cc-haha` `write_clipboard`).
 pub fn write_system_clipboard(text: &str) -> Result<(), BackendError> {
-    use std::io::Write as _;
+    write_system_clipboard_for_display(text, None)
+}
+
+fn write_system_clipboard_for_display(
+    text: &str,
+    display: Option<&str>,
+) -> Result<(), BackendError> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = display;
+
     #[cfg(target_os = "macos")]
     {
-        let mut child = std::process::Command::new("/usr/bin/pbcopy")
-            .env("LANG", "en_US.UTF-8")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| BackendError::Execution(format!("pbcopy failed: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| BackendError::Execution(format!("pbcopy write failed: {e}")))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| BackendError::Execution(format!("pbcopy wait failed: {e}")))?;
-        if !status.success() {
-            return Err(BackendError::Execution("pbcopy exited with error".into()));
-        }
-        Ok(())
+        macos_pasteboard::write_payload(text, None, false).map(|_| ())
     }
     #[cfg(target_os = "windows")]
     {
-        // Use UTF-8 stdin + `Set-Clipboard` instead of OEM-codepage `clip.exe` so CJK text never mojibakes.
-        let mut child = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| BackendError::Execution(format!("Set-Clipboard failed: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| BackendError::Execution(format!("Set-Clipboard write failed: {e}")))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| BackendError::Execution(format!("Set-Clipboard wait failed: {e}")))?;
-        if !status.success() {
-            return Err(BackendError::Execution(
-                "Set-Clipboard exited with error".into(),
-            ));
-        }
-        Ok(())
+        win32_clipboard::write_plain_text(text, false).map(|_| ())
     }
     #[cfg(target_os = "linux")]
     {
-        let prefer_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty());
-        let candidates: &[(&str, &[&str])] = if prefer_x11 {
+        use std::io::Write as _;
+        let force_x11 = display.is_some();
+        let prefer_x11 = force_x11
+            || (std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()));
+        let candidates: &[(&str, &[&str])] = if force_x11 {
+            &[
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        } else if prefer_x11 {
             &[
                 ("xclip", &["-selection", "clipboard"]),
                 ("xsel", &["--clipboard", "--input"]),
@@ -459,13 +436,15 @@ pub fn write_system_clipboard(text: &str) -> Result<(), BackendError> {
             ]
         };
         for &(bin, args) in candidates {
-            if let Ok(mut child) = std::process::Command::new(bin)
-                .args(args)
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
+                .stderr(std::process::Stdio::null());
+            if let Some(d) = display {
+                cmd.env("DISPLAY", d).env_remove("WAYLAND_DISPLAY");
+            }
+            if let Ok(mut child) = cmd.spawn() {
                 if let Some(mut stdin) = child.stdin.take() {
                     drop(stdin.write_all(text.as_bytes()));
                 }
@@ -481,7 +460,293 @@ pub fn write_system_clipboard(text: &str) -> Result<(), BackendError> {
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = text;
-        Err(BackendError::Execution("clipboard unsupported on this OS".into()))
+        Err(BackendError::Execution(
+            "clipboard unsupported on this OS".into(),
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_pasteboard {
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSData, NSString};
+    use pigcode_computer_use::BackendError;
+
+    const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+    const UTF8_TEXT_UTI: &str = "public.utf8-plain-text";
+    const RTF_UTI: &str = "public.rtf";
+    const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
+    const AUTO_GENERATED_TYPE: &str = "org.nspasteboard.AutoGeneratedType";
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct PasteboardSnapshot {
+        pub(crate) items: Vec<Vec<(String, Vec<u8>)>>,
+        pub(crate) complete: bool,
+    }
+
+    pub(crate) fn read_plain_text() -> Option<String> {
+        objc2::rc::autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let uti = NSString::from_str(UTF8_TEXT_UTI);
+            pb.stringForType(&uti).map(|s| s.to_string())
+        })
+    }
+
+    pub(crate) fn snapshot_all() -> PasteboardSnapshot {
+        objc2::rc::autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let Some(pb_items) = pb.pasteboardItems() else {
+                return PasteboardSnapshot {
+                    items: Vec::new(),
+                    complete: true,
+                };
+            };
+            let mut total_bytes = 0usize;
+            let mut complete = true;
+            let mut items = Vec::with_capacity(pb_items.len());
+            for item in pb_items.iter() {
+                let types = item.types();
+                let mut pairs = Vec::with_capacity(types.len());
+                for ty in types.iter() {
+                    if let Some(data) = item.dataForType(&ty) {
+                        let bytes = data.to_vec();
+                        if total_bytes.saturating_add(bytes.len()) > MAX_SNAPSHOT_BYTES {
+                            complete = false;
+                            break;
+                        }
+                        total_bytes = total_bytes.saturating_add(bytes.len());
+                        pairs.push((ty.to_string(), bytes));
+                    }
+                }
+                if !pairs.is_empty() {
+                    items.push(pairs);
+                }
+                if !complete {
+                    break;
+                }
+            }
+            PasteboardSnapshot { items, complete }
+        })
+    }
+
+    pub(crate) fn write_payload(
+        plain: &str,
+        rtf: Option<&[u8]>,
+        transient: bool,
+    ) -> Result<isize, BackendError> {
+        objc2::rc::autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            pb.clearContents();
+            let item = NSPasteboardItem::new();
+            let text_uti = NSString::from_str(UTF8_TEXT_UTI);
+            let text_val = NSString::from_str(plain);
+            let _ = item.setString_forType(&text_val, &text_uti);
+            if let Some(rtf_bytes) = rtf {
+                let rtf_uti = NSString::from_str(RTF_UTI);
+                let rtf_data = NSData::with_bytes(rtf_bytes);
+                let _ = item.setData_forType(&rtf_data, &rtf_uti);
+            }
+            if transient {
+                let empty = NSData::with_bytes(&[]);
+                let transient_uti = NSString::from_str(TRANSIENT_TYPE);
+                let auto_uti = NSString::from_str(AUTO_GENERATED_TYPE);
+                let _ = item.setData_forType(&empty, &transient_uti);
+                let _ = item.setData_forType(&empty, &auto_uti);
+            }
+            let obj: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+                ProtocolObject::from_retained(item);
+            let arr = NSArray::from_retained_slice(&[obj]);
+            if !pb.writeObjects(&arr) {
+                return Err(BackendError::Execution(
+                    "macOS NSPasteboard 写入剪贴板失败".into(),
+                ));
+            }
+            Ok(pb.changeCount())
+        })
+    }
+
+    pub(crate) fn restore_if_unchanged(
+        snapshot: &PasteboardSnapshot,
+        expected_change_count: isize,
+    ) {
+        if !snapshot.complete {
+            return;
+        }
+        objc2::rc::autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            if pb.changeCount() != expected_change_count {
+                return;
+            }
+            pb.clearContents();
+            if snapshot.items.is_empty() {
+                return;
+            }
+            let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                Vec::with_capacity(snapshot.items.len());
+            for pairs in &snapshot.items {
+                let item = NSPasteboardItem::new();
+                for (ty, bytes) in pairs {
+                    let uti = NSString::from_str(ty);
+                    let data = NSData::with_bytes(bytes);
+                    let _ = item.setData_forType(&data, &uti);
+                }
+                objects.push(ProtocolObject::from_retained(item));
+            }
+            let arr = NSArray::from_retained_slice(&objects);
+            let _ = pb.writeObjects(&arr);
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_clipboard {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::ptr;
+    use std::time::Duration;
+
+    use pigcode_computer_use::BackendError;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    struct OpenClipboardGuard;
+
+    impl OpenClipboardGuard {
+        fn open() -> Result<Self, BackendError> {
+            for _ in 0..15 {
+                // SAFETY: acquires global clipboard ownership without an HWND owner.
+                if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+                    return Ok(Self);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(BackendError::Execution(
+                "Windows OpenClipboard 失败（剪贴板正被其他进程占用）".into(),
+            ))
+        }
+    }
+
+    impl Drop for OpenClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: balances the successful `OpenClipboard` in `Self::open`.
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    fn alloc_moveable_bytes(bytes: &[u8]) -> Result<*mut core::ffi::c_void, BackendError> {
+        // SAFETY: allocates a GMEM_MOVEABLE buffer and copies `bytes` into it before unlocking.
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if hmem.is_null() {
+                return Err(BackendError::Execution("GlobalAlloc 失败".into()));
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return Err(BackendError::Execution("GlobalLock 失败".into()));
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            GlobalUnlock(hmem);
+            Ok(hmem)
+        }
+    }
+
+    fn set_transient_dword_marker(name: &str) {
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
+        wide.push(0);
+        // SAFETY: registers standard Windows clipboard privacy format and writes DWORD 0.
+        unsafe {
+            let fmt = RegisterClipboardFormatW(wide.as_ptr());
+            if fmt == 0 {
+                return;
+            }
+            if let Ok(hmem) = alloc_moveable_bytes(&0u32.to_ne_bytes())
+                && SetClipboardData(fmt, hmem).is_null()
+            {
+                GlobalFree(hmem);
+            }
+        }
+    }
+
+    pub(crate) fn read_plain_text() -> Result<String, BackendError> {
+        let _guard = OpenClipboardGuard::open()?;
+        // SAFETY: `OpenClipboardGuard` holds clipboard ownership for the duration of the lock.
+        unsafe {
+            let hmem = GetClipboardData(u32::from(CF_UNICODETEXT));
+            if hmem.is_null() {
+                return Ok(String::new());
+            }
+            let max_units = GlobalSize(hmem) / 2;
+            if max_units == 0 {
+                return Ok(String::new());
+            }
+            let ptr = GlobalLock(hmem).cast::<u16>();
+            if ptr.is_null() {
+                return Err(BackendError::Execution("GlobalLock 读取剪贴板失败".into()));
+            }
+            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let len = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
+            let text = OsString::from_wide(&slice[..len])
+                .to_string_lossy()
+                .into_owned();
+            GlobalUnlock(hmem);
+            Ok(text)
+        }
+    }
+
+    pub(crate) fn write_plain_text(text: &str, transient: bool) -> Result<u32, BackendError> {
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
+        wide.push(0);
+        let byte_len = wide.len().saturating_mul(2);
+        let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), byte_len) };
+        let hmem = alloc_moveable_bytes(bytes)?;
+        {
+            let _guard = match OpenClipboardGuard::open() {
+                Ok(g) => g,
+                Err(err) => {
+                    unsafe {
+                        GlobalFree(hmem);
+                    }
+                    return Err(err);
+                }
+            };
+            // SAFETY: owns clipboard via `OpenClipboardGuard`; OS takes ownership of `hmem` on success.
+            unsafe {
+                if EmptyClipboard() == 0 {
+                    GlobalFree(hmem);
+                    return Err(BackendError::Execution(
+                        "Windows EmptyClipboard 失败".into(),
+                    ));
+                }
+                if SetClipboardData(u32::from(CF_UNICODETEXT), hmem).is_null() {
+                    GlobalFree(hmem);
+                    return Err(BackendError::Execution(
+                        "Windows SetClipboardData 失败".into(),
+                    ));
+                }
+            }
+            if transient {
+                set_transient_dword_marker("ExcludeClipboardContentFromMonitorProcessing");
+                set_transient_dword_marker("CanIncludeInClipboardHistory");
+            }
+        }
+        Ok(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    pub(crate) fn current_sequence() -> u32 {
+        // SAFETY: pure Win32 sequence counter query.
+        unsafe { GetClipboardSequenceNumber() }
     }
 }
 
@@ -489,94 +754,339 @@ pub fn write_system_clipboard(text: &str) -> Result<(), BackendError> {
 /// immediately after a [`pigcode_computer_use::ComputerAction::Paste`] finishes.
 #[derive(Debug, Clone)]
 pub struct ClipboardSnapshot {
+    #[cfg(target_os = "macos")]
+    macos: macos_pasteboard::PasteboardSnapshot,
+    #[cfg(not(target_os = "macos"))]
     text: Option<String>,
 }
 
 /// RAII guard that snapshots the host clipboard, writes formatted paste payload, and restores the
-/// user's original clipboard content on drop (even if paste fails midway).
+/// user's original clipboard content on drop (even if paste fails midway), without clobbering
+/// concurrent user copies.
 pub struct ClipboardGuard {
     previous: ClipboardSnapshot,
+    #[cfg(target_os = "macos")]
+    expected_change_count: isize,
+    #[cfg(target_os = "windows")]
+    expected_seq: u32,
+    #[cfg(target_os = "linux")]
+    display: Option<String>,
 }
 
 impl ClipboardGuard {
-    /// Captures the current clipboard text and replaces it with `content` formatted per `format`.
+    /// Captures the current clipboard and replaces it with `content` formatted per `format`.
     pub fn swap_for_paste(content: &str, format: PasteFormat) -> Result<Self, BackendError> {
-        let previous = ClipboardSnapshot {
-            text: read_system_clipboard().ok(),
-        };
-        write_rich_clipboard(content, format)?;
-        Ok(Self { previous })
+        Self::swap_for_paste_for_display(content, format, None)
+    }
+
+    /// Display-scoped clipboard swap (used by Linux isolated `Xvfb` sessions so the host Wayland
+    /// clipboard is never touched).
+    pub fn swap_for_paste_for_display(
+        content: &str,
+        format: PasteFormat,
+        display: Option<&str>,
+    ) -> Result<Self, BackendError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = display;
+            let previous = ClipboardSnapshot {
+                macos: macos_pasteboard::snapshot_all(),
+            };
+            let expected_change_count = write_rich_clipboard_macos(content, format, true)?;
+            Ok(Self {
+                previous,
+                expected_change_count,
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (display, format);
+            let previous = ClipboardSnapshot {
+                text: win32_clipboard::read_plain_text().ok(),
+            };
+            let expected_seq = win32_clipboard::write_plain_text(content, true)?;
+            Ok(Self {
+                previous,
+                expected_seq,
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let previous = ClipboardSnapshot {
+                text: read_system_clipboard_for_display(display).ok(),
+            };
+            write_rich_clipboard_for_display(content, format, display)?;
+            Ok(Self {
+                previous,
+                display: display.map(str::to_owned),
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (content, format, display);
+            Err(BackendError::Execution(
+                "clipboard unsupported on this OS".into(),
+            ))
+        }
     }
 }
 
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
-        if let Some(prev) = self.previous.text.as_deref() {
-            drop(write_system_clipboard(prev));
+        #[cfg(target_os = "macos")]
+        {
+            macos_pasteboard::restore_if_unchanged(
+                &self.previous.macos,
+                self.expected_change_count,
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if win32_clipboard::current_sequence() == self.expected_seq
+                && let Some(prev) = self.previous.text.as_deref()
+            {
+                drop(win32_clipboard::write_plain_text(prev, false));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(prev) = self.previous.text.as_deref() {
+                drop(write_system_clipboard_for_display(
+                    prev,
+                    self.display.as_deref(),
+                ));
+            }
+        }
+    }
+}
+
+/// Strips active/external-resource HTML constructs before feeding untrusted HTML into OS rich-text
+/// converters (such as macOS `/usr/bin/textutil`, which otherwise fetches external `src`/`href`
+/// URLs or local `file://` resources).
+#[must_use]
+pub fn sanitize_html_for_clipboard(raw_html: &str) -> String {
+    fn strip_paired_tag(input: &str, tag: &str) -> String {
+        let lower = input.to_ascii_lowercase();
+        let open_needle = format!("<{tag}");
+        let close_needle = format!("</{tag}>");
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        while cursor < input.len() {
+            if let Some(rel_start) = lower[cursor..].find(&open_needle) {
+                let start = cursor + rel_start;
+                let after = start + open_needle.len();
+                let is_tag_boundary = lower
+                    .as_bytes()
+                    .get(after)
+                    .is_none_or(|b| b.is_ascii_whitespace() || matches!(*b, b'>' | b'/'));
+                if !is_tag_boundary {
+                    out.push_str(&input[cursor..after]);
+                    cursor = after;
+                    continue;
+                }
+                out.push_str(&input[cursor..start]);
+                if let Some(rel_end) = lower[after..].find(&close_needle) {
+                    cursor = after + rel_end + close_needle.len();
+                } else if let Some(rel_gt) = lower[after..].find('>') {
+                    cursor = after + rel_gt + 1;
+                } else {
+                    cursor = input.len();
+                }
+            } else {
+                out.push_str(&input[cursor..]);
+                break;
+            }
+        }
+        out
+    }
+
+    fn strip_void_tag(input: &str, tag: &str) -> String {
+        let lower = input.to_ascii_lowercase();
+        let open_needle = format!("<{tag}");
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        while cursor < input.len() {
+            if let Some(rel_start) = lower[cursor..].find(&open_needle) {
+                let start = cursor + rel_start;
+                let after = start + open_needle.len();
+                let is_tag_boundary = lower
+                    .as_bytes()
+                    .get(after)
+                    .is_none_or(|b| b.is_ascii_whitespace() || matches!(*b, b'>' | b'/'));
+                if !is_tag_boundary {
+                    out.push_str(&input[cursor..after]);
+                    cursor = after;
+                    continue;
+                }
+                out.push_str(&input[cursor..start]);
+                if let Some(rel_gt) = lower[after..].find('>') {
+                    cursor = after + rel_gt + 1;
+                } else {
+                    cursor = input.len();
+                }
+            } else {
+                out.push_str(&input[cursor..]);
+                break;
+            }
+        }
+        out
+    }
+
+    let mut clean = raw_html.to_owned();
+    for paired in [
+        "script", "iframe", "object", "style", "svg", "math", "applet",
+    ] {
+        clean = strip_paired_tag(&clean, paired);
+    }
+    for void_tag in [
+        "img", "embed", "link", "meta", "base", "source", "track", "audio", "video",
+    ] {
+        clean = strip_void_tag(&clean, void_tag);
+    }
+    // Neutralize inline CSS `url(...)` and `@import` references inside remaining style attributes.
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("url(") || lower.contains("@import") {
+        let mut scrubbed = String::with_capacity(clean.len());
+        let mut i = 0usize;
+        while i < clean.len() {
+            if lower[i..].starts_with("url(") {
+                scrubbed.push_str("none(");
+                i += 4;
+            } else if lower[i..].starts_with("@import") {
+                scrubbed.push_str("/*blocked*/");
+                i += 7;
+            } else {
+                let ch = clean[i..].chars().next().unwrap_or(' ');
+                scrubbed.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        clean = scrubbed;
+    }
+    clean
+}
+
+#[cfg(target_os = "macos")]
+fn convert_html_to_rtf_macos(html: &str) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Write as _};
+    use std::time::{Duration, Instant};
+
+    let sanitized = sanitize_html_for_clipboard(html);
+    let mut tu = std::process::Command::new("/usr/bin/textutil")
+        .args(["-stdin", "-format", "html", "-convert", "rtf", "-stdout"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let writer = tu.stdin.take().map(|mut stdin| {
+        let bytes = sanitized.into_bytes();
+        std::thread::spawn(move || {
+            drop(stdin.write_all(&bytes));
+        })
+    });
+    let reader = tu.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            drop(stdout.read_to_end(&mut buf));
+            buf
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match tu.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                drop(tu.kill());
+                drop(tu.wait());
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                drop(tu.kill());
+                drop(tu.wait());
+                break None;
+            }
+        }
+    };
+    if let Some(handle) = writer {
+        drop(handle.join());
+    }
+    let stdout_bytes = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    if status.is_some_and(|s| s.success()) && !stdout_bytes.is_empty() {
+        Some(stdout_bytes)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_rich_clipboard_macos(
+    content: &str,
+    format: PasteFormat,
+    transient: bool,
+) -> Result<isize, BackendError> {
+    match format {
+        PasteFormat::Text => macos_pasteboard::write_payload(content, None, transient),
+        PasteFormat::Markdown => {
+            let html = markdown_to_basic_html(content);
+            let rtf = convert_html_to_rtf_macos(&html);
+            macos_pasteboard::write_payload(content, rtf.as_deref(), transient)
+        }
+        PasteFormat::Html => {
+            let rtf = convert_html_to_rtf_macos(content);
+            macos_pasteboard::write_payload(content, rtf.as_deref(), transient)
         }
     }
 }
 
 /// Writes `content` into the host clipboard in plain text, Markdown-rendered HTML/RTF, or raw HTML.
 pub fn write_rich_clipboard(content: &str, format: PasteFormat) -> Result<(), BackendError> {
-    match format {
-        PasteFormat::Text => write_system_clipboard(content),
-        PasteFormat::Markdown => {
-            let html = markdown_to_basic_html(content);
-            write_html_clipboard(&html, content)
+    write_rich_clipboard_for_display(content, format, None)
+}
+
+fn write_rich_clipboard_for_display(
+    content: &str,
+    format: PasteFormat,
+    display: Option<&str>,
+) -> Result<(), BackendError> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = display;
+        write_rich_clipboard_macos(content, format, false).map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match format {
+            PasteFormat::Text => write_system_clipboard_for_display(content, display),
+            PasteFormat::Markdown => {
+                let html = markdown_to_basic_html(content);
+                write_html_clipboard_for_display(&html, content, display)
+            }
+            PasteFormat::Html => {
+                let html = sanitize_html_for_clipboard(content);
+                write_html_clipboard_for_display(&html, content, display)
+            }
         }
-        PasteFormat::Html => write_html_clipboard(content, content),
     }
 }
 
-fn write_html_clipboard(html: &str, plain_fallback: &str) -> Result<(), BackendError> {
-    use std::io::Write as _;
-    #[cfg(target_os = "macos")]
-    {
-        // Convert HTML to RTF using macOS's built-in `textutil`, feeding stdin on a helper thread so
-        // payloads >64 KiB cannot deadlock the stdout pipe before `wait_with_output()`.
-        if let Ok(mut tu) = std::process::Command::new("/usr/bin/textutil")
-            .args(["-stdin", "-format", "html", "-convert", "rtf", "-stdout"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            let writer = tu.stdin.take().map(|mut stdin| {
-                let bytes = html.as_bytes().to_vec();
-                std::thread::spawn(move || {
-                    drop(stdin.write_all(&bytes));
-                })
-            });
-            let out_res = tu.wait_with_output();
-            if let Some(handle) = writer {
-                drop(handle.join());
-            }
-            if let Ok(out) = out_res
-                && out.status.success()
-                && !out.stdout.is_empty()
-                && let Ok(mut pb) = std::process::Command::new("/usr/bin/pbcopy")
-                    .args(["-Prefer", "rtf"])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-            {
-                if let Some(mut stdin) = pb.stdin.take() {
-                    drop(stdin.write_all(&out.stdout));
-                }
-                if pb.wait().is_ok_and(|s| s.success()) {
-                    return Ok(());
-                }
-            }
-        }
-        write_system_clipboard(plain_fallback)
-    }
+#[cfg(not(target_os = "macos"))]
+fn write_html_clipboard_for_display(
+    html: &str,
+    plain_fallback: &str,
+    display: Option<&str>,
+) -> Result<(), BackendError> {
     #[cfg(target_os = "linux")]
     {
-        let prefer_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty());
-        let candidates: &[(&str, &[&str])] = if prefer_x11 {
+        use std::io::Write as _;
+        let force_x11 = display.is_some();
+        let prefer_x11 = force_x11
+            || (std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()));
+        let candidates: &[(&str, &[&str])] = if force_x11 {
+            &[("xclip", &["-selection", "clipboard", "-t", "text/html"])]
+        } else if prefer_x11 {
             &[
                 ("xclip", &["-selection", "clipboard", "-t", "text/html"]),
                 ("wl-copy", &["--type", "text/html"]),
@@ -588,13 +1098,15 @@ fn write_html_clipboard(html: &str, plain_fallback: &str) -> Result<(), BackendE
             ]
         };
         for &(bin, args) in candidates {
-            if let Ok(mut child) = std::process::Command::new(bin)
-                .args(args)
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
+                .stderr(std::process::Stdio::null());
+            if let Some(d) = display {
+                cmd.env("DISPLAY", d).env_remove("WAYLAND_DISPLAY");
+            }
+            if let Ok(mut child) = cmd.spawn() {
                 if let Some(mut stdin) = child.stdin.take() {
                     drop(stdin.write_all(html.as_bytes()));
                 }
@@ -603,12 +1115,12 @@ fn write_html_clipboard(html: &str, plain_fallback: &str) -> Result<(), BackendE
                 }
             }
         }
-        write_system_clipboard(plain_fallback)
+        write_system_clipboard_for_display(plain_fallback, display)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = html;
-        write_system_clipboard(plain_fallback)
+        write_system_clipboard_for_display(plain_fallback, display)
     }
 }
 
@@ -754,14 +1266,17 @@ fn project_window_to_capture(
     capture_width: u32,
     capture_height: u32,
 ) -> Option<RectU32> {
-    let rel_x0 = (f64::from(bounds.x - display.origin_x) * scale_x).floor();
-    let rel_y0 = (f64::from(bounds.y - display.origin_y) * scale_y).floor();
-    let rel_x1 = (f64::from(bounds.x.saturating_add(bounds.width as i32) - display.origin_x)
-        * scale_x)
-        .ceil();
-    let rel_y1 = (f64::from(bounds.y.saturating_add(bounds.height as i32) - display.origin_y)
-        * scale_y)
-        .ceil();
+    let bx0 = i64::from(bounds.x);
+    let by0 = i64::from(bounds.y);
+    let bx1 = bx0.saturating_add(i64::from(bounds.width));
+    let by1 = by0.saturating_add(i64::from(bounds.height));
+    let dx = i64::from(display.origin_x);
+    let dy = i64::from(display.origin_y);
+
+    let rel_x0 = ((bx0 - dx) as f64 * scale_x).floor();
+    let rel_y0 = ((by0 - dy) as f64 * scale_y).floor();
+    let rel_x1 = ((bx1 - dx) as f64 * scale_x).ceil();
+    let rel_y1 = ((by1 - dy) as f64 * scale_y).ceil();
 
     let x0 = rel_x0.clamp(0.0, f64::from(capture_width)) as u32;
     let y0 = rel_y0.clamp(0.0, f64::from(capture_height)) as u32;

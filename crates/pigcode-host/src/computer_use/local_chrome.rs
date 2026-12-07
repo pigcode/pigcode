@@ -15,6 +15,7 @@ use pigcode_browser_engine::{
     PrunedAxNode, RecordingFormat, RecordingScriptStep, SiteAccessDecision, SitePolicy,
     encode_recording_to_file, record_scripted_demo,
 };
+use pigcode_computer_use::KillSwitch;
 use pigcode_protocol::{QuestionItem, QuestionOption, RunId, RunStatus, ThreadId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,14 +116,16 @@ impl LocalChromeTabs {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn attach(
         &self,
         thread_id: &str,
         run_id: &str,
         source: Source,
         initial_url: Option<&str>,
-        policy: SitePolicy,
+        policy: Arc<std::sync::RwLock<SitePolicy>>,
         approval: &Arc<HostApprovalGate>,
+        kill_switch: &KillSwitch,
     ) -> Result<Value, String> {
         let owner = RunOwner::from_args(thread_id, run_id);
         if !owner.active(&self.storage).await {
@@ -132,8 +135,13 @@ impl LocalChromeTabs {
             .picker
             .try_lock()
             .map_err(|_| "已有 Chrome 标签页选择请求在进行".to_owned())?;
-        let plan =
-            connection::ConnectionPlan::new(source, initial_url, &self.profile_dir, &policy)?;
+        let initial_policy = policy.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let plan = connection::ConnectionPlan::new(
+            source,
+            initial_url,
+            &self.profile_dir,
+            &initial_policy,
+        )?;
         let id = format!("{}{}", source.prefix(), uuid::Uuid::new_v4().simple());
         if approval
             .request_approval(BrowserApprovalPrompt {
@@ -143,10 +151,12 @@ impl LocalChromeTabs {
                 action_kind: "browser_attach_chrome".to_owned(),
                 origin: None,
                 can_persist: false,
+                hard_high_risk: true,
                 reason: plan.consent(),
             })
             .await?
             != BrowserApprovalOutcome::Allow
+            || kill_switch.is_tripped()
             || !owner.active(&self.storage).await
         {
             return Err("Chrome 连接未获授权".to_owned());
@@ -183,10 +193,11 @@ impl LocalChromeTabs {
             .map_err(|_| "托管 Chrome 的起始页面尚未就绪")??;
         let entries: Vec<TargetInfo> = serde_json::from_value(listed["targetInfos"].take())
             .map_err(|_| "Chrome 未返回可选择的标签页列表".to_owned())?;
+        let policy_snapshot = policy.read().unwrap_or_else(|p| p.into_inner()).clone();
         let targets = entries
             .into_iter()
             .filter_map(|target| {
-                let url = target.eligible_url(&policy)?;
+                let url = target.eligible_url(&policy_snapshot)?;
                 Some((target, url))
             })
             .collect::<Vec<_>>();
@@ -194,6 +205,9 @@ impl LocalChromeTabs {
             return Err("此浏览器没有符合当前站点规则的 HTTP(S) 标签页".to_owned());
         }
         let (selected, approved_url) = select_tab(approval, &owner, &id, source, &targets).await?;
+        if kill_switch.is_tripped() {
+            return Err("全局急停已激活，已中止 Chrome 标签页接入".to_owned());
+        }
         if !owner.active(&self.storage).await {
             return Err("运行已结束，Chrome 标签页授权已失效".to_owned());
         }
@@ -216,7 +230,9 @@ impl LocalChromeTabs {
         .await?;
         let live: TargetInfo = serde_json::from_value(live["targetInfo"].take())
             .map_err(|_| "无法核实选中的 Chrome 标签页".to_owned())?;
-        if live.target_id != *target_id || live.eligible_url(&policy).as_ref() != Some(approved_url)
+        let latest_policy = policy.read().unwrap_or_else(|p| p.into_inner()).clone();
+        if live.target_id != *target_id
+            || live.eligible_url(&latest_policy).as_ref() != Some(approved_url)
         {
             return Err("选择期间 Chrome 标签页已变化，请重新选择".to_owned());
         }
@@ -246,9 +262,9 @@ impl LocalChromeTabs {
             owner: owner.clone(),
             origin: origin.ascii_serialization(),
             title: display_text(&live.title, 120),
-            runner: BrowserRunner::new(
+            runner: BrowserRunner::new_with_shared_policy(
                 Arc::clone(&cdp),
-                policy,
+                Arc::clone(&policy),
                 Arc::clone(approval) as Arc<dyn BrowserApprovalGate>,
             )
             .for_local_chrome(approved_url, live.title),

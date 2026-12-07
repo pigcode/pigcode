@@ -1176,7 +1176,8 @@ impl SubscriptionHubState {
                     self.send_to_thread_subscribers(&thread_id, &notif);
                 }
             }
-            HostEvent::RequestPending { request } => {
+            HostEvent::RequestPending { mut request } => {
+                requests::redact_private_request_view_for_mobile(&mut request);
                 let flush_thread = request.thread_id.clone();
                 let payload = RequestPendingParams { request };
                 if let Some(notif) = encode_notification(notifications::REQUEST_PENDING, &payload) {

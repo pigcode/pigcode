@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -36,7 +37,8 @@ use crate::profile::{
     resolve_profile_cache_dir,
 };
 use crate::transport::{
-    frame_buffer_dir, prepare_sidecar_runtime_dir, read_ipc_frame, write_ipc_frame, write_shm_frame,
+    constant_time_eq, frame_buffer_dir, prepare_sidecar_runtime_dir, read_ipc_frame,
+    remove_ipc_auth_token, write_ipc_auth_token, write_ipc_frame, write_shm_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -306,6 +308,8 @@ struct ServerState {
     config: CefOsrConfig,
     frame_dir: PathBuf,
     policy: SitePolicy,
+    auth_token: String,
+    active_clients: AtomicUsize,
     tabs: Mutex<HashMap<String, TabRuntime>>,
     events_tx: broadcast::Sender<BrowserEvent>,
     shutdown: Notify,
@@ -334,6 +338,7 @@ impl BrowserEngineServerHandle {
     pub async fn shutdown(self) {
         self.state.shutdown.notify_waiters();
         drop(self.task.await);
+        remove_ipc_auth_token(&self.socket_path);
         #[cfg(unix)]
         {
             drop(std::fs::remove_file(&self.socket_path));
@@ -352,12 +357,15 @@ pub async fn start_browser_engine_server(
     prepare_sidecar_runtime_dir(&socket_path)?;
     let frame_dir = frame_buffer_dir(&socket_path);
     std::fs::create_dir_all(&frame_dir)?;
+    let auth_token = write_ipc_auth_token(&socket_path)?;
 
     let (events_tx, _) = broadcast::channel::<BrowserEvent>(512);
     let state = Arc::new(ServerState {
         config,
         frame_dir: frame_dir.clone(),
         policy: SitePolicy::default(),
+        auth_token,
+        active_clients: AtomicUsize::new(0),
         tabs: Mutex::new(HashMap::new()),
         events_tx,
         shutdown: Notify::new(),
@@ -372,10 +380,7 @@ pub async fn start_browser_engine_server(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            drop(std::fs::set_permissions(
-                &socket_path,
-                std::fs::Permissions::from_mode(0o600),
-            ));
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         }
         listener
     };
@@ -420,6 +425,7 @@ pub async fn start_browser_engine_server(
             let mut first = true;
             loop {
                 let mut opts = ServerOptions::new();
+                opts.reject_remote_clients(true);
                 if first {
                     opts.first_pipe_instance(true);
                     first = false;
@@ -451,11 +457,32 @@ pub async fn start_browser_engine_server(
     })
 }
 
+struct ActiveClientGuard(Arc<ServerState>);
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.active_clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn handle_client_connection<R, W>(state: Arc<ServerState>, mut reader: R, mut writer: W)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let auth = timeout(
+        Duration::from_secs(3),
+        read_ipc_frame::<_, BrowserCommand>(&mut reader),
+    )
+    .await;
+    match auth {
+        Ok(Ok(Some(BrowserCommand::Authenticate { token })))
+            if constant_time_eq(&token, &state.auth_token) => {}
+        _ => return,
+    }
+
+    state.active_clients.fetch_add(1, Ordering::AcqRel);
+    let _client_guard = ActiveClientGuard(Arc::clone(&state));
+
     let ready = BrowserEvent::EngineReady {
         run_scoped_control: false,
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -486,7 +513,9 @@ where
         let is_shutdown = matches!(cmd, BrowserCommand::Shutdown);
         handle_command(&state, cmd).await;
         if is_shutdown {
-            state.shutdown.notify_waiters();
+            if state.active_clients.load(Ordering::Acquire) <= 1 {
+                state.shutdown.notify_waiters();
+            }
             break;
         }
     }
@@ -722,7 +751,9 @@ async fn handle_command(state: &Arc<ServerState>, cmd: BrowserCommand) {
                 label,
             }));
         }
-        BrowserCommand::ReplyToDialog { .. } | BrowserCommand::Shutdown => {}
+        BrowserCommand::Authenticate { .. }
+        | BrowserCommand::ReplyToDialog { .. }
+        | BrowserCommand::Shutdown => {}
     }
 }
 
@@ -1224,6 +1255,14 @@ async fn handle_cdp_call(
                 call_id,
                 ok,
                 result,
+            }));
+        }
+        "Page.createIsolatedWorld" => {
+            drop(state.events_tx.send(BrowserEvent::CdpResult {
+                tab_id: tab_id.to_owned(),
+                call_id,
+                ok: true,
+                result: json!({ "executionContextId": 1 }),
             }));
         }
         "Runtime.evaluate" => {
