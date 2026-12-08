@@ -18,8 +18,8 @@ use rune::{
 use rune_kit::{Placement, Switch, TextArea, TextInput, popover, scrim};
 
 use crate::state::{
-    ApprovalDecision, DesktopState, HomeView, RunningSendMode, SCHEDULE_PRESETS, ScheduledTask,
-    SplitterId, TERMINAL_DRAWER_DEFAULT_FRAC,
+    ApprovalDecision, DesktopState, FloatingChatMode, HomeView, RunningSendMode, SCHEDULE_PRESETS,
+    ScheduledTask, SplitterId, TERMINAL_DRAWER_DEFAULT_FRAC,
 };
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
 use crate::ui::icons;
@@ -1507,7 +1507,6 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         })
         .child(dock_inner);
 
-    let floating_automation_preview = build_floating_automation_preview_window(state, t);
     let conversation_col = col()
         .key("thread-conversation-col")
         .grow(1.0)
@@ -1521,8 +1520,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             }
         })
         .child(transcript)
-        .child(bottom_dock)
-        .children(floating_automation_preview);
+        .child(bottom_dock);
 
     let body_content = if let Some(docked) = docked_details_panel {
         row()
@@ -1549,6 +1547,557 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .child(header)
         .children(offline_banner)
         .child(body_content)
+}
+
+/// Builds the 7-anchor draggable Floating Conversation Host overlaid on top of
+/// Side Pane Full View (`⇧⌘F`) when viewing a preview tab (`FullViewSurface::SidePane`).
+///
+/// Shares the single `state.composer` (`"composer_input"`) and active thread timeline so users
+/// can send prompts, review replies, approve requests, and inspect the transcript without leaving
+/// 100% full-width Browser / Files / Diff / Terminal previews.
+pub fn build_full_view_floating_chat(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let fv = &state.workbench.full_view_chat;
+    let pos = fv.resolved_position();
+    let cursor = t.interactive_cursor();
+    let is_running = state.is_active_thread_running();
+    let has_pending = if state.live_mode {
+        state
+            .active_timeline()
+            .and_then(|tl| tl.first_pending_request())
+            .is_some()
+    } else {
+        state.approval_decision == ApprovalDecision::Pending
+    };
+
+    if fv.floating_mode == FloatingChatMode::Minimized {
+        let dot_color = if has_pending {
+            Some(t.warning)
+        } else if is_running {
+            Some(t.primary_bg)
+        } else {
+            None
+        };
+        let drag_cursor = if fv.drag_pos.is_some() {
+            Cursor::Grabbing
+        } else {
+            Cursor::Grab
+        };
+        let mut orb = el()
+            .key("wb-floating-chat-minimized")
+            .role("button")
+            .label("恢复浮动对话窗")
+            .help("点击恢复对话，拖动停靠 7 锚点")
+            .absolute(pos[0], pos[1])
+            .size(48.0, 48.0)
+            .radius(24.0)
+            .center()
+            .fill(t.elevated_bg)
+            .border(1.0, t.control_border)
+            .box_shadow(t.overlay_shadow_key)
+            .cursor(drag_cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+                let is_click = s.workbench.full_view_chat.handle_drag(d.dx, d.dy, d.phase);
+                if is_click {
+                    s.set_full_view_floating_mode(FloatingChatMode::Collapsed, Some(tx));
+                } else {
+                    tx.instant();
+                }
+            })
+            .child(icon(&icons::MESSAGE_SQUARE, 18.0).color(t.text_primary));
+        if let Some(color) = dot_color {
+            orb = orb.child(
+                el().absolute(33.0, 7.0)
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(color)
+                    .border(1.0, t.elevated_bg)
+                    .a11y_hidden(),
+            );
+        }
+        return orb;
+    }
+
+    let width = fv.floating_width();
+    let title = state
+        .active_thread()
+        .map(|th| th.title.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("新会话");
+
+    let pending_card = if state.live_mode {
+        state
+            .active_timeline()
+            .and_then(|tl| tl.first_pending_request())
+            .map(|req| build_live_pending_request_card(req, state, t))
+    } else if state.approval_decision == ApprovalDecision::Pending
+        && !matches!(state.home_view, HomeView::NewThread | HomeView::Schedules)
+    {
+        Some(build_approval_card(state, t))
+    } else {
+        None
+    };
+
+    let composer_card = build_floating_composer_card(state, t, layer);
+    let drag_cursor = if fv.drag_pos.is_some() {
+        Cursor::Grabbing
+    } else {
+        Cursor::Grab
+    };
+
+    mount_full_view_chat_menu(state, t, layer);
+
+    let icon_ctrl = |key: &'static str,
+                     label: &'static str,
+                     glyph: &'static Icon,
+                     on_click: fn(&mut DesktopState, &mut Tx)| {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .help(label)
+            .size(22.0, 22.0)
+            .radius(5.0)
+            .center()
+            .cursor(cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(on_click)
+            .child(icon(glyph, 12.5).color(t.text_secondary))
+    };
+
+    let mut grip_btn = el()
+        .key("wb-floating-chat-grip")
+        .role("button")
+        .label("拖动或打开菜单")
+        .help("拖动停靠到 7 锚点，点击打开菜单")
+        .size(22.0, 22.0)
+        .radius(5.0)
+        .center()
+        .cursor(drag_cursor)
+        .fill(if fv.menu_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+            let is_click = s.workbench.full_view_chat.handle_drag(d.dx, d.dy, d.phase);
+            if is_click {
+                s.workbench.full_view_chat.menu_open = !s.workbench.full_view_chat.menu_open;
+            } else {
+                tx.instant();
+            }
+        })
+        .child(icon(&icons::GRIP_VERTICAL, 12.5).color(if fv.menu_open {
+            t.text_primary
+        } else {
+            t.text_muted
+        }));
+    if !fv.menu_open {
+        grip_btn = grip_btn.hover(t.hover);
+    }
+
+    if fv.floating_mode == FloatingChatMode::Expanded {
+        let height = fv.expanded_height();
+        let header_bar = row()
+            .key("wb-floating-chat-expanded-header")
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .gap(6.0)
+            .center_y()
+            .cursor(drag_cursor)
+            .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+                let _ = s.workbench.full_view_chat.handle_drag(d.dx, d.dy, d.phase);
+                tx.instant();
+            })
+            .child(icon(&icons::MESSAGE_SQUARE, 13.5).color(t.text_secondary))
+            .child(
+                text(title)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .children(is_running.then(|| el().size(6.0, 6.0).radius(3.0).fill(t.primary_bg)))
+            .child(icon_ctrl(
+                "wb-floating-chat-minimize",
+                "最小化对话窗",
+                &icons::MINUS,
+                |s, _tx| s.set_full_view_floating_mode(FloatingChatMode::Minimized, None),
+            ))
+            .child(icon_ctrl(
+                "wb-floating-chat-collapse",
+                "收起为单行输入框",
+                &icons::CHEVRON_DOWN,
+                |s, tx| s.set_full_view_floating_mode(FloatingChatMode::Collapsed, Some(tx)),
+            ))
+            .child(icon_ctrl(
+                "wb-floating-chat-full-conv",
+                "在完整视图中打开对话",
+                &icons::MAXIMIZE_2,
+                |s, _tx| s.open_full_view_conversation_tab(),
+            ))
+            .child(grip_btn);
+
+        let middle = match &state.home_view {
+            HomeView::Thread(_) | HomeView::PendingThread(_) => {
+                build_transcript_stage(state, t, layer)
+            }
+            HomeView::NewThread | HomeView::Schedules => col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .center()
+                .px(20.0)
+                .gap(6.0)
+                .child(icon(&icons::CUBE_LOGO, 22.0).color(t.text_muted))
+                .child(
+                    text("在下方输入指令，边看全屏预览边与 Agent 协作")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
+        };
+
+        let bottom = col()
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .children(pending_card)
+            .child(composer_card);
+
+        return col()
+            .key("wb-floating-chat-expanded")
+            .absolute(pos[0], pos[1])
+            .size(width, height)
+            .radius(16.0)
+            .fill(t.content_bg)
+            .border(0.5, t.control_border)
+            .box_shadow(t.overlay_shadow_key)
+            .clip_rounded(16.0)
+            .on_layout(|s: &mut DesktopState, rect| {
+                if rect[2] > 60.0 && rect[3] > 60.0 {
+                    s.workbench.full_view_chat.measured_size = [rect[2], rect[3]];
+                }
+            })
+            .child(header_bar)
+            .child(hairline(t.hairline).w_full())
+            .child(middle)
+            .child(hairline(t.hairline).w_full())
+            .child(bottom);
+    }
+
+    // Collapsed mode: compact 560px elevated capsule with quiet top control bar + optional 2-line answer bubble.
+    let answer_bubble = fv.answer_bubble.as_ref().map(|(_, preview)| {
+        row()
+            .key("wb-floating-chat-answer-bubble")
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(8.0)
+            .center_y()
+            .radius(14.0)
+            .fill(t.elevated_bg)
+            .border(0.5, t.control_border)
+            .box_shadow(t.overlay_shadow_key)
+            .cursor(cursor)
+            .hover(t.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                s.set_full_view_floating_mode(FloatingChatMode::Expanded, Some(tx));
+            })
+            .child(
+                text(preview.clone())
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .max_lines(2)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                el().key("wb-floating-chat-answer-dismiss")
+                    .role("button")
+                    .label("关闭回复气泡")
+                    .size(20.0, 20.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(cursor)
+                    .hover(t.selected)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(|s: &mut DesktopState| {
+                        s.workbench.full_view_chat.answer_bubble = None;
+                    })
+                    .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+            )
+    });
+
+    let controls_emphasized =
+        fv.controls_visible || state.composer.edit.focused || fv.menu_open || is_running;
+    let controls_strip = row()
+        .key("wb-floating-chat-controls")
+        .w_full()
+        .h(26.0)
+        .px(10.0)
+        .gap(5.0)
+        .center_y()
+        .opacity(if controls_emphasized { 1.0 } else { 0.62 })
+        .cursor(drag_cursor)
+        .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+            let _ = s.workbench.full_view_chat.handle_drag(d.dx, d.dy, d.phase);
+            tx.instant();
+        })
+        .child(icon(&icons::MESSAGE_SQUARE, 12.0).color(t.text_muted))
+        .child(
+            text(if is_running {
+                format!("{title} · 运行中")
+            } else {
+                title.to_owned()
+            })
+            .font(t.ty_small)
+            .color(if is_running {
+                t.text_primary
+            } else {
+                t.text_secondary
+            })
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+        )
+        .children(is_running.then(|| el().size(6.0, 6.0).radius(3.0).fill(t.primary_bg)))
+        .child(icon_ctrl(
+            "wb-floating-chat-minimize",
+            "最小化对话窗",
+            &icons::MINUS,
+            |s, _tx| s.set_full_view_floating_mode(FloatingChatMode::Minimized, None),
+        ))
+        .child(icon_ctrl(
+            "wb-floating-chat-expand",
+            "展开对话面板",
+            &icons::CHEVRON_UP,
+            |s, tx| s.set_full_view_floating_mode(FloatingChatMode::Expanded, Some(tx)),
+        ))
+        .child(grip_btn);
+
+    let capsule_shell = col()
+        .key("wb-floating-chat-collapsed-card")
+        .w_full()
+        .radius(18.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .box_shadow(t.overlay_shadow_key)
+        .pt(3.0)
+        .pb(6.0)
+        .px(6.0)
+        .gap(4.0)
+        .child(controls_strip)
+        .children(pending_card)
+        .child(composer_card);
+
+    let mut stack = col()
+        .key("wb-floating-chat-collapsed")
+        .absolute(pos[0], pos[1])
+        .w(width)
+        .gap(8.0)
+        .on_hover_change(|s: &mut DesktopState, inside, _tx: &mut Tx| {
+            s.workbench.full_view_chat.controls_visible = inside;
+        })
+        .on_layout(|s: &mut DesktopState, rect| {
+            if rect[2] > 60.0 && rect[3] > 24.0 {
+                s.workbench.full_view_chat.measured_size = [rect[2], rect[3]];
+            }
+        });
+
+    if fv.is_top_anchored() {
+        stack = stack.child(capsule_shell).children(answer_bubble);
+    } else {
+        stack = stack.children(answer_bubble).child(capsule_shell);
+    }
+    stack
+}
+
+fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    mount_composer_popup(state, t, "composer_box", layer);
+    let drop_hover = state.composer.image_drop_hover;
+    let expanded = state.composer.is_expanded(false) || drop_hover;
+    let composer_placeholder = if state.is_active_thread_running() {
+        match state.settings.running_send_mode {
+            RunningSendMode::Queue => "接着说…（Enter 排队，⌘↩ 立即插话）",
+            RunningSendMode::Steer => "接着说…（Enter 立即插话，⌘↩ 排队）",
+        }
+    } else {
+        "接着说…"
+    };
+    let editor = TextArea::new(&state.composer.edit)
+        .plain()
+        .label("浮动对话输入框")
+        .placeholder(composer_placeholder)
+        .auto_grow(1, 5)
+        .width(None)
+        .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
+        .on_key(|s: &mut DesktopState, ev, tx| {
+            let was_expanded = s.composer.is_expanded(false);
+            let handled = s.handle_composer_key_tx(ev, tx);
+            if s.composer.is_expanded(false) != was_expanded {
+                tx.focus_when_shown("composer_input", false);
+            }
+            handled
+        })
+        .on_change(|s: &mut DesktopState, tx| {
+            let was_expanded = s.composer.is_expanded(false);
+            s.sync_composer_after_change();
+            if s.composer.is_expanded(false) != was_expanded {
+                tx.focus_when_shown("composer_input", false);
+            }
+        })
+        .on_input_paste(|s: &mut DesktopState, content, tx| {
+            let was_expanded = s.composer.is_expanded(false);
+            let consumed = s.handle_composer_paste(content);
+            if consumed && s.composer.is_expanded(false) != was_expanded {
+                tx.focus_when_shown("composer_input", false);
+            }
+            consumed
+        })
+        .build(&t.kit)
+        .key("composer_input");
+
+    let attach_btn = build_composer_attach_trigger("composer-attach-btn", state, t);
+    mount_composer_attach_menu(state, t, "composer-attach-btn", layer);
+    let skills_strip = build_composer_skills_strip(state, t);
+    let attach_strip = build_composer_attachments_strip(state, t);
+    let right_cluster = build_agent_and_send_cluster(state, t, layer);
+    let box_border_w = if drop_hover { 1.0 } else { 0.5 };
+    let box_border_col = if drop_hover {
+        t.focus_border
+    } else {
+        t.control_border
+    };
+
+    if expanded {
+        let bottom_bar = row()
+            .key("composer-bottom-bar")
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(attach_btn)
+            .child(el().grow(1.0))
+            .child(right_cluster);
+        let mut card = col()
+            .key("composer_box")
+            .w_full()
+            .px(10.0)
+            .pt(8.0)
+            .pb(6.0)
+            .gap(6.0)
+            .radius(14.0)
+            .fill(t.content_bg)
+            .border(box_border_w, box_border_col);
+        if let Some(strip) = skills_strip {
+            card = card.child(strip);
+        }
+        if let Some(strip) = attach_strip {
+            card = card.child(strip);
+        }
+        card.child(editor).child(bottom_bar)
+    } else {
+        row()
+            .key("composer_box")
+            .w_full()
+            .min_h(38.0)
+            .px(8.0)
+            .py(6.0)
+            .gap(6.0)
+            .center_y()
+            .radius(14.0)
+            .fill(t.content_bg)
+            .border(box_border_w, box_border_col)
+            .child(attach_btn)
+            .child(el().grow(1.0).shrink().min_w(0.0).child(editor))
+            .child(right_cluster)
+    }
+}
+
+fn mount_full_view_chat_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    if !state.workbench.full_view_chat.menu_open {
+        return;
+    }
+    let cursor = t.interactive_cursor();
+    let is_expanded = state.workbench.full_view_chat.floating_mode == FloatingChatMode::Expanded;
+    layer.push(
+        scrim::<DesktopState>("wb-floating-chat-menu-scrim", |s| {
+            s.workbench.full_view_chat.menu_open = false;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let item =
+        |key: &'static str, label: &'static str, on_click: fn(&mut DesktopState, &mut Tx)| {
+            row()
+                .key(key)
+                .role("menuitem")
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .radius(6.0)
+                .center_y()
+                .cursor(cursor)
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(on_click)
+                .child(text(label).font(t.ty_caption).color(t.text_primary))
+        };
+    let menu_body = col()
+        .w(188.0)
+        .padding(4.0)
+        .gap(2.0)
+        .child(item(
+            "wb-floating-menu-open-full-conv",
+            "在完整视图中打开对话",
+            |s, _tx| s.open_full_view_conversation_tab(),
+        ))
+        .child(item(
+            "wb-floating-menu-toggle-expand",
+            if is_expanded {
+                "收起为单行输入框"
+            } else {
+                "展开浮动对话面板"
+            },
+            |s, tx| {
+                let next = if s.workbench.full_view_chat.floating_mode == FloatingChatMode::Expanded
+                {
+                    FloatingChatMode::Collapsed
+                } else {
+                    FloatingChatMode::Expanded
+                };
+                s.set_full_view_floating_mode(next, Some(tx));
+            },
+        ))
+        .child(item(
+            "wb-floating-menu-minimize",
+            "最小化编辑器",
+            |s, _tx| s.set_full_view_floating_mode(FloatingChatMode::Minimized, None),
+        ));
+    let surface = popover::raised(&t.kit, menu_body, 10.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "wb-floating-chat-grip",
+        Placement::TopEnd,
+        6.0,
+    ));
 }
 
 fn details_plan_progress(state: &DesktopState) -> (usize, usize) {
@@ -2875,466 +3424,6 @@ fn build_plan_execute_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> 
                 .child(text("按此计划执行").font(t.ty_caption).color(t.primary_fg)),
         ));
     Some(bar)
-}
-
-fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
-    use crate::state::AutomationPreviewKind;
-    use pigcode_browser_engine::TabControlState;
-
-    let preview = state.floating_automation_preview()?;
-    let rect = state.floating_automation_preview_rect(preview);
-    let cursor = t.interactive_cursor();
-    let kind = preview.kind;
-    let is_browser = kind == AutomationPreviewKind::Browser;
-    let is_dragging = preview.drag_origin.is_some();
-    let tab_id = preview.tab_id.clone();
-    let thread_id = preview.thread_id.clone();
-    let subtitle_for_jump = preview.subtitle.clone();
-    let bp = &state.workbench.browser_pane;
-    let cu = &state.workbench.computer_use_pane;
-
-    let has_live_pixels = if is_browser {
-        bp.has_rendered_tab(&preview.tab_id)
-    } else {
-        cu.has_rendered_thread(&preview.thread_id)
-    };
-
-    let status_dot_color = if !is_browser && cu.kill_switch.is_tripped() {
-        t.danger
-    } else if is_browser
-        && matches!(
-            bp.control_state,
-            TabControlState::AwaitingHumanTakeover { .. }
-        )
-    {
-        t.warning
-    } else if preview.active {
-        t.success
-    } else {
-        t.text_muted
-    };
-
-    let header_title = if preview.minimized {
-        preview.title.clone()
-    } else if is_browser {
-        "浏览器实时预览".to_owned()
-    } else {
-        "桌面控制实时预览".to_owned()
-    };
-
-    let drag_grip = row()
-        .key("automation-live-preview-drag-handle")
-        .role("button")
-        .label("拖动移动实时预览窗口（双击复位右上角）")
-        .help("拖动移动预览窗 · 双击复位右上角")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .pl(10.0)
-        .pr(4.0)
-        .gap(6.0)
-        .center_y()
-        .cursor(if is_dragging {
-            Cursor::Grabbing
-        } else {
-            Cursor::Grab
-        })
-        .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
-            s.drag_automation_preview(d.dx, d.dy, d.phase);
-            if matches!(d.phase, Phase::Move) {
-                tx.instant();
-            }
-        })
-        .on_double_press(|s: &mut DesktopState| {
-            s.reset_automation_preview_position();
-        })
-        .child(el().size(6.0, 6.0).radius(3.0).fill(status_dot_color))
-        .child(
-            text(header_title)
-                .font(t.ty_small)
-                .color(t.text_primary)
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
-
-    let tab_id_hdr = tab_id.clone();
-    let tid_hdr = thread_id.clone();
-    let url_hdr = subtitle_for_jump.clone();
-    let jump_icon_btn = el()
-        .key("automation-preview-jump-btn")
-        .role("button")
-        .label(if is_browser {
-            "直达浏览器"
-        } else {
-            "直达桌面画面"
-        })
-        .help(if is_browser {
-            "打开右侧真实交互式浏览器"
-        } else {
-            "打开右侧桌面控制实时画面"
-        })
-        .size(22.0, 22.0)
-        .radius(6.0)
-        .center()
-        .cursor(cursor)
-        .hover(t.hover)
-        .press(t.selected)
-        .transition(Transition::none())
-        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .press_motion(Anim::INSTANT, Anim::INSTANT)
-        .on_press(move |s: &mut DesktopState| {
-            if is_browser {
-                let url_hint = url_hdr.starts_with("http").then_some(url_hdr.as_str());
-                s.open_workbench_browser_tab(&tab_id_hdr, Some(&tid_hdr), url_hint);
-            } else {
-                s.open_workbench_computer_use();
-            }
-        })
-        .child(icon(&icons::EXTERNAL_LINK, 11.5).color(t.text_secondary));
-
-    let min_icon = if preview.minimized {
-        &icons::MAXIMIZE_2
-    } else {
-        &icons::MINIMIZE_2
-    };
-    let min_btn = el()
-        .key("automation-preview-minimize-btn")
-        .role("button")
-        .label(if preview.minimized {
-            "展开实时预览窗口"
-        } else {
-            "折叠实时预览窗口"
-        })
-        .help(if preview.minimized {
-            "展开预览"
-        } else {
-            "折叠为小条"
-        })
-        .size(22.0, 22.0)
-        .radius(6.0)
-        .center()
-        .cursor(cursor)
-        .hover(t.hover)
-        .press(t.selected)
-        .transition(Transition::none())
-        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .press_motion(Anim::INSTANT, Anim::INSTANT)
-        .on_press(|s: &mut DesktopState| s.toggle_automation_preview_minimized())
-        .child(icon(min_icon, 11.0).color(t.text_secondary));
-
-    let dismiss_btn = el()
-        .key("automation-preview-dismiss-btn")
-        .role("button")
-        .label("关闭实时预览")
-        .help("关闭悬浮预览窗")
-        .size(22.0, 22.0)
-        .radius(6.0)
-        .center()
-        .cursor(cursor)
-        .hover(t.hover)
-        .press(t.selected)
-        .transition(Transition::none())
-        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .press_motion(Anim::INSTANT, Anim::INSTANT)
-        .on_press(|s: &mut DesktopState| s.dismiss_active_automation_preview())
-        .child(icon(&icons::CLOSE, 11.5).color(t.text_muted));
-
-    let header = row()
-        .w_full()
-        .h(32.0)
-        .pr(6.0)
-        .gap(2.0)
-        .center_y()
-        .fill(t.field_bg.alpha(if t.dark { 0.55 } else { 0.65 }))
-        .child(drag_grip)
-        .child(jump_icon_btn)
-        .child(min_btn)
-        .child(dismiss_btn);
-
-    let mut card = col()
-        .key("automation-live-preview-card")
-        .w(rect[2])
-        .radius(12.0)
-        .clip_soft(12.0)
-        .fill(t.elevated_bg)
-        .border(1.0, t.control_border)
-        .box_shadow(t.overlay_shadow_key)
-        .child(header);
-    card = if preview.pos.is_some() {
-        card.absolute(rect[0], rect[1])
-    } else {
-        card.pin(None, Some(16.0), Some(16.0), None)
-    };
-
-    if preview.minimized {
-        return Some(card);
-    }
-
-    let thumb_visual = if has_live_pixels {
-        let px_handle = if is_browser { &bp.pixels } else { &cu.pixels };
-        el().key("automation-preview-live-pixels")
-            .w_full()
-            .h_full()
-            .pixels_fit(px_handle, SurfaceFit::Fill)
-    } else {
-        col()
-            .w_full()
-            .h_full()
-            .center()
-            .gap(5.0)
-            .fill(t.field_bg)
-            .child(
-                icon(
-                    if is_browser {
-                        &icons::GLOBE
-                    } else {
-                        &icons::LAPTOP
-                    },
-                    20.0,
-                )
-                .color(t.text_muted),
-            )
-            .child(
-                text(if preview.active {
-                    "连接实时画面…"
-                } else {
-                    "点击直达真实视图"
-                })
-                .font(t.ty_small)
-                .color(t.text_muted),
-            )
-    };
-
-    let badge_text = if preview.active { "LIVE" } else { "已就绪" };
-    let mut overlay_badges = row()
-        .absolute(8.0, 8.0)
-        .max_w((rect[2] - 16.0).max(80.0))
-        .gap(4.0)
-        .center_y()
-        .child(
-            row()
-                .h(18.0)
-                .px(6.0)
-                .gap(4.0)
-                .center_y()
-                .radius(9.0)
-                .fill(t.elevated_bg.alpha(if t.dark { 0.86 } else { 0.92 }))
-                .border(0.5, t.hairline)
-                .child(el().size(5.5, 5.5).radius(3.0).fill(status_dot_color))
-                .child(
-                    text(badge_text)
-                        .font(t.ty_small)
-                        .color(t.text_primary)
-                        .single_line(),
-                ),
-        );
-    if preview.active && !preview.action_label.is_empty() {
-        overlay_badges = overlay_badges.child(
-            el().h(18.0)
-                .px(6.0)
-                .shrink()
-                .min_w(0.0)
-                .radius(9.0)
-                .center()
-                .fill(t.elevated_bg.alpha(if t.dark { 0.86 } else { 0.92 }))
-                .border(0.5, t.hairline)
-                .child(
-                    text(preview.action_label.clone())
-                        .font(t.ty_small)
-                        .color(t.text_secondary)
-                        .truncate(),
-                ),
-        );
-    }
-
-    let tab_id_thumb = tab_id.clone();
-    let tid_thumb = thread_id.clone();
-    let url_thumb = subtitle_for_jump.clone();
-    let viewport = el()
-        .key("automation-live-preview-thumb")
-        .role("button")
-        .label(if is_browser {
-            "点击直达真实内置浏览器画面"
-        } else {
-            "点击直达桌面控制实时画面"
-        })
-        .w_full()
-        .h(158.0)
-        .cursor(cursor)
-        .on_press(move |s: &mut DesktopState| {
-            if is_browser {
-                let url_hint = url_thumb.starts_with("http").then_some(url_thumb.as_str());
-                s.open_workbench_browser_tab(&tab_id_thumb, Some(&tid_thumb), url_hint);
-            } else {
-                s.open_workbench_computer_use();
-            }
-        })
-        .child(thumb_visual)
-        .child(overlay_badges);
-
-    let mut footer_actions = row().gap(4.0).center_y();
-    if is_browser {
-        match bp.control_state {
-            TabControlState::AgentControlled { .. } => {
-                let tab_id_take = tab_id.clone();
-                let tid_take = thread_id.clone();
-                let url_take = subtitle_for_jump.clone();
-                footer_actions = footer_actions.child(
-                    el().key("automation-preview-takeover-btn")
-                        .role("button")
-                        .label("人工接管浏览器")
-                        .h(24.0)
-                        .px(8.0)
-                        .radius(12.0)
-                        .center()
-                        .cursor(cursor)
-                        .fill(t.content_bg)
-                        .border(0.5, t.control_border)
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .transition(Transition::none())
-                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                        .press_motion(Anim::INSTANT, Anim::INSTANT)
-                        .on_press(move |s: &mut DesktopState| {
-                            let url_hint =
-                                url_take.starts_with("http").then_some(url_take.as_str());
-                            s.open_workbench_browser_tab(&tab_id_take, Some(&tid_take), url_hint);
-                            s.workbench.browser_pane.take_over();
-                        })
-                        .child(text("接管").font(t.ty_small).color(t.warning)),
-                );
-            }
-            TabControlState::AwaitingHumanTakeover { .. }
-            | TabControlState::HumanTakenOver { .. } => {
-                footer_actions = footer_actions.child(
-                    el().key("automation-preview-return-btn")
-                        .role("button")
-                        .label("交还浏览器给 Agent")
-                        .h(24.0)
-                        .px(8.0)
-                        .radius(12.0)
-                        .center()
-                        .cursor(cursor)
-                        .fill(t.content_bg)
-                        .border(0.5, t.control_border)
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .transition(Transition::none())
-                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                        .press_motion(Anim::INSTANT, Anim::INSTANT)
-                        .on_press(|s: &mut DesktopState| {
-                            s.workbench.browser_pane.return_control();
-                        })
-                        .child(text("交还").font(t.ty_small).color(t.primary_bg)),
-                );
-            }
-            TabControlState::Idle => {}
-        }
-    } else if preview.active || cu.kill_switch.is_tripped() {
-        let tripped = cu.kill_switch.is_tripped();
-        footer_actions = footer_actions.child(
-            el().key("automation-preview-cu-kill-btn")
-                .role("button")
-                .label(if tripped {
-                    "恢复桌面操控"
-                } else {
-                    "紧急停止桌面操控"
-                })
-                .h(24.0)
-                .px(8.0)
-                .radius(12.0)
-                .center()
-                .cursor(cursor)
-                .fill(t.content_bg)
-                .border(0.5, t.control_border)
-                .hover(t.hover)
-                .press(t.selected)
-                .transition(Transition::none())
-                .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                .press_motion(Anim::INSTANT, Anim::INSTANT)
-                .on_press(|s: &mut DesktopState| {
-                    s.workbench.computer_use_pane.trip_or_reset_kill_switch();
-                })
-                .child(
-                    text(if tripped { "恢复" } else { "急停" })
-                        .font(t.ty_small)
-                        .color(if tripped { t.primary_bg } else { t.danger }),
-                ),
-        );
-    }
-
-    let open_pill_label = if is_browser { "直达" } else { "查看" };
-    footer_actions = footer_actions.child(
-        row()
-            .key("automation-preview-open-pill")
-            .role("button")
-            .label(if is_browser {
-                "直达浏览器"
-            } else {
-                "直达桌面画面"
-            })
-            .h(24.0)
-            .px(9.0)
-            .gap(4.0)
-            .center_y()
-            .radius(12.0)
-            .cursor(cursor)
-            .fill(t.primary_bg)
-            .transition(Transition::none())
-            .hover_motion(Anim::INSTANT, Anim::INSTANT)
-            .press_motion(Anim::INSTANT, Anim::INSTANT)
-            .on_press(move |s: &mut DesktopState| {
-                if is_browser {
-                    let url_hint = subtitle_for_jump
-                        .starts_with("http")
-                        .then_some(subtitle_for_jump.as_str());
-                    s.open_workbench_browser_tab(&tab_id, Some(&thread_id), url_hint);
-                } else {
-                    s.open_workbench_computer_use();
-                }
-            })
-            .child(icon(&icons::EXTERNAL_LINK, 10.5).color(t.primary_fg))
-            .child(text(open_pill_label).font(t.ty_small).color(t.primary_fg)),
-    );
-
-    let footer = row()
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(8.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(1.5)
-                .child(
-                    text(preview.title.clone())
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .truncate(),
-                )
-                .child(
-                    text(preview.subtitle.clone())
-                        .font(t.ty_small)
-                        .color(t.text_muted)
-                        .truncate(),
-                ),
-        )
-        .child(footer_actions);
-
-    card = card
-        .child(hairline(t.hairline).w_full())
-        .child(viewport)
-        .child(hairline(t.hairline).w_full())
-        .child(footer);
-
-    Some(card)
 }
 
 fn build_composer_follow_up_queue_strip(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {

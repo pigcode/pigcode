@@ -1,8 +1,8 @@
 //! Dedicated `Settings → 浏览器控制` (`SettingsSection::BrowserUse`) and
 //! `Settings → 桌面控制` (`SettingsSection::ComputerUse`) views.
 //!
-//! Strictly follows `agents/desktop-settings-style.md` (ChatGPT flat hairline style) while keeping
-//! the default views ultra-clean and focused (matching ZCode's minimalist layout):
+//! Strictly follows the flat hairline settings style while keeping
+//! the default views ultra-clean and focused:
 //! - Zero outer card boxes or nested bordered containers; all groups sit directly on `content_bg`.
 //! - Only the 4–5 essential everyday controls appear by default; power-user / enterprise options
 //!   (site permissions, remote CDP, managed Chrome binary, app Allow/Deny rules, kill-switch hotkey)

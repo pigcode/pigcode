@@ -12,7 +12,7 @@
 //! - Draws zero-DOM-pollution Agent target highlights and `Take over / Return control` banners
 //!   strictly on the Rune GPU layer.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +33,90 @@ const MAX_UI_DIAGNOSTICS: usize = 64;
 /// Maximum queued Sidecar events buffered before dropping oldest frames/notifications.
 const MAX_PENDING_EVENTS: usize = 256;
 
+/// Strict logical viewport bounds for the Responsive / Free-Size Browser Viewport.
+pub const BROWSER_VIEWPORT_MIN_W: u32 = 320;
+pub const BROWSER_VIEWPORT_MAX_W: u32 = 3840;
+pub const BROWSER_VIEWPORT_MIN_H: u32 = 320;
+pub const BROWSER_VIEWPORT_MAX_H: u32 = 2160;
+/// Default Agent-created responsive desktop viewport (`1280 × 720`).
+pub const AGENT_DEFAULT_VIEWPORT_W: u32 = 1280;
+pub const AGENT_DEFAULT_VIEWPORT_H: u32 = 720;
+/// Default human-toggled responsive mobile viewport (`393 × 852`, iPhone standard).
+pub const HUMAN_DEFAULT_RESPONSIVE_W: u32 = 393;
+pub const HUMAN_DEFAULT_RESPONSIVE_H: u32 = 852;
+
+/// Preview zoom mode inside Responsive / Free-Size Browser Viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserViewportZoom {
+    #[default]
+    Fit,
+    Percent(u16),
+}
+
+impl BrowserViewportZoom {
+    pub const OPTIONS: [Self; 7] = [
+        Self::Fit,
+        Self::Percent(50),
+        Self::Percent(75),
+        Self::Percent(100),
+        Self::Percent(125),
+        Self::Percent(150),
+        Self::Percent(200),
+    ];
+
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Fit => "适应窗口".to_owned(),
+            Self::Percent(p) => format!("{p}%"),
+        }
+    }
+}
+
+/// Quick device/desktop viewport presets shown in the 32px responsive control bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserViewportPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub const BROWSER_VIEWPORT_PRESETS: &[BrowserViewportPreset] = &[
+    BrowserViewportPreset {
+        id: "desktop-hd",
+        label: "桌面 1280×720",
+        width: 1280,
+        height: 720,
+    },
+    BrowserViewportPreset {
+        id: "laptop",
+        label: "笔记本 1440×900",
+        width: 1440,
+        height: 900,
+    },
+    BrowserViewportPreset {
+        id: "tablet",
+        label: "平板 768×1024",
+        width: 768,
+        height: 1024,
+    },
+    BrowserViewportPreset {
+        id: "mobile",
+        label: "手机 393×852",
+        width: 393,
+        height: 852,
+    },
+];
+
+/// Edge/corner resize handle axis for the free-size browser viewport frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponsiveResizeAxis {
+    Right,
+    Bottom,
+    Corner,
+}
+
 /// One webpage tab inside the Workbench built-in CEF Browser pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserTabEntry {
@@ -41,6 +125,46 @@ pub struct BrowserTabEntry {
     pub tab_id: String,
     pub title: String,
     pub url: String,
+    pub responsive_mode: bool,
+    pub responsive_w: u32,
+    pub responsive_h: u32,
+    pub viewport_zoom: BrowserViewportZoom,
+}
+
+impl BrowserTabEntry {
+    fn new_human(tab_id: String, title: String, url: String) -> Self {
+        Self {
+            agent_owned: false,
+            control_state: TabControlState::Idle,
+            tab_id,
+            title,
+            url,
+            responsive_mode: false,
+            responsive_w: HUMAN_DEFAULT_RESPONSIVE_W,
+            responsive_h: HUMAN_DEFAULT_RESPONSIVE_H,
+            viewport_zoom: BrowserViewportZoom::Fit,
+        }
+    }
+
+    fn new_agent(
+        tab_id: String,
+        title: String,
+        url: String,
+        control_state: TabControlState,
+    ) -> Self {
+        Self {
+            agent_owned: true,
+            control_state,
+            tab_id,
+            title,
+            url,
+            // Agent-created tabs launch in free-size desktop `1280×720` + Fit.
+            responsive_mode: true,
+            responsive_w: AGENT_DEFAULT_VIEWPORT_W,
+            responsive_h: AGENT_DEFAULT_VIEWPORT_H,
+            viewport_zoom: BrowserViewportZoom::Fit,
+        }
+    }
 }
 
 /// Live state for the Workbench `Browser` tab backed by `pigcode-browser-engine`.
@@ -65,6 +189,7 @@ pub struct BrowserPaneState {
     pub shared_profile: bool,
     pub control_state: TabControlState,
     pub pixels: Pixels,
+    tab_pixels: Arc<Mutex<HashMap<String, (Pixels, u64)>>>,
     pub popup_pixels: Pixels,
     pub native_surface: NativeSurface,
     pub use_native_surface: bool,
@@ -78,6 +203,17 @@ pub struct BrowserPaneState {
     pub scale_factor: f32,
     layout_w: f32,
     layout_h: f32,
+    pub stage_w: f32,
+    pub stage_h: f32,
+    pub responsive_mode: bool,
+    pub responsive_w: u32,
+    pub responsive_h: u32,
+    pub viewport_zoom: BrowserViewportZoom,
+    pub responsive_w_edit: rune::TextEdit,
+    pub responsive_h_edit: rune::TextEdit,
+    pub responsive_preset_menu_open: bool,
+    pub responsive_zoom_menu_open: bool,
+    responsive_drag_origin: Option<(u32, u32, f32)>,
     pub last_mouse_x: f32,
     pub last_mouse_y: f32,
     pub frame_count: u64,
@@ -113,13 +249,11 @@ impl Default for BrowserPaneState {
             dialogs: Default::default(),
             dialog_input: rune::TextEdit::new(""),
             editing_dialog: None,
-            open_tabs: vec![BrowserTabEntry {
-                agent_owned: false,
-                control_state: TabControlState::Idle,
-                tab_id: initial_tab_id.clone(),
-                title: "内置浏览器".to_owned(),
-                url: "http://localhost:3000".to_owned(),
-            }],
+            open_tabs: vec![BrowserTabEntry::new_human(
+                initial_tab_id.clone(),
+                "内置浏览器".to_owned(),
+                "http://localhost:3000".to_owned(),
+            )],
             desktop_owned_tabs: HashSet::new(),
             next_tab_seq: 2,
             active_tab_shared: Arc::new(Mutex::new(initial_tab_id)),
@@ -135,6 +269,7 @@ impl Default for BrowserPaneState {
             shared_profile: false,
             control_state: TabControlState::Idle,
             pixels: Pixels::new(),
+            tab_pixels: Arc::new(Mutex::new(HashMap::new())),
             popup_pixels: Pixels::new(),
             native_surface: NativeSurface::new(),
             use_native_surface: false,
@@ -153,6 +288,17 @@ impl Default for BrowserPaneState {
             scale_factor: if cfg!(target_os = "macos") { 2.0 } else { 1.0 },
             layout_w: 800.0,
             layout_h: 520.0,
+            stage_w: 800.0,
+            stage_h: 520.0,
+            responsive_mode: false,
+            responsive_w: HUMAN_DEFAULT_RESPONSIVE_W,
+            responsive_h: HUMAN_DEFAULT_RESPONSIVE_H,
+            viewport_zoom: BrowserViewportZoom::Fit,
+            responsive_w_edit: rune::TextEdit::new(HUMAN_DEFAULT_RESPONSIVE_W.to_string()),
+            responsive_h_edit: rune::TextEdit::new(HUMAN_DEFAULT_RESPONSIVE_H.to_string()),
+            responsive_preset_menu_open: false,
+            responsive_zoom_menu_open: false,
+            responsive_drag_origin: None,
             last_mouse_x: 100.0,
             last_mouse_y: 100.0,
             frame_count: 0,
@@ -216,13 +362,6 @@ impl BrowserPaneState {
         }
     }
 
-    /// Returns `true` only when `self.pixels` holds at least one rendered frame belonging to
-    /// `tab_id`, preventing cross-tab pixel flashes inside the floating PiP preview.
-    #[must_use]
-    pub fn has_rendered_tab(&self, tab_id: &str) -> bool {
-        self.rendered_tab_id.as_deref() == Some(tab_id) && self.frame_count > 0
-    }
-
     fn clear_rendered_tab(&mut self) {
         self.rendered_tab_id = None;
         *self
@@ -276,6 +415,7 @@ impl BrowserPaneState {
         let rendered_tab_shared = Arc::clone(&self.rendered_tab_shared);
         let wake = self.wake_cb.clone();
         let pixels = self.pixels.clone();
+        let tab_pixels = Arc::clone(&self.tab_pixels);
         let popup_pixels = self.popup_pixels.clone();
         let tab_id = self.tab_id.clone();
         let start_url = initial_url.to_owned();
@@ -415,57 +555,77 @@ impl BrowserPaneState {
                                                 .unwrap_or_else(|p| p.into_inner())
                                                 .as_str()
                                                 == evt_tab.as_str();
-                                            if !is_active {
-                                                should_push_to_ui = false;
-                                            } else {
-                                                let mut uploaded = true;
-                                                if let FrameDelivery::SoftwareDirtyRects {
-                                                    width,
-                                                    height,
-                                                    dirty_rects,
-                                                    shm_key,
-                                                    ..
-                                                } = frame
+                                            let mut uploaded = true;
+                                            let mut first_tab_frame = false;
+                                            if let FrameDelivery::SoftwareDirtyRects {
+                                                width,
+                                                height,
+                                                dirty_rects,
+                                                shm_key,
+                                                ..
+                                            } = frame
+                                            {
+                                                let expected_len = (*width as usize)
+                                                    .checked_mul(*height as usize)
+                                                    .and_then(|n| n.checked_mul(4));
+                                                if let Some(need) = expected_len
+                                                    && need > 0
+                                                    && let Ok(rgba) =
+                                                        read_shm_frame(&fdir, shm_key)
+                                                    && rgba.len() == need
                                                 {
-                                                    let expected_len = (*width as usize)
-                                                        .checked_mul(*height as usize)
-                                                        .and_then(|n| n.checked_mul(4));
-                                                    if let Some(need) = expected_len
-                                                        && need > 0
-                                                        && let Ok(rgba) =
-                                                            read_shm_frame(&fdir, shm_key)
-                                                        && rgba.len() == need
-                                                    {
+                                                    let tab_px = {
+                                                        let mut guard = tab_pixels
+                                                            .lock()
+                                                            .unwrap_or_else(|p| p.into_inner());
+                                                        let entry = guard
+                                                            .entry(evt_tab.clone())
+                                                            .or_insert_with(|| (Pixels::new(), 0));
+                                                        entry.1 = entry.1.saturating_add(1);
+                                                        if entry.1 == 1 {
+                                                            first_tab_frame = true;
+                                                        }
+                                                        entry.0.clone()
+                                                    };
+                                                    tab_px.update_rects(
+                                                        *width,
+                                                        *height,
+                                                        &rgba,
+                                                        dirty_rects,
+                                                    );
+                                                    if is_active {
                                                         pixels.update_rects(
                                                             *width,
                                                             *height,
                                                             &rgba,
                                                             dirty_rects,
                                                         );
-                                                    } else {
-                                                        uploaded = false;
                                                     }
+                                                } else {
+                                                    uploaded = false;
                                                 }
-                                                if !uploaded {
+                                            }
+                                            if !uploaded {
+                                                should_push_to_ui = false;
+                                            } else if !is_active {
+                                                should_push_to_ui = first_tab_frame;
+                                            } else {
+                                                let is_native = !matches!(
+                                                    frame,
+                                                    FrameDelivery::SoftwareDirtyRects { .. }
+                                                );
+                                                let mut rendered_guard = rendered_tab_shared
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner());
+                                                let same_tab = rendered_guard.as_deref()
+                                                    == Some(evt_tab.as_str());
+                                                let same_mode =
+                                                    last_notified_use_native == Some(is_native);
+                                                if same_tab && same_mode && !first_tab_frame {
                                                     should_push_to_ui = false;
                                                 } else {
-                                                    let is_native = !matches!(
-                                                        frame,
-                                                        FrameDelivery::SoftwareDirtyRects { .. }
-                                                    );
-                                                    let mut rendered_guard = rendered_tab_shared
-                                                        .lock()
-                                                        .unwrap_or_else(|p| p.into_inner());
-                                                    let same_tab = rendered_guard.as_deref()
-                                                        == Some(evt_tab.as_str());
-                                                    let same_mode = last_notified_use_native
-                                                        == Some(is_native);
-                                                    if same_tab && same_mode {
-                                                        should_push_to_ui = false;
-                                                    } else {
-                                                        *rendered_guard = Some(evt_tab.clone());
-                                                        last_notified_use_native = Some(is_native);
-                                                    }
+                                                    *rendered_guard = Some(evt_tab.clone());
+                                                    last_notified_use_native = Some(is_native);
                                                 }
                                             }
                                         }
@@ -740,6 +900,37 @@ impl BrowserPaneState {
         }
     }
 
+    #[must_use]
+    pub fn tab_pixels_for(&self, tab_id: &str) -> Option<Pixels> {
+        {
+            let guard = self.tab_pixels.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((px, frames)) = guard.get(tab_id)
+                && *frames > 0
+            {
+                return Some(px.clone());
+            }
+        }
+        if self.tab_id == tab_id
+            && self.frame_count > 0
+            && self.rendered_tab_id.as_deref() == Some(tab_id)
+        {
+            return Some(self.pixels.clone());
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn tab_entry(&self, tab_id: &str) -> Option<&BrowserTabEntry> {
+        self.open_tabs.iter().find(|t| t.tab_id == tab_id)
+    }
+
+    pub fn remove_tab_pixels(&self, tab_id: &str) {
+        self.tab_pixels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(tab_id);
+    }
+
     /// Gracefully shuts down the active CEF sidecar connection so on-disk browser data can be cleared cleanly.
     pub fn disconnect_sidecar(&mut self) {
         let active_tab = self.tab_id.clone();
@@ -753,6 +944,10 @@ impl BrowserPaneState {
         self.recording = false;
         self.focused = false;
         self.frame_count = 0;
+        self.tab_pixels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.ime_preedit = None;
         self.target_highlight = None;
         self.console_errors.clear();
@@ -777,19 +972,20 @@ impl BrowserPaneState {
         let next_id = format!("workbench-browser-{}", self.next_tab_seq);
         self.next_tab_seq = self.next_tab_seq.saturating_add(1);
         self.desktop_owned_tabs.insert(next_id.clone());
-        self.open_tabs.push(BrowserTabEntry {
-            agent_owned: false,
-            control_state: TabControlState::Idle,
-            tab_id: next_id.clone(),
-            title: "新标签页".to_owned(),
-            url: initial_url.to_owned(),
-        });
+        self.open_tabs.push(BrowserTabEntry::new_human(
+            next_id.clone(),
+            "新标签页".to_owned(),
+            initial_url.to_owned(),
+        ));
         self.send(BrowserCommand::SetVisibility {
             tab_id: prev,
             visible: false,
         });
         self.control_state = TabControlState::Idle;
         self.tab_id = next_id.clone();
+        self.responsive_mode = false;
+        self.responsive_preset_menu_open = false;
+        self.responsive_zoom_menu_open = false;
         self.clear_rendered_tab();
         self.sync_dialog_input();
         *self
@@ -831,7 +1027,11 @@ impl BrowserPaneState {
         url_hint: Option<&str>,
     ) {
         let target_tab = tab_id.trim();
-        if target_tab.is_empty() {
+        if target_tab.is_empty()
+            || target_tab.starts_with("local-chrome-")
+            || target_tab.starts_with("managed-chrome-")
+            || target_tab.starts_with("remote-cdp-")
+        {
             return;
         }
         let clean_url = url_hint
@@ -840,6 +1040,7 @@ impl BrowserPaneState {
             .map(ToOwned::to_owned);
         let prev = self.tab_id.clone();
 
+        let mut newly_created_agent_tab = false;
         if let Some(entry) = self
             .open_tabs
             .iter_mut()
@@ -852,15 +1053,36 @@ impl BrowserPaneState {
                 entry.url = u.clone();
             }
         } else {
-            self.open_tabs.push(BrowserTabEntry {
-                agent_owned: true,
-                control_state: TabControlState::Idle,
-                tab_id: target_tab.to_owned(),
-                title: "Agent 浏览器".to_owned(),
-                url: clean_url
+            let can_replace_placeholder = self.open_tabs.len() == 1
+                && matches!(
+                    self.open_tabs[0].tab_id.as_str(),
+                    "workbench-browser" | "workbench-browser-main"
+                )
+                && !self.open_tabs[0].agent_owned
+                && (self.frame_count == 0
+                    || self.open_tabs[0].url == "about:blank"
+                    || self.open_tabs[0].url == "http://localhost:3000");
+            let new_entry = BrowserTabEntry::new_agent(
+                target_tab.to_owned(),
+                "Agent 浏览器".to_owned(),
+                clean_url
                     .clone()
                     .unwrap_or_else(|| "about:blank".to_owned()),
-            });
+                TabControlState::Idle,
+            );
+            if can_replace_placeholder {
+                let old_id = self.open_tabs[0].tab_id.clone();
+                if old_id != target_tab {
+                    self.remove_tab_pixels(&old_id);
+                    if self.cmd_tx.is_some() {
+                        self.send(BrowserCommand::CloseTab { tab_id: old_id });
+                    }
+                }
+                self.open_tabs[0] = new_entry;
+            } else {
+                self.open_tabs.push(new_entry);
+            }
+            newly_created_agent_tab = true;
         }
 
         self.desktop_owned_tabs.remove(target_tab);
@@ -870,6 +1092,25 @@ impl BrowserPaneState {
             self.target_highlight = None;
         }
         self.tab_id = target_tab.to_owned();
+        if newly_created_agent_tab {
+            self.control_state = TabControlState::Idle;
+            self.responsive_mode = true;
+            self.responsive_w = AGENT_DEFAULT_VIEWPORT_W;
+            self.responsive_h = AGENT_DEFAULT_VIEWPORT_H;
+            self.viewport_zoom = BrowserViewportZoom::Fit;
+            self.viewport_w = AGENT_DEFAULT_VIEWPORT_W;
+            self.viewport_h = AGENT_DEFAULT_VIEWPORT_H;
+            self.sync_responsive_edits();
+            self.refresh_responsive_layout_size();
+        } else if let Some(entry) = self
+            .open_tabs
+            .iter()
+            .find(|e| e.tab_id == target_tab)
+            .cloned()
+        {
+            self.control_state = entry.control_state.clone();
+            self.apply_entry_viewport_state(&entry);
+        }
         self.sync_dialog_input();
         *self
             .active_tab_shared
@@ -896,7 +1137,12 @@ impl BrowserPaneState {
             return;
         }
 
-        if prev != target_tab {
+        if prev != target_tab
+            && !self
+                .open_tabs
+                .iter()
+                .any(|entry| entry.tab_id == prev && entry.agent_owned)
+        {
             self.send(BrowserCommand::SetVisibility {
                 tab_id: prev,
                 visible: false,
@@ -909,6 +1155,76 @@ impl BrowserPaneState {
             profile: self.profile_kind(),
             width: self.viewport_w,
             height: self.viewport_h,
+            scale_factor: self.scale_factor,
+            visible: true,
+            preserve_if_exists: true,
+            remote_proxy: None,
+        });
+        self.send(BrowserCommand::SetVisibility {
+            tab_id: target_tab.to_owned(),
+            visible: true,
+        });
+        self.send(BrowserCommand::ListTabs);
+    }
+
+    /// Registers an Agent-owned CEF tab for live in-app floating preview frame updates without
+    /// changing the currently focused Workbench Browser tab (`self.tab_id`), IME state, or
+    /// visibility of the tab the user is inspecting in Workbench.
+    pub fn observe_agent_tab(
+        &mut self,
+        tab_id: &str,
+        owner_thread: Option<&str>,
+        url_hint: Option<&str>,
+    ) {
+        let target_tab = tab_id.trim();
+        if target_tab.is_empty()
+            || target_tab.starts_with("local-chrome-")
+            || target_tab.starts_with("managed-chrome-")
+            || target_tab.starts_with("remote-cdp-")
+        {
+            return;
+        }
+        let clean_url = url_hint
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(entry) = self
+            .open_tabs
+            .iter_mut()
+            .find(|entry| entry.tab_id == target_tab)
+        {
+            entry.agent_owned = true;
+            if let Some(ref u) = clean_url
+                && (entry.url.is_empty() || entry.url == "about:blank")
+            {
+                entry.url = u.clone();
+            }
+        } else {
+            self.open_tabs.push(BrowserTabEntry::new_agent(
+                target_tab.to_owned(),
+                "Agent 浏览器".to_owned(),
+                clean_url
+                    .clone()
+                    .unwrap_or_else(|| "about:blank".to_owned()),
+                TabControlState::Idle,
+            ));
+        }
+        self.desktop_owned_tabs.remove(target_tab);
+
+        if self.cmd_tx.is_none() && !cfg!(test) {
+            let active_url = self.url.clone();
+            self.ensure_connected(&active_url);
+        }
+        if self.cmd_tx.is_none() {
+            return;
+        }
+        self.send(BrowserCommand::CreateTab {
+            owner_thread: owner_thread.map(ToOwned::to_owned),
+            tab_id: target_tab.to_owned(),
+            url: clean_url.unwrap_or_else(|| "about:blank".to_owned()),
+            profile: self.profile_kind(),
+            width: AGENT_DEFAULT_VIEWPORT_W,
+            height: AGENT_DEFAULT_VIEWPORT_H,
             scale_factor: self.scale_factor,
             visible: true,
             preserve_if_exists: true,
@@ -942,6 +1258,7 @@ impl BrowserPaneState {
         });
         self.control_state = entry.control_state.clone();
         self.tab_id = entry.tab_id.clone();
+        self.apply_entry_viewport_state(&entry);
         self.clear_rendered_tab();
         self.sync_dialog_input();
         *self
@@ -965,16 +1282,38 @@ impl BrowserPaneState {
         });
     }
 
+    /// Closes a user-owned Workbench webpage tab, or detaches an Agent-owned tab back to its
+    /// in-app floating preview without killing the live CEF tab or discarding its pixels.
+    pub fn close_or_detach_workbench_tab(&mut self, target_id: &str) {
+        let is_agent_owned = self
+            .open_tabs
+            .iter()
+            .any(|t| t.tab_id == target_id && t.agent_owned)
+            && !self.desktop_owned_tabs.contains(target_id);
+        if is_agent_owned {
+            if self.tab_id == target_id {
+                self.cancel_ime_on(target_id);
+            }
+            self.send(BrowserCommand::SetVisibility {
+                tab_id: target_id.to_owned(),
+                visible: true,
+            });
+            return;
+        }
+        self.close_webpage_tab(target_id);
+    }
+
     /// Closes an inner webpage tab and switches to a neighbor (always retaining at least one tab).
     pub fn close_webpage_tab(&mut self, target_id: &str) {
         self.dialogs.remove(target_id);
-        self.desktop_owned_tabs.remove(target_id);
         if self.open_tabs.len() <= 1 {
             return;
         }
         let Some(idx) = self.open_tabs.iter().position(|t| t.tab_id == target_id) else {
             return;
         };
+        self.desktop_owned_tabs.remove(target_id);
+        self.remove_tab_pixels(target_id);
         if self.tab_id == target_id {
             self.cancel_ime_on(target_id);
         }
@@ -1056,14 +1395,276 @@ impl BrowserPaneState {
         });
     }
 
+    pub fn return_control_for(&mut self, tab_id: &str) {
+        if self.tab_id == tab_id {
+            self.target_highlight = None;
+        }
+        self.send(BrowserCommand::ReturnToAgent {
+            tab_id: tab_id.to_owned(),
+        });
+    }
+
+    /// Computes the active preview scale inside the recessed stage (`Fit to window` never upscales
+    /// past 100%, keeping the preview crisp when the stage is wider than the viewport).
+    #[must_use]
+    pub fn effective_visual_scale(&self) -> f32 {
+        if !self.responsive_mode {
+            return 1.0;
+        }
+        match self.viewport_zoom {
+            BrowserViewportZoom::Percent(pct) => (f32::from(pct) / 100.0).clamp(0.25, 2.0),
+            BrowserViewportZoom::Fit => {
+                let avail_w = (self.stage_w - 32.0).max(160.0);
+                let avail_h = (self.stage_h - 32.0).max(120.0);
+                let sx = avail_w / (self.responsive_w.max(1) as f32);
+                let sy = avail_h / (self.responsive_h.max(1) as f32);
+                sx.min(sy).clamp(0.15, 1.0)
+            }
+        }
+    }
+
+    /// Displayed logical box `[width, height]` of the browser frame on screen.
+    #[must_use]
+    pub fn effective_display_size(&self) -> (f32, f32) {
+        if !self.responsive_mode {
+            return (self.stage_w.max(120.0), self.stage_h.max(80.0));
+        }
+        let scale = self.effective_visual_scale();
+        (
+            (self.responsive_w as f32 * scale).round().max(120.0),
+            (self.responsive_h as f32 * scale).round().max(80.0),
+        )
+    }
+
+    /// Matching preset label for the responsive viewport toolbar trigger.
+    #[must_use]
+    pub fn active_viewport_preset_label(&self) -> String {
+        BROWSER_VIEWPORT_PRESETS
+            .iter()
+            .find(|p| p.width == self.responsive_w && p.height == self.responsive_h)
+            .map(|p| p.label.to_owned())
+            .unwrap_or_else(|| format!("自定义 {}×{}", self.responsive_w, self.responsive_h))
+    }
+
+    fn sync_responsive_edits(&mut self) {
+        if !self.responsive_w_edit.focused {
+            self.responsive_w_edit
+                .replace_text(self.responsive_w.to_string());
+        }
+        if !self.responsive_h_edit.focused {
+            self.responsive_h_edit
+                .replace_text(self.responsive_h.to_string());
+        }
+    }
+
+    fn persist_active_viewport_to_entry(&mut self) {
+        if let Some(entry) = self.open_tabs.iter_mut().find(|e| e.tab_id == self.tab_id) {
+            entry.responsive_mode = self.responsive_mode;
+            entry.responsive_w = self.responsive_w;
+            entry.responsive_h = self.responsive_h;
+            entry.viewport_zoom = self.viewport_zoom;
+        }
+    }
+
+    fn apply_entry_viewport_state(&mut self, entry: &BrowserTabEntry) {
+        self.responsive_mode = entry.responsive_mode;
+        self.responsive_w = entry
+            .responsive_w
+            .clamp(BROWSER_VIEWPORT_MIN_W, BROWSER_VIEWPORT_MAX_W);
+        self.responsive_h = entry
+            .responsive_h
+            .clamp(BROWSER_VIEWPORT_MIN_H, BROWSER_VIEWPORT_MAX_H);
+        self.viewport_zoom = entry.viewport_zoom;
+        self.responsive_preset_menu_open = false;
+        self.responsive_zoom_menu_open = false;
+        self.sync_responsive_edits();
+        if self.responsive_mode {
+            self.viewport_w = self.responsive_w;
+            self.viewport_h = self.responsive_h;
+            self.refresh_responsive_layout_size();
+        } else {
+            self.layout_w = self.stage_w.max(120.0);
+            self.layout_h = self.stage_h.max(80.0);
+            self.viewport_w =
+                (self.stage_w.round() as u32).clamp(BROWSER_VIEWPORT_MIN_W, BROWSER_VIEWPORT_MAX_W);
+            self.viewport_h =
+                (self.stage_h.round() as u32).clamp(BROWSER_VIEWPORT_MIN_H, BROWSER_VIEWPORT_MAX_H);
+        }
+    }
+
+    fn refresh_responsive_layout_size(&mut self) {
+        let (dw, dh) = self.effective_display_size();
+        self.layout_w = dw;
+        self.layout_h = dh;
+    }
+
+    /// Toggles Free-Size / Responsive Viewport mode on the active tab.
+    pub fn toggle_responsive_mode(&mut self) {
+        self.responsive_preset_menu_open = false;
+        self.responsive_zoom_menu_open = false;
+        if self.responsive_mode {
+            self.responsive_mode = false;
+            self.layout_w = self.stage_w.max(120.0);
+            self.layout_h = self.stage_h.max(80.0);
+            let next_w =
+                (self.stage_w.round() as u32).clamp(BROWSER_VIEWPORT_MIN_W, BROWSER_VIEWPORT_MAX_W);
+            let next_h =
+                (self.stage_h.round() as u32).clamp(BROWSER_VIEWPORT_MIN_H, BROWSER_VIEWPORT_MAX_H);
+            self.viewport_w = next_w;
+            self.viewport_h = next_h;
+            self.persist_active_viewport_to_entry();
+            self.send(BrowserCommand::ResizeTab {
+                tab_id: self.tab_id.clone(),
+                width: next_w,
+                height: next_h,
+                scale_factor: self.scale_factor,
+            });
+        } else {
+            self.responsive_mode = true;
+            self.viewport_zoom = BrowserViewportZoom::Fit;
+            self.responsive_w = self
+                .responsive_w
+                .clamp(BROWSER_VIEWPORT_MIN_W, BROWSER_VIEWPORT_MAX_W);
+            self.responsive_h = self
+                .responsive_h
+                .clamp(BROWSER_VIEWPORT_MIN_H, BROWSER_VIEWPORT_MAX_H);
+            self.viewport_w = self.responsive_w;
+            self.viewport_h = self.responsive_h;
+            self.sync_responsive_edits();
+            self.refresh_responsive_layout_size();
+            self.persist_active_viewport_to_entry();
+            self.send(BrowserCommand::ResizeTab {
+                tab_id: self.tab_id.clone(),
+                width: self.responsive_w,
+                height: self.responsive_h,
+                scale_factor: self.scale_factor,
+            });
+        }
+    }
+
+    /// Applies an explicit logical CSS viewport (`320..3840 × 320..2160`) and enables responsive mode.
+    pub fn set_responsive_viewport(&mut self, width: u32, height: u32) {
+        let next_w = width.clamp(BROWSER_VIEWPORT_MIN_W, BROWSER_VIEWPORT_MAX_W);
+        let next_h = height.clamp(BROWSER_VIEWPORT_MIN_H, BROWSER_VIEWPORT_MAX_H);
+        self.responsive_mode = true;
+        self.responsive_w = next_w;
+        self.responsive_h = next_h;
+        self.responsive_preset_menu_open = false;
+        self.responsive_w_edit.replace_text(next_w.to_string());
+        self.responsive_h_edit.replace_text(next_h.to_string());
+        self.refresh_responsive_layout_size();
+        self.persist_active_viewport_to_entry();
+        if (self.viewport_w, self.viewport_h) != (next_w, next_h) {
+            self.viewport_w = next_w;
+            self.viewport_h = next_h;
+            self.send(BrowserCommand::ResizeTab {
+                tab_id: self.tab_id.clone(),
+                width: next_w,
+                height: next_h,
+                scale_factor: self.scale_factor,
+            });
+        }
+    }
+
+    pub fn set_viewport_zoom(&mut self, zoom: BrowserViewportZoom) {
+        self.viewport_zoom = zoom;
+        self.responsive_zoom_menu_open = false;
+        self.refresh_responsive_layout_size();
+        self.persist_active_viewport_to_entry();
+    }
+
+    pub fn commit_responsive_dimension_edits(&mut self) {
+        let parsed_w = self
+            .responsive_w_edit
+            .text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (BROWSER_VIEWPORT_MIN_W..=BROWSER_VIEWPORT_MAX_W).contains(v));
+        let parsed_h = self
+            .responsive_h_edit
+            .text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (BROWSER_VIEWPORT_MIN_H..=BROWSER_VIEWPORT_MAX_H).contains(v));
+        let w = parsed_w.unwrap_or(self.responsive_w);
+        let h = parsed_h.unwrap_or(self.responsive_h);
+        self.set_responsive_viewport(w, h);
+    }
+
+    /// Handles pointer drag on the right/bottom/corner responsive viewport resize handles.
+    pub fn drag_responsive_handle(
+        &mut self,
+        axis: ResponsiveResizeAxis,
+        dx: f32,
+        dy: f32,
+        phase: Phase,
+    ) {
+        if !self.responsive_mode {
+            return;
+        }
+        match phase {
+            Phase::Down => {
+                let scale = self.effective_visual_scale().max(0.15);
+                self.responsive_drag_origin = Some((self.responsive_w, self.responsive_h, scale));
+            }
+            Phase::Move | Phase::Up => {
+                let (ow, oh, scale) = self.responsive_drag_origin.unwrap_or((
+                    self.responsive_w,
+                    self.responsive_h,
+                    self.effective_visual_scale().max(0.15),
+                ));
+                let next_w = match axis {
+                    ResponsiveResizeAxis::Right | ResponsiveResizeAxis::Corner => {
+                        ((ow as f32 + dx / scale).round() as i32)
+                            .clamp(BROWSER_VIEWPORT_MIN_W as i32, BROWSER_VIEWPORT_MAX_W as i32)
+                            as u32
+                    }
+                    ResponsiveResizeAxis::Bottom => ow,
+                };
+                let next_h = match axis {
+                    ResponsiveResizeAxis::Bottom | ResponsiveResizeAxis::Corner => {
+                        ((oh as f32 + dy / scale).round() as i32)
+                            .clamp(BROWSER_VIEWPORT_MIN_H as i32, BROWSER_VIEWPORT_MAX_H as i32)
+                            as u32
+                    }
+                    ResponsiveResizeAxis::Right => oh,
+                };
+                if matches!(phase, Phase::Up) {
+                    self.responsive_drag_origin = None;
+                }
+                self.set_responsive_viewport(next_w, next_h);
+            }
+        }
+    }
+
     pub fn handle_layout(&mut self, rect: [f32; 4]) {
         if rect[2] < 120.0 || rect[3] < 80.0 {
             return;
         }
+        self.stage_w = rect[2];
+        self.stage_h = rect[3];
+        if self.responsive_mode {
+            // In free-size mode, CEF keeps its logical CSS viewport (`1280×720` etc.) while the
+            // host stage scales the rendered surface smoothly via Fit/percentage zoom.
+            self.refresh_responsive_layout_size();
+            if (self.viewport_w, self.viewport_h) != (self.responsive_w, self.responsive_h) {
+                self.viewport_w = self.responsive_w;
+                self.viewport_h = self.responsive_h;
+                self.send(BrowserCommand::ResizeTab {
+                    tab_id: self.tab_id.clone(),
+                    width: self.responsive_w,
+                    height: self.responsive_h,
+                    scale_factor: self.scale_factor,
+                });
+            }
+            return;
+        }
         self.layout_w = rect[2];
         self.layout_h = rect[3];
-        let next_w = (rect[2].round() as u32).clamp(320, 1920);
-        let next_h = (rect[3].round() as u32).clamp(200, 1280);
+        let next_w = (rect[2].round() as u32).clamp(BROWSER_VIEWPORT_MIN_W, BROWSER_VIEWPORT_MAX_W);
+        let next_h = (rect[3].round() as u32).clamp(BROWSER_VIEWPORT_MIN_H, BROWSER_VIEWPORT_MAX_H);
         if (next_w, next_h) == (self.viewport_w, self.viewport_h) {
             return;
         }
@@ -1471,8 +2072,8 @@ impl BrowserPaneState {
                         self.rendered_tab_id = Some(tab_id);
                         self.use_native_surface =
                             !matches!(frame, FrameDelivery::SoftwareDirtyRects { .. });
-                        changed = true;
                     }
+                    changed = true;
                 }
                 BrowserEvent::PopupUpdated { tab_id, popup } => {
                     if tab_id == self.tab_id {
@@ -1505,13 +2106,32 @@ impl BrowserPaneState {
                     is_loading,
                 } => {
                     if !self.open_tabs.iter().any(|entry| entry.tab_id == tab_id) {
-                        self.open_tabs.push(BrowserTabEntry {
-                            agent_owned: false,
-                            tab_id: tab_id.clone(),
-                            title: title.clone(),
-                            url: url.clone(),
-                            control_state: TabControlState::Idle,
-                        });
+                        // Auto-reuse the initial unused placeholder tab so opening an Agent
+                        // page does not spawn a redundant second tab with a dead blank tab.
+                        let can_replace_placeholder = self.open_tabs.len() == 1
+                            && matches!(
+                                self.open_tabs[0].tab_id.as_str(),
+                                "workbench-browser" | "workbench-browser-main"
+                            )
+                            && !self.open_tabs[0].agent_owned
+                            && (self.open_tabs[0].url == "about:blank"
+                                || self.open_tabs[0].url == "http://localhost:3000"
+                                || self.frame_count == 0);
+                        if can_replace_placeholder {
+                            let old_id = self.open_tabs[0].tab_id.clone();
+                            self.open_tabs[0].tab_id = tab_id.clone();
+                            self.open_tabs[0].title = title.clone();
+                            self.open_tabs[0].url = url.clone();
+                            if self.tab_id == old_id {
+                                self.tab_id = tab_id.clone();
+                            }
+                        } else {
+                            self.open_tabs.push(BrowserTabEntry::new_human(
+                                tab_id.clone(),
+                                title.clone(),
+                                url.clone(),
+                            ));
+                        }
                     }
                     if let Some(entry) = self.open_tabs.iter_mut().find(|t| t.tab_id == tab_id) {
                         if !url.is_empty() {
@@ -1606,13 +2226,12 @@ impl BrowserPaneState {
                             entry.agent_owned = true;
                             entry.control_state = tab.control_state.clone();
                         } else {
-                            self.open_tabs.push(BrowserTabEntry {
-                                agent_owned: true,
-                                tab_id: tab.tab_id.clone(),
-                                title: tab.title,
-                                url: tab.url,
-                                control_state: tab.control_state.clone(),
-                            });
+                            self.open_tabs.push(BrowserTabEntry::new_agent(
+                                tab.tab_id.clone(),
+                                tab.title,
+                                tab.url,
+                                tab.control_state.clone(),
+                            ));
                         }
                         if self.tab_id == tab.tab_id {
                             self.control_state = tab.control_state;

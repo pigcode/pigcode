@@ -10,7 +10,7 @@
 //! - Calls Rune `WindowHandle::set_exclude_from_capture(bool)` and registers `window_number()` in
 //!   `ExcludedWindowRegistry` to guarantee Pigcode never screenshots itself.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +46,25 @@ struct PreviewFrame {
     redacted_count: Option<usize>,
 }
 
+/// Independent live GPU pixel buffer and frame stats for a single floating Computer Use window.
+pub struct CuWindowPreview {
+    pub pixels: Pixels,
+    pub frame_count: u64,
+    pub last_frame_size: Option<(u32, u32)>,
+    pub label: String,
+}
+
+impl Default for CuWindowPreview {
+    fn default() -> Self {
+        Self {
+            pixels: Pixels::new(),
+            frame_count: 0,
+            last_frame_size: None,
+            label: String::new(),
+        }
+    }
+}
+
 enum CuWorkerUpdate {
     Environment {
         permissions: PermissionStatus,
@@ -59,9 +78,11 @@ enum CuWorkerUpdate {
     },
     AgentPreviewLoaded {
         thread_id: String,
+        preview_key: Option<String>,
         size: (u32, u32),
         label: String,
-        sig: (PathBuf, std::time::SystemTime, u64),
+        sig: Option<(PathBuf, std::time::SystemTime, u64)>,
+        update_global: bool,
     },
     AuditTailLoaded(Vec<String>),
     Error(String),
@@ -70,6 +91,11 @@ enum CuWorkerUpdate {
 /// Live UI state for `WorkbenchTabKind::ComputerUse`.
 pub struct ComputerUsePaneState {
     pub pixels: Pixels,
+    pub window_previews: HashMap<String, CuWindowPreview>,
+    renamed_preview_keys: HashMap<String, String>,
+    /// Optional floating preview cache key (`thread_id::cua:<app>`) currently pinned into the
+    /// right Workbench `ComputerUse` tab so opening one app in Workbench yields only that card.
+    pub active_preview_key: Option<String>,
     pub excluded_windows: ExcludedWindowRegistry,
     pub exclude_self_from_capture: bool,
     pub own_window_number: Option<u32>,
@@ -118,6 +144,9 @@ impl Default for ComputerUsePaneState {
         let execution_tier = backend.execution_tier();
         Self {
             pixels: Pixels::new(),
+            window_previews: HashMap::new(),
+            renamed_preview_keys: HashMap::new(),
+            active_preview_key: None,
             excluded_windows,
             exclude_self_from_capture: true,
             own_window_number: None,
@@ -200,13 +229,67 @@ impl ComputerUsePaneState {
         self.rendered_thread_id.as_deref() == Some(thread_id) && self.frame_count > 0
     }
 
+    #[must_use]
+    pub fn window_preview(&self, preview_key: &str) -> Option<&CuWindowPreview> {
+        self.window_previews.get(preview_key)
+    }
+
+    fn resolve_preview_key<'a>(&'a self, mut key: &'a str) -> &'a str {
+        for _ in 0..8 {
+            let Some(next) = self.renamed_preview_keys.get(key) else {
+                break;
+            };
+            key = next.as_str();
+        }
+        key
+    }
+
+    pub fn remove_window_preview(&mut self, preview_key: &str) {
+        self.window_previews.remove(preview_key);
+        self.renamed_preview_keys
+            .retain(|k, v| k != preview_key && v != preview_key);
+        if self.active_preview_key.as_deref() == Some(preview_key) {
+            self.active_preview_key = None;
+        }
+    }
+
+    pub fn rename_window_preview(&mut self, old_key: &str, new_key: &str) {
+        if old_key == new_key {
+            return;
+        }
+        if let Some(entry) = self.window_previews.remove(old_key) {
+            match self.window_previews.get_mut(new_key) {
+                Some(existing) if existing.frame_count >= entry.frame_count => {}
+                _ => {
+                    self.window_previews.insert(new_key.to_owned(), entry);
+                }
+            }
+        }
+        for target in self.renamed_preview_keys.values_mut() {
+            if target == old_key {
+                *target = new_key.to_owned();
+            }
+        }
+        if self.renamed_preview_keys.len() >= 64 {
+            self.renamed_preview_keys.clear();
+        }
+        self.renamed_preview_keys
+            .insert(old_key.to_owned(), new_key.to_owned());
+        if self.active_preview_key.as_deref() == Some(old_key) {
+            self.active_preview_key = Some(new_key.to_owned());
+        }
+    }
+
     /// Schedules an off-UI-thread stat, load, and PNG decode of the latest Host-persisted redacted
-    /// preview for `thread_id`, uploading directly into `self.pixels` and waking the UI on change.
-    pub fn load_agent_preview_png(
+    /// preview for `thread_id`, uploading directly into `self.pixels` (when `update_global`) and
+    /// optionally a specific floating preview window's independent `Pixels` handle.
+    pub fn load_agent_preview_png_for_window(
         &mut self,
         thread_id: &str,
+        preview_key: Option<&str>,
         path: &std::path::Path,
         label: &str,
+        update_global: bool,
     ) -> bool {
         let same_thread = self.rendered_thread_id.as_deref() == Some(thread_id);
         let same_path = self
@@ -225,15 +308,27 @@ impl ComputerUsePaneState {
             return false;
         }
         self.last_agent_preview_check = Some(Instant::now());
+        // Always compare against `last_agent_preview_sig` within the same thread so switching to
+        // a newly opened second app never accidentally paints the first app's stale PNG.
         let prev_sig = same_thread
             .then(|| self.last_agent_preview_sig.clone())
             .flatten();
+        // Pre-insert the per-window `Pixels` handle on the UI thread before spawning so racing
+        // disk-poll and attachment decodes always upload into the exact same GPU handle.
+        let win_pixels = preview_key.map(|pk| {
+            self.window_previews
+                .entry(pk.to_owned())
+                .or_default()
+                .pixels
+                .clone()
+        });
         let in_flight = Arc::clone(&self.preview_load_in_flight);
         let pixels = self.pixels.clone();
         let updates = Arc::clone(&self.updates);
         let wake = self.wake_cb.clone();
         let path_owned = path.to_path_buf();
         let thread_owned = thread_id.to_owned();
+        let key_owned = preview_key.map(ToOwned::to_owned);
         let label_owned = label.to_owned();
         let spawned = std::thread::Builder::new()
             .name("pigcode-cu-preview".to_owned())
@@ -260,14 +355,21 @@ impl ComputerUsePaneState {
                 if expected != Some(rgba.len()) || rgba.is_empty() {
                     return;
                 }
-                pixels.update_rects(w, h, &rgba, &[[0, 0, w, h]]);
+                if update_global {
+                    pixels.update_rects(w, h, &rgba, &[[0, 0, w, h]]);
+                }
+                if let Some(handle) = win_pixels {
+                    handle.update_rects(w, h, &rgba, &[[0, 0, w, h]]);
+                }
                 push_update(
                     &updates,
                     CuWorkerUpdate::AgentPreviewLoaded {
                         thread_id: thread_owned,
+                        preview_key: key_owned,
                         size: (w, h),
                         label: label_owned,
-                        sig,
+                        sig: Some(sig),
+                        update_global,
                     },
                     wake.as_ref(),
                 );
@@ -276,6 +378,63 @@ impl ComputerUsePaneState {
             self.preview_load_in_flight.store(false, Ordering::Release);
         }
         false
+    }
+
+    /// Decodes exact PNG bytes (e.g. from a tool step's `attachmentId`) off the UI thread and
+    /// uploads directly into the specific floating preview window's independent `Pixels` handle.
+    pub fn load_agent_preview_png_bytes_for_window(
+        &mut self,
+        thread_id: &str,
+        preview_key: &str,
+        bytes: Arc<[u8]>,
+        label: &str,
+        update_global: bool,
+    ) {
+        let win_handle = self
+            .window_previews
+            .entry(preview_key.to_owned())
+            .or_default()
+            .pixels
+            .clone();
+        let pixels = self.pixels.clone();
+        let updates = Arc::clone(&self.updates);
+        let wake = self.wake_cb.clone();
+        let thread_owned = thread_id.to_owned();
+        let key_owned = preview_key.to_owned();
+        let label_owned = label.to_owned();
+        drop(
+            std::thread::Builder::new()
+                .name("pigcode-cu-preview-bytes".to_owned())
+                .spawn(move || {
+                    let Ok((w, h, rgba)) =
+                        pigcode_computer_use::imaging::decode_png_to_rgba(&bytes)
+                    else {
+                        return;
+                    };
+                    let expected = (w as usize)
+                        .checked_mul(h as usize)
+                        .and_then(|n| n.checked_mul(4));
+                    if expected != Some(rgba.len()) || rgba.is_empty() {
+                        return;
+                    }
+                    if update_global {
+                        pixels.update_rects(w, h, &rgba, &[[0, 0, w, h]]);
+                    }
+                    win_handle.update_rects(w, h, &rgba, &[[0, 0, w, h]]);
+                    push_update(
+                        &updates,
+                        CuWorkerUpdate::AgentPreviewLoaded {
+                            thread_id: thread_owned,
+                            preview_key: Some(key_owned),
+                            size: (w, h),
+                            label: label_owned,
+                            sig: None,
+                            update_global,
+                        },
+                        wake.as_ref(),
+                    );
+                }),
+        );
     }
 
     /// Triggers native OS permission prompt / opens System Settings privacy pane for `kind`,
@@ -474,12 +633,29 @@ impl ComputerUsePaneState {
                                         &frame.rgba,
                                         &[[0, 0, frame.width, frame.height]],
                                     );
+                                    let target_label = if let Some(wid) = window_id.as_deref() {
+                                        if frame.display.name.is_empty()
+                                            || frame
+                                                .display
+                                                .name
+                                                .chars()
+                                                .all(|c| c.is_ascii_digit())
+                                        {
+                                            format!("窗口 {wid}")
+                                        } else {
+                                            frame.display.name
+                                        }
+                                    } else if frame.display.name.is_empty() {
+                                        "主显示器".to_owned()
+                                    } else {
+                                        frame.display.name
+                                    };
                                     push_update(
                                         &updates,
                                         CuWorkerUpdate::PreviewCaptured {
                                             frame: Ok(PreviewFrame {
                                                 size: (frame.width, frame.height),
-                                                target_label: frame.display.name,
+                                                target_label,
                                                 redacted_count: Some(redacted_count),
                                             }),
                                             ax_nodes: None,
@@ -753,6 +929,7 @@ impl ComputerUsePaneState {
                 }
                 CuWorkerUpdate::PreviewCaptured { frame, ax_nodes } => {
                     self.busy = false;
+                    self.active_preview_key = None;
                     changed = true;
                     self.last_error = None;
                     match frame {
@@ -785,18 +962,35 @@ impl ComputerUsePaneState {
                 }
                 CuWorkerUpdate::AgentPreviewLoaded {
                     thread_id,
+                    preview_key,
                     size,
                     label,
                     sig,
+                    update_global,
                 } => {
-                    self.frame_count = self.frame_count.saturating_add(1);
-                    self.rendered_thread_id = Some(thread_id);
-                    self.last_frame_size = Some(size);
-                    if !label.trim().is_empty() {
-                        self.last_capture_label = label;
+                    if update_global {
+                        self.frame_count = self.frame_count.saturating_add(1);
+                        self.rendered_thread_id = Some(thread_id);
+                        self.last_frame_size = Some(size);
+                        if !label.trim().is_empty() {
+                            self.last_capture_label = label.clone();
+                        }
+                        if let Some(sig) = sig {
+                            self.last_agent_preview_sig = Some(sig);
+                        }
+                        changed = true;
                     }
-                    self.last_agent_preview_sig = Some(sig);
-                    changed = true;
+                    if let Some(pk) = preview_key {
+                        let resolved = self.resolve_preview_key(&pk).to_owned();
+                        if let Some(entry) = self.window_previews.get_mut(&resolved) {
+                            entry.frame_count = entry.frame_count.saturating_add(1);
+                            entry.last_frame_size = Some(size);
+                            if !label.trim().is_empty() {
+                                entry.label = label;
+                            }
+                            changed = true;
+                        }
+                    }
                 }
                 CuWorkerUpdate::AuditTailLoaded(lines) => {
                     self.audit_lines = lines;
@@ -875,10 +1069,79 @@ impl ComputerUsePaneState {
     #[must_use]
     pub fn tier_label(&self) -> &'static str {
         match self.execution_tier {
-            ExecutionTier::DirectHost => "直控模式 (DirectHost)",
-            ExecutionTier::HeadlessCompositor => "无头合成器 (Headless)",
-            ExecutionTier::IsolatedSandbox => "隔离沙箱 (Sandbox)",
+            ExecutionTier::DirectHost => "本机控制",
+            ExecutionTier::HeadlessCompositor => "无头后台",
+            ExecutionTier::IsolatedSandbox => "隔离沙箱",
         }
+    }
+
+    /// Returns a clean human-readable display label for the currently selected target or latest frame.
+    #[must_use]
+    pub fn active_target_label(&self) -> String {
+        if let Some(wid) = self.selected_window_id.as_deref() {
+            if let Some(win) = self.windows.iter().find(|w| w.window_id == wid) {
+                if !win.app_name.trim().is_empty() {
+                    return win.app_name.clone();
+                }
+                if !win.title.trim().is_empty() {
+                    return win.title.clone();
+                }
+            }
+            return "指定窗口".to_owned();
+        }
+        "主显示器".to_owned()
+    }
+
+    /// Brings a target application window to the foreground off the UI thread (used when
+    /// double-clicking an in-app floating preview window).
+    pub fn focus_target_app(&self, app_name: &str) {
+        let app = app_name.trim().to_owned();
+        if app.is_empty() {
+            return;
+        }
+        let backend = Arc::clone(&self.backend);
+        drop(
+            std::thread::Builder::new()
+                .name("pigcode-cu-focus".to_owned())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(async move {
+                        let action = pigcode_computer_use::ComputerAction::FocusApp { app };
+                        let target = backend
+                            .inspect_target(&action, None)
+                            .await
+                            .unwrap_or_default();
+                        drop(backend.execute_action(&action, &target, 0).await);
+                    });
+                }),
+        );
+    }
+
+    /// Resolves a clean human-readable caption label for the latest captured frame (avoiding raw
+    /// numeric `CGWindowID` strings).
+    #[must_use]
+    pub fn display_capture_label(&self) -> String {
+        let raw = self.last_capture_label.trim();
+        if raw.is_empty() || raw.chars().all(|c| c.is_ascii_digit()) {
+            if let Some(win) = self.windows.iter().find(|w| w.window_id == raw)
+                && !win.app_name.trim().is_empty()
+            {
+                return win.app_name.clone();
+            }
+            if let Some(wid) = self.selected_window_id.as_deref()
+                && let Some(win) = self.windows.iter().find(|w| w.window_id == wid)
+                && !win.app_name.trim().is_empty()
+            {
+                return win.app_name.clone();
+            }
+            return "桌面画面".to_owned();
+        }
+        raw.to_owned()
     }
 }
 

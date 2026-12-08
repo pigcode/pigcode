@@ -207,6 +207,48 @@ pub static CHEVRON_LEFT: Icon = Icon {
     body: r#"<path d="M14.5 6.5L9 12L14.5 17.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static MORE_HORIZONTAL: Icon = Icon {
+    name: "pigcode-more-horizontal",
+    view: 24.0,
+    body: r#"<circle cx="5.5" cy="12" r="1.45" fill="currentColor"/><circle cx="12" cy="12" r="1.45" fill="currentColor"/><circle cx="18.5" cy="12" r="1.45" fill="currentColor"/>"#,
+};
+
+pub static MONITOR_SMARTPHONE: Icon = Icon {
+    name: "pigcode-monitor-smartphone",
+    view: 24.0,
+    body: r#"<path d="M18 8V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 19v-3.96 3.15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/><path d="M7 19h5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/><rect x="16" y="12" width="6" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
+};
+
+pub static FULL_VIEW_ENTER: Icon = Icon {
+    name: "pigcode-full-view-enter",
+    view: 24.0,
+    body: r#"<path d="M13 5H19V11M11 19H5V13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static FULL_VIEW_EXIT: Icon = Icon {
+    name: "pigcode-full-view-exit",
+    view: 24.0,
+    body: r#"<path d="M20 10H14V4M4 14H10V20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static GRIP_VERTICAL: Icon = Icon {
+    name: "pigcode-grip-vertical",
+    view: 24.0,
+    body: r#"<circle cx="9" cy="6.5" r="1.25" fill="currentColor"/><circle cx="15" cy="6.5" r="1.25" fill="currentColor"/><circle cx="9" cy="12" r="1.25" fill="currentColor"/><circle cx="15" cy="12" r="1.25" fill="currentColor"/><circle cx="9" cy="17.5" r="1.25" fill="currentColor"/><circle cx="15" cy="17.5" r="1.25" fill="currentColor"/>"#,
+};
+
+pub static MESSAGE_SQUARE: Icon = Icon {
+    name: "pigcode-message-square",
+    view: 24.0,
+    body: r#"<path d="M20 15a2 2 0 0 1-2 2H8l-4 3.5V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static CHEVRON_UP: Icon = Icon {
+    name: "pigcode-chevron-up",
+    view: 24.0,
+    body: r#"<path d="M6.5 14.5L12 9L17.5 14.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static CALENDAR: Icon = Icon {
     name: "pigcode-calendar",
     view: 24.0,

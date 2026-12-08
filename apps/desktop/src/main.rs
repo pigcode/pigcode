@@ -2601,20 +2601,16 @@ fn scene_automation_live_preview_light(s: &mut DesktopState) {
         .browser_pane
         .pixels
         .update_rects(w, h, &rgba, &[[0, 0, w, h]]);
-    s.active_automation_preview = Some(crate::state::AutomationLivePreview {
-        thread_id: active_tid,
-        run_id: Some("run_qa".to_owned()),
-        kind: crate::state::AutomationPreviewKind::Browser,
-        tab_id,
-        title: "Rust CEF_百度搜索".to_owned(),
-        subtitle: "https://www.baidu.com/s?wd=Rust+CEF".to_owned(),
-        action_label: "正在执行页面操作".to_owned(),
-        active: true,
-        dismissed: false,
-        minimized: false,
-        pos: None,
-        drag_origin: None,
-    });
+    let _ = s.cua_pip.upsert_browser_window(
+        &active_tid,
+        &tab_id,
+        Some("run_qa".to_owned()),
+        None,
+        "Rust CEF_百度搜索".to_owned(),
+        Some("https://www.baidu.com/s?wd=Rust+CEF".to_owned()),
+        "正在执行页面操作".to_owned(),
+        true,
+    );
 }
 
 fn scene_automation_live_preview_dark(s: &mut DesktopState) {
@@ -3638,12 +3634,21 @@ fn main() {
     let handle = app.handle();
     let wake_handle = handle.clone();
     let focus_handle = handle.clone();
+    let cua_indicator_overlay = if !is_snap_mode {
+        Some(ui::cua_pip_overlay::register_cua_indicator_overlay(
+            &mut app,
+            handle.clone(),
+        ))
+    } else {
+        None
+    };
 
     app.on_ready(move |win| {
         let wh = wake_handle.clone();
         let fh = focus_handle.clone();
         let eh = win.clone();
         let own_win_num = win.window_number();
+        let cua_indicator_ready = cua_indicator_overlay.clone();
         handle.update(move |s, _tx| {
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wh.wake());
             let set_exclude_cb: Arc<dyn Fn(bool) + Send + Sync> =
@@ -3662,6 +3667,9 @@ fn main() {
                 set_exclude_cb,
                 own_win_num,
             );
+            if let Some(ind_ov) = cua_indicator_ready {
+                s.attach_cua_indicator_overlay(ind_ov);
+            }
             s.attach_attachment_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {
                 s.allow_startup_update_check = true;
@@ -4280,13 +4288,28 @@ mod tests {
             before_wb[2]
         );
 
-        // Clicking workbench-right-toggle closes workbench, resets maximize, and moves right toggle into main header.
+        // In Side Pane Full View, `workbench-right-toggle` is hidden in favor of
+        // the `退出全视图` button (`workbench-maximize-btn`); exiting Full View restores it.
+        assert!(rt.find("workbench-right-toggle").is_none());
+        let (ex, ey) = rt
+            .find("workbench-maximize-btn")
+            .expect("exit full view button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.workbench.maximized);
+
+        // Clicking workbench-right-toggle closes workbench and moves right toggle into main header.
         let (rx, ry) = rt
             .find("workbench-right-toggle")
             .expect("workbench-right-toggle");
         rt.pointer_down(rx, ry);
         rt.pointer_up(rx, ry);
-        rt.frame(0.0);
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
         assert!(!rt.state.workbench.open);
         assert!(!rt.state.workbench.maximized);
         assert!(rt.find("home-main-column").is_some());
@@ -10914,13 +10937,25 @@ new file mode 100644
         assert!(rt.find("wb-browser-pane").is_some());
         assert!(rt.find("wb-browser-url-input").is_some());
         assert!(rt.find("wb-browser-probe-btn").is_some());
-        assert!(rt.find("wb-browser-copy-url-btn").is_some());
-        assert!(rt.find("wb-browser-open-external").is_some());
+        assert!(rt.find("wb-browser-more-btn").is_some());
         assert!(rt.find("wb-browser-port-3000").is_some());
         assert!(rt.find("wb-browser-port-5173").is_some());
         assert!(rt.find("wb-browser-port-8080").is_some());
         assert!(rt.find("wb-browser-port-4000").is_some());
         assert!(rt.find("wb-browser-status-card").is_some());
+        // Overflow popover houses copy URL and open-in-external-browser cleanly.
+        let (mx, my) = rt
+            .find("wb-browser-more-btn")
+            .expect("more overflow button");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.0);
+        assert!(rt.find("wb-browser-copy-url-btn").is_some());
+        assert!(rt.find("wb-browser-open-external").is_some());
+        rt.update(|s, _| {
+            s.workbench.browser_more_menu_open = false;
+        });
+        rt.frame(0.0);
 
         // Offline state surfaces `在终端启动开发服务` button which spawns a workbench terminal tab.
         rt.update(|s, _| {
@@ -16596,7 +16631,7 @@ new file mode 100644
         assert!(rt.find("mcp-toggle-builtin:browser-use").is_some());
         assert!(rt.find("mcp-toggle-builtin:pigcode").is_none());
 
-        // 2a. Dedicated Settings -> 浏览器控制 page renders minimal ZCode-style default rows,
+        // 2a. Dedicated Settings -> 浏览器控制 page renders minimal default rows,
         //     with advanced options cleanly collapsed until toggled open.
         rt.update(|s, _| s.open_settings(SettingsSection::BrowserUse));
         rt.frame(0.0);
@@ -16612,7 +16647,7 @@ new file mode 100644
         assert!(rt.find("settings-bu-profile-mode").is_some());
         assert!(rt.find("settings-bu-copy-chrome-inspect").is_some());
 
-        // 2b. Dedicated Settings -> 电脑控制 page renders minimal ZCode-style default rows,
+        // 2b. Dedicated Settings -> 电脑控制 page renders minimal default rows,
         //     with advanced options collapsed until toggled open.
         rt.update(|s, _| s.open_settings(SettingsSection::ComputerUse));
         rt.frame(0.0);
@@ -16654,12 +16689,23 @@ new file mode 100644
                 .iter()
                 .any(|c| c.label == "/computer")
         );
+        // `/computer <prompt>` enables MCP + skill without force-opening the cramped right workbench;
+        // bare `/computer` opens the manual 45% Desktop Control workbench tab.
+        rt.update(|s, _| s.workbench.open = false);
         rt.update(|s, tx| {
             let res = s.try_execute_slash_command("/computer 帮我打开计算器", tx);
             assert!(
                 matches!(res, Some(Some(ref p)) if p.contains("pigcode-computer-use")),
                 "expected rewritten computer-use prompt, got {res:?}"
             );
+        });
+        assert!(
+            !rt.state.workbench.open,
+            "/computer <prompt> must yield to OS-level Auto-PiP instead of force-splitting right workbench"
+        );
+        rt.update(|s, tx| {
+            let res = s.try_execute_slash_command("/computer", tx);
+            assert!(matches!(res, Some(None)));
         });
         assert!(rt.state.workbench.open);
         assert!(
@@ -16703,7 +16749,12 @@ new file mode 100644
     }
 
     #[test]
-    fn automation_live_preview_card_syncs_agent_browser_tab_auto_reveals_and_jumps_directly() {
+    fn preview_alignment_stages_1_to_4_browser_fullview_cua_pip_and_transcript() {
+        use crate::state::{FloatingChatAnchor, FloatingChatMode, FullViewSurface};
+        use pigcode_client::{
+            SummaryIconKind, ToolStatus, TurnToolCall, TurnWorkItem,
+            extract_tool_screenshot_attachments, summary_counts, summary_icon_kind,
+        };
         use pigcode_protocol::{RunId, ThreadEvent, ThreadEventPayload, ThreadId};
 
         let mut state = DesktopState::default();
@@ -16713,19 +16764,19 @@ new file mode 100644
         };
         state.workbench.open = false;
 
-        let mut rt = Runtime::new(state, view, (1320.0, 1200.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, view, (1440.0, 960.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        assert!(rt.find("automation-live-preview-card").is_none());
 
-        // 1. Agent calls `browser_open` on a specific tab -> floating draggable PiP mounts in
-        //    the top-right corner of the conversation panel synced to `agent_tab`, without
-        //    forcefully splitting the screen with the right-hand Workbench.
+        // Stage 1: Agent `browser_open` defaults to the unified **in-app floating preview window**
+        // (without force-splitting the right Workbench); clicking `[◧]` expands into the 45% wide
+        // right Workbench with a single-level `tab:browser:<id>` tab (zero nested web-tab strip)
+        // and the `1280×720` Free-Size Fit viewport, automatically yielding the floating card!
         let agent_tab = format!("workbench-browser-{active_tid}");
         let start_ev = ThreadEvent {
             seq: 101,
             thread_id: ThreadId(active_tid.clone()),
             run_id: Some(RunId("run_bu_1".into())),
-            created_at: "2026-12-07T00:00:00Z".into(),
+            created_at: "2026-12-08T00:00:00Z".into(),
             payload: ThreadEventPayload::ToolStarted {
                 tool_id: "tool_bu_1".into(),
                 tool_name: "mcp__pigcode-browser-use__browser_open".into(),
@@ -16740,94 +16791,891 @@ new file mode 100644
         rt.update(|s, _| s.observe_automation_thread_event(&start_ev));
         rt.frame(0.0);
 
-        assert!(rt.find("automation-live-preview-card").is_some());
-        assert!(rt.find("automation-live-preview-drag-handle").is_some());
-        assert!(rt.find("automation-live-preview-thumb").is_some());
-        assert!(rt.find("automation-preview-jump-btn").is_some());
-        assert!(!rt.state.workbench.open);
-        assert_eq!(rt.state.workbench.browser_pane.tab_id, agent_tab);
-
-        // 2. Dragging the header moves the floating PiP smoothly and persists across subsequent tool steps.
-        let (hx, hy) = rt
-            .find("automation-live-preview-drag-handle")
-            .expect("drag handle");
-        rt.pointer_move(hx, hy);
-        rt.pointer_down(hx, hy);
-        rt.pointer_move(hx - 140.0, hy + 120.0);
-        rt.pointer_up(hx - 140.0, hy + 120.0);
-        rt.frame(0.0);
-        let dragged_pos = rt
-            .state
-            .active_automation_preview
-            .as_ref()
-            .and_then(|p| p.pos)
-            .expect("drag must persist explicit position");
-        let (hx2, hy2) = rt
-            .find("automation-live-preview-drag-handle")
-            .expect("dragged handle");
         assert!(
-            hx2 < hx - 100.0 && hy2 > hy + 80.0,
-            "floating preview should move with drag: before=({hx},{hy}) after=({hx2},{hy2})"
+            !rt.state.workbench.open,
+            "Browser agent operations must default to in-app floating preview instead of force-splitting right Workbench"
+        );
+        assert_eq!(rt.state.workbench.browser_pane.tab_id, agent_tab);
+        assert!(rt.state.workbench.browser_pane.responsive_mode);
+        assert_eq!(
+            [
+                rt.state.workbench.browser_pane.responsive_w,
+                rt.state.workbench.browser_pane.responsive_h
+            ],
+            [1280, 720]
+        );
+        let browser_win_id = format!("browser:{agent_tab}");
+        assert_eq!(
+            rt.state
+                .cua_pip
+                .top_visible_window_for_thread(&active_tid)
+                .map(|w| w.kind),
+            Some(crate::state::AutomationPreviewKind::Browser)
+        );
+        assert!(rt.state.cua_pip.has_visible_window_for_thread(
+            &active_tid,
+            Some(crate::state::AutomationPreviewKind::Browser)
+        ));
+        assert!(
+            !rt.state.cua_pip.should_show_indicator(false),
+            "OS top-center indicator must only show for Computer Use, not Browser Use"
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                &browser_win_id,
+                "card"
+            ))
+            .is_some()
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                &browser_win_id,
+                "stage"
+            ))
+            .is_some()
         );
 
-        let snap_ev = ThreadEvent {
-            seq: 102,
+        // Clicking `[◧]` opens the 45% wide Right Workbench Browser tab and automatically yields the matching floating card!
+        rt.click(&ui::cua_pip_overlay::floating_preview_key(
+            &browser_win_id,
+            "workbench-btn",
+        ));
+        rt.frame(0.0);
+
+        assert!(rt.state.workbench.open);
+        assert!(
+            rt.state.workbench.width >= 500.0,
+            "Browser workbench must expand to ~45% wide, got {}",
+            rt.state.workbench.width
+        );
+        assert!(
+            rt.find(&format!("wb-tab-tab:browser:{agent_tab}"))
+                .is_some()
+        );
+        assert!(
+            rt.find("wb-browser-web-tabs").is_none(),
+            "nested second browser tab strip must be removed"
+        );
+        assert!(rt.find("wb-browser-responsive-bar").is_some());
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                &browser_win_id,
+                "card"
+            ))
+            .is_none(),
+            "in-app floating preview yields while Right Workbench displays the matching Browser tab"
+        );
+
+        // Stage 2: Side Pane Full View (`⇧⌘F`) shows 100% full-width preview, pinned unclosable
+        // `[💬 对话]` tab, hides `workbench-right-toggle`, and overlays the 7-anchor Floating Chat Host!
+        rt.update(|s, _| s.toggle_workbench_maximize());
+        rt.frame(0.0);
+        assert!(rt.state.workbench.maximized);
+        assert!(rt.find("wb-tab-fullview-conversation").is_some());
+        assert!(rt.find("workbench-right-toggle").is_none());
+        assert!(rt.find("wb-floating-chat-collapsed").is_some());
+
+        // Expand floating chat -> narrow transcript + composer panel; then minimize -> 48px orb!
+        rt.click("wb-floating-chat-expand");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.workbench.full_view_chat.floating_mode,
+            FloatingChatMode::Expanded
+        );
+        assert!(rt.find("wb-floating-chat-expanded").is_some());
+
+        rt.click("wb-floating-chat-minimize");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.workbench.full_view_chat.floating_mode,
+            FloatingChatMode::Minimized
+        );
+        assert!(rt.find("wb-floating-chat-minimized").is_some());
+
+        // Pure 7-anchor snap geometry verification.
+        rt.update(|s, _| {
+            s.workbench.full_view_chat.slot_size = [1200.0, 800.0];
+            assert_eq!(
+                s.workbench
+                    .full_view_chat
+                    .nearest_anchor([20.0, 20.0], 48.0, 48.0),
+                FloatingChatAnchor::TopLeft
+            );
+            assert_eq!(
+                s.workbench
+                    .full_view_chat
+                    .nearest_anchor([580.0, 740.0], 48.0, 48.0),
+                FloatingChatAnchor::BottomCenter
+            );
+            assert_eq!(
+                s.workbench
+                    .full_view_chat
+                    .nearest_anchor([1140.0, 380.0], 48.0, 48.0),
+                FloatingChatAnchor::RightCenter
+            );
+        });
+
+        // Switch to full-width `[💬 对话]` tab, then click preview tab to return to SidePane, then exit Full View.
+        rt.click("wb-tab-fullview-conversation");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.workbench.full_view_chat.surface,
+            FullViewSurface::Conversation
+        );
+        assert!(rt.find("wb-floating-chat-minimized").is_none());
+
+        rt.click(&format!("wb-tab-tab:browser:{agent_tab}"));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.workbench.full_view_chat.surface,
+            FullViewSurface::SidePane
+        );
+
+        rt.click("workbench-maximize-btn");
+        rt.frame(0.0);
+        assert!(!rt.state.workbench.maximized);
+        assert!(rt.find("wb-tab-fullview-conversation").is_none());
+
+        // Stage 3: Computer Use mounts an independent **in-app floating CUA preview window**
+        // cascaded on top of the session's Browser window, supports drag, minimize/expand, yields
+        // when right Workbench opens `桌面接管`, and shows `✓ 已完成` on completion.
+        rt.update(|s, _| s.workbench.open = false);
+        let cu_start = ThreadEvent {
+            seq: 201,
             thread_id: ThreadId(active_tid.clone()),
-            run_id: Some(RunId("run_bu_1".into())),
-            created_at: "2026-12-07T00:00:01Z".into(),
+            run_id: Some(RunId("run_cu_1".into())),
+            created_at: "2026-12-08T00:01:00Z".into(),
             payload: ThreadEventPayload::ToolStarted {
-                tool_id: "tool_bu_2".into(),
-                tool_name: "mcp__pigcode-browser-use__browser_snapshot".into(),
-                summary: Some("抓取 AX 快照".into()),
-                input: Some(serde_json::json!({ "tabId": agent_tab })),
+                tool_id: "tool_cu_1".into(),
+                tool_name: "mcp__pigcode-computer-use__computer_open_app".into(),
+                summary: Some("打开计算器".into()),
+                input: Some(serde_json::json!({ "app": "Calculator" })),
                 parent_tool_use_id: None,
             },
         };
-        rt.update(|s, _| s.observe_automation_thread_event(&snap_ev));
+        rt.update(|s, _| s.observe_automation_thread_event(&cu_start));
+        rt.frame(0.0);
+        let calc_win_id = "cua:calculator";
+        assert!(!rt.state.workbench.open);
+        assert!(rt.state.cua_pip.should_show_indicator(false));
+        assert_eq!(
+            rt.state
+                .cua_pip
+                .window(&active_tid, calc_win_id)
+                .map(|w| w.target_app.as_str()),
+            Some("Calculator")
+        );
+        assert!(
+            !rt.state
+                .cua_pip
+                .window(&active_tid, calc_win_id)
+                .is_some_and(|w| w.completed)
+        );
+        // Both the session's Browser window and the new Calculator window are stacked together!
+        assert_eq!(
+            rt.state
+                .cua_pip
+                .visible_windows_for_thread(&active_tid)
+                .len(),
+            2
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                &browser_win_id,
+                "card"
+            ))
+            .is_some()
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "card"
+            ))
+            .is_some()
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "stage"
+            ))
+            .is_some()
+        );
+
+        // In-app drag moves the Calculator preview window smoothly inside unified-content-container.
+        let (hx, hy) = rt
+            .find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "header",
+            ))
+            .expect("in-app pip header");
+        rt.pointer_move(hx, hy);
+        rt.pointer_down(hx, hy);
+        rt.pointer_move(hx - 180.0, hy - 140.0);
+        rt.pointer_up(hx - 180.0, hy - 140.0);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .cua_pip
+                .window(&active_tid, calc_win_id)
+                .and_then(|w| w.pos)
+                .is_some()
+        );
+
+        // Minimize collapses stage, clicking again restores it.
+        rt.click(&ui::cua_pip_overlay::floating_preview_key(
+            calc_win_id,
+            "minimize-btn",
+        ));
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .cua_pip
+                .window(&active_tid, calc_win_id)
+                .is_some_and(|w| w.minimized)
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "stage"
+            ))
+            .is_none()
+        );
+        rt.click(&ui::cua_pip_overlay::floating_preview_key(
+            calc_win_id,
+            "minimize-btn",
+        ));
+        rt.frame(0.0);
+        assert!(
+            !rt.state
+                .cua_pip
+                .window(&active_tid, calc_win_id)
+                .is_some_and(|w| w.minimized)
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "stage"
+            ))
+            .is_some()
+        );
+
+        // Opening right Workbench `桌面接管` tab automatically yields only the CUA floating card,
+        // leaving the session's Browser floating preview intact!
+        rt.click(&ui::cua_pip_overlay::floating_preview_key(
+            calc_win_id,
+            "workbench-btn",
+        ));
+        rt.frame(0.0);
+        assert!(rt.state.workbench.open);
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "card"
+            ))
+            .is_none()
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                &browser_win_id,
+                "card"
+            ))
+            .is_some()
+        );
+        rt.update(|s, _| s.workbench.open = false);
+        rt.frame(0.0);
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "card"
+            ))
+            .is_some()
+        );
+
+        // Turn completion keeps in-app floating previews visible with green `✓ 已完成` state and hides indicator.
+        let cu_done = ThreadEvent {
+            seq: 202,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_cu_1".into())),
+            created_at: "2026-12-08T00:01:05Z".into(),
+            payload: ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        };
+        rt.update(|s, _| s.observe_automation_thread_event(&cu_done));
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .cua_pip
+                .window(&active_tid, calc_win_id)
+                .is_some_and(|w| w.should_show() && w.completed)
+        );
+        assert!(!rt.state.cua_pip.should_show_indicator(false));
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "status-badge",
+            ))
+            .is_some()
+        );
+
+        // Dismissing hides only the Calculator floating preview cleanly for current run.
+        rt.click(&ui::cua_pip_overlay::floating_preview_key(
+            calc_win_id,
+            "close-btn",
+        ));
+        rt.frame(0.0);
+        assert!(
+            !rt.state
+                .cua_pip
+                .window(&active_tid, calc_win_id)
+                .is_some_and(|w| w.should_show())
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "card"
+            ))
+            .is_none()
+        );
+        assert!(
+            rt.find(&ui::cua_pip_overlay::floating_preview_key(
+                &browser_win_id,
+                "card"
+            ))
+            .is_some()
+        );
+
+        // Stage 4: Semantic transcript work-group counts & inline screenshot attachment extraction.
+        let cu_tool = TurnToolCall {
+            id: "tc_cu".into(),
+            name: "mcp__pigcode-computer-use__computer_appshot".into(),
+            summary: Some("抓取计算器画面".into()),
+            command: None,
+            file_path: None,
+            output: Some(
+                serde_json::json!({
+                    "postState": { "frontmostApp": "计算器" },
+                    "steps": [{
+                        "index": 0,
+                        "action": "appshot",
+                        "ok": true,
+                        "attachmentId": "att_calc_01",
+                        "imageSize": [480, 620]
+                    }]
+                })
+                .to_string(),
+            ),
+            status: ToolStatus::Completed,
+            pending_approval: false,
+        };
+        let bu_tool = TurnToolCall {
+            id: "tc_bu".into(),
+            name: "mcp__pigcode-browser-use__browser_screenshot".into(),
+            summary: Some("截取网页画面".into()),
+            command: None,
+            file_path: None,
+            output: Some(
+                serde_json::json!({
+                    "steps": [{
+                        "index": 0,
+                        "actionKind": "screenshot",
+                        "ok": true,
+                        "attachmentId": "att_web_01",
+                        "imageSize": [1280, 720]
+                    }]
+                })
+                .to_string(),
+            ),
+            status: ToolStatus::Completed,
+            pending_approval: false,
+        };
+        let cu_items = vec![TurnWorkItem::Tool {
+            key: "k1".into(),
+            tool: cu_tool.clone(),
+        }];
+        let cu_counts = summary_counts(&cu_items);
+        assert_eq!(cu_counts.computer_use, 1);
+        assert_eq!(cu_counts.run, 0);
+        assert_eq!(cu_counts.computer_use_app.as_deref(), Some("计算器"));
+        assert_eq!(summary_icon_kind(&cu_items), SummaryIconKind::ComputerUse);
+        let cu_shots = extract_tool_screenshot_attachments(&cu_tool);
+        assert_eq!(cu_shots.len(), 1);
+        assert_eq!(cu_shots[0].attachment_id, "att_calc_01");
+        assert_eq!(cu_shots[0].image_size, Some([480, 620]));
+
+        let bu_items = vec![TurnWorkItem::Tool {
+            key: "k2".into(),
+            tool: bu_tool.clone(),
+        }];
+        let bu_counts = summary_counts(&bu_items);
+        assert_eq!(bu_counts.browser, 1);
+        assert_eq!(bu_counts.run, 0);
+        assert_eq!(summary_icon_kind(&bu_items), SummaryIconKind::Browser);
+        let bu_shots = extract_tool_screenshot_attachments(&bu_tool);
+        assert_eq!(bu_shots.len(), 1);
+        assert_eq!(bu_shots[0].attachment_id, "att_web_01");
+        assert_eq!(bu_shots[0].image_size, Some([1280, 720]));
+    }
+
+    #[test]
+    fn cascading_multi_tab_and_multi_app_floating_previews_per_session() {
+        use pigcode_protocol::{RunId, ThreadEvent, ThreadEventPayload, ThreadId};
+        use ui::cua_pip_overlay::floating_preview_key;
+
+        let mut state = DesktopState::default();
+        let active_tid = match &state.home_view {
+            crate::state::HomeView::Thread(tid) => tid.clone(),
+            _ => panic!("expected default DesktopState on active thread"),
+        };
+        state.workbench.open = false;
+
+        let mut rt = Runtime::new(state, view, (1440.0, 960.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        let mk_ev = |seq: u64, run_id: &str, payload: ThreadEventPayload| ThreadEvent {
+            seq,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId(run_id.into())),
+            created_at: "2026-12-08T01:00:00Z".into(),
+            payload,
+        };
+
+        // 1. Open Browser Tab 1 (`tab-alpha`)
+        rt.update(|s, _| {
+            s.observe_automation_thread_event(&mk_ev(
+                1,
+                "run_multi",
+                ThreadEventPayload::ToolStarted {
+                    tool_id: "tc_b1".into(),
+                    tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                    summary: None,
+                    input: Some(serde_json::json!({
+                        "tabId": "tab-alpha",
+                        "url": "https://alpha.example.test"
+                    })),
+                    parent_tool_use_id: None,
+                },
+            ));
+            s.observe_automation_thread_event(&mk_ev(
+                2,
+                "run_multi",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "tc_b1".into(),
+                    tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                    is_error: false,
+                    output: Some(
+                        serde_json::json!({
+                            "tabId": "tab-alpha",
+                            "url": "https://alpha.example.test"
+                        })
+                        .to_string(),
+                    ),
+                    parent_tool_use_id: None,
+                },
+            ));
+        });
+
+        // 2. Open Browser Tab 2 via `reuseTab: false` (no explicit tabId -> pending -> merged on completion)
+        rt.update(|s, _| {
+            s.observe_automation_thread_event(&mk_ev(
+                3,
+                "run_multi",
+                ThreadEventPayload::ToolStarted {
+                    tool_id: "tc_b2".into(),
+                    tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                    summary: None,
+                    input: Some(serde_json::json!({
+                        "url": "https://beta.example.test",
+                        "reuseTab": false
+                    })),
+                    parent_tool_use_id: None,
+                },
+            ));
+            s.observe_automation_thread_event(&mk_ev(
+                4,
+                "run_multi",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "tc_b2".into(),
+                    tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                    is_error: false,
+                    output: Some(
+                        serde_json::json!({
+                            "tabId": "tab-beta",
+                            "url": "https://beta.example.test"
+                        })
+                        .to_string(),
+                    ),
+                    parent_tool_use_id: None,
+                },
+            ));
+        });
+
+        // 3. Open Desktop App 1 (`Calculator` -> localized `计算器` deduplicates cleanly!)
+        rt.update(|s, _| {
+            s.observe_automation_thread_event(&mk_ev(
+                5,
+                "run_multi",
+                ThreadEventPayload::ToolStarted {
+                    tool_id: "tc_c1".into(),
+                    tool_name: "mcp__pigcode-computer-use__computer_open_app".into(),
+                    summary: None,
+                    input: Some(serde_json::json!({ "app": "Calculator" })),
+                    parent_tool_use_id: None,
+                },
+            ));
+            s.observe_automation_thread_event(&mk_ev(
+                6,
+                "run_multi",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "tc_c1".into(),
+                    tool_name: "mcp__pigcode-computer-use__computer_open_app".into(),
+                    is_error: false,
+                    output: Some(
+                        serde_json::json!({
+                            "window": {
+                                "windowId": "win-calc-1",
+                                "appName": "计算器",
+                                "identity": { "bundleId": "com.apple.calculator" }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    parent_tool_use_id: None,
+                },
+            ));
+        });
+
+        // 4. Open Desktop App 2 (`Notes`)
+        rt.update(|s, _| {
+            s.observe_automation_thread_event(&mk_ev(
+                7,
+                "run_multi",
+                ThreadEventPayload::ToolStarted {
+                    tool_id: "tc_c2".into(),
+                    tool_name: "mcp__pigcode-computer-use__computer_open_app".into(),
+                    summary: None,
+                    input: Some(serde_json::json!({ "app": "Notes" })),
+                    parent_tool_use_id: None,
+                },
+            ));
+            s.observe_automation_thread_event(&mk_ev(
+                8,
+                "run_multi",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "tc_c2".into(),
+                    tool_name: "mcp__pigcode-computer-use__computer_open_app".into(),
+                    is_error: false,
+                    output: Some(
+                        serde_json::json!({
+                            "window": {
+                                "windowId": "win-notes-2",
+                                "appName": "备忘录",
+                                "identity": { "bundleId": "com.apple.Notes" }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    parent_tool_use_id: None,
+                },
+            ));
+        });
+
+        // 5. Hard-blocked `com.apple.Terminal` fails -> temporary window must roll back completely!
+        rt.update(|s, _| {
+            s.observe_automation_thread_event(&mk_ev(
+                9,
+                "run_multi",
+                ThreadEventPayload::ToolStarted {
+                    tool_id: "tc_blocked".into(),
+                    tool_name: "mcp__pigcode-computer-use__computer_open_app".into(),
+                    summary: None,
+                    input: Some(serde_json::json!({ "app": "com.apple.Terminal" })),
+                    parent_tool_use_id: None,
+                },
+            ));
+            s.observe_automation_thread_event(&mk_ev(
+                10,
+                "run_multi",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "tc_blocked".into(),
+                    tool_name: "mcp__pigcode-computer-use__computer_open_app".into(),
+                    is_error: true,
+                    output: Some("hard-blocked terminal".into()),
+                    parent_tool_use_id: None,
+                },
+            ));
+        });
+        rt.frame(0.0);
+
+        // Exactly 4 independent stacked windows exist in this session (2 Browser + 2 CUA)!
+        let visible_ids: Vec<String> = rt
+            .state
+            .cua_pip
+            .visible_windows_for_thread(&active_tid)
+            .into_iter()
+            .map(|w| w.id.clone())
+            .collect();
+        assert_eq!(
+            visible_ids,
+            vec![
+                "browser:tab-alpha",
+                "browser:tab-beta",
+                "cua:calculator",
+                "cua:notes"
+            ]
+        );
+
+        // Verify diagonal cascading geometry: each older window sits higher-left so its header peeks out!
+        let alpha_pos = rt
+            .find(&floating_preview_key("browser:tab-alpha", "header"))
+            .expect("alpha header");
+        let beta_pos = rt
+            .find(&floating_preview_key("browser:tab-beta", "header"))
+            .expect("beta header");
+        let calc_pos = rt
+            .find(&floating_preview_key("cua:calculator", "header"))
+            .expect("calc header");
+        let notes_pos = rt
+            .find(&floating_preview_key("cua:notes", "header"))
+            .expect("notes header");
+        assert!(
+            alpha_pos.1 < beta_pos.1,
+            "alpha header must peek above beta"
+        );
+        assert!(beta_pos.1 < calc_pos.1, "beta header must peek above calc");
+        assert!(
+            calc_pos.1 < notes_pos.1,
+            "calc header must peek above notes"
+        );
+
+        // Click-to-front promotes `browser:tab-alpha` to top of z-order without pinning `pos`,
+        // without hijacking the Agent's active browser tab (`tab-beta`), and without switching
+        // Workbench's active CEF tab!
+        let prev_agent_tab = rt
+            .state
+            .cua_pip
+            .active_agent_browser_tab
+            .get(&active_tid)
+            .cloned();
+        assert_eq!(prev_agent_tab.as_deref(), Some("tab-beta"));
+        assert_eq!(
+            rt.state
+                .cua_pip
+                .active_agent_cua_window
+                .get(&active_tid)
+                .map(String::as_str),
+            Some("cua:notes")
+        );
+        rt.click(&floating_preview_key("browser:tab-alpha", "header"));
         rt.frame(0.0);
         assert_eq!(
             rt.state
-                .active_automation_preview
-                .as_ref()
-                .and_then(|p| p.pos),
-            Some(dragged_pos),
-            "subsequent tool calls must keep user's dragged preview position"
+                .cua_pip
+                .top_visible_window_for_thread(&active_tid)
+                .map(|w| w.id.as_str()),
+            Some("browser:tab-alpha")
         );
-
-        // 3. Minimizing collapses viewport while keeping header; clicking again restores it.
-        rt.click("automation-preview-minimize-btn");
-        rt.frame(0.0);
-        assert!(rt.find("automation-live-preview-thumb").is_none());
-        rt.click("automation-preview-minimize-btn");
-        rt.frame(0.0);
-        assert!(rt.find("automation-live-preview-thumb").is_some());
-
-        // 4. Clicking `直达浏览器` jumps straight into the real interactive Workbench Browser tab,
-        //    and the floating PiP yields while Workbench shows that exact tab; closing Workbench
-        //    brings the floating PiP right back.
-        rt.click("automation-preview-jump-btn");
-        rt.frame(0.0);
-        assert!(rt.state.workbench.open);
-        assert_eq!(rt.state.workbench.browser_pane.tab_id, agent_tab);
+        assert_eq!(
+            rt.state
+                .cua_pip
+                .active_agent_browser_tab
+                .get(&active_tid)
+                .map(String::as_str),
+            Some("tab-beta"),
+            "user click-to-front must not hijack Agent's active browser tab"
+        );
+        assert_eq!(
+            rt.state.workbench.browser_pane.tab_id, "tab-beta",
+            "click-to-front on floating preview must not mutate Workbench's active CEF tab"
+        );
         assert!(
             rt.state
-                .workbench
-                .active_tab()
-                .is_some_and(|t| { t.kind == crate::state::WorkbenchTabKind::Browser })
+                .cua_pip
+                .window(&active_tid, "browser:tab-alpha")
+                .and_then(|w| w.pos)
+                .is_none(),
+            "click-to-front without drag must not pin manual pos"
+        );
+
+        // Dismissing the active CUA preview card must NOT suppress the OS safety indicator while
+        // desktop automation is still actively running!
+        assert!(rt.state.cua_pip.should_show_indicator(false));
+        rt.click(&floating_preview_key("cua:notes", "close-btn"));
+        rt.frame(0.0);
+        assert!(
+            rt.find(&floating_preview_key("cua:notes", "card"))
+                .is_none(),
+            "dismissed CUA card must hide in-app"
         );
         assert!(
-            rt.find("automation-live-preview-card").is_none(),
-            "floating PiP yields while right-hand Workbench already displays the same tab"
+            rt.state.cua_pip.should_show_indicator(false),
+            "OS safety indicator must remain visible while CUA is active even if in-app card was dismissed"
         );
+        // Re-restore notes visibility cleanly as a new run so cascade slots compact & notes sits on top.
+        rt.update(|s, _| {
+            let _ = s.cua_pip.upsert_cua_window(
+                &active_tid,
+                Some("run_multi_2".into()),
+                None,
+                Some("Notes"),
+                Some("win-notes-2"),
+                "备忘录",
+                "桌面画面已更新".into(),
+                true,
+            );
+        });
+        rt.frame(0.0);
 
+        // Opening `cua:notes` in right Workbench yields ONLY `cua:notes`, keeping `cua:calculator` visible!
+        rt.click(&floating_preview_key("cua:notes", "workbench-btn"));
+        rt.frame(0.0);
+        assert!(
+            rt.find(&floating_preview_key("cua:notes", "card"))
+                .is_none()
+        );
+        assert!(
+            rt.find(&floating_preview_key("cua:calculator", "card"))
+                .is_some(),
+            "opening one CUA app in Workbench must keep sibling CUA app floating cards visible"
+        );
         rt.update(|s, _| s.workbench.open = false);
         rt.frame(0.0);
-        assert!(rt.find("automation-live-preview-card").is_some());
 
-        // 5. Dismissing hides the floating preview cleanly.
-        rt.click("automation-preview-dismiss-btn");
+        // Opening `tab-alpha` in the right Workbench yields ONLY `browser:tab-alpha`, keeping the
+        // other 3 stacked preview windows visible!
+        rt.click(&floating_preview_key("browser:tab-alpha", "workbench-btn"));
         rt.frame(0.0);
-        assert!(rt.find("automation-live-preview-card").is_none());
+        assert!(
+            rt.find(&floating_preview_key("browser:tab-alpha", "card"))
+                .is_none()
+        );
+        assert!(
+            rt.find(&floating_preview_key("browser:tab-beta", "card"))
+                .is_some()
+        );
+        assert!(
+            rt.find(&floating_preview_key("cua:calculator", "card"))
+                .is_some()
+        );
+        assert!(
+            rt.find(&floating_preview_key("cua:notes", "card"))
+                .is_some()
+        );
+        rt.update(|s, _| s.workbench.open = false);
+        rt.frame(0.0);
+
+        // `browser_finalize_tabs` cleanly removes closed tabs listed in `closed`.
+        rt.update(|s, _| {
+            s.observe_automation_thread_event(&mk_ev(
+                11,
+                "run_multi",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "tc_fin".into(),
+                    tool_name: "mcp__pigcode-browser-use__browser_finalize_tabs".into(),
+                    is_error: false,
+                    output: Some(
+                        serde_json::json!({
+                            "kept": [{ "tabId": "tab-alpha", "status": "deliverable" }],
+                            "closed": ["tab-beta"]
+                        })
+                        .to_string(),
+                    ),
+                    parent_tool_use_id: None,
+                },
+            ));
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find(&floating_preview_key("browser:tab-beta", "card"))
+                .is_none()
+        );
+        assert!(
+            rt.find(&floating_preview_key("browser:tab-alpha", "card"))
+                .is_some()
+        );
+
+        // Switching to another thread isolates this session's preview stack completely, while
+        // background thread events still close/clean up the background session's windows!
+        rt.update(|s, _| s.home_view = crate::state::HomeView::Thread("thread_other".into()));
+        rt.frame(0.0);
+        assert!(
+            rt.find(&floating_preview_key("browser:tab-alpha", "card"))
+                .is_none()
+        );
+        assert!(
+            rt.find(&floating_preview_key("cua:calculator", "card"))
+                .is_none()
+        );
+        assert!(
+            rt.find(&floating_preview_key("cua:notes", "card"))
+                .is_none()
+        );
+        rt.update(|s, _| {
+            s.observe_automation_thread_event(&mk_ev(
+                12,
+                "run_multi",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "tc_bg_close".into(),
+                    tool_name: "mcp__pigcode-browser-use__browser_close_tab".into(),
+                    is_error: false,
+                    output: Some(serde_json::json!({ "closed": "tab-alpha" }).to_string()),
+                    parent_tool_use_id: None,
+                },
+            ));
+        });
+        assert!(
+            rt.state
+                .cua_pip
+                .window(&active_tid, "browser:tab-alpha")
+                .is_none(),
+            "background thread browser_close_tab must still clean up its floating window"
+        );
+        // Switching back restores the remaining 2 CUA stacked windows!
+        rt.update(|s, _| s.home_view = crate::state::HomeView::Thread(active_tid.clone()));
+        rt.frame(0.0);
+        assert!(
+            rt.find(&floating_preview_key("browser:tab-alpha", "card"))
+                .is_none()
+        );
+        assert!(
+            rt.find(&floating_preview_key("cua:calculator", "card"))
+                .is_some()
+        );
+        assert!(
+            rt.find(&floating_preview_key("cua:notes", "card"))
+                .is_some()
+        );
+        // Verify 6+ cascading unpinned windows never collide at identical resolved positions!
+        rt.update(|s, _| {
+            for i in 1..=6 {
+                let _ = s.cua_pip.upsert_browser_window(
+                    &active_tid,
+                    &format!("tab-cascade-{i}"),
+                    Some("run_multi".into()),
+                    None,
+                    format!("Tab {i}"),
+                    None,
+                    "页面已更新".into(),
+                    true,
+                );
+            }
+        });
+        let positions: Vec<[i32; 2]> = rt
+            .state
+            .cua_pip
+            .visible_windows_for_thread(&active_tid)
+            .into_iter()
+            .map(|w| {
+                let [x, y] = w.resolved_position([1440.0, 960.0], 0.0);
+                [x.round() as i32, y.round() as i32]
+            })
+            .collect();
+        let unique: std::collections::HashSet<[i32; 2]> = positions.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            positions.len(),
+            "all visible unpinned cascading windows must have unique coordinates: {positions:?}"
+        );
     }
 
     #[test]
@@ -16876,7 +17724,12 @@ new file mode 100644
         rt.update(|s, _| {
             s.observe_automation_thread_event_for_host(&HostId("host_remote".into()), &remote_ev);
         });
-        assert!(rt.state.active_automation_preview.is_none());
+        assert!(
+            rt.state
+                .cua_pip
+                .visible_windows_for_thread(&active_tid)
+                .is_empty()
+        );
 
         // 2. Local host ToolStarted mounts PiP; dismissing persists across same run_id and resets on new run_id.
         let run1_ev1 = ThreadEvent {
@@ -16895,14 +17748,15 @@ new file mode 100644
         rt.update(|s, _| {
             s.observe_automation_thread_event_for_host(&HostId("host_local".into()), &run1_ev1);
         });
+        let win_id = format!("browser:workbench-browser-{active_tid}");
         assert!(
             rt.state
-                .active_automation_preview
-                .as_ref()
-                .is_some_and(|p| p.active && !p.dismissed)
+                .cua_pip
+                .window(&active_tid, &win_id)
+                .is_some_and(|w| w.active && w.should_show())
         );
 
-        rt.update(|s, _| s.dismiss_active_automation_preview());
+        rt.update(|s, _| s.cua_pip.dismiss_window(&active_tid, &win_id));
         let run1_ev2 = ThreadEvent {
             seq: 3,
             thread_id: ThreadId(active_tid.clone()),
@@ -16919,9 +17773,9 @@ new file mode 100644
         rt.update(|s, _| s.observe_automation_thread_event(&run1_ev2));
         assert!(
             rt.state
-                .active_automation_preview
-                .as_ref()
-                .is_some_and(|p| p.dismissed),
+                .cua_pip
+                .window(&active_tid, &win_id)
+                .is_some_and(|w| !w.should_show()),
             "dismissing PiP must remain dismissed for subsequent tools in the same run"
         );
 
@@ -16941,9 +17795,9 @@ new file mode 100644
         rt.update(|s, _| s.observe_automation_thread_event(&run2_ev));
         assert!(
             rt.state
-                .active_automation_preview
-                .as_ref()
-                .is_some_and(|p| p.active && !p.dismissed),
+                .cua_pip
+                .window(&active_tid, &win_id)
+                .is_some_and(|w| w.active && w.should_show()),
             "new run_id must re-enable PiP visibility"
         );
 
@@ -16961,10 +17815,10 @@ new file mode 100644
         rt.update(|s, _| s.observe_automation_thread_event(&done_ev));
         assert!(
             rt.state
-                .active_automation_preview
-                .as_ref()
-                .is_some_and(|p| !p.active),
-            "background thread RunCompleted must clear LIVE active state"
+                .cua_pip
+                .window(&active_tid, &win_id)
+                .is_some_and(|w| !w.active),
+            "background thread RunCompleted must clear active state"
         );
 
         // 4. Kill-switch hotkey validation rejects bare/malformed/duplicate/unsupported keys.
@@ -16985,5 +17839,125 @@ new file mode 100644
         rt.click("settings-bu-perm-kind-dd");
         rt.frame(0.0);
         assert!(rt.find("settings-bu-perm-kind-popover").is_some());
+    }
+
+    #[test]
+    fn round2_merge_gate_browser_tab_isolation_and_dismiss_invariants() {
+        use pigcode_protocol::{RunId, ThreadEvent, ThreadEventPayload, ThreadId};
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1440.0, 900.0),
+            Env::new(true, 2.0),
+        );
+        let active_tid = match &rt.state.home_view {
+            crate::state::HomeView::Thread(id) => id.clone(),
+            other => panic!("expected Thread view, got {other:?}"),
+        };
+
+        // 1. User opens Workbench on Agent tab `tab-alpha`. When Agent subsequently opens `tab-beta`
+        //    in the same session, Workbench must NOT be hijacked to `tab-beta`, and `tab-beta` must
+        //    still register for its in-app floating preview.
+        rt.update(|s, _| {
+            s.open_workbench_browser_tab(
+                "tab-alpha",
+                Some(&active_tid),
+                Some("https://alpha.example"),
+            );
+            let _ = s.cua_pip.upsert_browser_window(
+                &active_tid,
+                "tab-alpha",
+                Some("run_r2".into()),
+                None,
+                "Alpha".into(),
+                Some("https://alpha.example".into()),
+                "页面已更新".into(),
+                true,
+            );
+        });
+        assert_eq!(rt.state.workbench.browser_pane.tab_id, "tab-alpha");
+
+        let ev_beta = ThreadEvent {
+            seq: 1,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_r2".into())),
+            created_at: "2026-12-08T00:00:00Z".into(),
+            payload: ThreadEventPayload::ToolCompleted {
+                tool_id: "tc_beta".into(),
+                tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                is_error: false,
+                output: Some(
+                    serde_json::json!({
+                        "tabId": "tab-beta",
+                        "url": "https://beta.example"
+                    })
+                    .to_string(),
+                ),
+                parent_tool_use_id: None,
+            },
+        };
+        rt.update(|s, _| s.observe_automation_thread_event(&ev_beta));
+        assert_eq!(
+            rt.state.workbench.browser_pane.tab_id, "tab-alpha",
+            "background Agent tab activity must NOT hijack user's open Workbench browser tab"
+        );
+        assert!(
+            rt.state
+                .workbench
+                .browser_pane
+                .tab_entry("tab-beta")
+                .is_some(),
+            "background Agent tab must still be tracked in open_tabs for floating preview"
+        );
+
+        // 2. Closing the Workbench tab `tab:browser:tab-alpha` detaches the Agent tab back to its
+        //    in-app floating preview without deleting `tab-alpha` from `open_tabs`.
+        rt.update(|s, _| s.workbench.close_tab("tab:browser:tab-alpha"));
+        assert!(
+            rt.state
+                .workbench
+                .browser_pane
+                .tab_entry("tab-alpha")
+                .is_some(),
+            "closing an Agent tab in Workbench must detach, not kill the live Agent CEF tab"
+        );
+
+        // 3. Opening command palette must NOT reset `seen_answer_turn_key` (prevents re-popping
+        //    dismissed Full View answer bubbles).
+        rt.update(|s, tx| {
+            s.workbench.full_view_chat.seen_answer_turn_key = Some("turn-42".into());
+            s.open_command_palette(tx);
+        });
+        assert_eq!(
+            rt.state
+                .workbench
+                .full_view_chat
+                .seen_answer_turn_key
+                .as_deref(),
+            Some("turn-42")
+        );
+
+        // 4. Dismissing a floating preview whose `run_id` is `None` must stay dismissed.
+        rt.update(|s, _| {
+            let _ = s.cua_pip.upsert_cua_window(
+                &active_tid,
+                None,
+                None,
+                Some("Calculator"),
+                None,
+                "计算器",
+                "桌面画面已更新".into(),
+                true,
+            );
+            s.cua_pip.dismiss_window(&active_tid, "cua:calculator");
+        });
+        assert!(
+            rt.state
+                .cua_pip
+                .window(&active_tid, "cua:calculator")
+                .is_some_and(|w| w.is_dismissed_for_current_run() && !w.should_show()),
+            "manual/None run_id preview must stay dismissed after dismiss_window"
+        );
     }
 }

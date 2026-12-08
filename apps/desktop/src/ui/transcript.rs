@@ -65,6 +65,13 @@ const BUBBLE_MAX: f32 = 570.5;
 /// the layout-measured `transcript_stage_width` once it converges within `24pt`, eliminating
 /// 1-frame stale widths whenever a side panel opens, closes, or docks.
 fn effective_transcript_stage_width(state: &DesktopState) -> f32 {
+    if state.workbench.open
+        && state.workbench.maximized
+        && state.workbench.full_view_chat.surface == crate::state::FullViewSurface::SidePane
+        && state.workbench.full_view_chat.floating_mode == crate::state::FloatingChatMode::Expanded
+    {
+        return (state.workbench.full_view_chat.floating_width() - 20.0).max(240.0);
+    }
     let sidebar_used = if state.sidebar_open {
         state.sidebar_width + 1.0
     } else {
@@ -1846,6 +1853,14 @@ fn append_projected_turn(
 
         if work_open {
             work_section = work_section.child(render_work_list(scope, turn, state, t));
+        } else if let Some(thumb) = render_latest_group_screenshot_thumbnail(
+            &turn.key,
+            "turn-collapsed",
+            &turn.work,
+            state,
+            t,
+        ) {
+            work_section = work_section.child(thumb);
         }
 
         turn_col = turn_col.child(work_section);
@@ -2774,6 +2789,11 @@ fn render_summary_group(
         .child(row().w_full().min_w(0.0).center_y().child(toggle));
 
     if !expanded {
+        if let Some(thumb) =
+            render_latest_group_screenshot_thumbnail(turn_key, group_key, items, state, t)
+        {
+            container = container.child(thumb);
+        }
         return container;
     }
 
@@ -3023,6 +3043,7 @@ fn render_thought_markdown(
 fn summary_group_icon(kind: SummaryIconKind) -> &'static Icon {
     match kind {
         SummaryIconKind::Browser => &icons::GLOBE,
+        SummaryIconKind::ComputerUse => &icons::LAPTOP,
         SummaryIconKind::Change => &icons::PENCIL,
         SummaryIconKind::Run => &icons::TERMINAL,
         SummaryIconKind::Explore => &icons::SEARCH,
@@ -3039,6 +3060,8 @@ fn format_summary_group_label(counts: &SummaryCounts, is_tail: bool, expanded: b
     if !expanded
         && counts.explore == 0
         && counts.run == 0
+        && counts.browser == 0
+        && counts.computer_use == 0
         && counts.unresolved == 0
         && !counts.files.is_empty()
     {
@@ -3062,6 +3085,32 @@ fn format_summary_group_label(counts: &SummaryCounts, is_tail: bool, expanded: b
     }
 
     let mut parts: Vec<String> = Vec::new();
+    if counts.browser > 0 {
+        parts.push(if is_tail {
+            format!("在内置浏览器执行 {} 项操作", counts.browser)
+        } else {
+            format!("已在内置浏览器完成 {} 项操作", counts.browser)
+        });
+    }
+    if counts.computer_use > 0 {
+        if let Some(app) = counts
+            .computer_use_app
+            .as_deref()
+            .filter(|a| !a.trim().is_empty())
+        {
+            parts.push(if is_tail {
+                format!("操作「{app}」{} 步", counts.computer_use)
+            } else {
+                format!("已操作「{app}」{} 步", counts.computer_use)
+            });
+        } else {
+            parts.push(if is_tail {
+                format!("操作桌面 {} 步", counts.computer_use)
+            } else {
+                format!("已操作桌面 {} 步", counts.computer_use)
+            });
+        }
+    }
     if counts.explore > 0 {
         parts.push(if is_tail {
             format!("查阅 {} 项", counts.explore)
@@ -3093,6 +3142,119 @@ fn format_summary_group_label(counts: &SummaryCounts, is_tail: bool, expanded: b
     parts.join("，")
 }
 
+/// Renders an inline clickable rounded screenshot thumbnail card (`max_h: 220px`) opening the
+/// full-screen zoomable `image_lightbox` on click.
+fn render_tool_screenshot_thumbnail_card(
+    key: String,
+    shot: &pigcode_client::ToolScreenshotAttachment,
+    fallback_title: &str,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> Option<El> {
+    let img = state.attachment_images.get(&shot.attachment_id)?.clone();
+    if img.size().is_none() && img.intrinsic_size().is_none() {
+        return None;
+    }
+    let natural = img
+        .intrinsic_size()
+        .or_else(|| img.size().map(|[w, h]| [w as f32, h as f32]))
+        .or_else(|| shot.image_size.map(|[w, h]| [w as f32, h as f32]))
+        .unwrap_or([360.0, 202.0]);
+    let ratio = if natural[1] > 1.0 {
+        (natural[0] / natural[1]).clamp(0.45, 2.4)
+    } else {
+        16.0 / 9.0
+    };
+    let max_h = 220.0_f32;
+    let max_w = 380.0_f32;
+    let (card_w, card_h) = if max_h * ratio <= max_w {
+        ((max_h * ratio).max(160.0), max_h)
+    } else {
+        (max_w, (max_w / ratio).clamp(110.0, max_h))
+    };
+    let title = shot
+        .label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_title)
+        .to_owned();
+    let dim_badge = format!(
+        "{}×{}",
+        natural[0].round() as u32,
+        natural[1].round() as u32
+    );
+    let open_img = img.clone();
+    let open_title = title.clone();
+
+    Some(
+        el().key(key)
+            .role("button")
+            .label(format!("放大查看截图：{title}"))
+            .help("点击全屏查看截图")
+            .w(card_w)
+            .h(card_h)
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .fill(t.field_bg)
+            .border(0.5, t.control_border)
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                s.open_image_lightbox(open_title.clone(), open_img.clone());
+            })
+            .child(
+                el().w_full()
+                    .h_full()
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+            )
+            .child(
+                el().pin(None, None, Some(8.0), Some(8.0))
+                    .h(20.0)
+                    .px(7.0)
+                    .radius(10.0)
+                    .center()
+                    .fill(t.elevated_bg.alpha(if t.dark { 0.86 } else { 0.92 }))
+                    .border(0.5, t.hairline)
+                    .child(text(dim_badge).font(t.ty_small).color(t.text_secondary)),
+            ),
+    )
+}
+
+fn render_latest_group_screenshot_thumbnail(
+    turn_key: &str,
+    group_key: &str,
+    items: &[TurnWorkItem],
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> Option<El> {
+    for item in items.iter().rev() {
+        let TurnWorkItem::Tool { tool, .. } = item else {
+            continue;
+        };
+        if tool.status == ToolStatus::Error || tool.status == ToolStatus::Running {
+            continue;
+        }
+        let shots = pigcode_client::extract_tool_screenshot_attachments(tool);
+        if let Some(last) = shots.last() {
+            let fallback = if classify_tool_family(&tool.name) == ToolFamily::Browser {
+                "内置浏览器截图"
+            } else {
+                "桌面控制截图"
+            };
+            if let Some(card) = render_tool_screenshot_thumbnail_card(
+                format!("summary-shot-{turn_key}-{group_key}"),
+                last,
+                fallback,
+                state,
+                t,
+            ) {
+                return Some(card);
+            }
+        }
+    }
+    None
+}
+
 fn preview_icon_glyph(kind: PreviewIconKind) -> &'static Icon {
     match kind {
         PreviewIconKind::Brain => &icons::BRAIN,
@@ -3100,6 +3262,7 @@ fn preview_icon_glyph(kind: PreviewIconKind) -> &'static Icon {
         PreviewIconKind::Search => &icons::SEARCH,
         PreviewIconKind::Pencil => &icons::PENCIL,
         PreviewIconKind::Globe => &icons::GLOBE,
+        PreviewIconKind::Laptop => &icons::LAPTOP,
         PreviewIconKind::Terminal => &icons::TERMINAL,
         PreviewIconKind::Plug => &icons::PLUG,
         PreviewIconKind::Spark => &icons::SPARK,
@@ -3171,6 +3334,14 @@ fn build_live_tail_snapshot(items: &[TurnWorkItem]) -> SummaryPreviewSnapshot {
                         "正在浏览"
                     } else {
                         "已浏览"
+                    },
+                ),
+                ToolFamily::ComputerUse => (
+                    PreviewIconKind::Laptop,
+                    if is_running {
+                        "正在操作桌面"
+                    } else {
+                        "已操作桌面"
                     },
                 ),
                 ToolFamily::Shell | ToolFamily::TaskOutput | ToolFamily::TaskStop => (
@@ -4207,8 +4378,9 @@ fn render_tool_item(
         ToolFamily::Shell | ToolFamily::TaskOutput | ToolFamily::TaskStop => {
             render_shell_tool_row(scope, tool, show_icon, state, t)
         }
-        ToolFamily::Browser => {
-            render_other_tool_row(scope, tool, show_icon, &icons::GLOBE, state, t)
+        ToolFamily::Browser => render_automation_tool_row(scope, tool, true, show_icon, state, t),
+        ToolFamily::ComputerUse => {
+            render_automation_tool_row(scope, tool, false, show_icon, state, t)
         }
         _ => render_other_tool_row(scope, tool, show_icon, &icons::PLUG, state, t),
     }
@@ -4315,7 +4487,7 @@ fn display_tool_target(tool: &TurnToolCall) -> String {
         .or(tool.summary.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(tool.name.as_str())
+        .unwrap_or_else(|| pigcode_client::timeline::strip_mcp_tool_prefix(&tool.name))
         .to_owned()
 }
 
@@ -4841,6 +5013,546 @@ fn render_shell_tool_row(
     wrap
 }
 
+fn human_automation_tool_verb(
+    short_name: &str,
+    is_running: bool,
+    is_browser: bool,
+) -> &'static str {
+    let low = short_name.to_ascii_lowercase();
+    if is_browser {
+        match low.as_str() {
+            "browser_open" => {
+                if is_running {
+                    "正在打开网页"
+                } else {
+                    "已打开网页"
+                }
+            }
+            "browser_attach_chrome" => {
+                if is_running {
+                    "正在连接 Chrome"
+                } else {
+                    "已连接 Chrome"
+                }
+            }
+            "browser_snapshot" => {
+                if is_running {
+                    "正在读取页面结构"
+                } else {
+                    "已读取页面结构"
+                }
+            }
+            "browser_find" | "browser_query" => {
+                if is_running {
+                    "正在查找页面元素"
+                } else {
+                    "已查找页面元素"
+                }
+            }
+            "browser_get_text" => {
+                if is_running {
+                    "正在提取正文"
+                } else {
+                    "已提取正文"
+                }
+            }
+            "browser_screenshot" => {
+                if is_running {
+                    "正在截取网页"
+                } else {
+                    "已截取网页"
+                }
+            }
+            "browser_run" => {
+                if is_running {
+                    "正在操作网页"
+                } else {
+                    "已操作网页"
+                }
+            }
+            "browser_console_messages" => {
+                if is_running {
+                    "正在查看控制台"
+                } else {
+                    "已查看控制台"
+                }
+            }
+            "browser_network_requests" => {
+                if is_running {
+                    "正在查看网络请求"
+                } else {
+                    "已查看网络请求"
+                }
+            }
+            "browser_diagnostics" => {
+                if is_running {
+                    "正在诊断页面"
+                } else {
+                    "已诊断页面"
+                }
+            }
+            "browser_request_human" => "等待人工接管",
+            "browser_resize" => {
+                if is_running {
+                    "正在调整视口"
+                } else {
+                    "已调整视口"
+                }
+            }
+            "browser_recording" => {
+                if is_running {
+                    "正在录制演示"
+                } else {
+                    "已录制演示"
+                }
+            }
+            "browser_check_url" => {
+                if is_running {
+                    "正在检查网址策略"
+                } else {
+                    "已检查网址策略"
+                }
+            }
+            "browser_list_tabs" => {
+                if is_running {
+                    "正在列举标签页"
+                } else {
+                    "已列举标签页"
+                }
+            }
+            "browser_close_tab" | "browser_finalize_tabs" => {
+                if is_running {
+                    "正在整理标签页"
+                } else {
+                    "已整理标签页"
+                }
+            }
+            "browser_clipboard" => {
+                if is_running {
+                    "正在访问网页剪贴板"
+                } else {
+                    "已访问网页剪贴板"
+                }
+            }
+            "browser_download_media" | "browser_list_downloads" => {
+                if is_running {
+                    "正在处理网页下载"
+                } else {
+                    "已处理网页下载"
+                }
+            }
+            "browser_upload_image" => {
+                if is_running {
+                    "正在上传图片"
+                } else {
+                    "已上传图片"
+                }
+            }
+            "browser_compile_skill" => {
+                if is_running {
+                    "正在编译网页技能"
+                } else {
+                    "已编译网页技能"
+                }
+            }
+            _ => {
+                if is_running {
+                    "正在浏览网页"
+                } else {
+                    "已浏览网页"
+                }
+            }
+        }
+    } else {
+        match low.as_str() {
+            "computer_permissions" => {
+                if is_running {
+                    "正在检查桌面权限"
+                } else {
+                    "已检查桌面权限"
+                }
+            }
+            "computer_windows" => {
+                if is_running {
+                    "正在列举窗口"
+                } else {
+                    "已列举窗口"
+                }
+            }
+            "computer_displays" | "computer_switch_display" => {
+                if is_running {
+                    "正在检查显示器"
+                } else {
+                    "已检查显示器"
+                }
+            }
+            "computer_request_access" | "computer_list_granted_apps" => {
+                if is_running {
+                    "正在申请应用授权"
+                } else {
+                    "已检查应用授权"
+                }
+            }
+            "computer_open_app" => {
+                if is_running {
+                    "正在打开应用"
+                } else {
+                    "已打开应用"
+                }
+            }
+            "computer_focus_app" => {
+                if is_running {
+                    "正在切换应用焦点"
+                } else {
+                    "已切换应用焦点"
+                }
+            }
+            "computer_screenshot" => {
+                if is_running {
+                    "正在截取桌面"
+                } else {
+                    "已截取桌面"
+                }
+            }
+            "computer_appshot" => {
+                if is_running {
+                    "正在采集窗口画面"
+                } else {
+                    "已采集窗口画面"
+                }
+            }
+            "computer_ax_snapshot" | "computer_ax_find" | "computer_ax_elements" => {
+                if is_running {
+                    "正在读取控件树"
+                } else {
+                    "已读取控件树"
+                }
+            }
+            "computer_ax_press" | "computer_ax_perform_action" => {
+                if is_running {
+                    "正在点击控件"
+                } else {
+                    "已点击控件"
+                }
+            }
+            "computer_ax_set_value" | "computer_ax_select_text" => {
+                if is_running {
+                    "正在编辑控件"
+                } else {
+                    "已编辑控件"
+                }
+            }
+            "computer_click" => {
+                if is_running {
+                    "正在点击屏幕"
+                } else {
+                    "已点击屏幕"
+                }
+            }
+            "computer_type" | "computer_paste" => {
+                if is_running {
+                    "正在输入文本"
+                } else {
+                    "已输入文本"
+                }
+            }
+            "computer_key" => {
+                if is_running {
+                    "正在发送快捷键"
+                } else {
+                    "已发送快捷键"
+                }
+            }
+            "computer_scroll" => {
+                if is_running {
+                    "正在滚动窗口"
+                } else {
+                    "已滚动窗口"
+                }
+            }
+            "computer_read_clipboard" | "computer_write_clipboard" => {
+                if is_running {
+                    "正在访问剪贴板"
+                } else {
+                    "已访问剪贴板"
+                }
+            }
+            "computer_run" => {
+                if is_running {
+                    "正在执行桌面动作"
+                } else {
+                    "已执行桌面动作"
+                }
+            }
+            _ => {
+                if is_running {
+                    "正在操作桌面"
+                } else {
+                    "已操作桌面"
+                }
+            }
+        }
+    }
+}
+
+fn clean_automation_summary(tool: &TurnToolCall, short_name: &str) -> Option<String> {
+    if let Some(s) = tool
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Hide raw redundant tool names when summary only echoes the raw MCP tool name.
+        if s != tool.name && s != short_name {
+            return Some(s.to_owned());
+        }
+    }
+    // Extract a concise one-line target hint from structured JSON output when available.
+    let out = tool.output.as_deref()?;
+    if let Some(val) = pigcode_client::parse_leading_json(out) {
+        if let Some(url) = val
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.is_empty())
+        {
+            return Some(url.to_owned());
+        }
+        if let Some(app) = val
+            .get("window")
+            .and_then(|w| w.get("appName"))
+            .and_then(|v| v.as_str())
+            .filter(|a| !a.is_empty())
+        {
+            return Some(app.to_owned());
+        }
+        if let Some(steps) = val.get("steps").and_then(|v| v.as_array()) {
+            let n = steps.len();
+            if n > 0 {
+                return Some(format!("{n} 步动作"));
+            }
+        }
+        if let Some(count) = val
+            .get("nodeCount")
+            .or_else(|| val.get("elementCount"))
+            .or_else(|| val.get("matchCount"))
+            .and_then(|v| v.as_u64())
+        {
+            return Some(format!("{count} 个控件"));
+        }
+    }
+    None
+}
+
+fn render_automation_tool_row(
+    scope: &str,
+    tool: &TurnToolCall,
+    is_browser: bool,
+    show_icon: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let short_name = pigcode_client::timeline::strip_mcp_tool_prefix(&tool.name);
+    let is_running = tool.status == ToolStatus::Running;
+    let is_error = tool.status == ToolStatus::Error;
+    let glyph = if is_browser {
+        &icons::GLOBE
+    } else {
+        &icons::LAPTOP
+    };
+    let verb = human_automation_tool_verb(short_name, is_running, is_browser);
+    let target_pill = clean_automation_summary(tool, short_name);
+    let has_output = tool.output.as_deref().is_some_and(|o| !o.trim().is_empty());
+    let is_visual_capture = matches!(
+        short_name,
+        "browser_screenshot" | "computer_screenshot" | "computer_appshot"
+    );
+    let default_open = show_icon && is_error;
+    let block_key = tool_block_key(scope, &tool.id);
+    let expanded = state.is_transcript_block_expanded(&block_key, default_open);
+
+    let mut line = row()
+        .key(format!("live-tool-row-{}", tool.id))
+        .role("button")
+        .w_full()
+        .min_w(0.0)
+        .min_h(22.0)
+        .gap(7.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .on_press(move |s: &mut DesktopState| {
+            if has_output {
+                s.toggle_transcript_block(&block_key, default_open);
+            }
+        });
+
+    if show_icon {
+        let mut g = icon(glyph, 14.5).color(tool_status_color(tool, t));
+        if !is_error && !is_running {
+            g = g.group_color(t.text_primary);
+        }
+        line = line.child(g);
+    }
+
+    let verb_el = if is_running {
+        render_shimmer_text(
+            format!("tool-verb-{}", tool.id),
+            verb,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        )
+    } else {
+        text(verb)
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary)
+    };
+    line = line.child(verb_el);
+
+    if let Some(target_text) = target_pill {
+        line = line.child(
+            el().h(20.0)
+                .px(7.0)
+                .max_w(280.0)
+                .radius(10.0)
+                .center_y()
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text(target_text)
+                        .font(t.ty_small)
+                        .color(t.cv_subtle)
+                        .group_color(t.text_primary)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    if is_visual_capture && !is_error && !is_running {
+        let parsed_out = tool
+            .output
+            .as_deref()
+            .and_then(pigcode_client::parse_leading_json);
+        let jump_tab_id = parsed_out.as_ref().and_then(|v| {
+            v.get("tabId")
+                .or_else(|| v.get("tab_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+        let jump_url = parsed_out.as_ref().and_then(|v| {
+            v.get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("http"))
+                .map(ToOwned::to_owned)
+        });
+        line = line.child(
+            el().key(format!("tool-open-preview-{}", tool.id))
+                .role("button")
+                .h(20.0)
+                .px(7.0)
+                .radius(10.0)
+                .center()
+                .border(0.5, t.control_border)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    if is_browser {
+                        if let Some(ref tid) = jump_tab_id {
+                            let active_tid = match &s.home_view {
+                                crate::state::HomeView::Thread(t) => Some(t.clone()),
+                                _ => None,
+                            };
+                            s.open_workbench_browser_tab(
+                                tid,
+                                active_tid.as_deref(),
+                                jump_url.as_deref(),
+                            );
+                        } else {
+                            s.open_workbench_browser(jump_url.as_deref());
+                        }
+                    } else {
+                        s.workbench.computer_use_pane.active_preview_key = None;
+                        s.open_workbench_computer_use();
+                    }
+                })
+                .child(
+                    text("查看画面")
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .single_line(),
+                ),
+        );
+    }
+
+    if is_error {
+        let is_policy_block = tool.output.as_deref().is_some_and(|o| {
+            o.contains("硬阻断")
+                || o.contains("策略")
+                || o.contains("拒绝")
+                || o.contains("\"never\"")
+        });
+        line = line.child(
+            text(if is_policy_block {
+                "已拦截"
+            } else {
+                "执行失败"
+            })
+            .font(t.ty_cv_ui)
+            .color(t.danger),
+        );
+    }
+    if tool.pending_approval {
+        line = line.child(render_pending_approval_badge(t));
+    }
+    if has_output && expanded {
+        line = line.child(
+            icon(&icons::CHEVRON_DOWN, 12.0)
+                .color(t.cv_subtlest)
+                .group_color(t.text_primary),
+        );
+    }
+
+    let mut wrap = col().w_full().min_w(0.0).gap(6.0).child(line);
+    if !is_error && !is_running {
+        let shots = pigcode_client::extract_tool_screenshot_attachments(tool);
+        let fallback_title = if is_browser {
+            "内置浏览器截图"
+        } else {
+            "桌面控制截图"
+        };
+        for (idx, shot) in shots.iter().enumerate() {
+            if let Some(card) = render_tool_screenshot_thumbnail_card(
+                format!("tool-screenshot-card-{}-{idx}", tool.id),
+                shot,
+                fallback_title,
+                state,
+                t,
+            ) {
+                wrap = wrap.child(card);
+            }
+        }
+    }
+    if expanded
+        && let Some(out) = tool.output.as_deref()
+        && !out.trim().is_empty()
+    {
+        wrap = wrap.child(render_tool_output_inset(
+            &tool.id, None, out, is_error, state, t,
+        ));
+    }
+    wrap
+}
+
 fn render_other_tool_row(
     scope: &str,
     tool: &TurnToolCall,
@@ -4856,6 +5568,7 @@ fn render_other_tool_row(
     let default_open = show_icon && is_error;
     let block_key = tool_block_key(scope, &tool.id);
     let expanded = state.is_transcript_block_expanded(&block_key, default_open);
+    let display_name = pigcode_client::timeline::strip_mcp_tool_prefix(&tool.name).to_owned();
 
     // Quiet hover-darken-only trigger (no gray hover box fill).
     let mut line = row()
@@ -4881,7 +5594,7 @@ fn render_other_tool_row(
         line = line.child(g);
     }
     line = line.child(
-        text(tool.name.clone())
+        text(display_name)
             .font(t.ty_cv_ui)
             .color(t.cv_subtlest)
             .group_color(t.text_primary),
