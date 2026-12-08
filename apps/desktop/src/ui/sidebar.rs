@@ -28,7 +28,7 @@ pub fn build_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>
     match state.nav {
         PrimaryNav::Home => build_work_sidebar(state, t, layer),
         PrimaryNav::Bots => crate::ui::bots::list::build_bot_list(state, t, layer),
-        PrimaryNav::Usage => el().w_full().h_full().fill(t.pane_bg),
+        PrimaryNav::Usage | PrimaryNav::KnowledgeBase => el().w_full().h_full().fill(t.pane_bg),
         PrimaryNav::Settings => settings_nav::build(state, t, layer),
     }
 }

@@ -49,6 +49,7 @@ pub struct KbTheme {
     pub checkbox_unchecked_bg: Color,
     pub checkbox_border: Color,
     // Typography
+    pub ty_inline_title: TextStyle,
     pub ty_body: TextStyle,
     pub ty_source: TextStyle,
     pub ty_code: TextStyle,
@@ -113,7 +114,11 @@ impl KbTheme {
             hex_rgba(0x00, 0x00, 0x00, 0.03)
         };
 
-        let ty_body = TextStyle::new(14.5, 440.0).family(Family::Sans).lh(24.0);
+        let ty_inline_title = TextStyle::new(28.0, 600.0)
+            .family(Family::Sans)
+            .lh(36.0)
+            .tracking(-0.3);
+        let ty_body = TextStyle::new(15.5, 420.0).family(Family::Sans).lh(26.0);
         let ty_source = TextStyle::new(13.5, 440.0).family(Family::Mono).lh(22.0);
         let ty_code = TextStyle::new(13.0, 440.0).family(Family::Mono).lh(20.0);
 
@@ -148,6 +153,7 @@ impl KbTheme {
             checkbox_mark: t.md_checkbox_mark,
             checkbox_unchecked_bg: t.md_checkbox_unchecked,
             checkbox_border: t.md_checkbox_border,
+            ty_inline_title,
             ty_body,
             ty_source,
             ty_code,
@@ -157,16 +163,22 @@ impl KbTheme {
         }
     }
 
-    /// Heading typography for Markdown levels 1..=6.
+    /// Heading typography for Markdown levels 1..=6 (restrained editorial weights, never harsh black).
     #[must_use]
     pub fn heading_style(&self, level: u8) -> TextStyle {
         match level {
-            1 => TextStyle::new(24.0, 650.0).family(Family::Sans).lh(34.0),
-            2 => TextStyle::new(19.5, 620.0).family(Family::Sans).lh(28.0),
-            3 => TextStyle::new(16.5, 600.0).family(Family::Sans).lh(25.0),
-            4 => TextStyle::new(15.0, 580.0).family(Family::Sans).lh(23.0),
-            5 => TextStyle::new(14.5, 560.0).family(Family::Sans).lh(22.0),
-            _ => TextStyle::new(14.0, 540.0).family(Family::Sans).lh(21.0),
+            1 => TextStyle::new(26.0, 600.0)
+                .family(Family::Sans)
+                .lh(34.0)
+                .tracking(-0.25),
+            2 => TextStyle::new(20.0, 600.0)
+                .family(Family::Sans)
+                .lh(28.0)
+                .tracking(-0.15),
+            3 => TextStyle::new(17.0, 600.0).family(Family::Sans).lh(25.0),
+            4 => TextStyle::new(15.5, 580.0).family(Family::Sans).lh(23.5),
+            5 => TextStyle::new(15.0, 560.0).family(Family::Sans).lh(22.5),
+            _ => TextStyle::new(14.5, 540.0).family(Family::Sans).lh(22.0),
         }
     }
 

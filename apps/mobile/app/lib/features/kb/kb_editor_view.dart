@@ -1,0 +1,2009 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
+
+import '../../app/theme.dart';
+import '../../core/image_attachment_picker.dart';
+import '../../state/providers.dart';
+import '../kb_poc/block_layout_registry.dart';
+import '../kb_poc/block_renderers.dart';
+import '../kb_poc/completion_overlay.dart';
+import '../kb_poc/delta_input_bridge.dart';
+import '../kb_poc/document_model.dart';
+import '../kb_poc/editor_controller.dart';
+import '../kb_poc/projection.dart';
+import '../kb_poc/selection_overlay_controller.dart';
+import 'kb_browser_pane.dart';
+import 'kb_frontmatter_editor.dart';
+import 'kb_sheets.dart';
+
+/// Dedicated full-screen immersive note editor route pushed on compact/phone
+/// screens so the top KB switcher header and bottom 3-tab app navigation bar
+/// stay completely out of the reading & writing canvas.
+class KbNoteEditorPage extends ConsumerWidget {
+  const KbNoteEditorPage({
+    super.key,
+    this.autofocusInlineTitle = false,
+    this.onNavigateToHosts,
+  });
+
+  final bool autofocusInlineTitle;
+  final VoidCallback? onNavigateToHosts;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final colors = PigcodeColors.of(context);
+    final notifier = ref.read(kbProvider.notifier);
+
+    ref.listen<KbState>(kbProvider, (prev, next) {
+      if (next.statusMessage != null &&
+          next.statusMessage != prev?.statusMessage) {
+        final msg = next.statusMessage!;
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(msg),
+              behavior: SnackBarBehavior.floating,
+              duration: const Duration(seconds: 2),
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 56),
+            ),
+          );
+        Future<void>.microtask(notifier.clearStatusMessage);
+      }
+    });
+
+    return Scaffold(
+      key: const ValueKey<String>('kb-note-editor-page'),
+      backgroundColor: colors.canvas,
+      resizeToAvoidBottomInset: true,
+      body: KbEditorView(
+        showBackToBrowser: true,
+        includeTopSafeArea: true,
+        autofocusInlineTitle: autofocusInlineTitle,
+        onBackToBrowser: () => Navigator.of(context).maybePop(),
+        onNavigateToHosts: onNavigateToHosts == null
+            ? null
+            : () {
+                Navigator.of(context).maybePop();
+                onNavigateToHosts!();
+              },
+      ),
+    );
+  }
+}
+
+/// Quiet Obsidian-style Mobile pure-Dart Live Preview editor reusing the Gate 0
+/// single `DeltaTextInputClient` + `SliverList` + `SelectionOverlay` engine,
+/// wired to live `kb.*` RPCs, Editable Inline Title, iOS scroll-fade nav bar,
+/// chunked image embeds, and conflict resolution.
+class KbEditorView extends ConsumerStatefulWidget {
+  const KbEditorView({
+    super.key,
+    this.onBackToBrowser,
+    this.showBackToBrowser = false,
+    this.includeTopSafeArea = false,
+    this.autofocusInlineTitle = false,
+    this.onNavigateToHosts,
+  });
+
+  final VoidCallback? onBackToBrowser;
+  final bool showBackToBrowser;
+  final bool includeTopSafeArea;
+  final bool autofocusInlineTitle;
+  final VoidCallback? onNavigateToHosts;
+
+  @override
+  ConsumerState<KbEditorView> createState() => _KbEditorViewState();
+}
+
+class _KbEditorViewState extends ConsumerState<KbEditorView> {
+  late final KbEditorController _controller;
+  late final KbDeltaInputBridge _inputBridge;
+  late final BlockLayoutRegistry _registry;
+  late final KbSelectionOverlayController _selectionOverlay;
+  late final TextEditingController _inlineTitleController;
+  final FocusNode _inlineTitleFocusNode = FocusNode(
+    debugLabel: 'kb-inline-title-focus',
+  );
+  final FocusNode _focusNode = FocusNode(debugLabel: 'kb-live-editor-focus');
+  final ScrollController _scrollController = ScrollController();
+  final GlobalKey _viewportKey = GlobalKey();
+  final LayerLink _startHandleLink = LayerLink();
+  final LayerLink _endHandleLink = LayerLink();
+  final LayerLink _toolbarLink = LayerLink();
+
+  Timer? _caretBlinkTimer;
+  bool _caretVisible = true;
+  bool _navTitleVisible = false;
+  bool _committingInlineTitle = false;
+  String? _loadedTabKey;
+  int _loadedReloadVersion = -1;
+  bool _conflictSheetOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final kbState = ref.read(kbProvider);
+    final initialTab = kbState.activeTab;
+    _inlineTitleController = TextEditingController(
+      text: initialTab?.title ?? '',
+    );
+    _controller = KbEditorController.fromMarkdown(
+      initialTab?.workingRawContent ?? '',
+      wikilinkCatalog: kbState.wikilinkCatalog,
+    );
+    _loadedTabKey = initialTab?.key;
+    _loadedReloadVersion = initialTab?.editorReloadVersion ?? -1;
+
+    _registry = BlockLayoutRegistry();
+    _inputBridge = KbDeltaInputBridge(controller: _controller);
+    _selectionOverlay = KbSelectionOverlayController(
+      controller: _controller,
+      registry: _registry,
+      scrollController: _scrollController,
+      viewportKey: _viewportKey,
+      startHandleLayerLink: _startHandleLink,
+      endHandleLayerLink: _endHandleLink,
+      toolbarLayerLink: _toolbarLink,
+    );
+
+    _controller.onSyncPlatformInput = _handleSyncPlatformInput;
+    _controller.onDocumentEdited = _handleDocumentEdited;
+    _controller.onNavigateLink = _handleNavigateLink;
+    _controller.addListener(_onControllerChanged);
+    _focusNode.addListener(_onFocusChanged);
+    _inlineTitleFocusNode.addListener(_onInlineTitleFocusChanged);
+    _scrollController.addListener(_onScrollChanged);
+
+    if (widget.autofocusInlineTitle) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) {
+          return;
+        }
+        _inlineTitleFocusNode.requestFocus();
+        _inlineTitleController.selection = TextSelection(
+          baseOffset: 0,
+          extentOffset: _inlineTitleController.text.length,
+        );
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _caretBlinkTimer?.cancel();
+    _scrollController.removeListener(_onScrollChanged);
+    _inlineTitleFocusNode.removeListener(_onInlineTitleFocusChanged);
+    _focusNode.removeListener(_onFocusChanged);
+    _controller.removeListener(_onControllerChanged);
+    _controller.onSyncPlatformInput = null;
+    _controller.onDocumentEdited = null;
+    _controller.onNavigateLink = null;
+    _inputBridge.closeConnection();
+    _selectionOverlay.dispose();
+    _inlineTitleFocusNode.dispose();
+    _inlineTitleController.dispose();
+    _focusNode.dispose();
+    _scrollController.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _syncActiveTabIfNeeded(KbState kbState) {
+    final tab = kbState.activeTab;
+    _controller.setWikilinkCatalog(kbState.wikilinkCatalog);
+    if (tab == null) {
+      if (_loadedTabKey != null) {
+        _loadedTabKey = null;
+        _loadedReloadVersion = -1;
+        _controller.loadMarkdown('');
+        _inlineTitleController.text = '';
+        _navTitleVisible = false;
+      }
+      return;
+    }
+    final switchedTab = tab.key != _loadedTabKey;
+    if (switchedTab || tab.editorReloadVersion != _loadedReloadVersion) {
+      final previousKey = _loadedTabKey;
+      _loadedTabKey = tab.key;
+      _loadedReloadVersion = tab.editorReloadVersion;
+      final contentUnchanged =
+          previousKey != null &&
+          tab.workingRawContent == _controller.document.toMarkdown();
+      if (!contentUnchanged) {
+        _controller.loadMarkdown(tab.workingRawContent);
+      }
+      if (!_inlineTitleFocusNode.hasFocus &&
+          _inlineTitleController.text != tab.title) {
+        _inlineTitleController.text = tab.title;
+      }
+      if (switchedTab && !contentUnchanged) {
+        _navTitleVisible = false;
+      }
+    }
+  }
+
+  void _onInlineTitleFocusChanged() {
+    if (!_inlineTitleFocusNode.hasFocus) {
+      unawaited(_commitInlineTitleRename());
+    }
+  }
+
+  Future<void> _commitInlineTitleRename() async {
+    if (_committingInlineTitle || !mounted) {
+      return;
+    }
+    final tab = ref.read(kbProvider).activeTab;
+    if (tab == null) {
+      return;
+    }
+    final raw = _inlineTitleController.text
+        .replaceAll('\n', ' ')
+        .replaceAll('\r', ' ')
+        .trim();
+    if (raw.isEmpty || raw == tab.title) {
+      if (_inlineTitleController.text != tab.title) {
+        _inlineTitleController.text = tab.title;
+      }
+      return;
+    }
+    _committingInlineTitle = true;
+    try {
+      await ref
+          .read(kbProvider.notifier)
+          .renameTabInlineTitle(tab.key, raw);
+    } finally {
+      _committingInlineTitle = false;
+      if (mounted) {
+        final latestTitle = ref.read(kbProvider).activeTab?.title ?? '';
+        if (!_inlineTitleFocusNode.hasFocus &&
+            _inlineTitleController.text != latestTitle) {
+          _inlineTitleController.text = latestTitle;
+        }
+      }
+    }
+  }
+
+  void _handleInlineTitleSubmitted(String _) {
+    unawaited(_commitInlineTitleRename());
+    // EditableText.performAction(done) unfocuses after onSubmitted returns;
+    // claim body focus cleanly on the next frame so focus lands on line 1.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _focusBodyStart();
+      }
+    });
+  }
+
+  void _focusBodyStart() {
+    if (_controller.mode == ViewMode.reading) {
+      _inlineTitleFocusNode.unfocus();
+      return;
+    }
+    final doc = _controller.document;
+    if (doc.blockCount > 0) {
+      _controller.setCaret(doc.blockAt(0).id, 0);
+    }
+    _activateEditorFocus();
+  }
+
+  String _inlinePropsSummary(KbState kbState, KbOpenTab tab) {
+    final slug = tab.workingNoteType;
+    String? typeLabel;
+    if (slug != null && slug.isNotEmpty) {
+      typeLabel = slug;
+      for (final t in kbState.noteTypes) {
+        if (t.slug == slug) {
+          typeLabel = t.name;
+          break;
+        }
+      }
+    }
+    final count = tab.userPropertyCount;
+    if (typeLabel != null && count > 0) {
+      return '属性 · $typeLabel · $count';
+    }
+    if (typeLabel != null) {
+      return '属性 · $typeLabel';
+    }
+    return '属性 · $count';
+  }
+
+  void _handleDocumentEdited(String fullMarkdown) {
+    final key = _loadedTabKey;
+    if (key == null) {
+      return;
+    }
+    ref.read(kbProvider.notifier).editTabContent(key, fullMarkdown);
+  }
+
+  void _handleNavigateLink(String target) {
+    unawaited(ref.read(kbProvider.notifier).openWikilinkTarget(target));
+  }
+
+  void _handleSyncPlatformInput() {
+    if (_focusNode.hasPrimaryFocus && _controller.mode != ViewMode.reading) {
+      _inputBridge.openOrSyncConnection();
+    } else if (_controller.mode == ViewMode.reading) {
+      _inputBridge.closeConnection();
+    }
+  }
+
+  void _onFocusChanged() {
+    if (_focusNode.hasPrimaryFocus && _controller.mode != ViewMode.reading) {
+      _inputBridge.openOrSyncConnection();
+      _startCaretBlink();
+    } else {
+      _stopCaretBlink();
+      _inputBridge.closeConnection();
+      _selectionOverlay.hide();
+    }
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) {
+      return;
+    }
+    _resetCaretBlink();
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      if (!_controller.selection.isCollapsed) {
+        _selectionOverlay.syncOverlay(context, showToolbar: true);
+        setState(() {});
+      } else {
+        _selectionOverlay.hide();
+      }
+    });
+  }
+
+  void _onScrollChanged() {
+    if (!mounted) {
+      return;
+    }
+    final nextVisible =
+        _scrollController.hasClients && _scrollController.offset > 44.0;
+    var needsRebuild = false;
+    if (nextVisible != _navTitleVisible) {
+      _navTitleVisible = nextVisible;
+      needsRebuild = true;
+    }
+    if (!_controller.selection.isCollapsed) {
+      _selectionOverlay.syncOverlay(context, showToolbar: false);
+      needsRebuild = true;
+    }
+    if (needsRebuild) {
+      setState(() {});
+    }
+  }
+
+  void _startCaretBlink() {
+    _caretVisible = true;
+    _caretBlinkTimer?.cancel();
+    _caretBlinkTimer = Timer.periodic(const Duration(milliseconds: 540), (_) {
+      if (!mounted || !_focusNode.hasPrimaryFocus) {
+        return;
+      }
+      setState(() => _caretVisible = !_caretVisible);
+    });
+  }
+
+  void _resetCaretBlink() {
+    if (!_focusNode.hasPrimaryFocus) {
+      return;
+    }
+    _caretVisible = true;
+    _startCaretBlink();
+  }
+
+  void _stopCaretBlink() {
+    _caretBlinkTimer?.cancel();
+    _caretBlinkTimer = null;
+    _caretVisible = false;
+  }
+
+  void _activateEditorFocus() {
+    if (_controller.mode == ViewMode.reading) {
+      return;
+    }
+    if (!_focusNode.hasPrimaryFocus) {
+      _focusNode.requestFocus();
+    }
+    _inputBridge.openOrSyncConnection();
+  }
+
+  void _handleCanvasEmptyTap() {
+    if (_controller.mode == ViewMode.reading) {
+      return;
+    }
+    final doc = _controller.document;
+    if (doc.blockCount > 0) {
+      final last = doc.blockAt(doc.blockCount - 1);
+      _controller.setCaret(last.id, last.source.length);
+    }
+    _activateEditorFocus();
+  }
+
+  void _handleBlockTap(BlockNode block, DocPos pos, ProjectedLink? hitLink) {
+    if (hitLink != null && _controller.mode != ViewMode.source) {
+      final activeSel = _controller.document.selectionRangeInBlock(block.id);
+      final alreadyEditing =
+          activeSel != null &&
+          hitLink.range.intersectsClosed(activeSel.start, activeSel.end);
+      if (!alreadyEditing) {
+        _controller.handleLinkTap(
+          blockId: block.id,
+          link: hitLink,
+          tapOffsetUtf16: pos.utf16Offset,
+        );
+        return;
+      }
+    }
+    _controller.setCaret(pos.blockId, pos.utf16Offset);
+    _activateEditorFocus();
+  }
+
+  void _handleBlockLongPress(BlockNode block, DocPos pos) {
+    final src = block.source;
+    if (src.isEmpty) {
+      _controller.setCaret(pos.blockId, 0);
+      return;
+    }
+    var start = pos.utf16Offset.clamp(0, src.length);
+    var end = start;
+    while (start > 0 && !_isWordBreak(src.codeUnitAt(start - 1))) {
+      start -= 1;
+    }
+    while (end < src.length && !_isWordBreak(src.codeUnitAt(end))) {
+      end += 1;
+    }
+    if (start == end) {
+      start = (pos.utf16Offset - 1).clamp(0, src.length);
+      end = (pos.utf16Offset + 1).clamp(start, src.length);
+    }
+    _controller.setSelection(
+      DocSelection(
+        anchor: DocPos(blockId: block.id, utf16Offset: start),
+        focus: DocPos(blockId: block.id, utf16Offset: end),
+      ),
+    );
+    _activateEditorFocus();
+  }
+
+  bool _isWordBreak(int cu) =>
+      cu == 0x20 || cu == 0x0A || cu == 0x09 || cu == 0x3002 || cu == 0xFF0C;
+
+  void _switchModePreservingAnchor(ViewMode nextMode) {
+    if (_controller.mode == nextMode) {
+      return;
+    }
+    final viewportBox =
+        _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+    final anchor = viewportBox != null
+        ? _registry.captureScrollAnchor(viewportBox, _controller.document)
+        : null;
+
+    _controller.setMode(nextMode);
+
+    if (anchor != null && _scrollController.hasClients) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scrollController.hasClients) {
+          return;
+        }
+        final box =
+            _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+        final handle = _registry.handleFor(anchor.blockId);
+        final rect = handle?.globalBlockRect();
+        if (box == null || rect == null) {
+          return;
+        }
+        final viewportTop = box.localToGlobal(Offset.zero).dy;
+        final delta = (rect.top - viewportTop) - anchor.offsetFromViewportTop;
+        if (delta.abs() > 1.0) {
+          final target = (_scrollController.offset + delta).clamp(
+            _scrollController.position.minScrollExtent,
+            _scrollController.position.maxScrollExtent,
+          );
+          _scrollController.jumpTo(target);
+        }
+      });
+    }
+  }
+
+  Future<void> _handleEditTableCell(
+    BlockNode block,
+    int row,
+    int col,
+    String currentValue,
+  ) async {
+    final saved = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _KbTableCellEditorSheet(
+        row: row,
+        col: col,
+        initialValue: currentValue,
+      ),
+    );
+    if (saved != null && mounted) {
+      _controller.updateTableCell(block.id, row, col, saved);
+    }
+  }
+
+  Future<void> _openConflictSheet(KbOpenTab tab) async {
+    final conflict = tab.activeConflict;
+    if (conflict == null || _conflictSheetOpen || !mounted) {
+      return;
+    }
+    _conflictSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => KbConflictResolutionSheet(
+          tab: tab,
+          conflict: conflict,
+          onKeepLocal: () async {
+            await ref
+                .read(kbProvider.notifier)
+                .resolveConflictKeepLocal(tab.key);
+          },
+          onUseRemote: () =>
+              ref.read(kbProvider.notifier).resolveConflictUseRemote(tab.key),
+          onSaveAsCopy: () async {
+            await ref
+                .read(kbProvider.notifier)
+                .resolveConflictSaveAsCopy(tab.key);
+          },
+        ),
+      );
+    } finally {
+      _conflictSheetOpen = false;
+    }
+  }
+
+  Future<void> _openInspectorSheet(
+    KbOpenTab tab, {
+    KbInspectorTab initialTab = KbInspectorTab.backlinks,
+  }) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => KbInspectorSheet(
+        tab: tab,
+        initialTab: initialTab,
+        onOpenNotePath: (relPath) =>
+            unawaited(ref.read(kbProvider.notifier).openNote(relPath)),
+        onJumpToHeadingBlock: (blockIndex) {
+          _controller.jumpToBlockIndex(blockIndex);
+          if (_scrollController.hasClients && _controller.blockCount > 0) {
+            final frac = blockIndex / _controller.blockCount;
+            final maxScroll = _scrollController.position.maxScrollExtent;
+            if (maxScroll > 0) {
+              unawaited(
+                _scrollController.animateTo(
+                  (maxScroll * frac).clamp(0.0, maxScroll),
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOut,
+                ),
+              );
+            }
+          }
+        },
+      ),
+    );
+  }
+
+  Future<void> _openFrontmatterSheet(KbOpenTab tab) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => KbFrontmatterSheet(
+        tabKey: tab.key,
+        readOnly: _controller.mode == ViewMode.reading,
+      ),
+    );
+  }
+
+  Future<void> _showOpenTabsSheet(KbState kbState) async {
+    final colors = PigcodeColors.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.6,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
+                child: Row(
+                  children: <Widget>[
+                    Text(
+                      '已打开的笔记',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: colors.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      onPressed: () => Navigator.of(sheetCtx).pop(),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 20,
+                        color: colors.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const PigcodeHairline(),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: kbState.openTabs.length,
+                  separatorBuilder: (_, _) => const PigcodeHairline(indent: 20),
+                  itemBuilder: (_, index) {
+                    final item = kbState.openTabs[index];
+                    final isActive = item.key == kbState.activeTabKey;
+                    return ListTile(
+                      key: ValueKey<String>('kb-editor-tab-${item.relPath}'),
+                      contentPadding: const EdgeInsets.fromLTRB(20, 2, 8, 2),
+                      title: Row(
+                        children: <Widget>[
+                          if (item.saveStatus == KbSaveStatus.conflict)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: PigcodeStatusDot(
+                                color: colors.danger,
+                                size: 6,
+                              ),
+                            )
+                          else if (item.isDirty)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: PigcodeStatusDot(
+                                color: colors.warning,
+                                size: 6,
+                              ),
+                            ),
+                          Expanded(
+                            child: Text(
+                              item.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: isActive
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: colors.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      subtitle: Text(
+                        item.relPath,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: colors.textMuted),
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (isActive)
+                            Icon(
+                              Icons.check_rounded,
+                              size: 18,
+                              color: colors.textPrimary,
+                            ),
+                          IconButton(
+                            key: ValueKey<String>(
+                              'kb-editor-tab-close-${item.relPath}',
+                            ),
+                            tooltip: '关闭标签页',
+                            onPressed: () {
+                              Navigator.of(sheetCtx).pop();
+                              ref.read(kbProvider.notifier).closeTab(item.key);
+                              if (ref.read(kbProvider).openTabs.isEmpty &&
+                                  widget.showBackToBrowser) {
+                                widget.onBackToBrowser?.call();
+                              }
+                            },
+                            icon: Icon(
+                              Icons.close_rounded,
+                              size: 16,
+                              color: colors.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        ref.read(kbProvider.notifier).activateTab(item.key);
+                      },
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showMoreMenuSheet(KbState kbState, KbOpenTab tab) async {
+    final colors = PigcodeColors.of(context);
+    final isSource = _controller.mode == ViewMode.source;
+    final isBookmarked = kbState.isBookmarked(tab.relPath);
+    final propCount = tab.userPropertyCount;
+    final diagCount = tab.note.diagnostics.length;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 20, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      tab.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: colors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      tab.relPath,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: colors.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+              const PigcodeHairline(),
+              if (tab.saveStatus == KbSaveStatus.conflict) ...<Widget>[
+                _MoreMenuRow(
+                  key: const ValueKey<String>('kb-menu-resolve-conflict'),
+                  icon: Icons.warning_amber_rounded,
+                  label: '解决版本冲突',
+                  iconColor: colors.danger,
+                  labelColor: colors.danger,
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    unawaited(_openConflictSheet(tab));
+                  },
+                ),
+                const PigcodeHairline(indent: 52),
+              ],
+              if (tab.isDirty && kbState.isOnline) ...<Widget>[
+                _MoreMenuRow(
+                  key: const ValueKey<String>('kb-menu-save-now'),
+                  icon: Icons.save_outlined,
+                  label: '立即保存',
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    unawaited(
+                      ref.read(kbProvider.notifier).saveTabNow(tab.key),
+                    );
+                  },
+                ),
+                const PigcodeHairline(indent: 52),
+              ],
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-source-mode'),
+                icon: Icons.code_rounded,
+                label: '源码模式',
+                trailing: Switch.adaptive(
+                  value: isSource,
+                  onChanged: (next) {
+                    Navigator.of(sheetCtx).pop();
+                    _switchModePreservingAnchor(
+                      next ? ViewMode.source : ViewMode.livePreview,
+                    );
+                  },
+                ),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  _switchModePreservingAnchor(
+                    isSource ? ViewMode.livePreview : ViewMode.source,
+                  );
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-properties'),
+                icon: Icons.tune_rounded,
+                label: tab.hasVisibleProperties ? '文档属性' : '添加属性',
+                trailing: (diagCount > 0 || propCount > 0)
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (diagCount > 0) ...<Widget>[
+                            PigcodeStatusDot(color: colors.warning, size: 6),
+                            const SizedBox(width: 6),
+                          ],
+                          if (propCount > 0)
+                            Text(
+                              '$propCount',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: colors.textMuted,
+                              ),
+                            ),
+                        ],
+                      )
+                    : null,
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(_openFrontmatterSheet(tab));
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-inspector'),
+                icon: Icons.hub_outlined,
+                label: '反链与大纲',
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(_openInspectorSheet(tab));
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-history'),
+                icon: Icons.history_rounded,
+                label: '版本历史',
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(
+                    _openInspectorSheet(
+                      tab,
+                      initialTab: KbInspectorTab.history,
+                    ),
+                  );
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-bookmark'),
+                icon: isBookmarked
+                    ? Icons.bookmark_rounded
+                    : Icons.bookmark_border_rounded,
+                label: isBookmarked ? '取消书签' : '加入书签',
+                enabled: kbState.isOnline,
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(
+                    ref
+                        .read(kbProvider.notifier)
+                        .toggleBookmark(
+                          relPath: tab.relPath,
+                          title: tab.title,
+                        ),
+                  );
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-insert-image'),
+                icon: Icons.image_outlined,
+                label: '插入图片',
+                enabled:
+                    kbState.isOnline && _controller.mode != ViewMode.reading,
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(_uploadAndInsertImage(tab));
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-rename'),
+                icon: Icons.drive_file_rename_outline_rounded,
+                label: '重命名',
+                enabled: kbState.isOnline,
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(showKbRenameNoteDialog(context, ref, tab.relPath));
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-delete'),
+                icon: Icons.delete_outline_rounded,
+                label: '移入回收站',
+                iconColor: colors.danger,
+                labelColor: colors.danger,
+                enabled: kbState.isOnline,
+                onTap: () async {
+                  Navigator.of(sheetCtx).pop();
+                  final deleted = await confirmKbDeleteNoteDialog(
+                    context,
+                    ref,
+                    tab.relPath,
+                  );
+                  if (deleted &&
+                      mounted &&
+                      ref.read(kbProvider).openTabs.isEmpty &&
+                      widget.showBackToBrowser) {
+                    widget.onBackToBrowser?.call();
+                  }
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _uploadAndInsertImage(KbOpenTab tab) async {
+    final picker = ref.read(imageAttachmentPickerProvider);
+    final picked = await picker.pickImages(
+      source: ImageAttachmentPickSource.gallery,
+      maxRemaining: 1,
+    );
+    if (picked.isEmpty || !mounted) {
+      return;
+    }
+    final image = picked.first;
+    final uploaded = await ref
+        .read(kbProvider.notifier)
+        .uploadAssetBytes(
+          kbId: tab.kbId,
+          fileName: image.fileName,
+          mimeType: image.mimeType ?? 'image/png',
+          bytes: image.bytes,
+        );
+    if (uploaded != null && mounted) {
+      _controller.replaceSelection('\n![[${uploaded.relPath}]]\n');
+    }
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (_inlineTitleFocusNode.hasFocus) {
+      return KeyEventResult.ignored;
+    }
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (_controller.isComposing) {
+      if (key == LogicalKeyboardKey.enter ||
+          key == LogicalKeyboardKey.escape ||
+          key == LogicalKeyboardKey.arrowUp ||
+          key == LogicalKeyboardKey.arrowDown ||
+          key == LogicalKeyboardKey.tab) {
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    final primaryModifier =
+        HardwareKeyboard.instance.isMetaPressed ||
+        HardwareKeyboard.instance.isControlPressed;
+    final shift = HardwareKeyboard.instance.isShiftPressed;
+
+    if (primaryModifier) {
+      if (key == LogicalKeyboardKey.keyS) {
+        final tabKey = _loadedTabKey;
+        if (tabKey != null) {
+          unawaited(ref.read(kbProvider.notifier).saveTabNow(tabKey));
+        }
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyZ) {
+        if (shift) {
+          _controller.redo();
+        } else {
+          _controller.undo();
+        }
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyA) {
+        _controller.selectAll();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyC) {
+        final md = _controller.copySelectedMarkdown();
+        if (md.isNotEmpty) {
+          unawaited(Clipboard.setData(ClipboardData(text: md)));
+        }
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyX) {
+        final md = _controller.cutSelectedMarkdown();
+        if (md.isNotEmpty) {
+          unawaited(Clipboard.setData(ClipboardData(text: md)));
+        }
+        return KeyEventResult.handled;
+      }
+    }
+
+    if (key == LogicalKeyboardKey.escape) {
+      if (_controller.completion != null) {
+        _controller.dismissCompletion();
+        return KeyEventResult.handled;
+      }
+      if (_controller.linkPrompt != null) {
+        _controller.dismissLinkPrompt();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.enter) {
+      if (_controller.completion != null &&
+          _controller.completion!.items.isNotEmpty) {
+        _controller.acceptCompletion();
+      } else {
+        _controller.splitBlockAtCaret();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.backspace) {
+      _controller.backspace();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      if (_controller.completion != null) {
+        _controller.moveCompletionSelection(-1);
+        return KeyEventResult.handled;
+      }
+      final moved = _registry.moveVertically(
+        current: _controller.selection.focus,
+        direction: -1,
+        preferredVisualX: _controller.preferredVisualX,
+        doc: _controller.document,
+      );
+      if (moved != null) {
+        _controller.setPreferredVisualX(moved.visualX);
+        _controller.setSelection(
+          shift
+              ? DocSelection(
+                  anchor: _controller.selection.anchor,
+                  focus: moved.pos,
+                )
+              : DocSelection.collapsed(moved.pos),
+          resetPreferredVisualX: false,
+        );
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      if (_controller.completion != null) {
+        _controller.moveCompletionSelection(1);
+        return KeyEventResult.handled;
+      }
+      final moved = _registry.moveVertically(
+        current: _controller.selection.focus,
+        direction: 1,
+        preferredVisualX: _controller.preferredVisualX,
+        doc: _controller.document,
+      );
+      if (moved != null) {
+        _controller.setPreferredVisualX(moved.visualX);
+        _controller.setSelection(
+          shift
+              ? DocSelection(
+                  anchor: _controller.selection.anchor,
+                  focus: moved.pos,
+                )
+              : DocSelection.collapsed(moved.pos),
+          resetPreferredVisualX: false,
+        );
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      _controller.moveHorizontal(-1, extendSelection: shift);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight) {
+      _controller.moveHorizontal(1, extendSelection: shift);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.tab && _controller.completion != null) {
+      _controller.acceptCompletion();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = PigcodeColors.of(context);
+    final kbState = ref.watch(kbProvider);
+    _syncActiveTabIfNeeded(kbState);
+
+    ref.listen<KbState>(kbProvider, (prev, next) {
+      final prevConflict = prev?.activeTab?.activeConflict;
+      final nextTab = next.activeTab;
+      if (nextTab != null &&
+          nextTab.activeConflict != null &&
+          nextTab.activeConflict != prevConflict &&
+          !_conflictSheetOpen) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            unawaited(_openConflictSheet(nextTab));
+          }
+        });
+      }
+    });
+
+    final tab = kbState.activeTab;
+    if (tab == null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.menu_book_outlined, size: 32, color: colors.textMuted),
+            const SizedBox(height: 10),
+            Text(
+              '从目录树选择一篇笔记开始阅读或编辑',
+              style: TextStyle(fontSize: 13.5, color: colors.textMuted),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final doc = _controller.document;
+    final completion = _controller.completion;
+    final linkPrompt = _controller.linkPrompt;
+    final isReading = _controller.mode == ViewMode.reading;
+    final showKeyboardAccessory = _focusNode.hasPrimaryFocus && !isReading;
+
+    final topBar = Container(
+      height: 44,
+      decoration: BoxDecoration(
+        color: colors.canvas,
+        border: Border(
+          bottom: BorderSide(
+            color: _navTitleVisible ? colors.hairline : Colors.transparent,
+            width: 0.5,
+          ),
+        ),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Row(
+        children: <Widget>[
+          if (widget.showBackToBrowser && widget.onBackToBrowser != null)
+            IconButton(
+              key: const ValueKey<String>('kb-editor-back'),
+              tooltip: '返回',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+              padding: EdgeInsets.zero,
+              onPressed: () {
+                if (_inlineTitleFocusNode.hasFocus) {
+                  _inlineTitleFocusNode.unfocus();
+                }
+                _focusNode.unfocus();
+                unawaited(_commitInlineTitleRename());
+                widget.onBackToBrowser!.call();
+              },
+              icon: Icon(
+                Icons.arrow_back_ios_new_rounded,
+                size: 18,
+                color: colors.textPrimary,
+              ),
+            )
+          else
+            const SizedBox(width: 12),
+          Expanded(
+            child: AnimatedOpacity(
+              key: const ValueKey<String>('kb-editor-nav-title-opacity'),
+              opacity: _navTitleVisible ? 1.0 : 0.0,
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOut,
+              child: IgnorePointer(
+                ignoring: !_navTitleVisible,
+                child: GestureDetector(
+                  key: const ValueKey<String>('kb-editor-title'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: tab.saveStatus == KbSaveStatus.conflict
+                      ? () => unawaited(_openConflictSheet(tab))
+                      : kbState.openTabs.length > 1
+                      ? () => unawaited(_showOpenTabsSheet(kbState))
+                      : null,
+                  child: Row(
+                    mainAxisAlignment: widget.showBackToBrowser
+                        ? MainAxisAlignment.center
+                        : MainAxisAlignment.start,
+                    children: <Widget>[
+                      Flexible(
+                        child: Text(
+                          tab.title,
+                          key: const ValueKey<String>('kb-editor-nav-title'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: colors.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (tab.saveStatus == KbSaveStatus.conflict)
+            IconButton(
+              key: const ValueKey<String>('kb-editor-conflict-dot'),
+              tooltip: '解决版本冲突',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              padding: EdgeInsets.zero,
+              onPressed: () => unawaited(_openConflictSheet(tab)),
+              icon: PigcodeStatusDot(color: colors.danger, size: 7),
+            ),
+          if (kbState.openTabs.length > 1)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: GestureDetector(
+                key: const ValueKey<String>('kb-editor-tabs-button'),
+                onTap: () => unawaited(_showOpenTabsSheet(kbState)),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(color: colors.hairline, width: 1),
+                  ),
+                  child: Text(
+                    '${kbState.openTabs.length}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: colors.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          IconButton(
+            key: const ValueKey<String>('kb-editor-mode-toggle'),
+            tooltip: isReading ? '编辑模式' : '阅读模式',
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+            padding: EdgeInsets.zero,
+            onPressed: () {
+              if (isReading) {
+                _switchModePreservingAnchor(ViewMode.livePreview);
+              } else {
+                _inlineTitleFocusNode.unfocus();
+                _focusNode.unfocus();
+                _switchModePreservingAnchor(ViewMode.reading);
+              }
+            },
+            icon: Icon(
+              isReading ? Icons.edit_outlined : Icons.menu_book_outlined,
+              size: 20,
+              color: colors.textPrimary,
+            ),
+          ),
+          IconButton(
+            key: const ValueKey<String>('kb-editor-more-menu'),
+            tooltip: '更多操作',
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+            padding: EdgeInsets.zero,
+            onPressed: () => unawaited(_showMoreMenuSheet(kbState, tab)),
+            icon: Icon(
+              Icons.more_horiz_rounded,
+              size: 21,
+              color: colors.textPrimary,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Focus(
+      focusNode: _focusNode,
+      onKeyEvent: _handleKeyEvent,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (widget.includeTopSafeArea)
+            SafeArea(bottom: false, child: topBar)
+          else
+            topBar,
+          // Deduplicated slim 28pt offline/sync strip (invisible when online & synced).
+          KbSyncStatusStrip(
+            kbState: kbState,
+            onNavigateToHosts: widget.onNavigateToHosts,
+            onRetrySync: () =>
+                unawaited(ref.read(kbProvider.notifier).flushPendingDrafts()),
+          ),
+          // Auto-saved conflict-copy banners (invisible unless an offline draft conflicted).
+          KbConflictCopyBanners(
+            notices: kbState.conflictCopyNotices,
+            onOpenCopy: (notice) => unawaited(
+              ref
+                  .read(kbProvider.notifier)
+                  .openNote(notice.conflictCopyRelPath, kbId: notice.kbId),
+            ),
+            onDismiss: (path) =>
+                ref.read(kbProvider.notifier).dismissConflictCopyNotice(path),
+          ),
+          // Only shown when a real third-party remote edit arrived while dirty.
+          if (tab.hasPendingRemoteUpdate)
+            Container(
+              key: const ValueKey<String>('kb-remote-update-banner'),
+              decoration: BoxDecoration(
+                color: colors.warningTint,
+                border: Border(
+                  bottom: BorderSide(color: colors.warningBorder, width: 0.5),
+                ),
+              ),
+              padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
+              child: Row(
+                children: <Widget>[
+                  Icon(Icons.sync_rounded, size: 14, color: colors.warning),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '远端已有新版本（r${tab.remotePendingRevision ?? '?'}），保存前请注意合并',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: colors.textPrimary,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey<String>('kb-remote-reload-button'),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      minimumSize: const Size(0, 26),
+                    ),
+                    onPressed: () => unawaited(
+                      ref.read(kbProvider.notifier).reloadTabFromRemote(tab.key),
+                    ),
+                    child: const Text('加载远端', style: TextStyle(fontSize: 11.5)),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: Stack(
+              key: _viewportKey,
+              children: <Widget>[
+                CustomScrollView(
+                  key: ValueKey<String>('kb-editor-scroll-${tab.key}'),
+                  controller: _scrollController,
+                  slivers: <Widget>[
+                    // 1. Canonical Obsidian Editable Inline Title (filename stem).
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+                        child: TextField(
+                          key: const ValueKey<String>('kb-inline-title'),
+                          controller: _inlineTitleController,
+                          focusNode: _inlineTitleFocusNode,
+                          readOnly: isReading || !kbState.isOnline,
+                          maxLines: null,
+                          keyboardType: TextInputType.text,
+                          textInputAction: TextInputAction.done,
+                          onChanged: (value) {
+                            if (value.contains('\n')) {
+                              final clean = value.replaceAll('\n', '');
+                              _inlineTitleController.value = TextEditingValue(
+                                text: clean,
+                                selection: TextSelection.collapsed(
+                                  offset: clean.length,
+                                ),
+                              );
+                              _handleInlineTitleSubmitted(clean);
+                            }
+                          },
+                          onSubmitted: _handleInlineTitleSubmitted,
+                          style: TextStyle(
+                            fontSize: 26,
+                            height: 1.3,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.3,
+                            color: colors.textPrimary,
+                          ),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            filled: false,
+                            contentPadding: EdgeInsets.zero,
+                            hintText: '无标题',
+                            hintStyle: TextStyle(
+                              fontSize: 26,
+                              height: 1.3,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: -0.3,
+                              color: colors.textMuted,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    // 2. Whisper-quiet collapsed Properties disclosure BELOW Inline
+                    //    Title — completely absent (0pt) on plain notes!
+                    if (tab.hasVisibleProperties)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 2, 20, 4),
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: InkWell(
+                              key: const ValueKey<String>(
+                                'kb-inline-props-trigger',
+                              ),
+                              onTap: () =>
+                                  unawaited(_openFrontmatterSheet(tab)),
+                              borderRadius: BorderRadius.circular(6),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 5,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      _inlinePropsSummary(kbState, tab),
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        color: colors.textMuted,
+                                      ),
+                                    ),
+                                    if (tab.note.diagnostics.isNotEmpty) ...<
+                                      Widget
+                                    >[
+                                      const SizedBox(width: 6),
+                                      PigcodeStatusDot(
+                                        key: const ValueKey<String>(
+                                          'kb-inline-props-diag-dot',
+                                        ),
+                                        color: colors.warning,
+                                        size: 6,
+                                      ),
+                                    ],
+                                    const SizedBox(width: 2),
+                                    Icon(
+                                      Icons.chevron_right_rounded,
+                                      size: 15,
+                                      color: colors.textMuted,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    // 3. Calm editorial Markdown Live Preview body.
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+                      sliver: SliverList.builder(
+                        itemCount: doc.blockCount,
+                        itemBuilder: (context, index) {
+                          final block = doc.blockAt(index);
+                          return KbBlockItemWidget(
+                            block: block,
+                            controller: _controller,
+                            registry: _registry,
+                            isEditorFocused: _focusNode.hasPrimaryFocus,
+                            caretVisible: _caretVisible,
+                            onTapPosition: _handleBlockTap,
+                            onLongPressPosition: _handleBlockLongPress,
+                            onEditTableCell: _handleEditTableCell,
+                            embedImageBuilder: (ctx, target) =>
+                                _KbChunkedAssetImage(
+                                  kbId: tab.kbId,
+                                  relPath: target,
+                                ),
+                            onOpenEmbedNote: (target) => unawaited(
+                              ref
+                                  .read(kbProvider.notifier)
+                                  .openWikilinkTarget(target),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _handleCanvasEmptyTap,
+                        child: const SizedBox(height: 160),
+                      ),
+                    ),
+                  ],
+                ),
+                Positioned(
+                  left: _selectionOverlay.startHandleLocalOffset.dx,
+                  top: _selectionOverlay.startHandleLocalOffset.dy,
+                  child: CompositedTransformTarget(
+                    link: _startHandleLink,
+                    child: const SizedBox.shrink(),
+                  ),
+                ),
+                Positioned(
+                  left: _selectionOverlay.endHandleLocalOffset.dx,
+                  top: _selectionOverlay.endHandleLocalOffset.dy,
+                  child: CompositedTransformTarget(
+                    link: _endHandleLink,
+                    child: const SizedBox.shrink(),
+                  ),
+                ),
+                Positioned(
+                  left: _selectionOverlay.toolbarLocalOffset.dx,
+                  top: _selectionOverlay.toolbarLocalOffset.dy,
+                  child: CompositedTransformTarget(
+                    link: _toolbarLink,
+                    child: const SizedBox.shrink(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (completion != null && !_controller.isComposing)
+            KbCompletionBar(
+              session: completion,
+              onSelect: _controller.acceptCompletion,
+              onDismiss: _controller.dismissCompletion,
+            )
+          else if (linkPrompt != null)
+            KbLinkActionBar(
+              prompt: linkPrompt,
+              onJump: () => _controller.navigateToLink(linkPrompt.link.target),
+              onEdit: () {
+                _controller.editPromptedLink();
+                _activateEditorFocus();
+              },
+              onDismiss: _controller.dismissLinkPrompt,
+            ),
+          if (showKeyboardAccessory)
+            _KbKeyboardAccessoryBar(
+              canUndo: _controller.canUndo,
+              canRedo: _controller.canRedo,
+              canInsertImage: kbState.isOnline,
+              onUndo: _controller.undo,
+              onRedo: _controller.redo,
+              onInsertWikilink: () => _controller.replaceSelection('[['),
+              onInsertImage: () => unawaited(_uploadAndInsertImage(tab)),
+              onDone: _focusNode.unfocus,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MoreMenuRow extends StatelessWidget {
+  const _MoreMenuRow({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.trailing,
+    this.iconColor,
+    this.labelColor,
+    this.enabled = true,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final Widget? trailing;
+  final Color? iconColor;
+  final Color? labelColor;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = PigcodeColors.of(context);
+    final fg = enabled
+        ? (labelColor ?? colors.textPrimary)
+        : colors.textMuted;
+    final ic = enabled
+        ? (iconColor ?? colors.textSecondary)
+        : colors.textMuted;
+    return InkWell(
+      onTap: enabled ? onTap : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
+        child: Row(
+          children: <Widget>[
+            Icon(icon, size: 19, color: ic),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(fontSize: 14.5, color: fg),
+              ),
+            ),
+            ?trailing,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Slim `40pt` monochrome accessory bar anchored directly above the software
+/// keyboard while editing (completely invisible while reading or unfocused).
+class _KbKeyboardAccessoryBar extends StatelessWidget {
+  const _KbKeyboardAccessoryBar({
+    required this.canUndo,
+    required this.canRedo,
+    required this.canInsertImage,
+    required this.onUndo,
+    required this.onRedo,
+    required this.onInsertWikilink,
+    required this.onInsertImage,
+    required this.onDone,
+  });
+
+  final bool canUndo;
+  final bool canRedo;
+  final bool canInsertImage;
+  final VoidCallback onUndo;
+  final VoidCallback onRedo;
+  final VoidCallback onInsertWikilink;
+  final VoidCallback onInsertImage;
+  final VoidCallback onDone;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = PigcodeColors.of(context);
+    return SafeArea(
+      top: false,
+      child: Container(
+        key: const ValueKey<String>('kb-keyboard-accessory-bar'),
+        height: 40,
+        decoration: BoxDecoration(
+          color: colors.canvas,
+          border: Border(top: BorderSide(color: colors.hairline, width: 0.5)),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(
+          children: <Widget>[
+            IconButton(
+              key: const ValueKey<String>('kb-kbbar-undo'),
+              tooltip: '撤销',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              padding: EdgeInsets.zero,
+              onPressed: canUndo ? onUndo : null,
+              icon: Icon(
+                Icons.undo_rounded,
+                size: 19,
+                color: canUndo ? colors.textPrimary : colors.textMuted,
+              ),
+            ),
+            IconButton(
+              key: const ValueKey<String>('kb-kbbar-redo'),
+              tooltip: '重做',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              padding: EdgeInsets.zero,
+              onPressed: canRedo ? onRedo : null,
+              icon: Icon(
+                Icons.redo_rounded,
+                size: 19,
+                color: canRedo ? colors.textPrimary : colors.textMuted,
+              ),
+            ),
+            const SizedBox(width: 4),
+            TextButton(
+              key: const ValueKey<String>('kb-kbbar-wikilink'),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                minimumSize: const Size(0, 32),
+              ),
+              onPressed: onInsertWikilink,
+              child: Text(
+                '[[ 双链',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: colors.textPrimary,
+                ),
+              ),
+            ),
+            IconButton(
+              key: const ValueKey<String>('kb-kbbar-insert-image'),
+              tooltip: '插入图片',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              padding: EdgeInsets.zero,
+              onPressed: canInsertImage ? onInsertImage : null,
+              icon: Icon(
+                Icons.image_outlined,
+                size: 19,
+                color: canInsertImage ? colors.textPrimary : colors.textMuted,
+              ),
+            ),
+            const Spacer(),
+            TextButton(
+              key: const ValueKey<String>('kb-kbbar-done'),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                minimumSize: const Size(0, 32),
+              ),
+              onPressed: onDone,
+              child: Text(
+                '完成',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: colors.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Chunked asset image preview backed by 32 KiB `kb.asset.readChunk` + SHA-256 LRU cache.
+class _KbChunkedAssetImage extends ConsumerStatefulWidget {
+  const _KbChunkedAssetImage({required this.kbId, required this.relPath});
+
+  final KbId kbId;
+  final String relPath;
+
+  @override
+  ConsumerState<_KbChunkedAssetImage> createState() =>
+      _KbChunkedAssetImageState();
+}
+
+class _KbChunkedAssetImageState extends ConsumerState<_KbChunkedAssetImage> {
+  Uint8List? _bytes;
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _KbChunkedAssetImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.kbId != widget.kbId || oldWidget.relPath != widget.relPath) {
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    final notifier = ref.read(kbProvider.notifier);
+    final warm = notifier.assetCache.peekMemoryByPath(
+      widget.kbId,
+      widget.relPath,
+    );
+    if (warm != null) {
+      if (mounted) {
+        setState(() {
+          _bytes = warm;
+          _loading = false;
+          _error = null;
+        });
+      }
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final loaded = await notifier.fetchAssetBytes(
+        kbId: widget.kbId,
+        relPath: widget.relPath,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _bytes = loaded?.bytes;
+        _loading = false;
+        _error = loaded == null ? '资源未缓存或不可用' : null;
+      });
+    } catch (err) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loading = false;
+        _error = err.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = PigcodeColors.of(context);
+    if (_bytes != null) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Image.memory(
+          _bytes!,
+          key: ValueKey<String>('kb-chunked-image-${widget.relPath}'),
+          fit: BoxFit.contain,
+          width: double.infinity,
+          height: 180,
+          errorBuilder: (_, _, _) =>
+              _placeholder(colors, '图片解码失败 · ${widget.relPath}'),
+        ),
+      );
+    }
+    if (_loading) {
+      return Container(
+        height: 112,
+        decoration: BoxDecoration(
+          color: colors.codeInset,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: colors.hairline, width: 0.5),
+        ),
+        alignment: Alignment.center,
+        child: const SizedBox(
+          width: 20,
+          height: 20,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
+    }
+    return _placeholder(colors, _error ?? widget.relPath);
+  }
+
+  Widget _placeholder(PigcodeColors colors, String message) {
+    return Container(
+      height: 112,
+      decoration: BoxDecoration(
+        color: colors.codeInset,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: colors.hairline, width: 0.5),
+      ),
+      padding: const EdgeInsets.all(12),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: <Widget>[
+          Icon(Icons.image_outlined, size: 24, color: colors.textMuted),
+          const SizedBox(height: 6),
+          Text(
+            message,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 11.5, color: colors.textSecondary),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _KbTableCellEditorSheet extends StatefulWidget {
+  const _KbTableCellEditorSheet({
+    required this.row,
+    required this.col,
+    required this.initialValue,
+  });
+
+  final int row;
+  final int col;
+  final String initialValue;
+
+  @override
+  State<_KbTableCellEditorSheet> createState() =>
+      _KbTableCellEditorSheetState();
+}
+
+class _KbTableCellEditorSheetState extends State<_KbTableCellEditorSheet> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialValue);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        16,
+        14,
+        16,
+        MediaQuery.viewInsetsOf(context).bottom + 16,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            '编辑单元格（第 ${widget.row + 1} 行，第 ${widget.col + 1} 列）',
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const ValueKey<String>('kb-table-cell-input'),
+            controller: _ctrl,
+            autofocus: true,
+            onSubmitted: (v) => Navigator.of(context).pop(v),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('取消'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const ValueKey<String>('kb-table-cell-save'),
+                onPressed: () => Navigator.of(context).pop(_ctrl.text),
+                child: const Text('保存'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}

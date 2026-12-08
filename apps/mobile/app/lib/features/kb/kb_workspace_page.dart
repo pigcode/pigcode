@@ -1,0 +1,594 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../app/theme.dart';
+import '../../state/kb.dart';
+import 'kb_browser_pane.dart';
+import 'kb_editor_view.dart';
+import 'kb_sheets.dart';
+
+/// Top-level quiet Mobile Knowledge Base browser workspace.
+///
+/// Compact phone layout uses a single `44pt` top bar (KB switcher on the left;
+/// `🔍` inline search and `+` quick-add sheet on the right) above a single
+/// borderless hairline tab bar (`文件` / `书签` / `标签` / `回收站`). Opening a
+/// note pushes [KbNoteEditorPage] full-screen, hiding both this header and the
+/// app bottom navigation bar.
+class KbWorkspacePage extends ConsumerStatefulWidget {
+  const KbWorkspacePage({super.key, this.onNavigateToHosts});
+
+  final VoidCallback? onNavigateToHosts;
+
+  @override
+  ConsumerState<KbWorkspacePage> createState() => _KbWorkspacePageState();
+}
+
+class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
+  bool _searchActive = false;
+  bool _editorRouteOpen = false;
+
+  Future<void> _openEditorRouteIfCompact({
+    bool autofocusInlineTitle = false,
+  }) async {
+    if (!mounted) {
+      return;
+    }
+    final width = MediaQuery.sizeOf(context).width;
+    if (width >= 760 || _editorRouteOpen) {
+      return;
+    }
+    _editorRouteOpen = true;
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => KbNoteEditorPage(
+            autofocusInlineTitle: autofocusInlineTitle,
+            onNavigateToHosts: widget.onNavigateToHosts,
+          ),
+        ),
+      );
+    } finally {
+      _editorRouteOpen = false;
+    }
+  }
+
+  Future<void> _showKbSwitcherSheet(KbState kbState) async {
+    final colors = PigcodeColors.of(context);
+    final activeKbId = kbState.activeKbId;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.65,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
+                child: Row(
+                  children: <Widget>[
+                    Text(
+                      '切换知识库',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: colors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    PigcodeStatusDot(
+                      color: kbState.isOnline
+                          ? colors.success
+                          : colors.textMuted,
+                      hollow: !kbState.isOnline,
+                      size: 6,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      kbState.isOnline ? '已连接主机' : '离线缓存',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.textSecondary,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      onPressed: () => Navigator.of(sheetCtx).pop(),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 20,
+                        color: colors.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const PigcodeHairline(),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: kbState.kbs.length,
+                  separatorBuilder: (_, _) => const PigcodeHairline(indent: 20),
+                  itemBuilder: (_, index) {
+                    final kb = kbState.kbs[index];
+                    final isCurrent = kb.id == activeKbId;
+                    return ListTile(
+                      key: ValueKey<String>('kb-switch-item-${kb.id}'),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 4,
+                      ),
+                      title: Row(
+                        children: <Widget>[
+                          Flexible(
+                            child: Text(
+                              kb.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: isCurrent
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: colors.textPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            key: isCurrent
+                                ? const ValueKey<String>('kb-policy-badge')
+                                : ValueKey<String>('kb-policy-badge-${kb.id}'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colors.field,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: colors.hairline,
+                                width: 0.5,
+                              ),
+                            ),
+                            child: Text(
+                              kbAgentPolicyLabel(kb.defaultAgentPolicy),
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: colors.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      subtitle: Text(
+                        '${kb.noteCount} 篇笔记',
+                        style: TextStyle(fontSize: 12, color: colors.textMuted),
+                      ),
+                      trailing: isCurrent
+                          ? Icon(
+                              Icons.check_rounded,
+                              size: 18,
+                              color: colors.textPrimary,
+                            )
+                          : null,
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        setState(() => _searchActive = false);
+                        unawaited(ref.read(kbProvider.notifier).selectKb(kb.id));
+                      },
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQuickAddSheet(KbState kbState) async {
+    final notifier = ref.read(kbProvider.notifier);
+    final colors = PigcodeColors.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetCtx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            _QuickSheetRow(
+              key: const ValueKey<String>('kb-quick-new-note-button'),
+              icon: Icons.edit_note_outlined,
+              label: '新建笔记',
+              enabled: kbState.isOnline && kbState.activeKbId != null,
+              onTap: () async {
+                Navigator.of(sheetCtx).pop();
+                final tab = await notifier.createBlankNote();
+                if (tab != null && mounted) {
+                  await _openEditorRouteIfCompact(autofocusInlineTitle: true);
+                }
+              },
+            ),
+            const PigcodeHairline(indent: 52),
+            _QuickSheetRow(
+              key: const ValueKey<String>('kb-quick-daily-button'),
+              icon: Icons.today_outlined,
+              label: '今日日记',
+              enabled: kbState.isOnline && kbState.activeKbId != null,
+              onTap: () async {
+                Navigator.of(sheetCtx).pop();
+                final tab = await notifier.openDailyNote();
+                if (tab != null && mounted) {
+                  await _openEditorRouteIfCompact();
+                }
+              },
+            ),
+            const PigcodeHairline(indent: 52),
+            _QuickSheetRow(
+              key: const ValueKey<String>('kb-quick-new-folder-button'),
+              icon: Icons.create_new_folder_outlined,
+              label: '新建目录',
+              enabled: kbState.isOnline && kbState.activeKbId != null,
+              onTap: () async {
+                Navigator.of(sheetCtx).pop();
+                final tab = await showKbCreateFolderDialog(context, ref);
+                if (tab != null && mounted) {
+                  await _openEditorRouteIfCompact(autofocusInlineTitle: true);
+                }
+              },
+            ),
+            const PigcodeHairline(indent: 52),
+            _QuickSheetRow(
+              key: const ValueKey<String>('kb-refresh-button'),
+              icon: Icons.refresh_rounded,
+              label: '刷新知识库',
+              iconColor: colors.textSecondary,
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                unawaited(notifier.refreshKbs());
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = PigcodeColors.of(context);
+    final kbState = ref.watch(kbProvider);
+    final notifier = ref.read(kbProvider.notifier);
+
+    ref.listen<KbState>(kbProvider, (prev, next) {
+      if (!_editorRouteOpen &&
+          next.statusMessage != null &&
+          next.statusMessage != prev?.statusMessage) {
+        final msg = next.statusMessage!;
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(msg),
+              behavior: SnackBarBehavior.floating,
+              duration: const Duration(seconds: 2),
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            ),
+          );
+        Future<void>.microtask(notifier.clearStatusMessage);
+      }
+    });
+
+    final activeKb = kbState.activeKb;
+
+    return Scaffold(
+      backgroundColor: colors.canvas,
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          // Single quiet 44pt header row: KB switcher left; search + add right.
+          SafeArea(
+            bottom: false,
+            child: Container(
+              height: 44,
+              decoration: BoxDecoration(
+                color: colors.canvas,
+                border: Border(
+                  bottom: BorderSide(color: colors.hairline, width: 0.5),
+                ),
+              ),
+              padding: const EdgeInsets.fromLTRB(16, 0, 6, 0),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: kbState.kbs.isEmpty || activeKb == null
+                        ? Text(
+                            '知识库',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: colors.textPrimary,
+                            ),
+                          )
+                        : GestureDetector(
+                            key: const ValueKey<String>('kb-switcher-button'),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () =>
+                                unawaited(_showKbSwitcherSheet(kbState)),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Flexible(
+                                  child: Text(
+                                    activeKb.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600,
+                                      color: colors.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Icon(
+                                  Icons.keyboard_arrow_down_rounded,
+                                  size: 18,
+                                  color: colors.textMuted,
+                                ),
+                              ],
+                            ),
+                          ),
+                  ),
+                  if (kbState.kbs.isNotEmpty) ...<Widget>[
+                    IconButton(
+                      key: const ValueKey<String>('kb-browser-search-button'),
+                      tooltip: '搜索笔记',
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 38,
+                        minHeight: 38,
+                      ),
+                      padding: EdgeInsets.zero,
+                      onPressed: () {
+                        final next = !_searchActive;
+                        setState(() => _searchActive = next);
+                        if (next && kbState.searchHits.isEmpty) {
+                          unawaited(notifier.searchNotes());
+                        }
+                      },
+                      icon: Icon(
+                        _searchActive
+                            ? Icons.search_off_rounded
+                            : Icons.search_rounded,
+                        size: 20,
+                        color: colors.textPrimary,
+                      ),
+                    ),
+                    IconButton(
+                      key: const ValueKey<String>('kb-browser-add-button'),
+                      tooltip: '新建或刷新',
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 38,
+                        minHeight: 38,
+                      ),
+                      padding: EdgeInsets.zero,
+                      onPressed: () => unawaited(_showQuickAddSheet(kbState)),
+                      icon: Icon(
+                        Icons.add_rounded,
+                        size: 22,
+                        color: colors.textPrimary,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          // Single deduplicated 28pt offline/sync bar (invisible when online & synced).
+          KbSyncStatusStrip(
+            kbState: kbState,
+            onNavigateToHosts: widget.onNavigateToHosts,
+            onRetrySync: () => unawaited(notifier.flushPendingDrafts()),
+          ),
+          // Conflict-copy banners (only shown when an offline draft hit conflict).
+          KbConflictCopyBanners(
+            notices: kbState.conflictCopyNotices,
+            onOpenCopy: (notice) async {
+              final tab = await notifier.openNote(
+                notice.conflictCopyRelPath,
+                kbId: notice.kbId,
+              );
+              if (tab != null && mounted) {
+                await _openEditorRouteIfCompact();
+              }
+            },
+            onDismiss: notifier.dismissConflictCopyNotice,
+          ),
+          if (kbState.errorMessage != null)
+            Container(
+              key: const ValueKey<String>('kb-error-banner'),
+              color: colors.dangerTint,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              child: Text(
+                kbState.errorMessage!,
+                style: TextStyle(fontSize: 12, color: colors.danger),
+              ),
+            ),
+          Expanded(
+            child: kbState.isLoadingKbs && kbState.kbs.isEmpty
+                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                : kbState.kbs.isEmpty
+                ? _EmptyKbView(
+                    isOnline: kbState.isOnline,
+                    onRefresh: () => unawaited(notifier.refreshKbs()),
+                    onNavigateToHosts: widget.onNavigateToHosts,
+                  )
+                : LayoutBuilder(
+                    builder: (context, constraints) {
+                      final isWide = constraints.maxWidth >= 760;
+                      if (isWide) {
+                        return Row(
+                          children: <Widget>[
+                            SizedBox(
+                              width: 296,
+                              child: KbBrowserPane(
+                                searchActive: _searchActive,
+                                onSearchActiveChanged: (v) =>
+                                    setState(() => _searchActive = v),
+                                onNoteOpened: (_, {autofocusInlineTitle = false}) {},
+                              ),
+                            ),
+                            Container(width: 0.5, color: colors.hairline),
+                            Expanded(
+                              child: KbEditorView(
+                                onNavigateToHosts: widget.onNavigateToHosts,
+                              ),
+                            ),
+                          ],
+                        );
+                      }
+                      return KbBrowserPane(
+                        searchActive: _searchActive,
+                        onSearchActiveChanged: (v) =>
+                            setState(() => _searchActive = v),
+                        onNoteOpened: (_, {autofocusInlineTitle = false}) =>
+                            unawaited(
+                              _openEditorRouteIfCompact(
+                                autofocusInlineTitle: autofocusInlineTitle,
+                              ),
+                            ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuickSheetRow extends StatelessWidget {
+  const _QuickSheetRow({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.enabled = true,
+    this.iconColor,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool enabled;
+  final Color? iconColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = PigcodeColors.of(context);
+    return InkWell(
+      onTap: enabled ? onTap : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+        child: Row(
+          children: <Widget>[
+            Icon(
+              icon,
+              size: 20,
+              color: enabled
+                  ? (iconColor ?? colors.textSecondary)
+                  : colors.textMuted,
+            ),
+            const SizedBox(width: 14),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 15,
+                color: enabled ? colors.textPrimary : colors.textMuted,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyKbView extends StatelessWidget {
+  const _EmptyKbView({
+    required this.isOnline,
+    required this.onRefresh,
+    this.onNavigateToHosts,
+  });
+
+  final bool isOnline;
+  final VoidCallback onRefresh;
+  final VoidCallback? onNavigateToHosts;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = PigcodeColors.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.library_books_outlined,
+              size: 36,
+              color: colors.textMuted,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              isOnline ? '当前主机尚未注册知识库' : '尚未连接到主机',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: colors.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              isOnline
+                  ? '请在桌面端创建或注册本地目录为知识库，手机端即可实时同步阅读与编辑。'
+                  : '请先在「主机」页面配对并连接主机，已打开过的笔记将自动缓存以便离线阅读。',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.5,
+                color: colors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 16),
+            if (!isOnline && onNavigateToHosts != null)
+              FilledButton(
+                onPressed: onNavigateToHosts,
+                child: const Text('前往配对主机'),
+              )
+            else
+              OutlinedButton(
+                onPressed: onRefresh,
+                child: const Text('重新加载'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}

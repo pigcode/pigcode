@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import '../features/bots/bots_page.dart';
+import '../features/kb/kb_workspace_page.dart';
 import '../features/kb_poc/kb_poc_page.dart';
 import '../features/pairing/host_list_page.dart';
 import '../features/sidebar/sidebar_page.dart';
@@ -15,12 +16,20 @@ import '../state/providers.dart';
 import 'empty_state.dart';
 import 'theme.dart';
 
-/// Top-level three-tab shell coordinating Threads, Bots, and paired Hosts.
+/// Top-level shell coordinating threads, assistants, paired hosts and the knowledge base.
 class AppShell extends ConsumerStatefulWidget {
   const AppShell({
     super.key,
     this.autoBootstrap = true,
     this.initialTab = threadsTab,
+    this.enableKb = const bool.fromEnvironment(
+      'PIGCODE_ENABLE_KB',
+      defaultValue: false,
+    ),
+    this.launchKbDirectly = const bool.fromEnvironment(
+      'PIGCODE_KB_INITIAL',
+      defaultValue: false,
+    ),
     this.showKbPocDevEntry = const bool.fromEnvironment(
       'PIGCODE_KB_POC_DEV',
       defaultValue: false,
@@ -30,6 +39,7 @@ class AppShell extends ConsumerStatefulWidget {
   static const int threadsTab = 0;
   static const int botsTab = 1;
   static const int hostsTab = 2;
+  static const int kbTab = 3;
 
   static const String kbPocRouteName = '/dev/kb-poc';
 
@@ -47,6 +57,8 @@ class AppShell extends ConsumerStatefulWidget {
 
   final bool autoBootstrap;
   final int initialTab;
+  final bool enableKb;
+  final bool launchKbDirectly;
   final bool showKbPocDevEntry;
 
   @override
@@ -58,10 +70,12 @@ class _AppShellState extends ConsumerState<AppShell> {
   Future<void>? _bootstrapFuture;
   int _deepLinkSeq = 0;
 
+  bool get _kbTabEnabled => widget.enableKb || widget.launchKbDirectly;
+
   @override
   void initState() {
     super.initState();
-    _selectedIndex = widget.initialTab;
+    _selectedIndex = widget.launchKbDirectly ? AppShell.kbTab : widget.initialTab;
     if (widget.autoBootstrap) {
       _bootstrapFuture = Future<void>.microtask(_runBootstrap);
     }
@@ -543,7 +557,14 @@ class _AppShellState extends ConsumerState<AppShell> {
             isBotThread: bots.isBotThread,
           ),
           BotsPage(onNavigateToHosts: () => _switchTab(AppShell.hostsTab)),
-          HostListPage(onHostActivated: () => _switchTab(AppShell.threadsTab)),
+          HostListPage(
+            onHostActivated: () =>
+                _switchTab(widget.launchKbDirectly ? AppShell.kbTab : AppShell.threadsTab),
+          ),
+          if (_kbTabEnabled)
+            KbWorkspacePage(
+              onNavigateToHosts: () => _switchTab(AppShell.hostsTab),
+            ),
         ],
       ),
       bottomNavigationBar: _HairlineBottomBar(
@@ -553,6 +574,7 @@ class _AppShellState extends ConsumerState<AppShell> {
         threadBadgeIsWarning: hasThreadPendingApprovals,
         botsBadgeCount: botsBadgeCount,
         showHostAlertDot: hasRevokedHost,
+        showKbTab: _kbTabEnabled,
         onOpenKbPocDev: kDebugMode
             ? () => unawaited(
                 Navigator.of(context).push<void>(AppShell.buildKbPocRoute()),
@@ -572,6 +594,7 @@ class _HairlineBottomBar extends StatelessWidget {
     required this.threadBadgeIsWarning,
     required this.botsBadgeCount,
     required this.showHostAlertDot,
+    this.showKbTab = false,
     this.onOpenKbPocDev,
     this.showKbPocDevButton = false,
   });
@@ -582,6 +605,7 @@ class _HairlineBottomBar extends StatelessWidget {
   final bool threadBadgeIsWarning;
   final int botsBadgeCount;
   final bool showHostAlertDot;
+  final bool showKbTab;
   final VoidCallback? onOpenKbPocDev;
   final bool showKbPocDevButton;
 
@@ -632,6 +656,17 @@ class _HairlineBottomBar extends StatelessWidget {
                   onTap: () => onSelect(AppShell.botsTab),
                 ),
               ),
+              if (showKbTab)
+                Expanded(
+                  child: _BottomBarDestination(
+                    key: const ValueKey<String>('nav-kb-tab'),
+                    label: '知识库',
+                    icon: Icons.library_books_outlined,
+                    selectedIcon: Icons.library_books_rounded,
+                    selected: selectedIndex == AppShell.kbTab,
+                    onTap: () => onSelect(AppShell.kbTab),
+                  ),
+                ),
               Expanded(
                 child: _BottomBarDestination(
                   key: const ValueKey<String>('nav-hosts-tab'),

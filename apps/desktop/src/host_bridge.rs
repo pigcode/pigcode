@@ -19,6 +19,26 @@ use pigcode_host::crypto::MasterKey;
 use pigcode_host::rpc::RoleRpcDispatcher;
 use pigcode_host::settings::SettingsStore;
 use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+use pigcode_protocol::kb::{
+    KB_ASSET_MAX_CHUNK_BYTES, KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetSummary,
+    KbBacklinkItem, KbBookmarkItem, KbBookmarksListParams, KbBookmarksListResult,
+    KbBookmarksSetParams, KbBookmarksSetResult, KbConfigureParams, KbConfigureResult,
+    KbConflictDetail, KbCreateParams, KbCreateResult, KbDailyOpenParams, KbDailyOpenResult,
+    KbHistoryDiffParams, KbHistoryDiffResult,
+    KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult,
+    KbId, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksOutlinksParams,
+    KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams, KbMountProjectResult,
+    KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail,
+    KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
+    KbNoteRestoreParams, KbNoteRestoreResult, KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult,
+    KbOutlinkItem, KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult,
+    KbSearchHit, KbSearchParams, KbSearchResult, KbSnapshotId, KbSnapshotSummary,
+    KbSubscribeParams, KbSubscribeResult, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
+    KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashItem, KbTrashListParams,
+    KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeParams,
+    KbTreeResult, KbTypeListParams, KbTypeListResult, KbUnmountProjectParams,
+    KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
+};
 use pigcode_protocol::methods::{
     AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
@@ -52,7 +72,7 @@ use pigcode_protocol::methods::{
 };
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
 use pigcode_protocol::relay::RelayApnsEnvironment;
-use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
+use pigcode_protocol::rpc::{ErrorCode, RpcMessage, RpcRequest};
 use pigcode_protocol::{
     AcpProbeResult, AgentAuthPhase, AgentAuthStatusResult, AgentDefaultsConfig,
     AgentFallbackNotice, AgentInstanceOption, ApprovalDecision, AttachmentId,
@@ -148,6 +168,24 @@ pub struct DesktopUiPrefs {
     pub bot_pinned_messages: HashMap<String, Vec<crate::bots_types::BotPinnedMessage>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bot_welcome_dismissed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_enabled: Option<bool>,
+}
+
+/// Purpose tag for native folder picker invoked from Knowledge Base management UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KbFolderPickPurpose {
+    RegisterExisting,
+    CreateLocation,
+}
+
+/// Purpose tag distinguishing callers of `kb.search` so results route to the right UI panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KbSearchPurpose {
+    QuickSwitcher { generation: u64 },
+    WikilinkCompletion { pane_index: usize, generation: u64 },
+    KbIndexHydrate { kb_id: KbId },
+    TagFilter { kb_id: KbId, tag: String },
 }
 
 /// Host M3 capability status surfaced from `host.status` (APNs offline push + remote terminal).
@@ -843,6 +881,151 @@ pub enum BridgeCommand {
         idle_secs: u64,
         window_focused: bool,
     },
+    // --- Knowledge Base (Slice 3) commands ---
+    KbList {
+        host_id: HostId,
+    },
+    KbPickFolder {
+        purpose: KbFolderPickPurpose,
+    },
+    KbCreate {
+        host_id: HostId,
+        params: KbCreateParams,
+    },
+    KbRegister {
+        host_id: HostId,
+        params: KbRegisterParams,
+    },
+    KbUnregister {
+        host_id: HostId,
+        params: KbUnregisterParams,
+    },
+    KbConfigure {
+        host_id: HostId,
+        params: KbConfigureParams,
+    },
+    KbMountProject {
+        host_id: HostId,
+        params: KbMountProjectParams,
+    },
+    KbUnmountProject {
+        host_id: HostId,
+        params: KbUnmountProjectParams,
+    },
+    KbReindex {
+        host_id: HostId,
+        params: KbReindexParams,
+    },
+    KbSubscribe {
+        host_id: HostId,
+        kb_id: KbId,
+    },
+    KbTree {
+        host_id: HostId,
+        params: KbTreeParams,
+    },
+    KbNoteRead {
+        host_id: HostId,
+        kb_id: KbId,
+        rel_path: Option<String>,
+        note_key: Option<String>,
+        target_pane: usize,
+        open_in_new_tab: bool,
+        focus_anchor: Option<String>,
+        is_hot_reload: bool,
+        is_embed_preview: bool,
+    },
+    KbNoteCreate {
+        host_id: HostId,
+        params: KbNoteCreateParams,
+        target_pane: usize,
+    },
+    KbNoteUpdate {
+        host_id: HostId,
+        tab_id: String,
+        params: KbNoteUpdateParams,
+        local_raw: String,
+        local_body: String,
+        request_seq: u64,
+    },
+    KbNoteRename {
+        host_id: HostId,
+        params: KbNoteRenameParams,
+    },
+    KbNoteDelete {
+        host_id: HostId,
+        params: KbNoteDeleteParams,
+    },
+    KbNoteRestore {
+        host_id: HostId,
+        params: KbNoteRestoreParams,
+    },
+    KbTrashList {
+        host_id: HostId,
+        kb_id: KbId,
+    },
+    KbTrashPurge {
+        host_id: HostId,
+        params: KbTrashPurgeParams,
+    },
+    KbHistoryList {
+        host_id: HostId,
+        kb_id: KbId,
+        note_key: Option<String>,
+        rel_path: Option<String>,
+    },
+    KbHistoryDiff {
+        host_id: HostId,
+        kb_id: KbId,
+        snapshot_id: KbSnapshotId,
+    },
+    KbHistoryRestore {
+        host_id: HostId,
+        params: KbHistoryRestoreParams,
+    },
+    KbSearch {
+        host_id: HostId,
+        params: KbSearchParams,
+        purpose: KbSearchPurpose,
+    },
+    KbLinksRefresh {
+        host_id: HostId,
+        kb_id: KbId,
+        note_key: Option<String>,
+        rel_path: Option<String>,
+    },
+    KbTypeList {
+        host_id: HostId,
+        kb_id: KbId,
+    },
+    KbTemplateList {
+        host_id: HostId,
+        kb_id: KbId,
+    },
+    KbTemplateApply {
+        host_id: HostId,
+        params: KbTemplateApplyParams,
+        target_pane: usize,
+    },
+    KbDailyOpen {
+        host_id: HostId,
+        params: KbDailyOpenParams,
+        target_pane: usize,
+    },
+    KbBookmarksList {
+        host_id: HostId,
+        kb_id: KbId,
+    },
+    KbBookmarksSet {
+        host_id: HostId,
+        params: KbBookmarksSetParams,
+    },
+    KbAssetLoad {
+        host_id: HostId,
+        kb_id: KbId,
+        rel_path: String,
+        cached_sha256: Option<String>,
+    },
     Shutdown,
 }
 
@@ -1459,6 +1642,137 @@ pub enum BridgeEvent {
         channel_id: BotChannelId,
         message_id: BotChannelMessageId,
         result: Result<BotChannelRetryResult, String>,
+    },
+    // --- Knowledge Base (Slice 3) events ---
+    KbListLoaded {
+        host_id: HostId,
+        kbs: Vec<KbSummary>,
+    },
+    KbFolderPicked {
+        purpose: KbFolderPickPurpose,
+        path: String,
+    },
+    KbMutated {
+        host_id: HostId,
+        kb: KbSummary,
+        toast: String,
+        select_kb: bool,
+    },
+    KbUnregistered {
+        host_id: HostId,
+        kb_id: KbId,
+        deleted_files: bool,
+    },
+    KbReindexed {
+        result: KbReindexResult,
+    },
+    KbTreeLoaded {
+        kb_id: KbId,
+        root: Vec<KbTreeNode>,
+        total_notes: u64,
+    },
+    KbNoteLoaded {
+        host_id: HostId,
+        kb_id: KbId,
+        note: Box<KbNoteDetail>,
+        target_pane: usize,
+        open_in_new_tab: bool,
+        focus_anchor: Option<String>,
+        is_hot_reload: bool,
+        is_embed_preview: bool,
+    },
+    KbNoteCreated {
+        host_id: HostId,
+        kb_id: KbId,
+        note: Box<KbNoteDetail>,
+        target_pane: usize,
+        toast: Option<String>,
+    },
+    KbNoteUpdated {
+        kb_id: KbId,
+        tab_id: String,
+        note: Box<KbNoteDetail>,
+        request_seq: u64,
+    },
+    KbNoteConflict {
+        tab_id: String,
+        conflict: Box<KbConflictDetail>,
+        local_raw: String,
+        local_body: String,
+        request_seq: u64,
+    },
+    KbNoteSaveFailed {
+        tab_id: String,
+        request_seq: u64,
+        error: String,
+    },
+    KbNoteRenamed {
+        host_id: HostId,
+        kb_id: KbId,
+        from_rel_path: String,
+        result: Box<KbNoteRenameResult>,
+    },
+    KbNoteDeleted {
+        kb_id: KbId,
+        rel_path: String,
+        trash_item: KbTrashItem,
+    },
+    KbNoteRestored {
+        host_id: HostId,
+        kb_id: KbId,
+        result: Box<KbNoteRestoreResult>,
+    },
+    KbTrashLoaded {
+        kb_id: KbId,
+        items: Vec<KbTrashItem>,
+    },
+    KbTrashPurged {
+        kb_id: KbId,
+        purged_count: u64,
+    },
+    KbHistoryLoaded {
+        snapshots: Vec<KbSnapshotSummary>,
+    },
+    KbHistoryDiffLoaded {
+        diff: Box<KbHistoryDiffResult>,
+    },
+    KbHistoryRestored {
+        host_id: HostId,
+        kb_id: KbId,
+        result: KbHistoryRestoreResult,
+    },
+    KbSearchLoaded {
+        host_id: HostId,
+        purpose: KbSearchPurpose,
+        hits: Vec<KbSearchHit>,
+    },
+    KbLinksLoaded {
+        note_key: String,
+        backlinks: Vec<KbBacklinkItem>,
+        outlinks: Vec<KbOutlinkItem>,
+    },
+    KbTypesLoaded {
+        kb_id: KbId,
+        types: Vec<KbNoteType>,
+    },
+    KbTemplatesLoaded {
+        kb_id: KbId,
+        templates: Vec<KbTemplateSummary>,
+    },
+    KbBookmarksLoaded {
+        kb_id: KbId,
+        items: Vec<KbBookmarkItem>,
+    },
+    KbAssetLoaded {
+        kb_id: KbId,
+        asset: KbAssetSummary,
+        bytes: Option<Arc<[u8]>>,
+        not_modified: bool,
+    },
+    KbAssetFailed {
+        kb_id: KbId,
+        rel_path: String,
+        error: String,
     },
     Toast(String),
     Error(String),
@@ -4398,6 +4712,801 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         } => {
             terminal::open(ctx, host_id, terminal::Target::Project(request_id, params));
         }
+        BridgeCommand::KbList { host_id } => {
+            match dispatch_typed::<_, KbListResult>(
+                ctx,
+                &host_id,
+                shared::KB_LIST,
+                Some(&KbListParams::default()),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbListLoaded {
+                    host_id,
+                    kbs: res.kbs,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("加载知识库列表失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbPickFolder { purpose } => {
+            let emitter = ctx.emitter.clone();
+            let prompt = match purpose {
+                KbFolderPickPurpose::RegisterExisting => "选择已有本地目录挂载为知识库（零侵入）",
+                KbFolderPickPurpose::CreateLocation => "选择新建知识库的存放目录",
+            };
+            drop(tokio::task::spawn_blocking(move || {
+                if let Some(path) = pick_native_folder_with_prompt(prompt) {
+                    emitter.send(BridgeEvent::KbFolderPicked {
+                        purpose,
+                        path: path.to_string_lossy().into_owned(),
+                    });
+                }
+            }));
+        }
+        BridgeCommand::KbCreate { host_id, params } => {
+            match dispatch_typed::<_, KbCreateResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_CREATE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => {
+                    let name = res.kb.name.clone();
+                    ctx.emitter.send(BridgeEvent::KbMutated {
+                        host_id,
+                        kb: res.kb,
+                        toast: format!("已创建知识库「{name}」"),
+                        select_kb: true,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("创建知识库失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbRegister { host_id, params } => {
+            match dispatch_typed::<_, KbRegisterResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_REGISTER,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => {
+                    let name = res.kb.name.clone();
+                    ctx.emitter.send(BridgeEvent::KbMutated {
+                        host_id,
+                        kb: res.kb,
+                        toast: format!("已零侵入挂载知识库「{name}」"),
+                        select_kb: true,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("挂载目录失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbUnregister { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbUnregisterResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_UNREGISTER,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbUnregistered {
+                    host_id,
+                    kb_id,
+                    deleted_files: res.deleted_files,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("移除知识库失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbConfigure { host_id, params } => {
+            match dispatch_typed::<_, KbConfigureResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_CONFIGURE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbMutated {
+                    host_id,
+                    kb: res.kb,
+                    toast: "已保存知识库配置".into(),
+                    select_kb: false,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("保存知识库配置失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbMountProject { host_id, params } => {
+            match dispatch_typed::<_, KbMountProjectResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_MOUNT_PROJECT,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbMutated {
+                    host_id,
+                    kb: res.kb,
+                    toast: "已更新项目挂载配置".into(),
+                    select_kb: false,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("挂载项目失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbUnmountProject { host_id, params } => {
+            match dispatch_typed::<_, KbUnmountProjectResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_UNMOUNT_PROJECT,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbMutated {
+                    host_id,
+                    kb: res.kb,
+                    toast: "已取消项目挂载".into(),
+                    select_kb: false,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("取消项目挂载失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbReindex { host_id, params } => {
+            match dispatch_typed::<_, KbReindexResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_REINDEX,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(result) => ctx.emitter.send(BridgeEvent::KbReindexed { result }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("重建索引失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbSubscribe { host_id, kb_id } => {
+            let params = KbSubscribeParams { kb_id };
+            drop(
+                dispatch_typed::<_, KbSubscribeResult>(
+                    ctx,
+                    &host_id,
+                    shared::KB_SUBSCRIBE,
+                    Some(&params),
+                )
+                .await,
+            );
+        }
+        BridgeCommand::KbTree { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbTreeResult>(ctx, &host_id, shared::KB_TREE, Some(&params))
+                .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbTreeLoaded {
+                    kb_id,
+                    root: res.root,
+                    total_notes: res.total_notes,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("加载目录树失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbNoteRead {
+            host_id,
+            kb_id,
+            rel_path,
+            note_key,
+            target_pane,
+            open_in_new_tab,
+            focus_anchor,
+            is_hot_reload,
+            is_embed_preview,
+        } => {
+            let params = KbNoteReadParams {
+                kb_id: kb_id.clone(),
+                rel_path,
+                note_key,
+                anchor: None,
+            };
+            match dispatch_typed::<_, KbNoteReadResult>(
+                ctx,
+                &host_id,
+                shared::KB_NOTE_READ,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbNoteLoaded {
+                    host_id,
+                    kb_id,
+                    note: Box::new(res.note),
+                    target_pane,
+                    open_in_new_tab,
+                    focus_anchor,
+                    is_hot_reload,
+                    is_embed_preview,
+                }),
+                Err(err) => {
+                    if !is_hot_reload && !is_embed_preview {
+                        ctx.emitter
+                            .send(BridgeEvent::Error(format!("读取笔记失败: {err}")));
+                    }
+                }
+            }
+        }
+        BridgeCommand::KbNoteCreate {
+            host_id,
+            params,
+            target_pane,
+        } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbNoteCreateResult>(
+                ctx,
+                &host_id,
+                shared::KB_NOTE_CREATE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => {
+                    let title = res.note.summary.title.clone();
+                    ctx.emitter.send(BridgeEvent::KbNoteCreated {
+                        host_id,
+                        kb_id,
+                        note: Box::new(res.note),
+                        target_pane,
+                        toast: Some(format!("已新建笔记「{title}」")),
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("新建笔记失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbNoteUpdate {
+            host_id,
+            tab_id,
+            params,
+            local_raw,
+            local_body,
+            request_seq,
+        } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed_detailed::<_, KbNoteUpdateResult>(
+                ctx,
+                &host_id,
+                shared::KB_NOTE_UPDATE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbNoteUpdated {
+                    kb_id,
+                    tab_id,
+                    note: Box::new(res.note),
+                    request_seq,
+                }),
+                Err(err) => {
+                    if err.code == Some(ErrorCode::Conflict)
+                        && let Some(details) = err.details
+                        && let Ok(conflict) = serde_json::from_value::<KbConflictDetail>(details)
+                    {
+                        ctx.emitter.send(BridgeEvent::KbNoteConflict {
+                            tab_id,
+                            conflict: Box::new(conflict),
+                            local_raw,
+                            local_body,
+                            request_seq,
+                        });
+                    } else {
+                        ctx.emitter.send(BridgeEvent::KbNoteSaveFailed {
+                            tab_id,
+                            request_seq,
+                            error: err.message,
+                        });
+                    }
+                }
+            }
+        }
+        BridgeCommand::KbNoteRename { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            let from_rel_path = params.from_rel_path.clone();
+            match dispatch_typed::<_, KbNoteRenameResult>(
+                ctx,
+                &host_id,
+                shared::KB_NOTE_RENAME,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbNoteRenamed {
+                    host_id,
+                    kb_id,
+                    from_rel_path,
+                    result: Box::new(res),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("重命名笔记失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbNoteDelete { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            let rel_path = params.rel_path.clone();
+            match dispatch_typed::<_, KbNoteDeleteResult>(
+                ctx,
+                &host_id,
+                shared::KB_NOTE_DELETE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbNoteDeleted {
+                    kb_id,
+                    rel_path,
+                    trash_item: res.trash_item,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("删除笔记失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbNoteRestore { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbNoteRestoreResult>(
+                ctx,
+                &host_id,
+                shared::KB_NOTE_RESTORE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbNoteRestored {
+                    host_id,
+                    kb_id,
+                    result: Box::new(res),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("恢复笔记失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbTrashList { host_id, kb_id } => {
+            let params = KbTrashListParams {
+                kb_id: kb_id.clone(),
+            };
+            match dispatch_typed::<_, KbTrashListResult>(
+                ctx,
+                &host_id,
+                shared::KB_TRASH_LIST,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbTrashLoaded {
+                    kb_id,
+                    items: res.items,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("加载回收站失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbTrashPurge { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbTrashPurgeResult>(
+                ctx,
+                &host_id,
+                shared::KB_TRASH_PURGE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbTrashPurged {
+                    kb_id,
+                    purged_count: res.purged_count,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("清空回收站失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbHistoryList {
+            host_id,
+            kb_id,
+            note_key,
+            rel_path,
+        } => {
+            let params = KbHistoryListParams {
+                kb_id: kb_id.clone(),
+                note_key,
+                rel_path: rel_path.clone(),
+                batch_group_id: None,
+                limit: Some(50),
+            };
+            if let Ok(res) = dispatch_typed::<_, KbHistoryListResult>(
+                ctx,
+                &host_id,
+                shared::KB_HISTORY_LIST,
+                Some(&params),
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::KbHistoryLoaded {
+                    snapshots: res.snapshots,
+                });
+            }
+        }
+        BridgeCommand::KbHistoryDiff {
+            host_id,
+            kb_id,
+            snapshot_id,
+        } => {
+            let params = KbHistoryDiffParams {
+                kb_id: kb_id.clone(),
+                snapshot_id,
+                against_snapshot_id: None,
+            };
+            match dispatch_typed::<_, KbHistoryDiffResult>(
+                ctx,
+                &host_id,
+                shared::KB_HISTORY_DIFF,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbHistoryDiffLoaded {
+                    diff: Box::new(res),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("加载历史差异失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbHistoryRestore { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbHistoryRestoreResult>(
+                ctx,
+                &host_id,
+                shared::KB_HISTORY_RESTORE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(result) => ctx.emitter.send(BridgeEvent::KbHistoryRestored {
+                    host_id,
+                    kb_id,
+                    result,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("回滚版本失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbSearch {
+            host_id,
+            params,
+            purpose,
+        } => {
+            if let Ok(res) =
+                dispatch_typed::<_, KbSearchResult>(ctx, &host_id, shared::KB_SEARCH, Some(&params))
+                    .await
+            {
+                ctx.emitter.send(BridgeEvent::KbSearchLoaded {
+                    host_id,
+                    purpose,
+                    hits: res.hits,
+                });
+            }
+        }
+        BridgeCommand::KbLinksRefresh {
+            host_id,
+            kb_id,
+            note_key,
+            rel_path,
+        } => {
+            let back_params = KbLinksBacklinksParams {
+                kb_id: kb_id.clone(),
+                note_key: note_key.clone(),
+                rel_path: rel_path.clone(),
+            };
+            let out_params = KbLinksOutlinksParams {
+                kb_id,
+                note_key: note_key.clone(),
+                rel_path,
+            };
+            let back = dispatch_typed::<_, KbLinksBacklinksResult>(
+                ctx,
+                &host_id,
+                shared::KB_LINKS_BACKLINKS,
+                Some(&back_params),
+            )
+            .await
+            .ok();
+            let out = dispatch_typed::<_, KbLinksOutlinksResult>(
+                ctx,
+                &host_id,
+                shared::KB_LINKS_OUTLINKS,
+                Some(&out_params),
+            )
+            .await
+            .ok();
+            let resolved_key = back
+                .as_ref()
+                .map(|r| r.note_key.clone())
+                .or_else(|| out.as_ref().map(|r| r.note_key.clone()))
+                .or(note_key)
+                .unwrap_or_default();
+            ctx.emitter.send(BridgeEvent::KbLinksLoaded {
+                note_key: resolved_key,
+                backlinks: back.map(|r| r.backlinks).unwrap_or_default(),
+                outlinks: out.map(|r| r.outlinks).unwrap_or_default(),
+            });
+        }
+        BridgeCommand::KbTypeList { host_id, kb_id } => {
+            let params = KbTypeListParams {
+                kb_id: kb_id.clone(),
+            };
+            if let Ok(res) = dispatch_typed::<_, KbTypeListResult>(
+                ctx,
+                &host_id,
+                shared::KB_TYPE_LIST,
+                Some(&params),
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::KbTypesLoaded {
+                    kb_id,
+                    types: res.types,
+                });
+            }
+        }
+        BridgeCommand::KbTemplateList { host_id, kb_id } => {
+            let params = KbTemplateListParams {
+                kb_id: kb_id.clone(),
+            };
+            if let Ok(res) = dispatch_typed::<_, KbTemplateListResult>(
+                ctx,
+                &host_id,
+                shared::KB_TEMPLATE_LIST,
+                Some(&params),
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::KbTemplatesLoaded {
+                    kb_id,
+                    templates: res.templates,
+                });
+            }
+        }
+        BridgeCommand::KbTemplateApply {
+            host_id,
+            params,
+            target_pane,
+        } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbTemplateApplyResult>(
+                ctx,
+                &host_id,
+                shared::KB_TEMPLATE_APPLY,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => {
+                    if let Some(note) = res.note {
+                        let title = note.summary.title.clone();
+                        ctx.emitter.send(BridgeEvent::KbNoteCreated {
+                            host_id,
+                            kb_id,
+                            note: Box::new(note),
+                            target_pane,
+                            toast: Some(format!("已应用模板创建「{title}」")),
+                        });
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("应用模板失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbDailyOpen {
+            host_id,
+            params,
+            target_pane,
+        } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbDailyOpenResult>(
+                ctx,
+                &host_id,
+                shared::KB_DAILY_OPEN,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => {
+                    let msg = if res.created {
+                        Some(format!("已创建今日日记「{}」", res.note.summary.title))
+                    } else {
+                        None
+                    };
+                    ctx.emitter.send(BridgeEvent::KbNoteCreated {
+                        host_id,
+                        kb_id,
+                        note: Box::new(res.note),
+                        target_pane,
+                        toast: msg,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("打开今日日记失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbBookmarksList { host_id, kb_id } => {
+            let params = KbBookmarksListParams {
+                kb_id: kb_id.clone(),
+            };
+            if let Ok(res) = dispatch_typed::<_, KbBookmarksListResult>(
+                ctx,
+                &host_id,
+                shared::KB_BOOKMARKS_LIST,
+                Some(&params),
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::KbBookmarksLoaded {
+                    kb_id,
+                    items: res.items,
+                });
+            }
+        }
+        BridgeCommand::KbBookmarksSet { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbBookmarksSetResult>(
+                ctx,
+                &host_id,
+                shared::KB_BOOKMARKS_SET,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbBookmarksLoaded {
+                    kb_id,
+                    items: res.items,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("更新书签失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbAssetLoad {
+            host_id,
+            kb_id,
+            rel_path,
+            cached_sha256,
+        } => {
+            let target = match resolve_rpc_target(ctx, &host_id) {
+                Ok(t) => t,
+                Err(err) => {
+                    ctx.emitter.send(BridgeEvent::KbAssetFailed {
+                        kb_id,
+                        rel_path,
+                        error: err,
+                    });
+                    return;
+                }
+            };
+            let emitter = ctx.emitter.clone();
+            drop(tokio::spawn(async move {
+                let mut offset = 0u64;
+                let mut assembled: Vec<u8> = Vec::new();
+                let mut meta: Option<KbAssetSummary> = None;
+                let max_bytes = u32::try_from(KB_ASSET_MAX_CHUNK_BYTES).ok();
+                loop {
+                    let params = KbAssetReadChunkParams {
+                        kb_id: kb_id.clone(),
+                        rel_path: rel_path.clone(),
+                        offset,
+                        max_bytes,
+                        if_none_match_sha256: if offset == 0 {
+                            cached_sha256.clone()
+                        } else {
+                            None
+                        },
+                    };
+                    match target
+                        .call_typed::<_, KbAssetReadChunkResult>(
+                            shared::KB_ASSET_READ_CHUNK,
+                            Some(&params),
+                        )
+                        .await
+                    {
+                        Ok(chunk) => {
+                            if chunk.not_modified {
+                                emitter.send(BridgeEvent::KbAssetLoaded {
+                                    kb_id,
+                                    asset: chunk.asset,
+                                    bytes: None,
+                                    not_modified: true,
+                                });
+                                return;
+                            }
+                            if meta.is_none() {
+                                assembled.reserve(
+                                    usize::try_from(chunk.asset.byte_size.min(16 * 1024 * 1024))
+                                        .unwrap_or(0),
+                                );
+                                meta = Some(chunk.asset.clone());
+                            }
+                            match BASE64_STANDARD.decode(&chunk.data_base64) {
+                                Ok(raw) => assembled.extend_from_slice(&raw),
+                                Err(err) => {
+                                    emitter.send(BridgeEvent::KbAssetFailed {
+                                        kb_id,
+                                        rel_path,
+                                        error: format!("资源解码失败: {err}"),
+                                    });
+                                    return;
+                                }
+                            }
+                            if !chunk.has_more {
+                                break;
+                            }
+                            offset = chunk
+                                .next_offset
+                                .unwrap_or_else(|| offset.saturating_add(u64::from(chunk.chunk_bytes)));
+                            if assembled.len() > 24 * 1024 * 1024 {
+                                emitter.send(BridgeEvent::KbAssetFailed {
+                                    kb_id,
+                                    rel_path,
+                                    error: "资源文件超过预览大小上限 (24 MB)".into(),
+                                });
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            emitter.send(BridgeEvent::KbAssetFailed {
+                                kb_id,
+                                rel_path,
+                                error: err,
+                            });
+                            return;
+                        }
+                    }
+                }
+                if let Some(asset) = meta {
+                    emitter.send(BridgeEvent::KbAssetLoaded {
+                        kb_id,
+                        asset,
+                        bytes: Some(Arc::from(assembled.into_boxed_slice())),
+                        not_modified: false,
+                    });
+                }
+            }));
+        }
         BridgeCommand::Shutdown => {}
     }
 }
@@ -4483,14 +5592,24 @@ impl HostRpcCaller for RpcTarget {
     }
 }
 
+struct RpcCallError {
+    code: Option<ErrorCode>,
+    message: String,
+    details: Option<Value>,
+}
+
 impl RpcTarget {
-    pub(crate) async fn call_typed<P: Serialize, R: serde::de::DeserializeOwned>(
+    async fn call_typed_detailed<P: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: Option<&P>,
-    ) -> Result<R, String> {
+    ) -> Result<R, RpcCallError> {
         let params_val = match params {
-            Some(p) => Some(serde_json::to_value(p).map_err(|e| e.to_string())?),
+            Some(p) => Some(serde_json::to_value(p).map_err(|e| RpcCallError {
+                code: None,
+                message: e.to_string(),
+                details: None,
+            })?),
             None => None,
         };
         match self {
@@ -4502,20 +5621,56 @@ impl RpcTarget {
                 );
                 match rpc.dispatch_local(req).await {
                     RpcMessage::Success(ok) => {
-                        serde_json::from_value(ok.result).map_err(|e| e.to_string())
+                        serde_json::from_value(ok.result).map_err(|e| RpcCallError {
+                            code: None,
+                            message: e.to_string(),
+                            details: None,
+                        })
                     }
-                    RpcMessage::Failure(fail) => Err(fail.error.message),
-                    _ => Err("unexpected JSON-RPC reply".into()),
+                    RpcMessage::Failure(fail) => Err(RpcCallError {
+                        code: Some(fail.error.code),
+                        message: fail.error.message,
+                        details: fail.error.details,
+                    }),
+                    _ => Err(RpcCallError {
+                        code: None,
+                        message: "unexpected JSON-RPC reply".into(),
+                        details: None,
+                    }),
                 }
             }
-            Self::Remote(remote) => {
-                let raw = remote
-                    .call_raw(method, params_val)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                serde_json::from_value(raw).map_err(|e| e.to_string())
-            }
+            Self::Remote(remote) => match remote.call_raw(method, params_val).await {
+                Ok(raw) => serde_json::from_value(raw).map_err(|e| RpcCallError {
+                    code: None,
+                    message: e.to_string(),
+                    details: None,
+                }),
+                Err(pigcode_client::RemoteClientError::Rpc {
+                    code,
+                    message,
+                    details,
+                }) => Err(RpcCallError {
+                    code: Some(code),
+                    message,
+                    details,
+                }),
+                Err(err) => Err(RpcCallError {
+                    code: None,
+                    message: err.to_string(),
+                    details: None,
+                }),
+            },
         }
+    }
+
+    pub(crate) async fn call_typed<P: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<&P>,
+    ) -> Result<R, String> {
+        self.call_typed_detailed(method, params)
+            .await
+            .map_err(|e| e.message)
     }
 }
 
@@ -4530,6 +5685,20 @@ pub(crate) fn resolve_rpc_target(
     } else {
         Err("远程主机当前离线（仅只读缓存可用）".into())
     }
+}
+
+async fn dispatch_typed_detailed<P: Serialize, R: serde::de::DeserializeOwned>(
+    ctx: &BridgeContext,
+    host_id: &HostId,
+    method: &str,
+    params: Option<&P>,
+) -> Result<R, RpcCallError> {
+    let target = resolve_rpc_target(ctx, host_id).map_err(|message| RpcCallError {
+        code: None,
+        message,
+        details: None,
+    })?;
+    target.call_typed_detailed(method, params).await
 }
 
 async fn dispatch_typed<P: Serialize, R: serde::de::DeserializeOwned>(

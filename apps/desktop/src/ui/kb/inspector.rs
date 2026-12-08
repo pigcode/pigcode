@@ -1,0 +1,707 @@
+//! Right collapsible context inspector for the Desktop 「知识库」 workspace:
+//! - Backlinks (`kb.links.backlinks`) with context snippet & click-to-open
+//! - Outlinks (`kb.links.outlinks`) including ghost-link indicator & 1-click create/open
+//! - Interactive Outline (derived from headings, click to jump + up/down section reorder)
+//! - Version History timeline (`kb.history.{list,diff,restore}`) with unified diff preview,
+//!   1-click single rollback, and batch-group (`batchGroupId`) atomic rollback
+//! - Clean Local Graph card wired to `kb.graph.local` (1-hop neighbor navigation + Slice 5 stub).
+
+use pigcode_protocol::kb::KbSnapshotReason;
+use rune::{Color, El, ScrollSpec, Tx, col, el, hairline, icon, row, text};
+
+use crate::host_bridge::format_relative_timestamp;
+use crate::state::DesktopState;
+use crate::ui::icons;
+use crate::ui::kb::{ICON_BACKLINKS, ICON_OUTLINE, ICON_OUTLINKS};
+use crate::ui::kb::state::KbInspectorTab;
+use crate::ui::settings::instant_interactive;
+use crate::ui::theme::PigcodeTheme;
+
+pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let cursor = t.interactive_cursor();
+    let mut tab_bar = row()
+        .key("kb-inspector-tabs")
+        .role("tablist")
+        .label("知识库上下文检查器")
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(2.0)
+        .center_y();
+
+    for &tab in KbInspectorTab::ALL {
+        let active = state.kb.inspector.tab == tab;
+        let glyph = match tab {
+            KbInspectorTab::Backlinks => &ICON_BACKLINKS,
+            KbInspectorTab::Outlinks => &ICON_OUTLINKS,
+            KbInspectorTab::Outline => &ICON_OUTLINE,
+            KbInspectorTab::History => &icons::CLOCK,
+        };
+        let mut pill = instant_interactive(
+            el().key(format!("kb-insp-tab-{tab:?}"))
+                .role("tab")
+                .label(tab.label())
+                .help(tab.label())
+                .cursor(cursor)
+                .grow(1.0)
+                .h(24.0)
+                .center()
+                .radius(6.0)
+                .fill(if active {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.kb.inspector.tab = tab;
+                    if matches!(
+                        tab,
+                        KbInspectorTab::Backlinks
+                            | KbInspectorTab::Outlinks
+                            | KbInspectorTab::History
+                    ) {
+                        s.kb_refresh_inspector_for_focused();
+                    }
+                })
+                .child(
+                    icon(glyph, 13.5)
+                        .color(if active {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        })
+                        .a11y_hidden(),
+                ),
+        );
+        if !active {
+            pill = pill.hover(t.hover).press(t.selected);
+        }
+        tab_bar = tab_bar.child(pill);
+    }
+
+    tab_bar = tab_bar.child(instant_interactive(
+        el().key("kb-inspector-close")
+            .role("button")
+            .label("收起右侧检查器")
+            .help("收起检查器")
+            .cursor(cursor)
+            .size(24.0, 24.0)
+            .radius(5.0)
+            .center()
+            .hover(t.hover)
+            .on_press(|s: &mut DesktopState| {
+                s.kb.inspector.open = false;
+            })
+            .child(icon(&icons::CLOSE, 12.0).color(t.text_muted).a11y_hidden()),
+    ));
+
+    let body = if state.kb.focused_tab().is_none() {
+        inspector_empty(
+            "尚未打开笔记",
+            "从左侧目录树打开任意笔记后，将在此展示反向链接、正向出链、大纲与版本历史。",
+            t,
+        )
+    } else {
+        match state.kb.inspector.tab {
+            KbInspectorTab::Backlinks => build_backlinks_view(state, t),
+            KbInspectorTab::Outlinks => build_outlinks_view(state, t),
+            KbInspectorTab::Outline => build_outline_view(state, t),
+            KbInspectorTab::History => build_history_view(state, t),
+        }
+    };
+
+    col()
+        .key("kb-right-inspector")
+        .role("complementary")
+        .label("笔记上下文检查器")
+        .w(state.kb.inspector.width)
+        .min_w(0.0)
+        .h_full()
+        .fill(t.content_bg)
+        .child(tab_bar)
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(body)
+}
+
+// ============================================================================
+// 1. Backlinks (`kb.links.backlinks`)
+// ============================================================================
+
+fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let Some(tab) = state.kb.focused_tab() else {
+        return el();
+    };
+    let host_id = tab.host_id.clone();
+    let kb_id = tab.kb_id.clone();
+    let backlinks = &state.kb.inspector.backlinks;
+    if backlinks.is_empty() {
+        return inspector_empty(
+            "暂无反向链接",
+            "当其他笔记通过 `[[...]]` 引用当前笔记时，引用上下文会自动出现在这里。",
+            t,
+        );
+    }
+
+    let cursor = t.interactive_cursor();
+    let mut list = col()
+        .key("kb-inspector-backlinks")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(12.0)
+        .py(8.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    for (idx, bl) in backlinks.iter().enumerate() {
+        if idx > 0 {
+            list = list.child(hairline(t.hairline).w_full().a11y_hidden());
+        }
+        let hid = host_id.clone();
+        let kid = kb_id.clone();
+        let src_path = bl.source_rel_path.clone();
+        let line_hint = bl
+            .line_no
+            .map(|l| format!("L{l}"))
+            .unwrap_or_default();
+
+        list = list.child(instant_interactive(
+            col()
+                .key(format!("kb-backlink-item-{idx}"))
+                .role("button")
+                .label(format!("跳转到反链笔记 {}", bl.source_title))
+                .cursor(cursor)
+                .w_full()
+                .px(6.0)
+                .py(10.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(Color::TRANSPARENT)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    let pane = s.kb.active_pane;
+                    s.kb_open_note(hid.clone(), kid.clone(), src_path.clone(), pane, true, None);
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(bl.source_title.clone())
+                                .font(t.ty_caption)
+                                .color(t.text_primary)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .children((!line_hint.is_empty()).then(|| {
+                            text(line_hint).font(t.ty_small).color(t.text_muted)
+                        })),
+                )
+                .child(
+                    text(bl.source_rel_path.clone())
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate(),
+                )
+                .children(bl.context_snippet.as_ref().map(|snip| {
+                    text(snip.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .w_full()
+                        .wrap()
+                })),
+        ));
+    }
+    list
+}
+
+// ============================================================================
+// 2. Outlinks (`kb.links.outlinks`)
+// ============================================================================
+
+fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let Some(tab) = state.kb.focused_tab() else {
+        return el();
+    };
+    let kb_id = tab.kb_id.clone();
+    let outlinks = &state.kb.inspector.outlinks;
+    if outlinks.is_empty() {
+        return inspector_empty(
+            "暂无出链",
+            "在正文中键入 `[[` 插入双链引用后，出链目标与幽灵节点将显示在这里。",
+            t,
+        );
+    }
+
+    let cursor = t.interactive_cursor();
+    let mut list = col()
+        .key("kb-inspector-outlinks")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(12.0)
+        .py(8.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    for (idx, ol) in outlinks.iter().enumerate() {
+        if idx > 0 {
+            list = list.child(hairline(t.hairline).w_full().a11y_hidden());
+        }
+        let label = ol
+            .target_title
+            .as_deref()
+            .or(ol.alias.as_deref())
+            .unwrap_or(&ol.raw_target)
+            .to_owned();
+        let kid = kb_id.clone();
+        let raw_target = ol.raw_target.clone();
+        let is_ghost = ol.is_ghost;
+
+        list = list.child(instant_interactive(
+            row()
+                .key(format!("kb-outlink-item-{idx}"))
+                .role("button")
+                .label(if is_ghost {
+                    format!("创建并打开幽灵笔记 {label}")
+                } else {
+                    format!("打开出链笔记 {label}")
+                })
+                .cursor(cursor)
+                .w_full()
+                .min_h(40.0)
+                .px(6.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    let pane = s.kb.active_pane;
+                    s.kb_navigate_wikilink(&kid, &raw_target, pane, true);
+                })
+                .child(
+                    icon(
+                        if is_ghost {
+                            &icons::PLUS
+                        } else {
+                            &icons::FILE_TEXT
+                        },
+                        12.5,
+                    )
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(label)
+                                .font(t.ty_caption)
+                                .color(if is_ghost {
+                                    t.text_secondary
+                                } else {
+                                    t.text_primary
+                                })
+                                .truncate(),
+                        )
+                        .child(
+                            text(
+                                ol.target_rel_path
+                                    .as_deref()
+                                    .unwrap_or(&ol.raw_target)
+                                    .to_owned(),
+                            )
+                            .font(t.ty_small)
+                            .color(t.text_muted)
+                            .truncate(),
+                        ),
+                )
+                .children(is_ghost.then(|| {
+                    text("待创建").font(t.ty_small).color(t.text_muted)
+                })),
+        ));
+    }
+    list
+}
+
+// ============================================================================
+// 3. Interactive Outline (click to jump + up/down section reorder)
+// ============================================================================
+
+fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let Some(tab) = state.kb.focused_tab() else {
+        return el();
+    };
+    let headings: Vec<(usize, u8, String)> = tab
+        .editor
+        .doc
+        .blocks()
+        .iter()
+        .filter_map(|b| match &b.kind {
+            pigcode_kb::BlockKind::Heading {
+                level,
+                marker_range,
+                ..
+            } => {
+                let lbl = b
+                    .raw
+                    .get(marker_range.end..)
+                    .unwrap_or(&b.raw)
+                    .trim()
+                    .to_owned();
+                Some((*level, lbl))
+            }
+            _ => None,
+        })
+        .enumerate()
+        .map(|(i, (lv, lbl))| (i, lv, lbl))
+        .collect();
+
+    if headings.is_empty() {
+        return inspector_empty(
+            "暂无大纲标题",
+            "在正文中使用 `# ` ~ `###### ` 标题后，可在此快速跳转并上下调整章节顺序。",
+            t,
+        );
+    }
+
+    let cursor = t.interactive_cursor();
+    let total = headings.len();
+    let mut list = col()
+        .key("kb-inspector-outline")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .padding(8.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    for (ord, level, label) in headings {
+        let indent = 6.0 + (level.saturating_sub(1) as f32) * 12.0;
+        let can_up = ord > 0;
+        let can_down = ord + 1 < total;
+        list = list.child(
+            row()
+                .key(format!("kb-outline-item-{ord}"))
+                .w_full()
+                .h(28.0)
+                .pl(indent)
+                .pr(4.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .child(instant_interactive(
+                    row()
+                        .key(format!("kb-outline-jump-{ord}"))
+                        .role("button")
+                        .label(format!("跳转到标题 {label}"))
+                        .cursor(cursor)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h_full()
+                        .gap(5.0)
+                        .center_y()
+                        .radius(5.0)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.kb_jump_to_heading(ord, tx);
+                        })
+                        .child(
+                            text(format!("H{level}"))
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        )
+                        .child(
+                            text(label.clone())
+                                .font(t.ty_caption)
+                                .color(t.text_primary)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                ))
+                .children(can_up.then(|| {
+                    instant_interactive(
+                        el().key(format!("kb-outline-up-{ord}"))
+                            .role("button")
+                            .label(format!("上移章节 {label}"))
+                            .help("上移章节")
+                            .cursor(cursor)
+                            .size(20.0, 20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.kb_reorder_heading(ord, true);
+                            })
+                            .child(icon(&icons::ARROW_UP, 11.0).color(t.text_muted).a11y_hidden()),
+                    )
+                }))
+                .children(can_down.then(|| {
+                    instant_interactive(
+                        el().key(format!("kb-outline-down-{ord}"))
+                            .role("button")
+                            .label(format!("下移章节 {label}"))
+                            .help("下移章节")
+                            .cursor(cursor)
+                            .size(20.0, 20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.kb_reorder_heading(ord, false);
+                            })
+                            .child(
+                                icon(&icons::ARROW_DOWN, 11.0)
+                                    .color(t.text_muted)
+                                    .a11y_hidden(),
+                            ),
+                    )
+                })),
+        );
+    }
+
+    list
+}
+
+// ============================================================================
+// 4. Version History Timeline (`kb.history.{list,diff,restore}`)
+// ============================================================================
+
+fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let Some(tab) = state.kb.focused_tab() else {
+        return el();
+    };
+    let kb_id = tab.kb_id.clone();
+    let snaps = &state.kb.inspector.history;
+    let selected_diff = state.kb.inspector.selected_snapshot_diff.as_ref();
+
+    if snaps.is_empty() {
+        return inspector_empty(
+            "暂无历史快照",
+            "编辑保存（⌘S）、重命名重构或删除前会自动生成 zstd 压缩快照，支持差异对比与一键回滚。",
+            t,
+        );
+    }
+
+    let cursor = t.interactive_cursor();
+    let mut list = col()
+        .key("kb-inspector-history")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(12.0)
+        .py(8.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    for (idx, snap) in snaps.iter().enumerate() {
+        if idx > 0 {
+            list = list.child(hairline(t.hairline).w_full().a11y_hidden());
+        }
+        let is_selected = selected_diff.is_some_and(|d| d.snapshot.id == snap.id);
+        let reason_label = match snap.reason {
+            KbSnapshotReason::Periodic => "自动快照",
+            KbSnapshotReason::Manual => "手动保存",
+            KbSnapshotReason::RenameRefactor => "重命名重构",
+            KbSnapshotReason::AgentWrite => "Agent 写入",
+            KbSnapshotReason::PreDelete => "删除前备份",
+        };
+        let kid_diff = kb_id.clone();
+        let sid_diff = snap.id.clone();
+        let kid_restore = kb_id.clone();
+        let sid_restore = snap.id.clone();
+        let kid_batch = kb_id.clone();
+        let batch_opt = snap.batch_group_id.clone();
+
+        let mut row_block = col()
+            .key(format!("kb-hist-snap-{}", snap.id.0))
+            .w_full()
+            .px(6.0)
+            .py(10.0)
+            .gap(4.0)
+            .radius(6.0)
+            .fill(if is_selected {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            });
+
+        let header = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(format!("rev.{} · {reason_label}", snap.revision))
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                text(format_relative_timestamp(&snap.created_at))
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            );
+
+        let meta = text(format!("{} · {} B", snap.actor, snap.byte_size))
+            .font(t.ty_small)
+            .color(t.text_muted);
+
+        let mut actions = row()
+            .gap(6.0)
+            .pt(4.0)
+            .child(instant_interactive(
+                el().key(format!("kb-hist-diff-btn-{}", snap.id.0))
+                    .role("button")
+                    .label(format!("查看版本 rev.{} 差异", snap.revision))
+                    .cursor(cursor)
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(11.0)
+                    .center()
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.kb_load_history_diff(kid_diff.clone(), sid_diff.clone());
+                    })
+                    .child(text("对比 Diff").font(t.ty_small).color(t.text_secondary)),
+            ))
+            .child(instant_interactive(
+                el().key(format!("kb-hist-restore-btn-{}", snap.id.0))
+                    .role("button")
+                    .label(format!("回滚到版本 rev.{}", snap.revision))
+                    .cursor(cursor)
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(11.0)
+                    .center()
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.kb_restore_history_snapshot(
+                            kid_restore.clone(),
+                            Some(sid_restore.clone()),
+                            None,
+                        );
+                    })
+                    .child(text("回滚").font(t.ty_small).color(t.text_primary)),
+            ));
+
+        if let Some(bg_id) = batch_opt {
+            actions = actions.child(instant_interactive(
+                el().key(format!("kb-hist-batch-btn-{}", snap.id.0))
+                    .role("button")
+                    .label(format!("整组回滚批次 {bg_id}"))
+                    .cursor(cursor)
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(11.0)
+                    .center()
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.kb_restore_history_snapshot(
+                            kid_batch.clone(),
+                            None,
+                            Some(bg_id.clone()),
+                        );
+                    })
+                    .child(text("整组回滚").font(t.ty_small).color(t.text_secondary)),
+            ));
+        }
+
+        row_block = row_block.child(header).child(meta).child(actions);
+
+        if is_selected && let Some(diff_res) = selected_diff {
+            row_block = row_block.child(
+                el().pt(4.0)
+                    .w_full()
+                    .child(build_unified_diff_block(&diff_res.unified_diff, t)),
+            );
+        }
+
+        list = list.child(row_block);
+    }
+
+    list
+}
+
+/// Renders compact unified diff lines inside History Diff or Conflict Resolution banner.
+pub fn build_unified_diff_block(diff_text: &str, t: &PigcodeTheme) -> El {
+    let mut box_col = col()
+        .w_full()
+        .max_h(300.0)
+        .padding(8.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(t.cv_code_block_bg)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    if diff_text.trim().is_empty() {
+        return box_col.child(
+            text("（与当前内容无差异）")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        );
+    }
+
+    for line in diff_text.lines().take(120) {
+        let is_file_hdr = line.starts_with("--- ") || line.starts_with("+++ ");
+        let color = if line.starts_with('+') && !line.starts_with("+++") {
+            t.success
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            t.danger
+        } else if line.starts_with("@@") {
+            t.text_secondary
+        } else {
+            t.text_muted
+        };
+        let row_txt = text(line.to_owned())
+            .font(t.ty_cv_mono_sm)
+            .color(color)
+            .w_full();
+        box_col = box_col.child(if is_file_hdr {
+            row_txt.truncate()
+        } else {
+            row_txt.wrap()
+        });
+    }
+    box_col
+}
+
+fn inspector_empty(title: &'static str, desc: &'static str, t: &PigcodeTheme) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .px(16.0)
+        .py(28.0)
+        .gap(6.0)
+        .child(text(title).font(t.ty_ui_medium).color(t.text_primary))
+        .child(text(desc).font(t.ty_caption).color(t.text_muted).wrap())
+}

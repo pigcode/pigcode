@@ -107,6 +107,7 @@ pub enum PrimaryNav {
     Bots,
     Usage,
     Settings,
+    KnowledgeBase,
 }
 
 pub use crate::bots_types::{
@@ -3533,6 +3534,7 @@ pub struct SettingsState {
     pub browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore,
     pub cef_runtime_ready: bool,
     pub local_chrome_devtools_ready: bool,
+    pub kb_enabled: bool,
 }
 
 impl SettingsState {
@@ -4816,6 +4818,7 @@ impl SettingsState {
             ),
             cef_runtime_ready: false,
             local_chrome_devtools_ready: false,
+            kb_enabled: false,
         }
     }
 }
@@ -6609,6 +6612,9 @@ pub struct DesktopState {
     pub pending_capability_enable: Option<PendingCapabilityEnablePrompt>,
     pub toast_message: Option<String>,
     pub toast_expires_at: Option<Instant>,
+    // Knowledge Base workspace (Slice 3; feature-gated by `settings.kb_enabled || kb_env_forced`)
+    pub kb_env_forced: bool,
+    pub kb: crate::ui::kb::state::KbWorkspaceState,
 }
 
 impl Default for DesktopState {
@@ -7142,6 +7148,8 @@ impl Default for DesktopState {
             pending_capability_enable: None,
             toast_message: None,
             toast_expires_at: None,
+            kb_env_forced: false,
+            kb: crate::ui::kb::state::KbWorkspaceState::default(),
         };
         state.sync_composer_thread_mentions();
         state
@@ -7410,6 +7418,13 @@ impl DesktopState {
             pending_capability_enable: None,
             toast_message: None,
             toast_expires_at: None,
+            kb_env_forced: std::env::var("PIGCODE_ENABLE_KB").ok().is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            }),
+            kb: crate::ui::kb::state::KbWorkspaceState::default(),
         }
     }
     #[must_use]

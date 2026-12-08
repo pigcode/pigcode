@@ -11,6 +11,29 @@ use serde_json::{Map, Number, Value};
 use crate::meta::{FieldKind, NoteTypeSchema};
 use crate::parser::extract_frontmatter;
 
+/// Internal system metadata keys excluded from user-facing property counts and disclosures.
+pub const INTERNAL_FRONTMATTER_KEYS: &[&str] =
+    &["id", "created_at", "updated_at", "source", "title"];
+
+/// Returns `true` if `key` is internal system metadata (`id`, `created_at`, `updated_at`,
+/// `source`, or legacy `title`) rather than a user-facing frontmatter property.
+#[must_use]
+pub fn is_internal_frontmatter_key(key: &str) -> bool {
+    INTERNAL_FRONTMATTER_KEYS.contains(&key)
+}
+
+/// Counts user-visible properties in a parsed frontmatter map, excluding internal system metadata
+/// (`id`, `created_at`, `updated_at`, `source`, `title`).
+///
+/// UIs can combine `user_property_count(fm) == 0` with `note_type.is_none()` and
+/// `diagnostics.is_empty()` to keep plain notes completely free of property chrome.
+#[must_use]
+pub fn user_property_count(fm: &Map<String, Value>) -> usize {
+    fm.keys()
+        .filter(|k| !is_internal_frontmatter_key(k.as_str()))
+        .count()
+}
+
 /// Provenance metadata written when distilling a session/run into a note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteSource {
@@ -366,6 +389,16 @@ impl YamlFrontmatter {
     pub fn source(&self) -> Option<NoteSource> {
         let val = self.get("source")?;
         serde_json::from_value(val.clone()).ok()
+    }
+
+    /// Counts user-visible frontmatter fields, excluding internal system metadata
+    /// (`id`, `created_at`, `updated_at`, `source`, `title`).
+    #[must_use]
+    pub fn user_property_count(&self) -> usize {
+        self.keys()
+            .into_iter()
+            .filter(|k| !is_internal_frontmatter_key(k))
+            .count()
     }
 }
 

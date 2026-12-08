@@ -33,6 +33,10 @@ pub enum PaletteAction {
     OpenMcp,
     OpenSkills,
     OpenHosts,
+    OpenKnowledgeBase,
+    KbDailyNote,
+    KbNewNote,
+    KbQuickSwitcher,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +243,59 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 });
             }
         }
+
+        if state.kb_feature_enabled() {
+            let kb_commands = [
+                (
+                    "打开知识库",
+                    "切换到一级「知识库」工作区浏览笔记、双链与大纲",
+                    "",
+                    &crate::ui::kb::ICON_BOOK_OPEN,
+                    PaletteAction::OpenKnowledgeBase,
+                ),
+                (
+                    "今日日记（知识库）",
+                    "一键打开或创建当前知识库的今日日记笔记",
+                    "",
+                    &icons::CALENDAR,
+                    PaletteAction::KbDailyNote,
+                ),
+                (
+                    "新建知识库笔记",
+                    "在当前知识库中创建新的结构化 Markdown 笔记",
+                    "",
+                    &icons::PLUS,
+                    PaletteAction::KbNewNote,
+                ),
+                (
+                    "搜索知识库笔记",
+                    "打开 ⌘O 快速切换器按标题、正文或标签全文检索笔记",
+                    if cfg!(target_os = "macos") {
+                        "⌘O"
+                    } else {
+                        "Ctrl O"
+                    },
+                    &icons::SEARCH,
+                    PaletteAction::KbQuickSwitcher,
+                ),
+            ];
+            for (title, sub, sc, glyph, action) in kb_commands {
+                if q.is_empty()
+                    || title.to_lowercase().contains(&q)
+                    || sub.to_lowercase().contains(&q)
+                {
+                    out.push(PaletteEntry {
+                        category: PaletteFilter::Commands,
+                        title: title.into(),
+                        subtitle: Some(sub.into()),
+                        host_dot: None,
+                        shortcut: (!sc.is_empty()).then_some(sc),
+                        glyph,
+                        action,
+                    });
+                }
+            }
+        }
     }
 
     out
@@ -316,6 +373,19 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
         PaletteAction::OpenMcp => state.open_settings(SettingsSection::Mcp),
         PaletteAction::OpenSkills => state.open_settings(SettingsSection::Skills),
         PaletteAction::OpenHosts => state.open_settings(SettingsSection::RemoteHosts),
+        PaletteAction::OpenKnowledgeBase => state.open_kb_workspace(),
+        PaletteAction::KbDailyNote => {
+            state.open_kb_workspace();
+            let pane = state.kb.active_pane;
+            state.kb_open_daily_note(pane);
+        }
+        PaletteAction::KbNewNote => {
+            state.open_kb_workspace();
+            state.kb_create_blank_note(String::new());
+        }
+        PaletteAction::KbQuickSwitcher => {
+            state.kb_open_quick_switcher(tx);
+        }
     }
 }
 

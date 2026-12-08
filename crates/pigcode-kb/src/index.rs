@@ -1117,23 +1117,11 @@ fn upsert_single_note_in_tx(
 
     let blocks = parse_body_blocks(body);
 
-    // Determine title: frontmatter `title` -> first H1 heading -> filename stem.
-    let title = fm_opt
-        .as_ref()
-        .and_then(|f| f.title().map(str::to_string))
-        .or_else(|| {
-            blocks.iter().find_map(|b| match &b.kind {
-                BlockKind::Heading {
-                    level: 1,
-                    marker_range,
-                } => {
-                    let t = b.raw[marker_range.end..].trim();
-                    (!t.is_empty()).then(|| t.to_string())
-                }
-                _ => None,
-            })
-        })
-        .unwrap_or_else(|| stem_of_rel_path(rel_path).to_string());
+    // Canonical title is ALWAYS the filename stem (without `.md`), matching Obsidian's
+    // single-source-of-truth simplicity (`adr/ADR-0001 知识库架构总览.md` -> `"ADR-0001 知识库架构总览"`).
+    // Any legacy YAML `title:` is preserved untouched on disk (zero-intrusion) and folded into
+    // `notes_fts.aliases` below so imported notes remain searchable by their legacy title.
+    let title = stem_of_rel_path(rel_path).to_string();
 
     let now_iso = ms_to_rfc3339(mtime_ms);
     let created_at = fm_opt
@@ -1366,11 +1354,28 @@ fn upsert_single_note_in_tx(
         )?;
     }
 
-    // Insert FTS5 document (including camelCase-split tokens in body for identifier recall).
-    let aliases_text = fm_opt
+    // Insert FTS5 document (including any legacy YAML `title:` in `aliases` so searching by an
+    // imported note's legacy YAML title still hits cleanly while `notes.title` stays the filename stem).
+    let mut fts_aliases = fm_opt
         .as_ref()
-        .map(|f| f.aliases().join(" "))
+        .map(YamlFrontmatter::aliases)
         .unwrap_or_default();
+    if let Some(legacy_title) = fm_opt
+        .as_ref()
+        .and_then(YamlFrontmatter::title)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let legacy_lower = legacy_title.to_lowercase();
+        let dup_title = legacy_lower == title.to_lowercase();
+        let dup_alias = fts_aliases
+            .iter()
+            .any(|a| a.trim().to_lowercase() == legacy_lower);
+        if !dup_title && !dup_alias {
+            fts_aliases.push(legacy_title.to_string());
+        }
+    }
+    let aliases_text = fts_aliases.join(" ");
     let tags_text = sorted_tags.join(" ");
     tx.execute(
         "INSERT INTO notes_fts (note_key, title, aliases, tags, body) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1878,12 +1883,18 @@ fn ms_to_rfc3339(ms: i64) -> String {
 }
 
 pub(crate) fn strip_md_ext(path: &str) -> &str {
-    path.strip_suffix(".md")
-        .or_else(|| path.strip_suffix(".MD"))
-        .unwrap_or(path)
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md") {
+        &path[..path.len() - 3]
+    } else {
+        path
+    }
 }
 
-pub(crate) fn stem_of_rel_path(rel_path: &str) -> &str {
+/// Derives the canonical note title from a relative POSIX path: the filename stem without `.md`
+/// (e.g. `adr/ADR-0001 知识库架构总览.md` -> `"ADR-0001 知识库架构总览"`).
+#[must_use]
+pub fn stem_of_rel_path(rel_path: &str) -> &str {
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
     strip_md_ext(file_name)
 }

@@ -1,0 +1,753 @@
+import 'dart:typed_data';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pigcode_mobile/state/providers.dart';
+import 'package:pigcode_transport/pigcode_transport.dart';
+
+import '../helpers/fake_rpc_transport.dart';
+import '../helpers/test_fixtures.dart';
+import 'kb_fake_host.dart';
+
+void main() {
+  group('Mobile KB Riverpod State & Live kb.* RPC Parity', () {
+    Future<
+      ({
+        ProviderContainer container,
+        FakeKbHostServer server,
+        FakeRpcTransport transport,
+        FakeRpcTransport Function() latestTransport,
+        FakeHostConnectionDriver driver,
+        HostId hostId,
+      })
+    >
+    createConnectedHarness({
+      DateTime? fixedClock,
+      int assetMaxBytes = 200 * 1024 * 1024,
+      Duration debounce = const Duration(milliseconds: 40),
+    }) async {
+      final store = InMemorySecureStore();
+      final localStore = InMemoryKbLocalStore();
+      final hostKey = await testHostKeyPair(seedByte: 91);
+      final hostId = await hostKey.fingerprintHex();
+      final server = FakeKbHostServer(hostId: hostId);
+
+      late FakeRpcTransport currentTransport;
+      late FakeHostConnectionDriver currentDriver;
+
+      final factory = FakeHostConnectionDriverFactory(
+        driverBuilder: (_) {
+          currentTransport = FakeRpcTransport();
+          server.attach(currentTransport);
+          currentDriver = FakeHostConnectionDriver(
+            transport: currentTransport,
+            connectChannel: TransportChannel.lan,
+          );
+          return currentDriver;
+        },
+      );
+
+      final container = ProviderContainer(
+        overrides: <Override>[
+          secureStoreProvider.overrideWithValue(store),
+          connectionDriverFactoryProvider.overrideWithValue(factory),
+          kbLocalStoreProvider.overrideWithValue(localStore),
+          kbAssetCacheMaxBytesProvider.overrideWithValue(assetMaxBytes),
+          kbAutosaveDebounceProvider.overrideWithValue(debounce),
+          clockProvider.overrideWithValue(
+            () => fixedClock ?? DateTime(2026, 12, 7, 14, 5),
+          ),
+          uuidGeneratorProvider.overrideWithValue(() => 'uuid-kb-test-001'),
+        ],
+      );
+
+      await container
+          .read(hostProfilesProvider.notifier)
+          .savePairedHost(
+            hostId: hostId,
+            hostName: '测试开发主机',
+            hostPublicKey: hostKey.publicKeyBase64Url,
+            relayUrl: 'wss://relay.example.com/ws/v1/connect',
+            relayToken: 'tok-kb-1',
+          );
+
+      // Instantiate kbProvider before connecting so listener attaches cleanly.
+      container.read(kbProvider);
+      await container.read(connectionProvider.notifier).connectToHost(hostId);
+      // Let microtasks + initial kb.list/kb.subscribe/kb.tree finish.
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      return (
+        container: container,
+        server: server,
+        transport: currentTransport,
+        latestTransport: () => currentTransport,
+        driver: currentDriver,
+        hostId: hostId,
+      );
+    }
+
+    test(
+      'executes full shared kb.* lifecycle with ZERO desktop_only calls and strictly redacted rootPath',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+
+        final notifier = h.container.read(kbProvider.notifier);
+        final state = h.container.read(kbProvider);
+
+        // Mobile strictly strips rootPath even when server fixture provides one.
+        expect(state.kbs, hasLength(2));
+        for (final kb in state.kbs) {
+          expect(kb.rootPath, isNull);
+        }
+        expect(state.activeKbId, equals('kb_arch'));
+        expect(h.server.subscribedKbIds, contains('kb_arch'));
+        expect(state.totalNotes, equals(2));
+
+        // Open note, inspect backlinks/outlinks/history, bookmark, search, daily note, rename, delete, restore.
+        final tab = await notifier.openNote('engineering/架构决策.md');
+        expect(tab, isNotNull);
+        expect(tab!.baseRevision, equals(1));
+        await notifier.loadInspectorForActiveTab();
+        final inspected = h.container.read(kbProvider);
+        expect(inspected.outlinks, hasLength(1));
+        expect(inspected.historySnapshots, hasLength(1));
+
+        final diff = await notifier.loadHistoryDiff('snap_init_1');
+        expect(diff?.unifiedDiff, contains('架构决策'));
+
+        await notifier.searchNotes(text: '存储', tag: 'storage');
+        expect(h.container.read(kbProvider).searchHits, isNotEmpty);
+
+        final daily = await notifier.openDailyNote(date: '2026-12-07');
+        expect(daily?.relPath, equals('daily/2026-12-07.md'));
+
+        // Rename note -> triggers backlink auto-refactor!
+        final renamed = await notifier.renameNote(
+          fromRelPath: 'engineering/存储设计.md',
+          toRelPath: 'engineering/存储架构.md',
+        );
+        expect(renamed?.updatedBacklinks, equals(1));
+        expect(
+          h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!.rawContent,
+          contains('engineering/存储架构'),
+        );
+
+        // Soft delete -> appears in trash -> restore -> purge.
+        expect(await notifier.deleteNote('daily/2026-12-07.md'), isTrue);
+        final trash = h.container.read(kbProvider).trashItems;
+        expect(trash, hasLength(1));
+        expect(await notifier.restoreTrashItem(trash.single.id), isTrue);
+
+        // Switch KB -> unsubscribes previous & subscribes next.
+        await notifier.selectKb('kb_docs');
+        expect(h.server.subscribedKbIds, contains('kb_docs'));
+        expect(h.server.subscribedKbIds, isNot(contains('kb_arch')));
+
+        // STRICT MOBILE SECURITY INVARIANT: 0 desktop_only calls!
+        for (final method in h.server.invokedMethods) {
+          expect(
+            DesktopOnlyRpcMethods.all,
+            isNot(contains(method)),
+            reason: 'Mobile MUST NEVER invoke desktop_only method $method',
+          );
+          expect(
+            RpcMethods.mobileAllowed,
+            contains(method),
+            reason: 'Method $method must be in RpcMethods.mobileAllowed',
+          );
+        }
+      },
+    );
+
+    test(
+      'debounced autosave carries baseRevision and CONFLICT opens resolution without silent overwrite',
+      () async {
+        final h = await createConnectedHarness(
+          fixedClock: DateTime(2026, 12, 7, 15, 22),
+        );
+        addTearDown(h.container.dispose);
+
+        final notifier = h.container.read(kbProvider.notifier);
+        final tab = await notifier.openNote('engineering/架构决策.md');
+        expect(tab!.baseRevision, equals(1));
+
+        // 1. Clean debounced autosave increments revision from 1 -> 2.
+        notifier.editTabContent(tab.key, '# 架构决策\n\n第一次自动保存');
+        expect(h.container.read(kbProvider).activeTab!.saveStatus, KbSaveStatus.dirty);
+        await Future<void>.delayed(const Duration(milliseconds: 90));
+        expect(h.container.read(kbProvider).activeTab!.saveStatus, KbSaveStatus.saved);
+        expect(h.container.read(kbProvider).activeTab!.baseRevision, equals(2));
+
+        // 2. Simulate concurrent Desktop edit advancing host revision 2 -> 3.
+        final hostRecord = h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+        hostRecord.rawContent = '# 架构决策\n\n桌面端最新改动 r3';
+        hostRecord.revision = 3;
+
+        // 3. Mobile edits based on r2 and saves -> MUST hit CONFLICT and NEVER silently overwrite!
+        notifier.editTabContent(tab.key, '# 架构决策\n\n手机端冲突改动');
+        final ok = await notifier.saveTabNow(tab.key);
+        expect(ok, isFalse);
+        expect(hostRecord.rawContent, equals('# 架构决策\n\n桌面端最新改动 r3'));
+
+        final conflictedTab = h.container.read(kbProvider).activeTab!;
+        expect(conflictedTab.saveStatus, equals(KbSaveStatus.conflict));
+        expect(conflictedTab.activeConflict, isNotNull);
+        expect(conflictedTab.activeConflict!.expectedRevision, equals(2));
+        expect(conflictedTab.activeConflict!.currentRevision, equals(3));
+
+        // 4. Resolve via Save-As-Copy -> saves `原名 (冲突 2026-12-07 15-22).md` and adopts remote r3!
+        final copyTab = await notifier.resolveConflictSaveAsCopy(tab.key);
+        expect(copyTab, isNotNull);
+        expect(
+          copyTab!.relPath,
+          equals('engineering/架构决策 (冲突 2026-12-07 15-22).md'),
+        );
+        expect(copyTab.workingRawContent, contains('手机端冲突改动'));
+
+        final origTab = h.container
+            .read(kbProvider)
+            .findTab('kb_arch', 'engineering/架构决策.md')!;
+        expect(origTab.baseRevision, equals(3));
+        expect(origTab.workingRawContent, contains('桌面端最新改动 r3'));
+        expect(origTab.isDirty, isFalse);
+
+        // 5. Also verify Keep-Local resolution on a second conflict.
+        hostRecord.rawContent = '# 架构决策\n\n桌面端改动 r4';
+        hostRecord.revision = 4;
+        notifier.editTabContent(origTab.key, '# 架构决策\n\n手机端决定保留本地');
+        expect(await notifier.saveTabNow(origTab.key), isFalse);
+        expect(
+          h.container.read(kbProvider).findTab('kb_arch', 'engineering/架构决策.md')!.saveStatus,
+          equals(KbSaveStatus.conflict),
+        );
+        expect(await notifier.resolveConflictKeepLocal(origTab.key), isTrue);
+        expect(hostRecord.revision, equals(5));
+        expect(hostRecord.rawContent, contains('手机端决定保留本地'));
+      },
+    );
+
+    test(
+      'real-time kb.noteChanged hot-reloads clean tab and preserves unsaved edits on dirty tab',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+
+        final notifier = h.container.read(kbProvider.notifier);
+        final tab = await notifier.openNote('engineering/架构决策.md');
+        final initialReloadVer = tab!.editorReloadVersion;
+
+        // Remote edit while tab is clean -> live hot-reload!
+        final hostRecord = h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+        hostRecord.rawContent = '# 架构决策\n\n外部编辑器实时热刷新内容';
+        hostRecord.revision = 2;
+        h.transport.deliverNotification(
+          RpcNotifications.kbNoteChanged,
+          KbNoteChangedParams(
+            actor: 'external_fs',
+            kbId: 'kb_arch',
+            kind: KbNoteChangeKind.external,
+            noteKey: hostRecord.noteKey,
+            relPath: hostRecord.relPath,
+            revision: 2,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+
+        final hotReloaded = h.container.read(kbProvider).activeTab!;
+        expect(hotReloaded.baseRevision, equals(2));
+        expect(hotReloaded.workingRawContent, contains('外部编辑器实时热刷新内容'));
+        expect(hotReloaded.editorReloadVersion, greaterThan(initialReloadVer));
+
+        // Now dirty the tab locally and receive another remote update -> MUST NOT clobber!
+        notifier.editTabContent(tab.key, '# 架构决策\n\n本地未保存编辑');
+        hostRecord.rawContent = '# 架构决策\n\n远端 r3 变更';
+        hostRecord.revision = 3;
+        h.transport.deliverNotification(
+          RpcNotifications.kbNoteChanged,
+          KbNoteChangedParams(
+            actor: 'user_desktop',
+            kbId: 'kb_arch',
+            kind: KbNoteChangeKind.updated,
+            noteKey: hostRecord.noteKey,
+            relPath: hostRecord.relPath,
+            revision: 3,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+
+        final dirtyTab = h.container.read(kbProvider).activeTab!;
+        expect(dirtyTab.workingRawContent, contains('本地未保存编辑'));
+        expect(dirtyTab.hasPendingRemoteUpdate, isTrue);
+        expect(dirtyTab.remotePendingRevision, equals(3));
+      },
+    );
+
+    test(
+      'offline read cache stays readable when disconnected and reconnect conflict auto-saves conflict copy with zero data loss',
+      () async {
+        final h = await createConnectedHarness(
+          fixedClock: DateTime(2026, 12, 7, 16, 40),
+        );
+        addTearDown(h.container.dispose);
+
+        final notifier = h.container.read(kbProvider.notifier);
+
+        // 1. Open note online -> automatically cached in KbOfflineCache.
+        final tab = await notifier.openNote('engineering/架构决策.md');
+        expect(tab, isNotNull);
+        notifier.closeTab(tab!.key);
+
+        // 2. Disconnect host!
+        await h.container.read(connectionProvider.notifier).disconnect();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(h.container.read(kbProvider).isOnline, isFalse);
+
+        // 3. Re-open note while offline -> served cleanly from offline read cache!
+        final offlineTab = await notifier.openNote('engineering/架构决策.md');
+        expect(offlineTab, isNotNull);
+        expect(offlineTab!.isOfflineCached, isTrue);
+        expect(offlineTab.workingRawContent, contains('架构决策'));
+
+        // 4. Edit while offline -> enqueues pending draft with baseRevision = 1!
+        notifier.editTabContent(offlineTab.key, '# 架构决策\n\n地铁离线编辑的宝贵草稿');
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(h.container.read(kbProvider).pendingDraftCount, equals(1));
+        expect(
+          h.container.read(kbProvider).activeTab!.saveStatus,
+          equals(KbSaveStatus.offlineQueued),
+        );
+
+        // 5. Meanwhile, remote note advances to revision 2 on the Host!
+        final hostRecord = h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+        hostRecord.rawContent = '# 架构决策\n\n主机已更新到 r2';
+        hostRecord.revision = 2;
+
+        // 6. Reconnect to Host -> pending draft auto-flushes, hits CONFLICT,
+        //    and auto-saves as `engineering/架构决策 (冲突 2026-12-07 16-40).md`!
+        await h.container.read(connectionProvider.notifier).connectToHost(h.hostId);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+
+        final afterReconnect = h.container.read(kbProvider);
+        expect(afterReconnect.isOnline, isTrue);
+        expect(afterReconnect.pendingDraftCount, equals(0));
+        expect(afterReconnect.conflictCopyNotices, hasLength(1));
+
+        const expectedCopyPath = 'engineering/架构决策 (冲突 2026-12-07 16-40).md';
+        expect(
+          afterReconnect.conflictCopyNotices.single.conflictCopyRelPath,
+          equals(expectedCopyPath),
+        );
+        // Zero data loss: both host r2 AND offline draft copy exist intact!
+        expect(
+          h.server.notesByKb['kb_arch']![expectedCopyPath]?.rawContent,
+          contains('地铁离线编辑的宝贵草稿'),
+        );
+        expect(hostRecord.rawContent, equals('# 架构决策\n\n主机已更新到 r2'));
+      },
+    );
+
+    test(
+      'chunked asset upload & download strictly honor 32 KiB cap and ifNoneMatchSha256 LRU cache hit',
+      () async {
+        final h = await createConnectedHarness(assetMaxBytes: 150 * 1024);
+        addTearDown(h.container.dispose);
+
+        final notifier = h.container.read(kbProvider.notifier);
+
+        // 1. Upload 75 KiB binary asset -> MUST split into 3 chunks (<= 32768 B each).
+        final uploadBytes = Uint8List.fromList(
+          List<int>.generate(75 * 1024, (i) => (i * 31) & 0xff),
+        );
+        final expectedSha = kbSha256Hex(uploadBytes);
+        final uploaded = await notifier.uploadAssetBytes(
+          kbId: 'kb_arch',
+          fileName: 'diagram-large.png',
+          mimeType: 'image/png',
+          bytes: uploadBytes,
+        );
+        expect(uploaded, isNotNull);
+        expect(uploaded!.relPath, equals('assets/diagram-large.png'));
+        expect(uploaded.sha256, equals(expectedSha));
+        expect(h.server.uploadChunks, hasLength(3));
+        expect(h.server.uploadChunks[0].offset, equals(0));
+        expect(h.server.uploadChunks[0].isFinal, isFalse);
+        expect(h.server.uploadChunks[1].offset, equals(32768));
+        expect(h.server.uploadChunks[1].isFinal, isFalse);
+        expect(h.server.uploadChunks[2].offset, equals(65536));
+        expect(h.server.uploadChunks[2].isFinal, isTrue);
+
+        // 2. Fetch another 70 KiB asset from Host -> downloads in 3 chunks & caches by SHA-256.
+        final remoteAsset = Uint8List.fromList(
+          List<int>.generate(70 * 1024, (i) => (i * 17 + 5) & 0xff),
+        );
+        final remoteSha = kbSha256Hex(remoteAsset);
+        h.server.assetsByKb['kb_arch']!['assets/spec.png'] = remoteAsset;
+
+        final firstFetch = await notifier.fetchAssetBytes(
+          kbId: 'kb_arch',
+          relPath: 'assets/spec.png',
+        );
+        expect(firstFetch, isNotNull);
+        expect(firstFetch!.fromCache, isFalse);
+        expect(firstFetch.bytes, equals(remoteAsset));
+        expect(h.server.readChunks, hasLength(3));
+        for (final req in h.server.readChunks) {
+          expect(req.maxBytes, lessThanOrEqualTo(KbConstants.assetMaxChunkBytes));
+        }
+
+        // 3. Re-fetch same asset -> passes ifNoneMatchSha256, Host responds notModified=true!
+        h.server.readChunks.clear();
+        final secondFetch = await notifier.fetchAssetBytes(
+          kbId: 'kb_arch',
+          relPath: 'assets/spec.png',
+        );
+        expect(secondFetch, isNotNull);
+        expect(secondFetch!.fromCache, isTrue);
+        expect(secondFetch.bytes, equals(remoteAsset));
+        expect(h.server.readChunks, hasLength(1));
+        expect(h.server.readChunks.single.ifNoneMatchSha256, equals(remoteSha));
+      },
+    );
+
+    test(
+      'clearing noteType sends properties:{"type": null} to delete YAML type key on live host',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+
+        final tab = await notifier.openNote('engineering/架构决策.md');
+        expect(tab, isNotNull);
+        expect(tab!.workingNoteType, equals('adr'));
+
+        final ok = await notifier.updateTabProperties(
+          tab.key,
+          propertiesPatch: const <String, Object?>{},
+          noteType: '',
+        );
+        expect(ok, isTrue);
+
+        // Wire payload MUST include properties: {"type": null} and omit noteType.
+        final wire = h.server.lastNoteUpdateParams;
+        expect(wire, isNotNull);
+        expect(wire!['noteType'], isNull);
+        final wireProps = wire['properties'] as Map<String, Object?>?;
+        expect(wireProps, isNotNull);
+        expect(wireProps!.containsKey('type'), isTrue);
+        expect(wireProps['type'], isNull);
+
+        // Both Host record and client tab clear noteType cleanly.
+        expect(
+          h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!.noteType,
+          isNull,
+        );
+        expect(h.container.read(kbProvider).activeTab?.workingNoteType, isNull);
+        expect(
+          h.container
+              .read(kbProvider)
+              .activeTab
+              ?.workingProperties
+              .containsKey('type'),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'offline draft flush suppresses own-echo kb.noteChanged notifications while still flagging genuine third-party updates',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+
+        // 1. Open note online, then disconnect and edit offline.
+        final tab = await notifier.openNote('engineering/架构决策.md');
+        expect(tab, isNotNull);
+        final initialRev = tab!.baseRevision;
+
+        await h.container.read(connectionProvider.notifier).disconnect();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(h.container.read(kbProvider).isOnline, isFalse);
+
+        notifier.editTabContent(tab.key, '# 架构决策\n\n离线编辑待联网同步');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(h.container.read(kbProvider).pendingDraftCount, equals(1));
+
+        // 2. Enable real live-host own-echo notification during kb.note.update
+        //    and reconnect so flushPendingDrafts() auto-runs.
+        h.server.emitOwnEchoOnUpdate = true;
+        await h.container.read(connectionProvider.notifier).connectToHost(h.hostId);
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+
+        final flushedRev = initialRev + 1;
+        final afterFlush = h.container.read(kbProvider).activeTab!;
+        expect(h.container.read(kbProvider).pendingDraftCount, equals(0));
+        expect(afterFlush.baseRevision, equals(flushedRev));
+        expect(afterFlush.isDirty, isFalse);
+        // Own-echo arrived during in-flight write -> MUST NOT flash stale banner!
+        expect(afterFlush.hasPendingRemoteUpdate, isFalse);
+        expect(afterFlush.remotePendingRevision, isNull);
+
+        // 3. Even a late own-echo arriving after flush finishes MUST be ignored!
+        h.latestTransport().deliverNotification(
+          RpcNotifications.kbNoteChanged,
+          KbNoteChangedParams(
+            actor: 'user_mobile',
+            kbId: 'kb_arch',
+            kind: KbNoteChangeKind.updated,
+            noteKey: afterFlush.note.summary.noteKey,
+            relPath: 'engineering/架构决策.md',
+            revision: flushedRev,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(
+          h.container.read(kbProvider).activeTab!.hasPendingRemoteUpdate,
+          isFalse,
+        );
+
+        // 4. A genuine third-party update (flushedRev + 1) while dirty STILL alerts!
+        notifier.editTabContent(tab.key, '# 架构决策\n\n新的本地未保存编辑');
+        h.latestTransport().deliverNotification(
+          RpcNotifications.kbNoteChanged,
+          KbNoteChangedParams(
+            actor: 'user_desktop',
+            kbId: 'kb_arch',
+            kind: KbNoteChangeKind.updated,
+            noteKey: afterFlush.note.summary.noteKey,
+            relPath: 'engineering/架构决策.md',
+            revision: flushedRev + 1,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        final withThirdParty = h.container.read(kbProvider).activeTab!;
+        expect(withThirdParty.hasPendingRemoteUpdate, isTrue);
+        expect(withThirdParty.remotePendingRevision, equals(flushedRev + 1));
+      },
+    );
+
+    test(
+      'createBlankNote deduplicates 未命名.md with empty body & zero YAML, and renameTabInlineTitle refactors backlinks cleanly',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+
+        // 1. First blank note -> `未命名.md` with empty body, no YAML/type/title.
+        final first = await notifier.createBlankNote();
+        expect(first, isNotNull);
+        expect(first!.relPath, equals('未命名.md'));
+        expect(first.title, equals('未命名'));
+        expect(first.workingRawContent, isEmpty);
+        expect(first.hasVisibleProperties, isFalse);
+        expect(h.server.lastNoteCreateParams?['title'], isNull);
+        expect(h.server.lastNoteCreateParams?['noteType'], isNull);
+        expect(h.server.lastNoteCreateParams?['body'], equals(''));
+
+        // 2. Second blank note -> deduplicates cleanly to `未命名 2.md`.
+        final second = await notifier.createBlankNote();
+        expect(second, isNotNull);
+        expect(second!.relPath, equals('未命名 2.md'));
+        expect(second.title, equals('未命名 2'));
+
+        // 3. Inline Title rename on `engineering/存储设计.md` preserves folder,
+        //    commits kb.note.rename, and auto-refactors backlinks in `架构决策.md`!
+        final designTab = await notifier.openNote('engineering/存储设计.md');
+        expect(designTab, isNotNull);
+        final renamed = await notifier.renameTabInlineTitle(
+          designTab!.key,
+          '本地存储方案',
+        );
+        expect(renamed, isNotNull);
+        expect(renamed!.note.summary.relPath, equals('engineering/本地存储方案.md'));
+        expect(renamed.updatedBacklinks, greaterThanOrEqualTo(1));
+        expect(
+          h.container.read(kbProvider).activeTab?.relPath,
+          equals('engineering/本地存储方案.md'),
+        );
+        expect(
+          h.container.read(kbProvider).activeTab?.title,
+          equals('本地存储方案'),
+        );
+        expect(
+          h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!.rawContent,
+          contains('engineering/本地存储方案'),
+        );
+      },
+    );
+
+    test(
+      'remote delete closes clean tab & recreating/renaming to the same filename never hits false r3 vs r2 conflict',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+
+        // 1. Create `移动端速记.md` and bump to r3 (stays open in state.openTabs).
+        final orig = await notifier.createNote(
+          relPath: '移动端速记.md',
+          body: 'v1',
+        );
+        expect(orig, isNotNull);
+        notifier.editTabContent(orig!.key, 'v2');
+        expect(await notifier.saveTabNow(orig.key), isTrue);
+        notifier.editTabContent(orig.key, 'v3');
+        expect(await notifier.saveTabNow(orig.key), isTrue);
+        expect(h.container.read(kbProvider).activeTab!.baseRevision, equals(3));
+
+        // 2. Host deletes `移动端速记.md` externally and pushes `kb.noteChanged(deleted)`.
+        final deletedNoteKey = h.server.notesByKb['kb_arch']!['移动端速记.md']!.noteKey;
+        h.server.notesByKb['kb_arch']!.remove('移动端速记.md');
+        h.latestTransport().deliverNotification(
+          RpcNotifications.kbNoteChanged,
+          KbNoteChangedParams(
+            actor: 'external_fs',
+            kbId: 'kb_arch',
+            kind: KbNoteChangeKind.deleted,
+            noteKey: deletedNoteKey,
+            relPath: '移动端速记.md',
+            revision: 4,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        // Clean zombie tab must be closed & offline cache cleared.
+        expect(
+          h.container.read(kbProvider).findTab('kb_arch', '移动端速记.md'),
+          isNull,
+        );
+        expect(
+          notifier.offlineCache.readCachedNote('kb_arch', '移动端速记.md'),
+          isNull,
+        );
+
+        // 3. Create blank `未命名.md` (r1) -> Inline Title rename to `移动端速记` (r2)
+        //    -> type body -> save cleanly with ZERO version conflict!
+        final blank = await notifier.createBlankNote();
+        expect(blank, isNotNull);
+        expect(blank!.relPath, equals('未命名.md'));
+        expect(blank.baseRevision, equals(1));
+
+        final renamed = await notifier.renameTabInlineTitle(
+          blank.key,
+          '移动端速记',
+        );
+        expect(renamed, isNotNull);
+        expect(renamed!.note.summary.relPath, equals('移动端速记.md'));
+        expect(renamed.note.summary.revision, equals(2));
+
+        final activeAfterRename = h.container.read(kbProvider).activeTab!;
+        expect(activeAfterRename.relPath, equals('移动端速记.md'));
+        expect(activeAfterRename.baseRevision, equals(2));
+        expect(
+          h.container
+              .read(kbProvider)
+              .openTabs
+              .where((t) => t.key == activeAfterRename.key)
+              .length,
+          equals(1),
+        );
+
+        notifier.editTabContent(activeAfterRename.key, '重新创建后的正文内容');
+        final saved = await notifier.saveTabNow(activeAfterRename.key);
+        expect(saved, isTrue);
+        final finalTab = h.container.read(kbProvider).activeTab!;
+        expect(finalTab.saveStatus, equals(KbSaveStatus.saved));
+        expect(finalTab.activeConflict, isNull);
+        expect(finalTab.baseRevision, equals(3));
+      },
+    );
+
+    test(
+      'renameNote deduplicates pre-existing dirty/zombie tab with same target key & suppresses own rename echo while typing',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+
+        // 1. Open `移动端速记.md` at r3 and leave it dirty so remote delete
+        //    preserves unsaved edits instead of silently dropping them.
+        final orig = await notifier.createNote(
+          relPath: '移动端速记.md',
+          body: 'v1',
+        );
+        notifier.editTabContent(orig!.key, 'v2');
+        expect(await notifier.saveTabNow(orig.key), isTrue);
+        notifier.editTabContent(orig.key, 'v3');
+        expect(await notifier.saveTabNow(orig.key), isTrue);
+        notifier.editTabContent(orig.key, 'v3 unsaved local edit');
+
+        final deletedNoteKey = h.server.notesByKb['kb_arch']!['移动端速记.md']!.noteKey;
+        h.server.notesByKb['kb_arch']!.remove('移动端速记.md');
+        h.latestTransport().deliverNotification(
+          RpcNotifications.kbNoteChanged,
+          KbNoteChangedParams(
+            actor: 'external_fs',
+            kbId: 'kb_arch',
+            kind: KbNoteChangeKind.deleted,
+            noteKey: deletedNoteKey,
+            relPath: '移动端速记.md',
+            revision: 4,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        // Dirty tab is kept with remote warning (no silent data loss).
+        final dirtyZombie = h.container
+            .read(kbProvider)
+            .findTab('kb_arch', '移动端速记.md');
+        expect(dirtyZombie, isNotNull);
+        expect(dirtyZombie!.isDirty, isTrue);
+        expect(dirtyZombie.hasPendingRemoteUpdate, isTrue);
+        expect(dirtyZombie.baseRevision, equals(3));
+
+        // 2. Create blank `未命名.md` (r1) & rename to `移动端速记` (r2):
+        //    `renameNote` MUST deduplicate the stale `r3` tab!
+        final blank = await notifier.createBlankNote();
+        expect(blank, isNotNull);
+        final renamed = await notifier.renameTabInlineTitle(
+          blank!.key,
+          '移动端速记',
+        );
+        expect(renamed, isNotNull);
+
+        final openMatching = h.container
+            .read(kbProvider)
+            .openTabs
+            .where((t) => t.relPath == '移动端速记.md')
+            .toList();
+        expect(openMatching.length, equals(1));
+        expect(openMatching.single.baseRevision, equals(2));
+
+        // 3. Immediately start typing on line 1 while host echoes own rename:
+        //    must NOT falsely trigger `hasPendingRemoteUpdate`.
+        notifier.editTabContent(openMatching.single.key, '刚刚开始输入正文');
+        h.latestTransport().deliverNotification(
+          RpcNotifications.kbNoteChanged,
+          KbNoteChangedParams(
+            actor: 'user_mobile',
+            kbId: 'kb_arch',
+            kind: KbNoteChangeKind.renamed,
+            noteKey: renamed!.note.summary.noteKey,
+            previousRelPath: '未命名.md',
+            relPath: '移动端速记.md',
+            revision: 2,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        final typingTab = h.container.read(kbProvider).activeTab!;
+        expect(typingTab.hasPendingRemoteUpdate, isFalse);
+        expect(typingTab.workingRawContent, equals('刚刚开始输入正文'));
+
+        // 4. Autosave / manual save succeeds cleanly against host r2 -> r3!
+        expect(await notifier.saveTabNow(typingTab.key), isTrue);
+        final savedTab = h.container.read(kbProvider).activeTab!;
+        expect(savedTab.saveStatus, equals(KbSaveStatus.saved));
+        expect(savedTab.activeConflict, isNull);
+        expect(savedTab.baseRevision, equals(3));
+      },
+    );
+  });
+}

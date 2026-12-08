@@ -1,0 +1,1395 @@
+//! Left pane of the Desktop 「知识库」 workspace (Obsidian Simplicity):
+//! - Single 36px top row: multi-host KB switcher (`工程架构知识库 ⌄`) left, instant `+` blank note &
+//!   `⋯` menu right (ZERO second tab bar!).
+//! - Single calm scrollable list directly below:
+//!   - Pure flat file tree (`28px` single-line rows, filename stem, ZERO permanent per-row buttons;
+//!     right-click `on_secondary_press` context menu for create note / create folder / rename /
+//!     toggle bookmark / move to trash)
+//!   - Below the tree (separated by generous breathing space): ultra-quiet collapsible sections
+//!     (`书签`, `标签`, `回收站`, all collapsed by default).
+
+use std::collections::BTreeMap;
+
+use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbTreeNode, KbTreeNodeKind};
+use rune::{Color, El, Key, ScrollSpec, Tx, col, edit_access, el, hairline, icon, row, text, text_input};
+use rune_kit::{Menu, MenuItem, Placement, popover, scrim};
+
+use crate::host_bridge::format_relative_timestamp;
+use crate::state::DesktopState;
+use crate::ui::icons;
+use crate::ui::kb::state::{KbTreeContextMenu, agent_policy_label, filename_stem_from_rel_path};
+use crate::ui::kb::{ICON_MORE_HORIZONTAL, ICON_TAG, ICON_TRASH};
+use crate::ui::settings::instant_interactive;
+use crate::ui::theme::{HostDotColor, PigcodeTheme};
+
+pub fn build_kb_left_pane(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let header = build_left_header_row(state, t, layer);
+    let body = build_unified_sidebar_list(state, t);
+    mount_kb_tree_context_menu(state, t, layer);
+
+    col()
+        .key("kb-left-pane")
+        .role("navigation")
+        .label("知识库导航栏")
+        .w(state.kb.left_width)
+        .min_w(0.0)
+        .h_full()
+        .fill(t.content_bg)
+        .child(header)
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(body)
+}
+
+fn build_left_header_row(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let cursor = t.interactive_cursor();
+    let active_kb = state.kb.active_kb();
+    let open = state.kb.kb_switcher_open;
+    let more_open = state.kb.left_more_menu_open;
+    let title = active_kb.map_or_else(|| "选择知识库".to_owned(), |kb| kb.name.clone());
+
+    let mut trigger = instant_interactive(
+        row()
+            .key("kb-switcher-trigger")
+            .role("button")
+            .label(format!("切换知识库：{title}"))
+            .help("切换或管理知识库")
+            .cursor(cursor)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(26.0)
+            .px(6.0)
+            .gap(4.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if open { t.selected } else { Color::TRANSPARENT })
+            .on_press(|s: &mut DesktopState| {
+                s.kb.left_more_menu_open = false;
+                s.kb.kb_switcher_open = !s.kb.kb_switcher_open;
+            })
+            .child(
+                text(title)
+                    .font(t.ty_ui_medium)
+                    .color(t.text_primary)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                icon(&icons::CHEVRON_DOWN, 12.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            ),
+    );
+    if !open {
+        trigger = trigger.hover(t.hover).press(t.selected);
+    }
+
+    let new_note_btn = instant_interactive(
+        el().key("kb-action-new-note")
+            .role("button")
+            .label("新建笔记")
+            .help("新建空白笔记 (⌘N)")
+            .cursor(cursor)
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(|s: &mut DesktopState| {
+                s.kb.left_more_menu_open = false;
+                s.kb.tree_context_menu = None;
+                s.kb_create_blank_note(String::new());
+            })
+            .child(icon(&icons::PLUS, 13.5).color(t.text_secondary).a11y_hidden()),
+    );
+
+    let mut more_btn = instant_interactive(
+        el().key("kb-left-more-btn")
+            .role("button")
+            .label("更多知识库操作")
+            .help("新建目录、今日日记、设置与刷新")
+            .cursor(cursor)
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .fill(if more_open {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(|s: &mut DesktopState| {
+                s.kb.kb_switcher_open = false;
+                s.kb.left_more_menu_open = !s.kb.left_more_menu_open;
+            })
+            .child(
+                icon(&ICON_MORE_HORIZONTAL, 14.0)
+                    .color(if more_open {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .a11y_hidden(),
+            ),
+    );
+    if !more_open {
+        more_btn = more_btn.hover(t.hover).press(t.selected);
+    }
+
+    if more_open {
+        let menu_col = col()
+            .key("kb-left-more-popover")
+            .w(204.0)
+            .padding(6.0)
+            .gap(2.0)
+            .child(switcher_action_row(
+                "kb-menu-new-folder",
+                "新建目录",
+                &icons::FOLDER_PLUS,
+                t,
+                |s| {
+                    s.kb.left_more_menu_open = false;
+                    s.kb_open_new_folder_modal();
+                },
+            ))
+            .child(switcher_action_row(
+                "kb-menu-daily-note",
+                "今日日记",
+                &icons::CALENDAR,
+                t,
+                |s| {
+                    s.kb.left_more_menu_open = false;
+                    let pane = s.kb.active_pane;
+                    s.kb_open_daily_note(pane);
+                },
+            ))
+            .child(switcher_action_row(
+                "kb-menu-refresh",
+                "刷新索引",
+                &icons::REFRESH,
+                t,
+                |s| {
+                    s.kb.left_more_menu_open = false;
+                    if let Some(id) = s.kb.active_kb_id.clone() {
+                        s.kb_refresh_kb_contents(&id);
+                    }
+                },
+            ))
+            .child(el().py(3.0).child(hairline(t.hairline).w_full().a11y_hidden()))
+            .child(switcher_action_row(
+                "kb-left-open-settings",
+                "知识库设置与管理",
+                &icons::SETTINGS,
+                t,
+                |s| {
+                    s.kb.left_more_menu_open = false;
+                    s.kb.settings_open = !s.kb.settings_open;
+                    if s.kb.settings_open
+                        && let Some(kb) = s.kb.active_kb().cloned()
+                    {
+                        s.kb_load_settings_draft(&kb);
+                    }
+                },
+            ));
+
+        layer.push(
+            scrim::<DesktopState>("kb-left-more-scrim", |s| {
+                s.kb.left_more_menu_open = false;
+            })
+            .fill(Color::TRANSPARENT),
+        );
+        let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            "kb-left-more-btn",
+            Placement::BottomEnd,
+            4.0,
+        ));
+    }
+
+    if open {
+        let mut menu_col = col()
+            .key("kb-switcher-popover")
+            .w(284.0)
+            .max_h(380.0)
+            .padding(6.0)
+            .gap(2.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+
+        if state.kb.kbs.is_empty() {
+            menu_col = menu_col.child(
+                el().w_full().py(14.0).px(10.0).child(
+                    text("当前主机暂无知识库，请在下方新建或挂载本地目录")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .wrap(),
+                ),
+            );
+        } else {
+            // Group KBs by host for crystal-clear multi-host scanning.
+            let mut last_host: Option<String> = None;
+            for kb in &state.kb.kbs {
+                if last_host.as_deref() != Some(kb.host_id.0.as_str()) {
+                    last_host = Some(kb.host_id.0.clone());
+                    let host = state.host_meta(&kb.host_id.0);
+                    let hname = host.map_or_else(|| kb.host_id.0.clone(), |h| h.name.clone());
+                    let hdot = host.map_or(HostDotColor::Slate, |h| h.dot);
+                    menu_col = menu_col.child(
+                        row()
+                            .w_full()
+                            .px(8.0)
+                            .pt(6.0)
+                            .pb(2.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                el().size(6.0, 6.0)
+                                    .radius(3.0)
+                                    .fill(hdot.color(t.dark))
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(hname)
+                                    .font(t.ty_small)
+                                    .color(t.text_muted)
+                                    .truncate(),
+                            ),
+                    );
+                }
+
+                let selected = state.kb.active_kb_id.as_ref() == Some(&kb.id);
+                let kid = kb.id.clone();
+                let policy_lbl = agent_policy_label(kb.default_agent_policy);
+                let policy_color = match kb.default_agent_policy {
+                    KbAgentPolicy::ReadOnly => t.text_muted,
+                    KbAgentPolicy::ApprovalWrite => t.text_secondary,
+                    KbAgentPolicy::AutoWrite => t.text_primary,
+                };
+                let mut item = instant_interactive(
+                    row()
+                        .key(format!("kb-switch-opt-{}", kb.id.0))
+                        .role("menuitem")
+                        .label(format!("切换到知识库 {}", kb.name))
+                        .cursor(cursor)
+                        .w_full()
+                        .min_h(34.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if selected {
+                            t.selected
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .on_press(move |s: &mut DesktopState| {
+                            s.kb_select_active(kid.clone());
+                        })
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    text(kb.name.clone())
+                                        .font(t.ty_caption)
+                                        .color(t.text_primary)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(format!("{} 篇笔记 · {}", kb.note_count, policy_lbl))
+                                        .font(t.ty_small)
+                                        .color(policy_color)
+                                        .truncate(),
+                                ),
+                        )
+                        .children(
+                            selected.then(|| icon(&icons::CHECK, 12.0).color(t.text_primary).a11y_hidden()),
+                        ),
+                );
+                if !selected {
+                    item = item.hover(t.hover).press(t.selected);
+                }
+                menu_col = menu_col.child(item);
+            }
+        }
+
+        menu_col = menu_col
+            .child(el().py(3.0).child(hairline(t.hairline).w_full().a11y_hidden()))
+            .child(switcher_action_row(
+                "kb-switch-create",
+                "新建知识库…",
+                &icons::PLUS,
+                t,
+                |s| s.kb_open_create_modal(),
+            ))
+            .child(switcher_action_row(
+                "kb-switch-register",
+                "挂载已有本地目录（零侵入）…",
+                &icons::FOLDER_PLUS,
+                t,
+                |s| s.kb_open_register_modal(),
+            ))
+            .child(switcher_action_row(
+                "kb-switch-settings",
+                "管理与配置全部知识库",
+                &icons::SETTINGS,
+                t,
+                |s| {
+                    s.kb.kb_switcher_open = false;
+                    s.kb.settings_open = true;
+                },
+            ));
+
+        layer.push(
+            scrim::<DesktopState>("kb-switcher-scrim", |s| {
+                s.kb.kb_switcher_open = false;
+            })
+            .fill(Color::TRANSPARENT),
+        );
+        let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            "kb-switcher-trigger",
+            Placement::BottomStart,
+            4.0,
+        ));
+    }
+
+    row()
+        .key("kb-left-header")
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(2.0)
+        .center_y()
+        .child(trigger)
+        .child(new_note_btn)
+        .child(more_btn)
+}
+
+fn switcher_action_row(
+    key: &'static str,
+    label: &'static str,
+    glyph: &'static rune::Icon,
+    t: &PigcodeTheme,
+    on_press: fn(&mut DesktopState),
+) -> El {
+    instant_interactive(
+        row()
+            .key(key)
+            .role("menuitem")
+            .label(label)
+            .cursor(t.interactive_cursor())
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(on_press)
+            .child(icon(glyph, 13.0).color(t.text_secondary).a11y_hidden())
+            .child(text(label).font(t.ty_caption).color(t.text_primary)),
+    )
+}
+
+// ============================================================================
+// Unified Obsidian Scroll List: Pure Flat File Tree + Quiet Collapsible Sections
+// ============================================================================
+
+fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let Some(kb) = state.kb.active_kb() else {
+        return empty_left_placeholder(
+            "尚未创建或挂载知识库",
+            "点击顶部知识库下拉菜单新建或挂载已有本地目录。",
+            t,
+        );
+    };
+    let kb_id = kb.id.clone();
+    let host_id = kb.host_id.clone();
+    let cache = state.kb.caches.get(&kb_id);
+    let nodes = cache.map(|c| c.tree.as_slice()).unwrap_or(&[]);
+
+    let mut list = col()
+        .key("kb-tree-scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(6.0)
+        .pt(6.0)
+        .pb(20.0)
+        .gap(1.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    if nodes.is_empty() {
+        list = list.child(
+            col()
+                .key("kb-tree-empty-placeholder")
+                .w_full()
+                .px(10.0)
+                .py(20.0)
+                .gap(6.0)
+                .child(
+                    text("当前知识库还没有笔记")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text("点击右上角 + 或按 ⌘N 立即创建一篇空白笔记。")
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .wrap(),
+                ),
+        );
+    } else {
+        let active_rel = state
+            .kb
+            .focused_tab()
+            .filter(|tb| tb.kb_id == kb_id)
+            .map(|tb| tb.rel_path.as_str());
+        let mut rows = Vec::new();
+        for node in nodes {
+            append_tree_node(
+                &mut rows,
+                state,
+                &host_id,
+                &kb_id,
+                node,
+                0,
+                active_rel,
+                t,
+            );
+        }
+        list = list.children(rows);
+    }
+
+    // Generous breathing space separating the file tree from ultra-quiet collapsible sections.
+    list = list
+        .child(
+            el().key("kb-sections-divider")
+                .w_full()
+                .pt(20.0)
+                .pb(6.0)
+                .px(6.0)
+                .child(hairline(t.hairline).w_full().a11y_hidden()),
+        )
+        .child(build_bookmarks_section(state, &host_id, &kb_id, t))
+        .child(build_tags_section(state, &host_id, &kb_id, t))
+        .child(build_trash_section(state, &kb_id, t));
+
+    list
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_tree_node(
+    rows: &mut Vec<El>,
+    state: &DesktopState,
+    host_id: &pigcode_protocol::HostId,
+    kb_id: &KbId,
+    node: &KbTreeNode,
+    depth: usize,
+    active_rel: Option<&str>,
+    t: &PigcodeTheme,
+) {
+    let cursor = t.interactive_cursor();
+    let indent = 8.0 + (depth as f32) * 14.0;
+
+    match node.kind {
+        KbTreeNodeKind::Folder => {
+            let expanded = state
+                .kb
+                .caches
+                .get(kb_id)
+                .is_some_and(|c| c.expanded_folders.contains(&node.rel_path));
+            let kid = kb_id.clone();
+            let folder_path = node.rel_path.clone();
+            let folder_ctx = node.rel_path.clone();
+
+            let row_el = instant_interactive(
+                row()
+                    .key(format!("kb-tree-dir-{}", node.rel_path))
+                    .role("button")
+                    .label(format!(
+                        "{}文件夹 {}",
+                        if expanded { "折叠" } else { "展开" },
+                        node.name
+                    ))
+                    .cursor(cursor)
+                    .w_full()
+                    .h(28.0)
+                    .pl(indent)
+                    .pr(8.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.kb.tree_context_menu = None;
+                        let set = &mut s.kb.caches.entry(kid.clone()).or_default().expanded_folders;
+                        if !set.remove(&folder_path) {
+                            set.insert(folder_path.clone());
+                        }
+                    })
+                    .on_secondary_press(move |s: &mut DesktopState, point, _tx: &mut Tx| {
+                        s.kb.kb_switcher_open = false;
+                        s.kb.left_more_menu_open = false;
+                        s.kb.pane_more_menu_open = None;
+                        s.kb.tree_context_menu = Some(KbTreeContextMenu::Folder {
+                            rel_path: folder_ctx.clone(),
+                            point,
+                        });
+                    })
+                    .child(
+                        icon(
+                            if expanded {
+                                &icons::CHEVRON_DOWN
+                            } else {
+                                &icons::CHEVRON_RIGHT
+                            },
+                            10.5,
+                        )
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                    )
+                    .child(
+                        icon(
+                            if expanded {
+                                &icons::FOLDER_OPEN
+                            } else {
+                                &icons::FOLDER
+                            },
+                            13.0,
+                        )
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                    )
+                    .child(
+                        text(node.name.clone())
+                            .font(t.ty_caption)
+                            .color(t.text_secondary)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            );
+            rows.push(row_el);
+
+            if expanded {
+                for child in &node.children {
+                    append_tree_node(rows, state, host_id, kb_id, child, depth + 1, active_rel, t);
+                }
+            }
+        }
+        KbTreeNodeKind::Note => {
+            // Inline rename input row if currently renaming this note (triggered via right-click menu).
+            if let Some(ren) = &state.kb.inline_rename
+                && ren.kb_id == *kb_id
+                && ren.from_rel_path == node.rel_path
+            {
+                let rename_row = row()
+                    .key(format!("kb-tree-rename-{}", node.rel_path))
+                    .w_full()
+                    .h(30.0)
+                    .pl(indent)
+                    .pr(6.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(t.field_bg)
+                    .border(0.5, t.control_border)
+                    .child(
+                        text_input(&ren.edit, t.ty_caption)
+                            .key("kb-inline-rename-input")
+                            .label("重命名笔记路径")
+                            .single_line()
+                            .w_full()
+                            .color(t.text_primary)
+                            .caret(t.text_primary, t.selection_bg)
+                            .on_edit(edit_access(|s: &mut DesktopState| {
+                                if let Some(r) = s.kb.inline_rename.as_mut() {
+                                    &mut r.edit
+                                } else {
+                                    &mut s.kb.fallback_edit
+                                }
+                            }))
+                            .on_input_key(|s: &mut DesktopState, ev, _tx: &mut Tx| match ev.key {
+                                Key::Enter => {
+                                    s.kb_commit_rename();
+                                    true
+                                }
+                                Key::Escape => {
+                                    s.kb.inline_rename = None;
+                                    true
+                                }
+                                _ => false,
+                            }),
+                    )
+                    .child(
+                        instant_interactive(
+                            el().key("kb-inline-rename-ok")
+                                .role("button")
+                                .label("确认重命名")
+                                .size(20.0, 20.0)
+                                .radius(4.0)
+                                .center()
+                                .cursor(cursor)
+                                .hover(t.hover)
+                                .on_press(|s: &mut DesktopState| s.kb_commit_rename())
+                                .child(icon(&icons::CHECK, 12.0).color(t.text_primary).a11y_hidden()),
+                        ),
+                    );
+                rows.push(rename_row);
+                return;
+            }
+
+            let selected = active_rel == Some(node.rel_path.as_str());
+            let display_title = filename_stem_from_rel_path(&node.rel_path);
+
+            let hid_open = host_id.clone();
+            let kid_open = kb_id.clone();
+            let path_open = node.rel_path.clone();
+
+            let kid_ctx = kb_id.clone();
+            let path_ctx = node.rel_path.clone();
+            let title_ctx = display_title.clone();
+
+            // Pure single-line Obsidian tree row — ZERO permanent per-row buttons!
+            let mut item = instant_interactive(
+                row()
+                    .key(format!("kb-tree-note-{}", node.rel_path))
+                    .role("button")
+                    .label(format!("打开笔记 {display_title}"))
+                    .cursor(cursor)
+                    .w_full()
+                    .h(28.0)
+                    .pl(indent + 6.0)
+                    .pr(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if selected {
+                        t.selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press(move |s: &mut DesktopState| {
+                        s.kb.tree_context_menu = None;
+                        let pane = s.kb.active_pane;
+                        s.kb_open_note(
+                            hid_open.clone(),
+                            kid_open.clone(),
+                            path_open.clone(),
+                            pane,
+                            false,
+                            None,
+                        );
+                    })
+                    .on_secondary_press(move |s: &mut DesktopState, point, _tx: &mut Tx| {
+                        s.kb.kb_switcher_open = false;
+                        s.kb.left_more_menu_open = false;
+                        s.kb.pane_more_menu_open = None;
+                        s.kb.tree_context_menu = Some(KbTreeContextMenu::Note {
+                            kb_id: kid_ctx.clone(),
+                            rel_path: path_ctx.clone(),
+                            title: title_ctx.clone(),
+                            point,
+                        });
+                    })
+                    .child(
+                        icon(&icons::FILE_TEXT, 13.0)
+                            .color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            })
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(display_title)
+                            .font(t.ty_caption)
+                            .color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            );
+            if !selected {
+                item = item.hover(t.hover).press(t.selected);
+            }
+            rows.push(item);
+        }
+        KbTreeNodeKind::Asset => {
+            let row_el = row()
+                .key(format!("kb-tree-asset-{}", node.rel_path))
+                .w_full()
+                .h(26.0)
+                .pl(indent + 6.0)
+                .pr(6.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    icon(&icons::FILE_IMAGE, 12.0)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(node.name.clone())
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                );
+            rows.push(row_el);
+        }
+    }
+}
+
+// ============================================================================
+// Right-Click Tree Context Menu (`on_secondary_press`)
+// ============================================================================
+
+fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let Some(ctx) = &state.kb.tree_context_menu else {
+        return;
+    };
+    match ctx {
+        KbTreeContextMenu::Folder { rel_path, point } => {
+            let folder_note = rel_path.clone();
+            let folder_sub = rel_path.clone();
+            let _ = Menu::new("kb-tree-context-menu")
+                .at(point.x, point.y)
+                .open(true)
+                .min_width(172.0)
+                .item(
+                    MenuItem::new("在此新建笔记")
+                        .icon(&icons::PLUS)
+                        .on_select(move |s: &mut DesktopState| {
+                            s.kb.tree_context_menu = None;
+                            s.kb_create_blank_note(folder_note.clone());
+                        }),
+                )
+                .item(
+                    MenuItem::new("新建目录")
+                        .icon(&icons::FOLDER_PLUS)
+                        .on_select(move |s: &mut DesktopState| {
+                            s.kb.tree_context_menu = None;
+                            s.kb_open_new_folder_modal_in(folder_sub.clone());
+                        }),
+                )
+                .on_close(|s: &mut DesktopState| {
+                    s.kb.tree_context_menu = None;
+                })
+                .build(&t.kit, layer);
+        }
+        KbTreeContextMenu::Note {
+            kb_id,
+            rel_path,
+            title,
+            point,
+        } => {
+            let is_bookmarked = state
+                .kb
+                .caches
+                .get(kb_id)
+                .is_some_and(|c| c.bookmarks.iter().any(|b| b.target == *rel_path));
+            let kid_ren = kb_id.clone();
+            let path_ren = rel_path.clone();
+            let kid_bm = kb_id.clone();
+            let path_bm = rel_path.clone();
+            let title_bm = title.clone();
+            let kid_del = kb_id.clone();
+            let path_del = rel_path.clone();
+
+            let _ = Menu::new("kb-tree-context-menu")
+                .at(point.x, point.y)
+                .open(true)
+                .min_width(172.0)
+                .item(
+                    MenuItem::new("重命名")
+                        .icon(&icons::PENCIL)
+                        .on_select(move |s: &mut DesktopState| {
+                            s.kb.tree_context_menu = None;
+                            let tab_id = s
+                                .kb
+                                .find_tab_for_note(&kid_ren, &path_ren)
+                                .map(|(_, tid)| tid);
+                            s.kb_begin_rename(kid_ren.clone(), path_ren.clone(), tab_id);
+                        }),
+                )
+                .item(
+                    MenuItem::new(if is_bookmarked { "取消书签" } else { "切换书签" })
+                        .icon(if is_bookmarked {
+                            &icons::BOOKMARK_FILLED
+                        } else {
+                            &icons::BOOKMARK
+                        })
+                        .on_select(move |s: &mut DesktopState| {
+                            s.kb.tree_context_menu = None;
+                            s.kb_toggle_bookmark(
+                                kid_bm.clone(),
+                                path_bm.clone(),
+                                title_bm.clone(),
+                            );
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("移入回收站")
+                        .icon(&ICON_TRASH)
+                        .on_select(move |s: &mut DesktopState| {
+                            s.kb.tree_context_menu = None;
+                            s.kb_delete_note(kid_del.clone(), path_del.clone());
+                        }),
+                )
+                .on_close(|s: &mut DesktopState| {
+                    s.kb.tree_context_menu = None;
+                })
+                .build(&t.kit, layer);
+        }
+    }
+}
+
+// ============================================================================
+// Ultra-Quiet Collapsible Secondary Sections (Bookmarks / Tags / Trash)
+// ============================================================================
+
+fn build_collapsible_section_header(
+    key: &'static str,
+    label: &'static str,
+    count: usize,
+    expanded: bool,
+    t: &PigcodeTheme,
+    on_press: fn(&mut DesktopState),
+) -> El {
+    instant_interactive(
+        row()
+            .key(key)
+            .role("button")
+            .label(format!(
+                "{}{label}",
+                if expanded { "收起" } else { "展开" }
+            ))
+            .cursor(t.interactive_cursor())
+            .w_full()
+            .h(26.0)
+            .px(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(on_press)
+            .child(
+                icon(
+                    if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    10.0,
+                )
+                .color(t.text_muted)
+                .a11y_hidden(),
+            )
+            .child(
+                text(label)
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .grow(1.0),
+            )
+            .children((count > 0).then(|| {
+                text(count.to_string())
+                    .font(t.ty_small)
+                    .color(t.text_muted.alpha(0.7))
+            })),
+    )
+}
+
+fn build_bookmarks_section(
+    state: &DesktopState,
+    host_id: &pigcode_protocol::HostId,
+    kb_id: &KbId,
+    t: &PigcodeTheme,
+) -> El {
+    let items = state
+        .kb
+        .caches
+        .get(kb_id)
+        .map(|c| c.bookmarks.as_slice())
+        .unwrap_or(&[]);
+    let expanded = state.kb.sidebar_bookmarks_open;
+
+    let mut section = col()
+        .key("kb-section-bookmarks-wrap")
+        .w_full()
+        .gap(1.0)
+        .child(build_collapsible_section_header(
+            "kb-section-bookmarks",
+        "书签",
+        items.len(),
+        expanded,
+        t,
+        |s| s.kb.sidebar_bookmarks_open = !s.kb.sidebar_bookmarks_open,
+    ));
+
+    if !expanded {
+        return section;
+    }
+
+    if items.is_empty() {
+        return section.child(
+            el().w_full().pl(22.0).pr(8.0).py(4.0).child(
+                text("暂无书签")
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            ),
+        );
+    }
+
+    let cursor = t.interactive_cursor();
+    for (idx, item) in items.iter().enumerate() {
+        let title = filename_stem_from_rel_path(&item.target);
+        let hid = host_id.clone();
+        let kid = kb_id.clone();
+        let target = item.target.clone();
+        let kid_rm = kb_id.clone();
+        let target_rm = item.target.clone();
+        let title_rm = title.clone();
+
+        section = section.child(instant_interactive(
+            row()
+                .key(format!("kb-bookmark-{idx}"))
+                .role("button")
+                .label(format!("打开书签 {title}"))
+                .cursor(cursor)
+                .w_full()
+                .h(26.0)
+                .pl(20.0)
+                .pr(6.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    let pane = s.kb.active_pane;
+                    s.kb_open_note(hid.clone(), kid.clone(), target.clone(), pane, false, None);
+                })
+                .child(
+                    icon(&icons::BOOKMARK_FILLED, 11.5)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(title)
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(instant_interactive(
+                    el().key(format!("kb-bookmark-rm-{idx}"))
+                        .role("button")
+                        .label(format!("取消收藏 {title_rm}"))
+                        .size(18.0, 18.0)
+                        .radius(4.0)
+                        .center()
+                        .cursor(cursor)
+                        .hover(t.selected)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.kb_toggle_bookmark(
+                                kid_rm.clone(),
+                                target_rm.clone(),
+                                title_rm.clone(),
+                            );
+                        })
+                        .child(icon(&icons::CLOSE, 10.0).color(t.text_muted).a11y_hidden()),
+                )),
+        ));
+    }
+    section
+}
+
+fn build_tags_section(
+    state: &DesktopState,
+    host_id: &pigcode_protocol::HostId,
+    kb_id: &KbId,
+    t: &PigcodeTheme,
+) -> El {
+    let summaries = state
+        .kb
+        .caches
+        .get(kb_id)
+        .map(|c| c.note_summaries.as_slice())
+        .unwrap_or(&[]);
+
+    // Expand nested `#parent/child` tags so parent prefix counts include all descendant notes.
+    let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for note in summaries {
+        let mut seen_for_note = std::collections::HashSet::new();
+        for raw_tag in &note.tags {
+            let clean = raw_tag.trim().trim_start_matches('#');
+            if clean.is_empty() {
+                continue;
+            }
+            let mut acc = String::new();
+            for part in clean.split('/') {
+                if part.is_empty() {
+                    continue;
+                }
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                if seen_for_note.insert(acc.clone()) {
+                    *tag_counts.entry(acc.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let expanded = state.kb.sidebar_tags_open;
+    let mut section = col()
+        .key("kb-section-tags-wrap")
+        .w_full()
+        .gap(1.0)
+        .child(build_collapsible_section_header(
+            "kb-section-tags",
+        "标签",
+        tag_counts.len(),
+        expanded,
+        t,
+        |s| s.kb.sidebar_tags_open = !s.kb.sidebar_tags_open,
+    ));
+
+    if !expanded {
+        return section;
+    }
+
+    if tag_counts.is_empty() {
+        return section.child(
+            el().w_full().pl(22.0).pr(8.0).py(4.0).child(
+                text("暂无标签")
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            ),
+        );
+    }
+
+    let cursor = t.interactive_cursor();
+    for (tag, count) in &tag_counts {
+        let depth = tag.matches('/').count();
+        let active = state.kb.selected_tag.as_deref() == Some(tag.as_str());
+        let leaf = tag.rsplit('/').next().unwrap_or(tag);
+        let tag_for_click = tag.clone();
+        let mut row_el = instant_interactive(
+            row()
+                .key(format!("kb-tag-item-{tag}"))
+                .role("button")
+                .label(format!("按标签 #{tag} 筛选"))
+                .cursor(cursor)
+                .w_full()
+                .h(26.0)
+                .pl(18.0 + (depth as f32) * 12.0)
+                .pr(8.0)
+                .gap(5.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    let next = if s.kb.selected_tag.as_deref() == Some(tag_for_click.as_str()) {
+                        None
+                    } else {
+                        Some(tag_for_click.clone())
+                    };
+                    s.kb_select_tag_filter(next);
+                })
+                .child(icon(&ICON_TAG, 11.5).color(t.text_muted).a11y_hidden())
+                .child(
+                    text(format!("#{leaf}"))
+                        .font(t.ty_caption)
+                        .color(if active {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(text(count.to_string()).font(t.ty_small).color(t.text_muted)),
+        );
+        if !active {
+            row_el = row_el.hover(t.hover).press(t.selected);
+        }
+        section = section.child(row_el);
+    }
+
+    if let Some(sel_tag) = &state.kb.selected_tag {
+        section = section
+            .child(el().py(4.0).px(12.0).child(hairline(t.hairline).w_full().a11y_hidden()))
+            .child(
+                el().pl(18.0).pb(2.0).child(
+                    text(format!("包含 #{sel_tag}"))
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+            );
+
+        let local_matches: Vec<(String, String)> = if !state.kb.tag_filter_hits.is_empty() {
+            state
+                .kb
+                .tag_filter_hits
+                .iter()
+                .map(|h| (h.note.rel_path.clone(), filename_stem_from_rel_path(&h.note.rel_path)))
+                .collect()
+        } else {
+            summaries
+                .iter()
+                .filter(|n| {
+                    n.tags.iter().any(|tg| {
+                        let c = tg.trim().trim_start_matches('#');
+                        c == sel_tag || c.starts_with(&format!("{sel_tag}/"))
+                    })
+                })
+                .map(|n| (n.rel_path.clone(), filename_stem_from_rel_path(&n.rel_path)))
+                .collect()
+        };
+
+        for (rel_path, title) in local_matches {
+            let hid = host_id.clone();
+            let kid = kb_id.clone();
+            let rel_open = rel_path.clone();
+            section = section.child(instant_interactive(
+                row()
+                    .key(format!("kb-tag-hit-{rel_path}"))
+                    .role("button")
+                    .label(format!("打开标签筛选结果 {title}"))
+                    .cursor(cursor)
+                    .w_full()
+                    .h(26.0)
+                    .pl(20.0)
+                    .pr(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| {
+                        let pane = s.kb.active_pane;
+                        s.kb_open_note(hid.clone(), kid.clone(), rel_open.clone(), pane, false, None);
+                    })
+                    .child(icon(&icons::FILE_TEXT, 11.5).color(t.text_muted).a11y_hidden())
+                    .child(
+                        text(title)
+                            .font(t.ty_caption)
+                            .color(t.text_primary)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            ));
+        }
+    }
+
+    section
+}
+
+fn build_trash_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
+    let items = state
+        .kb
+        .caches
+        .get(kb_id)
+        .map(|c| c.trash.as_slice())
+        .unwrap_or(&[]);
+    let expanded = state.kb.sidebar_trash_open;
+
+    let mut section = col()
+        .key("kb-section-trash-wrap")
+        .w_full()
+        .gap(2.0)
+        .child(build_collapsible_section_header(
+            "kb-section-trash",
+        "回收站",
+        items.len(),
+        expanded,
+        t,
+        |s| {
+            s.kb.sidebar_trash_open = !s.kb.sidebar_trash_open;
+            if s.kb.sidebar_trash_open
+                && let Some(kb) = s.kb.active_kb().cloned()
+                && s.live_mode
+            {
+                s.send_bridge(crate::host_bridge::BridgeCommand::KbTrashList {
+                    host_id: kb.host_id,
+                    kb_id: kb.id,
+                });
+            }
+        },
+    ));
+
+    if !expanded {
+        return section;
+    }
+
+    if items.is_empty() {
+        return section.child(
+            el().w_full().pl(22.0).pr(8.0).py(4.0).child(
+                text("回收站为空")
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            ),
+        );
+    }
+
+    let cursor = t.interactive_cursor();
+    let kid_purge_all = kb_id.clone();
+    section = section.child(
+        row()
+            .key("kb-trash-header")
+            .w_full()
+            .h(24.0)
+            .pl(20.0)
+            .pr(6.0)
+            .center_y()
+            .child(
+                text(format!("{} 项待清理", items.len()))
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .grow(1.0),
+            )
+            .child(instant_interactive(
+                el().key("kb-trash-purge-all")
+                    .role("button")
+                    .label("清空全部回收站")
+                    .cursor(cursor)
+                    .px(6.0)
+                    .h(20.0)
+                    .radius(4.0)
+                    .center()
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.kb_purge_trash(kid_purge_all.clone(), None);
+                    })
+                    .child(text("清空").font(t.ty_small).color(t.danger)),
+            )),
+    );
+
+    for item in items {
+        let kid_res = kb_id.clone();
+        let tid_res = item.id.clone();
+        let kid_del = kb_id.clone();
+        let tid_del = item.id.clone();
+
+        section = section.child(
+            col()
+                .key(format!("kb-trash-item-{}", item.id.0))
+                .w_full()
+                .pl(20.0)
+                .pr(6.0)
+                .py(5.0)
+                .gap(3.0)
+                .child(
+                    text(filename_stem_from_rel_path(&item.original_path))
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        item.original_path,
+                        format_relative_timestamp(&item.deleted_at)
+                    ))
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .truncate(),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .pt(2.0)
+                        .child(instant_interactive(
+                            el().key(format!("kb-trash-restore-{}", item.id.0))
+                                .role("button")
+                                .label(format!("恢复笔记 {}", item.title))
+                                .cursor(cursor)
+                                .h(22.0)
+                                .px(8.0)
+                                .radius(11.0)
+                                .center()
+                                .border(0.5, t.control_border)
+                                .hover(t.hover)
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.kb_restore_trash_item(kid_res.clone(), tid_res.clone());
+                                })
+                                .child(text("恢复").font(t.ty_small).color(t.text_primary)),
+                        ))
+                        .child(instant_interactive(
+                            el().key(format!("kb-trash-purge-{}", item.id.0))
+                                .role("button")
+                                .label(format!("彻底删除 {}", item.title))
+                                .cursor(cursor)
+                                .h(22.0)
+                                .px(7.0)
+                                .radius(11.0)
+                                .center()
+                                .hover(t.hover)
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.kb_purge_trash(kid_del.clone(), Some(tid_del.clone()));
+                                })
+                                .child(text("彻底删除").font(t.ty_small).color(t.danger)),
+                        )),
+                ),
+        );
+    }
+
+    section
+}
+
+fn empty_left_placeholder(title: &'static str, desc: &'static str, t: &PigcodeTheme) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .px(14.0)
+        .py(24.0)
+        .gap(6.0)
+        .child(text(title).font(t.ty_ui_medium).color(t.text_primary))
+        .child(text(desc).font(t.ty_caption).color(t.text_muted).wrap())
+}

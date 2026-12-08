@@ -1514,8 +1514,8 @@ class _DisplayMutation {
 
 TextStyle _baseTextStyle(PigcodeColors colors) {
   return TextStyle(
-    fontSize: 15,
-    height: 1.6,
+    fontSize: 16,
+    height: 1.625,
     fontWeight: FontWeight.w400,
     color: colors.textBody,
   );

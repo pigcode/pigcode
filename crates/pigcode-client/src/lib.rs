@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use bots::{BotRpcExt, BotsState, MAX_CACHED_ROUTINE_RUNS_PER_BOT, is_item_snoozed_at};
+pub use pigcode_protocol::kb;
 pub use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
@@ -341,6 +342,265 @@ pub trait CapabilityRpcExt: HostRpcCaller {
 
 impl<T: HostRpcCaller + ?Sized> CapabilityRpcExt for T {}
 
+/// Extension trait providing strongly-typed async Knowledge Base (`kb.*`) RPCs over any [`HostRpcCaller`].
+pub trait KbRpcExt: HostRpcCaller {
+    fn call_kb_typed<'a, P, R>(
+        &'a self,
+        method: &'a str,
+        params: &'a P,
+    ) -> ClientRpcFuture<'a, Result<R, Self::Error>>
+    where
+        P: Serialize + Sync,
+        R: DeserializeOwned + Send + 'static,
+    {
+        Box::pin(async move {
+            let encoded = serde_json::to_value(params)?;
+            let raw = self.call_json_rpc(method, Some(encoded)).await?;
+            Ok(serde_json::from_value(raw)?)
+        })
+    }
+
+    fn kb_list<'a>(
+        &'a self,
+        params: &'a kb::KbListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbListResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_LIST, params)
+    }
+
+    fn kb_create<'a>(
+        &'a self,
+        params: &'a kb::KbCreateParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbCreateResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_CREATE, params)
+    }
+
+    fn kb_register<'a>(
+        &'a self,
+        params: &'a kb::KbRegisterParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbRegisterResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_REGISTER, params)
+    }
+
+    fn kb_unregister<'a>(
+        &'a self,
+        params: &'a kb::KbUnregisterParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbUnregisterResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_UNREGISTER, params)
+    }
+
+    fn kb_configure<'a>(
+        &'a self,
+        params: &'a kb::KbConfigureParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbConfigureResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_CONFIGURE, params)
+    }
+
+    fn kb_mount_project<'a>(
+        &'a self,
+        params: &'a kb::KbMountProjectParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbMountProjectResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_MOUNT_PROJECT, params)
+    }
+
+    fn kb_unmount_project<'a>(
+        &'a self,
+        params: &'a kb::KbUnmountProjectParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbUnmountProjectResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_UNMOUNT_PROJECT, params)
+    }
+
+    fn kb_reindex<'a>(
+        &'a self,
+        params: &'a kb::KbReindexParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbReindexResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_REINDEX, params)
+    }
+
+    fn kb_tree<'a>(
+        &'a self,
+        params: &'a kb::KbTreeParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTreeResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TREE, params)
+    }
+
+    fn kb_subscribe<'a>(
+        &'a self,
+        params: &'a kb::KbSubscribeParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbSubscribeResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_SUBSCRIBE, params)
+    }
+
+    fn kb_unsubscribe<'a>(
+        &'a self,
+        params: &'a kb::KbUnsubscribeParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbUnsubscribeResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_UNSUBSCRIBE, params)
+    }
+
+    fn kb_note_read<'a>(
+        &'a self,
+        params: &'a kb::KbNoteReadParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbNoteReadResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_NOTE_READ, params)
+    }
+
+    fn kb_note_create<'a>(
+        &'a self,
+        params: &'a kb::KbNoteCreateParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbNoteCreateResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_NOTE_CREATE, params)
+    }
+
+    fn kb_note_update<'a>(
+        &'a self,
+        params: &'a kb::KbNoteUpdateParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbNoteUpdateResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_NOTE_UPDATE, params)
+    }
+
+    fn kb_note_rename<'a>(
+        &'a self,
+        params: &'a kb::KbNoteRenameParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbNoteRenameResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_NOTE_RENAME, params)
+    }
+
+    fn kb_note_delete<'a>(
+        &'a self,
+        params: &'a kb::KbNoteDeleteParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbNoteDeleteResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_NOTE_DELETE, params)
+    }
+
+    fn kb_note_restore<'a>(
+        &'a self,
+        params: &'a kb::KbNoteRestoreParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbNoteRestoreResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_NOTE_RESTORE, params)
+    }
+
+    fn kb_trash_list<'a>(
+        &'a self,
+        params: &'a kb::KbTrashListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTrashListResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TRASH_LIST, params)
+    }
+
+    fn kb_trash_purge<'a>(
+        &'a self,
+        params: &'a kb::KbTrashPurgeParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTrashPurgeResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TRASH_PURGE, params)
+    }
+
+    fn kb_history_list<'a>(
+        &'a self,
+        params: &'a kb::KbHistoryListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbHistoryListResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_HISTORY_LIST, params)
+    }
+
+    fn kb_history_diff<'a>(
+        &'a self,
+        params: &'a kb::KbHistoryDiffParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbHistoryDiffResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_HISTORY_DIFF, params)
+    }
+
+    fn kb_history_restore<'a>(
+        &'a self,
+        params: &'a kb::KbHistoryRestoreParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbHistoryRestoreResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_HISTORY_RESTORE, params)
+    }
+
+    fn kb_search<'a>(
+        &'a self,
+        params: &'a kb::KbSearchParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbSearchResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_SEARCH, params)
+    }
+
+    fn kb_links_backlinks<'a>(
+        &'a self,
+        params: &'a kb::KbLinksBacklinksParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbLinksBacklinksResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_LINKS_BACKLINKS, params)
+    }
+
+    fn kb_links_outlinks<'a>(
+        &'a self,
+        params: &'a kb::KbLinksOutlinksParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbLinksOutlinksResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_LINKS_OUTLINKS, params)
+    }
+
+    fn kb_graph_local<'a>(
+        &'a self,
+        params: &'a kb::KbGraphLocalParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbGraphResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_GRAPH_LOCAL, params)
+    }
+
+    fn kb_type_list<'a>(
+        &'a self,
+        params: &'a kb::KbTypeListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTypeListResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TYPE_LIST, params)
+    }
+
+    fn kb_template_list<'a>(
+        &'a self,
+        params: &'a kb::KbTemplateListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTemplateListResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TEMPLATE_LIST, params)
+    }
+
+    fn kb_template_apply<'a>(
+        &'a self,
+        params: &'a kb::KbTemplateApplyParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTemplateApplyResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TEMPLATE_APPLY, params)
+    }
+
+    fn kb_daily_open<'a>(
+        &'a self,
+        params: &'a kb::KbDailyOpenParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbDailyOpenResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_DAILY_OPEN, params)
+    }
+
+    fn kb_bookmarks_list<'a>(
+        &'a self,
+        params: &'a kb::KbBookmarksListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbBookmarksListResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_BOOKMARKS_LIST, params)
+    }
+
+    fn kb_bookmarks_set<'a>(
+        &'a self,
+        params: &'a kb::KbBookmarksSetParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbBookmarksSetResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_BOOKMARKS_SET, params)
+    }
+
+    fn kb_asset_read_chunk<'a>(
+        &'a self,
+        params: &'a kb::KbAssetReadChunkParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbAssetReadChunkResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_ASSET_READ_CHUNK, params)
+    }
+
+    fn kb_asset_upload_chunk<'a>(
+        &'a self,
+        params: &'a kb::KbAssetUploadChunkParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbAssetUploadChunkResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_ASSET_UPLOAD_CHUNK, params)
+    }
+}
+
+impl<T: HostRpcCaller + ?Sized> KbRpcExt for T {}
+
 /// Active transport channel connecting this client to a Host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -440,6 +700,7 @@ pub struct ClientStore {
     worktrees: BTreeMap<String, Vec<WorktreeSummary>>,
     capabilities_revisions: BTreeMap<String, u64>,
     bots: BotsState,
+    kbs_by_host: BTreeMap<String, Vec<kb::KbSummary>>,
 }
 
 impl ClientStore {
@@ -476,6 +737,7 @@ impl ClientStore {
         let _ = self.hosts.remove(&host_id.0);
         let _ = self.host_slots.remove(&host_id.0);
         let _ = self.capabilities_revisions.remove(&host_id.0);
+        let _ = self.kbs_by_host.remove(&host_id.0);
         let removed_projects: Vec<String> = self
             .project_hosts
             .iter()
@@ -688,6 +950,25 @@ impl ClientStore {
             .unwrap_or(0)
     }
 
+    /// Replaces the complete Knowledge Base list cached for `host_id`.
+    pub fn set_host_kbs(&mut self, host_id: &HostId, kbs: Vec<kb::KbSummary>) {
+        self.kbs_by_host.insert(host_id.0.clone(), kbs);
+    }
+
+    /// Returns cached Knowledge Base summaries belonging to `host_id`.
+    #[must_use]
+    pub fn host_kbs(&self, host_id: &HostId) -> &[kb::KbSummary] {
+        self.kbs_by_host
+            .get(&host_id.0)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Iterates over all Knowledge Base summaries across every known host.
+    pub fn all_kbs(&self) -> impl Iterator<Item = &kb::KbSummary> {
+        self.kbs_by_host.values().flat_map(|v| v.iter())
+    }
+
     /// Reduces a [`HostEvent`] without explicit host tagging (kept for M0/M1 compatibility).
     ///
     /// Events that embed their own `host_id` (`BotChanged`, `BotTaskChanged`, `BotItemChanged`)
@@ -888,9 +1169,23 @@ impl ClientStore {
                     self.bots.apply_event(&hid, &event);
                 }
             }
-            HostEvent::KbChanged { .. }
-            | HostEvent::KbNoteChanged { .. }
-            | HostEvent::KbSchemaChanged { .. } => {}
+            HostEvent::KbChanged {
+                kb_id, kind, kb, ..
+            } => {
+                if let Some(hid) = host_id {
+                    let list = self.kbs_by_host.entry(hid.0.clone()).or_default();
+                    if kind == kb::KbChangeKind::Unregistered {
+                        list.retain(|entry| entry.id != kb_id);
+                    } else if let Some(summary) = kb {
+                        if let Some(slot) = list.iter_mut().find(|entry| entry.id == summary.id) {
+                            *slot = summary;
+                        } else {
+                            list.push(summary);
+                        }
+                    }
+                }
+            }
+            HostEvent::KbNoteChanged { .. } | HostEvent::KbSchemaChanged { .. } => {}
         }
     }
 
@@ -1649,5 +1944,100 @@ mod tests {
             "2026-12-10T13:15:00Z",
             "newer home-thread assistant event must advance cached Bot updated_at"
         );
+    }
+
+    #[tokio::test]
+    async fn kb_rpc_ext_and_store_sync_and_conflict_detail() {
+        let host_id = HostId("host_kb_test".into());
+        let sample_kb = kb::KbSummary {
+            id: kb::KbId("kb_01TEST00000000000000000000".into()),
+            host_id: host_id.clone(),
+            name: "架构知识库".into(),
+            root_path: Some("/tmp/kb-arch".into()),
+            description: "核心设计".into(),
+            global_enabled: true,
+            default_agent_policy: kb::KbAgentPolicy::ApprovalWrite,
+            trash_retention_days: 30,
+            has_meta_layer: true,
+            note_count: 2,
+            mounted_projects: Vec::new(),
+            created_at: "2026-12-07T00:00:00Z".into(),
+            updated_at: "2026-12-07T00:00:00Z".into(),
+        };
+
+        let mut store = ClientStore::new();
+        store.set_host_kbs(&host_id, vec![sample_kb.clone()]);
+        assert_eq!(store.host_kbs(&host_id).len(), 1);
+        assert_eq!(store.all_kbs().count(), 1);
+
+        let mut updated_kb = sample_kb.clone();
+        updated_kb.name = "更新后知识库".into();
+        store.apply_event_for_host(
+            &host_id,
+            HostEvent::KbChanged {
+                kb_id: sample_kb.id.clone(),
+                kind: kb::KbChangeKind::Updated,
+                kb: Some(updated_kb),
+                indexed_notes: Some(3),
+                total_notes: Some(3),
+            },
+        );
+        assert_eq!(store.host_kbs(&host_id)[0].name, "更新后知识库");
+
+        store.apply_event_for_host(
+            &host_id,
+            HostEvent::KbChanged {
+                kb_id: sample_kb.id.clone(),
+                kind: kb::KbChangeKind::Unregistered,
+                kb: None,
+                indexed_notes: None,
+                total_notes: None,
+            },
+        );
+        assert!(store.host_kbs(&host_id).is_empty());
+
+        // Verify KbConflictDetail extraction from RemoteClientError::Rpc
+        let conflict = kb::KbConflictDetail {
+            kb_id: sample_kb.id.clone(),
+            note_key: "nt_01TEST".into(),
+            rel_path: "intro.md".into(),
+            expected_revision: 1,
+            current_revision: 2,
+            remote_note: kb::KbNoteDetail {
+                summary: kb::KbNoteSummary {
+                    note_key: "nt_01TEST".into(),
+                    note_id: Some("nt_01TEST".into()),
+                    rel_path: "intro.md".into(),
+                    folder: String::new(),
+                    title: "Intro".into(),
+                    note_type: None,
+                    aliases: Vec::new(),
+                    tags: Vec::new(),
+                    revision: 2,
+                    byte_size: 12,
+                    word_count: 2,
+                    backlink_count: 0,
+                    outlink_count: 0,
+                    has_frontmatter: false,
+                    created_at: "2026-12-07T00:00:00Z".into(),
+                    updated_at: "2026-12-07T00:00:01Z".into(),
+                },
+                raw_content: "# Remote\n".into(),
+                body: "# Remote\n".into(),
+                content_sha256: "abc".into(),
+                properties: BTreeMap::new(),
+                source: None,
+                diagnostics: Vec::new(),
+                anchors: Vec::new(),
+            },
+        };
+        let err = RemoteClientError::Rpc {
+            code: pigcode_protocol::rpc::ErrorCode::Conflict,
+            message: "revision mismatch".into(),
+            details: Some(serde_json::to_value(&conflict).expect("encode conflict")),
+        };
+        let extracted = err.kb_conflict_detail().expect("extract KbConflictDetail");
+        assert_eq!(extracted.current_revision, 2);
+        assert_eq!(extracted.remote_note.raw_content, "# Remote\n");
     }
 }

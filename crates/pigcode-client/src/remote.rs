@@ -200,7 +200,27 @@ pub enum RemoteClientError {
     #[error("remote session closed")]
     Closed,
     #[error("RPC error ({code:?}): {message}")]
-    Rpc { code: ErrorCode, message: String },
+    Rpc {
+        code: ErrorCode,
+        message: String,
+        details: Option<Value>,
+    },
+}
+
+impl RemoteClientError {
+    /// Extracts structured [`KbConflictDetail`] when this error is an optimistic concurrency
+    /// `ErrorCode::Conflict` response from `kb.note.update` / `kb.note.rename`.
+    #[must_use]
+    pub fn kb_conflict_detail(&self) -> Option<pigcode_protocol::kb::KbConflictDetail> {
+        match self {
+            Self::Rpc {
+                code: ErrorCode::Conflict,
+                details: Some(val),
+                ..
+            } => serde_json::from_value(val.clone()).ok(),
+            _ => None,
+        }
+    }
 }
 
 /// Active authenticated JSON-RPC 2.0 session to one remote Pigcode Host (`DeviceRole::Desktop`).
@@ -345,6 +365,7 @@ impl RemoteRpcSession {
                 .map_err(|err| RemoteClientError::Rpc {
                     code: err.code,
                     message: err.message,
+                    details: err.details,
                 })
         };
         tokio::select! {

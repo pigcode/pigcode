@@ -3337,6 +3337,32 @@ fn scene_settings_subagents_model_picker_dark(s: &mut DesktopState) {
     configure_settings_subagents_editor_scene(s, true, true);
 }
 
+fn scene_kb_workspace_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.load_kb_workspace_scene_fixture(false);
+}
+
+fn scene_kb_workspace_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.load_kb_workspace_scene_fixture(false);
+}
+
+fn scene_kb_workspace_inspector_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.load_kb_workspace_scene_fixture(false);
+    s.kb.inspector.open = true;
+}
+
+fn scene_kb_workspace_settings_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.load_kb_workspace_scene_fixture(true);
+}
+
+fn scene_kb_workspace_settings_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.load_kb_workspace_scene_fixture(true);
+}
+
 const BASE_SINGLE_INSTANCE_ID: &str = "dev.pigcode.desktop";
 
 fn desktop_single_instance_id_for_paths(
@@ -4094,6 +4120,14 @@ fn main() {
         ("home-first-use-dark", scene_home_first_use_dark),
         ("assistant-create-light", scene_assistant_create_light),
         ("assistant-create-dark", scene_assistant_create_dark),
+        ("kb-workspace-light", scene_kb_workspace_light),
+        ("kb-workspace-dark", scene_kb_workspace_dark),
+        (
+            "kb-workspace-inspector-light",
+            scene_kb_workspace_inspector_light,
+        ),
+        ("kb-workspace-settings-light", scene_kb_workspace_settings_light),
+        ("kb-workspace-settings-dark", scene_kb_workspace_settings_dark),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());

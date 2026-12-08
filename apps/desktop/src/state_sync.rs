@@ -137,6 +137,7 @@ impl DesktopState {
         self.settings.remote_pairing_banner = None;
         self.restored_initial_thread = false;
         self.pending_read_receipts.clear();
+        self.kb.clear_for_live_boot();
     }
 
     /// Pushes Rune's runtime `(sans, mono)` slot families whenever `appearance.code_font` changes
@@ -293,6 +294,7 @@ impl DesktopState {
         if self.settings.add_agent_wizard.open {
             changed |= self.poll_registry_search(Instant::now());
         }
+        changed |= self.poll_kb_autosave();
         if self.poll_usage_dashboard() {
             changed = true;
         }
@@ -325,6 +327,9 @@ impl DesktopState {
 
     /// Applies one `BridgeEvent` cleanly into `ClientStore` and derived UI state.
     pub fn apply_bridge_event(&mut self, event: BridgeEvent) {
+        let Some(event) = self.kb_apply_bridge_event(event) else {
+            return;
+        };
         match event {
             BridgeEvent::UiPrefsLoaded(prefs) => self.apply_ui_prefs(prefs),
             BridgeEvent::OfflineSnapshotLoaded(snap) => {
@@ -360,6 +365,9 @@ impl DesktopState {
             BridgeEvent::HostHydrated(payload) => {
                 let host_id = payload.slot.summary.id.clone();
                 let is_remote = !payload.slot.summary.is_local;
+                if self.kb_feature_enabled() && payload.slot.summary.online {
+                    self.send_bridge(BridgeCommand::KbList { host_id: host_id.clone() });
+                }
                 if !is_remote && self.bots.migrated_home_schedule_bot_id.is_none() {
                     self.refresh_migrated_home_schedule_bot_cache();
                 }
@@ -999,6 +1007,7 @@ impl DesktopState {
                     _ => {}
                 }
 
+                self.kb_handle_host_event(&host_id, &event);
                 self.store.apply_event_for_host(&host_id, event);
                 for key in bot_removed_item_keys {
                     self.prune_bot_item_state(&key);
@@ -3038,6 +3047,33 @@ impl DesktopState {
                 self.apply_bot_bridge_event(event);
             }
             BridgeEvent::Toast(msg) | BridgeEvent::Error(msg) => self.show_toast(msg),
+            // All `BridgeEvent::Kb*` variants are intercepted earlier by `kb_apply_bridge_event`.
+            BridgeEvent::KbListLoaded { .. }
+            | BridgeEvent::KbFolderPicked { .. }
+            | BridgeEvent::KbMutated { .. }
+            | BridgeEvent::KbUnregistered { .. }
+            | BridgeEvent::KbReindexed { .. }
+            | BridgeEvent::KbTreeLoaded { .. }
+            | BridgeEvent::KbNoteLoaded { .. }
+            | BridgeEvent::KbNoteCreated { .. }
+            | BridgeEvent::KbNoteUpdated { .. }
+            | BridgeEvent::KbNoteConflict { .. }
+            | BridgeEvent::KbNoteSaveFailed { .. }
+            | BridgeEvent::KbNoteRenamed { .. }
+            | BridgeEvent::KbNoteDeleted { .. }
+            | BridgeEvent::KbNoteRestored { .. }
+            | BridgeEvent::KbTrashLoaded { .. }
+            | BridgeEvent::KbTrashPurged { .. }
+            | BridgeEvent::KbHistoryLoaded { .. }
+            | BridgeEvent::KbHistoryDiffLoaded { .. }
+            | BridgeEvent::KbHistoryRestored { .. }
+            | BridgeEvent::KbSearchLoaded { .. }
+            | BridgeEvent::KbLinksLoaded { .. }
+            | BridgeEvent::KbTypesLoaded { .. }
+            | BridgeEvent::KbTemplatesLoaded { .. }
+            | BridgeEvent::KbBookmarksLoaded { .. }
+            | BridgeEvent::KbAssetLoaded { .. }
+            | BridgeEvent::KbAssetFailed { .. } => {}
         }
     }
 
@@ -7150,6 +7186,7 @@ impl DesktopState {
             bot_channel_drafts,
             bot_pinned_messages,
             bot_welcome_dismissed,
+            kb_enabled: Some(self.settings.kb_enabled),
         })));
     }
 
@@ -7223,6 +7260,9 @@ impl DesktopState {
         }
         if let Some(show_entry) = prefs.show_cua_composer_entry {
             self.settings.show_cua_composer_entry = show_entry;
+        }
+        if let Some(kb_on) = prefs.kb_enabled {
+            self.settings.kb_enabled = kb_on;
         }
         self.usage_ring_instance_id = prefs.usage_ring_instance_id;
         self.pending_restore_thread_id = prefs.last_thread_id;

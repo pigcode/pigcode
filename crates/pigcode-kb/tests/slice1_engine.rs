@@ -17,11 +17,12 @@ use std::time::Instant;
 use chrono::{Duration, NaiveDate, Utc};
 use pigcode_kb::{
     CreateNoteRequest, DataViewDef, DiagnosticKind, EngineError, FieldDef, FieldKind, FilterCmp,
-    FilterExpr, KbEngine, KbManifest, MetaStore, NoteTypeSchema, SearchQuery, SelectOption,
-    SnapshotReason, SortDir, SortRule, TemplateVars, UpdateNoteRequest, ViewLayout,
-    ViewQueryOptions, ViewSource, YamlFrontmatter, generate_ulid, is_valid_prefixed_id,
-    is_valid_ulid, new_batch_group_id, new_kb_id, new_note_id, new_snapshot_id, new_trash_id,
-    normalize_rel_path, render_template, resolve_path_within_root, validate_note_properties,
+    FilterExpr, INTERNAL_FRONTMATTER_KEYS, KbEngine, KbManifest, MetaStore, NoteTypeSchema,
+    SearchQuery, SelectOption, SnapshotReason, SortDir, SortRule, TemplateVars, UpdateNoteRequest,
+    ViewLayout, ViewQueryOptions, ViewSource, YamlFrontmatter, generate_ulid,
+    is_internal_frontmatter_key, is_valid_prefixed_id, is_valid_ulid, new_batch_group_id,
+    new_kb_id, new_note_id, new_snapshot_id, new_trash_id, normalize_rel_path, render_template,
+    resolve_path_within_root, stem_of_rel_path, user_property_count, validate_note_properties,
     validate_slug,
 };
 use serde_json::{Map, Value, json};
@@ -1102,6 +1103,167 @@ fn security_regression_trash_id_traversal_and_reserved_internal_dirs() {
         .contains("bare = false"));
     engine.upsert_type(&sample_adr_schema()).unwrap();
     assert_eq!(engine.list_types().unwrap().len(), 1);
+}
+
+#[test]
+fn canonical_filename_stem_title_legacy_yaml_search_and_user_property_count() {
+    // 1. Canonical stem helper handles nested folders, CJK + spaces, and `.md`/`.MD` casing.
+    assert_eq!(
+        stem_of_rel_path("adr/ADR-0001 知识库架构总览.md"),
+        "ADR-0001 知识库架构总览"
+    );
+    assert_eq!(stem_of_rel_path("README.MD"), "README");
+    assert_eq!(stem_of_rel_path("notes/Mixed.Md"), "Mixed");
+
+    // 2. Existing directory with legacy YAML `title:` AND body `# H1` that differ from filename:
+    //    - `notes.title` MUST be the filename stem (Obsidian single-canonical-title rule)
+    //    - On-disk file MUST remain byte-exact untouched (zero-intrusion)
+    //    - Legacy YAML `title:` MUST still be searchable via `notes_fts.aliases` (both >=3 & 2-char CJK)
+    let kb_dir = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
+    fs::create_dir_all(kb_dir.path().join("adr")).unwrap();
+
+    let legacy_raw = "\
+---
+id: nt_01JXYZ9A8B7C6D5E4F3G2H1J0K
+title: 遗留历史导入标题
+aliases:
+  - 既有别名
+created_at: 2026-12-01T00:00:00Z
+updated_at: 2026-12-07T00:00:00Z
+source:
+  host_id: host_local
+---
+
+# 正文一级标题不覆盖文件名
+
+正文讨论同步策略。
+";
+    let legacy_rel = "adr/ADR-0001 知识库架构总览.md";
+    fs::write(kb_dir.path().join(legacy_rel), legacy_raw).unwrap();
+
+    let plain_h1_raw = "# 仅正文一级标题\n\n普通笔记无 YAML。\n";
+    let plain_rel = "guides/并发与同步指南.md";
+    fs::create_dir_all(kb_dir.path().join("guides")).unwrap();
+    fs::write(kb_dir.path().join(plain_rel), plain_h1_raw).unwrap();
+
+    let mut engine = KbEngine::open(kb_dir.path(), data_dir.path(), "obsidian-title-kb").unwrap();
+    let report = engine.reindex_all(false).unwrap();
+    assert_eq!(report.indexed_notes, 2);
+
+    let legacy_note = engine.read_note(legacy_rel).unwrap();
+    assert_eq!(legacy_note.title, "ADR-0001 知识库架构总览");
+    assert_eq!(
+        fs::read_to_string(kb_dir.path().join(legacy_rel)).unwrap(),
+        legacy_raw,
+        "legacy YAML `title:` on disk must stay byte-exact untouched"
+    );
+
+    let plain_note = engine.read_note(plain_rel).unwrap();
+    assert_eq!(plain_note.title, "并发与同步指南");
+
+    // Tree nodes and search results expose canonical filename stem as title.
+    let by_canonical = engine
+        .search(&SearchQuery {
+            text: "知识库架构总览".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_canonical.len(), 1);
+    assert_eq!(by_canonical[0].rel_path, legacy_rel);
+    assert_eq!(by_canonical[0].title, "ADR-0001 知识库架构总览");
+
+    // Searching by legacy YAML `title:` hits cleanly via `notes_fts.aliases` (FTS5 trigram + 2-char CJK).
+    let by_legacy_full = engine
+        .search(&SearchQuery {
+            text: "遗留历史导入标题".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_legacy_full.len(), 1);
+    assert_eq!(by_legacy_full[0].rel_path, legacy_rel);
+    assert_eq!(by_legacy_full[0].title, "ADR-0001 知识库架构总览");
+
+    let by_legacy_2c = engine
+        .search(&SearchQuery {
+            text: "遗留".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_legacy_2c.len(), 1);
+    assert_eq!(by_legacy_2c[0].rel_path, legacy_rel);
+
+    // Existing YAML `aliases` continue to hit cleanly alongside legacy `title:`.
+    let by_existing_alias = engine
+        .search(&SearchQuery {
+            text: "既有别名".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_existing_alias.len(), 1);
+    assert_eq!(by_existing_alias[0].rel_path, legacy_rel);
+
+    // Renaming updates canonical `notes.title` to the new filename stem while preserving legacy YAML `title:`!
+    let renamed_rel = "adr/ADR-0001 知识库极简规范.md";
+    engine
+        .rename_note(legacy_rel, renamed_rel, "user_desktop")
+        .unwrap();
+    let renamed_note = engine.read_note(renamed_rel).unwrap();
+    assert_eq!(renamed_note.title, "ADR-0001 知识库极简规范");
+    assert_eq!(
+        fs::read_to_string(kb_dir.path().join(renamed_rel)).unwrap(),
+        legacy_raw
+    );
+    let legacy_after_rename = engine
+        .search(&SearchQuery {
+            text: "遗留历史导入标题".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(legacy_after_rename.len(), 1);
+    assert_eq!(legacy_after_rename[0].rel_path, renamed_rel);
+    assert_eq!(legacy_after_rename[0].title, "ADR-0001 知识库极简规范");
+
+    // 3. `user_property_count` & `is_internal_frontmatter_key` exclude internal system metadata
+    //    (`id`, `created_at`, `updated_at`, `source`, `title`).
+    assert_eq!(
+        INTERNAL_FRONTMATTER_KEYS,
+        &["id", "created_at", "updated_at", "source", "title"]
+    );
+    for k in INTERNAL_FRONTMATTER_KEYS {
+        assert!(is_internal_frontmatter_key(k));
+    }
+    assert!(!is_internal_frontmatter_key("status"));
+    assert!(!is_internal_frontmatter_key("tags"));
+    assert!(!is_internal_frontmatter_key("aliases"));
+    assert!(!is_internal_frontmatter_key("type"));
+
+    let empty_map = Map::new();
+    assert_eq!(user_property_count(&empty_map), 0);
+
+    let internal_only = json_map(json!({
+        "id": "nt_01JXYZ9A8B7C6D5E4F3G2H1J0K",
+        "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-07T00:00:00Z",
+        "source": { "host_id": "host_local" },
+        "title": "遗留标题",
+    }));
+    assert_eq!(user_property_count(&internal_only), 0);
+
+    let legacy_fm_map = legacy_note.frontmatter.expect("legacy note has frontmatter");
+    // Only `aliases` is a user property; `id`, `title`, `created_at`, `updated_at`, `source` are internal.
+    assert_eq!(user_property_count(&legacy_fm_map), 1);
+
+    let (parsed_fm, _, _) = YamlFrontmatter::split_markdown(legacy_raw);
+    assert_eq!(parsed_fm.unwrap().user_property_count(), 1);
+
+    let with_user_props = json_map(json!({
+        "id": "nt_01JXYZ9A8B7C6D5E4F3G2H1J0K",
+        "title": "遗留标题",
+        "status": "accepted",
+        "owner": "架构组",
+    }));
+    assert_eq!(user_property_count(&with_user_props), 2);
 }
 
 fn json_map(v: Value) -> Map<String, Value> {

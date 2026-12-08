@@ -11,6 +11,7 @@ pub mod cua_pip_overlay;
 pub mod cua_pip_window_overlay;
 pub mod file_viewer;
 pub mod icons;
+pub mod kb;
 pub mod model_picker;
 pub mod onboarding;
 pub mod schedules;
@@ -76,7 +77,8 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let topbar = shell::build_topbar(state, &t, cx, &mut layer);
     let icon_rail = shell::build_icon_rail(state, &t, &mut layer);
 
-    let show_sidebar = state.sidebar_open && state.nav != PrimaryNav::Usage;
+    let show_sidebar =
+        state.sidebar_open && !matches!(state.nav, PrimaryNav::Usage | PrimaryNav::KnowledgeBase);
 
     // Animated sidebar container (stays mounted so collapse/expand glides in sync with main pane).
     let sidebar_shell = el()
@@ -120,6 +122,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         Some(match state.nav {
             PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
             PrimaryNav::Bots => bots::build_bots_main(state, &t, &mut layer),
+            PrimaryNav::KnowledgeBase => kb::build_kb_workspace(state, &t, &mut layer),
             PrimaryNav::Usage => usage::build_usage_main(
                 state,
                 &t,
@@ -377,6 +380,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         bots::mount_dialogs(state, &t, &mut layer);
     }
     command_palette::mount_command_palette(state, &t, &mut layer);
+    kb::quick_switcher::mount_kb_quick_switcher(state, &t, &mut layer);
     onboarding::mount_onboarding_modal(state, &t, &mut layer);
     mount_image_lightbox(state, &t, &mut layer);
     mount_automation_pip_capsule(state, &t, &mut layer);
@@ -1019,6 +1023,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.browser_clear_all_confirm_open = false;
             return true;
         }
+        if state.nav == PrimaryNav::KnowledgeBase && state.kb.tree_context_menu.is_some() {
+            state.kb.tree_context_menu = None;
+            return true;
+        }
         if state.user_message_menu.is_some() {
             state.user_message_menu = None;
             return true;
@@ -1061,6 +1069,29 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         }
         if state.settings.agent_version_picker_open {
             state.settings.agent_version_picker_open = false;
+            return true;
+        }
+        if state.kb.quick_switcher.open {
+            state.kb_close_quick_switcher();
+            return true;
+        }
+        if state.kb.manage_modal.is_some() {
+            state.kb.manage_modal = None;
+            return true;
+        }
+        if state.kb.inline_rename.is_some() {
+            state.kb.inline_rename = None;
+            return true;
+        }
+        if state.kb.kb_switcher_open
+            || state.kb.left_more_menu_open
+            || state.kb.pane_more_menu_open.is_some()
+            || state.kb.prop_draft.type_menu_open
+        {
+            state.kb.kb_switcher_open = false;
+            state.kb.left_more_menu_open = false;
+            state.kb.pane_more_menu_open = None;
+            state.kb.prop_draft.type_menu_open = false;
             return true;
         }
         if state.settings.custom_acp.open {
@@ -1195,10 +1226,30 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                 return true;
             }
             ('n', false) => {
-                state.open_new_thread(tx);
+                if state.nav == PrimaryNav::KnowledgeBase {
+                    state.kb_create_blank_note(String::new());
+                } else {
+                    state.open_new_thread(tx);
+                }
                 return true;
             }
+            ('o', false) => {
+                if state.kb_feature_enabled() {
+                    if state.kb.quick_switcher.open {
+                        state.kb_close_quick_switcher();
+                    } else {
+                        state.kb_open_quick_switcher(tx);
+                    }
+                    return true;
+                }
+            }
             ('s', false) => {
+                if state.nav == PrimaryNav::KnowledgeBase
+                    && let Some(tid) = state.kb.focused_tab().map(|tb| tb.id.clone())
+                {
+                    state.kb_save_tab_now(&tid);
+                    return true;
+                }
                 if state.show_workbench()
                     && state.active_workbench_file_path().is_some_and(|p| {
                         state.current_workbench().files.is_editing(&p)

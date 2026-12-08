@@ -491,6 +491,23 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
             };
         });
 
+    let kb_btn = state.kb_feature_enabled().then(|| {
+        rail_nav_item(
+            state,
+            t,
+            layer,
+            PrimaryNav::KnowledgeBase,
+            "知识库",
+            &crate::ui::kb::ICON_BOOK_OPEN,
+            expanded,
+            |s: &mut DesktopState| {
+                s.rail_hovered = None;
+                s.usage.ring_menu_open = false;
+                s.open_kb_workspace();
+            },
+        )
+    });
+
     let rail_col = col()
         .key("icon-rail-inner")
         .grow(1.0)
@@ -500,6 +517,7 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .gap(4.0)
         .child(home_btn)
         .child(bots_btn)
+        .children(kb_btn)
         .child(el().grow(1.0))
         .child(usage_btn)
         .child(settings_btn);
@@ -530,6 +548,7 @@ fn rail_nav_item(
         PrimaryNav::Bots => "rail-nav-bots",
         PrimaryNav::Usage => "rail-nav-usage",
         PrimaryNav::Settings => "rail-nav-settings",
+        PrimaryNav::KnowledgeBase => "rail-nav-kb",
     };
 
     let mut btn = row()

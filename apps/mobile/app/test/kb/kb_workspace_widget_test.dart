@@ -1,0 +1,877 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pigcode_mobile/app/app_shell.dart';
+import 'package:pigcode_mobile/app/theme.dart';
+import 'package:pigcode_mobile/core/image_attachment_picker.dart';
+import 'package:pigcode_mobile/features/kb/kb_workspace_page.dart';
+import 'package:pigcode_mobile/state/providers.dart';
+import 'package:pigcode_transport/pigcode_transport.dart';
+
+import '../helpers/fake_rpc_transport.dart';
+import '../helpers/test_fixtures.dart';
+import 'kb_fake_host.dart';
+
+void main() {
+  group('Mobile Knowledge Base Workspace Widget Flows', () {
+    Future<
+      ({
+        ProviderContainer container,
+        FakeKbHostServer server,
+        String hostId,
+      })
+    >
+    createWidgetHarness() async {
+      final store = InMemorySecureStore();
+      final localStore = InMemoryKbLocalStore();
+      final hostKey = await testHostKeyPair(seedByte: 97);
+      final hostId = await hostKey.fingerprintHex();
+      final server = FakeKbHostServer(hostId: hostId);
+
+      final factory = FakeHostConnectionDriverFactory(
+        driverBuilder: (_) {
+          final transport = FakeRpcTransport();
+          server.attach(transport);
+          return FakeHostConnectionDriver(
+            transport: transport,
+            connectChannel: TransportChannel.lan,
+          );
+        },
+      );
+
+      final picker = FakeImageAttachmentPicker(
+        scriptedBatches: <List<PickedImageAttachment>>[
+          <PickedImageAttachment>[
+            PickedImageAttachment(
+              bytes: validTestPngBytes,
+              fileName: 'mobile-capture.png',
+              mimeType: 'image/png',
+            ),
+          ],
+        ],
+      );
+
+      final container = ProviderContainer(
+        overrides: <Override>[
+          secureStoreProvider.overrideWithValue(store),
+          connectionDriverFactoryProvider.overrideWithValue(factory),
+          imageAttachmentPickerProvider.overrideWithValue(picker),
+          kbLocalStoreProvider.overrideWithValue(localStore),
+          kbAutosaveDebounceProvider.overrideWithValue(
+            const Duration(milliseconds: 50),
+          ),
+          clockProvider.overrideWithValue(
+            () => DateTime(2026, 12, 7, 18, 30),
+          ),
+        ],
+      );
+
+      await container
+          .read(hostProfilesProvider.notifier)
+          .savePairedHost(
+            hostId: hostId,
+            hostName: '测试开发主机',
+            hostPublicKey: hostKey.publicKeyBase64Url,
+            relayUrl: 'wss://relay.example.com/ws/v1/connect',
+            relayToken: 'tok-kb-widget',
+          );
+      container.read(kbProvider);
+      await container.read(connectionProvider.notifier).connectToHost(hostId);
+      await container.read(kbProvider.notifier).refreshKbs();
+
+      return (container: container, server: server, hostId: hostId);
+    }
+
+    testWidgets(
+      'AppShell hides KB tab by default, shows 「知识库」 tab when enableKb=true, and launches directly when launchKbDirectly=true',
+      (tester) async {
+        final h = await createWidgetHarness();
+        addTearDown(h.container.dispose);
+
+        // 1. Default AppShell keeps existing 2-tab layout untouched.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const AppShell(autoBootstrap: false),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsNothing);
+        expect(find.byKey(const ValueKey<String>('nav-threads-tab')), findsOneWidget);
+        expect(find.byKey(const ValueKey<String>('nav-hosts-tab')), findsOneWidget);
+
+        // 2. enableKb=true reveals the 「知识库」 tab cleanly.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const AppShell(autoBootstrap: false, enableKb: true),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey<String>('nav-kb-tab')));
+        await tester.pumpAndSettle();
+        expect(find.byType(KbWorkspacePage), findsOneWidget);
+        expect(find.text('工程架构知识库'), findsOneWidget);
+
+        // 3. launchKbDirectly=true opens straight into the Knowledge Base workspace.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const AppShell(autoBootstrap: false, launchKbDirectly: true),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('工程架构知识库'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'full KB browser, multi-tab Live Preview editor, Frontmatter diagnostics fix, Conflict Sheet, and Inspector (Backlinks/Outlinks/Outline/History Diff & Restore)',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final h = await createWidgetHarness();
+        addTearDown(h.container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const KbWorkspacePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Pure Obsidian browser: ONLY 1 top row (KB name + search + add),
+        // ZERO second horizontal tab bar, ZERO `.md` subtitles, ZERO per-row
+        // menu/add icons, and collapsible Bookmarks/Tags/Trash below tree!
+        expect(find.text('工程架构知识库'), findsOneWidget);
+        expect(find.text('审批写入'), findsNothing);
+        expect(find.text('文件'), findsNothing);
+        expect(find.text('书签'), findsOneWidget);
+        expect(find.text('标签'), findsOneWidget);
+        expect(find.text('回收站'), findsOneWidget);
+        expect(find.textContaining('文件 ('), findsNothing);
+        expect(find.text('engineering/架构决策.md'), findsNothing);
+        expect(find.byIcon(Icons.more_horiz_rounded), findsNothing);
+        expect(find.byKey(const ValueKey<String>('kb-offline-banner')), findsNothing);
+        expect(find.textContaining('/Users/secret'), findsNothing);
+
+        // Policy badge & connection status live inside the KB Switcher sheet!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-switcher-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey<String>('kb-policy-badge')), findsOneWidget);
+        expect(find.text('审批写入'), findsOneWidget);
+        expect(find.textContaining('/Users/secret'), findsNothing);
+        // Close switcher sheet.
+        await tester.tapAt(const Offset(20, 20));
+        await tester.pumpAndSettle();
+
+        // Single-line File Tree renders folders and filename stems cleanly.
+        expect(find.text('engineering'), findsOneWidget);
+        expect(find.text('架构决策'), findsOneWidget);
+        expect(find.text('存储设计'), findsOneWidget);
+
+        // Open `engineering/架构决策.md` -> pushes dedicated full-screen immersive editor!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-tree-note-engineering/架构决策.md')),
+        );
+        await tester.pumpAndSettle();
+
+        // Obsidian immersive full-screen editor assertions:
+        // - Single 44pt top bar with EMPTY center nav title at scroll top (opacity == 0)
+        // - Editable Inline Title (`kb-inline-title`) at very top of paper
+        // - Quiet collapsed properties disclosure BELOW Inline Title
+        // - ZERO KB switcher header, ZERO 3-mode bar, ZERO sparkle icon, ZERO grey props strip!
+        expect(
+          find.byKey(const ValueKey<String>('kb-note-editor-page')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey<String>('kb-editor-back')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('kb-editor-mode-toggle')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-editor-more-menu')),
+          findsOneWidget,
+        );
+        final navOpacityAtTop = tester.widget<AnimatedOpacity>(
+          find.byKey(const ValueKey<String>('kb-editor-nav-title-opacity')),
+        );
+        expect(navOpacityAtTop.opacity, equals(0.0));
+        expect(
+          find.byKey(const ValueKey<String>('kb-inline-title')),
+          findsOneWidget,
+        );
+        // Scrolling past 44pt smoothly fades the top nav title into view (iOS large-title pattern).
+        final scrollView = tester.widget<CustomScrollView>(
+          find.byKey(
+            const ValueKey<String>('kb-editor-scroll-kb_arch::engineering/架构决策.md'),
+          ),
+        );
+        if ((scrollView.controller?.position.maxScrollExtent ?? 0) > 60) {
+          scrollView.controller!.jumpTo(64);
+          await tester.pumpAndSettle();
+          final navOpacityScrolled = tester.widget<AnimatedOpacity>(
+            find.byKey(const ValueKey<String>('kb-editor-nav-title-opacity')),
+          );
+          expect(navOpacityScrolled.opacity, equals(1.0));
+          scrollView.controller!.jumpTo(0);
+          await tester.pumpAndSettle();
+        }
+        expect(
+          find.byKey(const ValueKey<String>('kb-inline-props-trigger')),
+          findsOneWidget,
+        );
+        // Properties disclosure MUST sit BELOW the Inline Title!
+        final titleRect = tester.getRect(
+          find.byKey(const ValueKey<String>('kb-inline-title')),
+        );
+        final propsRect = tester.getRect(
+          find.byKey(const ValueKey<String>('kb-inline-props-trigger')),
+        );
+        expect(propsRect.top, greaterThanOrEqualTo(titleRect.bottom - 2));
+        expect(
+          find.byKey(const ValueKey<String>('kb-switcher-button')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-editor-mode-switcher')),
+          findsNothing,
+        );
+        expect(find.byIcon(Icons.auto_awesome_outlined), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('kb-frontmatter-editor')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-keyboard-accessory-bar')),
+          findsNothing,
+        );
+
+        // Tap quiet inline properties trigger BELOW Inline Title -> fix diagnostic with schema enum!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-inline-props-trigger')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-frontmatter-diag-badge')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-diag-fix-status')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-diag-fix-status')),
+        );
+        await tester.pumpAndSettle();
+        // Diagnostic cleared with concrete schema enum value (NEVER host prose)!
+        expect(
+          find.byKey(const ValueKey<String>('kb-frontmatter-diag-badge')),
+          findsNothing,
+        );
+        expect(
+          h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!
+              .properties['status'],
+          equals('accepted'),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-frontmatter-sheet-close')),
+        );
+        await tester.pumpAndSettle();
+
+        // Toggle Reading <-> LivePreview via single top-bar icon, and Source via `⋯` menu.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-mode-toggle')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.edit_outlined), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-mode-toggle')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.menu_book_outlined), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-more-menu')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-menu-source-mode')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-more-menu')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-menu-source-mode')),
+        );
+        await tester.pumpAndSettle();
+
+        // Open Context Inspector via `⋯` -> `反链与大纲`: verify Outlinks, Outline reorder, History Diff + Restore!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-more-menu')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-menu-inspector')),
+        );
+        await tester.pumpAndSettle();
+
+        // Outlinks tab.
+        await tester.tap(find.textContaining('出链('));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-outlink-engineering/存储设计')),
+          findsOneWidget,
+        );
+
+        // Outline tab + reorder section.
+        await tester.tap(find.textContaining('大纲('));
+        await tester.pumpAndSettle();
+        expect(find.text('存储选型'), findsOneWidget);
+        expect(find.text('客户端边界'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey<String>('kb-outline-up-2')));
+        await tester.pumpAndSettle();
+
+        // History tab -> load Unified Diff -> 1-click Restore.
+        await tester.tap(find.textContaining('历史('));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-history-diff-btn-snap_init_1')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-unified-diff-viewer')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-history-restore-snap_init_1')),
+        );
+        await tester.pumpAndSettle();
+
+        // Trigger a live CONFLICT and verify Conflict Resolution Sheet appears!
+        final hostRecord =
+            h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+        hostRecord.revision += 5;
+        hostRecord.rawContent = '# 架构决策\n\n远端并发修改内容';
+        final tabKey = h.container.read(kbProvider).activeTabKey!;
+        h.container
+            .read(kbProvider.notifier)
+            .editTabContent(tabKey, '# 架构决策\n\n手机端冲突编辑');
+        await h.container.read(kbProvider.notifier).saveTabNow(tabKey);
+        await tester.pumpAndSettle();
+
+        expect(find.text('检测到版本冲突'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('kb-conflict-keep-local')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-conflict-use-remote')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-conflict-save-copy')),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-conflict-use-remote')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('检测到版本冲突'), findsNothing);
+
+        // Return to Browser, open Chunked Image Embed note, verify multi-tab switcher `[2]`!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-back')),
+        );
+        await tester.pumpAndSettle();
+
+        // Open `engineering/存储设计.md` containing `![[assets/arch-diagram.png]]`.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-tree-note-engineering/存储设计.md')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(
+            const ValueKey<String>('kb-chunked-image-assets/arch-diagram.png'),
+          ),
+          findsOneWidget,
+        );
+        // Quiet `[2]` open-tab counter opens tab switcher sheet.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-tabs-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-editor-tab-engineering/架构决策.md')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-tab-engineering/架构决策.md')),
+        );
+        await tester.pumpAndSettle();
+
+        // Return to Browser -> inline search via `🔍` + tag chip -> switch KB to `kb_docs`.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-back')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-browser-search-button')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-search-tag-chip-storage')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-search-hit-engineering/存储设计.md')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-search-close')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-switcher-button')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-switch-item-kb_docs')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('产品规格库'), findsOneWidget);
+        expect(find.textContaining('/Users/secret'), findsNothing);
+
+        // Verify ZERO desktop_only RPC calls throughout entire UI session!
+        for (final method in h.server.invokedMethods) {
+          expect(DesktopOnlyRpcMethods.all, isNot(contains(method)));
+        }
+      },
+    );
+
+    testWidgets(
+      'immersive editor hides AppShell bottom nav bar, shows keyboard-only accessory bar while editing, and supports Daily Note, New Note, Trash restore, Bookmarks, Tags, and chunked image upload',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final h = await createWidgetHarness();
+        addTearDown(h.container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const AppShell(
+                autoBootstrap: false,
+                enableKb: true,
+                launchKbDirectly: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsOneWidget);
+
+        // 1. Open `+` sheet -> Quick Daily Note pushes full-screen editor hiding bottom nav bar!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-browser-add-button')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-quick-daily-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-note-editor-page')),
+          findsOneWidget,
+        );
+        expect(
+          h.container.read(kbProvider).activeTab?.relPath,
+          equals('daily/2026-12-07.md'),
+        );
+        // Bottom 3-tab AppShell navigation bar is hidden behind full-screen editor!
+        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('kb-keyboard-accessory-bar')),
+          findsNothing,
+        );
+
+        // 2. Tap editor body to focus -> keyboard-only 40pt accessory bar appears!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-scroll-kb_arch::daily/2026-12-07.md')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-keyboard-accessory-bar')),
+          findsOneWidget,
+        );
+        // Upload image via keyboard accessory bar -> inserts ![[assets/mobile-capture.png]]!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-kbbar-insert-image')),
+        );
+        await tester.pumpAndSettle();
+        expect(h.server.uploadChunks, isNotEmpty);
+        expect(
+          h.container.read(kbProvider).activeTab!.workingRawContent,
+          contains('![[assets/mobile-capture.png]]'),
+        );
+        // Tap `完成` -> hides keyboard accessory bar!
+        await tester.tap(find.byKey(const ValueKey<String>('kb-kbbar-done')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-keyboard-accessory-bar')),
+          findsNothing,
+        );
+
+        // 3. Return to browser (bottom nav bar returns) -> `+` -> `新建笔记` immediately
+        //    creates blank `未命名.md` (ZERO blocking modal, ZERO properties chrome, Inline Title focused)!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-back')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-browser-add-button')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-quick-new-note-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          h.container.read(kbProvider).activeTab?.relPath,
+          equals('未命名.md'),
+        );
+        // Plain blank note MUST render ZERO properties chrome (0pt blank paper)!
+        expect(
+          find.byKey(const ValueKey<String>('kb-inline-props-trigger')),
+          findsNothing,
+        );
+
+        // Edit Inline Title directly & press Enter -> commits kb.note.rename (`移动记录.md`)
+        // AND focuses Live Preview body (showing 40pt keyboard accessory bar)!
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('kb-inline-title')),
+          '移动记录',
+        );
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pumpAndSettle();
+        expect(
+          h.container.read(kbProvider).activeTab?.relPath,
+          equals('移动记录.md'),
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-keyboard-accessory-bar')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey<String>('kb-kbbar-done')));
+        await tester.pumpAndSettle();
+
+        // 4. Back to browser -> long-press `移动记录.md` -> native action sheet -> delete -> expand Trash -> restore!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-back')),
+        );
+        await tester.pumpAndSettle();
+        await tester.longPress(
+          find.byKey(const ValueKey<String>('kb-tree-note-移动记录.md')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-note-action-delete-移动记录.md')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-delete-confirm')),
+        );
+        await tester.pumpAndSettle();
+
+        // Expand collapsed-by-default Trash section below the file tree.
+        await tester.ensureVisible(
+          find.byKey(const ValueKey<String>('kb-section-trash')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-section-trash')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('恢复'), findsOneWidget);
+        await tester.tap(find.text('恢复'));
+        await tester.pumpAndSettle();
+        expect(find.text('回收站为空'), findsOneWidget);
+
+        // 5. Collapsible Bookmarks and Tags sections expand cleanly below the tree.
+        await tester.ensureVisible(
+          find.byKey(const ValueKey<String>('kb-section-bookmarks')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-section-bookmarks')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-bookmark-engineering/架构决策.md')),
+          findsOneWidget,
+        );
+        await tester.ensureVisible(
+          find.byKey(const ValueKey<String>('kb-section-tags')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-section-tags')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-tag-item-storage')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'offline banner, pending draft badge, and reconnect conflict-copy banner render cleanly in dark theme',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final h = await createWidgetHarness();
+        addTearDown(h.container.dispose);
+
+        // Pre-open note so it enters offline read cache.
+        final tab = await h.container
+            .read(kbProvider.notifier)
+            .openNote('engineering/架构决策.md');
+        expect(tab, isNotNull);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.dark(),
+              home: const KbWorkspacePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Disconnect -> offline banner renders & offline edit enqueues draft.
+        await tester.runAsync(
+          () => h.container.read(connectionProvider.notifier).disconnect(),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.byKey(const ValueKey<String>('kb-offline-banner')),
+          findsOneWidget,
+        );
+
+        h.container
+            .read(kbProvider.notifier)
+            .editTabContent(tab!.key, '# 架构决策\n\n暗色离线草稿内容');
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        // Deduplicated: ONLY the single 28pt offline strip reports pending drafts (no duplicate pill!).
+        expect(
+          find.byKey(const ValueKey<String>('kb-offline-banner')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('1 份草稿待联网同步'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('kb-pending-drafts-pill')),
+          findsNothing,
+        );
+
+        // Simulate concurrent desktop update while offline, then reconnect ->
+        // offline draft auto-saves as conflict copy and renders conflict banner.
+        final remoteRecord =
+            h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+        remoteRecord.rawContent = '# 架构决策\n\n桌面端离线期间更新内容';
+        remoteRecord.revision += 1;
+        await tester.runAsync(() async {
+          await h.container
+              .read(connectionProvider.notifier)
+              .connectToHost(h.hostId);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        });
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Once back online & flushed, the 28pt offline/sync strip disappears completely!
+        expect(
+          find.byKey(const ValueKey<String>('kb-offline-banner')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-pending-drafts-strip')),
+          findsNothing,
+        );
+
+        const expectedCopy =
+            'engineering/架构决策 (冲突 2026-12-07 18-30).md';
+        expect(
+          find.byKey(
+            const ValueKey<String>('kb-conflict-copy-banner-$expectedCopy'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('打开副本'), findsOneWidget);
+        await tester.tap(
+          find.byKey(
+            const ValueKey<String>('kb-open-conflict-copy-$expectedCopy'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('kb-note-editor-page')),
+          findsOneWidget,
+        );
+        expect(
+          h.container.read(kbProvider).activeTab?.relPath,
+          equals(expectedCopy),
+        );
+      },
+    );
+
+    testWidgets(
+      'Frontmatter sheet handles unknown soft-schema noteType without crashing, clears noteType via type:null, and keeps prose-only diagnostics hint-only',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final h = await createWidgetHarness();
+        addTearDown(h.container.dispose);
+
+        // 1. Seed a note with an unknown soft-schema noteType (`custom_rfc`)
+        //    plus a prose-only datetime diagnostic (matching real pigcode-kb output).
+        h.server.notesByKb['kb_arch']!['engineering/未知类型.md'] =
+            FakeKbNoteRecord(
+              kbId: 'kb_arch',
+              relPath: 'engineering/未知类型.md',
+              title: '未知类型笔记',
+              noteType: 'custom_rfc',
+              properties: const <String, Object?>{
+                'title': '未知类型笔记',
+                'type': 'custom_rfc',
+                'reviewed_at': 'not-a-date',
+              },
+              diagnostics: const <KbPropertyDiagnostic>[
+                KbPropertyDiagnostic(
+                  fieldKey: 'reviewed_at',
+                  kind: KbDiagnosticKind.typeMismatch,
+                  message:
+                      "Field 'reviewed_at' expects ISO-8601/RFC3339 datetime string",
+                  rawValue: 'not-a-date',
+                  suggestedFix:
+                      'Format as ISO-8601 UTC (e.g. 2026-12-07T10:00:00Z)',
+                ),
+              ],
+              rawContent:
+                  '---\ntitle: 未知类型笔记\ntype: custom_rfc\nreviewed_at: not-a-date\n---\n# 未知类型笔记\n\n软 Schema 兼容测试。',
+            );
+        await h.container.read(kbProvider.notifier).refreshKbs();
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const KbWorkspacePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Open unknown-type note -> open `⋯` -> `文档属性` sheet without DropdownButton assertion crash!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-tree-note-engineering/未知类型.md')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-more-menu')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-menu-properties')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('custom_rfc（未定义类型）'), findsOneWidget);
+        // Prose diagnostic shown as hint-only with manual `编辑` button (no blind 1-tap `修复`).
+        expect(
+          find.textContaining('Format as ISO-8601 UTC'),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-diag-fix-reviewed_at')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('kb-diag-edit-reviewed_at')),
+          findsOneWidget,
+        );
+
+        // Select `自由笔记（无类型）` -> sends properties: {"type": null} and clears type on host!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-prop-type-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('自由笔记（无类型）').last);
+        await tester.pumpAndSettle();
+
+        expect(
+          h.server.notesByKb['kb_arch']!['engineering/未知类型.md']!.noteType,
+          isNull,
+        );
+        final wireProps =
+            h.server.lastNoteUpdateParams?['properties'] as Map<String, Object?>?;
+        expect(wireProps?.containsKey('type'), isTrue);
+        expect(wireProps?['type'], isNull);
+        // Host prose was never written into `reviewed_at`.
+        expect(
+          h.server.notesByKb['kb_arch']!['engineering/未知类型.md']!
+              .properties['reviewed_at'],
+          equals('not-a-date'),
+        );
+      },
+    );
+  });
+}

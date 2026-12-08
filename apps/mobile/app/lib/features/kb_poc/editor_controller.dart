@@ -210,7 +210,7 @@ class KbEditorController extends ChangeNotifier {
 
   DocumentBuffer _document;
   ViewMode _mode;
-  final List<CompletionItem> _wikilinkCatalog;
+  List<CompletionItem> _wikilinkCatalog;
 
   /// Active IME composing range in UTF-16 offsets of [composingBlockId].
   int? _composingBlockId;
@@ -245,6 +245,32 @@ class KbEditorController extends ChangeNotifier {
   /// selection programmatically so the single [DeltaTextInputClient] bridge can
   /// call `setEditingState` without ever tearing down the connection.
   VoidCallback? onSyncPlatformInput;
+
+  /// Optional callback invoked whenever the user edits the document content
+  /// (never invoked on programmatic [loadMarkdown]), supplying full lossless Markdown.
+  ValueChanged<String>? onDocumentEdited;
+
+  /// Optional callback invoked when the user jumps to a wikilink target.
+  ValueChanged<String>? onNavigateLink;
+
+  /// Updates the live `[[` wikilink autocomplete candidate catalog dynamically.
+  void setWikilinkCatalog(List<CompletionItem> items) {
+    _wikilinkCatalog = List<CompletionItem>.unmodifiable(items);
+    if (_completion?.kind == CompletionKind.wikilink) {
+      _refreshCompletion();
+      notifyListeners();
+    }
+  }
+
+  /// Moves caret to the start of block [blockIndex] (used by Outline jump).
+  void jumpToBlockIndex(int blockIndex) {
+    if (_document.blockCount == 0) {
+      return;
+    }
+    final clamped = blockIndex.clamp(0, _document.blockCount - 1);
+    final block = _document.blockAt(clamped);
+    setCaret(block.id, 0);
+  }
 
   DocumentBuffer get document => _document;
   ViewMode get mode => _mode;
@@ -484,6 +510,9 @@ class KbEditorController extends ChangeNotifier {
     sw.stop();
     lastEditLatencyUs = sw.elapsedMicroseconds;
     notifyListeners();
+    if (startUtf16 != endUtf16 || replacement.isNotEmpty) {
+      onDocumentEdited?.call(_document.toMarkdown());
+    }
     if (syncPlatform) {
       onSyncPlatformInput?.call();
     }
@@ -545,6 +574,7 @@ class KbEditorController extends ChangeNotifier {
     sw.stop();
     lastEditLatencyUs = sw.elapsedMicroseconds;
     notifyListeners();
+    onDocumentEdited?.call(_document.toMarkdown());
     onSyncPlatformInput?.call();
   }
 
@@ -561,6 +591,7 @@ class KbEditorController extends ChangeNotifier {
       sw.stop();
       lastEditLatencyUs = sw.elapsedMicroseconds;
       notifyListeners();
+      onDocumentEdited?.call(_document.toMarkdown());
       onSyncPlatformInput?.call();
     }
     return merged;
@@ -579,6 +610,7 @@ class KbEditorController extends ChangeNotifier {
       sw.stop();
       lastEditLatencyUs = sw.elapsedMicroseconds;
       notifyListeners();
+      onDocumentEdited?.call(_document.toMarkdown());
       onSyncPlatformInput?.call();
     }
     return changed;
@@ -596,6 +628,7 @@ class KbEditorController extends ChangeNotifier {
     _clearComposingState();
     _refreshCompletion();
     notifyListeners();
+    onDocumentEdited?.call(_document.toMarkdown());
     onSyncPlatformInput?.call();
   }
 
@@ -611,6 +644,7 @@ class KbEditorController extends ChangeNotifier {
     sw.stop();
     lastEditLatencyUs = sw.elapsedMicroseconds;
     notifyListeners();
+    onDocumentEdited?.call(_document.toMarkdown());
     onSyncPlatformInput?.call();
   }
 
@@ -634,6 +668,7 @@ class KbEditorController extends ChangeNotifier {
     final changed = _document.toggleTaskCheckbox(blockId);
     if (changed) {
       notifyListeners();
+      onDocumentEdited?.call(_document.toMarkdown());
       onSyncPlatformInput?.call();
     }
     return changed;
@@ -663,6 +698,7 @@ class KbEditorController extends ChangeNotifier {
     final changed = _document.updateTableCell(blockId, row, col, value);
     if (changed) {
       notifyListeners();
+      onDocumentEdited?.call(_document.toMarkdown());
       onSyncPlatformInput?.call();
     }
     return changed;
@@ -704,6 +740,7 @@ class KbEditorController extends ChangeNotifier {
     );
     _completion = null;
     notifyListeners();
+    onDocumentEdited?.call(_document.toMarkdown());
     onSyncPlatformInput?.call();
     return true;
   }
@@ -740,6 +777,7 @@ class KbEditorController extends ChangeNotifier {
     _lastNavigatedLink = target;
     _linkPrompt = null;
     notifyListeners();
+    onNavigateLink?.call(target);
   }
 
   void editPromptedLink() {
@@ -769,6 +807,7 @@ class KbEditorController extends ChangeNotifier {
     if (ok) {
       _refreshCompletion();
       notifyListeners();
+      onDocumentEdited?.call(_document.toMarkdown());
       onSyncPlatformInput?.call();
     }
     return ok;
@@ -784,6 +823,7 @@ class KbEditorController extends ChangeNotifier {
     if (ok) {
       _refreshCompletion();
       notifyListeners();
+      onDocumentEdited?.call(_document.toMarkdown());
       onSyncPlatformInput?.call();
     }
     return ok;

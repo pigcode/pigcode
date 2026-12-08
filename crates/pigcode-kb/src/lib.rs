@@ -75,6 +75,7 @@ pub use graph::{
 pub use index::{
     AssetRecord, DeterministicSearchProvider, KbIndex, NoteAnchor, NoteSummary, ReindexReport,
     SearchHit, SearchProvider, SearchQuery, SemanticSearchProvider, guess_mime_type,
+    stem_of_rel_path,
 };
 pub use meta::{
     AssetsConfig, AssetsStrategy, DailyNotesConfig, DataViewDef, FORMAT_V1, FieldDef, FieldKind,
@@ -99,6 +100,6 @@ pub use ulid::{
 };
 pub use views::{ViewGroup, ViewQueryOptions, ViewQueryResult, ViewRow, execute_data_view};
 pub use yaml_fm::{
-    DiagnosticKind, NoteSource, PropertyDiagnostic, YamlEntry, YamlFrontmatter,
-    validate_note_properties,
+    DiagnosticKind, INTERNAL_FRONTMATTER_KEYS, NoteSource, PropertyDiagnostic, YamlEntry,
+    YamlFrontmatter, is_internal_frontmatter_key, user_property_count, validate_note_properties,
 };

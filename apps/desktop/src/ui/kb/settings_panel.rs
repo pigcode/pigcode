@@ -1,0 +1,1156 @@
+//! Flat hairline Knowledge Base Settings & Management panel + modals, strictly adhering to
+//! `agents/desktop-settings-style.md` (ChatGPT 2026 flat hairline language):
+//! - Single unified `t.content_bg` canvas, `max_w(720.0)` unless `appearance.full_width_page`,
+//!   `px(32.0)` `py(24.0)`.
+//! - ZERO outer bordered cards, ZERO nested cards, ZERO manual Save buttons.
+//! - 3 quiet inline sub-tabs (`常规` | `Agent` | `写作`) with instant auto-save on toggles/choices
+//!   and commit-on-Enter/blur for text fields.
+//! - Progressive disclosure for Daily Notes / Inbox inputs and zero verbose internal jargon.
+
+use pigcode_protocol::ProjectId;
+use pigcode_protocol::kb::KbAgentPolicy;
+use rune::{Color, El, Key, ScrollSpec, Tx, col, el, hairline, icon, row, text};
+use rune_kit::{Switch, TextInput};
+
+use crate::host_bridge::KbFolderPickPurpose;
+use crate::state::DesktopState;
+use crate::ui::icons;
+use crate::ui::kb::state::{KbManageModal, KbSettingsTab};
+use crate::ui::settings::{
+    build_inline_choice_pill, instant_interactive, pill_primary_btn, pill_secondary_btn,
+    quiet_text_btn, settings_field_input, settings_group_header,
+};
+use crate::ui::theme::{HostDotColor, PigcodeTheme};
+
+pub fn build_kb_settings_view(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    _layer: &mut Vec<El>,
+) -> El {
+    let cursor = t.interactive_cursor();
+    let header_actions = row()
+        .gap(8.0)
+        .center_y()
+        .child(pill_secondary_btn(
+            "kb-settings-register-btn",
+            "挂载目录",
+            None,
+            false,
+            t,
+            |s| s.kb_open_register_modal(),
+        ))
+        .child(pill_primary_btn(
+            "kb-settings-create-btn",
+            "新建",
+            t,
+            |s| s.kb_open_create_modal(),
+        ))
+        .child(instant_interactive(
+            el().key("kb-settings-close-btn")
+                .role("button")
+                .label("关闭知识库设置")
+                .help("返回工作区")
+                .cursor(cursor)
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| s.kb.settings_open = false)
+                .child(
+                    icon(&icons::CLOSE, 14.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                ),
+        ));
+
+    let header = row()
+        .key("kb-settings-header")
+        .w_full()
+        .center_y()
+        .gap(16.0)
+        .child(
+            text("知识库设置")
+                .font(t.ty_page_title)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .child(header_actions);
+
+    let sub_tabs = col()
+        .key("kb-settings-tabs")
+        .w_full()
+        .gap(10.0)
+        .child(build_inline_choice_pill(
+            "kb-settings-tab",
+            &[
+                (KbSettingsTab::General.label(), KbSettingsTab::General),
+                (KbSettingsTab::Agent.label(), KbSettingsTab::Agent),
+                (KbSettingsTab::Writing.label(), KbSettingsTab::Writing),
+            ],
+            state.kb.settings_tab,
+            t,
+            |s, tab| s.kb.settings_tab = tab,
+        ))
+        .child(hairline(t.hairline).w_full().a11y_hidden());
+
+    let body = match state.kb.settings_tab {
+        KbSettingsTab::General => build_general_tab(state, t),
+        KbSettingsTab::Agent => build_agent_tab(state, t),
+        KbSettingsTab::Writing => build_writing_tab(state, t),
+    };
+
+    let mut content_col = col()
+        .key("kb-settings-content-col")
+        .w_full()
+        .pb(36.0)
+        .gap(16.0)
+        .child(header)
+        .child(sub_tabs)
+        .child(body);
+
+    if !state.appearance.full_width_page {
+        content_col = content_col.max_w(720.0);
+    }
+
+    col()
+        .key("kb-settings-scroll")
+        .role("region")
+        .label("知识库设置页")
+        .grow(1.0)
+        .shrink()
+        .min_w(340.0)
+        .h_full()
+        .fill(t.content_bg)
+        .px(32.0)
+        .py(24.0)
+        .items_center()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content_col)
+}
+
+// ============================================================================
+// Tab 1: 常规 (KB List + Name + Description + Trash Retention — ~4 crisp rows)
+// ============================================================================
+
+fn build_general_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let mut tab_col = col()
+        .key("kb-settings-pane-general")
+        .w_full()
+        .gap(22.0)
+        .child(build_kb_list_group(state, t));
+
+    if let Some(kb) = state.kb.active_kb() {
+        let trash_choice = build_inline_choice_pill(
+            "kb-settings-trash-days",
+            &[("7 天", 7_u32), ("30 天", 30_u32), ("90 天", 90_u32)],
+            state.kb.draft.settings_trash_days,
+            t,
+            |s, days| {
+                s.kb.draft.settings_trash_days = days;
+                s.kb_save_registry_settings();
+            },
+        );
+
+        let active_group = col()
+            .key("kb-settings-group-general-active")
+            .w_full()
+            .child(settings_group_header(kb.name.clone(), None, t))
+            .child(kb_clean_row(
+                "名称",
+                None,
+                kb_autosave_input(
+                    Some(280.0),
+                    &state.kb.draft.settings_name,
+                    "知识库名称",
+                    "输入知识库名称",
+                    t,
+                    |s| &mut s.kb.draft.settings_name,
+                    |s| s.kb_commit_registry_text_if_changed(),
+                ),
+                t,
+            ))
+            .child(hairline(t.hairline).w_full().a11y_hidden())
+            .child(kb_clean_row(
+                "简介",
+                None,
+                kb_autosave_input(
+                    Some(280.0),
+                    &state.kb.draft.settings_desc,
+                    "知识库简介",
+                    "供 Agent 理解知识库主题",
+                    t,
+                    |s| &mut s.kb.draft.settings_desc,
+                    |s| s.kb_commit_registry_text_if_changed(),
+                ),
+                t,
+            ))
+            .child(hairline(t.hairline).w_full().a11y_hidden())
+            .child(kb_clean_row("回收站保留", None, trash_choice, t));
+
+        tab_col = tab_col.child(active_group);
+    }
+
+    tab_col
+}
+
+fn build_kb_list_group(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let cursor = t.interactive_cursor();
+    let header_right = state.kb.active_kb().map(|_| {
+        quiet_text_btn(
+            "kb-settings-reindex",
+            "重建索引",
+            t.text_muted,
+            t,
+            |s| s.kb_reindex_active(false),
+        )
+    });
+
+    let mut group = col()
+        .key("kb-settings-group-registry")
+        .w_full()
+        .child(settings_group_header("知识库", header_right, t));
+
+    if state.kb.kbs.is_empty() {
+        return group.child(kb_clean_row(
+            "暂无知识库",
+            None,
+            pill_primary_btn("kb-settings-empty-create", "新建", t, |s| {
+                s.kb_open_create_modal();
+            }),
+            t,
+        ));
+    }
+
+    for (idx, kb) in state.kb.kbs.iter().enumerate() {
+        if idx > 0 {
+            group = group.child(hairline(t.hairline).w_full().a11y_hidden());
+        }
+        let selected = state.kb.active_kb_id.as_ref() == Some(&kb.id);
+        let host = state.host_meta(&kb.host_id.0);
+        let host_name = host.map_or_else(|| kb.host_id.0.clone(), |h| h.name.clone());
+        let host_dot = host.map_or(HostDotColor::Slate, |h| h.dot);
+        let kid_sel = kb.id.clone();
+        let kid_rm = kb.id.clone();
+
+        let mut left_btn = instant_interactive(
+            row()
+                .key(format!("kb-settings-select-{}", kb.id.0))
+                .role("button")
+                .label(format!("选择知识库 {}", kb.name))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h(34.0)
+                .pr(8.0)
+                .gap(10.0)
+                .radius(6.0)
+                .center_y()
+                .cursor(cursor)
+                .on_press(move |s: &mut DesktopState| {
+                    s.kb_select_active(kid_sel.clone());
+                })
+                .child(
+                    el().size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(host_dot.color(t.dark))
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(kb.name.clone())
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(host_name)
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .truncate(),
+                ),
+        );
+        if !selected {
+            left_btn = left_btn.hover(t.hover).press(t.selected);
+        }
+
+        let controls = row()
+            .gap(8.0)
+            .center_y()
+            .children(selected.then(|| {
+                icon(&icons::CHECK, 14.0)
+                    .color(t.text_primary)
+                    .a11y_hidden()
+            }))
+            .child(quiet_text_btn(
+                format!("kb-settings-remove-{}", kb.id.0),
+                "移除",
+                t.danger,
+                t,
+                move |s| s.kb_open_unregister_modal(kid_rm.clone()),
+            ));
+
+        group = group.child(
+            row()
+                .key(format!("kb-settings-row-{}", kb.id.0))
+                .w_full()
+                .min_h(48.0)
+                .py(7.0)
+                .gap(12.0)
+                .center_y()
+                .child(left_btn)
+                .child(controls),
+        );
+    }
+
+    group
+}
+
+// ============================================================================
+// Tab 2: Agent (Write Policy + Global Enable + Same-Host Projects — ~3 rows)
+// ============================================================================
+
+fn build_agent_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let Some(kb) = state.kb.active_kb() else {
+        return empty_settings_tab_placeholder("暂无知识库", t);
+    };
+
+    let policy_pill = build_inline_choice_pill(
+        "kb-settings-agent-policy",
+        &[
+            ("只读", KbAgentPolicy::ReadOnly),
+            ("审批写入", KbAgentPolicy::ApprovalWrite),
+            ("自动写入", KbAgentPolicy::AutoWrite),
+        ],
+        state.kb.draft.settings_policy,
+        t,
+        |s, pol| {
+            s.kb.draft.settings_policy = pol;
+            s.kb_save_registry_settings();
+        },
+    );
+
+    let main_rows = col()
+        .key("kb-settings-group-agent")
+        .w_full()
+        .child(kb_clean_row(
+            "写入权限",
+            Some("删除与改结构始终需审批"),
+            policy_pill,
+            t,
+        ))
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(kb_clean_row(
+            "全局启用",
+            Some("同主机所有项目可用"),
+            Switch::new(state.kb.draft.settings_global_enabled)
+                .flat()
+                .label("全局启用")
+                .hide_label()
+                .on_toggle(|s: &mut DesktopState| {
+                    s.kb.draft.settings_global_enabled = !s.kb.draft.settings_global_enabled;
+                    s.kb_save_registry_settings();
+                })
+                .build(&t.kit),
+            t,
+        ));
+
+    let same_host_projects: Vec<&crate::state::ProjectUiItem> = state
+        .projects
+        .iter()
+        .filter(|p| p.host_id == kb.host_id.0)
+        .collect();
+
+    let mut mounts_group = col()
+        .key("kb-settings-group-mounts")
+        .w_full()
+        .child(settings_group_header("关联项目", None, t));
+
+    if same_host_projects.is_empty() {
+        mounts_group = mounts_group.child(
+            el().w_full().py(14.0).child(
+                text("暂无同主机项目")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            ),
+        );
+    } else {
+        for (idx, proj) in same_host_projects.into_iter().enumerate() {
+            if idx > 0 {
+                mounts_group = mounts_group.child(hairline(t.hairline).w_full().a11y_hidden());
+            }
+            let mount = kb
+                .mounted_projects
+                .iter()
+                .find(|m| m.project_id.0 == proj.id);
+            let is_mounted = mount.is_some();
+            let pid_toggle = ProjectId(proj.id.clone());
+            let pid_override = ProjectId(proj.id.clone());
+
+            let mut controls = row().gap(8.0).center_y();
+            if let Some(m) = mount {
+                let eff_policy = m.agent_policy_override.unwrap_or(kb.default_agent_policy);
+                controls = controls.child(build_inline_choice_pill(
+                    "kb-mount-policy",
+                    &[
+                        ("只读", KbAgentPolicy::ReadOnly),
+                        ("审批", KbAgentPolicy::ApprovalWrite),
+                        ("自动", KbAgentPolicy::AutoWrite),
+                    ],
+                    eff_policy,
+                    t,
+                    move |s, pol| {
+                        s.kb_mount_project(pid_override.clone(), Some(pol));
+                    },
+                ));
+            }
+            controls = controls.child(
+                Switch::new(is_mounted)
+                    .flat()
+                    .label(format!("关联项目 {}", proj.name))
+                    .hide_label()
+                    .on_toggle(move |s: &mut DesktopState| {
+                        if is_mounted {
+                            s.kb_unmount_project(pid_toggle.clone());
+                        } else {
+                            s.kb_mount_project(pid_toggle.clone(), None);
+                        }
+                    })
+                    .build(&t.kit),
+            );
+
+            mounts_group = mounts_group.child(kb_clean_row(proj.name.clone(), None, controls, t));
+        }
+    }
+
+    col()
+        .key("kb-settings-pane-agent")
+        .w_full()
+        .gap(22.0)
+        .child(main_rows)
+        .child(mounts_group)
+}
+
+// ============================================================================
+// Tab 3: 写作 (Progressive Disclosure: Daily Notes, Inbox, Assets, Auto-Links)
+// ============================================================================
+
+fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
+    if state.kb.active_kb().is_none() {
+        return empty_settings_tab_placeholder("暂无知识库", t);
+    }
+
+    let daily_on = state.kb.draft.manifest_daily_enabled;
+    let inbox_on = state.kb.draft.manifest_inbox_enabled;
+
+    let mut list = col()
+        .key("kb-settings-pane-writing")
+        .w_full()
+        .child(kb_clean_row(
+            "每日日记",
+            None,
+            Switch::new(daily_on)
+                .flat()
+                .label("每日日记")
+                .hide_label()
+                .on_toggle(|s: &mut DesktopState| {
+                    s.kb.draft.manifest_daily_enabled = !s.kb.draft.manifest_daily_enabled;
+                    s.kb_save_manifest_settings();
+                })
+                .build(&t.kit),
+            t,
+        ));
+
+    if daily_on {
+        list = list.child(
+            row()
+                .key("kb-settings-daily-fields")
+                .w_full()
+                .pb(12.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("目录 / 命名格式")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .grow(1.0),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(kb_autosave_input(
+                            Some(88.0),
+                            &state.kb.draft.manifest_daily_dir,
+                            "日记目录",
+                            "daily",
+                            t,
+                            |s| &mut s.kb.draft.manifest_daily_dir,
+                            |s| s.kb_commit_manifest_text_if_changed(),
+                        ))
+                        .child(kb_autosave_input(
+                            Some(268.0),
+                            &state.kb.draft.manifest_daily_pattern,
+                            "日记命名格式",
+                            "{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md",
+                            t,
+                            |s| &mut s.kb.draft.manifest_daily_pattern,
+                            |s| s.kb_commit_manifest_text_if_changed(),
+                        )),
+                ),
+        );
+    }
+
+    list = list
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(kb_clean_row(
+            "收件箱",
+            None,
+            Switch::new(inbox_on)
+                .flat()
+                .label("收件箱")
+                .hide_label()
+                .on_toggle(|s: &mut DesktopState| {
+                    s.kb.draft.manifest_inbox_enabled = !s.kb.draft.manifest_inbox_enabled;
+                    s.kb_save_manifest_settings();
+                })
+                .build(&t.kit),
+            t,
+        ));
+
+    if inbox_on {
+        list = list.child(
+            row()
+                .key("kb-settings-inbox-fields")
+                .w_full()
+                .pb(12.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("收件箱目录")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .grow(1.0),
+                )
+                .child(kb_autosave_input(
+                    Some(180.0),
+                    &state.kb.draft.manifest_inbox_dir,
+                    "收件箱目录",
+                    "inbox",
+                    t,
+                    |s| &mut s.kb.draft.manifest_inbox_dir,
+                    |s| s.kb_commit_manifest_text_if_changed(),
+                )),
+        );
+    }
+
+    list = list
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(kb_clean_row(
+            "资源目录",
+            None,
+            kb_autosave_input(
+                Some(180.0),
+                &state.kb.draft.manifest_asset_dir,
+                "资源目录",
+                "assets",
+                t,
+                |s| &mut s.kb.draft.manifest_asset_dir,
+                |s| s.kb_commit_manifest_text_if_changed(),
+            ),
+            t,
+        ))
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(kb_clean_row(
+            "重命名时更新双链",
+            None,
+            Switch::new(state.kb.draft.manifest_auto_update_links)
+                .flat()
+                .label("重命名时更新双链")
+                .hide_label()
+                .on_toggle(|s: &mut DesktopState| {
+                    s.kb.draft.manifest_auto_update_links = !s.kb.draft.manifest_auto_update_links;
+                    s.kb_save_manifest_settings();
+                })
+                .build(&t.kit),
+            t,
+        ));
+
+    list
+}
+
+// ============================================================================
+// Shared Clean Flat Hairline Primitives
+// ============================================================================
+
+fn kb_clean_row(
+    title: impl Into<String>,
+    desc: Option<&str>,
+    control: El,
+    t: &PigcodeTheme,
+) -> El {
+    let mut left = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(title.into())
+                .font(t.ty_ui_medium)
+                .color(t.text_primary),
+        );
+    if let Some(caption) = desc {
+        left = left.child(
+            text(caption)
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+        );
+    }
+    row()
+        .w_full()
+        .min_h(if desc.is_some() { 56.0 } else { 52.0 })
+        .py(10.0)
+        .gap(16.0)
+        .center_y()
+        .child(left)
+        .child(control)
+}
+
+fn kb_autosave_input(
+    width: Option<f32>,
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: impl Into<String>,
+    t: &PigcodeTheme,
+    on_edit: impl Fn(&mut DesktopState) -> &mut rune::TextEdit + 'static,
+    on_commit: fn(&mut DesktopState),
+) -> El {
+    let input = TextInput::new(edit)
+        .plain()
+        .label(label)
+        .placeholder(placeholder)
+        .text_style(t.ty_caption)
+        .height(26.0)
+        .width(None)
+        .on_edit(on_edit)
+        .on_submit(move |s: &mut DesktopState, _tx: &mut Tx| {
+            on_commit(s);
+        })
+        .on_blur(move |s: &mut DesktopState, _tx: &mut Tx| {
+            on_commit(s);
+        })
+        .build(&t.kit);
+
+    let mut wrap = el()
+        .h(32.0)
+        .px(10.0)
+        .radius(10.0)
+        .center_y()
+        .fill(t.content_bg)
+        .border(0.5, t.control_border)
+        .child(input);
+    if let Some(w) = width {
+        wrap = wrap.w(w);
+    } else {
+        wrap = wrap.grow(1.0).shrink().min_w(0.0);
+    }
+    wrap
+}
+
+fn empty_settings_tab_placeholder(msg: &'static str, t: &PigcodeTheme) -> El {
+    el().w_full().py(20.0).child(
+        text(msg)
+            .font(t.ty_caption)
+            .color(t.text_muted),
+    )
+}
+
+// ============================================================================
+// Floating Management Modals (Create KB / Register Folder / Unregister Confirm / New Note / New Folder)
+// ============================================================================
+
+pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let Some(modal) = state.kb.manage_modal.clone() else {
+        return;
+    };
+
+    let backdrop = el()
+        .key("kb-manage-modal-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(if t.dark {
+            Color::BLACK.alpha(0.48)
+        } else {
+            Color::BLACK.alpha(0.22)
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.kb.manage_modal = None;
+        })
+        .a11y_hidden();
+
+    let card_body = match modal {
+        KbManageModal::CreateKb => build_create_kb_modal_body(state, t),
+        KbManageModal::RegisterFolder => build_register_kb_modal_body(state, t),
+        KbManageModal::UnregisterConfirm { kb_name, .. } => {
+            build_unregister_modal_body(state, &kb_name, t)
+        }
+        KbManageModal::NewFolder { parent_prefix } => {
+            build_new_folder_modal_body(state, &parent_prefix, t)
+        }
+    };
+
+    let card = col()
+        .key("kb-manage-modal-card")
+        .role("dialog")
+        .label("知识库操作对话框")
+        .w(500.0)
+        .max_w(500.0)
+        .shrink()
+        .padding(22.0)
+        .gap(16.0)
+        .radius(14.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.hairline)
+        .box_shadow(t.overlay_shadow_ambient)
+        .box_shadow(t.overlay_shadow_key)
+        .on_press(|_: &mut DesktopState| {})
+        .child(card_body);
+
+    let wrapper = col()
+        .key("kb-manage-modal-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .child(card);
+
+    layer.push(backdrop);
+    layer.push(wrapper);
+}
+
+fn build_create_kb_modal_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let policy_pill = build_inline_choice_pill(
+        "kb-create-policy",
+        &[
+            ("只读", KbAgentPolicy::ReadOnly),
+            ("审批写入", KbAgentPolicy::ApprovalWrite),
+            ("自动写入", KbAgentPolicy::AutoWrite),
+        ],
+        state.kb.draft.create_policy,
+        t,
+        |s, pol| s.kb.draft.create_policy = pol,
+    );
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("新建知识库")
+                .font(t.ty_page_title)
+                .color(t.text_primary),
+        )
+        .child(
+            text("在主机上创建全新的结构化 Markdown 目录并初始化 .pigcode-kb/manifest.json。")
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+        )
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(modal_field_row(
+            "名称",
+            settings_field_input(
+                None,
+                10.0,
+                &state.kb.draft.create_name,
+                "新建知识库名称",
+                "例如：工程架构知识库",
+                t,
+                |s| &mut s.kb.draft.create_name,
+            ),
+            t,
+        ))
+        .child(modal_field_row(
+            "目录路径（可选）",
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0).child(settings_field_input(
+                    None,
+                    10.0,
+                    &state.kb.draft.create_path,
+                    "知识库目录路径",
+                    "留空则自动创建在主机默认知识库根目录",
+                    t,
+                    |s| &mut s.kb.draft.create_path,
+                )))
+                .child(pill_secondary_btn(
+                    "kb-create-pick-dir",
+                    "选择目录",
+                    Some(&icons::FOLDER),
+                    false,
+                    t,
+                    |s| s.kb_pick_folder(KbFolderPickPurpose::CreateLocation),
+                )),
+            t,
+        ))
+        .child(modal_field_row(
+            "简介（可选）",
+            settings_field_input(
+                None,
+                10.0,
+                &state.kb.draft.create_desc,
+                "知识库简介",
+                "简要说明该知识库的用途",
+                t,
+                |s| &mut s.kb.draft.create_desc,
+            ),
+            t,
+        ))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("默认 Agent 权限")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                )
+                .child(policy_pill),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("同主机全局启用")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                )
+                .child(
+                    Switch::new(state.kb.draft.create_global_enabled)
+                        .flat()
+                        .label("创建后全局启用")
+                        .hide_label()
+                        .on_toggle(|s: &mut DesktopState| {
+                            s.kb.draft.create_global_enabled = !s.kb.draft.create_global_enabled;
+                        })
+                        .build(&t.kit),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .pt(6.0)
+                .gap(8.0)
+                .justify_end()
+                .child(pill_secondary_btn(
+                    "kb-create-cancel",
+                    "取消",
+                    None,
+                    false,
+                    t,
+                    |s| s.kb.manage_modal = None,
+                ))
+                .child(pill_primary_btn("kb-create-submit", "创建知识库", t, |s| {
+                    s.kb_submit_create();
+                })),
+        )
+}
+
+fn build_register_kb_modal_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("挂载已有本地目录")
+                .font(t.ty_page_title)
+                .color(t.text_primary),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(t.field_bg)
+                .child(
+                    icon(&icons::SHIELD_CHECK, 15.0)
+                        .color(t.text_primary)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("零侵入保障：扫描、索引、阅读与编辑纯正文均不会生成 .pigcode-kb/ 或给旧 Markdown 自动写入 Frontmatter，绝不污染原仓库 Git 状态。")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        )
+        .child(modal_field_row(
+            "本地目录路径",
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0).child(settings_field_input(
+                    None,
+                    10.0,
+                    &state.kb.draft.create_path,
+                    "要挂载的本地目录路径",
+                    "/path/to/your/docs",
+                    t,
+                    |s| &mut s.kb.draft.create_path,
+                )))
+                .child(pill_secondary_btn(
+                    "kb-register-pick-dir",
+                    "浏览…",
+                    Some(&icons::FOLDER),
+                    false,
+                    t,
+                    |s| s.kb_pick_folder(KbFolderPickPurpose::RegisterExisting),
+                )),
+            t,
+        ))
+        .child(modal_field_row(
+            "显示名称（可选）",
+            settings_field_input(
+                None,
+                10.0,
+                &state.kb.draft.create_name,
+                "挂载后的知识库显示名",
+                "留空则默认使用文件夹名称",
+                t,
+                |s| &mut s.kb.draft.create_name,
+            ),
+            t,
+        ))
+        .child(
+            row()
+                .w_full()
+                .pt(6.0)
+                .gap(8.0)
+                .justify_end()
+                .child(pill_secondary_btn(
+                    "kb-register-cancel",
+                    "取消",
+                    None,
+                    false,
+                    t,
+                    |s| s.kb.manage_modal = None,
+                ))
+                .child(pill_primary_btn("kb-register-submit", "零侵入挂载", t, |s| {
+                    s.kb_submit_register();
+                })),
+        )
+}
+
+fn build_unregister_modal_body(state: &DesktopState, kb_name: &str, t: &PigcodeTheme) -> El {
+    let delete_files = state.kb.draft.unregister_delete_files;
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(format!("移除知识库「{kb_name}」"))
+                .font(t.ty_page_title)
+                .color(t.text_primary),
+        )
+        .child(
+            text("默认操作仅从 Pigcode 主机取消注册并清理私有索引库，您的本地 Markdown 文件夹将 100% 完好保留。")
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(
+                            text("同时永久删除本地磁盘文件")
+                                .font(t.ty_ui_medium)
+                                .color(if delete_files {
+                                    t.danger
+                                } else {
+                                    t.text_primary
+                                }),
+                        )
+                        .child(
+                            text("不可撤销的高危操作：将删除该知识库目录下的全部笔记与资源文件")
+                                .font(t.ty_caption)
+                                .color(t.text_muted)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    Switch::new(delete_files)
+                        .flat()
+                        .label("同时永久删除本地磁盘文件")
+                        .hide_label()
+                        .on_toggle(|s: &mut DesktopState| {
+                            s.kb.draft.unregister_delete_files = !s.kb.draft.unregister_delete_files;
+                        })
+                        .build(&t.kit),
+                ),
+        );
+
+    if delete_files {
+        body = body.child(modal_field_row(
+            &format!("请输入知识库名称「{kb_name}」以确认永久删除磁盘文件"),
+            settings_field_input(
+                None,
+                10.0,
+                &state.kb.draft.unregister_confirm_name,
+                "输入知识库名称确认删除",
+                kb_name,
+                t,
+                |s| &mut s.kb.draft.unregister_confirm_name,
+            ),
+            t,
+        ));
+    }
+
+    body.child(
+        row()
+            .w_full()
+            .pt(6.0)
+            .gap(8.0)
+            .justify_end()
+            .child(pill_secondary_btn(
+                "kb-unreg-cancel",
+                "取消",
+                None,
+                false,
+                t,
+                |s| s.kb.manage_modal = None,
+            ))
+            .child(instant_interactive(
+                el().key("kb-unreg-confirm")
+                    .role("button")
+                    .label(if delete_files {
+                        "确认移除并删除磁盘文件"
+                    } else {
+                        "仅取消注册"
+                    })
+                    .cursor(t.interactive_cursor())
+                    .h(32.0)
+                    .px(14.0)
+                    .radius(16.0)
+                    .center()
+                    .fill(if delete_files {
+                        t.danger
+                    } else {
+                        t.primary_bg
+                    })
+                    .on_press(|s: &mut DesktopState| s.kb_submit_unregister())
+                    .child(
+                        text(if delete_files {
+                            "永久删除磁盘文件"
+                        } else {
+                            "仅取消注册"
+                        })
+                        .font(t.ty_caption)
+                        .color(if delete_files {
+                            Color::WHITE
+                        } else {
+                            t.primary_fg
+                        }),
+                    ),
+            )),
+    )
+}
+
+fn build_new_folder_modal_body(
+    state: &DesktopState,
+    parent_prefix: &str,
+    t: &PigcodeTheme,
+) -> El {
+    let subtitle = if parent_prefix.is_empty() {
+        "将在目标目录下创建空白笔记并在目录树中展开。".to_owned()
+    } else {
+        format!("将在「{parent_prefix}/」下创建子目录并展开。")
+    };
+    let input = rune::text_input(&state.kb.draft.new_folder_name, t.ty_ui)
+        .key("kb-new-folder-name-input")
+        .label("新文件夹路径")
+        .placeholder("例如：adr 或 notes/2026", t.text_muted)
+        .single_line()
+        .w_full()
+        .color(t.text_primary)
+        .caret(t.text_primary, t.selection_bg)
+        .on_edit(|s: &mut DesktopState| &mut s.kb.draft.new_folder_name)
+        .on_input_key(|s: &mut DesktopState, ev, _tx: &mut Tx| match ev.key {
+            Key::Enter => {
+                s.kb_submit_new_folder_modal();
+                true
+            }
+            Key::Escape => {
+                s.kb.manage_modal = None;
+                true
+            }
+            _ => false,
+        });
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(text("新建文件夹").font(t.ty_page_title).color(t.text_primary))
+        .child(text(subtitle).font(t.ty_caption).color(t.text_muted))
+        .child(
+            el().w_full()
+                .h(34.0)
+                .px(10.0)
+                .radius(10.0)
+                .border(0.5, t.control_border)
+                .center_y()
+                .child(input),
+        )
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .gap(8.0)
+                .justify_end()
+                .child(pill_secondary_btn(
+                    "kb-new-folder-cancel",
+                    "取消",
+                    None,
+                    false,
+                    t,
+                    |s| s.kb.manage_modal = None,
+                ))
+                .child(pill_primary_btn(
+                    "kb-new-folder-submit",
+                    "创建文件夹",
+                    t,
+                    |s| s.kb_submit_new_folder_modal(),
+                )),
+        )
+}
+
+fn modal_field_row(label: &str, control: El, t: &PigcodeTheme) -> El {
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(
+            text(label.to_owned())
+                .font(t.ty_caption)
+                .color(t.text_secondary),
+        )
+        .child(control)
+}

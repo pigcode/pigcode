@@ -15,6 +15,7 @@ export 'bots.dart';
 export 'bots_inbox.dart';
 export 'connection.dart';
 export 'host_profiles.dart';
+export 'kb.dart';
 export 'push.dart';
 export 'sidebar.dart';
 export 'terminal.dart';

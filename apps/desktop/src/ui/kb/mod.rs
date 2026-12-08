@@ -1,0 +1,199 @@
+//! Isolated Desktop 「知识库」 (`PrimaryNav::KnowledgeBase`) workspace module (Slice 3).
+//!
+//! Assembles the 3-pane Knowledge Base layout inside Pigcode's unified rounded-12 container:
+//! - Left pane (resizable/collapsible): Multi-host KB switcher, File Tree / Bookmarks / Tags / Trash,
+//!   Quick Daily Note & New Note actions, Settings trigger
+//! - Center workspace: Multi-tab + Horizontal/Vertical split panes, inline Conflict Resolution banner,
+//!   collapsible YAML Frontmatter property bar, full Strategy D-1 Live Preview editor, OR flat
+//!   hairline KB Settings panel (`agents/desktop-settings-style.md`)
+//! - Right collapsible inspector: Backlinks, Outlinks, Outline (jump + reorder), Version History
+//!   Diff & 1-click single/batch rollback, Local Graph card
+//! - Global overlays: `⌘O` Quick Switcher & KB management dialogs.
+
+pub mod center_pane;
+pub mod editor;
+pub mod inspector;
+pub mod left_pane;
+pub mod quick_switcher;
+pub mod settings_panel;
+pub mod state;
+pub mod sync;
+
+#[cfg(test)]
+mod tests;
+
+use rune::{Color, Cursor, Drag, El, Icon, Phase, Transition, Tx, el, hairline, row};
+
+use crate::kb_poc::style::KbTheme;
+use crate::state::DesktopState;
+use crate::ui::kb::state::{
+    KB_LEFT_MAX_W, KB_LEFT_MIN_W, KB_RIGHT_MAX_W, KB_RIGHT_MIN_W, KbSplitterId,
+};
+use crate::ui::theme::PigcodeTheme;
+
+// ---------------------------------------------------------------------------
+// KB-specific thin-stroke monochrome SVG icons (zero edits to `ui/icons.rs`)
+// ---------------------------------------------------------------------------
+
+/// Primary rail & header icon: Knowledge Base open book (`BookOpen`)
+pub static ICON_BOOK_OPEN: Icon = Icon {
+    name: "pigcode-kb-book-open",
+    view: 24.0,
+    body: r#"<path d="M2.5 5.5C2.5 4.95 2.95 4.5 3.5 4.5H8.5C10.43 4.5 12 6.07 12 8V19.5C12 18.12 10.88 17 9.5 17H3.5C2.95 17 2.5 16.55 2.5 16V5.5Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M21.5 5.5C21.5 4.95 21.05 4.5 20.5 4.5H15.5C13.57 4.5 12 6.07 12 8V19.5C12 18.12 13.12 17 14.5 17H20.5C21.05 17 21.5 16.55 21.5 16V5.5Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>"#,
+};
+
+/// Soft-delete trash icon
+pub static ICON_TRASH: Icon = Icon {
+    name: "pigcode-kb-trash",
+    view: 24.0,
+    body: r#"<path d="M4.5 6.5H19.5M9.5 6.5V4.5C9.5 3.95 9.95 3.5 10.5 3.5H13.5C14.05 3.5 14.5 3.95 14.5 4.5V6.5M6.5 6.5L7.3 18.6C7.37 19.67 8.26 20.5 9.33 20.5H14.67C15.74 20.5 16.63 19.67 16.7 18.6L17.5 6.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Tag hash icon
+pub static ICON_TAG: Icon = Icon {
+    name: "pigcode-kb-tag",
+    view: 24.0,
+    body: r#"<path d="M9.5 4.5L7.5 19.5M16.5 4.5L14.5 19.5M4.5 9.5H20M4 14.5H19.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#,
+};
+
+/// Horizontal (side-by-side) split pane icon
+pub static ICON_SPLIT_H: Icon = Icon {
+    name: "pigcode-kb-split-h",
+    view: 24.0,
+    body: r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M12 4.5V19.5" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
+};
+
+/// Vertical (top/bottom) split pane icon
+pub static ICON_SPLIT_V: Icon = Icon {
+    name: "pigcode-kb-split-v",
+    view: 24.0,
+    body: r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M3.5 12H20.5" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
+};
+
+/// Horizontal ellipsis (`⋯`) for quiet overflow menus
+pub static ICON_MORE_HORIZONTAL: Icon = Icon {
+    name: "pigcode-kb-more-horizontal",
+    view: 24.0,
+    body: r#"<circle cx="5.5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="18.5" cy="12" r="1.4" fill="currentColor"/>"#,
+};
+
+/// Incoming backlinks icon (arrow pointing inward into a note)
+pub static ICON_BACKLINKS: Icon = Icon {
+    name: "pigcode-kb-backlinks",
+    view: 24.0,
+    body: r#"<path d="M18.5 5.5L8.5 15.5M8.5 9V15.5H15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 19H19" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#,
+};
+
+/// Outgoing links icon (arrow pointing outward)
+pub static ICON_OUTLINKS: Icon = Icon {
+    name: "pigcode-kb-outlinks",
+    view: 24.0,
+    body: r#"<path d="M5.5 18.5L15.5 8.5M9 8.5H15.5V15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 5H19" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#,
+};
+
+/// Document outline / headings tree icon
+pub static ICON_OUTLINE: Icon = Icon {
+    name: "pigcode-kb-outline",
+    view: 24.0,
+    body: r#"<path d="M4.5 6.5H19.5M8 12H19.5M11.5 17.5H19.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/><circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="8" cy="17.5" r="1" fill="currentColor"/>"#,
+};
+
+// ---------------------------------------------------------------------------
+// Top-Level KB Workspace Assembly
+// ---------------------------------------------------------------------------
+
+/// Entry point rendered inside `ui/mod.rs` when `state.nav == PrimaryNav::KnowledgeBase`.
+pub fn build_kb_workspace(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let kb_t = KbTheme::from_pigcode(t);
+
+    let show_left = state.sidebar_open && state.kb.left_open;
+    let show_right = !state.kb.settings_open && state.kb.inspector.open;
+
+    let mut panes = row()
+        .key("kb-workspace-root")
+        .role("main")
+        .label("Pigcode 知识库工作区")
+        .focusable(true)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.content_bg)
+        .on_key_preview(|s: &mut DesktopState, ev, tx| s.kb_handle_document_key(ev, tx))
+        .on_key(|s: &mut DesktopState, ev, tx| s.kb_handle_document_key(ev, tx));
+
+    if show_left {
+        panes = panes
+            .child(left_pane::build_kb_left_pane(state, t, layer))
+            .child(build_kb_splitter(KbSplitterId::LeftPane, t));
+    }
+
+    if state.kb.settings_open {
+        panes = panes.child(settings_panel::build_kb_settings_view(state, t, layer));
+    } else {
+        panes = panes.child(center_pane::build_kb_center_workspace(
+            state, t, &kb_t, layer,
+        ));
+    }
+
+    if show_right {
+        panes = panes
+            .child(build_kb_splitter(KbSplitterId::RightInspector, t))
+            .child(inspector::build_kb_right_inspector(state, t));
+    }
+
+    settings_panel::mount_kb_manage_modal(state, t, layer);
+
+    panes
+}
+
+fn build_kb_splitter(id: KbSplitterId, t: &PigcodeTheme) -> El {
+    let key = match id {
+        KbSplitterId::LeftPane => "kb-splitter-left",
+        KbSplitterId::RightInspector => "kb-splitter-right",
+    };
+    el().key(key)
+        .w(5.0)
+        .h_full()
+        .hit()
+        .cursor(Cursor::ResizeEw)
+        .fill(Color::TRANSPARENT)
+        .transition(Transition::none())
+        .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                s.kb.active_splitter = Some(id);
+                s.kb.splitter_drag_origin = match id {
+                    KbSplitterId::LeftPane => s.kb.left_width,
+                    KbSplitterId::RightInspector => s.kb.inspector.width,
+                };
+            }
+            Phase::Move => {
+                let origin = s.kb.splitter_drag_origin;
+                match id {
+                    KbSplitterId::LeftPane => {
+                        s.kb.left_width = (origin + d.dx).clamp(KB_LEFT_MIN_W, KB_LEFT_MAX_W);
+                    }
+                    KbSplitterId::RightInspector => {
+                        s.kb.inspector.width =
+                            (origin - d.dx).clamp(KB_RIGHT_MIN_W, KB_RIGHT_MAX_W);
+                    }
+                }
+                tx.instant();
+            }
+            Phase::Up => {
+                s.kb.active_splitter = None;
+            }
+        })
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .justify_center()
+                .child(hairline(t.hairline).h_full().a11y_hidden()),
+        )
+}

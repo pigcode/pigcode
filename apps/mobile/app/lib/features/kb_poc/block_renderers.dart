@@ -21,6 +21,9 @@ typedef TableCellEditCallback = void Function(
   String currentValue,
 );
 
+/// Optional builder rendering a real chunked-loaded image embed preview.
+typedef EmbedImageBuilder = Widget Function(BuildContext context, String target);
+
 /// Top-level virtualized item widget rendering any [BlockNode] inside the
 /// `CustomScrollView + SliverList` block stream.
 class KbBlockItemWidget extends StatelessWidget {
@@ -34,6 +37,8 @@ class KbBlockItemWidget extends StatelessWidget {
     required this.onTapPosition,
     required this.onLongPressPosition,
     required this.onEditTableCell,
+    this.embedImageBuilder,
+    this.onOpenEmbedNote,
   });
 
   final BlockNode block;
@@ -44,6 +49,8 @@ class KbBlockItemWidget extends StatelessWidget {
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
   final TableCellEditCallback onEditTableCell;
+  final EmbedImageBuilder? embedImageBuilder;
+  final ValueChanged<String>? onOpenEmbedNote;
 
   @override
   Widget build(BuildContext context) {
@@ -121,6 +128,8 @@ class KbBlockItemWidget extends StatelessWidget {
           composingRange: composingRange,
           onTapPosition: onTapPosition,
           onLongPressPosition: onLongPressPosition,
+          embedImageBuilder: embedImageBuilder,
+          onOpenEmbedNote: onOpenEmbedNote,
         );
 
       case WidgetBlockKind.mathBlock:
@@ -203,6 +212,8 @@ class KbBlockItemWidget extends StatelessWidget {
             composingRange: composingRange,
             onTapPosition: onTapPosition,
             onLongPressPosition: onLongPressPosition,
+            embedImageBuilder: embedImageBuilder,
+            onOpenEmbedNote: onOpenEmbedNote,
           );
         } else if (block.kind == BlockKind.mathBlock &&
             controller.mode != ViewMode.source) {
@@ -937,6 +948,8 @@ class _KbEmbedBlockWidget extends StatelessWidget {
     required this.composingRange,
     required this.onTapPosition,
     required this.onLongPressPosition,
+    this.embedImageBuilder,
+    this.onOpenEmbedNote,
   });
 
   final BlockNode block;
@@ -953,6 +966,8 @@ class _KbEmbedBlockWidget extends StatelessWidget {
   final TextRange? composingRange;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
+  final EmbedImageBuilder? embedImageBuilder;
+  final ValueChanged<String>? onOpenEmbedNote;
 
   @override
   Widget build(BuildContext context) {
@@ -1003,35 +1018,41 @@ class _KbEmbedBlockWidget extends StatelessWidget {
                 ? Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Container(
-                        height: 112,
-                        decoration: BoxDecoration(
-                          color: colors.codeInset,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: colors.hairline, width: 0.5),
-                        ),
-                        alignment: Alignment.center,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: <Widget>[
-                            Icon(
-                              Icons.image_outlined,
-                              size: 26,
-                              color: colors.textMuted,
+                      if (embedImageBuilder != null)
+                        embedImageBuilder!(context, target)
+                      else
+                        Container(
+                          height: 112,
+                          decoration: BoxDecoration(
+                            color: colors.codeInset,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: colors.hairline,
+                              width: 0.5,
                             ),
-                            const SizedBox(height: 6),
-                            Text(
-                              target,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: colors.textSecondary,
+                          ),
+                          alignment: Alignment.center,
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: <Widget>[
+                              Icon(
+                                Icons.image_outlined,
+                                size: 26,
+                                color: colors.textMuted,
                               ),
-                            ),
-                          ],
+                              const SizedBox(height: 6),
+                              Text(
+                                target,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: colors.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
                       const SizedBox(height: 6),
                       Text(
                         '图片资源嵌入 · 点击编辑源码',
@@ -1069,10 +1090,17 @@ class _KbEmbedBlockWidget extends StatelessWidget {
                           ],
                         ),
                       ),
-                      Icon(
-                        Icons.open_in_new_rounded,
-                        size: 16,
-                        color: colors.textMuted,
+                      IconButton(
+                        tooltip: '打开嵌入笔记',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: onOpenEmbedNote == null
+                            ? null
+                            : () => onOpenEmbedNote!(target),
+                        icon: Icon(
+                          Icons.open_in_new_rounded,
+                          size: 16,
+                          color: colors.textMuted,
+                        ),
                       ),
                     ],
                   ),
