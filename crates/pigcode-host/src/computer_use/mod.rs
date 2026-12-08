@@ -842,8 +842,10 @@ impl std::fmt::Debug for ComputerUseSubsystem {
 }
 
 impl ComputerUseSubsystem {
-    /// Mounts both `builtin:computer-use` and `builtin:browser-use` sub-routes onto `mcp_bridge`
-    /// and registers them as toggleable built-in capabilities (default disabled) in `mcp_manager`.
+    /// Mounts both `builtin:computer-use` (`computer-use`) and `builtin:browser-use`
+    /// (`browser-use`) sub-routes onto `mcp_bridge` and registers them as toggleable built-in
+    /// capabilities in `mcp_manager` (`browser-use` defaults enabled; `computer-use` defaults
+    /// enabled on local desktop runtimes and disabled on headless/remote daemons).
     pub fn mount(
         profile_dir: &std::path::Path,
         mcp_bridge: &McpBridgeHandle,
@@ -1807,8 +1809,8 @@ impl ComputerUseMcpSubroute {
                     let verified_win = self
                         .verify_window_read_allowed(&ctx.thread_id.0, window_id)
                         .await?;
-                    self.emit_target_bound_window(&ctx.thread_id.0, &verified_win);
                     let filter = AxFilter::parse(args.get("filter"))?;
+                    self.emit_target_bound_window(&ctx.thread_id.0, &verified_win);
                     let mut nodes = self
                         .backend
                         .ax_snapshot(window_id, max_depth)

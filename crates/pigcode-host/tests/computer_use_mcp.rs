@@ -2761,6 +2761,28 @@ async fn direct_computer_use_tools_emit_visual_events_without_double_emission() 
         }
     );
 
+    // 6. Invalid `computer_ax_find` filter arguments must fail BEFORE emitting TargetBound.
+    let bad_find_resp = post_mcp_jsonrpc(
+        &cu_url,
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "computer_ax_find",
+                "arguments": { "windowId": "win_calc", "filter": {} }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bad_find_resp["result"]["isError"],
+        json!(true),
+        "{bad_find_resp}"
+    );
+    assert!(
+        visual_bus.drain().is_empty(),
+        "invalid computer_ax_find filter must not emit TargetBound"
+    );
+
     drop(guard);
     runtime.shutdown().await;
 }

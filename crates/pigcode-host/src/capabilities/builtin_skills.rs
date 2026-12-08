@@ -17,6 +17,33 @@ pub const LEGACY_OFFICIAL_SKILLS_SENTINELS: &[&str] =
 /// Legacy official skill slugs retired in v3 in favor of `browser-use` and `computer-use`.
 pub const LEGACY_OFFICIAL_SKILL_SLUGS: &[&str] = &["pigcode-browser-use", "pigcode-computer-use"];
 
+/// Exact SHA-256 hex digests (after `\r\n` -> `\n` normalization) of every historically shipped
+/// official v1/v2 `SKILL.md` (`6d3a46a` and `a1d3e0a`), keyed by slug.
+///
+/// Used by v3 migration so unmodified legacy official seeds are safely migrated while any
+/// user-edited skill (even edits made in Desktop's Skills Editor that preserve `metadata.official`
+/// and `metadata.pack`) is never deleted or overwritten.
+pub const LEGACY_OFFICIAL_SKILL_SHA256S: &[(&str, &[&str])] = &[
+    (
+        "pigcode-browser-use",
+        &["cc84235db31c365ac160709e3264d833724c249806feafe3e61433bb61f4a39f"],
+    ),
+    (
+        "pigcode-computer-use",
+        &[
+            "8e9a6843b0d6afd6252c548a0090a2cffd6f3c344c0eb0b3e86ef90c6a8e573d",
+            "232c886530b02b0c12eb6c01a928c0612bc0852b163e31d24ebf2bdb3eb50ab1",
+        ],
+    ),
+    (
+        "web-gui-tester",
+        &[
+            "a05e9247755133bf670675ba957a8d75a1ff3cf5eba378259ca6bc7affe0c7c1",
+            "c53e103af3d1844157ab68c790d7f9e535f7af0083e9e67a985a197c39c18628",
+        ],
+    ),
+];
+
 pub const OFFICIAL_BUILTIN_SKILLS: &[OfficialBuiltinSkill] = &[
     OfficialBuiltinSkill {
         slug: "web-gui-tester",
