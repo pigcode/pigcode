@@ -93,6 +93,7 @@ pub struct ComposerDraftSnapshot {
     pub pending_images: Vec<ComposerImageDraft>,
     pub pending_skills: Vec<SkillRef>,
     pub pending_mcps: Vec<McpChipRef>,
+    pub pending_kb_mentions: Vec<KbMentionRef>,
     pub inline_skill_meta: HashMap<String, SkillRef>,
     pub inline_mcp_meta: HashMap<String, McpChipRef>,
     pub inline_subagent_meta: HashMap<String, SubagentMentionCandidate>,
@@ -108,6 +109,56 @@ pub struct ComposerSubmissionPayload {
     pub skill_refs: Vec<SkillRef>,
     pub mcp_refs: Vec<McpChipRef>,
     pub subagent_refs: Vec<SubagentMentionCandidate>,
+}
+
+/// Kind of Knowledge Base `@` mention chip staged inside the Homepage Composer (Slice 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KbMentionKind {
+    Kb,
+    Note,
+    Folder,
+    Tag,
+    Type,
+}
+
+impl KbMentionKind {
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Kb => "@kb:",
+            Self::Note => "@note:",
+            Self::Folder => "@folder:",
+            Self::Tag => "@tag:",
+            Self::Type => "@type:",
+        }
+    }
+
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Kb => "知识库",
+            Self::Note => "笔记",
+            Self::Folder => "目录",
+            Self::Tag => "标签",
+            Self::Type => "类型",
+        }
+    }
+}
+
+/// Removable Knowledge Base `@` reference chip (`@kb:`, `@note:`, `@folder:`, `@tag:`, `@type:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbMentionRef {
+    /// Unique stable ID (e.g. `kb:<kb_id>`, `note:<kb_id>:<rel_path>`, `folder:<kb_id>:<dir>`, ...).
+    pub id: String,
+    pub kind: KbMentionKind,
+    pub kb_id: String,
+    pub kb_name: String,
+    /// Target identifier (KB name, note `rel_path`, folder prefix, `#tag`, or type slug).
+    pub target: String,
+    /// Concise human display label rendered after the muted prefix.
+    pub display_label: String,
+    /// Secondary subtitle displayed inside the `@` completion popup.
+    pub description: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -489,6 +540,10 @@ pub struct ComposerState {
     pub inline_subagent_meta: HashMap<String, SubagentMentionCandidate>,
     /// Available `@Subagent` candidates (enabled presets + available target Agents).
     pub available_subagents: Vec<SubagentMentionCandidate>,
+    /// Pending Knowledge Base `@` mention chips (`@kb:` / `@note:` / `@folder:` / `@tag:` / `@type:`).
+    pub pending_kb_mentions: Vec<KbMentionRef>,
+    /// Available Knowledge Base `@` mention candidates hydrated for visible same-host KBs.
+    pub available_kb_mentions: Vec<KbMentionRef>,
     /// Whether the user is actively hovering dragged files over the composer drop target.
     pub image_drop_hover: bool,
     /// Dynamic `@` mention candidates synced from the active workspace's real file index.
@@ -535,6 +590,8 @@ impl Default for ComposerState {
             available_mcps: Vec::new(),
             inline_subagent_meta: HashMap::new(),
             available_subagents: default_subagent_mention_candidates(),
+            pending_kb_mentions: Vec::new(),
+            available_kb_mentions: Vec::new(),
             image_drop_hover: false,
             workspace_files: Vec::new(),
             project_threads: Vec::new(),
@@ -668,6 +725,34 @@ impl ComposerState {
         popped
     }
 
+    /// Appends a Knowledge Base `@` mention chip (deduplicating by stable ID).
+    pub fn push_pending_kb_mention(&mut self, mention: KbMentionRef) -> bool {
+        if self.pending_kb_mentions.iter().any(|m| m.id == mention.id) {
+            return false;
+        }
+        self.pending_kb_mentions.push(mention);
+        self.wrapped = true;
+        true
+    }
+
+    pub fn remove_pending_kb_mention(&mut self, mention_id: &str) -> bool {
+        let before = self.pending_kb_mentions.len();
+        self.pending_kb_mentions.retain(|m| m.id != mention_id);
+        let removed = self.pending_kb_mentions.len() < before;
+        if removed {
+            self.sync_wrap_state();
+        }
+        removed
+    }
+
+    pub fn pop_last_pending_kb_mention(&mut self) -> Option<KbMentionRef> {
+        let popped = self.pending_kb_mentions.pop();
+        if popped.is_some() {
+            self.sync_wrap_state();
+        }
+        popped
+    }
+
     /// Resolves the T3 hierarchical display body (`<pack>:<name>` or `<name>`) for a staged Skill chip.
     #[must_use]
     pub fn skill_chip_display_body(&self, skill_ref: &SkillRef) -> String {
@@ -686,6 +771,7 @@ impl ComposerState {
             pending_images: self.pending_images.clone(),
             pending_skills: self.pending_skills.clone(),
             pending_mcps: self.pending_mcps.clone(),
+            pending_kb_mentions: self.pending_kb_mentions.clone(),
             inline_skill_meta: self.inline_skill_meta.clone(),
             inline_mcp_meta: self.inline_mcp_meta.clone(),
             inline_subagent_meta: self.inline_subagent_meta.clone(),
@@ -699,6 +785,7 @@ impl ComposerState {
         self.pending_images = snapshot.pending_images;
         self.pending_skills = snapshot.pending_skills;
         self.pending_mcps = snapshot.pending_mcps;
+        self.pending_kb_mentions = snapshot.pending_kb_mentions;
         self.inline_skill_meta = snapshot.inline_skill_meta;
         self.inline_mcp_meta = snapshot.inline_mcp_meta;
         self.inline_subagent_meta = snapshot.inline_subagent_meta;
@@ -714,6 +801,7 @@ impl ComposerState {
         self.pending_images.clear();
         self.pending_skills.clear();
         self.pending_mcps.clear();
+        self.pending_kb_mentions.clear();
         self.inline_skill_meta.clear();
         self.inline_mcp_meta.clear();
         self.inline_subagent_meta.clear();
@@ -730,6 +818,7 @@ impl ComposerState {
         self.pending_skills.clear();
         self.inline_skill_meta.clear();
         self.pending_mcps.clear();
+        self.pending_kb_mentions.clear();
         self.inline_mcp_meta.clear();
         self.inline_subagent_meta.clear();
         self.popup_active = 0;
@@ -894,18 +983,20 @@ impl ComposerState {
             && self.pending_images.is_empty()
             && skill_refs.is_empty()
             && mcp_refs.is_empty()
+            && self.pending_kb_mentions.is_empty()
         {
             return None;
         }
 
-        let mcp_prefix = format_mcp_instruction_prefix(&mcp_refs);
+        let mut prefix = format_mcp_instruction_prefix(&mcp_refs);
+        prefix.push_str(&format_kb_mentions_instruction_prefix(&self.pending_kb_mentions));
         let subagent_suffix = format_subagent_instruction_suffix(&subagent_refs);
-        let mut body = if mcp_prefix.is_empty() {
+        let mut body = if prefix.is_empty() {
             raw_body.clone()
         } else if raw_body.is_empty() {
-            mcp_prefix.trim_end().to_owned()
+            prefix.trim_end().to_owned()
         } else {
-            format!("{mcp_prefix}{raw_body}")
+            format!("{prefix}{raw_body}")
         };
         if !subagent_suffix.is_empty() {
             if !body.is_empty() {
@@ -932,6 +1023,7 @@ impl ComposerState {
             || !self.pending_images.is_empty()
             || !self.pending_skills.is_empty()
             || !self.pending_mcps.is_empty()
+            || !self.pending_kb_mentions.is_empty()
     }
 
     /// Returns whether the composer card should render in two-row expanded layout (full-width
@@ -944,6 +1036,7 @@ impl ComposerState {
             || !self.pending_images.is_empty()
             || !self.pending_skills.is_empty()
             || !self.pending_mcps.is_empty()
+            || !self.pending_kb_mentions.is_empty()
             || self.edit.pills().next().is_some()
             || self.edit.text.contains('\n')
             || (self.last_box_width > 0.0 && self.last_box_width < 660.0)
@@ -956,12 +1049,14 @@ impl ComposerState {
             && self.edit.pills().next().is_none()
             && self.pending_images.is_empty()
             && self.pending_skills.is_empty()
-            && self.pending_mcps.is_empty();
+            && self.pending_mcps.is_empty()
+            && self.pending_kb_mentions.is_empty();
         if is_empty {
             self.wrapped = false;
         } else if !self.pending_images.is_empty()
             || !self.pending_skills.is_empty()
             || !self.pending_mcps.is_empty()
+            || !self.pending_kb_mentions.is_empty()
             || self.edit.text.contains('\n')
             || self.edit.pills().next().is_some()
         {
@@ -994,12 +1089,14 @@ impl ComposerState {
             && self.edit.pills().next().is_none()
             && self.pending_images.is_empty()
             && self.pending_skills.is_empty()
-            && self.pending_mcps.is_empty();
+            && self.pending_mcps.is_empty()
+            && self.pending_kb_mentions.is_empty();
         if is_empty {
             self.wrapped = false;
         } else if !self.pending_images.is_empty()
             || !self.pending_skills.is_empty()
             || !self.pending_mcps.is_empty()
+            || !self.pending_kb_mentions.is_empty()
             || (line_height > 0.0 && height > line_height * 1.5)
         {
             self.wrapped = true;
@@ -1173,6 +1270,52 @@ impl ComposerState {
                         disabled_hint: None,
                     });
                 }
+                // Slice 6: Knowledge Base `@kb:` / `@note:` / `@folder:` / `@tag:` / `@type:` candidates.
+                if !self.available_kb_mentions.is_empty() {
+                    let kb_prefix_explicit = q.starts_with("kb:")
+                        || q.starts_with("note:")
+                        || q.starts_with("folder:")
+                        || q.starts_with("tag:")
+                        || q.starts_with("type:");
+                    let mut kb_items: Vec<CandidateItem> = self
+                        .available_kb_mentions
+                        .iter()
+                        .filter(|m| !self.pending_kb_mentions.iter().any(|p| p.id == m.id))
+                        .filter(|m| {
+                            if q.is_empty() {
+                                return true;
+                            }
+                            let full_token =
+                                format!("{}{}", m.kind.prefix(), m.display_label).to_lowercase();
+                            let no_at = full_token.trim_start_matches('@');
+                            no_at.contains(&q)
+                                || m.display_label.to_lowercase().contains(&q)
+                                || m.target.to_lowercase().contains(&q)
+                                || m.kb_name.to_lowercase().contains(&q)
+                        })
+                        .take(18)
+                        .map(|m| CandidateItem {
+                            id: format!("kbref:{}", m.id),
+                            label: format!("{}{}", m.kind.prefix(), m.display_label),
+                            prefix: Some(m.kind.prefix().to_owned()),
+                            display_body: m.display_label.clone(),
+                            insert_text: format!("{}{}", m.kind.prefix(), m.display_label),
+                            description: m.description.clone(),
+                            badge: Some(m.kind.badge().to_owned()),
+                            kind: TriggerKind::Mention,
+                            section_id: "kb",
+                            section_title: "知识库",
+                            disabled_hint: None,
+                        })
+                        .collect();
+                    if kb_prefix_explicit {
+                        // When the user explicitly typed `@note:`, `@kb:`, etc., prioritize KB hits at top!
+                        kb_items.append(&mut out);
+                        out = kb_items;
+                    } else {
+                        out.append(&mut kb_items);
+                    }
+                }
                 out
             }
             TriggerKind::Command => {
@@ -1281,6 +1424,21 @@ impl ComposerState {
 
         let dismiss_at = match item.kind {
             TriggerKind::Mention => {
+                if let Some(raw_kb_id) = item.id.strip_prefix("kbref:")
+                    && let Some(mention) = self
+                        .available_kb_mentions
+                        .iter()
+                        .find(|m| m.id == raw_kb_id)
+                        .cloned()
+                {
+                    self.edit
+                        .set_selection(trigger.range.start, trigger.range.end);
+                    self.edit.insert("");
+                    let label = format!("{}{}", mention.kind.prefix(), mention.display_label);
+                    self.push_pending_kb_mention(mention);
+                    self.push_log(format!("附加知识库引用芯片：{label}"));
+                    None
+                } else {
                 if let Some(raw_id) = item.id.strip_prefix("subagent:")
                     && let Some(cand) = self
                         .available_subagents
@@ -1303,6 +1461,7 @@ impl ComposerState {
                     item.insert_text
                 ));
                 None
+                }
             }
             TriggerKind::Command => {
                 self.edit
@@ -1376,6 +1535,7 @@ impl ComposerState {
             && payload.skill_refs.is_empty()
             && payload.mcp_refs.is_empty()
             && payload.mention_pills.is_empty()
+            && self.pending_kb_mentions.is_empty()
         {
             self.messages.clear();
             self.clear_draft();
@@ -1473,12 +1633,16 @@ impl ComposerState {
         match ev.key {
             Key::Backspace
                 if self.edit.text.is_empty()
-                    && (!self.pending_mcps.is_empty() || !self.pending_skills.is_empty())
+                    && (!self.pending_kb_mentions.is_empty()
+                        || !self.pending_mcps.is_empty()
+                        || !self.pending_skills.is_empty())
                     && !ev.mods.cmd
                     && !ev.mods.ctrl
                     && !ev.mods.alt =>
             {
-                if self.pop_last_pending_mcp().is_none() {
+                if self.pop_last_pending_kb_mention().is_none()
+                    && self.pop_last_pending_mcp().is_none()
+                {
                     let _ = self.pop_last_pending_skill();
                 }
                 true
@@ -1973,6 +2137,75 @@ pub fn strip_subagent_routing_suffix(body: &str) -> &str {
     } else {
         body
     }
+}
+
+/// Formats staged Knowledge Base `@` reference chips into a concise structured instruction prefix
+/// carrying explicit `kbId` and `relPath`/folder/tag/type hints so the Agent reads targeted context
+/// via built-in KB tools without bloating the prompt with full Markdown bodies.
+///
+/// Values containing whitespace are double-quoted (`@note:"adr/My Spec.md"`) to match
+/// `pigcode-host`'s `parse_kb_prompt_mentions` tokenizer 1:1.
+#[must_use]
+pub fn format_kb_mentions_instruction_prefix(mentions: &[KbMentionRef]) -> String {
+    if mentions.is_empty() {
+        return String::new();
+    }
+    let quote_token_val = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        let needs_quote = trimmed.chars().any(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '!' | '?' | '。' | '，' | '；'
+                        | '、' | '）' | '】'
+                )
+        });
+        if !needs_quote {
+            trimmed.to_owned()
+        } else if !trimmed.contains('"') {
+            format!("\"{trimmed}\"")
+        } else if !trimmed.contains('\'') {
+            format!("'{trimmed}'")
+        } else {
+            format!("\"{}\"", trimmed.replace('"', ""))
+        }
+    };
+    let parts: Vec<String> = mentions
+        .iter()
+        .map(|m| match m.kind {
+            KbMentionKind::Kb => format!(
+                "@kb:{} (kbId={})",
+                quote_token_val(&m.display_label),
+                m.kb_id
+            ),
+            KbMentionKind::Note => format!(
+                "@note:{} (kbId={}, relPath={})",
+                quote_token_val(&m.target),
+                m.kb_id,
+                m.target
+            ),
+            KbMentionKind::Folder => format!(
+                "@folder:{} (kbId={}, folderPrefix={})",
+                quote_token_val(&m.target),
+                m.kb_id,
+                m.target
+            ),
+            KbMentionKind::Tag => {
+                let tag_val = m.target.trim().trim_start_matches('#');
+                format!("@tag:{} (kbId={})", quote_token_val(tag_val), m.kb_id)
+            }
+            KbMentionKind::Type => format!(
+                "@type:{} (kbId={}, noteType={})",
+                quote_token_val(&m.target),
+                m.kb_id,
+                m.target
+            ),
+        })
+        .collect();
+    format!(
+        "[知识库引用: {}] 请使用内置知识库工具按需读取上述引用内容。\n",
+        parts.join("; ")
+    )
 }
 
 /// Returns a concise Chinese badge label for an MCP server's source.

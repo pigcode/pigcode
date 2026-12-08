@@ -19,6 +19,7 @@ import '../kb_poc/selection_overlay_controller.dart';
 import 'kb_browser_pane.dart';
 import 'kb_frontmatter_editor.dart';
 import 'kb_sheets.dart';
+import 'kb_template_sheet.dart';
 
 /// Dedicated full-screen immersive note editor route pushed on compact/phone
 /// screens so the top KB switcher header and bottom 3-tab app navigation bar
@@ -28,10 +29,12 @@ class KbNoteEditorPage extends ConsumerWidget {
     super.key,
     this.autofocusInlineTitle = false,
     this.onNavigateToHosts,
+    this.onNavigateToThreads,
   });
 
   final bool autofocusInlineTitle;
   final VoidCallback? onNavigateToHosts;
+  final VoidCallback? onNavigateToThreads;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -71,6 +74,12 @@ class KbNoteEditorPage extends ConsumerWidget {
                 Navigator.of(context).maybePop();
                 onNavigateToHosts!();
               },
+        onNavigateToThreads: onNavigateToThreads == null
+            ? null
+            : () {
+                Navigator.of(context).maybePop();
+                onNavigateToThreads!();
+              },
       ),
     );
   }
@@ -88,6 +97,7 @@ class KbEditorView extends ConsumerStatefulWidget {
     this.includeTopSafeArea = false,
     this.autofocusInlineTitle = false,
     this.onNavigateToHosts,
+    this.onNavigateToThreads,
   });
 
   final VoidCallback? onBackToBrowser;
@@ -95,6 +105,7 @@ class KbEditorView extends ConsumerStatefulWidget {
   final bool includeTopSafeArea;
   final bool autofocusInlineTitle;
   final VoidCallback? onNavigateToHosts;
+  final VoidCallback? onNavigateToThreads;
 
   @override
   ConsumerState<KbEditorView> createState() => _KbEditorViewState();
@@ -614,6 +625,20 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
     );
   }
 
+  Future<void> _insertTemplateAtCaret(KbOpenTab tab) async {
+    final snippet = await showKbTemplateInsertSheet(
+      context,
+      ref,
+      currentRelPath: tab.relPath,
+      currentTitle: tab.title,
+    );
+    if (snippet == null || snippet.isEmpty || !mounted) {
+      return;
+    }
+    _controller.replaceSelection(snippet);
+    _activateEditorFocus();
+  }
+
   Future<void> _showOpenTabsSheet(KbState kbState) async {
     final colors = PigcodeColors.of(context);
     await showModalBottomSheet<void>(
@@ -914,6 +939,25 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                           title: tab.title,
                         ),
                   );
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _MoreMenuRow(
+                key: const ValueKey<String>('kb-menu-send-to-thread'),
+                icon: Icons.chat_bubble_outline_rounded,
+                label: '发送到会话',
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  ref
+                      .read(kbProvider.notifier)
+                      .stageThreadMention(
+                        KbMentionRef.note(
+                          kbId: tab.kbId,
+                          relPath: tab.relPath,
+                          label: tab.title,
+                        ),
+                      );
+                  widget.onNavigateToThreads?.call();
                 },
               ),
               const PigcodeHairline(indent: 52),
@@ -1591,7 +1635,14 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
           if (completion != null && !_controller.isComposing)
             KbCompletionBar(
               session: completion,
-              onSelect: _controller.acceptCompletion,
+              onSelect: (item) {
+                if (item.isSlash && item.id == 'template') {
+                  _controller.acceptCompletion(item);
+                  unawaited(_insertTemplateAtCaret(tab));
+                  return;
+                }
+                _controller.acceptCompletion(item);
+              },
               onDismiss: _controller.dismissCompletion,
             )
           else if (linkPrompt != null)

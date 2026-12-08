@@ -10,25 +10,36 @@ use pigcode_kb::{BlockKind, DocSelection, EmbedKind, ViewMode};
 use pigcode_protocol::kb::{
     KB_DEFAULT_TRASH_RETENTION_DAYS, KB_SCHEMA_VERSION, KbAgentPolicy, KbAssetConfig,
     KbAssetStrategy, KbBookmarkItem, KbBookmarksSetParams, KbChangeKind, KbConfigureParams,
-    KbCreateParams, KbDailyNotesConfig, KbDailyOpenParams, KbDiagnosticKind, KbHistoryRestoreParams,
-    KbId, KbInboxConfig, KbLinksConfig, KbManifest, KbMountProjectParams, KbNoteChangeKind,
-    KbNoteCreateParams, KbNoteDeleteParams, KbNoteDetail, KbNoteRenameParams, KbNoteRestoreParams,
-    KbNoteUpdateParams, KbPropertyDiagnostic, KbRegisterParams, KbReindexParams, KbSearchParams,
-    KbSearchQuery, KbSnapshotId, KbSnapshotReason, KbSummary, KbTemplateApplyParams,
-    KbTrashPurgeParams, KbTreeNode, KbTreeNodeKind, KbTreeParams, KbUnmountProjectParams,
-    KbUnregisterParams,
+    KbCreateParams, KbDailyNotesConfig, KbDailyOpenParams, KbDataView, KbDiagnosticKind,
+    KbDistillCommitParams, KbDistillPreviewParams, KbFieldDef, KbFieldKind, KbFilterExpr,
+    KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
+    KbGraphResult, KbHistoryRestoreParams, KbId, KbInboxConfig, KbLinkKind, KbLinksConfig,
+    KbManifest, KbMountProjectParams, KbNoteChangeKind, KbNoteCreateParams, KbNoteDeleteParams,
+    KbNoteDetail, KbNoteRenameParams, KbNoteRestoreParams, KbNoteSource, KbNoteSummary,
+    KbNoteType, KbNoteUpdateParams, KbPropertyDiagnostic, KbRegisterParams, KbReindexParams,
+    KbSearchParams, KbSearchQuery, KbSelectOption, KbSnapshotId, KbSnapshotReason,
+    KbSortDirection, KbSortRule, KbSummary, KbTemplateApplyParams, KbTrashPurgeParams, KbTreeNode,
+    KbTreeNodeKind, KbTreeParams, KbTypeDeleteParams, KbTypeUpsertParams, KbUnmountProjectParams,
+    KbUnregisterParams, KbViewDeleteParams, KbViewGroup, KbViewLayout, KbViewQueryParams,
+    KbViewQueryResult, KbViewRow, KbViewSource, KbViewUpsertParams,
 };
-use pigcode_protocol::{HostEvent, HostId, ProjectId};
+use pigcode_protocol::{
+    ApprovalDecision as ProtoApprovalDecision, HostEvent, HostId, ProjectId, RunId, ThreadId,
+};
 use rune::Tx;
 use serde_json::Value;
 
+use crate::composer::{KbMentionKind, KbMentionRef};
 use crate::host_bridge::{BridgeCommand, BridgeEvent, KbFolderPickPurpose, KbSearchPurpose, open_external_https_url};
 use crate::state::{DesktopState, PrimaryNav};
+use crate::ui::kb::approval_card::encode_kb_batch_approval_reason;
 use crate::ui::kb::editor::{block_row_key, extract_anchors_from_doc, strip_md_ext};
+use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera};
 use crate::ui::kb::state::{
-    KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbConflictState, KbEmbedPreview, KbInlineRename,
-    KbInspectorTab, KbManageModal, KbSettingsTab, KbSplitMode, KbTabState,
-    filename_stem_from_rel_path,
+    KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbConflictState, KbDataViewTabState,
+    KbDistillModalState, KbEmbedPreview, KbGraphCanvasState, KbInlineRename, KbInspectorTab,
+    KbManageModal, KbSettingsTab, KbSplitMode, KbTabKind, KbTabState, KbTemplateApplyDraft,
+    KbTypeEditorDraft, KbTypeFieldDraft, KbViewCreateDraft, filename_stem_from_rel_path,
 };
 
 impl DesktopState {
@@ -45,8 +56,13 @@ impl DesktopState {
         self.persist_ui_prefs();
         if enabled {
             self.kb_refresh_all_hosts();
-        } else if self.nav == PrimaryNav::KnowledgeBase {
-            self.nav = PrimaryNav::Home;
+            self.kb_rebuild_composer_kb_mentions();
+        } else {
+            self.composer.available_kb_mentions.clear();
+            self.composer.pending_kb_mentions.clear();
+            if self.nav == PrimaryNav::KnowledgeBase {
+                self.nav = PrimaryNav::Home;
+            }
         }
     }
 
@@ -146,6 +162,10 @@ impl DesktopState {
             kb_id: kb_id.clone(),
         });
         self.send_bridge(BridgeCommand::KbTypeList {
+            host_id: host_id.clone(),
+            kb_id: kb_id.clone(),
+        });
+        self.send_bridge(BridgeCommand::KbViewList {
             host_id: host_id.clone(),
             kb_id: kb_id.clone(),
         });
@@ -1559,14 +1579,19 @@ impl DesktopState {
         if !self.live_mode {
             return;
         }
-        let Some((host_id, kb_id, note_key, rel_path)) = self.kb.focused_tab().map(|tb| {
-            (
-                tb.host_id.clone(),
-                tb.kb_id.clone(),
-                tb.note_key.clone(),
-                tb.rel_path.clone(),
-            )
-        }) else {
+        let Some((host_id, kb_id, note_key, rel_path)) = self
+            .kb
+            .focused_tab()
+            .filter(|tb| tb.kind == KbTabKind::Note)
+            .map(|tb| {
+                (
+                    tb.host_id.clone(),
+                    tb.kb_id.clone(),
+                    tb.note_key.clone(),
+                    tb.rel_path.clone(),
+                )
+            })
+        else {
             return;
         };
         self.kb.inspector.loaded_for_note_key = Some(note_key.clone());
@@ -1583,6 +1608,1392 @@ impl DesktopState {
             note_key: Some(note_key),
             rel_path: Some(rel_path),
         });
+        if self.kb.inspector.tab == KbInspectorTab::Graph {
+            self.kb_refresh_local_graph_for_focused();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Slice 5: Interactive Force-Directed Graph (Local & Global)
+    // ------------------------------------------------------------------------
+
+    /// Refreshes the 1–2 hop Local Graph (`kb.graph.local`) for the currently focused Note tab.
+    pub fn kb_refresh_local_graph_for_focused(&mut self) {
+        let Some((host_id, kb_id, note_key, rel_path)) = self
+            .kb
+            .focused_tab()
+            .filter(|tb| tb.kind == KbTabKind::Note)
+            .map(|tb| {
+                (
+                    tb.host_id.clone(),
+                    tb.kb_id.clone(),
+                    tb.note_key.clone(),
+                    tb.rel_path.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        let depth = self.kb.inspector.local_graph.depth.clamp(1, 2);
+        let include_ghosts = self.kb.inspector.local_graph.include_ghosts;
+        if self.live_mode {
+            self.kb.inspector.local_graph.loading = true;
+            self.send_bridge(BridgeCommand::KbGraphLocal {
+                host_id,
+                params: KbGraphLocalParams {
+                    kb_id,
+                    note_key: Some(note_key),
+                    rel_path: Some(rel_path),
+                    depth: Some(depth),
+                    include_ghosts: Some(include_ghosts),
+                    max_nodes: Some(96),
+                },
+            });
+        }
+    }
+
+    /// Opens or focuses the interactive Global Graph (`kb.graph.global`) in `target_pane`.
+    pub fn kb_open_global_graph(&mut self, target_pane: usize) {
+        let Some(kb) = self.kb.active_kb().cloned() else {
+            self.show_toast("请先创建或选择一个知识库");
+            return;
+        };
+        self.kb.settings_open = false;
+        let pane_idx = if self.kb.split_mode == KbSplitMode::Single {
+            0
+        } else {
+            target_pane.min(1)
+        };
+        self.kb.active_pane = pane_idx;
+
+        if let Some(existing_tid) = self.kb.panes[pane_idx]
+            .tab_ids
+            .iter()
+            .find(|tid| {
+                self.kb
+                    .tab_by_id(tid)
+                    .is_some_and(|tb| tb.kb_id == kb.id && tb.kind == KbTabKind::GlobalGraph)
+            })
+            .cloned()
+        {
+            self.kb.panes[pane_idx].active_tab_id = Some(existing_tid.clone());
+            self.kb_reload_global_graph(&existing_tid);
+            return;
+        }
+
+        let tab_id = format!("kbtab-{}", self.kb.next_tab_seq);
+        self.kb.next_tab_seq = self.kb.next_tab_seq.saturating_add(1);
+        let tab = KbTabState::new_global_graph(tab_id.clone(), kb.host_id, kb.id, &kb.name);
+        self.kb.tabs.push(tab);
+        self.kb.panes[pane_idx].tab_ids.push(tab_id.clone());
+        self.kb.panes[pane_idx].active_tab_id = Some(tab_id.clone());
+        self.kb_reload_global_graph(&tab_id);
+    }
+
+    /// Queries `kb.graph.global` with the active filter state of `tab_id`.
+    pub fn kb_reload_global_graph(&mut self, tab_id: &str) {
+        let query_info = self.kb.tab_by_id_mut(tab_id).and_then(|tb| {
+            let gs = tb.graph.as_mut()?;
+            gs.loading = self.live_mode;
+            let params = KbGraphGlobalParams {
+                kb_id: tb.kb_id.clone(),
+                include_ghosts: Some(gs.include_ghosts),
+                note_types: gs.filter_type.clone().into_iter().collect(),
+                tags: gs.filter_tag.clone().into_iter().collect(),
+                folder_prefix: gs.filter_folder.clone(),
+                max_nodes: Some(600),
+            };
+            Some((tb.host_id.clone(), params))
+        });
+        if let Some((host_id, params)) = query_info {
+            if self.live_mode {
+                self.send_bridge(BridgeCommand::KbGraphGlobal {
+                    host_id,
+                    params,
+                    tab_id: tab_id.to_owned(),
+                });
+            } else if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
+                && let Some(gs) = tb.graph.as_mut()
+            {
+                gs.loading = false;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Slice 5: 3-Layout Declarative Data Views, Note Types & Templates
+    // ------------------------------------------------------------------------
+
+    fn kb_default_all_notes_view(&self, kb_id: &KbId) -> KbDataView {
+        let first_select = self
+            .kb
+            .caches
+            .get(kb_id)
+            .and_then(|c| {
+                c.note_types
+                    .iter()
+                    .flat_map(|nt| nt.fields.iter())
+                    .find(|f| f.kind == KbFieldKind::Select)
+                    .map(|f| f.key.clone())
+            })
+            .unwrap_or_else(|| "$folder".into());
+        KbDataView {
+            schema_version: KB_SCHEMA_VERSION,
+            slug: "__all__".into(),
+            name: "全部笔记".into(),
+            layout: KbViewLayout::Table,
+            source: KbViewSource::default(),
+            filter: None,
+            sort: vec![KbSortRule {
+                field: "$updated_at".into(),
+                dir: KbSortDirection::Desc,
+            }],
+            group_by: Some(first_select),
+            columns: vec![
+                "$title".into(),
+                "type".into(),
+                "status".into(),
+                "owner".into(),
+                "tags".into(),
+                "$folder".into(),
+                "$updated_at".into(),
+            ],
+        }
+    }
+
+    /// Opens or focuses a 3-layout Data View tab (`slug == None` opens the built-in "全部笔记" view).
+    pub fn kb_open_data_view(&mut self, slug: Option<String>, target_pane: usize) {
+        let Some(kb) = self.kb.active_kb().cloned() else {
+            self.show_toast("请先创建或选择一个知识库");
+            return;
+        };
+        self.kb.settings_open = false;
+        let pane_idx = if self.kb.split_mode == KbSplitMode::Single {
+            0
+        } else {
+            target_pane.min(1)
+        };
+        self.kb.active_pane = pane_idx;
+
+        if let Some(existing_tid) = self.kb.panes[pane_idx]
+            .tab_ids
+            .iter()
+            .find(|tid| {
+                self.kb.tab_by_id(tid).is_some_and(|tb| {
+                    tb.kb_id == kb.id
+                        && matches!(&tb.kind, KbTabKind::DataView { slug: s } if s == &slug)
+                })
+            })
+            .cloned()
+        {
+            self.kb.panes[pane_idx].active_tab_id = Some(existing_tid.clone());
+            self.kb_data_view_requery(&existing_tid);
+            return;
+        }
+
+        let view = slug
+            .as_deref()
+            .and_then(|s| {
+                self.kb
+                    .caches
+                    .get(&kb.id)
+                    .and_then(|c| c.views.iter().find(|v| v.slug == s))
+                    .cloned()
+            })
+            .unwrap_or_else(|| self.kb_default_all_notes_view(&kb.id));
+
+        let tab_id = format!("kbtab-{}", self.kb.next_tab_seq);
+        self.kb.next_tab_seq = self.kb.next_tab_seq.saturating_add(1);
+        let tab = KbTabState::new_data_view(tab_id.clone(), kb.host_id, kb.id, slug, view);
+        self.kb.tabs.push(tab);
+        self.kb.panes[pane_idx].tab_ids.push(tab_id.clone());
+        self.kb.panes[pane_idx].active_tab_id = Some(tab_id.clone());
+        self.kb_data_view_requery(&tab_id);
+    }
+
+    pub fn kb_data_view_set_layout(&mut self, tab_id: &str, layout: KbViewLayout) {
+        let kb_id_opt = self.kb.tab_by_id(tab_id).map(|tb| tb.kb_id.clone());
+        let fallback_group = kb_id_opt
+            .as_ref()
+            .and_then(|kid| self.kb.caches.get(kid))
+            .and_then(|c| {
+                c.note_types
+                    .iter()
+                    .flat_map(|nt| nt.fields.iter())
+                    .find(|f| f.kind == KbFieldKind::Select)
+                    .map(|f| f.key.clone())
+            })
+            .unwrap_or_else(|| "$folder".into());
+        if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
+            && let Some(dv) = tb.data_view.as_mut()
+        {
+            dv.view.layout = layout;
+            if layout == KbViewLayout::Board && dv.view.group_by.is_none() {
+                dv.view.group_by = Some(fallback_group);
+            }
+            dv.editing_cell = None;
+            dv.select_popover = None;
+            dv.board_move_menu = None;
+        }
+        self.kb_data_view_requery(tab_id);
+    }
+
+    pub fn kb_data_view_toggle_sort(&mut self, tab_id: &str, col_key: &str) {
+        if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
+            && let Some(dv) = tb.data_view.as_mut()
+        {
+            let cur = dv.view.sort.first().cloned();
+            dv.view.sort = match cur {
+                Some(rule) if rule.field == col_key && rule.dir == KbSortDirection::Asc => {
+                    vec![KbSortRule {
+                        field: col_key.to_owned(),
+                        dir: KbSortDirection::Desc,
+                    }]
+                }
+                Some(rule) if rule.field == col_key && rule.dir == KbSortDirection::Desc => {
+                    Vec::new()
+                }
+                _ => vec![KbSortRule {
+                    field: col_key.to_owned(),
+                    dir: KbSortDirection::Asc,
+                }],
+            };
+        }
+        self.kb_data_view_requery(tab_id);
+    }
+
+    pub fn kb_data_view_set_type_filter(&mut self, tab_id: &str, note_type: Option<String>) {
+        let inferred_cols: Option<(Vec<String>, Option<String>)> = note_type
+            .as_deref()
+            .and_then(|slug| {
+                let kid = self.kb.tab_by_id(tab_id)?.kb_id.clone();
+                let nt = self
+                    .kb
+                    .caches
+                    .get(&kid)?
+                    .note_types
+                    .iter()
+                    .find(|t| t.slug == slug)?;
+                let mut cols = vec!["$title".to_owned()];
+                let mut grp = None;
+                for f in &nt.fields {
+                    cols.push(f.key.clone());
+                    if grp.is_none() && f.kind == KbFieldKind::Select {
+                        grp = Some(f.key.clone());
+                    }
+                }
+                cols.push("tags".to_owned());
+                cols.push("$updated_at".to_owned());
+                Some((cols, grp))
+            });
+        if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
+            && let Some(dv) = tb.data_view.as_mut()
+        {
+            dv.view.source.note_types = note_type.into_iter().collect();
+            if let Some((cols, grp)) = inferred_cols {
+                dv.view.columns = cols;
+                if grp.is_some() {
+                    dv.view.group_by = grp;
+                }
+            }
+        }
+        self.kb_data_view_requery(tab_id);
+    }
+
+    /// Executes `kb.view.query` authoritatively against the Host (or re-projects offline fixture data).
+    pub fn kb_data_view_requery(&mut self, tab_id: &str) {
+        let query_req = self.kb.tab_by_id_mut(tab_id).and_then(|tb| {
+            let dv = tb.data_view.as_mut()?;
+            dv.editing_cell = None;
+            dv.select_popover = None;
+            dv.board_move_menu = None;
+            let mut inline_view = dv.view.clone();
+            let q = dv.filter_text.text.trim().to_owned();
+            if !q.is_empty() {
+                let cond = KbFilterExpr::Condition {
+                    field: "$title".into(),
+                    cmp: KbFilterOp::Contains,
+                    value: Some(Value::String(q)),
+                };
+                inline_view.filter = Some(match inline_view.filter.take() {
+                    Some(existing) => KbFilterExpr::And {
+                        conditions: vec![existing, cond],
+                    },
+                    None => cond,
+                });
+            }
+            if self.live_mode {
+                dv.loading = true;
+            }
+            Some((
+                tb.host_id.clone(),
+                KbViewQueryParams {
+                    kb_id: tb.kb_id.clone(),
+                    slug: None,
+                    inline_view: Some(inline_view),
+                    limit: Some(1200),
+                    cursor: None,
+                },
+            ))
+        });
+
+        if let Some((host_id, params)) = query_req {
+            if self.live_mode {
+                self.send_bridge(BridgeCommand::KbViewQuery {
+                    host_id,
+                    params,
+                    tab_id: tab_id.to_owned(),
+                });
+            } else {
+                self.kb_data_view_recompute_offline_groups(tab_id);
+            }
+        }
+    }
+
+    /// Local in-memory sort/filter/group helper used ONLY in offline `--scene` showcase mode.
+    fn kb_data_view_recompute_offline_groups(&mut self, tab_id: &str) {
+        let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        let Some(dv) = tb.data_view.as_mut() else {
+            return;
+        };
+        let Some(res) = dv.result.as_mut() else {
+            return;
+        };
+        dv.loading = false;
+        let q = dv.filter_text.text.trim().to_lowercase();
+        let types_filter = &dv.view.source.note_types;
+        let mut filtered: Vec<KbViewRow> = res
+            .rows
+            .iter()
+            .filter(|r| {
+                let type_ok = types_filter.is_empty()
+                    || r.note
+                        .note_type
+                        .as_deref()
+                        .is_some_and(|nt| types_filter.iter().any(|f| f == nt));
+                let q_ok = q.is_empty()
+                    || r.note.title.to_lowercase().contains(&q)
+                    || r.note.rel_path.to_lowercase().contains(&q);
+                type_ok && q_ok
+            })
+            .cloned()
+            .collect();
+        if let Some(sort) = dv.view.sort.first() {
+            let field = sort.field.as_str();
+            let asc = sort.dir == KbSortDirection::Asc;
+            filtered.sort_by(|a, b| {
+                let av = a
+                    .values
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or(a.note.title.as_str());
+                let bv = b
+                    .values
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or(b.note.title.as_str());
+                if asc { av.cmp(bv) } else { bv.cmp(av) }
+            });
+        }
+        if dv.view.layout == KbViewLayout::Board {
+            let gfield = dv.view.group_by.as_deref().unwrap_or("status");
+            let mut buckets: BTreeMap<Option<String>, Vec<KbViewRow>> = BTreeMap::new();
+            for row in &filtered {
+                let key = if gfield == "$folder" {
+                    (!row.note.folder.is_empty()).then(|| row.note.folder.clone())
+                } else {
+                    row.values
+                        .get(gfield)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                };
+                buckets.entry(key).or_default().push(row.clone());
+            }
+            res.groups = buckets
+                .into_iter()
+                .map(|(k, rows)| KbViewGroup {
+                    label: k.clone().unwrap_or_else(|| "未分组".into()),
+                    total_count: rows.len() as u64,
+                    key: k,
+                    rows,
+                })
+                .collect();
+        }
+    }
+
+    /// Creates a new note pre-configured to satisfy the current Data View's `note_type`, `folder`,
+    /// and default field values, opening it immediately.
+    pub fn kb_data_view_create_matching_note(&mut self, tab_id: &str, pane_idx: usize) {
+        let Some((host_id, kb_id, note_type, folder_prefix, tags)) =
+            self.kb.tab_by_id(tab_id).and_then(|tb| {
+                let dv = tb.data_view.as_ref()?;
+                Some((
+                    tb.host_id.clone(),
+                    tb.kb_id.clone(),
+                    dv.view.source.note_types.first().cloned(),
+                    dv.view.source.folder_prefix.clone(),
+                    dv.view.source.tags.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+
+        let mut props: BTreeMap<String, Value> = BTreeMap::new();
+        let mut resolved_folder = folder_prefix.unwrap_or_default();
+        if let Some(nt_slug) = &note_type
+            && let Some(cache) = self.kb.caches.get(&kb_id)
+            && let Some(nt) = cache.note_types.iter().find(|t| &t.slug == nt_slug)
+        {
+            if resolved_folder.is_empty()
+                && let Some(df) = &nt.default_folder
+            {
+                resolved_folder = df.clone();
+            }
+            for f in &nt.fields {
+                if let Some(def) = &f.default_value {
+                    props.insert(f.key.clone(), def.clone());
+                } else if f.kind == KbFieldKind::Select
+                    && let Some(first_opt) = f.options.first()
+                {
+                    props.insert(f.key.clone(), Value::String(first_opt.value.clone()));
+                }
+            }
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let name_stem = match &note_type {
+            Some(slug) => format!("{slug}-{stamp}"),
+            None => format!("未命名-{stamp}"),
+        };
+        let rel_path = if resolved_folder.trim().is_empty() {
+            format!("{name_stem}.md")
+        } else {
+            format!("{}/{name_stem}.md", resolved_folder.trim().trim_matches('/'))
+        };
+
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::KbNoteCreate {
+                host_id,
+                params: KbNoteCreateParams {
+                    kb_id,
+                    rel_path,
+                    title: Some(name_stem),
+                    note_type,
+                    body: String::new(),
+                    properties: (!props.is_empty()).then_some(props),
+                    tags,
+                    aliases: Vec::new(),
+                    source: None,
+                },
+                target_pane: pane_idx.min(1),
+            });
+        } else {
+            self.show_toast(format!("已创建匹配视图的笔记：{rel_path}"));
+        }
+    }
+
+    /// Patches a single frontmatter property directly from a Table cell or Select popover via `kb.note.update`.
+    pub fn kb_data_view_patch_property(
+        &mut self,
+        tab_id: &str,
+        kb_id: &KbId,
+        rel_path: String,
+        base_revision: u64,
+        prop_key: String,
+        val: Value,
+    ) {
+        if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
+            && let Some(dv) = tb.data_view.as_mut()
+        {
+            dv.editing_cell = None;
+            dv.select_popover = None;
+        }
+        let Some(host_id) = self.kb.kb_by_id(kb_id).map(|k| k.host_id.clone()) else {
+            return;
+        };
+        if self.live_mode {
+            let mut patch = BTreeMap::new();
+            patch.insert(prop_key, val);
+            self.send_bridge(BridgeCommand::KbNotePatchProperties {
+                host_id,
+                params: KbNoteUpdateParams {
+                    kb_id: kb_id.clone(),
+                    rel_path,
+                    base_revision,
+                    raw_content: None,
+                    body: None,
+                    properties: Some(patch),
+                    note_type: None,
+                    expected_sha256: None,
+                    snapshot_reason: None,
+                },
+                refresh_view_tab_id: Some(tab_id.to_owned()),
+            });
+        } else {
+            // Offline scene preview mutation
+            if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
+                && let Some(dv) = tb.data_view.as_mut()
+                && let Some(res) = dv.result.as_mut()
+            {
+                for row in &mut res.rows {
+                    if row.note.rel_path == rel_path {
+                        row.values.insert(prop_key.clone(), val.clone());
+                    }
+                }
+                for grp in &mut res.groups {
+                    for row in &mut grp.rows {
+                        if row.note.rel_path == rel_path {
+                            row.values.insert(prop_key.clone(), val.clone());
+                        }
+                    }
+                }
+            }
+            self.kb_data_view_recompute_offline_groups(tab_id);
+        }
+    }
+
+    /// Moves a Board card to `target_group` (`kb.note.update` for property fields, or `kb.note.rename` for `$folder`).
+    pub fn kb_data_view_move_board_card(
+        &mut self,
+        tab_id: &str,
+        kb_id: &KbId,
+        rel_path: String,
+        base_revision: u64,
+        group_field: String,
+        target_group: Option<String>,
+    ) {
+        if group_field == "$folder" {
+            let Some(host_id) = self.kb.kb_by_id(kb_id).map(|k| k.host_id.clone()) else {
+                return;
+            };
+            let file_name = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+            let to_rel_path = match target_group.as_deref().map(str::trim) {
+                Some(dir) if !dir.is_empty() => format!("{}/{file_name}", dir.trim_matches('/')),
+                _ => file_name.to_owned(),
+            };
+            if to_rel_path == rel_path {
+                return;
+            }
+            if self.live_mode {
+                self.send_bridge(BridgeCommand::KbNoteRename {
+                    host_id,
+                    params: KbNoteRenameParams {
+                        kb_id: kb_id.clone(),
+                        from_rel_path: rel_path,
+                        to_rel_path,
+                        base_revision: Some(base_revision),
+                        update_links: Some(true),
+                    },
+                });
+            }
+        } else {
+            let val = target_group
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            self.kb_data_view_patch_property(
+                tab_id,
+                kb_id,
+                rel_path,
+                base_revision,
+                group_field,
+                val,
+            );
+        }
+    }
+
+    pub fn kb_open_create_view_modal(&mut self) {
+        self.kb.view_create_draft = KbViewCreateDraft::default();
+        self.kb.manage_modal = Some(KbManageModal::CreateView);
+    }
+
+    pub fn kb_submit_create_view(&mut self) {
+        let Some(kb) = self.kb.active_kb().cloned() else {
+            self.show_toast("请先选择一个知识库");
+            return;
+        };
+        let name = self.kb.view_create_draft.name.text.trim().to_owned();
+        if name.is_empty() {
+            self.show_toast("请输入数据视图名称");
+            return;
+        }
+        let slug = slugify_kb_ascii_slug(&name, "view");
+        let layout = self.kb.view_create_draft.layout;
+        let note_type = self.kb.view_create_draft.note_type.clone();
+        let group_by_raw = self.kb.view_create_draft.group_by.text.trim().to_owned();
+        let group_by = (!group_by_raw.is_empty()).then_some(group_by_raw);
+        let mut columns = vec!["$title".to_owned()];
+        if let Some(nt_slug) = &note_type
+            && let Some(cache) = self.kb.caches.get(&kb.id)
+            && let Some(nt) = cache.note_types.iter().find(|t| &t.slug == nt_slug)
+        {
+            for f in &nt.fields {
+                columns.push(f.key.clone());
+            }
+        } else {
+            columns.push("status".into());
+            columns.push("owner".into());
+        }
+        columns.push("tags".into());
+        columns.push("$updated_at".into());
+
+        let view = KbDataView {
+            schema_version: KB_SCHEMA_VERSION,
+            slug: slug.clone(),
+            name,
+            layout,
+            source: KbViewSource {
+                note_types: note_type.into_iter().collect(),
+                folder_prefix: None,
+                tags: Vec::new(),
+            },
+            filter: None,
+            sort: vec![KbSortRule {
+                field: "$updated_at".into(),
+                dir: KbSortDirection::Desc,
+            }],
+            group_by,
+            columns,
+        };
+        self.kb.manage_modal = None;
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::KbViewUpsert {
+                host_id: kb.host_id,
+                params: KbViewUpsertParams {
+                    kb_id: kb.id,
+                    view,
+                },
+            });
+        } else {
+            self.kb
+                .caches
+                .entry(kb.id)
+                .or_default()
+                .views
+                .push(view);
+            self.kb.sidebar_views_open = true;
+            let pane = self.kb.active_pane;
+            self.kb_open_data_view(Some(slug), pane);
+        }
+    }
+
+    pub fn kb_delete_data_view(&mut self, slug: &str, close_tab_id: Option<&str>) {
+        let Some(kb) = self.kb.active_kb().cloned() else {
+            return;
+        };
+        if let Some(tid) = close_tab_id {
+            let pane = self.kb.active_pane;
+            self.kb_close_tab(pane, tid);
+        }
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::KbViewDelete {
+                host_id: kb.host_id,
+                params: KbViewDeleteParams {
+                    kb_id: kb.id,
+                    slug: slug.to_owned(),
+                },
+            });
+        } else {
+            if let Some(cache) = self.kb.caches.get_mut(&kb.id) {
+                cache.views.retain(|v| v.slug != slug);
+            }
+            self.show_toast(format!("已删除数据视图「{slug}」"));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Slice 5: Note Type Schema Manager (`kb.type.{upsert,delete}`)
+    // ------------------------------------------------------------------------
+
+    pub fn kb_open_manage_types_modal(&mut self) {
+        self.kb_reset_type_editor_draft();
+        if let Some(kb_id) = self.kb.active_kb_id.clone()
+            && let Some(first) = self
+                .kb
+                .caches
+                .get(&kb_id)
+                .and_then(|c| c.note_types.first())
+                .cloned()
+        {
+            self.kb_load_type_editor_draft(&first);
+        }
+        self.kb.manage_modal = Some(KbManageModal::ManageTypes);
+    }
+
+    pub fn kb_reset_type_editor_draft(&mut self) {
+        self.kb.type_editor_draft = KbTypeEditorDraft::default();
+    }
+
+    pub fn kb_load_type_editor_draft(&mut self, nt: &KbNoteType) {
+        let mut d = KbTypeEditorDraft {
+            editing_slug: Some(nt.slug.clone()),
+            ..KbTypeEditorDraft::default()
+        };
+        d.slug.replace_text(nt.slug.clone());
+        d.name.replace_text(nt.name.clone());
+        d.default_folder
+            .replace_text(nt.default_folder.clone().unwrap_or_default());
+        d.fields = nt
+            .fields
+            .iter()
+            .map(|f| KbTypeFieldDraft {
+                key: f.key.clone(),
+                label: f.label.clone(),
+                kind: f.kind,
+                required: f.required,
+                options_csv: f
+                    .options
+                    .iter()
+                    .map(|o| o.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            })
+            .collect();
+        self.kb.type_editor_draft = d;
+    }
+
+    pub fn kb_type_editor_add_field(&mut self) {
+        let d = &mut self.kb.type_editor_draft;
+        let key = d.new_field_key.text.trim().to_owned();
+        if key.is_empty() {
+            self.show_toast("请先输入字段键（例如 status）");
+            return;
+        }
+        let label = {
+            let l = d.new_field_label.text.trim();
+            if l.is_empty() {
+                key.clone()
+            } else {
+                l.to_owned()
+            }
+        };
+        let options_csv = d.new_field_options.text.trim().to_owned();
+        let kind = d.new_field_kind;
+        d.fields.retain(|f| f.key != key);
+        d.fields.push(KbTypeFieldDraft {
+            key,
+            label,
+            kind,
+            required: false,
+            options_csv,
+        });
+        d.new_field_key.replace_text(String::new());
+        d.new_field_label.replace_text(String::new());
+        d.new_field_options.replace_text(String::new());
+    }
+
+    pub fn kb_submit_note_type(&mut self) {
+        let Some(kb) = self.kb.active_kb().cloned() else {
+            self.show_toast("请先选择一个知识库");
+            return;
+        };
+        let d = &self.kb.type_editor_draft;
+        let name = d.name.text.trim().to_owned();
+        let slug_raw = d.slug.text.trim().to_owned();
+        let slug = if slug_raw.is_empty() {
+            slugify_kb_ascii_slug(&name, "type")
+        } else {
+            slugify_kb_ascii_slug(&slug_raw, "type")
+        };
+        if name.is_empty() {
+            self.show_toast("请输入笔记类型显示名称");
+            return;
+        }
+        let default_folder = {
+            let f = d.default_folder.text.trim().trim_matches('/');
+            (!f.is_empty()).then(|| f.to_owned())
+        };
+        let fields: Vec<KbFieldDef> = d
+            .fields
+            .iter()
+            .map(|fd| {
+                let options: Vec<KbSelectOption> = if fd.kind == KbFieldKind::Select {
+                    fd.options_csv
+                        .split([',', '，'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|opt| KbSelectOption {
+                            value: opt.to_owned(),
+                            label: opt.to_owned(),
+                            color: None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                KbFieldDef {
+                    key: fd.key.clone(),
+                    label: fd.label.clone(),
+                    kind: fd.kind,
+                    required: fd.required,
+                    multiple: false,
+                    default_value: None,
+                    options,
+                    target_types: Vec::new(),
+                    description: None,
+                }
+            })
+            .collect();
+
+        let note_type = KbNoteType {
+            schema_version: KB_SCHEMA_VERSION,
+            slug,
+            name,
+            icon: None,
+            color: None,
+            default_folder,
+            default_template: None,
+            fields,
+        };
+        self.kb.manage_modal = None;
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::KbTypeUpsert {
+                host_id: kb.host_id,
+                params: KbTypeUpsertParams {
+                    kb_id: kb.id,
+                    note_type,
+                },
+            });
+        } else {
+            let cache = self.kb.caches.entry(kb.id).or_default();
+            cache.note_types.retain(|t| t.slug != note_type.slug);
+            cache.note_types.push(note_type);
+            self.show_toast("已保存笔记类型");
+        }
+    }
+
+    pub fn kb_delete_note_type(&mut self, slug: &str) {
+        let Some(kb) = self.kb.active_kb().cloned() else {
+            return;
+        };
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::KbTypeDelete {
+                host_id: kb.host_id,
+                params: KbTypeDeleteParams {
+                    kb_id: kb.id,
+                    slug: slug.to_owned(),
+                },
+            });
+        } else {
+            if let Some(cache) = self.kb.caches.get_mut(&kb.id) {
+                cache.note_types.retain(|t| t.slug != slug);
+            }
+            self.kb_reset_type_editor_draft();
+            self.show_toast(format!("已删除笔记类型「{slug}」"));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Slice 5: Templates Modal (`kb.template.{list,apply}`)
+    // ------------------------------------------------------------------------
+
+    pub fn kb_open_apply_template_modal(&mut self) {
+        self.kb.template_apply_draft = KbTemplateApplyDraft::default();
+        if let Some(kb_id) = self.kb.active_kb_id.clone()
+            && let Some(first_slug) = self
+                .kb
+                .caches
+                .get(&kb_id)
+                .and_then(|c| c.templates.first())
+                .map(|tpl| tpl.slug.clone())
+        {
+            self.kb_select_template_for_apply(&first_slug);
+        }
+        self.kb.manage_modal = Some(KbManageModal::ApplyTemplate);
+    }
+
+    pub fn kb_select_template_for_apply(&mut self, slug: &str) {
+        let tpl_opt = self
+            .kb
+            .active_kb_id
+            .as_ref()
+            .and_then(|kid| self.kb.caches.get(kid))
+            .and_then(|c| c.templates.iter().find(|t| t.slug == slug))
+            .cloned();
+        let d = &mut self.kb.template_apply_draft;
+        d.selected_slug = Some(slug.to_owned());
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
+        d.target_rel_path
+            .replace_text(format!("{slug}-{stamp}.md"));
+        d.extra_vars.clear();
+        if let Some(tpl) = tpl_opt {
+            d.title.replace_text(tpl.name.clone());
+            for var in &tpl.variables {
+                if !matches!(
+                    var.as_str(),
+                    "title" | "date" | "YYYY" | "MM" | "DD" | "time"
+                ) {
+                    d.extra_vars.insert(var.clone(), rune::TextEdit::default());
+                }
+            }
+        }
+    }
+
+    pub fn kb_submit_apply_template(&mut self) {
+        let Some(kb) = self.kb.active_kb().cloned() else {
+            self.show_toast("请先选择一个知识库");
+            return;
+        };
+        let Some(slug) = self.kb.template_apply_draft.selected_slug.clone() else {
+            self.show_toast("请先选择一个模板");
+            return;
+        };
+        let mut target_rel_path = self
+            .kb
+            .template_apply_draft
+            .target_rel_path
+            .text
+            .trim()
+            .trim_matches('/')
+            .to_owned();
+        if target_rel_path.is_empty() {
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            target_rel_path = format!("{slug}-{stamp}.md");
+        }
+        if !target_rel_path.ends_with(".md") {
+            target_rel_path.push_str(".md");
+        }
+        let title = {
+            let t = self.kb.template_apply_draft.title.text.trim().to_owned();
+            (!t.is_empty()).then_some(t)
+        };
+        let mut vars = BTreeMap::new();
+        for (k, ed) in &self.kb.template_apply_draft.extra_vars {
+            let v = ed.text.trim();
+            if !v.is_empty() {
+                vars.insert(k.clone(), v.to_owned());
+            }
+        }
+        let pane_idx = self.kb.active_pane.min(1);
+        self.kb.manage_modal = None;
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::KbTemplateApply {
+                host_id: kb.host_id,
+                params: KbTemplateApplyParams {
+                    kb_id: kb.id,
+                    slug,
+                    target_rel_path,
+                    title,
+                    variables: (!vars.is_empty()).then_some(vars),
+                    create_note: Some(true),
+                },
+                target_pane: pane_idx,
+            });
+        } else {
+            self.show_toast(format!("已套用模板并创建 {target_rel_path}"));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Slice 6: Composer `@` KB Mentions, Thread <-> KB Distill & Batch Approval
+    // ------------------------------------------------------------------------
+
+    /// Synchronizes `composer.available_kb_mentions` from same-host visible KBs when KB is enabled.
+    pub fn kb_rebuild_composer_kb_mentions(&mut self) {
+        if !self.kb_feature_enabled() {
+            self.composer.available_kb_mentions.clear();
+            return;
+        }
+        let active_host = if !self.selected_host_id.is_empty() {
+            self.selected_host_id.clone()
+        } else {
+            self.local_host_id
+                .as_ref()
+                .map(|h| h.0.clone())
+                .unwrap_or_default()
+        };
+        let active_proj = match &self.home_view {
+            crate::state::HomeView::Thread(tid) => self
+                .threads
+                .iter()
+                .find(|t| &t.id == tid)
+                .map(|t| t.project_id.clone()),
+            _ => self.selected_project_id.clone(),
+        }
+        .filter(|p| !p.is_empty());
+
+        let mut out: Vec<KbMentionRef> = Vec::new();
+        for kb in &self.kb.kbs {
+            if !active_host.is_empty() && kb.host_id.0 != active_host {
+                continue;
+            }
+            let visible = kb.global_enabled
+                || active_proj.as_deref().is_none_or(|pid| {
+                    kb.mounted_projects.iter().any(|m| m.project_id.0 == pid)
+                });
+            if !visible {
+                continue;
+            }
+            let kid_str = kb.id.0.clone();
+            out.push(KbMentionRef {
+                id: format!("kb:{kid_str}"),
+                kind: KbMentionKind::Kb,
+                kb_id: kid_str.clone(),
+                kb_name: kb.name.clone(),
+                target: kb.name.clone(),
+                display_label: kb.name.clone(),
+                description: if kb.description.is_empty() {
+                    format!("知识库 · {} 篇笔记", kb.note_count)
+                } else {
+                    kb.description.clone()
+                },
+            });
+
+            if let Some(cache) = self.kb.caches.get(&kb.id) {
+                let mut seen_folders: HashSet<String> = HashSet::new();
+                let mut seen_tags: HashSet<String> = HashSet::new();
+
+                for note in cache.note_summaries.iter().take(48) {
+                    let stem = filename_stem_from_rel_path(&note.rel_path);
+                    out.push(KbMentionRef {
+                        id: format!("note:{kid_str}:{}", note.rel_path),
+                        kind: KbMentionKind::Note,
+                        kb_id: kid_str.clone(),
+                        kb_name: kb.name.clone(),
+                        target: note.rel_path.clone(),
+                        display_label: stem,
+                        description: format!("{} · {}", kb.name, note.rel_path),
+                    });
+                    if !note.folder.is_empty() && seen_folders.insert(note.folder.clone()) {
+                        out.push(KbMentionRef {
+                            id: format!("folder:{kid_str}:{}", note.folder),
+                            kind: KbMentionKind::Folder,
+                            kb_id: kid_str.clone(),
+                            kb_name: kb.name.clone(),
+                            target: note.folder.clone(),
+                            display_label: note.folder.clone(),
+                            description: format!("{} · 目录", kb.name),
+                        });
+                    }
+                    for raw_tag in &note.tags {
+                        let clean = raw_tag.trim().trim_start_matches('#');
+                        if !clean.is_empty() && seen_tags.insert(clean.to_owned()) {
+                            let tag_display = format!("#{clean}");
+                            out.push(KbMentionRef {
+                                id: format!("tag:{kid_str}:{clean}"),
+                                kind: KbMentionKind::Tag,
+                                kb_id: kid_str.clone(),
+                                kb_name: kb.name.clone(),
+                                target: clean.to_owned(),
+                                display_label: tag_display,
+                                description: format!("{} · 标签", kb.name),
+                            });
+                        }
+                    }
+                }
+                for nt in &cache.note_types {
+                    out.push(KbMentionRef {
+                        id: format!("type:{kid_str}:{}", nt.slug),
+                        kind: KbMentionKind::Type,
+                        kb_id: kid_str.clone(),
+                        kb_name: kb.name.clone(),
+                        target: nt.slug.clone(),
+                        display_label: nt.slug.clone(),
+                        description: format!("{} · 笔记类型「{}」", kb.name, nt.name),
+                    });
+                }
+            }
+        }
+        self.composer.available_kb_mentions = out;
+    }
+
+    /// KB -> Thread: switches to Home with a pre-attached `@note:<title>` chip in the Composer.
+    pub fn kb_send_tab_to_thread(&mut self, tab_id: &str, tx: &mut Tx) {
+        let Some((kb_id, rel_path)) = self
+            .kb
+            .tab_by_id(tab_id)
+            .filter(|tb| tb.kind == KbTabKind::Note)
+            .map(|tb| (tb.kb_id.clone(), tb.rel_path.clone()))
+        else {
+            return;
+        };
+        let kb_name = self
+            .kb
+            .kb_by_id(&kb_id)
+            .map(|k| k.name.clone())
+            .unwrap_or_else(|| "知识库".to_owned());
+        let stem = filename_stem_from_rel_path(&rel_path);
+        self.composer.push_pending_kb_mention(KbMentionRef {
+            id: format!("note:{}:{rel_path}", kb_id.0),
+            kind: KbMentionKind::Note,
+            kb_id: kb_id.0,
+            kb_name: kb_name.clone(),
+            target: rel_path.clone(),
+            display_label: stem.clone(),
+            description: format!("{kb_name} · {rel_path}"),
+        });
+        self.nav = PrimaryNav::Home;
+        tx.focus("composer_input", false);
+        self.show_toast(format!("已将笔记「{stem}」附加到会话输入框"));
+    }
+
+    /// Thread -> KB: opens the 「沉淀到知识库」 modal for an assistant turn / thread and fires `kb.distill.preview`.
+    pub fn kb_open_distill_modal(
+        &mut self,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        fallback_markdown: String,
+    ) {
+        if !self.kb_feature_enabled() {
+            return;
+        }
+        // Pick same-host KB matching active thread if available, else active/first KB.
+        let thread_host = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id.0)
+            .map(|t| t.host_id.clone())
+            .unwrap_or_else(|| self.selected_host_id.clone());
+
+        let chosen_kb = self
+            .kb
+            .active_kb()
+            .filter(|k| thread_host.is_empty() || k.host_id.0 == thread_host)
+            .or_else(|| self.kb.kbs.iter().find(|k| k.host_id.0 == thread_host))
+            .or_else(|| self.kb.kbs.first())
+            .cloned();
+
+        let Some(kb) = chosen_kb else {
+            self.show_toast("请先在「知识库」空间新建或挂载一个知识库");
+            return;
+        };
+
+        let thread_title = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id.0)
+            .map(|t| t.title.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "会话沉淀笔记".to_owned());
+
+        let mut d = KbDistillModalState {
+            open: true,
+            loading: self.live_mode,
+            committing: false,
+            thread_id: Some(thread_id),
+            run_id,
+            host_id: Some(kb.host_id.clone()),
+            kb_id: Some(kb.id.clone()),
+            note_type: None,
+            template_slug: None,
+            draft: None,
+            kb_picker_open: false,
+            type_picker_open: false,
+            ..KbDistillModalState::default()
+        };
+        d.title_edit.replace_text(thread_title.clone());
+        let stamp = chrono::Local::now().format("%Y%m%d");
+        d.rel_path_edit.replace_text(format!(
+            "inbox/{stamp}-{}.md",
+            sanitize_kb_filename_stem(&thread_title, "distill")
+        ));
+        d.body_edit.replace_text(fallback_markdown);
+        self.kb.distill = d;
+        self.kb_ensure_types_loaded_for(&kb.host_id, &kb.id);
+        self.kb_refresh_distill_preview();
+    }
+
+    /// Fetches `kb.type.list` for a specific KB without mutating `active_kb_id` (used when
+    /// switching target KBs inside the multi-KB Distill modal).
+    pub fn kb_ensure_types_loaded_for(&mut self, host_id: &HostId, kb_id: &KbId) {
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::KbTypeList {
+                host_id: host_id.clone(),
+                kb_id: kb_id.clone(),
+            });
+        }
+    }
+
+    pub fn kb_close_distill_modal(&mut self) {
+        self.kb.distill.open = false;
+        self.kb.distill.kb_picker_open = false;
+        self.kb.distill.type_picker_open = false;
+        self.kb.distill.loading = false;
+        self.kb.distill.committing = false;
+    }
+
+    pub fn kb_refresh_distill_preview(&mut self) {
+        if !self.live_mode {
+            self.kb.distill.loading = false;
+            return;
+        }
+        let Some(host_id) = self.kb.distill.host_id.clone() else {
+            return;
+        };
+        let Some(kb_id) = self.kb.distill.kb_id.clone() else {
+            return;
+        };
+        let Some(thread_id) = self.kb.distill.thread_id.clone() else {
+            return;
+        };
+        self.kb.distill.loading = true;
+        self.send_bridge(BridgeCommand::KbDistillPreview {
+            host_id,
+            params: KbDistillPreviewParams {
+                kb_id,
+                thread_id,
+                run_id: self.kb.distill.run_id.clone(),
+                note_type: self.kb.distill.note_type.clone(),
+                template_slug: self.kb.distill.template_slug.clone(),
+                title: None,
+                instructions: None,
+            },
+        });
+    }
+
+    pub fn kb_submit_distill_commit(&mut self) {
+        if self.kb.distill.committing {
+            return;
+        }
+        let Some(host_id) = self.kb.distill.host_id.clone() else {
+            self.show_toast("请先选择目标知识库");
+            return;
+        };
+        let Some(kb_id) = self.kb.distill.kb_id.clone() else {
+            self.show_toast("请先选择目标知识库");
+            return;
+        };
+        let title = self.kb.distill.title_edit.text.trim().to_owned();
+        if title.is_empty() {
+            self.show_toast("请输入沉淀笔记标题");
+            return;
+        }
+        let mut rel_path = self
+            .kb
+            .distill
+            .rel_path_edit
+            .text
+            .trim()
+            .trim_matches('/')
+            .to_owned();
+        if rel_path.is_empty() {
+            rel_path = format!("inbox/{title}.md");
+        }
+        if !rel_path.ends_with(".md") {
+            rel_path.push_str(".md");
+        }
+        let tags: Vec<String> = self
+            .kb
+            .distill
+            .tags_edit
+            .text
+            .split([',', '，', ' '])
+            .map(|s| s.trim().trim_start_matches('#'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let body = self.kb.distill.body_edit.text.clone();
+        let project_id = self.kb.distill.thread_id.as_ref().and_then(|tid| {
+            self.threads
+                .iter()
+                .find(|t| t.id == tid.0)
+                .map(|t| ProjectId(t.project_id.clone()))
+        });
+        let source = self
+            .kb
+            .distill
+            .draft
+            .as_ref()
+            .map(|dr| dr.source.clone())
+            .unwrap_or_else(|| KbNoteSource {
+                host_id: Some(host_id.clone()),
+                project_id,
+                thread_id: self.kb.distill.thread_id.clone(),
+                run_id: self.kb.distill.run_id.clone(),
+            });
+        let properties = self
+            .kb
+            .distill
+            .draft
+            .as_ref()
+            .map(|dr| dr.properties.clone())
+            .filter(|p| !p.is_empty());
+
+        if self.live_mode {
+            self.kb.distill.committing = true;
+            self.send_bridge(BridgeCommand::KbDistillCommit {
+                host_id,
+                params: KbDistillCommitParams {
+                    kb_id,
+                    rel_path,
+                    title,
+                    note_type: self.kb.distill.note_type.clone(),
+                    tags,
+                    properties,
+                    body,
+                    source,
+                },
+            });
+        } else {
+            self.kb_close_distill_modal();
+            self.show_toast(format!("已沉淀到知识库：{rel_path}"));
+        }
+    }
+
+    /// Toggles per-item exclusion checkbox on a live `kb_propose_batch` approval card.
+    pub fn kb_approval_toggle_item_excluded(
+        &mut self,
+        req_id: &str,
+        idx: usize,
+        initial_expanded: Option<usize>,
+        _all_indices: &[usize],
+    ) {
+        if self.kb.approval_ui.request_id.as_deref() != Some(req_id) {
+            self.kb.approval_ui.request_id = Some(req_id.to_owned());
+            self.kb.approval_ui.excluded_indices.clear();
+            self.kb.approval_ui.expanded_indices.clear();
+            if let Some(first) = initial_expanded {
+                self.kb.approval_ui.expanded_indices.insert(first);
+            }
+        }
+        if !self.kb.approval_ui.excluded_indices.remove(&idx) {
+            self.kb.approval_ui.excluded_indices.insert(idx);
+        }
+    }
+
+    /// Toggles expanded unified diff preview for item `idx` inside the Batch KB Approval Card.
+    pub fn kb_approval_toggle_item_expanded(
+        &mut self,
+        req_id: &str,
+        idx: usize,
+        initial_expanded: Option<usize>,
+    ) {
+        if self.kb.approval_ui.request_id.as_deref() != Some(req_id) {
+            self.kb.approval_ui.request_id = Some(req_id.to_owned());
+            self.kb.approval_ui.excluded_indices.clear();
+            self.kb.approval_ui.expanded_indices.clear();
+            if let Some(first) = initial_expanded {
+                self.kb.approval_ui.expanded_indices.insert(first);
+            }
+        }
+        if !self.kb.approval_ui.expanded_indices.remove(&idx) {
+            self.kb.approval_ui.expanded_indices.insert(idx);
+        }
+    }
+
+    /// Submits approval for a Batch KB Diff Approval Card, encoding any unchecked item indices into `reason`.
+    pub fn kb_submit_batch_approval(&mut self, req_id: &str, is_batch: bool, total_count: usize) {
+        let excluded: Vec<usize> = if is_batch
+            && self.kb.approval_ui.request_id.as_deref() == Some(req_id)
+        {
+            self.kb
+                .approval_ui
+                .excluded_indices
+                .iter()
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if is_batch && total_count > 0 && excluded.len() >= total_count {
+            self.show_toast("请至少勾选 1 项变更，或点击「拒绝」");
+            return;
+        }
+        let reason = encode_kb_batch_approval_reason(&excluded);
+        self.kb.approval_ui = Default::default();
+        self.respond_pending_approval_with_reason(ProtoApprovalDecision::AllowOnce, reason);
     }
 
     pub fn kb_load_history_diff(&mut self, kb_id: KbId, snapshot_id: KbSnapshotId) {
@@ -1995,6 +3406,7 @@ impl DesktopState {
                 {
                     self.kb_load_settings_draft(&active_kb);
                 }
+                self.kb_rebuild_composer_kb_mentions();
                 None
             }
             BridgeEvent::KbFolderPicked { purpose, path } => {
@@ -2463,6 +3875,7 @@ impl DesktopState {
                     KbSearchPurpose::KbIndexHydrate { kb_id } => {
                         let summaries = hits.into_iter().map(|h| h.note).collect();
                         self.kb.caches.entry(kb_id).or_default().note_summaries = summaries;
+                        self.kb_rebuild_composer_kb_mentions();
                     }
                     KbSearchPurpose::QuickSwitcher { generation } => {
                         if generation == self.kb.quick_switcher.generation {
@@ -2507,6 +3920,130 @@ impl DesktopState {
             }
             BridgeEvent::KbTypesLoaded { kb_id, types } => {
                 self.kb.caches.entry(kb_id).or_default().note_types = types;
+                self.kb_rebuild_composer_kb_mentions();
+                None
+            }
+            BridgeEvent::KbTypeMutated { kb_id, toast } => {
+                self.kb_refresh_kb_contents(&kb_id);
+                self.show_toast(toast);
+                None
+            }
+            BridgeEvent::KbGraphLocalLoaded { result } => {
+                let res = *result;
+                let size = self.kb.inspector.local_graph.canvas_size;
+                let positions = compute_force_directed_layout(&res, size);
+                self.kb.inspector.local_graph.result = Some(res);
+                self.kb.inspector.local_graph.positions = positions;
+                fit_graph_camera(&mut self.kb.inspector.local_graph);
+                self.kb.inspector.local_graph.hovered_idx = None;
+                self.kb.inspector.local_graph.dragged_idx = None;
+                self.kb.inspector.local_graph.loading = false;
+                None
+            }
+            BridgeEvent::KbGraphGlobalLoaded { tab_id, result } => {
+                let res = *result;
+                if let Some(tb) = self.kb.tab_by_id_mut(&tab_id)
+                    && let Some(gs) = tb.graph.as_mut()
+                {
+                    let positions = compute_force_directed_layout(&res, gs.canvas_size);
+                    gs.result = Some(res);
+                    gs.positions = positions;
+                    fit_graph_camera(gs);
+                    gs.hovered_idx = None;
+                    gs.dragged_idx = None;
+                    gs.loading = false;
+                }
+                None
+            }
+            BridgeEvent::KbViewsLoaded { kb_id, views } => {
+                self.kb.caches.entry(kb_id).or_default().views = views;
+                None
+            }
+            BridgeEvent::KbViewQueried { tab_id, result } => {
+                let res = *result;
+                if let Some(tb) = self.kb.tab_by_id_mut(&tab_id)
+                    && let Some(dv) = tb.data_view.as_mut()
+                {
+                    if let Some(v) = &res.view {
+                        dv.view = v.clone();
+                    }
+                    dv.result = Some(res);
+                    dv.loading = false;
+                }
+                None
+            }
+            BridgeEvent::KbViewMutated {
+                kb_id,
+                slug,
+                removed,
+                toast,
+            } => {
+                self.kb_refresh_kb_contents(&kb_id);
+                if !removed {
+                    self.kb.sidebar_views_open = true;
+                    let pane = self.kb.active_pane;
+                    self.kb_open_data_view(Some(slug), pane);
+                }
+                self.show_toast(toast);
+                None
+            }
+            BridgeEvent::KbNotePropertiesPatched {
+                kb_id,
+                note,
+                refresh_view_tab_id,
+            } => {
+                let detail = *note;
+                for tb in &mut self.kb.tabs {
+                    if tb.kb_id == kb_id
+                        && tb.kind == KbTabKind::Note
+                        && tb.rel_path == detail.summary.rel_path
+                        && !tb.dirty
+                    {
+                        tb.apply_saved_detail(detail.clone(), true);
+                    }
+                }
+                if let Some(vtab) = refresh_view_tab_id {
+                    self.kb_data_view_requery(&vtab);
+                }
+                self.kb_refresh_kb_contents(&kb_id);
+                None
+            }
+            BridgeEvent::KbDistillPreviewLoaded { draft } => {
+                let dr = *draft;
+                if !self.kb.distill.open
+                    || self.kb.distill.kb_id.as_ref() != Some(&dr.kb_id)
+                {
+                    return None;
+                }
+                self.kb.distill.loading = false;
+                self.kb.distill.title_edit.replace_text(dr.title.clone());
+                self.kb
+                    .distill
+                    .rel_path_edit
+                    .replace_text(dr.suggested_rel_path.clone());
+                self.kb
+                    .distill
+                    .tags_edit
+                    .replace_text(dr.tags.join(", "));
+                self.kb.distill.body_edit.replace_text(dr.body.clone());
+                self.kb.distill.draft = Some(dr);
+                None
+            }
+            BridgeEvent::KbDistillCommitted {
+                host_id,
+                kb_id,
+                note,
+            } => {
+                let detail = *note;
+                let title = detail.summary.title.clone();
+                self.kb_close_distill_modal();
+                self.kb.active_kb_id = Some(kb_id.clone());
+                self.kb.active_host_id = Some(host_id.clone());
+                self.nav = PrimaryNav::KnowledgeBase;
+                let pane = self.kb.active_pane;
+                self.kb_mount_note_in_pane(host_id, kb_id.clone(), detail, pane, true);
+                self.kb_refresh_kb_contents(&kb_id);
+                self.show_toast(format!("已沉淀到知识库并打开「{title}」"));
                 None
             }
             BridgeEvent::KbTemplatesLoaded { kb_id, templates } => {
@@ -2641,6 +4178,10 @@ impl DesktopState {
             }
             HostEvent::KbSchemaChanged { kb_id, .. } if self.live_mode => {
                 self.send_bridge(BridgeCommand::KbTypeList {
+                    host_id: host_id.clone(),
+                    kb_id: kb_id.clone(),
+                });
+                self.send_bridge(BridgeCommand::KbViewList {
                     host_id: host_id.clone(),
                     kb_id: kb_id.clone(),
                 });
@@ -3243,5 +4784,558 @@ tags:
             Ok("writing") => KbSettingsTab::Writing,
             _ => KbSettingsTab::General,
         };
+        self.kb_rebuild_composer_kb_mentions();
+    }
+
+    /// Populates a deterministic showcase Global + Local Force-Directed Graph scene for GPU `--snap`.
+    pub fn load_kb_graph_scene_fixture(&mut self) {
+        self.load_kb_workspace_scene_fixture(false);
+        let kb_id = self
+            .kb
+            .active_kb_id
+            .clone()
+            .unwrap_or_else(|| KbId("kb_01ARCH000000000000000001".into()));
+        let host_id = self
+            .kb
+            .active_host_id
+            .clone()
+            .unwrap_or_else(|| HostId("host_local".into()));
+
+        type GraphFixtureSpec = (&'static str, &'static str, Option<&'static str>, Option<&'static str>, &'static [&'static str], bool);
+        let specs: &[GraphFixtureSpec] = &[
+            ("n0", "ADR-0001 知识库架构总览", Some("adr"), Some("adr"), &["架构/知识库"], false),
+            ("n1", "并发与同步指南", Some("guide"), Some("guides"), &["架构/同步"], false),
+            ("n2", "Rune Live Preview 引擎", Some("adr"), Some("adr"), &["渲染引擎"], false),
+            ("n3", "SQLite 索引与检索架构", Some("adr"), Some("adr"), &["架构/知识库"], false),
+            ("n4", "Noise E2E 盲转传输", Some("guide"), Some("guides"), &["安全"], false),
+            ("n5", "Agent MCP 权限审批", Some("adr"), Some("adr"), &["Agent"], false),
+            ("n6", "批量变更集 Diff 规范", Some("adr"), Some("adr"), &["Agent"], false),
+            ("n7", "YAML 强类型 Schema", Some("guide"), Some("guides"), &["数据结构"], false),
+            ("n8", "声明式三态数据视图", Some("guide"), Some("guides"), &["数据结构"], false),
+            ("n9", "力导向关系图谱设计", Some("adr"), Some("adr"), &["渲染引擎"], false),
+            ("n10", "版本快照 zstd 压缩", Some("guide"), Some("guides"), &["存储"], false),
+            ("n11", "回收站与软删除契约", Some("guide"), Some("guides"), &["存储"], false),
+            ("n12", "临时收件箱草稿", None, Some("inbox"), &[], false),
+            ("n13", "每日日记模板规范", Some("guide"), Some("daily"), &["模板"], false),
+            ("n14", "手机端离线草稿队列", Some("guide"), Some("guides"), &["移动端"], false),
+            ("n15", "资源文件分块缓存", Some("adr"), Some("adr"), &["存储"], false),
+            ("n16", "会话一键沉淀溯源", Some("adr"), Some("adr"), &["Agent"], false),
+            ("n17", "双链重命名自动重构", Some("guide"), Some("guides"), &["架构/同步"], false),
+            ("n18", "大纲标题章节重排", Some("guide"), Some("guides"), &["渲染引擎"], false),
+            ("n19", "快捷键与命令面板", Some("guide"), Some("guides"), &["体验"], false),
+            ("n20", "Obsidian 单向迁移器", Some("adr"), Some("adr"), &["迁移"], false),
+            ("n21", "关系图谱规划", None, Some("roadmap"), &[], true),
+            ("n22", "语义向量检索扩展", None, Some("roadmap"), &[], true),
+            ("n23", "多主机远程同步排障", Some("guide"), Some("ops"), &["运维"], false),
+            ("n24", "性能压测 10k 笔记基线", Some("adr"), Some("adr"), &["性能"], false),
+            ("n25", "中文 IME 预编辑防护", Some("guide"), Some("guides"), &["渲染引擎"], false),
+            ("n26", "桌面端无框发丝线规范", Some("guide"), Some("guides"), &["体验"], false),
+            ("n27", "跨知识库多标签协作", Some("guide"), Some("guides"), &["体验"], false),
+        ];
+
+        let raw_edges: &[(usize, usize)] = &[
+            (0, 1), (0, 2), (0, 3), (0, 5), (0, 7), (0, 9), (0, 12), (0, 21),
+            (1, 3), (1, 4), (1, 10), (1, 11), (1, 14), (1, 17),
+            (2, 9), (2, 18), (2, 19), (2, 24), (2, 25), (2, 26),
+            (3, 7), (3, 8), (3, 15), (3, 22), (3, 24),
+            (5, 6), (5, 10), (5, 16), (5, 17),
+            (6, 10), (6, 11), (6, 16),
+            (7, 8), (7, 13), (7, 20),
+            (8, 9), (8, 24), (9, 21), (9, 24),
+            (10, 11), (10, 17), (12, 13), (12, 16),
+            (14, 4), (14, 15), (15, 20), (16, 19),
+            (18, 25), (19, 26), (19, 27), (20, 3),
+            (23, 4), (23, 1), (26, 27),
+        ];
+
+        let mut degrees = vec![0u32; specs.len()];
+        let edges: Vec<KbGraphEdge> = raw_edges
+            .iter()
+            .map(|&(a, b)| {
+                degrees[a] += 1;
+                degrees[b] += 1;
+                KbGraphEdge {
+                    source: specs[a].0.into(),
+                    target: specs[b].0.into(),
+                    kind: KbLinkKind::Wikilink,
+                    weight: 1,
+                }
+            })
+            .collect();
+
+        let nodes: Vec<KbGraphNode> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, lbl, nt, folder, tags, ghost))| KbGraphNode {
+                id: id.into(),
+                note_key: (!ghost).then(|| format!("nt_graph_{i}")),
+                rel_path: (!ghost).then(|| {
+                    if let Some(f) = folder {
+                        format!("{f}/{lbl}.md")
+                    } else {
+                        format!("{lbl}.md")
+                    }
+                }),
+                label: lbl.into(),
+                note_type: nt.map(str::to_owned),
+                folder: folder.map(str::to_owned),
+                tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+                is_ghost: ghost,
+                degree: degrees[i],
+                cluster_id: folder.map(str::to_owned),
+            })
+            .collect();
+
+        let global_res = KbGraphResult {
+            kb_id: kb_id.clone(),
+            center_node_id: Some("n0".into()),
+            nodes: nodes.clone(),
+            edges: edges.clone(),
+            clusters: vec![
+                KbGraphCluster { id: "adr".into(), label: "ADR".into(), node_count: 10, color: None },
+                KbGraphCluster { id: "guides".into(), label: "指南".into(), node_count: 13, color: None },
+            ],
+            truncated: false,
+        };
+
+        let canvas_size = [1044.0, 741.0];
+        let positions = compute_force_directed_layout(&global_res, canvas_size);
+
+        let mut gtab = KbTabState::new_global_graph(
+            "kbtab-graph".into(),
+            host_id,
+            kb_id,
+            "工程架构知识库",
+        );
+        let mut graph_state = KbGraphCanvasState {
+            result: Some(global_res),
+            positions,
+            canvas_size,
+            hovered_idx: Some(0),
+            filter_popover_open: std::env::var("PIGCODE_KB_GRAPH_FILTER").as_deref() == Ok("1"),
+            loading: false,
+            ..KbGraphCanvasState::default()
+        };
+        fit_graph_camera(&mut graph_state);
+        gtab.graph = Some(graph_state);
+        self.kb.tabs.push(gtab);
+        self.kb.panes[0].tab_ids.push("kbtab-graph".into());
+        self.kb.panes[0].active_tab_id = Some("kbtab-graph".into());
+        self.kb.inspector.open = false;
+    }
+
+    /// Populates a deterministic showcase 3-Layout Data View scene (`Table` / `Card` / `Board`) for GPU `--snap`.
+    pub fn load_kb_dataview_scene_fixture(&mut self, layout: KbViewLayout) {
+        let layout = match std::env::var("PIGCODE_KB_DATAVIEW_LAYOUT").as_deref() {
+            Ok("card") => KbViewLayout::Card,
+            Ok("board") => KbViewLayout::Board,
+            Ok("table") => KbViewLayout::Table,
+            _ => layout,
+        };
+        self.load_kb_workspace_scene_fixture(false);
+        let kb_id = self
+            .kb
+            .active_kb_id
+            .clone()
+            .unwrap_or_else(|| KbId("kb_01ARCH000000000000000001".into()));
+        let host_id = self
+            .kb
+            .active_host_id
+            .clone()
+            .unwrap_or_else(|| HostId("host_local".into()));
+
+        let view = KbDataView {
+            schema_version: KB_SCHEMA_VERSION,
+            slug: "arch-decisions".into(),
+            name: "架构决策与指南视图".into(),
+            layout,
+            source: KbViewSource {
+                note_types: vec!["adr".into()],
+                folder_prefix: None,
+                tags: Vec::new(),
+            },
+            filter: None,
+            sort: vec![KbSortRule {
+                field: "$updated_at".into(),
+                dir: KbSortDirection::Desc,
+            }],
+            group_by: Some("status".into()),
+            columns: vec![
+                "$title".into(),
+                "status".into(),
+                "owner".into(),
+                "tags".into(),
+                "$updated_at".into(),
+            ],
+        };
+
+        if let Some(cache) = self.kb.caches.get_mut(&kb_id) {
+            cache.views = vec![view.clone()];
+        }
+        self.kb.sidebar_views_open = true;
+
+        type DvFixtureRow = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static [&'static str], &'static str);
+        let sample_rows_spec: &[DvFixtureRow] = &[
+            ("adr/ADR-0001 知识库架构总览.md", "ADR-0001 知识库架构总览", "accepted", "核心架构组", "adr", &["架构/知识库", "渲染引擎"], "2026-12-08T09:15:00Z"),
+            ("adr/ADR-0002 原生行内 Live Preview 渲染策略.md", "ADR-0002 原生行内 Live Preview 渲染策略", "accepted", "Rune 引擎组", "adr", &["渲染引擎", "性能"], "2026-12-07T21:40:00Z"),
+            ("adr/ADR-0003 乐观并发冲突检测与三路合并.md", "ADR-0003 乐观并发冲突检测与三路合并", "accepted", "同步内核组", "adr", &["架构/同步"], "2026-12-07T18:20:00Z"),
+            ("adr/ADR-0004 力导向图谱空间网格加速方案.md", "ADR-0004 力导向图谱空间网格加速方案", "proposed", "图形渲染组", "adr", &["图谱", "性能"], "2026-12-08T10:05:00Z"),
+            ("adr/ADR-0005 Agent 批量 Diff 审批与整组回滚.md", "ADR-0005 Agent 批量 Diff 审批与整组回滚", "proposed", "Agent 平台组", "adr", &["Agent", "安全"], "2026-12-08T10:12:00Z"),
+            ("adr/ADR-0006 声明式三态数据视图查询引擎.md", "ADR-0006 声明式三态数据视图查询引擎", "accepted", "核心架构组", "adr", &["数据结构"], "2026-12-07T22:10:00Z"),
+            ("adr/ADR-0007 语义向量混合检索接口预留.md", "ADR-0007 语义向量混合检索接口预留", "proposed", "检索引擎组", "adr", &["检索"], "2026-12-06T16:30:00Z"),
+            ("adr/ADR-0000 旧版 Electron 知识库原型归档.md", "ADR-0000 旧版 Electron 知识库原型归档", "deprecated", "核心架构组", "adr", &["历史归档"], "2026-11-18T11:00:00Z"),
+        ];
+
+        let rows: Vec<KbViewRow> = sample_rows_spec
+            .iter()
+            .enumerate()
+            .map(|(i, &(rel, title, status, owner, nt, tags, updated))| {
+                let mut values = BTreeMap::new();
+                values.insert("$title".into(), Value::String(title.into()));
+                values.insert("status".into(), Value::String(status.into()));
+                values.insert("owner".into(), Value::String(owner.into()));
+                values.insert(
+                    "tags".into(),
+                    Value::Array(tags.iter().map(|s| Value::String((*s).into())).collect()),
+                );
+                values.insert("$updated_at".into(), Value::String(updated.into()));
+                KbViewRow {
+                    note: KbNoteSummary {
+                        note_key: format!("nt_dv_{i}"),
+                        note_id: Some(format!("nt_dv_{i}")),
+                        rel_path: rel.into(),
+                        folder: "adr".into(),
+                        title: title.into(),
+                        note_type: Some(nt.into()),
+                        aliases: Vec::new(),
+                        tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+                        revision: (i as u64) + 1,
+                        byte_size: 1240,
+                        word_count: 260,
+                        backlink_count: 2,
+                        outlink_count: 3,
+                        has_frontmatter: true,
+                        created_at: "2026-12-01T09:00:00Z".into(),
+                        updated_at: updated.into(),
+                    },
+                    values,
+                    diagnostics: Vec::new(),
+                }
+            })
+            .collect();
+
+        let group_defs = [
+            ("proposed", "提议中"),
+            ("accepted", "已采纳"),
+            ("deprecated", "已废弃"),
+        ];
+        let groups: Vec<KbViewGroup> = group_defs
+            .iter()
+            .map(|&(k, lbl)| {
+                let g_rows: Vec<KbViewRow> = rows
+                    .iter()
+                    .filter(|r| r.values.get("status").and_then(Value::as_str) == Some(k))
+                    .cloned()
+                    .collect();
+                KbViewGroup {
+                    key: Some(k.into()),
+                    label: lbl.into(),
+                    total_count: g_rows.len() as u64,
+                    rows: g_rows,
+                }
+            })
+            .collect();
+
+        let result = KbViewQueryResult {
+            view: Some(view.clone()),
+            columns: view.columns.clone(),
+            total_count: rows.len() as u64,
+            rows,
+            groups,
+            next_cursor: None,
+        };
+
+        let mut dv_tab = KbTabState::new_data_view(
+            "kbtab-dataview".into(),
+            host_id,
+            kb_id,
+            Some(view.slug.clone()),
+            view.clone(),
+        );
+        dv_tab.data_view = Some(KbDataViewTabState {
+            view,
+            result: Some(result),
+            loading: false,
+            filter_popover_open: false,
+            sort_popover_open: false,
+            filter_text: rune::TextEdit::default(),
+            editing_cell: None,
+            select_popover: None,
+            board_move_menu: None,
+        });
+        self.kb.tabs.push(dv_tab);
+        self.kb.panes[0].tab_ids.push("kbtab-dataview".into());
+        self.kb.panes[0].active_tab_id = Some("kbtab-dataview".into());
+        self.kb.inspector.open = false;
+    }
+
+    /// Populates a deterministic Home thread with a live Batch KB Diff Approval Card (`kb_propose_batch`)
+    /// + staged Composer `@note:` chip for `kb_approval_diff_light.png`.
+    pub fn load_kb_approval_diff_scene_fixture(&mut self) {
+        use pigcode_protocol::{
+            ApprovalPayload, HostEvent, HostId, RequestId, RunId, ThreadEvent, ThreadEventPayload,
+            ThreadId, ThreadStatus,
+        };
+        use serde_json::json;
+
+        self.settings.kb_enabled = true;
+        self.nav = PrimaryNav::Home;
+        self.workbench.open = false;
+        self.terminal_drawer_open = false;
+        self.sidebar_open = true;
+
+        let scope = "th_kb_approval";
+        let tid = ThreadId(scope.into());
+        let rid = RunId("run_kb_batch_1".into());
+        let host_id_str = if self.selected_host_id.is_empty() {
+            "host_local".to_owned()
+        } else {
+            self.selected_host_id.clone()
+        };
+        let host_id = HostId(host_id_str.clone());
+        let mut seq = 0u64;
+        let mut push = |ts: &str, payload: ThreadEventPayload| {
+            seq += 1;
+            self.store.apply_event_for_host(
+                &host_id,
+                HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq,
+                        thread_id: tid.clone(),
+                        run_id: Some(rid.clone()),
+                        created_at: ts.into(),
+                        payload,
+                    },
+                },
+            );
+        };
+
+        push(
+            "2026-12-08T10:15:00Z",
+            ThreadEventPayload::MessageUser {
+                text: "[知识库引用: @note:ADR-0001 知识库架构总览 (kbId=kb_01ARCH, relPath=adr/ADR-0001 知识库架构总览.md)] 请整理本次 Slice 5/6 图谱与审批设计并更新知识库。".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+        );
+        push(
+            "2026-12-08T10:15:01Z",
+            ThreadEventPayload::RunStarted {
+                agent_id: Some("claude".into()),
+                instance_id: Some("claude".into()),
+                model_id: Some("claude-sonnet-4-5".into()),
+            },
+        );
+        push(
+            "2026-12-08T10:15:05Z",
+            ThreadEventPayload::MessageAssistant {
+                text: "我已检索「工程架构知识库」中的现有 ADR 与同步指南，并准备了一个包含 3 项操作的原子变更集（新建图谱架构 ADR、补充同步指南双链、归档过时草稿）。请审阅下方逐篇差异，可勾选剔除任意单项后再批准写入。".into(),
+                parent_tool_use_id: None,
+            },
+        );
+
+        let batch_input = json!({
+            "kind": "kb_batch_diff",
+            "tool": "kb_propose_batch",
+            "kbId": "kb_01ARCH000000000000000001",
+            "kbName": "工程架构知识库",
+            "effectivePolicy": "approval_write",
+            "summary": "批量更新「工程架构知识库」（3 项变更）",
+            "highRisk": true,
+            "highRiskReasons": ["delete_note"],
+            "allowPartialExclusion": true,
+            "items": [
+                {
+                    "index": 0,
+                    "op": "create_note",
+                    "relPath": "adr/ADR-0005 关系图谱与数据视图渲染规范.md",
+                    "diff": "--- /dev/null\n+++ adr/ADR-0005 关系图谱与数据视图渲染规范.md\n@@ -0,0 +1,8 @@\n+---\n+type: adr\n+status: accepted\n+owner: 核心架构组\n+---\n+全局关系图谱采用空间哈希网格加速 Fruchterman-Reingold 力导向布局，支持 500+ 节点 60fps 交互。\n+\n+关联参考：[[adr/ADR-0001 知识库架构总览]] 与 [[guides/并发与同步指南]]。",
+                    "addedLines": 8,
+                    "removedLines": 0,
+                    "highRisk": false
+                },
+                {
+                    "index": 1,
+                    "op": "update_note",
+                    "relPath": "guides/并发与同步指南.md",
+                    "diff": "--- guides/并发与同步指南.md (rev.2)\n+++ guides/并发与同步指南.md\n@@ -4,3 +4,5 @@\n ## 乐观并发与自动重构\n \n 由 [[adr/ADR-0001 知识库架构总览|ADR-0001 知识库架构总览]] 引用；重命名笔记时，主机事务先打批组快照再重写全部引用路径。\n+\n+批量 Agent 变更集详见 [[adr/ADR-0005 关系图谱与数据视图渲染规范]]，写入前均自动创建 batchGroupId 快照。",
+                    "addedLines": 2,
+                    "removedLines": 0,
+                    "highRisk": false
+                },
+                {
+                    "index": 2,
+                    "op": "delete_note",
+                    "relPath": "inbox/旧版图谱草稿备忘.md",
+                    "diff": "--- inbox/旧版图谱草稿备忘.md (rev.1)\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-临时图谱调研草稿（已由 ADR-0005 替代）。\n-待清理。",
+                    "addedLines": 0,
+                    "removedLines": 2,
+                    "highRisk": true,
+                    "diagnostics": [
+                        {
+                            "fieldKey": "trash",
+                            "kind": "info",
+                            "message": "移入回收站（30 天内可随时恢复，不会物理硬删）"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        push(
+            "2026-12-08T10:15:06Z",
+            ThreadEventPayload::ApprovalRequested {
+                request_id: RequestId("req_kb_batch_01".into()),
+                approval: ApprovalPayload {
+                    tool_name: "kb_propose_batch".into(),
+                    summary: Some("批量更新「工程架构知识库」（3 项变更）".into()),
+                    command: None,
+                    input: Some(batch_input),
+                    risk_level: Some("high".into()),
+                    allows_session_grant: false,
+                },
+            },
+        );
+
+        self.live_mode = true;
+        self.threads.retain(|t| t.id != scope);
+        self.threads.insert(
+            0,
+            crate::state::ThreadDisplay {
+                id: scope.into(),
+                project_id: "proj_pigcode".into(),
+                host_id: host_id_str,
+                title: "整理 Slice 5/6 知识库 ADR 与审批流".into(),
+                subtitle: "等待审批知识库批量变更（3 项）".into(),
+                time_label: "刚刚".into(),
+                agent_id: "claude".into(),
+                instance_id: Some("claude".into()),
+                agent_name: "Claude Code".into(),
+                worktree_id: None,
+                worktree_branch: Some("feat/knowledge-base".into()),
+                status: ThreadStatus::WaitingApproval,
+                pinned: false,
+                archived: false,
+                unread: false,
+                updated_rank: 0,
+            },
+        );
+        self.home_view = crate::state::HomeView::Thread(scope.into());
+        self.composer.pending_kb_mentions = vec![KbMentionRef {
+            id: "note:kb_01ARCH:adr/ADR-0001 知识库架构总览.md".into(),
+            kind: KbMentionKind::Note,
+            kb_id: "kb_01ARCH000000000000000001".into(),
+            kb_name: "工程架构知识库".into(),
+            target: "adr/ADR-0001 知识库架构总览.md".into(),
+            display_label: "ADR-0001 知识库架构总览".into(),
+            description: "工程架构知识库 · adr/ADR-0001 知识库架构总览.md".into(),
+        }];
+        self.composer.wrapped = true;
+        self.transcript_stick_bottom = true;
+        if std::env::var("PIGCODE_KB_OPEN_DISTILL").as_deref() == Ok("1") {
+            let kb_id = KbId("kb_01ARCH000000000000000001".into());
+            self.kb.kbs.push(KbSummary {
+                id: kb_id.clone(),
+                host_id: host_id.clone(),
+                name: "工程架构知识库".into(),
+                root_path: None,
+                description: String::new(),
+                global_enabled: true,
+                default_agent_policy: KbAgentPolicy::ApprovalWrite,
+                trash_retention_days: 30,
+                has_meta_layer: true,
+                note_count: 8,
+                mounted_projects: Vec::new(),
+                created_at: "2026-12-01T00:00:00Z".into(),
+                updated_at: "2026-12-08T00:00:00Z".into(),
+            });
+            self.kb.active_kb_id = Some(kb_id.clone());
+            let long_body = (1..=26)
+                .map(|i| format!("{i}. 第 {i} 条沉淀验证要点：空间哈希力导向图谱、三态数据视图与单卡批量 Diff 审批闭环。"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.kb_open_distill_modal(tid, Some(rid), long_body);
+        }
+    }
+}
+
+/// Produces a strict ASCII slug guaranteed to satisfy `pigcode_kb::validate_slug`
+/// (`[a-z0-9_-]{1,128}`, starting with ASCII alphanumeric or `_`). Pure-Chinese or
+/// symbol-only inputs safely fall back to `<fallback>-<timestamp>-<hash>`.
+pub(crate) fn slugify_kb_ascii_slug(raw: &str, fallback: &str) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if ch == '_' {
+            out.push('_');
+            prev_dash = false;
+        } else if (ch == '-' || ch.is_whitespace()) && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let cleaned = out.trim_matches('-');
+    let valid_lead = cleaned
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !cleaned.is_empty() && valid_lead {
+        let end = cleaned.len().min(64);
+        return cleaned[..end].trim_end_matches('-').to_owned();
+    }
+    let safe_fb: String = fallback
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let prefix = if safe_fb.is_empty() {
+        "item".to_owned()
+    } else {
+        safe_fb
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut hasher);
+    let h = hasher.finish() & 0xFFFF;
+    format!("{prefix}-{}-{h:04x}", chrono::Utc::now().timestamp_millis())
+}
+
+/// Sanitizes a human note title into a Chinese-friendly POSIX filename stem (no `/`, `\`, or control chars).
+fn sanitize_kb_filename_stem(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if ch == '-' || ch == '_' || ch.is_whitespace() {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else if !ch.is_control() && ch != '/' && ch != '\\' && ch != ':' {
+            out.push(ch);
+            prev_dash = false;
+        }
+    }
+    let cleaned = out.trim_matches(['-', '.']).to_owned();
+    if cleaned.is_empty() {
+        format!("{fallback}-{}", chrono::Local::now().format("%H%M%S"))
+    } else {
+        cleaned
     }
 }

@@ -13,12 +13,13 @@ use pigcode_kb::{
     BlockId, BlockKind, BlockProjection, CalloutFold, DocPos, DocSelection, DocumentBuffer,
     ViewMode, clamp_to_char_boundary,
 };
-use pigcode_protocol::HostId;
+use pigcode_protocol::{HostId, RunId, ThreadId};
 use pigcode_protocol::kb::{
     KbAgentPolicy, KbAnchor, KbAssetStrategy, KbBacklinkItem, KbBookmarkItem, KbConflictDetail,
-    KbHistoryDiffResult, KbId, KbNoteDetail, KbNoteSummary, KbNoteType, KbOutlinkItem,
-    KbPropertyDiagnostic, KbSearchHit, KbSnapshotSummary, KbSummary, KbTemplateSummary,
-    KbTrashItem, KbTreeNode,
+    KbDataView, KbDistillDraft, KbFieldKind, KbGraphResult, KbHistoryDiffResult, KbId,
+    KbNoteDetail, KbNoteSummary, KbNoteType, KbOutlinkItem, KbPropertyDiagnostic, KbSearchHit,
+    KbSnapshotSummary, KbSummary, KbTemplateSummary, KbTrashItem, KbTreeNode, KbViewLayout,
+    KbViewQueryResult,
 };
 use rune::{Image, PointerPress, TextEdit};
 use serde_json::Value;
@@ -88,7 +89,7 @@ impl KbSettingsTab {
     }
 }
 
-/// Active tab inside the right collapsible KB inspector (4 quiet icon tabs).
+/// Active tab inside the right collapsible KB inspector (5 quiet monochrome icon tabs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KbInspectorTab {
     #[default]
@@ -96,6 +97,7 @@ pub enum KbInspectorTab {
     Outlinks,
     Outline,
     History,
+    Graph,
 }
 
 impl KbInspectorTab {
@@ -104,6 +106,7 @@ impl KbInspectorTab {
         Self::Outlinks,
         Self::Outline,
         Self::History,
+        Self::Graph,
     ];
 
     #[must_use]
@@ -113,6 +116,7 @@ impl KbInspectorTab {
             Self::Outlinks => "正向出链",
             Self::Outline => "大纲",
             Self::History => "版本历史",
+            Self::Graph => "局部图谱",
         }
     }
 }
@@ -135,6 +139,205 @@ pub enum KbManageModal {
     RegisterFolder,
     UnregisterConfirm { kb_id: KbId, kb_name: String },
     NewFolder { parent_prefix: String },
+    CreateView,
+    ManageTypes,
+    ApplyTemplate,
+}
+
+/// Content kind hosted inside a center workspace tab (Obsidian multi-tab parity: Notes,
+/// Interactive Global Graph, and 3-Layout Data Views coexist seamlessly in split panes!).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum KbTabKind {
+    #[default]
+    Note,
+    GlobalGraph,
+    DataView {
+        /// Saved `.pigcode-kb/views/<slug>.json` slug, or `None` for ad-hoc all-notes view.
+        slug: Option<String>,
+    },
+}
+
+/// Interactive force-directed graph canvas state (shared by Right Inspector Local Graph & Center Global Graph).
+#[derive(Debug, Clone)]
+pub struct KbGraphCanvasState {
+    pub result: Option<KbGraphResult>,
+    /// World coordinates `(x, y)` centered around `(0.0, 0.0)` for each node in `result.nodes`.
+    pub positions: Vec<[f32; 2]>,
+    pub zoom: f32,
+    pub pan: [f32; 2],
+    pub canvas_size: [f32; 2],
+    pub hovered_idx: Option<usize>,
+    pub dragged_idx: Option<usize>,
+    pub pan_anchor: Option<[f32; 2]>,
+    pub pan_origin: [f32; 2],
+    pub drag_moved: bool,
+    pub depth: u8,
+    pub include_ghosts: bool,
+    pub filter_type: Option<String>,
+    pub filter_tag: Option<String>,
+    pub filter_folder: Option<String>,
+    pub filter_popover_open: bool,
+    pub search_query: TextEdit,
+    pub loading: bool,
+}
+
+impl Default for KbGraphCanvasState {
+    fn default() -> Self {
+        Self {
+            result: None,
+            positions: Vec::new(),
+            zoom: 1.0,
+            pan: [0.0, 0.0],
+            canvas_size: [640.0, 480.0],
+            hovered_idx: None,
+            dragged_idx: None,
+            pan_anchor: None,
+            pan_origin: [0.0, 0.0],
+            drag_moved: false,
+            depth: 1,
+            include_ghosts: true,
+            filter_type: None,
+            filter_tag: None,
+            filter_folder: None,
+            filter_popover_open: false,
+            search_query: TextEdit::default(),
+            loading: false,
+        }
+    }
+}
+
+/// Active inline text/number/date cell edit inside Table Data View.
+#[derive(Debug, Clone)]
+pub struct KbDataViewCellEdit {
+    pub rel_path: String,
+    pub revision: u64,
+    pub col_key: String,
+    pub edit: TextEdit,
+}
+
+/// Active select-option popover inside Table Data View.
+#[derive(Debug, Clone)]
+pub struct KbDataViewSelectPopover {
+    pub rel_path: String,
+    pub revision: u64,
+    pub col_key: String,
+    pub anchor_key: String,
+    pub options: Vec<(String, String)>,
+}
+
+/// Center-pane 3-Layout Data View (`表格` | `卡片` | `看板`) state.
+#[derive(Debug, Clone)]
+pub struct KbDataViewTabState {
+    pub view: KbDataView,
+    pub result: Option<KbViewQueryResult>,
+    pub loading: bool,
+    pub filter_popover_open: bool,
+    pub sort_popover_open: bool,
+    pub filter_text: TextEdit,
+    pub editing_cell: Option<KbDataViewCellEdit>,
+    pub select_popover: Option<KbDataViewSelectPopover>,
+    /// Active Board column move menu: `(rel_path, revision, current_group_key, anchor_key)`.
+    pub board_move_menu: Option<(String, u64, Option<String>, String)>,
+}
+
+/// Form draft for creating a saved `KbDataView`.
+#[derive(Debug, Clone)]
+pub struct KbViewCreateDraft {
+    pub name: TextEdit,
+    pub layout: KbViewLayout,
+    pub note_type: Option<String>,
+    pub group_by: TextEdit,
+}
+
+impl Default for KbViewCreateDraft {
+    fn default() -> Self {
+        let mut group_by = TextEdit::default();
+        group_by.replace_text("status");
+        Self {
+            name: TextEdit::default(),
+            layout: KbViewLayout::Table,
+            note_type: None,
+            group_by,
+        }
+    }
+}
+
+/// Draft field entry inside the `笔记类型` schema editor modal.
+#[derive(Debug, Clone)]
+pub struct KbTypeFieldDraft {
+    pub key: String,
+    pub label: String,
+    pub kind: KbFieldKind,
+    pub required: bool,
+    pub options_csv: String,
+}
+
+/// Form draft for creating/editing `KbNoteType` schemas (`kb.type.{upsert,delete}`).
+#[derive(Debug, Clone)]
+pub struct KbTypeEditorDraft {
+    pub editing_slug: Option<String>,
+    pub slug: TextEdit,
+    pub name: TextEdit,
+    pub default_folder: TextEdit,
+    pub fields: Vec<KbTypeFieldDraft>,
+    pub new_field_key: TextEdit,
+    pub new_field_label: TextEdit,
+    pub new_field_kind: KbFieldKind,
+    pub new_field_options: TextEdit,
+}
+
+impl Default for KbTypeEditorDraft {
+    fn default() -> Self {
+        Self {
+            editing_slug: None,
+            slug: TextEdit::default(),
+            name: TextEdit::default(),
+            default_folder: TextEdit::default(),
+            fields: Vec::new(),
+            new_field_key: TextEdit::default(),
+            new_field_label: TextEdit::default(),
+            new_field_kind: KbFieldKind::Text,
+            new_field_options: TextEdit::default(),
+        }
+    }
+}
+
+/// Form draft for `套用模板` modal (`kb.template.apply`).
+#[derive(Debug, Clone, Default)]
+pub struct KbTemplateApplyDraft {
+    pub selected_slug: Option<String>,
+    pub target_rel_path: TextEdit,
+    pub title: TextEdit,
+    pub extra_vars: BTreeMap<String, TextEdit>,
+}
+
+/// Modal state for Thread -> Knowledge Base one-click Distill (`kb.distill.{preview,commit}`).
+#[derive(Debug, Clone, Default)]
+pub struct KbDistillModalState {
+    pub open: bool,
+    pub loading: bool,
+    pub committing: bool,
+    pub thread_id: Option<ThreadId>,
+    pub run_id: Option<RunId>,
+    pub host_id: Option<HostId>,
+    pub kb_id: Option<KbId>,
+    pub note_type: Option<String>,
+    pub template_slug: Option<String>,
+    pub title_edit: TextEdit,
+    pub rel_path_edit: TextEdit,
+    pub tags_edit: TextEdit,
+    pub body_edit: TextEdit,
+    pub draft: Option<KbDistillDraft>,
+    pub kb_picker_open: bool,
+    pub type_picker_open: bool,
+}
+
+/// UI selection state for the Slice 6 Batch KB Diff Approval Card (per-item exclude checkboxes & diff folding).
+#[derive(Debug, Clone, Default)]
+pub struct KbApprovalUiState {
+    pub request_id: Option<String>,
+    pub excluded_indices: HashSet<usize>,
+    pub expanded_indices: HashSet<usize>,
 }
 
 /// Inline rename state inside the left file tree (or active note header).
@@ -428,9 +631,10 @@ pub struct KbConflictState {
     pub unified_diff: String,
 }
 
-/// One open note tab (can belong to any KB on any connected Host).
+/// One open tab in the KB workspace (Note editor, Global Graph, or 3-Layout Data View).
 pub struct KbTabState {
     pub id: String,
+    pub kind: KbTabKind,
     pub host_id: HostId,
     pub kb_id: KbId,
     pub note_key: String,
@@ -458,10 +662,14 @@ pub struct KbTabState {
     pub save_error: Option<String>,
     pub conflict: Option<KbConflictState>,
     pub editor: KbNoteEditorState,
+    /// Interactive global graph state when `kind == KbTabKind::GlobalGraph`.
+    pub graph: Option<KbGraphCanvasState>,
+    /// Interactive 3-layout data view state when `kind == KbTabKind::DataView { .. }`.
+    pub data_view: Option<KbDataViewTabState>,
 }
 
 impl KbTabState {
-    /// Builds a tab from a live `KbNoteDetail` returned by the Host.
+    /// Builds a note tab from a live `KbNoteDetail` returned by the Host.
     #[must_use]
     pub fn from_detail(id: String, host_id: HostId, kb_id: KbId, detail: KbNoteDetail) -> Self {
         let editor = KbNoteEditorState::from_markdown(&detail.raw_content);
@@ -470,6 +678,7 @@ impl KbTabState {
         inline_title_edit.replace_text(stem.clone());
         Self {
             id,
+            kind: KbTabKind::Note,
             host_id,
             kb_id,
             note_key: detail.summary.note_key,
@@ -495,6 +704,104 @@ impl KbTabState {
             save_error: None,
             conflict: None,
             editor,
+            graph: None,
+            data_view: None,
+        }
+    }
+
+    /// Builds a center-pane Global Graph tab for `kb_id`.
+    #[must_use]
+    pub fn new_global_graph(id: String, host_id: HostId, kb_id: KbId, kb_name: &str) -> Self {
+        Self {
+            id,
+            kind: KbTabKind::GlobalGraph,
+            host_id,
+            kb_id,
+            note_key: "__kb_global_graph__".into(),
+            rel_path: "__kb_global_graph__".into(),
+            title: format!("{kb_name} · 关系图谱"),
+            inline_title_edit: TextEdit::default(),
+            inline_title_focused: false,
+            pending_rename_stem: None,
+            pinned: false,
+            revision: 0,
+            content_sha256: String::new(),
+            note_type: None,
+            properties: BTreeMap::new(),
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            diagnostics: Vec::new(),
+            anchors: Vec::new(),
+            dirty: false,
+            dirty_since: None,
+            save_in_flight_seq: None,
+            next_save_seq: 1,
+            last_saved_at: None,
+            save_error: None,
+            conflict: None,
+            editor: KbNoteEditorState::from_markdown(""),
+            graph: Some(KbGraphCanvasState {
+                loading: true,
+                ..KbGraphCanvasState::default()
+            }),
+            data_view: None,
+        }
+    }
+
+    /// Builds a center-pane 3-Layout Data View tab for `view`.
+    #[must_use]
+    pub fn new_data_view(
+        id: String,
+        host_id: HostId,
+        kb_id: KbId,
+        slug: Option<String>,
+        view: KbDataView,
+    ) -> Self {
+        let title = view.name.clone();
+        let key = format!(
+            "__kb_view_{}__",
+            slug.as_deref().unwrap_or("all")
+        );
+        Self {
+            id,
+            kind: KbTabKind::DataView { slug },
+            host_id,
+            kb_id,
+            note_key: key.clone(),
+            rel_path: key,
+            title,
+            inline_title_edit: TextEdit::default(),
+            inline_title_focused: false,
+            pending_rename_stem: None,
+            pinned: false,
+            revision: 0,
+            content_sha256: String::new(),
+            note_type: None,
+            properties: BTreeMap::new(),
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            diagnostics: Vec::new(),
+            anchors: Vec::new(),
+            dirty: false,
+            dirty_since: None,
+            save_in_flight_seq: None,
+            next_save_seq: 1,
+            last_saved_at: None,
+            save_error: None,
+            conflict: None,
+            editor: KbNoteEditorState::from_markdown(""),
+            graph: None,
+            data_view: Some(KbDataViewTabState {
+                view,
+                result: None,
+                loading: true,
+                filter_popover_open: false,
+                sort_popover_open: false,
+                filter_text: TextEdit::default(),
+                editing_cell: None,
+                select_popover: None,
+                board_move_menu: None,
+            }),
         }
     }
 
@@ -544,6 +851,7 @@ pub struct KbDataCache {
     pub bookmarks: Vec<KbBookmarkItem>,
     pub templates: Vec<KbTemplateSummary>,
     pub note_types: Vec<KbNoteType>,
+    pub views: Vec<KbDataView>,
     pub trash: Vec<KbTrashItem>,
     pub subscribed: bool,
 }
@@ -685,6 +993,7 @@ pub struct KbInspectorState {
     pub history: Vec<KbSnapshotSummary>,
     pub selected_snapshot_diff: Option<KbHistoryDiffResult>,
     pub history_loading: bool,
+    pub local_graph: KbGraphCanvasState,
 }
 
 /// Which internal KB pane splitter is currently being dragged.
@@ -709,6 +1018,7 @@ pub struct KbWorkspaceState {
     pub left_more_menu_open: bool,
     /// Quiet collapsible sections below the file tree (all collapsed by default).
     pub sidebar_bookmarks_open: bool,
+    pub sidebar_views_open: bool,
     pub sidebar_tags_open: bool,
     pub sidebar_trash_open: bool,
     pub tree_context_menu: Option<KbTreeContextMenu>,
@@ -739,6 +1049,13 @@ pub struct KbWorkspaceState {
     pub settings_tab: KbSettingsTab,
     pub manage_modal: Option<KbManageModal>,
     pub draft: KbManageDraft,
+    pub view_create_draft: KbViewCreateDraft,
+    pub type_editor_draft: KbTypeEditorDraft,
+    pub template_apply_draft: KbTemplateApplyDraft,
+
+    // Slice 6: Thread -> KB Distill modal & Batch KB Diff Approval state
+    pub distill: KbDistillModalState,
+    pub approval_ui: KbApprovalUiState,
 
     // `⌘O` Quick Switcher
     pub quick_switcher: KbQuickSwitcherState,
@@ -770,6 +1087,7 @@ impl Default for KbWorkspaceState {
             kb_switcher_open: false,
             left_more_menu_open: false,
             sidebar_bookmarks_open: false,
+            sidebar_views_open: false,
             sidebar_tags_open: false,
             sidebar_trash_open: false,
             tree_context_menu: None,
@@ -795,6 +1113,11 @@ impl Default for KbWorkspaceState {
             settings_tab: KbSettingsTab::General,
             manage_modal: None,
             draft: KbManageDraft::default(),
+            view_create_draft: KbViewCreateDraft::default(),
+            type_editor_draft: KbTypeEditorDraft::default(),
+            template_apply_draft: KbTemplateApplyDraft::default(),
+            distill: KbDistillModalState::default(),
+            approval_ui: KbApprovalUiState::default(),
             quick_switcher: KbQuickSwitcherState::default(),
             asset_cache: HashMap::new(),
             loading_assets: HashSet::new(),

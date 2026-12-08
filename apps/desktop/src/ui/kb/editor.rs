@@ -3070,17 +3070,18 @@ impl DesktopState {
             return false;
         };
 
-        let (composing, has_table_cell, is_cross) = self
+        let (is_note, composing, has_table_cell, is_cross) = self
             .kb
             .tab_by_id(&tab_id)
-            .map_or((false, false, false), |tb| {
+            .map_or((false, false, false, false), |tb| {
                 (
+                    tb.kind == crate::ui::kb::state::KbTabKind::Note,
                     tb.editor.active_edit.preedit().is_some(),
                     tb.editor.active_table_cell.is_some(),
                     tb.editor.is_cross_block_selection(),
                 )
             });
-        if composing {
+        if !is_note || composing {
             return false;
         }
         let primary = ev.mods.cmd || ev.mods.ctrl;

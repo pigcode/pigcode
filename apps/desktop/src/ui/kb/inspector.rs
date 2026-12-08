@@ -12,8 +12,9 @@ use rune::{Color, El, ScrollSpec, Tx, col, el, hairline, icon, row, text};
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::DesktopState;
 use crate::ui::icons;
-use crate::ui::kb::{ICON_BACKLINKS, ICON_OUTLINE, ICON_OUTLINKS};
-use crate::ui::kb::state::KbInspectorTab;
+use crate::ui::kb::graph_view::build_local_graph_inspector_view;
+use crate::ui::kb::state::{KbInspectorTab, KbTabKind};
+use crate::ui::kb::{ICON_BACKLINKS, ICON_GRAPH, ICON_OUTLINE, ICON_OUTLINKS};
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
@@ -36,6 +37,7 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
             KbInspectorTab::Outlinks => &ICON_OUTLINKS,
             KbInspectorTab::Outline => &ICON_OUTLINE,
             KbInspectorTab::History => &icons::CLOCK,
+            KbInspectorTab::Graph => &ICON_GRAPH,
         };
         let mut pill = instant_interactive(
             el().key(format!("kb-insp-tab-{tab:?}"))
@@ -54,7 +56,9 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
                 })
                 .on_press(move |s: &mut DesktopState| {
                     s.kb.inspector.tab = tab;
-                    if matches!(
+                    if tab == KbInspectorTab::Graph {
+                        s.kb_refresh_local_graph_for_focused();
+                    } else if matches!(
                         tab,
                         KbInspectorTab::Backlinks
                             | KbInspectorTab::Outlinks
@@ -95,10 +99,14 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
             .child(icon(&icons::CLOSE, 12.0).color(t.text_muted).a11y_hidden()),
     ));
 
-    let body = if state.kb.focused_tab().is_none() {
+    let body = if !state
+        .kb
+        .focused_tab()
+        .is_some_and(|tb| tb.kind == KbTabKind::Note)
+    {
         inspector_empty(
             "尚未打开笔记",
-            "从左侧目录树打开任意笔记后，将在此展示反向链接、正向出链、大纲与版本历史。",
+            "从左侧目录树打开任意笔记后，将在此展示反向链接、正向出链、大纲、版本历史与局部图谱。",
             t,
         )
     } else {
@@ -107,6 +115,7 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
             KbInspectorTab::Outlinks => build_outlinks_view(state, t),
             KbInspectorTab::Outline => build_outline_view(state, t),
             KbInspectorTab::History => build_history_view(state, t),
+            KbInspectorTab::Graph => build_local_graph_inspector_view(state, t),
         }
     };
 
@@ -567,9 +576,12 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .color(t.text_muted),
             );
 
-        let meta = text(format!("{} · {} B", snap.actor, snap.byte_size))
+        let actor_label = format_snapshot_actor(&snap.actor);
+        let meta = text(format!("{actor_label} · {} B", snap.byte_size))
             .font(t.ty_small)
-            .color(t.text_muted);
+            .color(t.text_muted)
+            .w_full()
+            .truncate();
 
         let mut actions = row()
             .gap(6.0)
@@ -693,6 +705,25 @@ pub fn build_unified_diff_block(diff_text: &str, t: &PigcodeTheme) -> El {
         });
     }
     box_col
+}
+
+fn format_snapshot_actor(raw: &str) -> String {
+    match raw {
+        "user_desktop" => "桌面端".into(),
+        "user_mobile" => "手机端".into(),
+        "external_fs" => "外部文件".into(),
+        other => {
+            if let Some(run_id) = other.strip_prefix("agent:run_") {
+                let short: String = run_id.chars().take(8).collect();
+                format!("Agent · {short}")
+            } else if let Some(rest) = other.strip_prefix("agent:") {
+                let short: String = rest.chars().take(12).collect();
+                format!("Agent · {short}")
+            } else {
+                other.to_owned()
+            }
+        }
+    }
 }
 
 fn inspector_empty(title: &'static str, desc: &'static str, t: &PigcodeTheme) -> El {

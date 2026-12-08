@@ -8972,6 +8972,7 @@ impl DesktopState {
         if self.composer.pending_images.is_empty()
             && self.composer.pending_skills.is_empty()
             && self.composer.pending_mcps.is_empty()
+            && self.composer.pending_kb_mentions.is_empty()
             && self.composer.edit.pills().next().is_none()
             && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
         {

@@ -103,6 +103,11 @@ final class FakeKbHostServer {
   final Map<KbId, Map<String, FakeKbNoteRecord>> notesByKb =
       <KbId, Map<String, FakeKbNoteRecord>>{};
   final Map<KbId, List<KbNoteType>> typesByKb = <KbId, List<KbNoteType>>{};
+  final Map<KbId, List<KbDataView>> viewsByKb = <KbId, List<KbDataView>>{};
+  final Map<KbId, List<KbTemplateSummary>> templatesByKb =
+      <KbId, List<KbTemplateSummary>>{};
+  final Map<KbId, Map<String, String>> templateBodiesByKb =
+      <KbId, Map<String, String>>{};
   final Map<KbId, List<KbBookmarkItem>> bookmarksByKb =
       <KbId, List<KbBookmarkItem>>{};
   final Map<KbId, List<KbTrashItem>> trashByKb = <KbId, List<KbTrashItem>>{};
@@ -150,8 +155,8 @@ final class FakeKbHostServer {
       ),
     ]);
 
-    typesByKb['kb_arch'] = const <KbNoteType>[
-      KbNoteType(
+    typesByKb['kb_arch'] = <KbNoteType>[
+      const KbNoteType(
         name: '架构决策 (ADR)',
         schemaVersion: 1,
         slug: 'adr',
@@ -285,6 +290,32 @@ tags:
     assetsByKb['kb_arch'] = <String, Uint8List>{
       'assets/arch-diagram.png': validTestPngBytes,
     };
+
+    viewsByKb['kb_arch'] = <KbDataView>[
+      const KbDataView(
+        slug: 'adr-board',
+        name: 'ADR 决策视图',
+        schemaVersion: 1,
+        layout: KbViewLayout.table,
+        source: KbViewSource(noteTypes: <String>['adr']),
+        columns: <String>['status', 'owner'],
+        groupBy: 'status',
+      ),
+    ];
+
+    templatesByKb['kb_arch'] = const <KbTemplateSummary>[
+      KbTemplateSummary(
+        slug: 'adr-template',
+        name: 'ADR 决策模板',
+        noteType: 'adr',
+        relPath: '.pigcode-kb/templates/adr-template.md',
+        variables: <String>['title', 'owner'],
+      ),
+    ];
+    templateBodiesByKb['kb_arch'] = <String, String>{
+      'adr-template':
+          '---\ntype: adr\nstatus: proposed\nowner: {{owner}}\n---\n## 背景\n\n{{title}} 的背景说明。\n',
+    };
   }
 
   /// Wires this fake host server onto [transport].
@@ -358,6 +389,320 @@ tags:
             kbId: p.kbId,
             types: typesByKb[p.kbId] ?? const <KbNoteType>[],
           ).toJson(),
+        );
+      case RpcMethods.kbTypeUpsert:
+        final p = KbTypeUpsertParams.fromJson(params);
+        final list = typesByKb.putIfAbsent(p.kbId, () => <KbNoteType>[]);
+        list.removeWhere((item) => item.slug == p.noteType.slug);
+        list.add(p.noteType);
+        t.respondSuccess(
+          req.id,
+          KbTypeUpsertResult(kbId: p.kbId, noteType: p.noteType).toJson(),
+        );
+      case RpcMethods.kbTypeDelete:
+        final p = KbTypeDeleteParams.fromJson(params);
+        final list = typesByKb[p.kbId];
+        final before = list?.length ?? 0;
+        list?.removeWhere((item) => item.slug == p.slug);
+        t.respondSuccess(
+          req.id,
+          KbTypeDeleteResult(
+            deleted: (list?.length ?? 0) < before,
+            slug: p.slug,
+          ).toJson(),
+        );
+      case RpcMethods.kbViewList:
+        final p = KbViewListParams.fromJson(params);
+        t.respondSuccess(
+          req.id,
+          KbViewListResult(
+            kbId: p.kbId,
+            views: viewsByKb[p.kbId] ?? const <KbDataView>[],
+          ).toJson(),
+        );
+      case RpcMethods.kbViewUpsert:
+        final p = KbViewUpsertParams.fromJson(params);
+        final list = viewsByKb.putIfAbsent(p.kbId, () => <KbDataView>[]);
+        list.removeWhere((item) => item.slug == p.view.slug);
+        list.add(p.view);
+        t.respondSuccess(
+          req.id,
+          KbViewUpsertResult(kbId: p.kbId, view: p.view).toJson(),
+        );
+      case RpcMethods.kbViewDelete:
+        final p = KbViewDeleteParams.fromJson(params);
+        final list = viewsByKb[p.kbId];
+        final before = list?.length ?? 0;
+        list?.removeWhere((item) => item.slug == p.slug);
+        t.respondSuccess(
+          req.id,
+          KbViewDeleteResult(
+            deleted: (list?.length ?? 0) < before,
+            slug: p.slug,
+          ).toJson(),
+        );
+      case RpcMethods.kbViewQuery:
+        final p = KbViewQueryParams.fromJson(params);
+        final viewDef = p.inlineView ??
+            viewsByKb[p.kbId]?.where((v) => v.slug == p.slug).firstOrNull;
+        final notes = notesByKb[p.kbId]?.values.toList() ?? <FakeKbNoteRecord>[];
+        final filtered = notes.where((n) {
+          if (viewDef == null) return true;
+          if (viewDef.source.noteTypes.isNotEmpty &&
+              !viewDef.source.noteTypes.contains(n.noteType)) {
+            return false;
+          }
+          final fp = viewDef.source.folderPrefix;
+          if (fp != null && fp.isNotEmpty && !n.relPath.startsWith('$fp/')) {
+            return false;
+          }
+          if (viewDef.source.tags.isNotEmpty &&
+              !viewDef.source.tags.any((tag) => n.tags.contains(tag))) {
+            return false;
+          }
+          return true;
+        }).toList();
+        final rows = filtered
+            .map(
+              (n) => KbViewRow(
+                note: n.toSummary(),
+                values: Map<String, Object?>.of(n.properties),
+                diagnostics: n.diagnostics,
+              ),
+            )
+            .toList(growable: false);
+        final groups = <KbViewGroup>[];
+        final groupBy = viewDef?.groupBy;
+        if (groupBy != null && groupBy.isNotEmpty) {
+          final byKey = <String?, List<KbViewRow>>{};
+          for (final row in rows) {
+            final map = row.values is Map<String, Object?>
+                ? row.values! as Map<String, Object?>
+                : const <String, Object?>{};
+            final raw = groupBy == r'$folder'
+                ? row.note.folder
+                : map[groupBy]?.toString();
+            final key = (raw == null || raw.isEmpty) ? null : raw;
+            byKey.putIfAbsent(key, () => <KbViewRow>[]).add(row);
+          }
+          for (final entry in byKey.entries) {
+            groups.add(
+              KbViewGroup(
+                key: entry.key,
+                label: entry.key ?? '未分类',
+                rows: entry.value,
+                totalCount: entry.value.length,
+              ),
+            );
+          }
+        }
+        t.respondSuccess(
+          req.id,
+          KbViewQueryResult(
+            columns: viewDef?.columns ?? const <String>[],
+            rows: rows,
+            groups: groups,
+            totalCount: rows.length,
+            view: viewDef,
+          ).toJson(),
+        );
+      case RpcMethods.kbGraphLocal:
+        final p = KbGraphLocalParams.fromJson(params);
+        final kbNotes = notesByKb[p.kbId] ?? const <String, FakeKbNoteRecord>{};
+        final graphNodes = <KbGraphNode>[
+          for (final n in kbNotes.values)
+            KbGraphNode(
+              id: n.noteKey,
+              label: kbFilenameStem(n.relPath),
+              relPath: n.relPath,
+              noteKey: n.noteKey,
+              noteType: n.noteType,
+              folder: kbParentFolder(n.relPath),
+              tags: n.tags,
+              degree: 1,
+              isGhost: false,
+            ),
+          if (p.includeGhosts ?? true)
+            const KbGraphNode(
+              id: 'ghost:未来路线图',
+              label: '未来路线图',
+              relPath: '未来路线图.md',
+              degree: 1,
+              isGhost: true,
+            ),
+        ];
+        final center = kbNotes[p.relPath]?.noteKey ??
+            (graphNodes.isNotEmpty ? graphNodes.first.id : null);
+        final graphEdges = <KbGraphEdge>[
+          if (graphNodes.length >= 2)
+            KbGraphEdge(
+              source: graphNodes[0].id,
+              target: graphNodes[1].id,
+              kind: KbLinkKind.wikilink,
+              weight: 1,
+            ),
+        ];
+        t.respondSuccess(
+          req.id,
+          KbGraphResult(
+            kbId: p.kbId,
+            centerNodeId: center,
+            nodes: graphNodes,
+            edges: graphEdges,
+          ).toJson(),
+        );
+      case RpcMethods.kbGraphGlobal:
+        final p = KbGraphGlobalParams.fromJson(params);
+        final kbNotes = notesByKb[p.kbId] ?? const <String, FakeKbNoteRecord>{};
+        final filtered = kbNotes.values.where((n) {
+          if (p.noteTypes.isNotEmpty && !p.noteTypes.contains(n.noteType)) {
+            return false;
+          }
+          if (p.tags.isNotEmpty && !p.tags.any((tag) => n.tags.contains(tag))) {
+            return false;
+          }
+          if (p.folderPrefix != null &&
+              p.folderPrefix!.isNotEmpty &&
+              !n.relPath.startsWith('${p.folderPrefix}/')) {
+            return false;
+          }
+          return true;
+        }).toList();
+        final graphNodes = <KbGraphNode>[
+          for (final n in filtered)
+            KbGraphNode(
+              id: n.noteKey,
+              label: kbFilenameStem(n.relPath),
+              relPath: n.relPath,
+              noteKey: n.noteKey,
+              noteType: n.noteType,
+              folder: kbParentFolder(n.relPath),
+              tags: n.tags,
+              degree: 2,
+              isGhost: false,
+            ),
+          if (p.includeGhosts ?? true)
+            const KbGraphNode(
+              id: 'ghost:待建文档',
+              label: '待建文档',
+              relPath: '待建文档.md',
+              degree: 1,
+              isGhost: true,
+            ),
+        ];
+        final graphEdges = <KbGraphEdge>[
+          if (graphNodes.length >= 2)
+            KbGraphEdge(
+              source: graphNodes[0].id,
+              target: graphNodes[1].id,
+              kind: KbLinkKind.wikilink,
+              weight: 1,
+            ),
+        ];
+        t.respondSuccess(
+          req.id,
+          KbGraphResult(
+            kbId: p.kbId,
+            nodes: graphNodes,
+            edges: graphEdges,
+          ).toJson(),
+        );
+      case RpcMethods.kbTemplateList:
+        final p = KbTemplateListParams.fromJson(params);
+        t.respondSuccess(
+          req.id,
+          KbTemplateListResult(
+            kbId: p.kbId,
+            templates: templatesByKb[p.kbId] ?? const <KbTemplateSummary>[],
+          ).toJson(),
+        );
+      case RpcMethods.kbTemplateApply:
+        final p = KbTemplateApplyParams.fromJson(params);
+        final rawBody = templateBodiesByKb[p.kbId]?[p.slug] ??
+            '# {{title}}\n\n模板正文内容。';
+        var rendered = rawBody.replaceAll(
+          '{{title}}',
+          p.title ?? kbFilenameStem(p.targetRelPath),
+        );
+        if (p.variables is Map) {
+          for (final entry in (p.variables! as Map).entries) {
+            rendered = rendered.replaceAll(
+              '{{${entry.key}}}',
+              entry.value.toString(),
+            );
+          }
+        }
+        KbNoteDetail? createdDetail;
+        if (p.createNote ?? true) {
+          final kbNotes = notesByKb.putIfAbsent(
+            p.kbId,
+            () => <String, FakeKbNoteRecord>{},
+          );
+          final rec = FakeKbNoteRecord(
+            kbId: p.kbId,
+            relPath: p.targetRelPath,
+            title: kbFilenameStem(p.targetRelPath),
+            rawContent: rendered,
+            revision: 1,
+          );
+          kbNotes[p.targetRelPath] = rec;
+          createdDetail = rec.toDetail();
+        }
+        t.respondSuccess(
+          req.id,
+          KbTemplateApplyResult(
+            relPath: p.targetRelPath,
+            renderedContent: rendered,
+            note: createdDetail,
+          ).toJson(),
+        );
+      case RpcMethods.kbDistillPreview:
+        final p = KbDistillPreviewParams.fromJson(params);
+        final title = p.title?.trim().isNotEmpty == true
+            ? p.title!.trim()
+            : '会话沉淀结论';
+        t.respondSuccess(
+          req.id,
+          KbDistillPreviewResult(
+            draft: KbDistillDraft(
+              kbId: p.kbId,
+              suggestedRelPath: 'inbox/$title.md',
+              title: title,
+              noteType: p.noteType,
+              tags: const <String>['distilled'],
+              properties: const <String, Object?>{},
+              body: '# $title\n\n## Key Findings\n\n来自会话 ${p.threadId} 的结构化沉淀。',
+              source: KbNoteSource(
+                hostId: hostId,
+                projectId: 'proj_1',
+                threadId: p.threadId,
+                runId: p.runId,
+              ),
+            ),
+          ).toJson(),
+        );
+      case RpcMethods.kbDistillCommit:
+        final p = KbDistillCommitParams.fromJson(params);
+        final kbNotes = notesByKb.putIfAbsent(
+          p.kbId,
+          () => <String, FakeKbNoteRecord>{},
+        );
+        final rec = FakeKbNoteRecord(
+          kbId: p.kbId,
+          relPath: p.relPath,
+          title: kbFilenameStem(p.relPath),
+          noteType: p.noteType,
+          tags: p.tags,
+          properties: <String, Object?>{
+            'source': p.source.toJson(),
+          },
+          rawContent: p.body,
+          revision: 1,
+        );
+        kbNotes[p.relPath] = rec;
+        t.respondSuccess(
+          req.id,
+          KbDistillCommitResult(note: rec.toDetail()).toJson(),
         );
       case RpcMethods.kbBookmarksList:
         final p = KbBookmarksListParams.fromJson(params);
@@ -798,6 +1143,32 @@ tags:
         );
       case RpcMethods.kbHistoryRestore:
         final p = KbHistoryRestoreParams.fromJson(params);
+        if (p.batchGroupId != null && p.batchGroupId!.isNotEmpty) {
+          final restored = <String>[];
+          final map = historyByKb[p.kbId];
+          if (map != null) {
+            for (final list in map.values) {
+              for (final s in list) {
+                if (s.summary.batchGroupId == p.batchGroupId) {
+                  final note = notesByKb[p.kbId]?[s.summary.relPath];
+                  if (note != null) {
+                    note.rawContent = s.content;
+                    note.revision += 1;
+                    restored.add(s.summary.relPath);
+                  }
+                }
+              }
+            }
+          }
+          t.respondSuccess(
+            req.id,
+            KbHistoryRestoreResult(
+              restoredCount: restored.length,
+              restoredPaths: restored,
+            ).toJson(),
+          );
+          return;
+        }
         final snap = _findSnapshot(p.kbId, p.snapshotId ?? '');
         if (snap == null) {
           t.respondFailure(

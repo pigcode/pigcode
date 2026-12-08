@@ -6,6 +6,7 @@ import 'package:pigcode_transport/pigcode_transport.dart';
 
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
+import 'kb_approval_diff.dart';
 
 /// Refined hairline tool approval card anchored cleanly above the composer.
 class InlineApprovalCard extends StatefulWidget {
@@ -14,11 +15,17 @@ class InlineApprovalCard extends StatefulWidget {
     required this.request,
     required this.isSubmitting,
     required this.onDecision,
+    this.onDecisionWithDetails,
   });
 
   final PendingRequestView request;
   final bool isSubmitting;
   final void Function(ApprovalDecision decision) onDecision;
+
+  /// Optional rich decision callback carrying structured `reason` metadata
+  /// (e.g. `excludedIndices` JSON for `kb_propose_batch` partial exclusion).
+  final void Function(ApprovalDecision decision, {String? reason})?
+  onDecisionWithDetails;
 
   @override
   State<InlineApprovalCard> createState() => _InlineApprovalCardState();
@@ -55,6 +62,25 @@ class _InlineApprovalCardState extends State<InlineApprovalCard> {
 
   @override
   Widget build(BuildContext context) {
+    final kbDiffPayload = KbApprovalDiffPayload.tryParse(
+      widget.request.approval,
+    );
+    if (kbDiffPayload != null) {
+      return KbBatchDiffApprovalCard(
+        request: widget.request,
+        payload: kbDiffPayload,
+        isSubmitting: widget.isSubmitting,
+        onDecision: (decision, {String? reason}) {
+          final rich = widget.onDecisionWithDetails;
+          if (rich != null) {
+            rich(decision, reason: reason);
+          } else {
+            widget.onDecision(decision);
+          }
+        },
+      );
+    }
+
     final c = PigcodeColors.of(context);
     final approval = widget.request.approval;
     final toolName = approval?.toolName ?? '未知工具';

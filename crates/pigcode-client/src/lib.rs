@@ -542,11 +542,74 @@ pub trait KbRpcExt: HostRpcCaller {
         self.call_kb_typed(shared::KB_GRAPH_LOCAL, params)
     }
 
+    fn kb_graph_global<'a>(
+        &'a self,
+        params: &'a kb::KbGraphGlobalParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbGraphResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_GRAPH_GLOBAL, params)
+    }
+
     fn kb_type_list<'a>(
         &'a self,
         params: &'a kb::KbTypeListParams,
     ) -> ClientRpcFuture<'a, Result<kb::KbTypeListResult, Self::Error>> {
         self.call_kb_typed(shared::KB_TYPE_LIST, params)
+    }
+
+    fn kb_type_upsert<'a>(
+        &'a self,
+        params: &'a kb::KbTypeUpsertParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTypeUpsertResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TYPE_UPSERT, params)
+    }
+
+    fn kb_type_delete<'a>(
+        &'a self,
+        params: &'a kb::KbTypeDeleteParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTypeDeleteResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TYPE_DELETE, params)
+    }
+
+    fn kb_view_list<'a>(
+        &'a self,
+        params: &'a kb::KbViewListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbViewListResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_VIEW_LIST, params)
+    }
+
+    fn kb_view_query<'a>(
+        &'a self,
+        params: &'a kb::KbViewQueryParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbViewQueryResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_VIEW_QUERY, params)
+    }
+
+    fn kb_view_upsert<'a>(
+        &'a self,
+        params: &'a kb::KbViewUpsertParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbViewUpsertResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_VIEW_UPSERT, params)
+    }
+
+    fn kb_view_delete<'a>(
+        &'a self,
+        params: &'a kb::KbViewDeleteParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbViewDeleteResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_VIEW_DELETE, params)
+    }
+
+    fn kb_distill_preview<'a>(
+        &'a self,
+        params: &'a kb::KbDistillPreviewParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbDistillPreviewResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_DISTILL_PREVIEW, params)
+    }
+
+    fn kb_distill_commit<'a>(
+        &'a self,
+        params: &'a kb::KbDistillCommitParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbDistillCommitResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_DISTILL_COMMIT, params)
     }
 
     fn kb_template_list<'a>(

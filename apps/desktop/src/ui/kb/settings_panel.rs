@@ -15,6 +15,9 @@ use rune_kit::{Switch, TextInput};
 use crate::host_bridge::KbFolderPickPurpose;
 use crate::state::DesktopState;
 use crate::ui::icons;
+use crate::ui::kb::data_view::{
+    build_apply_template_modal_body, build_create_view_modal_body, build_manage_types_modal_body,
+};
 use crate::ui::kb::state::{KbManageModal, KbSettingsTab};
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, pill_primary_btn, pill_secondary_btn,
@@ -577,6 +580,20 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
                 })
                 .build(&t.kit),
             t,
+        ))
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(kb_clean_row(
+            "笔记类型",
+            Some("管理结构化 YAML 字段与默认目录"),
+            pill_secondary_btn(
+                "kb-settings-manage-types-btn",
+                "管理",
+                None,
+                false,
+                t,
+                |s| s.kb_open_manage_types_modal(),
+            ),
+            t,
         ));
 
     list
@@ -693,6 +710,10 @@ pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         })
         .a11y_hidden();
 
+    let card_w = match &modal {
+        KbManageModal::ManageTypes => 560.0,
+        _ => 500.0,
+    };
     let card_body = match modal {
         KbManageModal::CreateKb => build_create_kb_modal_body(state, t),
         KbManageModal::RegisterFolder => build_register_kb_modal_body(state, t),
@@ -702,14 +723,17 @@ pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         KbManageModal::NewFolder { parent_prefix } => {
             build_new_folder_modal_body(state, &parent_prefix, t)
         }
+        KbManageModal::CreateView => build_create_view_modal_body(state, t),
+        KbManageModal::ManageTypes => build_manage_types_modal_body(state, t),
+        KbManageModal::ApplyTemplate => build_apply_template_modal_body(state, t),
     };
 
     let card = col()
         .key("kb-manage-modal-card")
         .role("dialog")
         .label("知识库操作对话框")
-        .w(500.0)
-        .max_w(500.0)
+        .w(card_w)
+        .max_w(card_w)
         .shrink()
         .padding(22.0)
         .gap(16.0)

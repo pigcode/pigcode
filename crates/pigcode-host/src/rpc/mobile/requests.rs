@@ -105,6 +105,11 @@ pub(crate) async fn handle_respond_approval(
     id: String,
     params: Option<Value>,
 ) -> RpcMessage {
+    let updated_input = params
+        .as_ref()
+        .and_then(|v| v.get("updatedInput").or_else(|| v.get("updated_input")))
+        .filter(|v| !v.is_null())
+        .cloned();
     let parsed: RunRespondApprovalParams = match parse_required_params(&id, params) {
         Ok(p) => p,
         Err(err_msg) => return err_msg,
@@ -155,7 +160,12 @@ pub(crate) async fn handle_respond_approval(
         .inner()
         .scheduler
         .approvals()
-        .respond_approval(&parsed.request_id, parsed.decision, parsed.reason)
+        .respond_approval_with_input(
+            &parsed.request_id,
+            parsed.decision,
+            parsed.reason,
+            updated_input,
+        )
         .await
     {
         Ok(state) => rpc_ok(id, &RunRespondApprovalResult { state }),

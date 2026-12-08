@@ -10,8 +10,12 @@
 //!   Diff & 1-click single/batch rollback, Local Graph card
 //! - Global overlays: `⌘O` Quick Switcher & KB management dialogs.
 
+pub mod approval_card;
 pub mod center_pane;
+pub mod data_view;
+pub mod distill_modal;
 pub mod editor;
+pub mod graph_view;
 pub mod inspector;
 pub mod left_pane;
 pub mod quick_switcher;
@@ -96,6 +100,20 @@ pub static ICON_OUTLINE: Icon = Icon {
     name: "pigcode-kb-outline",
     view: 24.0,
     body: r#"<path d="M4.5 6.5H19.5M8 12H19.5M11.5 17.5H19.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/><circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="8" cy="17.5" r="1" fill="currentColor"/>"#,
+};
+
+/// Relationship graph icon (3 connected nodes, monochrome thin stroke)
+pub static ICON_GRAPH: Icon = Icon {
+    name: "pigcode-kb-graph",
+    view: 24.0,
+    body: r#"<path d="M8.2 10.6L14.8 7.4M8.3 13.4L14.7 16.6M17 9.2V14.8" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/><circle cx="6.2" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="1.65"/><circle cx="17" cy="6.5" r="2.2" fill="none" stroke="currentColor" stroke-width="1.65"/><circle cx="17" cy="17.5" r="2.2" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
+};
+
+/// Declarative Data View table/grid icon
+pub static ICON_TABLE: Icon = Icon {
+    name: "pigcode-kb-table",
+    view: 24.0,
+    body: r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 9.5H20.5M9.5 9.5V19.5" fill="none" stroke="currentColor" stroke-width="1.55"/>"#,
 };
 
 // ---------------------------------------------------------------------------

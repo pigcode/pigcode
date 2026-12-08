@@ -12,6 +12,8 @@ import '../../core/image_attachment_picker.dart';
 import '../../state/providers.dart';
 import '../approval/approval_card.dart';
 import '../approval/question_card.dart';
+import '../kb/kb_distill_sheet.dart';
+import '../kb/kb_mention_picker.dart';
 import '../terminal/terminal_page.dart';
 import 'attachment_widgets.dart';
 import 'composer_images.dart';
@@ -57,6 +59,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
   late final FocusNode _composerFocusNode;
   late final ScrollController _scrollController;
   late final ThreadNotifier _threadNotifier;
+  final List<KbMentionRef> _stagedMentions = <KbMentionRef>[];
   bool _composerFocused = false;
   ThreadSummary? _summaryBeforeRestore;
 
@@ -83,8 +86,59 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
             verifyThreadState: widget.verifyThreadState,
           ),
         );
+        if (ref.read(kbFeatureEnabledProvider)) {
+          _absorbStagedKbMentions();
+        }
       }
     });
+  }
+
+  void _absorbStagedKbMentions() {
+    final incoming = ref.read(kbProvider.notifier).consumeStagedThreadMentions();
+    if (incoming.isEmpty || !mounted) {
+      return;
+    }
+    setState(() {
+      for (final item in incoming) {
+        if (!_stagedMentions.any((m) => m.uniqueKey == item.uniqueKey)) {
+          _stagedMentions.add(item);
+        }
+      }
+    });
+  }
+
+  Future<void> _pickKbMention() async {
+    final picked = await showKbMentionPickerSheet(context, ref);
+    if (picked == null || !mounted) {
+      return;
+    }
+    setState(() {
+      if (!_stagedMentions.any((m) => m.uniqueKey == picked.uniqueKey)) {
+        _stagedMentions.add(picked);
+      }
+    });
+  }
+
+  Future<void> _distillTurn(TimelineTurn turn, ThreadSummary? summary) async {
+    final committed = await showKbDistillSheet(
+      context,
+      threadId: widget.threadId,
+      runId: turn.runId,
+      defaultTitle: summary?.title,
+    );
+    if (committed != null && mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              '已沉淀到知识库「${kbFilenameStem(committed.summary.relPath)}」',
+            ),
+            behavior: SnackBarBehavior.floating,
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    }
   }
 
   @override
@@ -96,7 +150,8 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
   }
 
   Future<void> _send() async {
-    final text = _composerController.text.trim();
+    final rawText = _composerController.text.trim();
+    final text = composePromptWithKbMentions(rawText, _stagedMentions);
     final uploadedIds = readyImageIds;
     if (uploadedIds == null || (text.isEmpty && uploadedIds.isEmpty)) return;
     final session = ref.read(connectionProvider).rpcSessionId;
@@ -111,6 +166,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
       _composerController.clear();
       stagedImages.clear();
       imageError = null;
+      _stagedMentions.clear();
       setState(() {});
     }
   }
@@ -119,6 +175,18 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
     final scheme = Theme.of(context).colorScheme;
+    final kbEnabled = ref.watch(kbFeatureEnabledProvider);
+    if (kbEnabled) {
+      ref.listen<KbState>(kbProvider, (prev, next) {
+        if (next.stagedThreadMentions.isNotEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _absorbStagedKbMentions();
+            }
+          });
+        }
+      });
+    }
     final threadState = ref.watch(threadProvider);
     final sidebarState = ref.watch(sidebarProvider);
     final connection = ref.watch(connectionProvider);
@@ -417,6 +485,9 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
                           approvalState: approvalState,
                           pendingRequests: pendingRequests,
                           canCompose: canCompose && !isArchived,
+                          summary: summary,
+                          kbEnabled: kbEnabled,
+                          isConnected: connection.isReady,
                         ),
                 ),
                 if (isArchived || canCompose)
@@ -438,6 +509,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
                               inputLimits: footerLimits,
                               threadState: threadState,
                               isConnected: connection.isReady,
+                              kbEnabled: kbEnabled,
                             ),
                     ),
                   ),
@@ -545,6 +617,9 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
     required ApprovalState approvalState,
     required List<PendingRequestView> pendingRequests,
     required bool canCompose,
+    required ThreadSummary? summary,
+    required bool kbEnabled,
+    required bool isConnected,
   }) {
     if (threadState.isLoadingInitial && threadState.events.isEmpty) {
       return Center(
@@ -563,6 +638,9 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
       threadState: threadState,
       pendingRequests: pendingRequests,
       canCompose: canCompose,
+      summary: summary,
+      kbEnabled: kbEnabled,
+      isConnected: isConnected,
     );
     return LayoutBuilder(
       builder: (context, space) {
@@ -615,6 +693,9 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
     required ThreadViewState threadState,
     required bool canCompose,
     required List<PendingRequestView> pendingRequests,
+    required ThreadSummary? summary,
+    required bool kbEnabled,
+    required bool isConnected,
   }) {
     final c = PigcodeColors.of(context);
     final turns = buildTimelineTurns(
@@ -700,6 +781,9 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
                   _threadNotifier.loadAttachment(id, forceRetry: forceRetry),
                 );
               },
+              onDistillTurn: (kbEnabled && isConnected)
+                  ? (turn) => unawaited(_distillTurn(turn, summary))
+                  : null,
             ),
           ],
         ],
@@ -747,6 +831,17 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
                             ),
                       );
                     },
+                    onDecisionWithDetails: (decision, {String? reason}) {
+                      unawaited(
+                        ref
+                            .read(approvalProvider.notifier)
+                            .respondApproval(
+                              requestId: pendingRequests[i].id,
+                              decision: decision,
+                              reason: reason,
+                            ),
+                      );
+                    },
                   )
                 else if (pendingRequests[i].kind == PendingRequestKind.question)
                   InlineQuestionCard(
@@ -779,9 +874,12 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
     required BoxConstraints inputLimits,
     required ThreadViewState threadState,
     required bool isConnected,
+    required bool kbEnabled,
   }) {
     final c = PigcodeColors.of(context);
-    final hasText = _composerController.text.trim().isNotEmpty;
+    final hasText =
+        _composerController.text.trim().isNotEmpty ||
+        _stagedMentions.isNotEmpty;
     final imageIds = readyImageIds;
     final hasReadyAttachments = imageIds?.isNotEmpty == true;
     final canAttach =
@@ -807,6 +905,17 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
               message: imageError!,
               isError: true,
               onClose: () => setState(() => imageError = null),
+            ),
+          if (_stagedMentions.isNotEmpty)
+            StagedKbMentionsStrip(
+              mentions: _stagedMentions,
+              onRemove: (item) {
+                setState(() {
+                  _stagedMentions.removeWhere(
+                    (m) => m.uniqueKey == item.uniqueKey,
+                  );
+                });
+              },
             ),
           if (stagedImages.isNotEmpty)
             StagedAttachmentStrip(
@@ -847,6 +956,24 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
                       onTap: () => unawaited(pickImages()),
                     ),
                   ),
+                  if (kbEnabled) ...<Widget>[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: _ComposerCircleButton(
+                        key: const ValueKey<String>('thread-kb-mention-button'),
+                        tooltip: '引用知识库 (@)',
+                        backgroundColor: Colors.transparent,
+                        foregroundColor: isConnected && !threadState.isSending
+                            ? c.textSecondary
+                            : c.textMuted,
+                        enabled: isConnected && !threadState.isSending,
+                        loading: false,
+                        icon: Icons.alternate_email_rounded,
+                        iconSize: 19,
+                        onTap: () => unawaited(_pickKbMention()),
+                      ),
+                    ),
+                  ],
                   const SizedBox(width: 4),
                   Expanded(
                     child: TextField(

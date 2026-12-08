@@ -2088,6 +2088,8 @@ fn append_projected_turn(
     {
         has_body = true;
         turn_col = turn_col.child(render_turn_actions(
+            scope,
+            turn.run_id.clone(),
             format!("turn-answer-{}", turn.key),
             &answer.text,
             !turn.checkpoints.is_empty(),
@@ -2290,6 +2292,8 @@ fn render_active_turn_status(
 }
 
 fn render_turn_actions(
+    scope: &str,
+    run_id: Option<pigcode_protocol::RunId>,
     md_key: String,
     body: &str,
     show_checkpoint_jump: bool,
@@ -2360,6 +2364,37 @@ fn render_turn_actions(
             cp_btn = cp_btn.help_open(true);
         }
         actions = actions.child(cp_btn);
+    }
+
+    if state.kb_feature_enabled() {
+        let distill_btn_key = format!("{md_key}-distill-btn");
+        let tid_distill = pigcode_protocol::ThreadId(scope.to_owned());
+        let body_distill = body.to_owned();
+        let distill_btn = el()
+            .key(distill_btn_key)
+            .role("button")
+            .label("沉淀到知识库")
+            .help("沉淀到知识库")
+            .help_above()
+            .size(24.0, 24.0)
+            .center()
+            .radius(6.0)
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(move |s: &mut DesktopState| {
+                s.kb_open_distill_modal(
+                    tid_distill.clone(),
+                    run_id.clone(),
+                    body_distill.clone(),
+                );
+            })
+            .child(
+                icon(&crate::ui::kb::ICON_BOOK_OPEN, 12.5)
+                    .color(t.cv_subtle)
+                    .a11y_hidden(),
+            );
+        actions = actions.child(distill_btn);
     }
 
     actions

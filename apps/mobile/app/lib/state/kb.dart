@@ -88,7 +88,23 @@ abstract interface class KbRpcClient {
 
   Future<KbLinksOutlinksResult> outlinks(KbLinksOutlinksParams params);
 
+  Future<KbGraphResult> localGraph(KbGraphLocalParams params);
+
+  Future<KbGraphResult> globalGraph(KbGraphGlobalParams params);
+
   Future<KbTypeListResult> listTypes(KbTypeListParams params);
+
+  Future<KbTypeUpsertResult> upsertType(KbTypeUpsertParams params);
+
+  Future<KbTypeDeleteResult> deleteType(KbTypeDeleteParams params);
+
+  Future<KbViewListResult> listViews(KbViewListParams params);
+
+  Future<KbViewQueryResult> queryView(KbViewQueryParams params);
+
+  Future<KbViewUpsertResult> upsertView(KbViewUpsertParams params);
+
+  Future<KbViewDeleteResult> deleteView(KbViewDeleteParams params);
 
   Future<KbTemplateListResult> listTemplates(KbTemplateListParams params);
 
@@ -105,6 +121,10 @@ abstract interface class KbRpcClient {
   );
 
   Future<KbAssetReadChunkResult> readAssetChunk(KbAssetReadChunkParams params);
+
+  Future<KbDistillPreviewResult> distillPreview(KbDistillPreviewParams params);
+
+  Future<KbDistillCommitResult> distillCommit(KbDistillCommitParams params);
 }
 
 /// Production [KbRpcClient] wired to the live [PigcodeRpcClient] channel over
@@ -328,10 +348,66 @@ final class PigcodeKbRpcClient implements KbRpcClient {
       );
 
   @override
+  Future<KbGraphResult> localGraph(KbGraphLocalParams params) => _invoke(
+    RpcMethods.kbGraphLocal,
+    params: params.toJson(),
+    fromJson: KbGraphResult.fromJson,
+  );
+
+  @override
+  Future<KbGraphResult> globalGraph(KbGraphGlobalParams params) => _invoke(
+    RpcMethods.kbGraphGlobal,
+    params: params.toJson(),
+    fromJson: KbGraphResult.fromJson,
+  );
+
+  @override
   Future<KbTypeListResult> listTypes(KbTypeListParams params) => _invoke(
     RpcMethods.kbTypeList,
     params: params.toJson(),
     fromJson: KbTypeListResult.fromJson,
+  );
+
+  @override
+  Future<KbTypeUpsertResult> upsertType(KbTypeUpsertParams params) => _invoke(
+    RpcMethods.kbTypeUpsert,
+    params: params.toJson(),
+    fromJson: KbTypeUpsertResult.fromJson,
+  );
+
+  @override
+  Future<KbTypeDeleteResult> deleteType(KbTypeDeleteParams params) => _invoke(
+    RpcMethods.kbTypeDelete,
+    params: params.toJson(),
+    fromJson: KbTypeDeleteResult.fromJson,
+  );
+
+  @override
+  Future<KbViewListResult> listViews(KbViewListParams params) => _invoke(
+    RpcMethods.kbViewList,
+    params: params.toJson(),
+    fromJson: KbViewListResult.fromJson,
+  );
+
+  @override
+  Future<KbViewQueryResult> queryView(KbViewQueryParams params) => _invoke(
+    RpcMethods.kbViewQuery,
+    params: params.toJson(),
+    fromJson: KbViewQueryResult.fromJson,
+  );
+
+  @override
+  Future<KbViewUpsertResult> upsertView(KbViewUpsertParams params) => _invoke(
+    RpcMethods.kbViewUpsert,
+    params: params.toJson(),
+    fromJson: KbViewUpsertResult.fromJson,
+  );
+
+  @override
+  Future<KbViewDeleteResult> deleteView(KbViewDeleteParams params) => _invoke(
+    RpcMethods.kbViewDelete,
+    params: params.toJson(),
+    fromJson: KbViewDeleteResult.fromJson,
   );
 
   @override
@@ -390,6 +466,23 @@ final class PigcodeKbRpcClient implements KbRpcClient {
     params: params.toJson(),
     fromJson: KbAssetReadChunkResult.fromJson,
   );
+
+  @override
+  Future<KbDistillPreviewResult> distillPreview(
+    KbDistillPreviewParams params,
+  ) => _invoke(
+    RpcMethods.kbDistillPreview,
+    params: params.toJson(),
+    fromJson: KbDistillPreviewResult.fromJson,
+  );
+
+  @override
+  Future<KbDistillCommitResult> distillCommit(KbDistillCommitParams params) =>
+      _invoke(
+        RpcMethods.kbDistillCommit,
+        params: params.toJson(),
+        fromJson: KbDistillCommitResult.fromJson,
+      );
 }
 
 /// Strips `rootPath` defensively so Mobile UI and caches can never see or leak
@@ -472,6 +565,138 @@ enum KbSaveStatus { saved, dirty, saving, offlineQueued, conflict, error }
 
 /// Active browser sub-section inside the Mobile KB Workspace.
 enum KbBrowserSection { tree, search, bookmarks, tags, trash }
+
+/// Category of a structured `@` Knowledge Base mention chip attached to a
+/// Thread composer prompt (`@kb:`, `@note:`, `@folder:`, `@tag:`, `@type:`).
+enum KbMentionKind { kb, note, folder, tag, type }
+
+/// Structured Knowledge Base reference chip attached to a Thread prompt or
+/// staged via「发送到会话」from the Mobile KB Editor.
+final class KbMentionRef {
+  const KbMentionRef({
+    required this.kind,
+    required this.kbId,
+    required this.value,
+    required this.label,
+  });
+
+  factory KbMentionRef.kb({required KbId kbId, required String name}) =>
+      KbMentionRef(kind: KbMentionKind.kb, kbId: kbId, value: kbId, label: name);
+
+  factory KbMentionRef.note({
+    required KbId kbId,
+    required String relPath,
+    String? label,
+  }) => KbMentionRef(
+    kind: KbMentionKind.note,
+    kbId: kbId,
+    value: relPath,
+    label: label ?? kbFilenameStem(relPath),
+  );
+
+  factory KbMentionRef.folder({
+    required KbId kbId,
+    required String folderPath,
+  }) => KbMentionRef(
+    kind: KbMentionKind.folder,
+    kbId: kbId,
+    value: folderPath,
+    label: folderPath,
+  );
+
+  factory KbMentionRef.tag({required KbId kbId, required String tag}) {
+    final clean = tag.startsWith('#') ? tag.substring(1) : tag;
+    return KbMentionRef(
+      kind: KbMentionKind.tag,
+      kbId: kbId,
+      value: clean,
+      label: '#$clean',
+    );
+  }
+
+  factory KbMentionRef.type({
+    required KbId kbId,
+    required String slug,
+    String? name,
+  }) => KbMentionRef(
+    kind: KbMentionKind.type,
+    kbId: kbId,
+    value: slug,
+    label: name ?? slug,
+  );
+
+  final KbMentionKind kind;
+  final KbId kbId;
+  final String value;
+  final String label;
+
+  /// Canonical structured prefix token embedded in outgoing prompts so the
+  /// host prompt assembler (`parse_kb_prompt_mentions`) can resolve the
+  /// referenced KB entity precisely, quoting values containing whitespace or
+  /// trailing punctuation.
+  String get token {
+    final prefix = switch (kind) {
+      KbMentionKind.kb => 'kb',
+      KbMentionKind.note => 'note',
+      KbMentionKind.folder => 'folder',
+      KbMentionKind.tag => 'tag',
+      KbMentionKind.type => 'type',
+    };
+    final needsQuotes = RegExp(r'''[\s,;)\]}!?。，；、）】'"]''').hasMatch(value);
+    if (!needsQuotes) {
+      return '@$prefix:$value';
+    }
+    if (!value.contains('"')) {
+      return '@$prefix:"$value"';
+    }
+    if (!value.contains("'")) {
+      return "@$prefix:'$value'";
+    }
+    final sanitized = value.replaceAll('"', '');
+    return '@$prefix:"$sanitized"';
+  }
+
+  String get chipLabel {
+    final prefix = switch (kind) {
+      KbMentionKind.kb => '@kb:',
+      KbMentionKind.note => '@note:',
+      KbMentionKind.folder => '@folder:',
+      KbMentionKind.tag => '@tag:',
+      KbMentionKind.type => '@type:',
+    };
+    return '$prefix$label';
+  }
+
+  String get uniqueKey => '$kbId::$token';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is KbMentionRef &&
+          kind == other.kind &&
+          kbId == other.kbId &&
+          value == other.value;
+
+  @override
+  int get hashCode => Object.hash(kind, kbId, value);
+}
+
+/// Formats staged [mentions] together with the user's [prompt] so structured
+/// `@kb:` / `@note:` / `@folder:` / `@tag:` / `@type:` hints reach the host.
+String composePromptWithKbMentions(
+  String prompt,
+  List<KbMentionRef> mentions,
+) {
+  final trimmed = prompt.trim();
+  if (mentions.isEmpty) {
+    return trimmed;
+  }
+  final tokens = mentions.map((m) => m.token).join(' ');
+  if (trimmed.isEmpty) {
+    return tokens;
+  }
+  return '$tokens\n$trimmed';
+}
 
 /// Result returned when fetching an asset via chunked RPC or SHA-256 LRU cache.
 final class KbLoadedAsset {
@@ -729,6 +954,8 @@ final class KbState {
     this.treeNodes = const <KbTreeNode>[],
     this.totalNotes = 0,
     this.noteTypes = const <KbNoteType>[],
+    this.dataViews = const <KbDataView>[],
+    this.templates = const <KbTemplateSummary>[],
     this.bookmarks = const <KbBookmarkItem>[],
     this.trashItems = const <KbTrashItem>[],
     this.isLoadingTrash = false,
@@ -744,6 +971,12 @@ final class KbState {
     this.backlinks = const <KbBacklinkItem>[],
     this.outlinks = const <KbOutlinkItem>[],
     this.isLoadingLinks = false,
+    this.localGraph,
+    this.localGraphDepth = 1,
+    this.isLoadingLocalGraph = false,
+    this.globalGraph,
+    this.isLoadingGlobalGraph = false,
+    this.stagedThreadMentions = const <KbMentionRef>[],
     this.historySnapshots = const <KbSnapshotSummary>[],
     this.isLoadingHistory = false,
     this.activeHistoryDiff,
@@ -765,6 +998,8 @@ final class KbState {
   final List<KbTreeNode> treeNodes;
   final int totalNotes;
   final List<KbNoteType> noteTypes;
+  final List<KbDataView> dataViews;
+  final List<KbTemplateSummary> templates;
   final List<KbBookmarkItem> bookmarks;
   final List<KbTrashItem> trashItems;
   final bool isLoadingTrash;
@@ -780,6 +1015,12 @@ final class KbState {
   final List<KbBacklinkItem> backlinks;
   final List<KbOutlinkItem> outlinks;
   final bool isLoadingLinks;
+  final KbGraphResult? localGraph;
+  final int localGraphDepth;
+  final bool isLoadingLocalGraph;
+  final KbGraphResult? globalGraph;
+  final bool isLoadingGlobalGraph;
+  final List<KbMentionRef> stagedThreadMentions;
   final List<KbSnapshotSummary> historySnapshots;
   final bool isLoadingHistory;
   final KbHistoryDiffResult? activeHistoryDiff;
@@ -894,6 +1135,8 @@ final class KbState {
     List<KbTreeNode>? treeNodes,
     int? totalNotes,
     List<KbNoteType>? noteTypes,
+    List<KbDataView>? dataViews,
+    List<KbTemplateSummary>? templates,
     List<KbBookmarkItem>? bookmarks,
     List<KbTrashItem>? trashItems,
     bool? isLoadingTrash,
@@ -913,6 +1156,14 @@ final class KbState {
     List<KbBacklinkItem>? backlinks,
     List<KbOutlinkItem>? outlinks,
     bool? isLoadingLinks,
+    KbGraphResult? localGraph,
+    bool clearLocalGraph = false,
+    int? localGraphDepth,
+    bool? isLoadingLocalGraph,
+    KbGraphResult? globalGraph,
+    bool clearGlobalGraph = false,
+    bool? isLoadingGlobalGraph,
+    List<KbMentionRef>? stagedThreadMentions,
     List<KbSnapshotSummary>? historySnapshots,
     bool? isLoadingHistory,
     KbHistoryDiffResult? activeHistoryDiff,
@@ -937,6 +1188,8 @@ final class KbState {
       treeNodes: treeNodes ?? this.treeNodes,
       totalNotes: totalNotes ?? this.totalNotes,
       noteTypes: noteTypes ?? this.noteTypes,
+      dataViews: dataViews ?? this.dataViews,
+      templates: templates ?? this.templates,
       bookmarks: bookmarks ?? this.bookmarks,
       trashItems: trashItems ?? this.trashItems,
       isLoadingTrash: isLoadingTrash ?? this.isLoadingTrash,
@@ -960,6 +1213,12 @@ final class KbState {
       backlinks: backlinks ?? this.backlinks,
       outlinks: outlinks ?? this.outlinks,
       isLoadingLinks: isLoadingLinks ?? this.isLoadingLinks,
+      localGraph: clearLocalGraph ? null : (localGraph ?? this.localGraph),
+      localGraphDepth: localGraphDepth ?? this.localGraphDepth,
+      isLoadingLocalGraph: isLoadingLocalGraph ?? this.isLoadingLocalGraph,
+      globalGraph: clearGlobalGraph ? null : (globalGraph ?? this.globalGraph),
+      isLoadingGlobalGraph: isLoadingGlobalGraph ?? this.isLoadingGlobalGraph,
+      stagedThreadMentions: stagedThreadMentions ?? this.stagedThreadMentions,
       historySnapshots: historySnapshots ?? this.historySnapshots,
       isLoadingHistory: isLoadingHistory ?? this.isLoadingHistory,
       activeHistoryDiff: clearActiveHistoryDiff
@@ -1348,6 +1607,8 @@ final class KbNotifier extends Notifier<KbState> {
     await Future.wait<void>(<Future<void>>[
       refreshTree(kbId: kbId),
       _loadTypesBestEffort(kbId),
+      loadViews(kbId: kbId),
+      loadTemplates(kbId: kbId),
       loadBookmarks(kbId: kbId),
       loadTrash(kbId: kbId),
       _refreshTagsBestEffort(kbId),
@@ -2976,6 +3237,39 @@ final class KbNotifier extends Notifier<KbState> {
     }
   }
 
+  /// Restores an entire atomic Agent batch snapshot group via `batchGroupId`.
+  Future<bool> restoreHistoryBatch(String batchGroupId) async {
+    final kbId = state.activeTab?.kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (kbId == null || client == null) {
+      return false;
+    }
+    try {
+      final res = await client.restoreHistory(
+        KbHistoryRestoreParams(kbId: kbId, batchGroupId: batchGroupId),
+      );
+      await refreshTree(kbId: kbId);
+      final activeTab = state.activeTab;
+      if (activeTab != null && activeTab.kbId == kbId) {
+        await reloadTabFromRemote(activeTab.key);
+        await loadInspectorForActiveTab();
+      }
+      if (!_disposed) {
+        state = state.copyWith(
+          clearActiveHistoryDiff: true,
+          statusMessage: '已整组回滚批次快照（共恢复 ${res.restoredCount} 篇笔记）',
+        );
+      }
+      return res.restoredCount > 0;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return false;
+    }
+  }
+
   /// Reorders a heading section in the active tab via the interactive Outline.
   void reorderActiveOutlineHeading(int fromIndex, int toIndex) {
     final tab = state.activeTab;
@@ -2998,6 +3292,552 @@ final class KbNotifier extends Notifier<KbState> {
         activate: false,
       );
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Slice 5: Force-Directed Graph, Declarative Data Views, Note Types, Templates
+  // ---------------------------------------------------------------------------
+
+  /// Loads 1–2 hop local neighborhood graph for the active note via `kb.graph.local`.
+  Future<KbGraphResult?> loadLocalGraph({
+    int? depth,
+    bool includeGhosts = true,
+    int maxNodes = 200,
+  }) async {
+    final tab = state.activeTab;
+    final client = _activeClient;
+    final effectiveDepth = (depth ?? state.localGraphDepth).clamp(1, 2);
+    if (tab == null || client == null) {
+      if (!_disposed) {
+        state = state.copyWith(
+          localGraphDepth: effectiveDepth,
+          isLoadingLocalGraph: false,
+        );
+      }
+      return null;
+    }
+    if (!_disposed) {
+      state = state.copyWith(
+        localGraphDepth: effectiveDepth,
+        isLoadingLocalGraph: true,
+      );
+    }
+    try {
+      final res = await client.localGraph(
+        KbGraphLocalParams(
+          kbId: tab.kbId,
+          relPath: tab.relPath,
+          depth: effectiveDepth,
+          includeGhosts: includeGhosts,
+          maxNodes: maxNodes,
+        ),
+      );
+      if (!_disposed && state.activeTab?.key == tab.key) {
+        state = state.copyWith(
+          localGraph: res,
+          localGraphDepth: effectiveDepth,
+          isLoadingLocalGraph: false,
+        );
+      }
+      return res;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(
+          isLoadingLocalGraph: false,
+          errorMessage: describeError(err),
+        );
+      }
+      return null;
+    }
+  }
+
+  /// Loads the global Knowledge Base graph via `kb.graph.global` with optional
+  /// filters (note types, tags, folder prefix, ghost nodes).
+  Future<KbGraphResult?> loadGlobalGraph({
+    KbId? kbId,
+    bool includeGhosts = true,
+    String? folderPrefix,
+    List<String> tags = const <String>[],
+    List<String> noteTypes = const <String>[],
+    int maxNodes = 800,
+  }) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return null;
+    }
+    if (!_disposed && state.activeKbId == targetKbId) {
+      state = state.copyWith(isLoadingGlobalGraph: true);
+    }
+    try {
+      final res = await client.globalGraph(
+        KbGraphGlobalParams(
+          kbId: targetKbId,
+          includeGhosts: includeGhosts,
+          folderPrefix: folderPrefix != null && folderPrefix.trim().isNotEmpty
+              ? folderPrefix.trim()
+              : null,
+          tags: tags,
+          noteTypes: noteTypes,
+          maxNodes: maxNodes,
+        ),
+      );
+      if (!_disposed && state.activeKbId == targetKbId) {
+        state = state.copyWith(
+          globalGraph: res,
+          isLoadingGlobalGraph: false,
+        );
+      }
+      return res;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(
+          isLoadingGlobalGraph: false,
+          errorMessage: describeError(err),
+        );
+      }
+      return null;
+    }
+  }
+
+  /// Loads saved declarative Data Views via `kb.view.list`.
+  Future<void> loadViews({KbId? kbId}) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return;
+    }
+    try {
+      final res = await client.listViews(KbViewListParams(kbId: targetKbId));
+      if (!_disposed && state.activeKbId == targetKbId) {
+        state = state.copyWith(
+          dataViews: List<KbDataView>.unmodifiable(res.views),
+        );
+      }
+    } catch (_) {}
+  }
+
+  /// Runs an authoritative Data View query (`slug` or `inlineView`) on Host.
+  Future<KbViewQueryResult?> queryDataView({
+    KbId? kbId,
+    String? slug,
+    KbDataView? inlineView,
+    int? limit,
+    String? cursor,
+  }) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return null;
+    }
+    try {
+      return await client.queryView(
+        KbViewQueryParams(
+          kbId: targetKbId,
+          slug: slug,
+          inlineView: inlineView,
+          limit: limit,
+          cursor: cursor,
+        ),
+      );
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    }
+  }
+
+  /// Creates or updates a saved Data View via `kb.view.upsert`.
+  Future<KbDataView?> upsertDataView(KbDataView view, {KbId? kbId}) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return null;
+    }
+    try {
+      final res = await client.upsertView(
+        KbViewUpsertParams(kbId: targetKbId, view: view),
+      );
+      await loadViews(kbId: targetKbId);
+      if (!_disposed) {
+        state = state.copyWith(statusMessage: '已保存视图「${res.view.name}」');
+      }
+      return res.view;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    }
+  }
+
+  /// Deletes a saved Data View via `kb.view.delete`.
+  Future<bool> deleteDataView(String slug, {KbId? kbId}) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return false;
+    }
+    try {
+      final res = await client.deleteView(
+        KbViewDeleteParams(kbId: targetKbId, slug: slug),
+      );
+      await loadViews(kbId: targetKbId);
+      return res.deleted;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return false;
+    }
+  }
+
+  /// Creates or updates a strong-typed `KbNoteType` schema via `kb.type.upsert`.
+  Future<KbNoteType?> upsertNoteType(KbNoteType noteType, {KbId? kbId}) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return null;
+    }
+    try {
+      final res = await client.upsertType(
+        KbTypeUpsertParams(kbId: targetKbId, noteType: noteType),
+      );
+      await _loadTypesBestEffort(targetKbId);
+      if (!_disposed) {
+        state = state.copyWith(statusMessage: '已保存笔记类型「${res.noteType.name}」');
+      }
+      return res.noteType;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    }
+  }
+
+  /// Deletes a `KbNoteType` schema via `kb.type.delete`.
+  Future<bool> deleteNoteType(String slug, {KbId? kbId}) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return false;
+    }
+    try {
+      final res = await client.deleteType(
+        KbTypeDeleteParams(kbId: targetKbId, slug: slug),
+      );
+      await _loadTypesBestEffort(targetKbId);
+      return res.deleted;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return false;
+    }
+  }
+
+  /// Updates structured YAML Frontmatter properties for any note by [relPath]
+  /// (used by Data View inline Table cell editing and Board column moves).
+  Future<KbNoteDetail?> updateNotePropertiesByPath({
+    required String relPath,
+    required int baseRevision,
+    required Map<String, Object?> propertiesPatch,
+    String? noteType,
+    KbId? kbId,
+  }) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return null;
+    }
+    final openTab = state.findTab(targetKbId, relPath);
+    if (openTab != null) {
+      final ok = await updateTabProperties(
+        openTab.key,
+        propertiesPatch: propertiesPatch,
+        noteType: noteType,
+      );
+      return ok ? _tabByKey(openTab.key)?.note : null;
+    }
+    final writeKey = '$targetKbId::$relPath';
+    _inFlightOwnWrites.add(writeKey);
+    try {
+      final outgoing = Map<String, Object?>.of(propertiesPatch);
+      if (noteType != null && noteType.isEmpty) {
+        outgoing['type'] = null;
+      }
+      final res = await client.updateNote(
+        KbNoteUpdateParams(
+          kbId: targetKbId,
+          relPath: relPath,
+          baseRevision: baseRevision,
+          properties: outgoing,
+          noteType: noteType != null && noteType.isNotEmpty ? noteType : null,
+          snapshotReason: KbSnapshotReason.manual,
+        ),
+      );
+      _recordOwnWrittenRevision(writeKey, res.note.summary.revision);
+      await offlineCache.cacheNote(targetKbId, res.note);
+      return res.note;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    } finally {
+      _inFlightOwnWrites.remove(writeKey);
+    }
+  }
+
+  /// Fetches note types for an arbitrary [kbId] without mutating `activeKbId`.
+  Future<List<KbNoteType>> fetchTypesForKb(KbId kbId) async {
+    final client = _activeClient;
+    if (client == null) {
+      return kbId == state.activeKbId
+          ? state.noteTypes
+          : const <KbNoteType>[];
+    }
+    try {
+      final res = await client.listTypes(KbTypeListParams(kbId: kbId));
+      return List<KbNoteType>.unmodifiable(res.types);
+    } catch (_) {
+      return const <KbNoteType>[];
+    }
+  }
+
+  /// Fetches templates for an arbitrary [kbId] without mutating `activeKbId`.
+  Future<List<KbTemplateSummary>> fetchTemplatesForKb(KbId kbId) async {
+    final client = _activeClient;
+    if (client == null) {
+      return kbId == state.activeKbId
+          ? state.templates
+          : const <KbTemplateSummary>[];
+    }
+    try {
+      final res = await client.listTemplates(KbTemplateListParams(kbId: kbId));
+      return List<KbTemplateSummary>.unmodifiable(res.templates);
+    } catch (_) {
+      return const <KbTemplateSummary>[];
+    }
+  }
+
+  /// Loads available `.pigcode-kb/templates/` entries via `kb.template.list`.
+  Future<void> loadTemplates({KbId? kbId}) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return;
+    }
+    try {
+      final res = await client.listTemplates(
+        KbTemplateListParams(kbId: targetKbId),
+      );
+      if (!_disposed && state.activeKbId == targetKbId) {
+        state = state.copyWith(
+          templates: List<KbTemplateSummary>.unmodifiable(res.templates),
+        );
+      }
+    } catch (_) {}
+  }
+
+  /// Creates and opens a new note from a template via `kb.template.apply`.
+  Future<KbOpenTab?> applyTemplateCreateNote({
+    required String slug,
+    required String targetRelPath,
+    String? title,
+    Map<String, String>? variables,
+    KbId? kbId,
+  }) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return null;
+    }
+    var cleanRel = targetRelPath.trim().replaceAll('\\', '/');
+    while (cleanRel.startsWith('/')) {
+      cleanRel = cleanRel.substring(1);
+    }
+    if (cleanRel.isEmpty) {
+      return null;
+    }
+    if (!cleanRel.toLowerCase().endsWith('.md')) {
+      cleanRel = '$cleanRel.md';
+    }
+    try {
+      final res = await client.applyTemplate(
+        KbTemplateApplyParams(
+          kbId: targetKbId,
+          slug: slug,
+          targetRelPath: cleanRel,
+          title: title?.trim().isNotEmpty == true ? title!.trim() : null,
+          variables: variables != null && variables.isNotEmpty
+              ? variables
+              : null,
+          createNote: true,
+        ),
+      );
+      if (res.note != null) {
+        final createdKey = '$targetKbId::${res.note!.summary.relPath}';
+        _lastOwnWrittenRevision[createdKey] = res.note!.summary.revision;
+        await offlineCache.cacheNote(targetKbId, res.note!);
+      }
+      await refreshTree(kbId: targetKbId);
+      final tab = await openNote(res.relPath, kbId: targetKbId);
+      if (!_disposed && tab != null) {
+        state = state.copyWith(statusMessage: '已按模板创建「${tab.title}」');
+      }
+      return tab;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    }
+  }
+
+  /// Renders a template without creating a file (`createNote: false`) so it
+  /// can be inserted into an already-open note via `/` slash completion.
+  Future<String?> renderTemplateSnippet({
+    required String slug,
+    required String targetRelPath,
+    String? title,
+    Map<String, String>? variables,
+    KbId? kbId,
+  }) async {
+    final targetKbId = kbId ?? state.activeKbId;
+    final client = _activeClient;
+    if (targetKbId == null || client == null) {
+      return null;
+    }
+    try {
+      final res = await client.applyTemplate(
+        KbTemplateApplyParams(
+          kbId: targetKbId,
+          slug: slug,
+          targetRelPath: targetRelPath,
+          title: title,
+          variables: variables != null && variables.isNotEmpty
+              ? variables
+              : null,
+          createNote: false,
+        ),
+      );
+      return res.renderedContent;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Slice 6: Thread ↔ KB Distill & Staged `@` Mentions
+  // ---------------------------------------------------------------------------
+
+  /// Calls `kb.distill.preview` to assemble a structured note draft from a
+  /// Thread or Run with automatic `source` provenance.
+  Future<KbDistillDraft?> previewDistill(KbDistillPreviewParams params) async {
+    final client = _activeClient;
+    if (client == null) {
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: '请先连接主机后再沉淀会话内容。');
+      }
+      return null;
+    }
+    try {
+      final res = await client.distillPreview(params);
+      return res.draft;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    }
+  }
+
+  /// Persists a reviewed distill draft into the target KB via `kb.distill.commit`.
+  Future<KbNoteDetail?> commitDistill(KbDistillCommitParams params) async {
+    final client = _activeClient;
+    if (client == null) {
+      return null;
+    }
+    try {
+      final res = await client.distillCommit(params);
+      final createdKey = '${params.kbId}::${res.note.summary.relPath}';
+      _lastOwnWrittenRevision[createdKey] = res.note.summary.revision;
+      await offlineCache.cacheNote(params.kbId, res.note);
+      if (state.activeKbId == params.kbId) {
+        await refreshTree(kbId: params.kbId);
+      }
+      if (!_disposed) {
+        state = state.copyWith(
+          statusMessage: '已沉淀到知识库「${kbFilenameStem(res.note.summary.relPath)}」',
+        );
+      }
+      return res.note;
+    } catch (err) {
+      await _handleRpcFailure(err);
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    }
+  }
+
+  /// Stages a KB reference chip (`@note:`, `@kb:`, etc.) to be picked up by
+  /// the active Thread Composer (e.g. from KB Editor「发送到会话」).
+  void stageThreadMention(KbMentionRef refItem) {
+    if (_disposed) {
+      return;
+    }
+    if (state.stagedThreadMentions.any(
+      (m) => m.uniqueKey == refItem.uniqueKey,
+    )) {
+      state = state.copyWith(statusMessage: '已暂存 ${refItem.chipLabel} 到会话输入框');
+      return;
+    }
+    state = state.copyWith(
+      stagedThreadMentions: List<KbMentionRef>.unmodifiable(<KbMentionRef>[
+        ...state.stagedThreadMentions,
+        refItem,
+      ]),
+      statusMessage: '已暂存 ${refItem.chipLabel} 到会话输入框',
+    );
+  }
+
+  void removeStagedThreadMention(String uniqueKey) {
+    if (_disposed) {
+      return;
+    }
+    state = state.copyWith(
+      stagedThreadMentions: List<KbMentionRef>.unmodifiable(
+        state.stagedThreadMentions.where((m) => m.uniqueKey != uniqueKey),
+      ),
+    );
+  }
+
+  /// Consumes and clears all staged KB mentions once absorbed by Thread Composer.
+  List<KbMentionRef> consumeStagedThreadMentions() {
+    final items = state.stagedThreadMentions;
+    if (items.isEmpty || _disposed) {
+      return items;
+    }
+    state = state.copyWith(stagedThreadMentions: const <KbMentionRef>[]);
+    return items;
   }
 
   // ---------------------------------------------------------------------------
@@ -3272,6 +4112,8 @@ final class KbNotifier extends Notifier<KbState> {
       case KbSchemaChangedEvent(:final params):
         if (state.activeKbId == params.kbId) {
           unawaited(_loadTypesBestEffort(params.kbId));
+          unawaited(loadViews(kbId: params.kbId));
+          unawaited(loadTemplates(kbId: params.kbId));
         }
     }
   }

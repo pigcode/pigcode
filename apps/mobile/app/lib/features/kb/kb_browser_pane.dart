@@ -7,6 +7,8 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/kb.dart';
+import 'kb_data_view.dart';
+import 'kb_graph_view.dart';
 
 /// Reusable dialog helper to create a new folder in the active KB (initializes
 /// a blank `未命名.md` inside that folder).
@@ -90,11 +92,15 @@ class KbBrowserPane extends ConsumerStatefulWidget {
     required this.onNoteOpened,
     this.searchActive = false,
     this.onSearchActiveChanged,
+    this.onNavigateToHosts,
+    this.onNavigateToThreads,
   });
 
   final void Function(KbOpenTab tab, {bool autofocusInlineTitle}) onNoteOpened;
   final bool searchActive;
   final ValueChanged<bool>? onSearchActiveChanged;
+  final VoidCallback? onNavigateToHosts;
+  final VoidCallback? onNavigateToThreads;
 
   @override
   ConsumerState<KbBrowserPane> createState() => _KbBrowserPaneState();
@@ -105,6 +111,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
   final TextEditingController _searchController = TextEditingController();
   Timer? _searchDebounce;
 
+  bool _viewsExpanded = false;
   bool _bookmarksExpanded = false;
   bool _tagsExpanded = false;
   bool _trashExpanded = false;
@@ -313,6 +320,39 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
           const PigcodeHairline(indent: 16),
           const SizedBox(height: 8),
           // Ultra-quiet collapsible sections below the tree (collapsed by default).
+          _buildCollapsibleHeader(
+            key: const ValueKey<String>('kb-section-views'),
+            colors: colors,
+            icon: Icons.table_chart_outlined,
+            label: '视图',
+            expanded: _viewsExpanded,
+            onTap: () {
+              final next = !_viewsExpanded;
+              setState(() => _viewsExpanded = next);
+              if (next) {
+                unawaited(notifier.loadViews());
+              }
+            },
+          ),
+          if (_viewsExpanded) ..._buildViewRows(colors, kbState),
+          _buildQuietNavigationRow(
+            key: const ValueKey<String>('kb-section-graph'),
+            colors: colors,
+            icon: Icons.hub_outlined,
+            label: '图谱',
+            onTap: () {
+              unawaited(
+                Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(
+                    builder: (_) => KbGlobalGraphPage(
+                      onNavigateToHosts: widget.onNavigateToHosts,
+                      onNavigateToThreads: widget.onNavigateToThreads,
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
           _buildCollapsibleHeader(
             key: const ValueKey<String>('kb-section-bookmarks'),
             colors: colors,
@@ -549,6 +589,230 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
         ),
       ),
     );
+  }
+
+  Widget _buildQuietNavigationRow({
+    required Key key,
+    required PigcodeColors colors,
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      key: key,
+      onTap: onTap,
+      splashColor: Colors.transparent,
+      highlightColor: colors.hover,
+      child: SizedBox(
+        height: 42,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(
+            children: <Widget>[
+              const SizedBox(width: 22),
+              Icon(icon, size: 16, color: colors.textMuted),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: colors.textSecondary,
+                  ),
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 16,
+                color: colors.textMuted,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildViewRows(PigcodeColors colors, KbState kbState) {
+    final rows = <Widget>[
+      InkWell(
+        key: const ValueKey<String>('kb-view-item-all'),
+        onTap: () {
+          unawaited(
+            Navigator.of(context).push<void>(
+              MaterialPageRoute<void>(
+                builder: (_) => KbDataViewPage(
+                  initialView: buildDefaultAllNotesView(
+                    noteTypes: kbState.noteTypes,
+                  ),
+                  isSavedView: false,
+                  onNavigateToHosts: widget.onNavigateToHosts,
+                  onNavigateToThreads: widget.onNavigateToThreads,
+                ),
+              ),
+            ),
+          );
+        },
+        splashColor: Colors.transparent,
+        highlightColor: colors.hover,
+        child: SizedBox(
+          height: 40,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(44, 0, 16, 0),
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  Icons.table_rows_outlined,
+                  size: 15,
+                  color: colors.textMuted,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '所有笔记',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 14, color: colors.textPrimary),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ];
+
+    for (final v in kbState.dataViews) {
+      final layoutIcon = switch (v.layout) {
+        KbViewLayout.board => Icons.view_kanban_outlined,
+        KbViewLayout.card => Icons.grid_view_outlined,
+        _ => Icons.table_rows_outlined,
+      };
+      rows.add(
+        InkWell(
+          key: ValueKey<String>('kb-view-item-${v.slug}'),
+          onTap: () {
+            unawaited(
+              Navigator.of(context).push<void>(
+                MaterialPageRoute<void>(
+                  builder: (_) => KbDataViewPage(
+                    initialView: v,
+                    isSavedView: true,
+                    onNavigateToHosts: widget.onNavigateToHosts,
+                    onNavigateToThreads: widget.onNavigateToThreads,
+                  ),
+                ),
+              ),
+            );
+          },
+          splashColor: Colors.transparent,
+          highlightColor: colors.hover,
+          child: SizedBox(
+            height: 40,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(44, 0, 16, 0),
+              child: Row(
+                children: <Widget>[
+                  Icon(layoutIcon, size: 15, color: colors.textMuted),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      v.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 14, color: colors.textPrimary),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (kbState.isOnline) {
+      rows.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(44, 4, 16, 8),
+          child: Row(
+            children: <Widget>[
+              InkWell(
+                key: const ValueKey<String>('kb-view-create-button'),
+                borderRadius: BorderRadius.circular(6),
+                onTap: () async {
+                  final created = await showKbCreateViewSheet(context, ref);
+                  if (created != null && mounted) {
+                    await Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => KbDataViewPage(
+                          initialView: created,
+                          isSavedView: true,
+                          onNavigateToHosts: widget.onNavigateToHosts,
+                          onNavigateToThreads: widget.onNavigateToThreads,
+                        ),
+                      ),
+                    );
+                  }
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 4,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(Icons.add_rounded, size: 15, color: colors.textMuted),
+                      const SizedBox(width: 4),
+                      Text(
+                        '新建视图',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: colors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              InkWell(
+                key: const ValueKey<String>('kb-manage-types-button'),
+                borderRadius: BorderRadius.circular(6),
+                onTap: () => unawaited(showKbNoteTypesSheet(context, ref)),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 4,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.schema_outlined,
+                        size: 14,
+                        color: colors.textMuted,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '笔记类型',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: colors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return rows;
   }
 
   List<Widget> _buildBookmarkRows(PigcodeColors colors, KbState kbState) {

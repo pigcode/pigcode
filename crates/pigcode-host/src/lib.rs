@@ -59,7 +59,7 @@ use crate::computer_use::{ComputerUseMountOverrides, ComputerUseSubsystem};
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
 use crate::git::{CheckpointEngine, GitCli};
-use crate::kb::{KnowledgeBaseManager, register_kb_mcp_tools};
+use crate::kb::{KnowledgeBaseManager, register_all_kb_mcp_tools};
 use crate::lock::{HostLockGuard, LockAcquireOptions, LockError};
 use crate::rpc::{
     DesktopRpcDeps, DesktopRpcDispatcher, InstanceSyncConfig, MobileRpcConfig, MobileRpcDispatcher,
@@ -538,7 +538,6 @@ impl HostRuntime {
             host_id.clone(),
         );
         kb_manager.attach_persisted_kbs().await;
-        register_kb_mcp_tools(&mcp_bridge.handle(), kb_manager.clone());
         let mcp_manager = match options.mcp_scan_roots_override {
             Some(roots) => McpManager::with_scan_roots(
                 &config.profile_dir,
@@ -621,6 +620,12 @@ impl HostRuntime {
         scheduler.set_mcp_bridge(mcp_bridge.handle());
         scheduler.set_mcp_manager(Some(mcp_manager.clone()));
         scheduler.set_skills_manager(Some(skills_manager.clone()));
+        scheduler.set_kb_manager(Some(kb_manager.clone()));
+        register_all_kb_mcp_tools(
+            &mcp_bridge.handle(),
+            kb_manager.clone(),
+            scheduler.approvals().clone(),
+        );
         let agent_usage = match options.agent_usage_config_override {
             Some(usage_cfg) => AgentUsageManager::with_config(
                 Some(config.effective_path()),

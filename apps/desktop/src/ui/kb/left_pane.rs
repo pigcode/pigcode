@@ -17,8 +17,10 @@ use rune_kit::{Menu, MenuItem, Placement, popover, scrim};
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::DesktopState;
 use crate::ui::icons;
-use crate::ui::kb::state::{KbTreeContextMenu, agent_policy_label, filename_stem_from_rel_path};
-use crate::ui::kb::{ICON_MORE_HORIZONTAL, ICON_TAG, ICON_TRASH};
+use crate::ui::kb::state::{
+    KbTabKind, KbTreeContextMenu, agent_policy_label, filename_stem_from_rel_path,
+};
+use crate::ui::kb::{ICON_GRAPH, ICON_MORE_HORIZONTAL, ICON_TABLE, ICON_TAG, ICON_TRASH};
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
 
@@ -169,6 +171,16 @@ fn build_left_header_row(
                     s.kb.left_more_menu_open = false;
                     let pane = s.kb.active_pane;
                     s.kb_open_daily_note(pane);
+                },
+            ))
+            .child(switcher_action_row(
+                "kb-menu-apply-template",
+                "套用模板…",
+                &icons::FILE_TEXT,
+                t,
+                |s| {
+                    s.kb.left_more_menu_open = false;
+                    s.kb_open_apply_template_modal();
                 },
             ))
             .child(switcher_action_row(
@@ -464,7 +476,7 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
         let active_rel = state
             .kb
             .focused_tab()
-            .filter(|tb| tb.kb_id == kb_id)
+            .filter(|tb| tb.kb_id == kb_id && tb.kind == KbTabKind::Note)
             .map(|tb| tb.rel_path.as_str());
         let mut rows = Vec::new();
         for node in nodes {
@@ -493,6 +505,8 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .child(hairline(t.hairline).w_full().a11y_hidden()),
         )
         .child(build_bookmarks_section(state, &host_id, &kb_id, t))
+        .child(build_views_section(state, &kb_id, t))
+        .child(build_global_graph_row(state, &kb_id, t))
         .child(build_tags_section(state, &host_id, &kb_id, t))
         .child(build_trash_section(state, &kb_id, t));
 
@@ -1038,6 +1052,226 @@ fn build_bookmarks_section(
         ));
     }
     section
+}
+
+fn build_views_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
+    let views = state
+        .kb
+        .caches
+        .get(kb_id)
+        .map(|c| c.views.as_slice())
+        .unwrap_or(&[]);
+    let expanded = state.kb.sidebar_views_open;
+    let cursor = t.interactive_cursor();
+
+    let mut section = col()
+        .key("kb-section-views-wrap")
+        .w_full()
+        .gap(1.0)
+        .child(build_collapsible_section_header(
+            "kb-section-views",
+            "视图",
+            views.len(),
+            expanded,
+            t,
+            |s| s.kb.sidebar_views_open = !s.kb.sidebar_views_open,
+        ));
+
+    if !expanded {
+        return section;
+    }
+
+    let focused_view_slug: Option<Option<&str>> = state.kb.focused_tab().and_then(|tb| {
+        if tb.kb_id == *kb_id
+            && let KbTabKind::DataView { slug } = &tb.kind
+        {
+            Some(slug.as_deref())
+        } else {
+            None
+        }
+    });
+
+    // Built-in default "全部笔记" ad-hoc Data View
+    let all_active = focused_view_slug == Some(None);
+    let mut all_row = instant_interactive(
+        row()
+            .key("kb-view-item-all")
+            .role("button")
+            .label("打开视图 全部笔记")
+            .cursor(cursor)
+            .w_full()
+            .h(26.0)
+            .pl(20.0)
+            .pr(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if all_active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(|s: &mut DesktopState| {
+                let pane = s.kb.active_pane;
+                s.kb_open_data_view(None, pane);
+            })
+            .child(icon(&ICON_TABLE, 11.5).color(t.text_muted).a11y_hidden())
+            .child(
+                text("全部笔记")
+                    .font(t.ty_caption)
+                    .color(if all_active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            ),
+    );
+    if !all_active {
+        all_row = all_row.hover(t.hover).press(t.selected);
+    }
+    section = section.child(all_row);
+
+    for v in views {
+        let active = focused_view_slug == Some(Some(v.slug.as_str()));
+        let slug = v.slug.clone();
+        let mut item = instant_interactive(
+            row()
+                .key(format!("kb-view-item-{}", v.slug))
+                .role("button")
+                .label(format!("打开数据视图 {}", v.name))
+                .cursor(cursor)
+                .w_full()
+                .h(26.0)
+                .pl(20.0)
+                .pr(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    let pane = s.kb.active_pane;
+                    s.kb_open_data_view(Some(slug.clone()), pane);
+                })
+                .child(icon(&ICON_TABLE, 11.5).color(t.text_muted).a11y_hidden())
+                .child(
+                    text(v.name.clone())
+                        .font(t.ty_caption)
+                        .color(if active {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+        if !active {
+            item = item.hover(t.hover).press(t.selected);
+        }
+        section = section.child(item);
+    }
+
+    // Quiet inline actions: + 新建视图 / 管理笔记类型
+    section = section.child(
+        row()
+            .key("kb-views-footer-actions")
+            .w_full()
+            .pl(20.0)
+            .pr(8.0)
+            .py(3.0)
+            .gap(10.0)
+            .center_y()
+            .child(instant_interactive(
+                el().key("kb-views-create-btn")
+                    .role("button")
+                    .label("新建数据视图")
+                    .cursor(cursor)
+                    .px(4.0)
+                    .h(20.0)
+                    .radius(4.0)
+                    .center()
+                    .hover(t.hover)
+                    .on_press(|s: &mut DesktopState| s.kb_open_create_view_modal())
+                    .child(text("+ 新建视图").font(t.ty_small).color(t.text_muted)),
+            ))
+            .child(instant_interactive(
+                el().key("kb-views-manage-types-btn")
+                    .role("button")
+                    .label("管理笔记类型")
+                    .cursor(cursor)
+                    .px(4.0)
+                    .h(20.0)
+                    .radius(4.0)
+                    .center()
+                    .hover(t.hover)
+                    .on_press(|s: &mut DesktopState| s.kb_open_manage_types_modal())
+                    .child(text("笔记类型").font(t.ty_small).color(t.text_muted)),
+            )),
+    );
+
+    section
+}
+
+fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
+    let active = state
+        .kb
+        .focused_tab()
+        .is_some_and(|tb| tb.kb_id == *kb_id && tb.kind == KbTabKind::GlobalGraph);
+    let mut r = instant_interactive(
+        row()
+            .key("kb-section-graph")
+            .role("button")
+            .label("打开全局关系图谱")
+            .cursor(t.interactive_cursor())
+            .w_full()
+            .h(26.0)
+            .px(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(|s: &mut DesktopState| {
+                let pane = s.kb.active_pane;
+                s.kb_open_global_graph(pane);
+            })
+            .child(
+                icon(&ICON_GRAPH, 11.5)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    })
+                    .a11y_hidden(),
+            )
+            .child(
+                text("关系图谱")
+                    .font(t.ty_small)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    })
+                    .grow(1.0),
+            ),
+    );
+    if !active {
+        r = r.hover(t.hover).press(t.selected);
+    }
+    r
 }
 
 fn build_tags_section(

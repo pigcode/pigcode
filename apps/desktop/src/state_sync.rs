@@ -365,7 +365,7 @@ impl DesktopState {
             BridgeEvent::HostHydrated(payload) => {
                 let host_id = payload.slot.summary.id.clone();
                 let is_remote = !payload.slot.summary.is_local;
-                if self.kb_feature_enabled() && payload.slot.summary.online {
+                if self.kb_feature_enabled() && payload.slot.online {
                     self.send_bridge(BridgeCommand::KbList { host_id: host_id.clone() });
                 }
                 if !is_remote && self.bots.migrated_home_schedule_bot_id.is_none() {
@@ -3070,6 +3070,15 @@ impl DesktopState {
             | BridgeEvent::KbSearchLoaded { .. }
             | BridgeEvent::KbLinksLoaded { .. }
             | BridgeEvent::KbTypesLoaded { .. }
+            | BridgeEvent::KbTypeMutated { .. }
+            | BridgeEvent::KbGraphLocalLoaded { .. }
+            | BridgeEvent::KbGraphGlobalLoaded { .. }
+            | BridgeEvent::KbViewsLoaded { .. }
+            | BridgeEvent::KbViewQueried { .. }
+            | BridgeEvent::KbViewMutated { .. }
+            | BridgeEvent::KbNotePropertiesPatched { .. }
+            | BridgeEvent::KbDistillPreviewLoaded { .. }
+            | BridgeEvent::KbDistillCommitted { .. }
             | BridgeEvent::KbTemplatesLoaded { .. }
             | BridgeEvent::KbBookmarksLoaded { .. }
             | BridgeEvent::KbAssetLoaded { .. }
@@ -4679,6 +4688,7 @@ impl DesktopState {
                 && self.composer.pending_skills.is_empty()
                 && self.composer.pending_mcps.is_empty()
                 && self.composer.edit.pills().next().is_none()
+                && self.composer.pending_kb_mentions.is_empty()
                 && let Some(rewritten) = self.try_execute_slash_command(&raw, tx)
             {
                 if let Some(prompt) = rewritten {
@@ -4828,6 +4838,7 @@ impl DesktopState {
             && self.composer.pending_skills.is_empty()
             && self.composer.pending_mcps.is_empty()
             && self.composer.edit.pills().next().is_none()
+            && self.composer.pending_kb_mentions.is_empty()
             && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
         {
             if let Some(prompt) = rewritten {
@@ -4949,7 +4960,10 @@ impl DesktopState {
             .filter(|m| !missing_mcps.iter().any(|(id, _)| *id == m.id))
             .cloned()
             .collect();
-        let text_only_prefix = format_mcp_instruction_prefix(&remaining_mcps);
+        let mut text_only_prefix = format_mcp_instruction_prefix(&remaining_mcps);
+        text_only_prefix.push_str(&crate::composer::format_kb_mentions_instruction_prefix(
+            &self.composer.pending_kb_mentions,
+        ));
         let text_only_text = if text_only_prefix.is_empty() {
             payload.raw_body.clone()
         } else if payload.raw_body.is_empty() {

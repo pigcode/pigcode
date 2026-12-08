@@ -1244,6 +1244,23 @@ impl ApprovalBridge {
         decision: ApprovalDecision,
         reason: Option<String>,
     ) -> Result<RequestActionState, ApprovalError> {
+        self.respond_approval_with_input(request_id, decision, reason, None)
+            .await
+    }
+
+    /// Resolves a pending tool approval request with an optional structured `updated_input`
+    /// payload (e.g. `{ "excludedIndices": [1] }` for partial-exclusion KB batch diff approval).
+    ///
+    /// If `updated_input` is `None` and `reason` is a JSON object containing `excludedIndices`
+    /// (or `updatedInput`), that structured payload is extracted automatically so clients bound to
+    /// generated `RunRespondApprovalParams` remain 100% compatible without protocol breakage.
+    pub async fn respond_approval_with_input(
+        &self,
+        request_id: &RequestId,
+        decision: ApprovalDecision,
+        reason: Option<String>,
+        updated_input: Option<serde_json::Value>,
+    ) -> Result<RequestActionState, ApprovalError> {
         let existing = self
             .storage
             .get_pending_request(request_id.clone())
@@ -1373,15 +1390,23 @@ impl ApprovalBridge {
             decision
         };
 
+        // Only a KB batch card accepts exclusions. A JSON-looking comment on an
+        // unrelated approval must never replace the tool's input.
+        let effective_updated_input = existing
+            .to_view().ok().and_then(|v| v.approval)
+            .filter(|approval| approval.tool_name == crate::kb::BUILTIN_TOOL_KB_PROPOSE_BATCH)
+            .and_then(|_| updated_input.filter(|v| !v.is_null())
+                .or_else(|| extract_updated_input_from_reason(reason.as_deref())));
+        let mut persisted_resolution = json!({
+            "decision": final_decision,
+            "reason": reason,
+        });
+        if let Some(ref updated) = effective_updated_input {
+            persisted_resolution["updatedInput"] = updated.clone();
+        }
         let (outcome, still_active) = match self
             .storage
-            .resolve_pending_request(
-                request_id.clone(),
-                json!({
-                    "decision": final_decision,
-                    "reason": reason,
-                }),
-            )
+            .resolve_pending_request(request_id.clone(), persisted_resolution)
             .await
         {
             Ok(outcome) => {
@@ -1479,7 +1504,7 @@ impl ApprovalBridge {
             decision: final_decision,
             reason,
             updated_permissions,
-            updated_input: None,
+            updated_input: effective_updated_input,
             auto_approved: false,
         };
         let WaiterSender::Approval(tx) = waiter.sender else {
@@ -1990,6 +2015,28 @@ impl ApprovalBridge {
             debug!("no active host event subscribers for approval bridge event");
         }
     }
+}
+
+/// Extracts an optional structured `updatedInput` JSON object when encoded inside a JSON `reason`
+/// string (e.g. `{"excludedIndices":[1]}` or `{"updatedInput":{"excludedIndices":[1]}}`),
+/// enabling strongly-typed `RunRespondApprovalParams` clients to pass partial batch exclusions
+/// without mutating the wire schema.
+fn extract_updated_input_from_reason(reason: Option<&str>) -> Option<serde_json::Value> {
+    let trimmed = reason?.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let obj = parsed.as_object()?;
+    if let Some(nested) = obj.get("updatedInput").or_else(|| obj.get("updated_input"))
+        && nested.is_object()
+    {
+        return Some(nested.clone());
+    }
+    if obj.contains_key("excludedIndices") || obj.contains_key("excluded_indices") {
+        return Some(parsed);
+    }
+    None
 }
 
 struct RunInteractionHandle {

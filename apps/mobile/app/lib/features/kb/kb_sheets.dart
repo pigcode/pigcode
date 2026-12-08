@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
@@ -5,6 +7,7 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/kb.dart';
+import 'kb_graph_view.dart';
 
 /// Modal Conflict Resolution sheet surfaced whenever `kb.note.update` fails
 /// with `ErrorCode.conflict` (`baseRevision` mismatch). Never silently overwrites.
@@ -181,7 +184,7 @@ class _DiffPreviewCard extends StatelessWidget {
 }
 
 /// Active tab of the Mobile KB Context Inspector bottom sheet.
-enum KbInspectorTab { backlinks, outlinks, outline, history }
+enum KbInspectorTab { backlinks, outlinks, outline, history, graph }
 
 /// Context Inspector sheet combining Backlinks, Outlinks, Interactive Outline
 /// (jump + section reorder), and Version History timeline with Unified Diff &
@@ -287,6 +290,11 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
                       label: '历史(${kbState.historySnapshots.length})',
                       icon: null,
                     ),
+                    (
+                      value: KbInspectorTab.graph,
+                      label: '图谱',
+                      icon: null,
+                    ),
                   ],
                 ),
               ),
@@ -312,6 +320,21 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
                     colors,
                     kbState,
                     scrollController,
+                  ),
+                  KbInspectorTab.graph => KbLocalGraphPanel(
+                    onOpenNotePath: (relPath) {
+                      Navigator.of(context).pop();
+                      widget.onOpenNotePath(relPath);
+                    },
+                    onCreateGhostNote: (relPath) async {
+                      final navigator = Navigator.of(context);
+                      final created = await ref
+                          .read(kbProvider.notifier)
+                          .createNote(relPath: relPath, body: '');
+                      if (created != null && mounted) {
+                        navigator.pop();
+                      }
+                    },
                   ),
                 },
               ),
@@ -623,27 +646,58 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
           PigcodeSectionHeader(
             title: '版本对比 · r${diff.snapshot.revision}',
             padding: EdgeInsets.zero,
-            trailing: FilledButton(
-              key: ValueKey<String>(
-                'kb-history-restore-${diff.snapshot.id}',
-              ),
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 5,
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                if (diff.snapshot.batchGroupId != null &&
+                    diff.snapshot.batchGroupId!.isNotEmpty) ...<Widget>[
+                  OutlinedButton(
+                    key: ValueKey<String>(
+                      'kb-history-restore-batch-${diff.snapshot.batchGroupId}',
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      minimumSize: const Size(0, 30),
+                    ),
+                    onPressed: () async {
+                      final navigator = Navigator.of(context);
+                      final ok = await ref
+                          .read(kbProvider.notifier)
+                          .restoreHistoryBatch(diff.snapshot.batchGroupId!);
+                      if (ok && mounted) {
+                        navigator.pop();
+                      }
+                    },
+                    child: const Text('整组回滚', style: TextStyle(fontSize: 12)),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                FilledButton(
+                  key: ValueKey<String>(
+                    'kb-history-restore-${diff.snapshot.id}',
+                  ),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 5,
+                    ),
+                    minimumSize: const Size(0, 30),
+                  ),
+                  onPressed: () async {
+                    final navigator = Navigator.of(context);
+                    final ok = await ref
+                        .read(kbProvider.notifier)
+                        .restoreHistorySnapshot(diff.snapshot.id);
+                    if (ok && mounted) {
+                      navigator.pop();
+                    }
+                  },
+                  child: const Text('一键恢复', style: TextStyle(fontSize: 12)),
                 ),
-                minimumSize: const Size(0, 30),
-              ),
-              onPressed: () async {
-                final navigator = Navigator.of(context);
-                final ok = await ref
-                    .read(kbProvider.notifier)
-                    .restoreHistorySnapshot(diff.snapshot.id);
-                if (ok && mounted) {
-                  navigator.pop();
-                }
-              },
-              child: const Text('一键恢复', style: TextStyle(fontSize: 12)),
+              ],
             ),
           ),
           const SizedBox(height: 8),

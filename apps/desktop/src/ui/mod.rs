@@ -381,6 +381,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     }
     command_palette::mount_command_palette(state, &t, &mut layer);
     kb::quick_switcher::mount_kb_quick_switcher(state, &t, &mut layer);
+    kb::distill_modal::mount_kb_distill_modal(state, &t, &mut layer);
     onboarding::mount_onboarding_modal(state, &t, &mut layer);
     mount_image_lightbox(state, &t, &mut layer);
     mount_automation_pip_capsule(state, &t, &mut layer);
@@ -1069,6 +1070,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         }
         if state.settings.agent_version_picker_open {
             state.settings.agent_version_picker_open = false;
+            return true;
+        }
+        if state.kb.distill.open {
+            state.kb_close_distill_modal();
             return true;
         }
         if state.kb.quick_switcher.open {

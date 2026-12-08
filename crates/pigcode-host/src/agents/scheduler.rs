@@ -51,6 +51,9 @@ use crate::capabilities::skills::{
     ResolvedTurnSkill, SkillsManager, format_turn_prompt_with_skills,
 };
 use crate::capabilities::{AgentUsageManager, McpManager};
+use crate::kb::{
+    KnowledgeBaseManager, format_turn_prompt_with_kb_manifest, prepare_run_kb_context,
+};
 use crate::git::{
     CaptureCheckpointRequest, CheckpointEngine, FinalizeRunCheckpointRequest, GitError,
     RestoreCheckpointRequest, resolve_repo_layout,
@@ -527,6 +530,7 @@ struct SchedulerInner {
     user_mcp_leases: Mutex<UserMcpLeaseCache>,
     mcp_manager: Mutex<Option<McpManager>>,
     skills_manager: Mutex<Option<SkillsManager>>,
+    kb_manager: Mutex<Option<KnowledgeBaseManager>>,
     agent_usage: Mutex<Option<AgentUsageManager>>,
     cua_visual_bus: Mutex<Option<Arc<pigcode_computer_use::CuaVisualEventBus>>>,
     delegation_service: Mutex<Option<Arc<DelegationService>>>,
@@ -587,6 +591,7 @@ impl RunScheduler {
                 user_mcp_leases: Mutex::new((0, HashMap::new())),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
+                kb_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
                 cua_visual_bus: Mutex::new(None),
                 delegation_service: Mutex::new(None),
@@ -632,6 +637,7 @@ impl RunScheduler {
                 user_mcp_leases: Mutex::new((0, HashMap::new())),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
+                kb_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
                 cua_visual_bus: Mutex::new(None),
                 delegation_service: Mutex::new(None),
@@ -764,6 +770,27 @@ impl RunScheduler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.clone()
+    }
+
+    /// Attaches or replaces the host [`KnowledgeBaseManager`] used for concise per-run Knowledge
+    /// Base manifest injection (`VisibleKBs(run)`).
+    pub fn set_kb_manager(&self, manager: Option<KnowledgeBaseManager>) {
+        let mut guard = self
+            .inner
+            .kb_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = manager;
+    }
+
+    /// Returns a cloned handle to the attached [`KnowledgeBaseManager`], if configured.
+    #[must_use]
+    pub fn kb_manager(&self) -> Option<KnowledgeBaseManager> {
+        self.inner
+            .kb_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Attaches or replaces the host [`McpManager`] used to compile per-run MCP server sets.
@@ -3082,14 +3109,36 @@ impl RunScheduler {
             });
         }
 
-        let prompt_with_fallback =
-            if !is_compact_run && !job.adapter.handles_images() && !job.attachments.is_empty() {
-                format_prompt_with_attachment_fallback(&job.prompt, &job.attachments)
-            } else {
-                job.prompt.clone()
-            };
-        let base_prompt =
+        let prompt_with_fallback = if !is_compact_run
+            && !job.adapter.handles_images()
+            && !job.attachments.is_empty()
+        {
+            format_prompt_with_attachment_fallback(&job.prompt, &job.attachments)
+        } else {
+            job.prompt.clone()
+        };
+        let prompt_with_skills =
             format_turn_prompt_with_skills(&prompt_with_fallback, &job.resolved_skills);
+        let base_prompt = if !is_compact_run
+            && let Some(kb_mgr) = self.kb_manager()
+        {
+            match prepare_run_kb_context(&kb_mgr, &job.thread_id, &job.prompt).await {
+                Ok((entries, mentions)) if !entries.is_empty() => {
+                    format_turn_prompt_with_kb_manifest(&prompt_with_skills, &entries, &mentions)
+                }
+                Ok(_) => prompt_with_skills,
+                Err(err) => {
+                    warn!(
+                        run_id = %job.run_id.0,
+                        error = %err,
+                        "failed building concise KB manifest for run; continuing without KB manifest"
+                    );
+                    prompt_with_skills
+                }
+            }
+        } else {
+            prompt_with_skills
+        };
         let mut effective_prompt = base_prompt.clone();
 
         // When starting a brand-new native session (`native_session_id` absent or empty) on a

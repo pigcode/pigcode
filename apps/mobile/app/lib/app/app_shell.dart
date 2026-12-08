@@ -564,6 +564,7 @@ class _AppShellState extends ConsumerState<AppShell> {
           if (_kbTabEnabled)
             KbWorkspacePage(
               onNavigateToHosts: () => _switchTab(AppShell.hostsTab),
+              onNavigateToThreads: () => _switchTab(AppShell.threadsTab),
             ),
         ],
       ),

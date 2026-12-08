@@ -62,6 +62,7 @@ class TimelineTurnTile extends StatefulWidget {
     this.forceExpandSummaryGroups = false,
     this.attachmentCache = const <AttachmentId, CachedAttachmentEntry>{},
     this.onLoadAttachment,
+    this.onDistillTurn,
   });
 
   final TimelineTurn turn;
@@ -78,6 +79,9 @@ class TimelineTurnTile extends StatefulWidget {
 
   /// Callback to lazily fetch an uncached attachment via `attachment.read`.
   final void Function(AttachmentId id, {bool forceRetry})? onLoadAttachment;
+
+  /// Optional callback to distill this assistant turn into the Knowledge Base.
+  final void Function(TimelineTurn turn)? onDistillTurn;
 
   @override
   State<TimelineTurnTile> createState() => _TimelineTurnTileState();
@@ -241,8 +245,12 @@ class _TimelineTurnTileState extends State<TimelineTurnTile> {
           key: turn.answerSeq != null
               ? ValueKey<String>('thread-event-${turn.answerSeq}')
               : null,
+          turnKey: turn.key,
           text: turn.answer!,
           timestamp: turn.answerAt ?? turn.endedAt ?? '',
+          onDistill: widget.onDistillTurn != null
+              ? () => widget.onDistillTurn!(turn)
+              : null,
         ),
         topGap: turn.showWorkHeader && !_workExpanded ? 12 : 14,
       );
@@ -1196,12 +1204,16 @@ class _UserMessageBubble extends StatelessWidget {
 class _AssistantMessageView extends StatefulWidget {
   const _AssistantMessageView({
     super.key,
+    required this.turnKey,
     required this.text,
     required this.timestamp,
+    this.onDistill,
   });
 
+  final String turnKey;
   final String text;
   final String timestamp;
+  final VoidCallback? onDistill;
 
   @override
   State<_AssistantMessageView> createState() => _AssistantMessageViewState();
@@ -1287,6 +1299,38 @@ class _AssistantMessageViewState extends State<_AssistantMessageView> {
                   ),
                 ),
               ),
+              if (widget.onDistill != null) ...<Widget>[
+                const SizedBox(width: 8),
+                InkWell(
+                  key: ValueKey<String>('thread-distill-turn-${widget.turnKey}'),
+                  onTap: widget.onDistill,
+                  borderRadius: BorderRadius.circular(6),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 3,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          Icons.library_add_outlined,
+                          size: 13.5,
+                          color: c.textMuted,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          '沉淀到知识库',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
               if (formattedTime.isNotEmpty) ...<Widget>[
                 const SizedBox(width: 10),
                 Text(

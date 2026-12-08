@@ -19,10 +19,13 @@ use serde_json::Value;
 use crate::kb_poc::style::KbTheme;
 use crate::state::DesktopState;
 use crate::ui::icons;
+use crate::ui::kb::data_view::build_data_view_center;
 use crate::ui::kb::editor::build_live_editor_body;
+use crate::ui::kb::graph_view::build_global_graph_center_view;
 use crate::ui::kb::inspector::build_unified_diff_block;
 use crate::ui::kb::state::{
-    KbInspectorTab, KbSplitMode, KbTabState, filename_stem_from_rel_path, is_internal_kb_property,
+    KbInspectorTab, KbSplitMode, KbTabKind, KbTabState, filename_stem_from_rel_path,
+    is_internal_kb_property,
 };
 use crate::ui::kb::{
     ICON_BOOK_OPEN, ICON_MORE_HORIZONTAL, ICON_SPLIT_H, ICON_SPLIT_V, ICON_TRASH,
@@ -72,31 +75,39 @@ fn build_editor_pane(
     let active_tab = state.kb.pane_active_tab(pane_idx);
 
     let body = if let Some(tab) = active_tab {
-        let conflict_banner = tab
-            .conflict
-            .as_ref()
-            .map(|c| build_conflict_resolution_banner(&tab.id, c, t));
-        let prop_bar = build_frontmatter_property_bar(state, pane_idx, tab, t, layer);
-        let inline_title = build_inline_title_header(pane_idx, tab, kb_t, t, prop_bar.is_some());
-        let mut doc_header = col().key(format!("kb-doc-header-p{pane_idx}")).w_full();
-        doc_header = doc_header.child(inline_title);
-        if let Some(pb) = prop_bar {
-            doc_header = doc_header.child(pb);
-        }
-        let editor = build_live_editor_body(state, pane_idx, tab, kb_t, t, Some(doc_header), layer);
+        match &tab.kind {
+            KbTabKind::GlobalGraph => build_global_graph_center_view(state, pane_idx, tab, t, layer),
+            KbTabKind::DataView { .. } => build_data_view_center(state, pane_idx, tab, t, layer),
+            KbTabKind::Note => {
+                let conflict_banner = tab
+                    .conflict
+                    .as_ref()
+                    .map(|c| build_conflict_resolution_banner(&tab.id, c, t));
+                let prop_bar = build_frontmatter_property_bar(state, pane_idx, tab, t, layer);
+                let inline_title =
+                    build_inline_title_header(pane_idx, tab, kb_t, t, prop_bar.is_some());
+                let mut doc_header = col().key(format!("kb-doc-header-p{pane_idx}")).w_full();
+                doc_header = doc_header.child(inline_title);
+                if let Some(pb) = prop_bar {
+                    doc_header = doc_header.child(pb);
+                }
+                let editor =
+                    build_live_editor_body(state, pane_idx, tab, kb_t, t, Some(doc_header), layer);
 
-        let mut pane_col = col()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .min_h(0.0)
-            .w_full();
-        if let Some(banner) = conflict_banner {
-            pane_col = pane_col
-                .child(banner)
-                .child(hairline(t.hairline).w_full().a11y_hidden());
+                let mut pane_col = col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .w_full();
+                if let Some(banner) = conflict_banner {
+                    pane_col = pane_col
+                        .child(banner)
+                        .child(hairline(t.hairline).w_full().a11y_hidden());
+                }
+                pane_col.child(editor)
+            }
         }
-        pane_col.child(editor)
     } else {
         build_empty_pane_welcome(state, pane_idx, t)
     };
@@ -156,12 +167,18 @@ fn build_pane_tab_bar(
                 None
             };
             let status_dot = tab_status_dot(tab, t);
-            let stem = filename_stem_from_rel_path(&tab.rel_path);
-            let folder_part = tab
-                .rel_path
-                .rsplit_once('/')
-                .map(|(dir, _)| dir.replace('/', " / "))
-                .filter(|d| !d.is_empty());
+            let stem = match tab.kind {
+                KbTabKind::Note => filename_stem_from_rel_path(&tab.rel_path),
+                KbTabKind::GlobalGraph | KbTabKind::DataView { .. } => tab.title.clone(),
+            };
+            let folder_part = if tab.kind == KbTabKind::Note {
+                tab.rel_path
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir.replace('/', " / "))
+                    .filter(|d| !d.is_empty())
+            } else {
+                None
+            };
 
             let tid_sel = tid.clone();
             let mut crumb = row()
@@ -239,7 +256,10 @@ fn build_pane_tab_bar(
             } else {
                 None
             };
-            let stem = filename_stem_from_rel_path(&tab.rel_path);
+            let stem = match tab.kind {
+                KbTabKind::Note => filename_stem_from_rel_path(&tab.rel_path),
+                KbTabKind::GlobalGraph | KbTabKind::DataView { .. } => tab.title.clone(),
+            };
             let status_dot = tab_status_dot(tab, t);
 
             let tid_sel = tid.clone();
@@ -350,8 +370,10 @@ fn build_pane_tab_bar(
     // ONLY 4 whisper-quiet 22×22 muted icons on primary pane 0 (3 on secondary pane 1)
     let mut actions = row().gap(2.0).center_y();
 
-    // 1. Reading / Live-Preview 1-click toggle icon
-    if let Some(tab) = active_tab {
+    // 1. Reading / Live-Preview 1-click toggle icon (only on Markdown note tabs)
+    if let Some(tab) = active_tab
+        && tab.kind == KbTabKind::Note
+    {
         let is_reading = tab.editor.view_mode == ViewMode::Reading;
         let tid_mode = tab.id.clone();
         let mode_label = if is_reading {
@@ -588,7 +610,9 @@ fn mount_pane_more_popover(
         .padding(6.0)
         .gap(2.0);
 
-    if let Some(tab) = active_tab {
+    if let Some(tab) = active_tab
+        && tab.kind == KbTabKind::Note
+    {
         let is_source = tab.editor.view_mode == ViewMode::Source;
         let is_bookmarked = state
             .kb
@@ -600,6 +624,7 @@ fn mount_pane_more_popover(
         let tid_src = tab.id.clone();
         let tid_pin = tab.id.clone();
         let tid_save = tab.id.clone();
+        let tid_send = tab.id.clone();
         let kid_bm = tab.kb_id.clone();
         let rel_bm = tab.rel_path.clone();
         let title_bm = tab.title.clone();
@@ -790,6 +815,34 @@ fn mount_pane_more_popover(
         ));
 
         menu_col = menu_col.child(el().py(3.0).child(hairline(t.hairline).w_full().a11y_hidden()));
+
+        // Send to Thread (Slice 6: opens Home Composer with @note:<title> chip attached)
+        menu_col = menu_col.child(instant_interactive(
+            row()
+                .key("kb-menu-send-to-thread")
+                .role("menuitem")
+                .label("发送到会话")
+                .cursor(cursor)
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.kb.pane_more_menu_open = None;
+                    s.kb_send_tab_to_thread(&tid_send, tx);
+                })
+                .child(icon(&icons::ARROW_UP, 12.5).color(t.text_secondary).a11y_hidden())
+                .child(
+                    text("发送到会话")
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                ),
+        ));
 
         // Rename (focuses Editable Inline Title directly in place!)
         menu_col = menu_col.child(instant_interactive(

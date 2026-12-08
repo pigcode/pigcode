@@ -54,6 +54,12 @@ use crate::storage::{
 };
 
 use super::assets::{AssetUploadChunkInput, KbAssetError, KbAssetStore};
+use super::batch::{
+    BatchExecutionOutcome, ExtendedBatchRollback, KbBatchOp, KbDiffPreviewItem, KbWriteNoteInput,
+    SingleWriteOutcome, execute_batch_ops_on_engine, execute_write_note_on_engine,
+    preview_batch_ops_on_engine, preview_delete_on_engine, preview_rename_on_engine,
+    preview_schema_op_on_engine, preview_write_note_on_engine, rollback_batch_on_engine,
+};
 use super::bookmarks::{KbBookmarksError, load_bookmarks, save_bookmarks};
 use super::convert::{
     backlink_to_wire, data_view_from_wire, data_view_to_wire, diagnostic_to_wire,
@@ -1882,10 +1888,7 @@ impl KnowledgeBaseManager {
 
         enum RestoreOutcome {
             Single(Box<KbNoteDetail>),
-            Batch {
-                restored_notes: Vec<(String, String, u64, String)>,
-                removed_paths: Vec<String>,
-            },
+            Batch(ExtendedBatchRollback),
         }
 
         let outcome = tokio::task::spawn_blocking(move || {
@@ -1893,24 +1896,8 @@ impl KnowledgeBaseManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(ref bg) = params.batch_group_id {
-                let res = guard.rollback_batch(bg, &actor_owned)?;
-                let mut restored_notes = Vec::with_capacity(res.restored_paths.len());
-                for p in res.restored_paths {
-                    if let Ok(Some(sum)) = guard.index().get_note_summary_by_path(&p) {
-                        restored_notes.push((
-                            sum.note_key,
-                            sum.rel_path,
-                            sum.revision.max(0) as u64,
-                            sum.content_sha256,
-                        ));
-                    } else {
-                        restored_notes.push((format!("path:{p}"), p, 1, String::new()));
-                    }
-                }
-                Ok::<_, EngineError>(RestoreOutcome::Batch {
-                    restored_notes,
-                    removed_paths: res.removed_paths,
-                })
+                let res = rollback_batch_on_engine(&mut guard, bg, &actor_owned)?;
+                Ok::<_, EngineError>(RestoreOutcome::Batch(res))
             } else if let Some(ref snap_id) = params.snapshot_id {
                 let detail = guard.restore_snapshot(&snap_id.0, &actor_owned)?;
                 Ok(RestoreOutcome::Single(Box::new(note_detail_to_wire(
@@ -1946,15 +1933,16 @@ impl KnowledgeBaseManager {
                     backup_batch_group_id: None,
                 })
             }
-            RestoreOutcome::Batch {
-                restored_notes,
-                removed_paths,
-            } => {
-                for removed in &removed_paths {
+            RestoreOutcome::Batch(res) => {
+                for removed in &res.removed_moved_paths {
                     self.suppress_delete(&kb_id, removed);
                 }
-                let mut paths = Vec::with_capacity(restored_notes.len());
-                for (note_key, rel_path, revision, sha) in restored_notes {
+                let mut paths = Vec::with_capacity(
+                    res.restored_notes.len()
+                        + res.removed_created_notes.len()
+                        + res.restored_schemas.len(),
+                );
+                for (note_key, rel_path, revision, sha) in res.restored_notes {
                     if !sha.is_empty() {
                         self.suppress_write_sha(&kb_id, &rel_path, &sha);
                     }
@@ -1968,6 +1956,34 @@ impl KnowledgeBaseManager {
                         kind: KbNoteChangeKind::Restored,
                         actor: actor.to_owned(),
                         batch_group_id: batch_group_id_for_event.clone(),
+                    });
+                }
+                for (note_key, rel_path, revision) in res.removed_created_notes {
+                    self.suppress_delete(&kb_id, &rel_path);
+                    paths.push(rel_path.clone());
+                    self.emit_event(HostEvent::KbNoteChanged {
+                        kb_id: kb_id.clone(),
+                        note_key,
+                        rel_path,
+                        previous_rel_path: None,
+                        revision,
+                        kind: KbNoteChangeKind::Deleted,
+                        actor: actor.to_owned(),
+                        batch_group_id: batch_group_id_for_event.clone(),
+                    });
+                }
+                for schema_rec in res.restored_schemas {
+                    if let Some(ref bytes) = schema_rec.restored_bytes {
+                        self.suppress_write_bytes(&kb_id, &schema_rec.rel_path, bytes);
+                    } else {
+                        self.suppress_delete(&kb_id, &schema_rec.rel_path);
+                    }
+                    paths.push(schema_rec.rel_path);
+                    self.emit_event(HostEvent::KbSchemaChanged {
+                        kb_id: kb_id.clone(),
+                        kind: schema_rec.kind,
+                        slug: Some(schema_rec.slug),
+                        removed: schema_rec.removed,
                     });
                 }
                 Ok(KbHistoryRestoreResult {
@@ -2912,6 +2928,220 @@ impl KnowledgeBaseManager {
                     kb_id.0
                 ))
             })
+    }
+
+    // -----------------------------------------------------------------------
+    // Slice 6 Agent Write Previews & Atomic Batch Execution
+    // -----------------------------------------------------------------------
+
+    /// Previews a `kb_write_note` operation (unified Markdown diff + soft diagnostics) without
+    /// mutating disk.
+    pub async fn preview_agent_write_note(
+        &self,
+        kb_id: &KbId,
+        input: KbWriteNoteInput,
+    ) -> Result<KbDiffPreviewItem, KbManagerError> {
+        let (_, managed) = self.resolve_managed(kb_id).await?;
+        let engine_arc = Arc::clone(&managed.engine);
+        let kb_id_owned = kb_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            preview_write_note_on_engine(&kb_id_owned, &mut guard, &input)
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB preview_write_note join error: {err}")))?
+    }
+
+    /// Executes a `kb_write_note` operation with mandatory pre-write `AgentWrite` snapshot,
+    /// watcher echo suppression, and `HostEvent::KbNoteChanged` broadcast.
+    pub async fn execute_agent_write_note(
+        &self,
+        kb_id: &KbId,
+        input: KbWriteNoteInput,
+        actor: &str,
+    ) -> Result<SingleWriteOutcome, KbManagerError> {
+        let (_, managed) = self.resolve_managed(kb_id).await?;
+        let engine_arc = Arc::clone(&managed.engine);
+        let kb_id_owned = kb_id.clone();
+        let actor_owned = actor.to_owned();
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            execute_write_note_on_engine(&kb_id_owned, &mut guard, &input, &actor_owned)
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB execute_write_note join error: {err}")))??;
+
+        self.suppress_write_sha(kb_id, &outcome.note.rel_path, &outcome.content_sha256);
+        self.emit_event(HostEvent::KbNoteChanged {
+            kb_id: kb_id.clone(),
+            note_key: outcome.note.note_key.clone(),
+            rel_path: outcome.note.rel_path.clone(),
+            previous_rel_path: None,
+            revision: outcome.revision,
+            kind: outcome.kind,
+            actor: actor.to_owned(),
+            batch_group_id: None,
+        });
+
+        Ok(outcome)
+    }
+
+    /// Pre-validates all `ops` in a `kb_propose_batch` call and computes per-op unified diffs and
+    /// Schema soft diagnostics without mutating disk.
+    pub async fn preview_agent_batch(
+        &self,
+        kb_id: &KbId,
+        ops: Vec<KbBatchOp>,
+    ) -> Result<Vec<KbDiffPreviewItem>, KbManagerError> {
+        let (_, managed) = self.resolve_managed(kb_id).await?;
+        let engine_arc = Arc::clone(&managed.engine);
+        let kb_id_owned = kb_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            preview_batch_ops_on_engine(&kb_id_owned, &mut guard, &ops)
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB preview_batch join error: {err}")))?
+    }
+
+    /// Executes all non-excluded `ops` atomically under one shared `batch_group_id`, suppressing
+    /// watcher echo and emitting `KbNoteChanged` / `KbSchemaChanged`.
+    pub async fn execute_agent_batch(
+        &self,
+        kb_id: &KbId,
+        ops: Vec<KbBatchOp>,
+        excluded_indices: HashSet<usize>,
+        actor: &str,
+    ) -> Result<BatchExecutionOutcome, KbManagerError> {
+        let (record, managed) = self.resolve_managed(kb_id).await?;
+        let engine_arc = Arc::clone(&managed.engine);
+        let kb_id_owned = kb_id.clone();
+        let actor_owned = actor.to_owned();
+        let retention_days = record.trash_retention_days;
+        let batch_group_id = pigcode_kb::new_batch_group_id();
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            execute_batch_ops_on_engine(
+                &kb_id_owned,
+                &mut guard,
+                &batch_group_id,
+                &ops,
+                &excluded_indices,
+                &actor_owned,
+                retention_days,
+            )
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB execute_batch join error: {err}")))??;
+
+        for (rel, sha) in &outcome.side_effects.suppress_write_shas {
+            self.suppress_write_sha(kb_id, rel, sha);
+        }
+        for (rel, bytes) in &outcome.side_effects.suppress_write_bytes {
+            self.suppress_write_bytes(kb_id, rel, bytes);
+        }
+        for rel in &outcome.side_effects.suppress_deletes {
+            self.suppress_delete(kb_id, rel);
+        }
+        for evt in &outcome.side_effects.note_events {
+            self.emit_event(HostEvent::KbNoteChanged {
+                kb_id: kb_id.clone(),
+                note_key: evt.note_key.clone(),
+                rel_path: evt.rel_path.clone(),
+                previous_rel_path: evt.previous_rel_path.clone(),
+                revision: evt.revision,
+                kind: evt.kind,
+                actor: actor.to_owned(),
+                batch_group_id: Some(outcome.batch_group_id.clone()),
+            });
+        }
+        for evt in &outcome.side_effects.schema_events {
+            self.emit_event(HostEvent::KbSchemaChanged {
+                kb_id: kb_id.clone(),
+                kind: evt.kind,
+                slug: evt.slug.clone(),
+                removed: evt.removed,
+            });
+        }
+
+        Ok(outcome)
+    }
+
+    /// Previews a `kb_rename_note` operation (impacted backlink count, affected paths, diff).
+    pub async fn preview_agent_rename_note(
+        &self,
+        kb_id: &KbId,
+        from_rel_path: String,
+        to_rel_path: String,
+        base_revision: Option<u64>,
+    ) -> Result<KbDiffPreviewItem, KbManagerError> {
+        let (_, managed) = self.resolve_managed(kb_id).await?;
+        let engine_arc = Arc::clone(&managed.engine);
+        let kb_id_owned = kb_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            preview_rename_on_engine(
+                &kb_id_owned,
+                &mut guard,
+                0,
+                &from_rel_path,
+                &to_rel_path,
+                base_revision,
+            )
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB preview_rename join error: {err}")))?
+    }
+
+    /// Previews a `kb_delete_note` operation (unified diff vs `/dev/null`, ALWAYS high-risk).
+    pub async fn preview_agent_delete_note(
+        &self,
+        kb_id: &KbId,
+        rel_path: String,
+        base_revision: Option<u64>,
+    ) -> Result<KbDiffPreviewItem, KbManagerError> {
+        let (_, managed) = self.resolve_managed(kb_id).await?;
+        let engine_arc = Arc::clone(&managed.engine);
+        let kb_id_owned = kb_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            preview_delete_on_engine(&kb_id_owned, &mut guard, 0, &rel_path, base_revision)
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB preview_delete join error: {err}")))?
+    }
+
+    /// Previews a `kb_upsert_schema` (`NoteType` or `DataView` create/update/delete) operation
+    /// with pretty JSON diff (ALWAYS high-risk).
+    pub async fn preview_agent_schema_op(
+        &self,
+        kb_id: &KbId,
+        op: KbBatchOp,
+    ) -> Result<KbDiffPreviewItem, KbManagerError> {
+        let (_, managed) = self.resolve_managed(kb_id).await?;
+        let engine_arc = Arc::clone(&managed.engine);
+        tokio::task::spawn_blocking(move || {
+            let guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            preview_schema_op_on_engine(&guard, 0, &op)
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB preview_schema join error: {err}")))?
     }
 
     // -----------------------------------------------------------------------

@@ -24,7 +24,9 @@ use pigcode_protocol::kb::{
     KbBacklinkItem, KbBookmarkItem, KbBookmarksListParams, KbBookmarksListResult,
     KbBookmarksSetParams, KbBookmarksSetResult, KbConfigureParams, KbConfigureResult,
     KbConflictDetail, KbCreateParams, KbCreateResult, KbDailyOpenParams, KbDailyOpenResult,
-    KbHistoryDiffParams, KbHistoryDiffResult,
+    KbDataView, KbDistillCommitParams, KbDistillCommitResult, KbDistillDraft,
+    KbDistillPreviewParams, KbDistillPreviewResult, KbGraphGlobalParams, KbGraphLocalParams,
+    KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult,
     KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult,
     KbId, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksOutlinksParams,
     KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams, KbMountProjectResult,
@@ -36,8 +38,11 @@ use pigcode_protocol::kb::{
     KbSubscribeParams, KbSubscribeResult, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
     KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashItem, KbTrashListParams,
     KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeParams,
-    KbTreeResult, KbTypeListParams, KbTypeListResult, KbUnmountProjectParams,
-    KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
+    KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult,
+    KbTypeUpsertParams, KbTypeUpsertResult, KbUnmountProjectParams, KbUnmountProjectResult,
+    KbUnregisterParams, KbUnregisterResult, KbViewDeleteParams, KbViewDeleteResult,
+    KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult, KbViewUpsertParams,
+    KbViewUpsertResult,
 };
 use pigcode_protocol::methods::{
     AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
@@ -998,6 +1003,53 @@ pub enum BridgeCommand {
         host_id: HostId,
         kb_id: KbId,
     },
+    KbTypeUpsert {
+        host_id: HostId,
+        params: KbTypeUpsertParams,
+    },
+    KbTypeDelete {
+        host_id: HostId,
+        params: KbTypeDeleteParams,
+    },
+    KbGraphLocal {
+        host_id: HostId,
+        params: KbGraphLocalParams,
+    },
+    KbGraphGlobal {
+        host_id: HostId,
+        params: KbGraphGlobalParams,
+        tab_id: String,
+    },
+    KbViewList {
+        host_id: HostId,
+        kb_id: KbId,
+    },
+    KbViewQuery {
+        host_id: HostId,
+        params: KbViewQueryParams,
+        tab_id: String,
+    },
+    KbViewUpsert {
+        host_id: HostId,
+        params: KbViewUpsertParams,
+    },
+    KbViewDelete {
+        host_id: HostId,
+        params: KbViewDeleteParams,
+    },
+    KbNotePatchProperties {
+        host_id: HostId,
+        params: KbNoteUpdateParams,
+        refresh_view_tab_id: Option<String>,
+    },
+    KbDistillPreview {
+        host_id: HostId,
+        params: KbDistillPreviewParams,
+    },
+    KbDistillCommit {
+        host_id: HostId,
+        params: KbDistillCommitParams,
+    },
     KbTemplateList {
         host_id: HostId,
         kb_id: KbId,
@@ -1754,6 +1806,44 @@ pub enum BridgeEvent {
     KbTypesLoaded {
         kb_id: KbId,
         types: Vec<KbNoteType>,
+    },
+    KbTypeMutated {
+        kb_id: KbId,
+        toast: String,
+    },
+    KbGraphLocalLoaded {
+        result: Box<KbGraphResult>,
+    },
+    KbGraphGlobalLoaded {
+        tab_id: String,
+        result: Box<KbGraphResult>,
+    },
+    KbViewsLoaded {
+        kb_id: KbId,
+        views: Vec<KbDataView>,
+    },
+    KbViewQueried {
+        tab_id: String,
+        result: Box<KbViewQueryResult>,
+    },
+    KbViewMutated {
+        kb_id: KbId,
+        slug: String,
+        removed: bool,
+        toast: String,
+    },
+    KbNotePropertiesPatched {
+        kb_id: KbId,
+        note: Box<KbNoteDetail>,
+        refresh_view_tab_id: Option<String>,
+    },
+    KbDistillPreviewLoaded {
+        draft: Box<KbDistillDraft>,
+    },
+    KbDistillCommitted {
+        host_id: HostId,
+        kb_id: KbId,
+        note: Box<KbNoteDetail>,
     },
     KbTemplatesLoaded {
         kb_id: KbId,
@@ -5281,6 +5371,231 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     kb_id,
                     types: res.types,
                 });
+            }
+        }
+        BridgeCommand::KbTypeUpsert { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            let name = params.note_type.name.clone();
+            match dispatch_typed::<_, KbTypeUpsertResult>(
+                ctx,
+                &host_id,
+                shared::KB_TYPE_UPSERT,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(_) => ctx.emitter.send(BridgeEvent::KbTypeMutated {
+                    kb_id,
+                    toast: format!("已保存笔记类型「{name}」"),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("保存笔记类型失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbTypeDelete { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            let slug = params.slug.clone();
+            match dispatch_typed::<_, KbTypeDeleteResult>(
+                ctx,
+                &host_id,
+                shared::KB_TYPE_DELETE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(_) => ctx.emitter.send(BridgeEvent::KbTypeMutated {
+                    kb_id,
+                    toast: format!("已删除笔记类型「{slug}」"),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("删除笔记类型失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbGraphLocal { host_id, params } => {
+            match dispatch_typed::<_, KbGraphResult>(
+                ctx,
+                &host_id,
+                shared::KB_GRAPH_LOCAL,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbGraphLocalLoaded {
+                    result: Box::new(res),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("加载局部图谱失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbGraphGlobal {
+            host_id,
+            params,
+            tab_id,
+        } => {
+            match dispatch_typed::<_, KbGraphResult>(
+                ctx,
+                &host_id,
+                shared::KB_GRAPH_GLOBAL,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbGraphGlobalLoaded {
+                    tab_id,
+                    result: Box::new(res),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("加载全局图谱失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbViewList { host_id, kb_id } => {
+            let params = KbViewListParams {
+                kb_id: kb_id.clone(),
+            };
+            if let Ok(res) = dispatch_typed::<_, KbViewListResult>(
+                ctx,
+                &host_id,
+                shared::KB_VIEW_LIST,
+                Some(&params),
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::KbViewsLoaded {
+                    kb_id,
+                    views: res.views,
+                });
+            }
+        }
+        BridgeCommand::KbViewQuery {
+            host_id,
+            params,
+            tab_id,
+        } => {
+            match dispatch_typed::<_, KbViewQueryResult>(
+                ctx,
+                &host_id,
+                shared::KB_VIEW_QUERY,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbViewQueried {
+                    tab_id,
+                    result: Box::new(res),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("查询数据视图失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbViewUpsert { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            let slug = params.view.slug.clone();
+            let name = params.view.name.clone();
+            match dispatch_typed::<_, KbViewUpsertResult>(
+                ctx,
+                &host_id,
+                shared::KB_VIEW_UPSERT,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(_) => ctx.emitter.send(BridgeEvent::KbViewMutated {
+                    kb_id,
+                    slug,
+                    removed: false,
+                    toast: format!("已保存数据视图「{name}」"),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("保存数据视图失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbViewDelete { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            let slug = params.slug.clone();
+            match dispatch_typed::<_, KbViewDeleteResult>(
+                ctx,
+                &host_id,
+                shared::KB_VIEW_DELETE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(_) => ctx.emitter.send(BridgeEvent::KbViewMutated {
+                    kb_id,
+                    slug: slug.clone(),
+                    removed: true,
+                    toast: format!("已删除数据视图「{slug}」"),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("删除数据视图失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbNotePatchProperties {
+            host_id,
+            params,
+            refresh_view_tab_id,
+        } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbNoteUpdateResult>(
+                ctx,
+                &host_id,
+                shared::KB_NOTE_UPDATE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbNotePropertiesPatched {
+                    kb_id,
+                    note: Box::new(res.note),
+                    refresh_view_tab_id,
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("更新属性失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbDistillPreview { host_id, params } => {
+            match dispatch_typed::<_, KbDistillPreviewResult>(
+                ctx,
+                &host_id,
+                shared::KB_DISTILL_PREVIEW,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbDistillPreviewLoaded {
+                    draft: Box::new(res.draft),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("生成沉淀预览失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbDistillCommit { host_id, params } => {
+            let kb_id = params.kb_id.clone();
+            match dispatch_typed::<_, KbDistillCommitResult>(
+                ctx,
+                &host_id,
+                shared::KB_DISTILL_COMMIT,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbDistillCommitted {
+                    host_id,
+                    kb_id,
+                    note: Box::new(res.note),
+                }),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("沉淀到知识库失败: {err}"))),
             }
         }
         BridgeCommand::KbTemplateList { host_id, kb_id } => {

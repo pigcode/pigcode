@@ -400,6 +400,11 @@ pub(crate) async fn run_respond_approval(
     inner: &DesktopRpcInner,
     params: Option<Value>,
 ) -> RpcResult {
+    let updated_input = params
+        .as_ref()
+        .and_then(|v| v.get("updatedInput").or_else(|| v.get("updated_input")))
+        .filter(|v| !v.is_null())
+        .cloned();
     let parsed: RunRespondApprovalParams = decode_required_params(params)?;
     if parsed.request_id.0.trim().is_empty() {
         return Err(RpcError::new(
@@ -412,7 +417,12 @@ pub(crate) async fn run_respond_approval(
         .deps
         .scheduler
         .approvals()
-        .respond_approval(&parsed.request_id, parsed.decision, parsed.reason)
+        .respond_approval_with_input(
+            &parsed.request_id,
+            parsed.decision,
+            parsed.reason,
+            updated_input,
+        )
         .await
         .map_err(map_approval_error)?;
 

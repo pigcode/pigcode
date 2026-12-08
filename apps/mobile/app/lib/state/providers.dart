@@ -81,3 +81,11 @@ final Provider<String> deviceNameProvider = Provider<String>(
 final Provider<Duration> reconnectBaseDelayProvider = Provider<Duration>(
   (ref) => const Duration(seconds: 2),
 );
+
+/// Whether the Knowledge Base workspace & Thread ↔ KB integration points are
+/// enabled in this build (override to `true` in KB widget tests).
+final Provider<bool> kbFeatureEnabledProvider = Provider<bool>(
+  (ref) =>
+      const bool.fromEnvironment('PIGCODE_ENABLE_KB', defaultValue: false) ||
+      const bool.fromEnvironment('PIGCODE_KB_INITIAL', defaultValue: false),
+);

@@ -8,6 +8,7 @@ import '../../state/kb.dart';
 import 'kb_browser_pane.dart';
 import 'kb_editor_view.dart';
 import 'kb_sheets.dart';
+import 'kb_template_sheet.dart';
 
 /// Top-level quiet Mobile Knowledge Base browser workspace.
 ///
@@ -17,9 +18,14 @@ import 'kb_sheets.dart';
 /// note pushes [KbNoteEditorPage] full-screen, hiding both this header and the
 /// app bottom navigation bar.
 class KbWorkspacePage extends ConsumerStatefulWidget {
-  const KbWorkspacePage({super.key, this.onNavigateToHosts});
+  const KbWorkspacePage({
+    super.key,
+    this.onNavigateToHosts,
+    this.onNavigateToThreads,
+  });
 
   final VoidCallback? onNavigateToHosts;
+  final VoidCallback? onNavigateToThreads;
 
   @override
   ConsumerState<KbWorkspacePage> createState() => _KbWorkspacePageState();
@@ -47,6 +53,7 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
           builder: (_) => KbNoteEditorPage(
             autofocusInlineTitle: autofocusInlineTitle,
             onNavigateToHosts: widget.onNavigateToHosts,
+            onNavigateToThreads: widget.onNavigateToThreads,
           ),
         ),
       );
@@ -218,6 +225,20 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
                 final tab = await notifier.createBlankNote();
                 if (tab != null && mounted) {
                   await _openEditorRouteIfCompact(autofocusInlineTitle: true);
+                }
+              },
+            ),
+            const PigcodeHairline(indent: 52),
+            _QuickSheetRow(
+              key: const ValueKey<String>('kb-quick-template-button'),
+              icon: Icons.description_outlined,
+              label: '从模板新建',
+              enabled: kbState.isOnline && kbState.activeKbId != null,
+              onTap: () async {
+                Navigator.of(sheetCtx).pop();
+                final tab = await showKbTemplateCreateSheet(context, ref);
+                if (tab != null && mounted) {
+                  await _openEditorRouteIfCompact();
                 }
               },
             ),
@@ -450,6 +471,8 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
                                 searchActive: _searchActive,
                                 onSearchActiveChanged: (v) =>
                                     setState(() => _searchActive = v),
+                                onNavigateToHosts: widget.onNavigateToHosts,
+                                onNavigateToThreads: widget.onNavigateToThreads,
                                 onNoteOpened: (_, {autofocusInlineTitle = false}) {},
                               ),
                             ),
@@ -457,6 +480,7 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
                             Expanded(
                               child: KbEditorView(
                                 onNavigateToHosts: widget.onNavigateToHosts,
+                                onNavigateToThreads: widget.onNavigateToThreads,
                               ),
                             ),
                           ],
@@ -466,6 +490,8 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
                         searchActive: _searchActive,
                         onSearchActiveChanged: (v) =>
                             setState(() => _searchActive = v),
+                        onNavigateToHosts: widget.onNavigateToHosts,
+                        onNavigateToThreads: widget.onNavigateToThreads,
                         onNoteOpened: (_, {autofocusInlineTitle = false}) =>
                             unawaited(
                               _openEditorRouteIfCompact(

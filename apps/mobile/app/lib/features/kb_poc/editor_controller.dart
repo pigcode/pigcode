@@ -206,6 +206,13 @@ class KbEditorController extends ChangeNotifier {
       insertText: '```mermaid\nflowchart LR\n  A --> B\n```',
       isSlash: true,
     ),
+    CompletionItem(
+      id: 'template',
+      label: '套用模板',
+      subtitle: '从知识库模板插入内容',
+      insertText: '',
+      isSlash: true,
+    ),
   ];
 
   DocumentBuffer _document;

@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -29,17 +30,27 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
-use pigcode_host::agents::adapter::CancelSignal;
+use pigcode_host::agents::adapter::{
+    AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentFeatures,
+    AgentLaunchConfig, AgentSlashCommand, BoxFuture, CancelSignal, CreateSessionRequest,
+    RunEventSink, SendTurnRequest, TurnOutcome,
+};
 use pigcode_host::agents::approval::is_auto_approved_tool;
 use pigcode_host::agents::mcp_bridge::{McpBridgeEndpoint, ToolCallContext};
-use pigcode_host::kb::{KB_ASSET_MAX_CHUNK_BYTES, sha256_hex};
+use pigcode_host::agents::scheduler::StartRunRequest;
+use pigcode_host::kb::{
+    BUILTIN_TOOL_KB_DELETE_NOTE, BUILTIN_TOOL_KB_PROPOSE_BATCH, BUILTIN_TOOL_KB_RENAME_NOTE,
+    BUILTIN_TOOL_KB_UPSERT_SCHEMA, BUILTIN_TOOL_KB_WRITE_NOTE, KB_ASSET_MAX_CHUNK_BYTES,
+    sha256_hex,
+};
 use pigcode_host::storage::{
-    CURRENT_SCHEMA_VERSION, NewThread, NewThreadEvent,
+    CURRENT_SCHEMA_VERSION, NewAgentSession, NewRun, NewThread, NewThreadEvent,
 };
 use pigcode_host::transport::AuthenticatedPeer;
 use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
 use pigcode_protocol::domain::{
-    DeviceId, DevicePlatform, DeviceRole, HostEvent, PermissionMode, RunId, ThreadEventPayload,
+    AgentModelOption, ApprovalDecision, DeviceId, DevicePlatform, DeviceRole, HostEvent,
+    PendingRequestKind, PendingRequestView, PermissionMode, RunId, RunStatus, ThreadEventPayload,
     ThreadId,
 };
 use pigcode_protocol::pairing::TransportChannel;
@@ -70,7 +81,8 @@ use pigcode_protocol::kb::{
     KbViewQueryParams, KbViewQueryResult, KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
 };
 use pigcode_protocol::methods::{
-    ProjectAddParams, ProjectAddResult, desktop_only, notifications, shared,
+    ProjectAddParams, ProjectAddResult, RunRespondApprovalResult, desktop_only, notifications,
+    shared,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError, RpcMessage, RpcRequest};
 use serde::Serialize;
@@ -2731,5 +2743,1652 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
     drop(lease_a);
     drop(lease_b);
     drop(lease_bad);
+    host.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Slice 6 Helpers: Real Pending Run Seeding & Approval Waiter
+// ---------------------------------------------------------------------------
+
+async fn seed_active_run_for_thread(
+    host: &HostRuntime,
+    thread_id: &ThreadId,
+    workspace_dir: &Path,
+) -> RunId {
+    let storage = host.storage().expect("storage");
+    let session = storage
+        .create_agent_session(NewAgentSession {
+            id: None,
+            thread_id: thread_id.clone(),
+            agent_id: "claude".to_owned(),
+            instance_id: None,
+            native_session_id: None,
+            cwd: workspace_dir.display().to_string(),
+            status: pigcode_host::storage::AgentSessionStatus::Active,
+            created_at: None,
+        })
+        .await
+        .expect("create agent session");
+    let run_id = RunId(format!("run_kb_s6_{}", Uuid::new_v4().simple()));
+    storage
+        .create_run(NewRun {
+            id: Some(run_id.clone()),
+            thread_id: thread_id.clone(),
+            agent_session_id: session.id,
+            status: RunStatus::Running,
+            started_at: None,
+        })
+        .await
+        .expect("create active run");
+    run_id
+}
+
+async fn next_pending_approval(
+    events_rx: &mut tokio::sync::broadcast::Receiver<HostEvent>,
+) -> PendingRequestView {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match events_rx.recv().await {
+                Ok(HostEvent::RequestPending { request })
+                    if request.kind == PendingRequestKind::Approval =>
+                {
+                    return request;
+                }
+                Ok(_) => {}
+                Err(err) => panic!("scheduler event bus failed while awaiting approval: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for HostEvent::RequestPending approval")
+}
+
+async fn mcp_call_tool(endpoint: &McpBridgeEndpoint, id: u64, name: &str, arguments: Value) -> Value {
+    mcp_post_json(
+        endpoint,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }),
+    )
+    .await
+}
+
+fn parse_mcp_ok_json(resp: &Value) -> Value {
+    assert_eq!(
+        resp["result"]["isError"],
+        json!(false),
+        "expected MCP tool success, got: {resp}"
+    );
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("MCP text content");
+    serde_json::from_str(text).expect("parse MCP tool JSON result")
+}
+
+// ---------------------------------------------------------------------------
+// Test 6 (Slice 6): Write MCP Tools Policy Matrix, ApprovalBridge & Snapshots
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn kb_slice6_write_mcp_policy_matrix_and_approval_bridge() {
+    // 0. CRITICAL SAFETY INVARIANT: NONE of the 5 write tools may EVER be auto-approved!
+    for write_tool in [
+        BUILTIN_TOOL_KB_WRITE_NOTE,
+        BUILTIN_TOOL_KB_PROPOSE_BATCH,
+        BUILTIN_TOOL_KB_RENAME_NOTE,
+        BUILTIN_TOOL_KB_DELETE_NOTE,
+        BUILTIN_TOOL_KB_UPSERT_SCHEMA,
+    ] {
+        assert!(
+            !is_auto_approved_tool(write_tool),
+            "SAFETY VIOLATION: write tool `{write_tool}` MUST NEVER be in BUILTIN_AUTO_APPROVE_TOOLS"
+        );
+        assert!(
+            !is_auto_approved_tool(&format!("mcp__pigcode__{write_tool}")),
+            "SAFETY VIOLATION: namespaced write tool `{write_tool}` MUST NEVER auto-approve"
+        );
+    }
+
+    let profile_dir = TempDir::new().expect("profile dir");
+    let workspace_dir = TempDir::new().expect("workspace dir");
+    let mut host = boot_test_host(profile_dir.path()).await;
+    let scheduler = host.scheduler().expect("scheduler").clone();
+    let mut events_rx = scheduler.subscribe_events();
+
+    // Setup Project A & Project B.
+    let dir_a = workspace_dir.path().join("proj-a");
+    let dir_b = workspace_dir.path().join("proj-b");
+    fs::create_dir_all(&dir_a).expect("mkdir proj-a");
+    fs::create_dir_all(&dir_b).expect("mkdir proj-b");
+
+    let proj_a: ProjectAddResult = desktop_call(
+        &host,
+        desktop_only::PROJECT_ADD,
+        &ProjectAddParams {
+            root_path: dir_a.display().to_string(),
+            name: Some("Project A".to_owned()),
+        },
+    )
+    .await
+    .expect("add proj A");
+    let proj_b: ProjectAddResult = desktop_call(
+        &host,
+        desktop_only::PROJECT_ADD,
+        &ProjectAddParams {
+            root_path: dir_b.display().to_string(),
+            name: Some("Project B".to_owned()),
+        },
+    )
+    .await
+    .expect("add proj B");
+
+    let thread_a = host
+        .storage()
+        .expect("storage")
+        .create_thread(NewThread {
+            id: None,
+            project_id: proj_a.project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Slice 6 Matrix".to_owned(),
+            default_agent_id: "claude".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("create thread A");
+    let run_a = seed_active_run_for_thread(&host, &thread_a.id, &dir_a).await;
+
+    // Create 4 KBs:
+    // - kb_ro: mounted to A with read_only
+    // - kb_appr: mounted to A with approval_write (+ ADR NoteType with required `status`)
+    // - kb_auto: mounted to A with auto_write
+    // - kb_other: mounted ONLY to B with auto_write (must be denied to Thread A!)
+    let kb_ro_root = workspace_dir.path().join("kb-ro");
+    let kb_appr_root = workspace_dir.path().join("kb-appr");
+    let kb_auto_root = workspace_dir.path().join("kb-auto");
+    let kb_other_root = workspace_dir.path().join("kb-other");
+
+    let kb_ro: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "ReadOnly KB".to_owned(),
+            root_path: Some(kb_ro_root.display().to_string()),
+            description: Some("Strict read-only".to_owned()),
+            global_enabled: Some(false),
+            default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .expect("create kb_ro");
+    let kb_appr: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "Approval KB".to_owned(),
+            root_path: Some(kb_appr_root.display().to_string()),
+            description: Some("Approval-gated writes".to_owned()),
+            global_enabled: Some(false),
+            default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .expect("create kb_appr");
+    let kb_auto: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "AutoWrite KB".to_owned(),
+            root_path: Some(kb_auto_root.display().to_string()),
+            description: Some("Safe auto-write".to_owned()),
+            global_enabled: Some(false),
+            default_agent_policy: Some(KbAgentPolicy::AutoWrite),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .expect("create kb_auto");
+    let kb_other: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "Project B Private KB".to_owned(),
+            root_path: Some(kb_other_root.display().to_string()),
+            description: Some("Unmounted for A".to_owned()),
+            global_enabled: Some(false),
+            default_agent_policy: Some(KbAgentPolicy::AutoWrite),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .expect("create kb_other");
+
+    // Mount KBs (testing project_override ?? default_agent_policy on kb_appr).
+    for (kb_id, proj_id, policy_override) in [
+        (&kb_ro.kb.id, &proj_a.project.id, None),
+        (
+            &kb_appr.kb.id,
+            &proj_a.project.id,
+            Some(KbAgentPolicy::ApprovalWrite),
+        ),
+        (&kb_auto.kb.id, &proj_a.project.id, None),
+        (&kb_other.kb.id, &proj_b.project.id, None),
+    ] {
+        let _: KbMountProjectResult = desktop_call(
+            &host,
+            desktop_only::KB_MOUNT_PROJECT,
+            &KbMountProjectParams {
+                kb_id: kb_id.clone(),
+                project_id: proj_id.clone(),
+                agent_policy_override: policy_override,
+            },
+        )
+        .await
+        .expect("mount kb");
+    }
+
+    // Add `adr` NoteType to kb_appr so soft diagnostics are verified on Agent writes.
+    let _: KbTypeUpsertResult = desktop_call(
+        &host,
+        shared::KB_TYPE_UPSERT,
+        &KbTypeUpsertParams {
+            kb_id: kb_appr.kb.id.clone(),
+            note_type: KbNoteType {
+                schema_version: KB_SCHEMA_VERSION,
+                slug: "adr".to_owned(),
+                name: "ADR".to_owned(),
+                icon: None,
+                color: None,
+                default_folder: Some("adr".to_owned()),
+                default_template: None,
+                fields: vec![KbFieldDef {
+                    key: "status".to_owned(),
+                    label: "Status".to_owned(),
+                    kind: KbFieldKind::Select,
+                    required: true,
+                    multiple: false,
+                    default_value: Some(json!("proposed")),
+                    options: vec![
+                        KbSelectOption {
+                            value: "proposed".to_owned(),
+                            label: "Proposed".to_owned(),
+                            color: None,
+                        },
+                        KbSelectOption {
+                            value: "accepted".to_owned(),
+                            label: "Accepted".to_owned(),
+                            color: None,
+                        },
+                    ],
+                    target_types: Vec::new(),
+                    description: None,
+                }],
+            },
+        },
+    )
+    .await
+    .expect("upsert adr type");
+
+    // Seed initial notes in kb_ro, kb_appr, kb_auto, kb_other.
+    for (kb_id, rel, body) in [
+        (&kb_ro.kb.id, "seed.md", "# Seed\n\nImmutable.\n"),
+        (
+            &kb_appr.kb.id,
+            "doc.md",
+            "# Doc\n\n## Overview\n\nOriginal overview.\n\n## Details\n\nOriginal details.\n",
+        ),
+        (&kb_auto.kb.id, "auto.md", "# Auto\n\nInitial auto content.\n"),
+        (
+            &kb_auto.kb.id,
+            "ref-auto.md",
+            "# Ref\n\nPoints to [[auto]].\n",
+        ),
+        (&kb_other.kb.id, "secret.md", "# Secret\n\nProject B only.\n"),
+    ] {
+        let _: KbNoteCreateResult = desktop_call(
+            &host,
+            shared::KB_NOTE_CREATE,
+            &KbNoteCreateParams {
+                kb_id: kb_id.clone(),
+                rel_path: rel.to_owned(),
+                title: None,
+                note_type: None,
+                body: body.to_owned(),
+                properties: None,
+                tags: Vec::new(),
+                aliases: Vec::new(),
+                source: None,
+            },
+        )
+        .await
+        .expect("seed note");
+    }
+
+    let bridge = host.mcp_bridge_handle().expect("mcp_bridge_handle");
+    let (_ctrl, cancel) = CancelSignal::channel();
+    let lease_a = bridge.issue_session_token(ToolCallContext {
+        host_id: host.host_id(),
+        thread_id: thread_a.id.clone(),
+        run_id: run_a.clone(),
+        bot_id: None,
+        initiator_kind: "user".to_owned(),
+        root_run_id: None,
+        handoff_depth: 0,
+        cancel,
+    });
+
+    // 1. Verify tools/list advertises all 10 KB MCP tools.
+    let list_tools = mcp_post_json(
+        lease_a.endpoint(),
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    let tool_names: Vec<String> = list_tools["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+        .collect();
+    for expected in [
+        "kb_list",
+        "kb_search",
+        "kb_read_note",
+        "kb_graph_neighbors",
+        "kb_query_view",
+        "kb_write_note",
+        "kb_propose_batch",
+        "kb_rename_note",
+        "kb_delete_note",
+        "kb_upsert_schema",
+    ] {
+        assert!(
+            tool_names.iter().any(|n| n == expected),
+            "tools/list missing `{expected}`: {tool_names:?}"
+        );
+    }
+
+    // 2. Base route (no session token) MUST fail closed on all 5 write tools!
+    let base_ep = bridge.endpoint();
+    for (tool, args) in [
+        (
+            "kb_write_note",
+            json!({ "kbId": kb_auto.kb.id.0, "relPath": "x.md", "content": "x" }),
+        ),
+        (
+            "kb_propose_batch",
+            json!({ "kbId": kb_auto.kb.id.0, "summary": "x", "ops": [{ "op": "create_note", "relPath": "x.md", "content": "x" }] }),
+        ),
+        (
+            "kb_rename_note",
+            json!({ "kbId": kb_auto.kb.id.0, "fromRelPath": "auto.md", "toRelPath": "auto2.md" }),
+        ),
+        (
+            "kb_delete_note",
+            json!({ "kbId": kb_auto.kb.id.0, "relPath": "auto.md" }),
+        ),
+        (
+            "kb_upsert_schema",
+            json!({ "kbId": kb_auto.kb.id.0, "kind": "note_type", "action": "delete", "slug": "adr" }),
+        ),
+    ] {
+        let resp = mcp_call_tool(&base_ep, 2, tool, args).await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "base route without session context must fail closed for `{tool}`: {resp}"
+        );
+    }
+
+    // 3. Same-host project scope isolation: Thread A CANNOT write to Project B's `kb_other`!
+    let cross_proj = mcp_call_tool(
+        lease_a.endpoint(),
+        3,
+        "kb_write_note",
+        json!({ "kbId": kb_other.kb.id.0, "relPath": "hacked.md", "content": "nope" }),
+    )
+    .await;
+    assert_eq!(cross_proj["result"]["isError"], json!(true));
+    assert!(!kb_other_root.join("hacked.md").exists());
+
+    // 4. `read_only` policy rejects ALL 5 write tools immediately with ZERO pending approvals!
+    for (tool, args) in [
+        (
+            "kb_write_note",
+            json!({ "kbId": kb_ro.kb.id.0, "relPath": "new.md", "content": "hi" }),
+        ),
+        (
+            "kb_propose_batch",
+            json!({ "kbId": kb_ro.kb.id.0, "summary": "ro test", "ops": [{ "op": "create_note", "relPath": "new.md", "content": "hi" }] }),
+        ),
+        (
+            "kb_rename_note",
+            json!({ "kbId": kb_ro.kb.id.0, "fromRelPath": "seed.md", "toRelPath": "seed2.md" }),
+        ),
+        (
+            "kb_delete_note",
+            json!({ "kbId": kb_ro.kb.id.0, "relPath": "seed.md" }),
+        ),
+        (
+            "kb_upsert_schema",
+            json!({
+                "kbId": kb_ro.kb.id.0,
+                "kind": "note_type",
+                "noteType": { "schemaVersion": 1, "slug": "spec", "name": "Spec", "fields": [] }
+            }),
+        ),
+    ] {
+        let resp = mcp_call_tool(lease_a.endpoint(), 4, tool, args).await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "read_only KB must immediately reject `{tool}`: {resp}"
+        );
+    }
+    assert!(!kb_ro_root.join("new.md").exists());
+    assert!(kb_ro_root.join("seed.md").is_file());
+    assert_eq!(scheduler.approvals().pending_waiter_count(), 0);
+
+    // 5. `approval_write` -> Reject leaves disk untouched!
+    let ep_clone = lease_a.endpoint().clone();
+    let kb_appr_id = kb_appr.kb.id.0.clone();
+    let write_reject_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep_clone,
+            5,
+            "kb_write_note",
+            json!({
+                "kbId": kb_appr_id,
+                "relPath": "adr/0001-rejected.md",
+                "content": "# Rejected\n",
+                "noteType": "adr",
+                "summary": "Propose ADR 0001"
+            }),
+        )
+        .await
+    });
+
+    let pending = next_pending_approval(&mut events_rx).await;
+    let appr_payload = pending.approval.as_ref().expect("approval payload");
+    assert_eq!(appr_payload.tool_name, "kb_write_note");
+    assert!(!appr_payload.allows_session_grant);
+    let input_json = appr_payload.input.as_ref().expect("structured input");
+    assert_eq!(input_json["kind"], json!("kb_batch_diff"));
+    assert_eq!(input_json["tool"], json!("kb_write_note"));
+    assert_eq!(input_json["kbId"], json!(kb_appr.kb.id.0));
+    assert_eq!(input_json["effectivePolicy"], json!("approval_write"));
+    assert_eq!(input_json["highRisk"], json!(false));
+    assert_eq!(input_json["items"][0]["op"], json!("create_note"));
+    assert!(
+        input_json["items"][0]["diff"]
+            .as_str()
+            .expect("diff")
+            .contains("+# Rejected")
+    );
+    // Soft diagnostic for missing required `status` field on `adr` NoteType!
+    assert!(
+        !input_json["items"][0]["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .is_empty(),
+        "preview must report soft Schema diagnostics"
+    );
+
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending.id.0,
+            "decision": ApprovalDecision::Deny,
+            "reason": "not ready yet"
+        }),
+    )
+    .await
+    .expect("deny approval");
+
+    let reject_resp = write_reject_task.await.expect("join reject task");
+    assert_eq!(reject_resp["result"]["isError"], json!(true));
+    assert!(
+        !kb_appr_root.join("adr/0001-rejected.md").exists(),
+        "rejected write MUST leave disk completely untouched"
+    );
+
+    // 6. `approval_write` -> Approve section edit + properties patch applies & records AgentWrite snapshot!
+    let ep_clone = lease_a.endpoint().clone();
+    let kb_appr_id = kb_appr.kb.id.0.clone();
+    let write_approve_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep_clone,
+            6,
+            "kb_write_note",
+            json!({
+                "kbId": kb_appr_id,
+                "relPath": "doc.md",
+                "section": { "heading": "Overview", "content": "Updated overview via section edit.", "mode": "replace" },
+                "noteType": "adr",
+                "propertiesPatch": { "status": "accepted" },
+                "baseRevision": 1
+            }),
+        )
+        .await
+    });
+
+    let pending2 = next_pending_approval(&mut events_rx).await;
+    assert_eq!(
+        pending2.approval.as_ref().expect("payload").tool_name,
+        "kb_write_note"
+    );
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending2.id.0,
+            "decision": ApprovalDecision::AllowOnce
+        }),
+    )
+    .await
+    .expect("approve write");
+
+    let approve_json = parse_mcp_ok_json(&write_approve_task.await.expect("join approve task"));
+    assert_eq!(approve_json["op"], json!("update_note"));
+    assert_eq!(approve_json["revision"], json!(2));
+    assert!(
+        approve_json["snapshotId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("snap_"))
+    );
+    assert!(
+        approve_json["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .is_empty(),
+        "valid status=accepted should yield 0 diagnostics"
+    );
+    let doc_on_disk = fs::read_to_string(kb_appr_root.join("doc.md")).expect("read doc.md");
+    assert!(doc_on_disk.contains("Updated overview via section edit."));
+    assert!(doc_on_disk.contains("Original details."));
+    assert!(doc_on_disk.contains("status: accepted"));
+
+    let hist_doc: KbHistoryListResult = desktop_call(
+        &host,
+        shared::KB_HISTORY_LIST,
+        &KbHistoryListParams {
+            kb_id: kb_appr.kb.id.clone(),
+            note_key: None,
+            rel_path: Some("doc.md".to_owned()),
+            batch_group_id: None,
+            limit: Some(5),
+        },
+    )
+    .await
+    .expect("history list doc.md");
+    assert!(
+        hist_doc
+            .snapshots
+            .iter()
+            .any(|s| s.reason == KbSnapshotReason::AgentWrite && s.actor.starts_with("agent:")),
+        "must record mandatory pre-write AgentWrite snapshot: {:?}",
+        hist_doc.snapshots
+    );
+
+    // 7. `auto_write` fast-path: kb_write_note, small (<=5) safe kb_propose_batch, low-impact rename!
+    let auto_write_resp = mcp_call_tool(
+        lease_a.endpoint(),
+        7,
+        "kb_write_note",
+        json!({
+            "kbId": kb_auto.kb.id.0,
+            "relPath": "auto.md",
+            "body": "# Auto\n\nFast-path auto-written v2.\n",
+            "baseRevision": 1
+        }),
+    )
+    .await;
+    let auto_write_json = parse_mcp_ok_json(&auto_write_resp);
+    assert_eq!(auto_write_json["revision"], json!(2));
+    assert!(auto_write_json["snapshotId"].as_str().is_some());
+
+    // Small safe batch (3 ops <= 5, no delete, no schema) fast-paths without approval!
+    let auto_batch_resp = mcp_call_tool(
+        lease_a.endpoint(),
+        8,
+        "kb_propose_batch",
+        json!({
+            "kbId": kb_auto.kb.id.0,
+            "summary": "Safe 3-op batch",
+            "ops": [
+                { "op": "create_note", "relPath": "notes/b1.md", "content": "# B1\n" },
+                { "op": "create_note", "relPath": "notes/b2.md", "content": "# B2\n" },
+                { "op": "patch_properties", "relPath": "auto.md", "propertiesPatch": { "owner": "agent" } }
+            ]
+        }),
+    )
+    .await;
+    let auto_batch_json = parse_mcp_ok_json(&auto_batch_resp);
+    assert_eq!(auto_batch_json["appliedCount"], json!(3));
+    assert_eq!(auto_batch_json["excludedCount"], json!(0));
+    assert!(
+        auto_batch_json["batchGroupId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("bg_"))
+    );
+    assert!(kb_auto_root.join("notes/b1.md").is_file());
+    assert!(kb_auto_root.join("notes/b2.md").is_file());
+
+    // Low-impact rename (1 backlink <= 5) fast-paths under auto_write!
+    let auto_rename_resp = mcp_call_tool(
+        lease_a.endpoint(),
+        9,
+        "kb_rename_note",
+        json!({
+            "kbId": kb_auto.kb.id.0,
+            "fromRelPath": "auto.md",
+            "toRelPath": "auto-renamed.md"
+        }),
+    )
+    .await;
+    let auto_rename_json = parse_mcp_ok_json(&auto_rename_resp);
+    assert_eq!(auto_rename_json["updatedBacklinks"], json!(1));
+    assert!(kb_auto_root.join("auto-renamed.md").is_file());
+    assert_eq!(scheduler.approvals().pending_waiter_count(), 0);
+
+    drop(lease_a);
+    host.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 7 (Slice 6): High-Risk Forced-Approval Floor under `auto_write`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn kb_slice6_high_risk_forced_approval_floor_under_auto_write() {
+    let profile_dir = TempDir::new().expect("profile dir");
+    let workspace_dir = TempDir::new().expect("workspace dir");
+    let mut host = boot_test_host(profile_dir.path()).await;
+    let scheduler = host.scheduler().expect("scheduler").clone();
+    let mut events_rx = scheduler.subscribe_events();
+
+    let proj_dir = workspace_dir.path().join("proj-hr");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj-hr");
+    let proj: ProjectAddResult = desktop_call(
+        &host,
+        desktop_only::PROJECT_ADD,
+        &ProjectAddParams {
+            root_path: proj_dir.display().to_string(),
+            name: Some("HighRisk Repo".to_owned()),
+        },
+    )
+    .await
+    .expect("project.add");
+
+    let thread = host
+        .storage()
+        .expect("storage")
+        .create_thread(NewThread {
+            id: None,
+            project_id: proj.project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "High Risk Floor Test".to_owned(),
+            default_agent_id: "claude".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("create thread");
+    let run_id = seed_active_run_for_thread(&host, &thread.id, &proj_dir).await;
+
+    let kb_root = workspace_dir.path().join("kb-auto-hr");
+    let kb: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "AutoWrite HighRisk KB".to_owned(),
+            root_path: Some(kb_root.display().to_string()),
+            description: Some("AutoWrite with strict high-risk floor".to_owned()),
+            global_enabled: Some(true),
+            default_agent_policy: Some(KbAgentPolicy::AutoWrite),
+            trash_retention_days: Some(30),
+        },
+    )
+    .await
+    .expect("create auto_write kb");
+
+    // Seed target note + 6 referencing notes (> 5 backlinks!) + a deletable note.
+    let _: KbNoteCreateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_CREATE,
+        &KbNoteCreateParams {
+            kb_id: kb.kb.id.clone(),
+            rel_path: "hub.md".to_owned(),
+            title: None,
+            note_type: None,
+            body: "# Hub\n\nWidely linked central note.\n".to_owned(),
+            properties: None,
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            source: None,
+        },
+    )
+    .await
+    .expect("create hub");
+    for i in 1..=6 {
+        let _: KbNoteCreateResult = desktop_call(
+            &host,
+            shared::KB_NOTE_CREATE,
+            &KbNoteCreateParams {
+                kb_id: kb.kb.id.clone(),
+                rel_path: format!("refs/ref-{i}.md"),
+                title: None,
+                note_type: None,
+                body: format!("# Ref {i}\n\nReferences [[hub]].\n"),
+                properties: None,
+                tags: Vec::new(),
+                aliases: Vec::new(),
+                source: None,
+            },
+        )
+        .await
+        .expect("create ref note");
+    }
+    let _: KbNoteCreateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_CREATE,
+        &KbNoteCreateParams {
+            kb_id: kb.kb.id.clone(),
+            rel_path: "obsolete.md".to_owned(),
+            title: None,
+            note_type: None,
+            body: "# Obsolete\n\nCandidate for soft-delete.\n".to_owned(),
+            properties: None,
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            source: None,
+        },
+    )
+    .await
+    .expect("create obsolete");
+
+    let bridge = host.mcp_bridge_handle().expect("mcp_bridge_handle");
+    let (_ctrl, cancel) = CancelSignal::channel();
+    let lease = bridge.issue_session_token(ToolCallContext {
+        host_id: host.host_id(),
+        thread_id: thread.id.clone(),
+        run_id,
+        bot_id: None,
+        initiator_kind: "user".to_owned(),
+        root_run_id: None,
+        handoff_depth: 0,
+        cancel,
+    });
+
+    // 1. `kb_delete_note` under `auto_write` MUST force approval & soft-delete to trash!
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb.kb.id.0.clone();
+    let del_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            101,
+            "kb_delete_note",
+            json!({ "kbId": kb_id_str, "relPath": "obsolete.md" }),
+        )
+        .await
+    });
+    let req_del = next_pending_approval(&mut events_rx).await;
+    let p_del = req_del.approval.as_ref().expect("delete payload");
+    assert_eq!(p_del.tool_name, "kb_delete_note");
+    assert_eq!(p_del.risk_level.as_deref(), Some("high"));
+    let in_del = p_del.input.as_ref().expect("input");
+    assert_eq!(in_del["highRisk"], json!(true));
+    assert_eq!(in_del["effectivePolicy"], json!("auto_write"));
+    assert_eq!(in_del["highRiskReasons"], json!(["delete_note"]));
+    assert_eq!(in_del["items"][0]["op"], json!("delete_note"));
+
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({ "requestId": req_del.id.0, "decision": ApprovalDecision::AllowOnce }),
+    )
+    .await
+    .expect("approve delete");
+    let del_json = parse_mcp_ok_json(&del_task.await.expect("join del"));
+    assert_eq!(del_json["deleted"], json!(true));
+    assert!(del_json["snapshotId"].as_str().is_some());
+    assert!(!kb_root.join("obsolete.md").exists());
+
+    // Confirm soft-delete (present in trash, restorable!).
+    let trash: KbTrashListResult = desktop_call(
+        &host,
+        shared::KB_TRASH_LIST,
+        &KbTrashListParams {
+            kb_id: kb.kb.id.clone(),
+        },
+    )
+    .await
+    .expect("list trash");
+    assert_eq!(trash.items.len(), 1);
+    assert_eq!(trash.items[0].original_path, "obsolete.md");
+    let _: KbNoteRestoreResult = desktop_call(
+        &host,
+        shared::KB_NOTE_RESTORE,
+        &KbNoteRestoreParams {
+            kb_id: kb.kb.id.clone(),
+            trash_id: trash.items[0].id.clone(),
+            target_rel_path: None,
+        },
+    )
+    .await
+    .expect("restore from trash");
+    assert!(kb_root.join("obsolete.md").is_file());
+
+    // 2. `kb_upsert_schema` under `auto_write` MUST force approval with JSON diff preview!
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb.kb.id.0.clone();
+    let schema_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            102,
+            "kb_upsert_schema",
+            json!({
+                "kbId": kb_id_str,
+                "kind": "note_type",
+                "noteType": {
+                    "schemaVersion": 1,
+                    "slug": "rfc",
+                    "name": "RFC Proposal",
+                    "fields": [
+                        { "key": "owner", "label": "Owner", "kind": "text", "required": true }
+                    ]
+                }
+            }),
+        )
+        .await
+    });
+    let req_schema = next_pending_approval(&mut events_rx).await;
+    let p_schema = req_schema.approval.as_ref().expect("schema payload");
+    assert_eq!(p_schema.tool_name, "kb_upsert_schema");
+    assert_eq!(p_schema.risk_level.as_deref(), Some("high"));
+    let in_schema = p_schema.input.as_ref().expect("input");
+    assert_eq!(in_schema["highRisk"], json!(true));
+    assert_eq!(in_schema["items"][0]["op"], json!("upsert_type"));
+    assert_eq!(in_schema["items"][0]["relPath"], json!(".pigcode-kb/types/rfc.json"));
+    assert!(
+        in_schema["items"][0]["diff"]
+            .as_str()
+            .expect("json diff")
+            .contains("\"slug\": \"rfc\"")
+    );
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({ "requestId": req_schema.id.0, "decision": ApprovalDecision::AllowOnce }),
+    )
+    .await
+    .expect("approve schema");
+    let schema_json = parse_mcp_ok_json(&schema_task.await.expect("join schema"));
+    assert_eq!(schema_json["slug"], json!("rfc"));
+    assert!(kb_root.join(".pigcode-kb/types/rfc.json").is_file());
+
+    // 3. 6-op `kb_propose_batch` (> 5 ops) under `auto_write` MUST force single-card approval!
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb.kb.id.0.clone();
+    let batch6_task = tokio::spawn(async move {
+        let ops: Vec<Value> = (1..=6)
+            .map(|i| {
+                json!({
+                    "op": "create_note",
+                    "relPath": format!("bulk/note-{i}.md"),
+                    "content": format!("# Bulk {i}\n")
+                })
+            })
+            .collect();
+        mcp_call_tool(
+            &ep,
+            103,
+            "kb_propose_batch",
+            json!({ "kbId": kb_id_str, "summary": "Create 6 notes", "ops": ops }),
+        )
+        .await
+    });
+    let req_b6 = next_pending_approval(&mut events_rx).await;
+    let in_b6 = req_b6
+        .approval
+        .as_ref()
+        .expect("b6")
+        .input
+        .as_ref()
+        .expect("b6 input");
+    assert_eq!(in_b6["highRisk"], json!(true));
+    assert_eq!(in_b6["highRiskReasons"], json!(["batch_size_exceeds_5"]));
+    assert_eq!(in_b6["items"].as_array().expect("items").len(), 6);
+    // Reject -> zero of the 6 notes created!
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({ "requestId": req_b6.id.0, "decision": ApprovalDecision::Deny }),
+    )
+    .await
+    .expect("deny batch 6");
+    let b6_resp = batch6_task.await.expect("join b6");
+    assert_eq!(b6_resp["result"]["isError"], json!(true));
+    assert!(!kb_root.join("bulk/note-1.md").exists());
+
+    // 4. Small 2-op `kb_propose_batch` containing a `delete_note` MUST force approval under `auto_write`!
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb.kb.id.0.clone();
+    let batch_del_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            104,
+            "kb_propose_batch",
+            json!({
+                "kbId": kb_id_str,
+                "summary": "Create replacement + delete old",
+                "ops": [
+                    { "op": "create_note", "relPath": "replacement.md", "content": "# New\n" },
+                    { "op": "delete_note", "relPath": "obsolete.md" }
+                ]
+            }),
+        )
+        .await
+    });
+    let req_bdel = next_pending_approval(&mut events_rx).await;
+    let in_bdel = req_bdel
+        .approval
+        .as_ref()
+        .expect("bdel")
+        .input
+        .as_ref()
+        .expect("bdel input");
+    assert_eq!(in_bdel["highRisk"], json!(true));
+    assert!(
+        in_bdel["highRiskReasons"]
+            .as_array()
+            .expect("reasons")
+            .contains(&json!("delete_note"))
+    );
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({ "requestId": req_bdel.id.0, "decision": ApprovalDecision::Deny }),
+    )
+    .await
+    .expect("deny bdel");
+    let _ = batch_del_task.await.expect("join bdel");
+    assert!(kb_root.join("obsolete.md").is_file());
+
+    // 5. `kb_rename_note` with 6 backlinks (> 5) under `auto_write` MUST force approval!
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb.kb.id.0.clone();
+    let rename_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            105,
+            "kb_rename_note",
+            json!({
+                "kbId": kb_id_str,
+                "fromRelPath": "hub.md",
+                "toRelPath": "core/central-hub.md"
+            }),
+        )
+        .await
+    });
+    let req_ren = next_pending_approval(&mut events_rx).await;
+    let p_ren = req_ren.approval.as_ref().expect("rename payload");
+    assert_eq!(p_ren.tool_name, "kb_rename_note");
+    assert_eq!(p_ren.risk_level.as_deref(), Some("high"));
+    let in_ren = p_ren.input.as_ref().expect("rename input");
+    assert_eq!(in_ren["highRisk"], json!(true));
+    assert_eq!(
+        in_ren["highRiskReasons"],
+        json!(["rename_backlinks_exceeds_5"])
+    );
+    assert_eq!(in_ren["items"][0]["affectedBacklinks"], json!(6));
+    assert_eq!(
+        in_ren["items"][0]["affectedPaths"]
+            .as_array()
+            .expect("affectedPaths")
+            .len(),
+        6
+    );
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({ "requestId": req_ren.id.0, "decision": ApprovalDecision::AllowOnce }),
+    )
+    .await
+    .expect("approve rename");
+    let ren_json = parse_mcp_ok_json(&rename_task.await.expect("join rename"));
+    assert_eq!(ren_json["updatedBacklinks"], json!(6));
+    assert!(kb_root.join("core/central-hub.md").is_file());
+    assert!(!kb_root.join("hub.md").exists());
+    let ref1 = fs::read_to_string(kb_root.join("refs/ref-1.md")).expect("read ref-1");
+    assert!(ref1.contains("central-hub"));
+
+    drop(lease);
+    host.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 8 (Slice 6): Batch Partial Exclusion (`excludedIndices`) + Atomic Rollback
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn kb_slice6_batch_partial_exclusion_and_atomic_one_click_rollback() {
+    let profile_dir = TempDir::new().expect("profile dir");
+    let workspace_dir = TempDir::new().expect("workspace dir");
+    let mut host = boot_test_host(profile_dir.path()).await;
+    let scheduler = host.scheduler().expect("scheduler").clone();
+    let mut events_rx = scheduler.subscribe_events();
+
+    let proj_dir = workspace_dir.path().join("proj-batch");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj-batch");
+    let proj: ProjectAddResult = desktop_call(
+        &host,
+        desktop_only::PROJECT_ADD,
+        &ProjectAddParams {
+            root_path: proj_dir.display().to_string(),
+            name: Some("Batch Repo".to_owned()),
+        },
+    )
+    .await
+    .expect("project.add");
+
+    let thread = host
+        .storage()
+        .expect("storage")
+        .create_thread(NewThread {
+            id: None,
+            project_id: proj.project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Partial Exclusion Test".to_owned(),
+            default_agent_id: "claude".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("create thread");
+    let run_id = seed_active_run_for_thread(&host, &thread.id, &proj_dir).await;
+
+    let kb_root = workspace_dir.path().join("kb-batch");
+    let kb: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "Batch Rollback KB".to_owned(),
+            root_path: Some(kb_root.display().to_string()),
+            description: Some("Testing partial exclusion & atomic batch rollback".to_owned()),
+            global_enabled: Some(true),
+            default_agent_policy: Some(KbAgentPolicy::ApprovalWrite),
+            trash_retention_days: Some(30),
+        },
+    )
+    .await
+    .expect("create kb");
+
+    let keep_untouched_before = "# Keep Me\n\nMust stay byte-identical when excluded.\n";
+    let patch_before = "# Patch Target\n\nOriginal body.\n";
+    for (rel, body) in [
+        ("keep-me.md", keep_untouched_before),
+        ("patch-me.md", patch_before),
+    ] {
+        let _: KbNoteCreateResult = desktop_call(
+            &host,
+            shared::KB_NOTE_CREATE,
+            &KbNoteCreateParams {
+                kb_id: kb.kb.id.clone(),
+                rel_path: rel.to_owned(),
+                title: None,
+                note_type: None,
+                body: body.to_owned(),
+                properties: None,
+                tags: Vec::new(),
+                aliases: Vec::new(),
+                source: None,
+            },
+        )
+        .await
+        .expect("seed batch note");
+    }
+
+    let bridge = host.mcp_bridge_handle().expect("mcp_bridge_handle");
+    let (_ctrl, cancel) = CancelSignal::channel();
+    let lease = bridge.issue_session_token(ToolCallContext {
+        host_id: host.host_id(),
+        thread_id: thread.id.clone(),
+        run_id,
+        bot_id: None,
+        initiator_kind: "user".to_owned(),
+        root_run_id: None,
+        handoff_depth: 0,
+        cancel,
+    });
+
+    // Propose 4-op batch: [0: create_note, 1: update_note (WILL EXCLUDE!), 2: patch_properties, 3: upsert_type].
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb.kb.id.0.clone();
+    let batch_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            201,
+            "kb_propose_batch",
+            json!({
+                "kbId": kb_id_str,
+                "summary": "4-op batch with partial exclusion",
+                "ops": [
+                    { "op": "create_note", "relPath": "created-in-batch.md", "content": "# Created\n\nNew content.\n" },
+                    { "op": "update_note", "relPath": "keep-me.md", "content": "# Overwritten\n" },
+                    { "op": "patch_properties", "relPath": "patch-me.md", "propertiesPatch": { "stage": "reviewed" } },
+                    {
+                        "op": "upsert_type",
+                        "noteType": {
+                            "schemaVersion": 1,
+                            "slug": "runbook",
+                            "name": "Runbook",
+                            "fields": []
+                        }
+                    }
+                ]
+            }),
+        )
+        .await
+    });
+
+    let pending = next_pending_approval(&mut events_rx).await;
+    let payload_in = pending
+        .approval
+        .as_ref()
+        .expect("payload")
+        .input
+        .as_ref()
+        .expect("input");
+    assert_eq!(payload_in["allowPartialExclusion"], json!(true));
+    assert_eq!(payload_in["items"].as_array().expect("items").len(), 4);
+
+    // Approve via Desktop RPC passing `updatedInput: { excludedIndices: [1] }`!
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending.id.0,
+            "decision": ApprovalDecision::AllowOnce,
+            "updatedInput": {
+                "excludedIndices": [1]
+            }
+        }),
+    )
+    .await
+    .expect("approve with excludedIndices=[1]");
+
+    let batch_json = parse_mcp_ok_json(&batch_task.await.expect("join batch"));
+    assert_eq!(batch_json["appliedCount"], json!(3));
+    assert_eq!(batch_json["excludedCount"], json!(1));
+    assert_eq!(batch_json["results"][0]["status"], json!("applied"));
+    assert_eq!(batch_json["results"][1]["status"], json!("excluded"));
+    assert_eq!(batch_json["results"][2]["status"], json!("applied"));
+    assert_eq!(batch_json["results"][3]["status"], json!("applied"));
+    let batch_group_id = batch_json["batchGroupId"]
+        .as_str()
+        .expect("batchGroupId")
+        .to_owned();
+
+    // Verify excluded item [1] was NEVER modified on disk, while [0], [2], [3] WERE applied!
+    assert_eq!(
+        fs::read_to_string(kb_root.join("keep-me.md")).expect("read keep-me"),
+        keep_untouched_before
+    );
+    assert!(kb_root.join("created-in-batch.md").is_file());
+    assert!(
+        fs::read_to_string(kb_root.join("patch-me.md"))
+            .expect("read patch-me")
+            .contains("stage: reviewed")
+    );
+    assert!(kb_root.join(".pigcode-kb/types/runbook.json").is_file());
+
+    // 1-click atomic rollback of the ENTIRE batch via `kb.history.restore(batchGroupId)`!
+    let rolled: KbHistoryRestoreResult = desktop_call(
+        &host,
+        shared::KB_HISTORY_RESTORE,
+        &KbHistoryRestoreParams {
+            kb_id: kb.kb.id.clone(),
+            snapshot_id: None,
+            batch_group_id: Some(batch_group_id),
+        },
+    )
+    .await
+    .expect("atomic rollback of batchGroupId");
+    assert!(rolled.restored_count >= 3);
+
+    // Every applied op [0], [2], [3] is cleanly undone!
+    assert!(
+        !kb_root.join("created-in-batch.md").exists(),
+        "batch rollback must delete newly created note"
+    );
+    assert_eq!(
+        fs::read_to_string(kb_root.join("patch-me.md")).expect("read restored patch-me"),
+        patch_before,
+        "batch rollback must restore exact pre-batch note content"
+    );
+    assert!(
+        !kb_root.join(".pigcode-kb/types/runbook.json").exists(),
+        "batch rollback must remove newly created NoteType schema"
+    );
+    assert_eq!(
+        fs::read_to_string(kb_root.join("keep-me.md")).expect("read keep-me"),
+        keep_untouched_before
+    );
+
+    // Also verify Mobile RPC JSON `reason` fallback (`{"excludedIndices":[0]}`) for typed clients!
+    let mobile_peer = make_mobile_peer("batch-s6");
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb.kb.id.0.clone();
+    let mobile_batch_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            202,
+            "kb_propose_batch",
+            json!({
+                "kbId": kb_id_str,
+                "summary": "Mobile typed reason fallback batch",
+                "ops": [
+                    { "op": "create_note", "relPath": "skip-mobile.md", "content": "# Skip\n" },
+                    { "op": "create_note", "relPath": "keep-mobile.md", "content": "# Keep\n" }
+                ]
+            }),
+        )
+        .await
+    });
+    let pending_m = next_pending_approval(&mut events_rx).await;
+    let _: RunRespondApprovalResult = mobile_call(
+        &host,
+        &mobile_peer,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending_m.id.0,
+            "decision": ApprovalDecision::AllowOnce,
+            "reason": "{\"excludedIndices\":[0]}"
+        }),
+    )
+    .await
+    .expect("mobile approve with JSON reason excludedIndices");
+    let mobile_json = parse_mcp_ok_json(&mobile_batch_task.await.expect("join mobile batch"));
+    assert_eq!(mobile_json["appliedCount"], json!(1));
+    assert_eq!(mobile_json["excludedCount"], json!(1));
+    assert!(!kb_root.join("skip-mobile.md").exists());
+    assert!(kb_root.join("keep-mobile.md").is_file());
+
+    drop(lease);
+    host.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 9 (Slice 6): Concise Run System-Prompt KB Manifest Injection & Isolation
+// ---------------------------------------------------------------------------
+
+struct CapturingPromptAdapter {
+    captured_prompts: Arc<Mutex<Vec<String>>>,
+    captured_mcp_urls: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl AgentAdapter for CapturingPromptAdapter {
+    fn id(&self) -> &str {
+        "kb-capture-mock"
+    }
+
+    fn display_name(&self) -> &str {
+        "KB Capture Mock"
+    }
+
+    fn features(&self) -> AgentFeatures {
+        AgentFeatures {
+            mcp_http: true,
+            ..AgentFeatures::default()
+        }
+    }
+
+    fn detect<'a>(
+        &'a self,
+        _config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
+        Box::pin(async {
+            Ok(AgentDetection {
+                available: true,
+                ..AgentDetection::default()
+            })
+        })
+    }
+
+    fn list_models<'a>(
+        &'a self,
+        _config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_commands<'a>(
+        &'a self,
+        _config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        request: CreateSessionRequest,
+    ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+        Box::pin(async move {
+            Ok(AdapterSessionHandle {
+                session_id: format!("sess_{}", request.host_session_id),
+                native_session_id: Some(format!("native_{}", request.host_session_id)),
+                live_only: true,
+            })
+        })
+    }
+
+    fn send<'a>(
+        &'a self,
+        request: SendTurnRequest,
+        _sink: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+        let prompts = Arc::clone(&self.captured_prompts);
+        let urls = Arc::clone(&self.captured_mcp_urls);
+        Box::pin(async move {
+            prompts
+                .lock()
+                .expect("lock prompts")
+                .push(request.prompt.clone());
+            urls.lock()
+                .expect("lock urls")
+                .push(request.mcp_endpoint.map(|e| e.url));
+            Ok(TurnOutcome {
+                native_session_id: request.native_session_id,
+                final_text: Some("captured".to_owned()),
+                stop_reason: Some("end_turn".to_owned()),
+                dispose_after_turn: false,
+                usage: None,
+            })
+        })
+    }
+
+    fn interrupt<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _run_id: &'a RunId,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn dispose<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn kb_slice6_concise_run_manifest_injection_zero_body_leak_and_scope_isolation() {
+    let profile_dir = TempDir::new().expect("profile dir");
+    let workspace_dir = TempDir::new().expect("workspace dir");
+
+    let captured_prompts = Arc::new(Mutex::new(Vec::new()));
+    let captured_mcp_urls = Arc::new(Mutex::new(Vec::new()));
+    let mock_adapter = Arc::new(CapturingPromptAdapter {
+        captured_prompts: Arc::clone(&captured_prompts),
+        captured_mcp_urls: Arc::clone(&captured_mcp_urls),
+    });
+
+    let mut cfg = HostConfig::local_default();
+    cfg.profile_dir = profile_dir.path().to_path_buf();
+    cfg.db_path = Some(profile_dir.path().join("pigcode.db"));
+    cfg.lan_port = None;
+    let mut opts = HostStartOptions::new(cfg);
+    opts.lan_config_override = Some(None);
+    opts.orphan_sweep_grace = Duration::from_millis(50);
+    opts.shutdown_grace = Duration::from_millis(200);
+    opts.extra_adapters.push(mock_adapter);
+
+    let mut host = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start host with capturing adapter");
+
+    let dir_a = workspace_dir.path().join("proj-manifest-a");
+    let dir_b = workspace_dir.path().join("proj-manifest-b");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&dir_b).expect("mkdir b");
+
+    let proj_a: ProjectAddResult = desktop_call(
+        &host,
+        desktop_only::PROJECT_ADD,
+        &ProjectAddParams {
+            root_path: dir_a.display().to_string(),
+            name: Some("Alpha".to_owned()),
+        },
+    )
+    .await
+    .expect("add proj A");
+    let proj_b: ProjectAddResult = desktop_call(
+        &host,
+        desktop_only::PROJECT_ADD,
+        &ProjectAddParams {
+            root_path: dir_b.display().to_string(),
+            name: Some("Beta".to_owned()),
+        },
+    )
+    .await
+    .expect("add proj B");
+
+    let thread_a = host
+        .storage()
+        .expect("storage")
+        .create_thread(NewThread {
+            id: None,
+            project_id: proj_a.project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Alpha Manifest Run".to_owned(),
+            default_agent_id: "kb-capture-mock".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("thread A");
+    let thread_b = host
+        .storage()
+        .expect("storage")
+        .create_thread(NewThread {
+            id: None,
+            project_id: proj_b.project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Beta Empty Manifest Run".to_owned(),
+            default_agent_id: "kb-capture-mock".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("thread B");
+
+    let kb_alpha_root = workspace_dir.path().join("kb-manifest-alpha");
+    let kb_beta_root = workspace_dir.path().join("kb-manifest-beta");
+    let kb_alpha: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "Alpha Architecture KB".to_owned(),
+            root_path: Some(kb_alpha_root.display().to_string()),
+            description: Some("Design specs for Alpha".to_owned()),
+            global_enabled: Some(false),
+            default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .expect("create kb_alpha");
+    let kb_beta: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "Beta Secret KB".to_owned(),
+            root_path: Some(kb_beta_root.display().to_string()),
+            description: Some("Private to Beta".to_owned()),
+            global_enabled: Some(false),
+            default_agent_policy: Some(KbAgentPolicy::AutoWrite),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .expect("create kb_beta");
+
+    // Mount kb_alpha ONLY onto Project A (with approval_write override). Leave Project B with ZERO visible KBs!
+    let _: KbMountProjectResult = desktop_call(
+        &host,
+        desktop_only::KB_MOUNT_PROJECT,
+        &KbMountProjectParams {
+            kb_id: kb_alpha.kb.id.clone(),
+            project_id: proj_a.project.id.clone(),
+            agent_policy_override: Some(KbAgentPolicy::ApprovalWrite),
+        },
+    )
+    .await
+    .expect("mount kb_alpha -> A");
+
+    let _: KbTypeUpsertResult = desktop_call(
+        &host,
+        shared::KB_TYPE_UPSERT,
+        &KbTypeUpsertParams {
+            kb_id: kb_alpha.kb.id.clone(),
+            note_type: KbNoteType {
+                schema_version: KB_SCHEMA_VERSION,
+                slug: "adr".to_owned(),
+                name: "ADR".to_owned(),
+                icon: None,
+                color: None,
+                default_folder: None,
+                default_template: None,
+                fields: Vec::new(),
+            },
+        },
+    )
+    .await
+    .expect("upsert adr type");
+
+    let _: KbNoteCreateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_CREATE,
+        &KbNoteCreateParams {
+            kb_id: kb_alpha.kb.id.clone(),
+            rel_path: "adr/alpha-spec.md".to_owned(),
+            title: Some("Alpha Spec".to_owned()),
+            note_type: Some("adr".to_owned()),
+            body: "# Alpha Spec\n\nALPHA_SECRET_BODY_NEVER_INJECT_INTO_PROMPT\n".to_owned(),
+            properties: None,
+            tags: vec!["architecture".to_owned()],
+            aliases: Vec::new(),
+            source: None,
+        },
+    )
+    .await
+    .expect("create alpha note");
+
+    let _: KbNoteCreateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_CREATE,
+        &KbNoteCreateParams {
+            kb_id: kb_beta.kb.id.clone(),
+            rel_path: "beta.md".to_owned(),
+            title: None,
+            note_type: None,
+            body: "# Beta\n\nBETA_CONFIDENTIAL_BODY_NEVER_LEAK\n".to_owned(),
+            properties: None,
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            source: None,
+        },
+    )
+    .await
+    .expect("create beta note");
+
+    let scheduler = host.scheduler().expect("scheduler").clone();
+
+    // 1. Run on Thread A: MUST inject concise manifest + resolved @mentions, ZERO note bodies, ZERO kb_beta!
+    let mut req_a = StartRunRequest::new(
+        thread_a.id.clone(),
+        "Summarize @note:adr/alpha-spec.md in @folder:adr/ with @tag:#architecture and @type:adr",
+    );
+    req_a.enable_checkpoints = Some(false);
+    let started_a = scheduler.start_run(req_a).await.expect("start run A");
+    let report_a = scheduler
+        .wait_for_run(&started_a.run_id)
+        .await
+        .expect("wait run A");
+    assert_eq!(report_a.status, RunStatus::Completed);
+
+    // 2. Run on Thread B (0 visible KBs because neither KB is global or mounted to B!):
+    //    MUST NOT inject `<knowledge_bases>` at all!
+    let raw_prompt_b = "Plain prompt with zero visible KBs.";
+    let mut req_b = StartRunRequest::new(thread_b.id.clone(), raw_prompt_b);
+    req_b.enable_checkpoints = Some(false);
+    let started_b = scheduler.start_run(req_b).await.expect("start run B");
+    let report_b = scheduler
+        .wait_for_run(&started_b.run_id)
+        .await
+        .expect("wait run B");
+    assert_eq!(report_b.status, RunStatus::Completed);
+
+    let prompts = captured_prompts.lock().expect("lock prompts").clone();
+    let urls = captured_mcp_urls.lock().expect("lock urls").clone();
+    assert_eq!(prompts.len(), 2);
+
+    let prompt_a = &prompts[0];
+    assert!(prompt_a.starts_with("<knowledge_bases>\n"));
+    assert!(prompt_a.contains(&kb_alpha.kb.id.0));
+    assert!(prompt_a.contains("Alpha Architecture KB"));
+    assert!(prompt_a.contains("effectivePolicy=\"approval_write\""));
+    assert!(prompt_a.contains("noteTypes=\"adr\""));
+    assert!(prompt_a.contains("<kb_mentions>"));
+    assert!(prompt_a.contains("relPath=\"adr/alpha-spec.md\""));
+    assert!(
+        !prompt_a.contains("ALPHA_SECRET_BODY_NEVER_INJECT_INTO_PROMPT"),
+        "manifest MUST NEVER inject note bodies!"
+    );
+    assert!(
+        !prompt_a.contains(&kb_beta.kb.id.0) && !prompt_a.contains("Beta Secret KB"),
+        "manifest MUST strictly enforce same-host scope isolation!"
+    );
+    assert!(
+        !prompt_a.contains(&kb_alpha_root.display().to_string()),
+        "manifest MUST NOT leak host filesystem absolute rootPath!"
+    );
+
+    // Verify per-run session-scoped MCP endpoint was bound automatically!
+    let url_a = urls[0].as_deref().expect("run A mcp_endpoint");
+    assert!(
+        url_a.contains("/s/"),
+        "RunScheduler must pass session-scoped /mcp/<uuid>/s/<token> endpoint, got {url_a}"
+    );
+
+    // Thread B had zero visible KBs -> prompt MUST remain completely untouched!
+    assert_eq!(prompts[1], raw_prompt_b);
+    assert!(!prompts[1].contains("<knowledge_bases>"));
+
     host.shutdown().await;
 }

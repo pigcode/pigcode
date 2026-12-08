@@ -2628,6 +2628,9 @@ fn build_live_pending_request_card(
             if tool_name == "ExitPlanMode" {
                 return build_live_plan_approval_card(req, state, t);
             }
+            if crate::ui::kb::approval_card::is_kb_write_approval(req) {
+                return crate::ui::kb::approval_card::build_kb_batch_approval_card(req, state, t);
+            }
             let title = approval
                 .and_then(|a| a.summary.as_deref())
                 .and_then(|raw| {
@@ -5711,7 +5714,10 @@ fn build_composer_drop_hint(t: &PigcodeTheme) -> El {
 }
 
 fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
-    if state.composer.pending_skills.is_empty() && state.composer.pending_mcps.is_empty() {
+    if state.composer.pending_skills.is_empty()
+        && state.composer.pending_mcps.is_empty()
+        && state.composer.pending_kb_mentions.is_empty()
+    {
         return None;
     }
     let cursor = t.interactive_cursor();
@@ -5842,6 +5848,89 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
                 text(display_label)
                     .font(t.ty_caption)
                     .color(t.mcp_mention_fg),
+            )
+            .child(remove_btn);
+
+        strip = strip.child(chip);
+    }
+
+    for kb_ref in &state.composer.pending_kb_mentions {
+        let ref_id_remove = kb_ref.id.clone();
+        let display_label = kb_ref.display_label.clone();
+        let prefix = kb_ref.kind.prefix();
+        let glyph = match kb_ref.kind {
+            crate::composer::KbMentionKind::Kb => &crate::ui::kb::ICON_BOOK_OPEN,
+            crate::composer::KbMentionKind::Note => &icons::FILE_TEXT,
+            crate::composer::KbMentionKind::Folder => &icons::FOLDER,
+            crate::composer::KbMentionKind::Tag => &crate::ui::kb::ICON_TAG,
+            crate::composer::KbMentionKind::Type => &crate::ui::kb::ICON_TABLE,
+        };
+        let open_kb_id = pigcode_protocol::kb::KbId(kb_ref.kb_id.clone());
+        let open_kind = kb_ref.kind;
+        let open_target = kb_ref.target.clone();
+
+        let remove_btn = el()
+            .key(format!("composer-kb-remove-{}", kb_ref.id))
+            .role("button")
+            .label(format!("移除知识库引用 {prefix}{display_label}"))
+            .help("移除引用")
+            .help_above()
+            .size(16.0, 16.0)
+            .radius(8.0)
+            .center()
+            .cursor(cursor)
+            .transition(Transition::none())
+            .hover(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                let _ = s.composer.remove_pending_kb_mention(&ref_id_remove);
+            })
+            .child(icon(&icons::CLOSE, 9.5).color(t.text_muted).a11y_hidden());
+
+        let chip = row()
+            .key(format!("composer-kb-chip-{}", kb_ref.id))
+            .role("button")
+            .label(format!("{prefix}{display_label}"))
+            .help(kb_ref.description.clone())
+            .help_above()
+            .h(24.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(5.0)
+            .center_y()
+            .radius(12.0)
+            .fill(t.field_bg)
+            .border(0.5, t.hairline)
+            .cursor(cursor)
+            .transition(Transition::none())
+            .hover(t.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                if s.kb_feature_enabled() {
+                    s.open_kb_workspace();
+                    if let Some(hid) = s.kb.kb_by_id(&open_kb_id).map(|k| k.host_id.clone())
+                        && open_kind == crate::composer::KbMentionKind::Note
+                    {
+                        let pane = s.kb.active_pane;
+                        s.kb_open_note(hid, open_kb_id.clone(), open_target.clone(), pane, false, None);
+                    }
+                }
+            })
+            .child(icon(glyph, 11.5).color(t.text_secondary).a11y_hidden())
+            .child(
+                row()
+                    .gap(0.0)
+                    .center_y()
+                    .child(text(prefix).font(t.ty_caption).color(t.text_muted))
+                    .child(
+                        text(display_label)
+                            .font(t.ty_caption)
+                            .color(t.text_primary)
+                            .truncate()
+                            .max_w(180.0),
+                    ),
             )
             .child(remove_btn);
 

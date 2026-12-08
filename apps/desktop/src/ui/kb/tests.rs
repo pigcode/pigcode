@@ -1205,3 +1205,1167 @@ fn kb_settings_three_tabs_instant_autosave_and_zero_intrusion() {
         "saved manifest.json must reflect updated assets dir (got: {manifest_raw})"
     );
 }
+
+#[test]
+fn kb_slice5_graph_500_nodes_layout_render_and_a11y() {
+    use pigcode_protocol::kb::{
+        KbGraphEdge, KbGraphNode, KbGraphResult, KbId, KbLinkKind,
+    };
+
+    use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera};
+    use crate::ui::kb::state::{KbGraphCanvasState, KbTabState};
+
+    // 1. Build a 520-node, ~1,040-edge multi-cluster graph and verify O(N) spatial-hashed layout.
+    let node_count = 520usize;
+    let mut edges = Vec::with_capacity(node_count * 2);
+    let mut degrees = vec![0u32; node_count];
+    for i in 0..node_count {
+        let cluster_hub = (i / 26) * 26;
+        if i != cluster_hub {
+            edges.push(KbGraphEdge {
+                source: format!("n{i}"),
+                target: format!("n{cluster_hub}"),
+                kind: KbLinkKind::Wikilink,
+                weight: 1,
+            });
+            degrees[i] += 1;
+            degrees[cluster_hub] += 1;
+        }
+        let next = (i + 7) % node_count;
+        edges.push(KbGraphEdge {
+            source: format!("n{i}"),
+            target: format!("n{next}"),
+            kind: KbLinkKind::Wikilink,
+            weight: 1,
+        });
+        degrees[i] += 1;
+        degrees[next] += 1;
+    }
+    let nodes: Vec<KbGraphNode> = (0..node_count)
+        .map(|i| KbGraphNode {
+            id: format!("n{i}"),
+            note_key: (i % 19 != 0).then(|| format!("nk_{i}")),
+            rel_path: (i % 19 != 0).then(|| format!("cluster-{}/note-{i}.md", i / 26)),
+            label: format!("节点 {i}"),
+            note_type: Some(if i % 3 == 0 { "adr" } else { "guide" }.into()),
+            folder: Some(format!("cluster-{}", i / 26)),
+            tags: vec![format!("c{}", i / 52)],
+            is_ghost: i % 19 == 0,
+            degree: degrees[i],
+            cluster_id: Some(format!("cluster-{}", i / 26)),
+        })
+        .collect();
+    let res = KbGraphResult {
+        kb_id: KbId("kb_bench500".into()),
+        center_node_id: Some("n0".into()),
+        nodes,
+        edges,
+        clusters: Vec::new(),
+        truncated: false,
+    };
+
+    let t0 = Instant::now();
+    let positions = compute_force_directed_layout(&res, [920.0, 620.0]);
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(positions.len(), node_count);
+    assert!(
+        positions.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+        "all 520 graph positions must be finite"
+    );
+    assert!(
+        elapsed_ms < 2500,
+        "520-node force-directed layout must stay fast even in debug mode (took {elapsed_ms}ms)"
+    );
+
+    // 2. Render Global Graph (520 nodes) + Local Graph (5th inspector tab) in Light & Dark modes with 0 nameless controls.
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut state = DesktopState {
+            theme_mode: mode,
+            ..DesktopState::default()
+        };
+        state.load_kb_graph_scene_fixture();
+        // Inject the 520-node graph into the active Global Graph tab to stress-test full canvas rendering!
+        let kb_id = state.kb.active_kb_id.clone().expect("kb id");
+        let host_id = state.kb.active_host_id.clone().expect("host id");
+        let mut gtab = KbTabState::new_global_graph(
+            "kbtab-520".into(),
+            host_id,
+            kb_id,
+            "大规模知识库",
+        );
+        let mut gs = KbGraphCanvasState {
+            result: Some(res.clone()),
+            positions: positions.clone(),
+            canvas_size: [920.0, 620.0],
+            loading: false,
+            ..KbGraphCanvasState::default()
+        };
+        fit_graph_camera(&mut gs);
+        gtab.graph = Some(gs);
+        state.kb.tabs.push(gtab);
+        state.kb.panes[0].tab_ids.push("kbtab-520".into());
+        state.kb.panes[0].active_tab_id = Some("kbtab-520".into());
+
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("kb-global-graph-canvas-p0").is_some(),
+            "global graph canvas must render cleanly in {mode:?}"
+        );
+        let mut nameless = Vec::new();
+        collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
+        assert!(
+            nameless.is_empty(),
+            "520-node global graph ({mode:?}) must have 0 nameless a11y controls: {nameless:?}"
+        );
+
+        // Switch back to Note tab and open 5th Right Inspector tab (Local Graph).
+        rt.update(|s, _| {
+            s.kb.panes[0].active_tab_id = Some("kbtab-1".into());
+            s.kb.inspector.open = true;
+            s.kb.inspector.tab = KbInspectorTab::Graph;
+            let local_res = KbGraphResult {
+                kb_id: s.kb.active_kb_id.clone().expect("kb"),
+                center_node_id: Some("n0".into()),
+                nodes: res.nodes[..8].to_vec(),
+                edges: res.edges[..7].to_vec(),
+                clusters: Vec::new(),
+                truncated: false,
+            };
+            let pos = compute_force_directed_layout(&local_res, [280.0, 320.0]);
+            s.kb.inspector.local_graph.result = Some(local_res);
+            s.kb.inspector.local_graph.positions = pos;
+            s.kb.inspector.local_graph.canvas_size = [280.0, 320.0];
+            s.kb.inspector.local_graph.loading = false;
+            fit_graph_camera(&mut s.kb.inspector.local_graph);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("kb-insp-tab-Graph").is_some());
+        assert!(rt.find("kb-local-graph-canvas").is_some());
+        let mut nameless = Vec::new();
+        collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
+        assert!(
+            nameless.is_empty(),
+            "local graph inspector ({mode:?}) must have 0 nameless a11y controls: {nameless:?}"
+        );
+    }
+}
+
+#[test]
+fn kb_slice5_data_view_1000_notes_table_card_board_and_live_mutations() {
+    use std::collections::BTreeMap;
+
+    use pigcode_protocol::kb::{
+        KbFieldKind, KbNoteSummary, KbViewGroup, KbViewLayout, KbViewQueryResult, KbViewRow,
+    };
+
+    // 1. Stress-test 1,000-note virtualized Table + Card + Board render and 0 nameless a11y controls!
+    let mut state = DesktopState {
+        theme_mode: ThemeMode::Light,
+        ..DesktopState::default()
+    };
+    state.load_kb_dataview_scene_fixture(KbViewLayout::Table);
+    let statuses = ["proposed", "accepted", "deprecated"];
+    let big_rows: Vec<KbViewRow> = (0..1000usize)
+        .map(|i| {
+            let st = statuses[i % statuses.len()];
+            let mut values = BTreeMap::new();
+            values.insert("$title".into(), Value::String(format!("ADR-{i:04} 架构条目")));
+            values.insert("status".into(), Value::String(st.into()));
+            values.insert("owner".into(), Value::String(format!("架构组 {}", i % 5)));
+            values.insert("tags".into(), Value::Array(vec![Value::String("架构".into())]));
+            values.insert("$updated_at".into(), Value::String("2026-12-08T10:00:00Z".into()));
+            KbViewRow {
+                note: KbNoteSummary {
+                    note_key: format!("nt_1k_{i}"),
+                    note_id: Some(format!("nt_1k_{i}")),
+                    rel_path: format!("adr/ADR-{i:04}.md"),
+                    folder: "adr".into(),
+                    title: format!("ADR-{i:04} 架构条目"),
+                    note_type: Some("adr".into()),
+                    aliases: Vec::new(),
+                    tags: vec!["架构".into()],
+                    revision: 1,
+                    byte_size: 400,
+                    word_count: 80,
+                    backlink_count: 1,
+                    outlink_count: 1,
+                    has_frontmatter: true,
+                    created_at: "2026-12-01T00:00:00Z".into(),
+                    updated_at: "2026-12-08T10:00:00Z".into(),
+                },
+                values,
+                diagnostics: Vec::new(),
+            }
+        })
+        .collect();
+    let big_groups: Vec<KbViewGroup> = statuses
+        .iter()
+        .map(|&st| {
+            let rows: Vec<KbViewRow> = big_rows
+                .iter()
+                .filter(|r| r.values.get("status").and_then(Value::as_str) == Some(st))
+                .take(15)
+                .cloned()
+                .collect();
+            KbViewGroup {
+                key: Some(st.into()),
+                label: st.into(),
+                total_count: rows.len() as u64,
+                rows,
+            }
+        })
+        .collect();
+    if let Some(tb) = state.kb.tab_by_id_mut("kbtab-dataview")
+        && let Some(dv) = tb.data_view.as_mut()
+    {
+        dv.result = Some(KbViewQueryResult {
+            view: Some(dv.view.clone()),
+            columns: dv.view.columns.clone(),
+            total_count: big_rows.len() as u64,
+            rows: big_rows,
+            groups: big_groups,
+            next_cursor: None,
+        });
+    }
+
+    let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
+    for layout in [KbViewLayout::Table, KbViewLayout::Card, KbViewLayout::Board] {
+        rt.update(|s, _| {
+            if let Some(tb) = s.kb.tab_by_id_mut("kbtab-dataview")
+                && let Some(dv) = tb.data_view.as_mut()
+            {
+                dv.view.layout = layout;
+            }
+        });
+        rt.frame(0.0);
+        let mut nameless = Vec::new();
+        collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
+        assert!(
+            nameless.is_empty(),
+            "1,000-note Data View ({layout:?}) must have 0 nameless a11y controls: {nameless:?}"
+        );
+    }
+
+    // 2. Real live pigcode-host roundtrip: upsert NoteType -> create note -> Data View query ->
+    //    inline property patch + Board column move persisting directly to disk YAML!
+    let (_profile_dir, mut live_rt) = start_live_kb_runtime();
+    let host_id = live_rt.state.local_host_id.clone().expect("local host id");
+    let kb_dir = tempfile::tempdir().expect("temp kb dir");
+    let kb_path = kb_dir.path().join("dv-live-kb");
+
+    live_rt.update(|s, _| {
+        s.open_kb_workspace();
+        s.send_bridge(BridgeCommand::KbCreate {
+            host_id: host_id.clone(),
+            params: KbCreateParams {
+                name: "视图实测库".into(),
+                root_path: Some(kb_path.to_string_lossy().into_owned()),
+                description: None,
+                global_enabled: Some(true),
+                default_agent_policy: Some(KbAgentPolicy::ApprovalWrite),
+                trash_retention_days: None,
+            },
+        });
+    });
+    assert!(poll_until(&mut live_rt, Duration::from_secs(10), |s| {
+        s.kb.active_kb().is_some()
+    }));
+    let kb_id = live_rt.state.kb.active_kb_id.clone().expect("active kb id");
+
+    // Upsert `adr` NoteType via Desktop modal flow (`kb.type.upsert`).
+    live_rt.update(|s, _| {
+        s.kb_open_manage_types_modal();
+        s.kb_reset_type_editor_draft();
+        s.kb.type_editor_draft.slug.replace_text("adr");
+        s.kb.type_editor_draft.name.replace_text("架构决策");
+        s.kb.type_editor_draft.default_folder.replace_text("adr");
+        s.kb.type_editor_draft.new_field_key.replace_text("status");
+        s.kb.type_editor_draft.new_field_label.replace_text("状态");
+        s.kb.type_editor_draft.new_field_kind = KbFieldKind::Select;
+        s.kb.type_editor_draft
+            .new_field_options
+            .replace_text("proposed, accepted, deprecated");
+        s.kb_type_editor_add_field();
+        s.kb_submit_note_type();
+    });
+    assert!(
+        poll_until(&mut live_rt, Duration::from_secs(10), |s| {
+            s.kb.caches
+                .get(&kb_id)
+                .is_some_and(|c| c.note_types.iter().any(|nt| nt.slug == "adr"))
+        }),
+        "upserted NoteType `adr` must reload from live host"
+    );
+
+    // Create a structured note with `status: proposed`.
+    let mut init_props = BTreeMap::new();
+    init_props.insert("status".into(), Value::String("proposed".into()));
+    live_rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::KbNoteCreate {
+            host_id: host_id.clone(),
+            params: KbNoteCreateParams {
+                kb_id: kb_id.clone(),
+                rel_path: "adr/adr-01.md".into(),
+                title: Some("ADR-01 数据视图".into()),
+                note_type: Some("adr".into()),
+                body: "测试正文\n".into(),
+                properties: Some(init_props),
+                tags: vec!["架构".into()],
+                aliases: Vec::new(),
+                source: None,
+            },
+            target_pane: 0,
+        });
+    });
+    assert!(poll_until(&mut live_rt, Duration::from_secs(10), |s| {
+        s.kb.tabs.iter().any(|t| t.rel_path == "adr/adr-01.md")
+    }));
+
+    // Open Data View tab and wait for authoritative `kb.view.query` result!
+    live_rt.update(|s, _| {
+        s.kb_open_data_view(None, 0);
+    });
+    assert!(
+        poll_until(&mut live_rt, Duration::from_secs(10), |s| {
+            s.kb.focused_tab().is_some_and(|tb| {
+                tb.data_view
+                    .as_ref()
+                    .and_then(|dv| dv.result.as_ref())
+                    .is_some_and(|r| r.rows.iter().any(|row| row.note.rel_path == "adr/adr-01.md"))
+            })
+        }),
+        "Data View query must return adr/adr-01.md from live host"
+    );
+    let view_tab_id = live_rt.state.kb.focused_tab().expect("dv tab").id.clone();
+    let rev1 = live_rt
+        .state
+        .kb
+        .focused_tab()
+        .and_then(|tb| tb.data_view.as_ref())
+        .and_then(|dv| dv.result.as_ref())
+        .and_then(|r| r.rows.iter().find(|row| row.note.rel_path == "adr/adr-01.md"))
+        .expect("adr row")
+        .note
+        .revision;
+
+    // Move Board card from `proposed` -> `accepted` via live `kb.note.update`!
+    live_rt.update(|s, _| {
+        s.kb_data_view_set_layout(&view_tab_id, KbViewLayout::Board);
+        s.kb_data_view_move_board_card(
+            &view_tab_id,
+            &kb_id,
+            "adr/adr-01.md".into(),
+            rev1,
+            "status".into(),
+            Some("accepted".into()),
+        );
+    });
+    assert!(
+        poll_until(&mut live_rt, Duration::from_secs(10), |_| {
+            std::fs::read_to_string(kb_path.join("adr/adr-01.md"))
+                .is_ok_and(|raw| raw.contains("status: accepted"))
+        }),
+        "Board column move must persist `status: accepted` directly to disk YAML!"
+    );
+
+    // Template apply (`kb.template.list` + `kb.template.apply`) live roundtrip!
+    std::fs::create_dir_all(kb_path.join(".pigcode-kb").join("templates"))
+        .expect("create templates dir");
+    std::fs::write(
+        kb_path.join(".pigcode-kb").join("templates").join("rfc.md"),
+        "---\ntitle: \"{{title}}\"\n---\n# {{title}}\n\nOwner: {{owner}}\n",
+    )
+    .expect("write template");
+    live_rt.update(|s, _| {
+        s.kb_refresh_kb_contents(&kb_id);
+    });
+    assert!(
+        poll_until(&mut live_rt, Duration::from_secs(10), |s| {
+            s.kb.caches
+                .get(&kb_id)
+                .is_some_and(|c| c.templates.iter().any(|tpl| tpl.slug == "rfc"))
+        }),
+        "kb.template.list must pick up .pigcode-kb/templates/rfc.md"
+    );
+    live_rt.update(|s, _| {
+        s.kb_open_apply_template_modal();
+        s.kb_select_template_for_apply("rfc");
+        s.kb.template_apply_draft
+            .target_rel_path
+            .replace_text("rfcs/rfc-applied.md");
+        s.kb.template_apply_draft
+            .title
+            .replace_text("RFC 模板实测");
+        if let Some(ed) = s.kb.template_apply_draft.extra_vars.get_mut("owner") {
+            ed.replace_text("核心架构组");
+        }
+        s.kb_submit_apply_template();
+    });
+    assert!(
+        poll_until(&mut live_rt, Duration::from_secs(10), |_| {
+            kb_path.join("rfcs/rfc-applied.md").is_file()
+        }),
+        "kb.template.apply must create rfcs/rfc-applied.md on disk"
+    );
+    let tpl_disk =
+        std::fs::read_to_string(kb_path.join("rfcs/rfc-applied.md")).expect("read applied tpl");
+    assert!(
+        tpl_disk.contains("RFC 模板实测") && tpl_disk.contains("核心架构组"),
+        "applied template must substitute title & custom variables (got:\n{tpl_disk})"
+    );
+
+    // Delete NoteType cleanup roundtrip.
+    live_rt.update(|s, _| s.kb_delete_note_type("adr"));
+    assert!(
+        poll_until(&mut live_rt, Duration::from_secs(10), |s| {
+            s.kb.caches
+                .get(&kb_id)
+                .is_some_and(|c| !c.note_types.iter().any(|nt| nt.slug == "adr"))
+        }),
+        "deleting NoteType must sync cleanly"
+    );
+}
+
+#[test]
+fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
+    use pigcode_protocol::{ProjectId, ThreadId};
+
+    let (_profile_dir, mut rt) = start_live_kb_runtime();
+    let host_id = rt.state.local_host_id.clone().expect("local host id");
+    let kb_dir = tempfile::tempdir().expect("temp kb dir");
+    let kb_path = kb_dir.path().join("s6-kb");
+
+    // 1. Feature-flag OFF discipline: Composer has ZERO KB mention candidates!
+    rt.update(|s, _| {
+        s.settings.kb_enabled = false;
+        s.kb_env_forced = false;
+        s.kb_rebuild_composer_kb_mentions();
+    });
+    assert!(rt.state.composer.available_kb_mentions.is_empty());
+
+    // 2. Enable KB, create KB + note with folder/tags, verify `@` KB mention completion & structured submit prefix!
+    rt.update(|s, _| {
+        s.settings.kb_enabled = true;
+        s.open_kb_workspace();
+        s.send_bridge(BridgeCommand::KbCreate {
+            host_id: host_id.clone(),
+            params: KbCreateParams {
+                name: "架构研发库".into(),
+                root_path: Some(kb_path.to_string_lossy().into_owned()),
+                description: Some("核心设计规范".into()),
+                global_enabled: Some(true),
+                default_agent_policy: Some(KbAgentPolicy::ApprovalWrite),
+                trash_retention_days: None,
+            },
+        });
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.kb.active_kb().is_some()
+    }));
+    let kb_id = rt.state.kb.active_kb_id.clone().expect("active kb id");
+
+    rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::KbNoteCreate {
+            host_id: host_id.clone(),
+            params: KbNoteCreateParams {
+                kb_id: kb_id.clone(),
+                rel_path: "adr/sync-design.md".into(),
+                title: Some("sync-design".into()),
+                note_type: None,
+                body: "同步架构说明\n".into(),
+                properties: None,
+                tags: vec!["架构/同步".into()],
+                aliases: Vec::new(),
+                source: None,
+            },
+            target_pane: 0,
+        });
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.composer
+            .available_kb_mentions
+            .iter()
+            .any(|m| m.target == "adr/sync-design.md")
+    }));
+    // All 4 hydrated kinds (KB, Note, Folder, Tag) must be available!
+    assert!(rt.state.composer.available_kb_mentions.iter().any(|m| m.kind == crate::composer::KbMentionKind::Kb));
+    assert!(rt.state.composer.available_kb_mentions.iter().any(|m| m.kind == crate::composer::KbMentionKind::Note));
+    assert!(rt.state.composer.available_kb_mentions.iter().any(|m| m.kind == crate::composer::KbMentionKind::Folder));
+    assert!(rt.state.composer.available_kb_mentions.iter().any(|m| m.kind == crate::composer::KbMentionKind::Tag));
+
+    // Type `@note:sync` in Composer -> candidate matches -> select -> removable chip -> submit formats prefix!
+    rt.update(|s, _| {
+        s.composer.edit.replace_text("@note:sync");
+        s.composer.edit.set_caret(s.composer.edit.text.len());
+        let cands = s.composer.filtered_candidates();
+        let chosen = cands
+            .iter()
+            .find(|c| c.id.starts_with("kbref:note:"))
+            .expect("@note candidate must appear")
+            .id
+            .clone();
+        assert!(s.composer.apply_candidate(&chosen));
+        assert_eq!(s.composer.pending_kb_mentions.len(), 1);
+        s.composer.edit.insert("请帮我评审这篇同步规范");
+        assert!(s.composer.submit());
+    });
+    let sent = rt.state.composer.messages.last().expect("sent msg");
+    assert!(
+        sent.text.contains("[知识库引用:") && sent.text.contains("adr/sync-design.md"),
+        "submitted message must include structured KB reference hint, got: {}",
+        sent.text
+    );
+    // Verify whitespace-containing paths are quoted to match `pigcode-host/src/kb/prompt.rs`.
+    let spaced_prefix = crate::composer::format_kb_mentions_instruction_prefix(&[
+        crate::composer::KbMentionRef {
+            id: "note:kb_1:notes/My Spec.md".into(),
+            kind: crate::composer::KbMentionKind::Note,
+            kb_id: "kb_1".into(),
+            kb_name: "工程库".into(),
+            target: "notes/My Spec.md".into(),
+            display_label: "My Spec".into(),
+            description: "工程库 · notes/My Spec.md".into(),
+        },
+    ]);
+    assert!(
+        spaced_prefix.contains("@note:\"notes/My Spec.md\""),
+        "paths with spaces must be quoted for Host parse_kb_prompt_mentions (got: {spaced_prefix})"
+    );
+
+    // 3. `发送到会话` (`kb_send_tab_to_thread`) switches to Home with pre-attached `@note:` chip!
+    let note_tab_id = rt
+        .state
+        .kb
+        .tabs
+        .iter()
+        .find(|t| t.rel_path == "adr/sync-design.md")
+        .expect("note tab")
+        .id
+        .clone();
+    rt.update(|s, tx| {
+        s.kb_send_tab_to_thread(&note_tab_id, tx);
+    });
+    assert_eq!(rt.state.nav, PrimaryNav::Home);
+    assert_eq!(rt.state.composer.pending_kb_mentions.len(), 1);
+    assert_eq!(rt.state.composer.pending_kb_mentions[0].target, "adr/sync-design.md");
+
+    // 4. Live Thread -> KB Distill (`kb.distill.preview` + `kb.distill.commit`) roundtrip!
+    let proj_dir = tempfile::tempdir().expect("temp proj dir");
+    rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::ProjectAdd {
+            host_id: host_id.clone(),
+            root_path: proj_dir.path().to_string_lossy().into_owned(),
+            name: Some("DistillTestProj".into()),
+        });
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.projects.iter().any(|p| p.name == "DistillTestProj")
+    }));
+    let proj_id = rt
+        .state
+        .projects
+        .iter()
+        .find(|p| p.name == "DistillTestProj")
+        .expect("proj")
+        .id
+        .clone();
+    rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::ThreadCreate {
+            local_send_id: 9001,
+            host_id: host_id.clone(),
+            project_id: ProjectId(proj_id.clone()),
+            worktree_id: None,
+            instance_id: "claude".into(),
+            model_id: None,
+            effort: None,
+            permission_mode: pigcode_protocol::PermissionMode::default(),
+            plan_mode: false,
+            text: "请总结本次知识库图谱与审批流设计".into(),
+            images: Vec::new(),
+            skill_refs: Vec::new(),
+        });
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        !s.threads.is_empty()
+    }));
+    let th_id = rt.state.threads[0].id.clone();
+
+    rt.update(|s, _| {
+        s.kb_open_distill_modal(
+            ThreadId(th_id.clone()),
+            None,
+            "## 沉淀结论\n\n采用空间哈希力导向布局与单卡审批。".into(),
+        );
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.kb.distill.open && !s.kb.distill.loading
+    }));
+    rt.frame(0.0);
+    let mut nameless = Vec::new();
+    collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
+    assert!(
+        nameless.is_empty(),
+        "Distill modal must have 0 nameless a11y controls: {nameless:?}"
+    );
+
+    rt.update(|s, _| {
+        s.kb.distill.title_edit.replace_text("会话沉淀测试笔记");
+        s.kb.distill
+            .rel_path_edit
+            .replace_text("inbox/distilled-verify.md");
+        s.kb.distill.tags_edit.replace_text("架构, 沉淀");
+        s.kb.distill
+            .body_edit
+            .replace_text("验证沉淀落盘内容。\n");
+        s.kb_submit_distill_commit();
+    });
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(10), |s| {
+            !s.kb.distill.open
+                && s.nav == PrimaryNav::KnowledgeBase
+                && s.kb.tabs.iter().any(|t| t.rel_path == "inbox/distilled-verify.md")
+        }),
+        "kb.distill.commit must persist note on disk and open it in KB workspace"
+    );
+    let distilled_disk =
+        std::fs::read_to_string(kb_path.join("inbox/distilled-verify.md")).expect("read distilled");
+    assert!(
+        distilled_disk.contains(&th_id),
+        "distilled note YAML frontmatter must carry source thread provenance ({th_id}), got:\n{distilled_disk}"
+    );
+}
+
+#[test]
+fn kb_slice6_batch_approval_card_partial_exclusion_and_a11y() {
+    use pigcode_protocol::{
+        ApprovalPayload, PendingRequestKind, PendingRequestView, RequestId, RunId, ThreadId,
+    };
+    use serde_json::json;
+
+    use crate::ui::kb::approval_card::{
+        encode_kb_batch_approval_reason, is_kb_write_approval, parse_kb_approval_data,
+    };
+
+    // 1. Verify exact #117 contract parsing across single-op rename & schema delete as well as batch.
+    let rename_req = PendingRequestView {
+        id: RequestId("req_rename_1".into()),
+        thread_id: ThreadId("th_rename_1".into()),
+        run_id: RunId("run_rename_1".into()),
+        kind: PendingRequestKind::Approval,
+        approval: Some(ApprovalPayload {
+            tool_name: "kb_rename_note".into(),
+            summary: Some("重命名 ADR 并更新 7 处引用".into()),
+            command: None,
+            input: Some(json!({
+                "kind": "kb_batch_diff",
+                "tool": "kb_rename_note",
+                "kbId": "kb_1",
+                "kbName": "工程库",
+                "highRisk": true,
+                "allowPartialExclusion": false,
+                "items": [{
+                    "index": 0,
+                    "op": "rename_note",
+                    "relPath": "adr/0003.md",
+                    "targetRelPath": "decisions/0003.md",
+                    "highRisk": true,
+                    "affectedBacklinks": 7,
+                    "addedLines": 0,
+                    "removedLines": 0,
+                    "diff": "--- adr/0003.md\n+++ decisions/0003.md"
+                }]
+            })),
+            risk_level: Some("high".into()),
+            allows_session_grant: false,
+        }),
+        questions: None,
+        created_at: "2026-12-08T10:00:00Z".into(),
+    };
+    assert!(is_kb_write_approval(&rename_req));
+    let parsed = parse_kb_approval_data(&rename_req).expect("parsed rename");
+    assert!(!parsed.is_batch);
+    assert!(parsed.high_risk);
+    assert_eq!(parsed.items.len(), 1);
+    assert_eq!(parsed.items[0].path_label, "adr/0003.md → decisions/0003.md");
+    assert_eq!(parsed.items[0].op_label, "重命名");
+
+    let schema_del_req = PendingRequestView {
+        id: RequestId("req_schema_del".into()),
+        thread_id: ThreadId("th_schema_del".into()),
+        run_id: RunId("run_schema_del".into()),
+        kind: PendingRequestKind::Approval,
+        approval: Some(ApprovalPayload {
+            tool_name: "kb_upsert_schema".into(),
+            summary: None,
+            command: None,
+            input: Some(json!({
+                "kind": "kb_batch_diff",
+                "tool": "kb_upsert_schema",
+                "kbId": "kb_1",
+                "kbName": "工程库",
+                "highRisk": true,
+                "allowPartialExclusion": false,
+                "items": [{
+                    "index": 0,
+                    "op": "delete_type",
+                    "schemaKind": "note_type",
+                    "schemaSlug": "legacy-doc",
+                    "highRisk": true,
+                    "diff": "--- .pigcode-kb/types/legacy-doc.json\n+++ /dev/null"
+                }]
+            })),
+            risk_level: Some("high".into()),
+            allows_session_grant: false,
+        }),
+        questions: None,
+        created_at: "2026-12-08T10:00:00Z".into(),
+    };
+    let parsed_del = parse_kb_approval_data(&schema_del_req).expect("parsed delete_type");
+    assert!(parsed_del.high_risk);
+    assert_eq!(parsed_del.items[0].op_label, "删类型");
+    assert_eq!(parsed_del.items[0].path_label, "笔记类型：legacy-doc");
+
+    // 2. Verify partial exclusion JSON wire encoding matches `pigcode-host` #117 spec 1:1.
+    assert_eq!(encode_kb_batch_approval_reason(&[]), None);
+    assert_eq!(
+        encode_kb_batch_approval_reason(&[2, 0, 2]).as_deref(),
+        Some("{\"excludedIndices\":[0,2]}")
+    );
+
+    // 3. Render Batch KB Diff Approval Card in Light & Dark modes, toggle item exclusion & diff expand, verify 0 nameless controls!
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut state = DesktopState {
+            theme_mode: mode,
+            ..DesktopState::default()
+        };
+        state.load_kb_approval_diff_scene_fixture();
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("kb-batch-approval-card-req_kb_batch_01").is_some(),
+            "Batch KB approval card must render in {mode:?}"
+        );
+        assert!(rt.find("kb-approval-item-check-0").is_some());
+        assert!(rt.find("kb-approval-item-check-2").is_some());
+        assert!(rt.find("kb-approval-approve-btn").is_some());
+        assert!(rt.find("kb-approval-deny-btn").is_some());
+
+        let mut nameless = Vec::new();
+        collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
+        assert!(
+            nameless.is_empty(),
+            "Batch KB Diff Approval Card ({mode:?}) must have 0 nameless a11y controls: {nameless:?}"
+        );
+
+        // Uncheck item 2 (delete) & expand item 1 diff.
+        rt.update(|s, _| {
+            s.kb_approval_toggle_item_excluded("req_kb_batch_01", 2, Some(0), &[0, 1, 2]);
+            s.kb_approval_toggle_item_expanded("req_kb_batch_01", 1, Some(0));
+        });
+        rt.frame(0.0);
+        assert!(rt.state.kb.approval_ui.excluded_indices.contains(&2));
+        assert!(rt.state.kb.approval_ui.expanded_indices.contains(&1));
+    }
+}
+
+#[test]
+fn kb_slice56_verifier_regressions_ascii_slug_distill_error_and_template_vars() {
+    use std::collections::BTreeMap;
+
+    use pigcode_protocol::kb::{KbDistillDraft, KbId, KbNoteSource};
+    use pigcode_protocol::{ProjectId, ThreadId};
+
+    use crate::host_bridge::BridgeEvent;
+    use crate::ui::kb::sync::slugify_kb_ascii_slug;
+
+    // 1. P1 Regression: pure-Chinese / symbol-only view & type names ALWAYS produce ASCII slugs
+    //    passing `pigcode_kb::validate_slug`!
+    for (raw, fb) in [
+        ("架构决策看板", "view"),
+        ("会议纪要", "type"),
+        ("---架构---", "view"),
+        ("..bad..", "type"),
+        ("ADR 决策-v2", "type"),
+    ] {
+        let slug = slugify_kb_ascii_slug(raw, fb);
+        assert!(
+            pigcode_kb::validate_slug(&slug).is_ok(),
+            "slugified `{raw}` -> `{slug}` must pass pigcode_kb::validate_slug"
+        );
+    }
+
+    // 2. Live host roundtrip: pure-Chinese NoteType ("会议纪要") & pure-Chinese Data View ("架构决策看板"),
+    //    plus Apply Template modal rendering custom `{{owner}}` & `{{team}}` inputs with 0 nameless a11y,
+    //    plus Distill commit conflict error recovery & stale preview guard!
+    let (_profile_dir, mut rt) = start_live_kb_runtime();
+    let host_id = rt.state.local_host_id.clone().expect("local host id");
+    let kb_dir = tempfile::tempdir().expect("temp kb dir");
+    let kb_path = kb_dir.path().join("reg-kb");
+
+    rt.update(|s, _| {
+        s.open_kb_workspace();
+        s.send_bridge(BridgeCommand::KbCreate {
+            host_id: host_id.clone(),
+            params: KbCreateParams {
+                name: "回归校验库".into(),
+                root_path: Some(kb_path.to_string_lossy().into_owned()),
+                description: None,
+                global_enabled: Some(true),
+                default_agent_policy: Some(KbAgentPolicy::ApprovalWrite),
+                trash_retention_days: None,
+            },
+        });
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.kb.active_kb().is_some()
+    }));
+    let kb_id = rt.state.kb.active_kb_id.clone().expect("active kb id");
+
+    // 2a. Pure-Chinese NoteType (`会议纪要`, blank slug) persists cleanly via `kb.type.upsert`.
+    rt.update(|s, _| {
+        s.kb_open_manage_types_modal();
+        s.kb_reset_type_editor_draft();
+        s.kb.type_editor_draft.name.replace_text("会议纪要");
+        s.kb_submit_note_type();
+    });
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(10), |s| {
+            s.kb.caches
+                .get(&kb_id)
+                .is_some_and(|c| c.note_types.iter().any(|nt| nt.name == "会议纪要"))
+        }),
+        "pure-Chinese NoteType must succeed via ASCII slug on live pigcode-host"
+    );
+
+    // 2b. Pure-Chinese Data View (`架构决策看板`) persists cleanly via `kb.view.upsert`.
+    rt.update(|s, _| {
+        s.kb_open_create_view_modal();
+        s.kb.view_create_draft.name.replace_text("架构决策看板");
+        s.kb_submit_create_view();
+    });
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(10), |s| {
+            s.kb.caches
+                .get(&kb_id)
+                .is_some_and(|c| c.views.iter().any(|v| v.name == "架构决策看板"))
+        }),
+        "pure-Chinese Data View must succeed via ASCII slug on live pigcode-host"
+    );
+
+    // 3. P2 Regression: Apply Template modal renders explicit inputs for custom `{{var}}` fields!
+    std::fs::create_dir_all(kb_path.join(".pigcode-kb").join("templates"))
+        .expect("create templates dir");
+    std::fs::write(
+        kb_path.join(".pigcode-kb").join("templates").join("design.md"),
+        "# {{title}}\n\nOwner: {{owner}}\nTeam: {{team}}\n",
+    )
+    .expect("write template");
+    rt.update(|s, _| s.kb_refresh_kb_contents(&kb_id));
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.kb.caches
+            .get(&kb_id)
+            .is_some_and(|c| c.templates.iter().any(|tpl| tpl.slug == "design"))
+    }));
+    rt.update(|s, _| {
+        s.kb_open_apply_template_modal();
+        s.kb_select_template_for_apply("design");
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("kb-tpl-var-owner").is_some(),
+        "Apply Template modal must render input for custom {{owner}} variable"
+    );
+    assert!(
+        rt.find("kb-tpl-var-team").is_some(),
+        "Apply Template modal must render input for custom {{team}} variable"
+    );
+    let mut nameless = Vec::new();
+    collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
+    assert!(
+        nameless.is_empty(),
+        "Apply Template modal with custom vars must have 0 nameless controls: {nameless:?}"
+    );
+    rt.update(|s, _| s.kb.manage_modal = None);
+
+    // 4. P1 Regression: Distill error recovery + stale multi-KB preview guard!
+    let proj_dir = tempfile::tempdir().expect("proj dir");
+    rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::ProjectAdd {
+            host_id: host_id.clone(),
+            root_path: proj_dir.path().to_string_lossy().into_owned(),
+            name: Some("DistillErrProj".into()),
+        });
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.projects.iter().any(|p| p.name == "DistillErrProj")
+    }));
+    let proj_id = rt
+        .state
+        .projects
+        .iter()
+        .find(|p| p.name == "DistillErrProj")
+        .expect("proj")
+        .id
+        .clone();
+    rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::ThreadCreate {
+            local_send_id: 9002,
+            host_id: host_id.clone(),
+            project_id: ProjectId(proj_id.clone()),
+            worktree_id: None,
+            instance_id: "claude".into(),
+            model_id: None,
+            effort: None,
+            permission_mode: pigcode_protocol::PermissionMode::default(),
+            plan_mode: false,
+            text: "测试沉淀重名错误恢复".into(),
+            images: Vec::new(),
+            skill_refs: Vec::new(),
+        });
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        !s.threads.is_empty()
+    }));
+    let th_id = rt.state.threads[0].id.clone();
+
+    // Seed an existing note at `inbox/existing.md` so the first commit triggers a real Host Conflict error!
+    std::fs::create_dir_all(kb_path.join("inbox")).expect("inbox dir");
+    std::fs::write(kb_path.join("inbox/existing.md"), "existing content\n").expect("seed existing");
+
+    rt.update(|s, _| {
+        s.kb_open_distill_modal(ThreadId(th_id.clone()), None, "初版正文".into());
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.kb.distill.open && !s.kb.distill.loading
+    }));
+
+    // 4a. Stale preview from another KB MUST be ignored without overwriting edited title/body!
+    rt.update(|s, _| {
+        s.kb.distill.title_edit.replace_text("保留的用户标题");
+        s.kb.distill.body_edit.replace_text("保留的用户正文");
+        let _ = s.kb_apply_bridge_event(BridgeEvent::KbDistillPreviewLoaded {
+            draft: Box::new(KbDistillDraft {
+                kb_id: KbId("kb_stale_other".into()),
+                suggested_rel_path: "inbox/stale.md".into(),
+                title: "过期标题".into(),
+                note_type: None,
+                tags: Vec::new(),
+                properties: BTreeMap::new(),
+                body: "过期正文".into(),
+                source: KbNoteSource::default(),
+                diagnostics: Vec::new(),
+            }),
+        });
+    });
+    assert_eq!(rt.state.kb.distill.title_edit.text, "保留的用户标题");
+    assert_eq!(rt.state.kb.distill.body_edit.text, "保留的用户正文");
+
+    // 4b. Submitting duplicate `inbox/existing.md` returns Host error -> MUST reset `committing = false`!
+    rt.update(|s, _| {
+        s.kb.distill.rel_path_edit.replace_text("inbox/existing.md");
+        s.kb_submit_distill_commit();
+    });
+    assert!(rt.state.kb.distill.committing);
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(10), |s| {
+            s.kb.distill.open && !s.kb.distill.committing
+        }),
+        "duplicate rel_path RPC error must reset distill.committing = false (no deadlock!)"
+    );
+
+    // 4c. Changing path to `inbox/recovered.md` and retrying commit MUST succeed cleanly!
+    rt.update(|s, _| {
+        s.kb.distill.rel_path_edit.replace_text("inbox/recovered.md");
+        s.kb_submit_distill_commit();
+    });
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(10), |s| {
+            !s.kb.distill.open && kb_path.join("inbox/recovered.md").is_file()
+        }),
+        "retrying distill commit after fixing conflicting rel_path must persist inbox/recovered.md"
+    );
+}
+
+fn element_rect(rt: &Runtime<DesktopState>, key: &str) -> Option<[f32; 4]> {
+    rt.elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .map(|el| el.rect)
+}
+
+#[test]
+fn kb_slice56_cua_overflow_and_copy_regressions() {
+    use pigcode_protocol::kb::{
+        KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbViewLayout,
+    };
+
+    // 1. Global Graph filter popover with 10 tags MUST flex-wrap inside popover bounds (zero right overflow!).
+    let mut g_state = DesktopState {
+        theme_mode: ThemeMode::Light,
+        ..DesktopState::default()
+    };
+    g_state.load_kb_graph_scene_fixture();
+    if let Some(tb) = g_state.kb.tab_by_id_mut("kbtab-graph")
+        && let Some(g) = tb.graph.as_mut()
+    {
+        g.filter_popover_open = true;
+    }
+    let mut rt_g = Runtime::new(g_state, view, (1360.0, 860.0), Env::new(true, 2.0));
+    rt_g.frame(0.0);
+    let pop_rect = element_rect(&rt_g, "kb-graph-filter-popover").expect("graph filter popover");
+    let mut checked_tags = 0usize;
+    for el in rt_g.elements() {
+        if let Some(key) = el.key.as_deref()
+            && key.starts_with("kb-gf-tag-")
+        {
+            checked_tags += 1;
+            assert!(
+                el.rect[0] + el.rect[2] <= pop_rect[0] + pop_rect[2] + 1.0,
+                "tag chip `{key}` rect {:?} overflowed popover rect {pop_rect:?}",
+                el.rect
+            );
+        }
+    }
+    assert!(
+        checked_tags >= 4,
+        "expected >=4 tag chips in graph filter popover, found {checked_tags}"
+    );
+
+    // 2. Data View Card mode with 5+ properties + tags MUST stay inside card bounds & map `$backlink_count` -> `反链`!
+    let mut dv_state = DesktopState {
+        theme_mode: ThemeMode::Light,
+        ..DesktopState::default()
+    };
+    dv_state.load_kb_dataview_scene_fixture(KbViewLayout::Table);
+    if let Some(tb) = dv_state.kb.tab_by_id_mut("kbtab-dataview")
+        && let Some(dv) = tb.data_view.as_mut()
+    {
+        dv.view.columns.push("$backlink_count".into());
+        if let Some(res) = dv.result.as_mut() {
+            res.columns.push("$backlink_count".into());
+            for row in &mut res.rows {
+                row.values.insert("$backlink_count".into(), Value::from(3));
+                row.values.insert("priority".into(), Value::String("P0-紧急核心架构".into()));
+                row.values.insert("reviewed".into(), Value::Bool(true));
+                row.values.insert("quarter".into(), Value::String("2026-Q4".into()));
+            }
+        }
+    }
+    let mut rt_dv = Runtime::new(dv_state, view, (1360.0, 860.0), Env::new(true, 2.0));
+    rt_dv.frame(0.0);
+    let table_els = rt_dv.elements();
+    let backlinks_th = table_els
+        .iter()
+        .find(|el| el.key.as_deref() == Some("kb-dv-th-p0-$backlink_count"))
+        .expect("$backlink_count column header");
+    assert_eq!(
+        backlinks_th.label.as_deref(),
+        Some("按 反链 排序"),
+        "table header must map $backlink_count to 反链"
+    );
+    for el in &table_els {
+        if let Some(txt) = el.text.as_deref() {
+            assert!(
+                !txt.contains("$backlink_count"),
+                "raw $backlink_count leaked into visible text: {txt}"
+            );
+        }
+        if let Some(lbl) = el.label.as_deref() {
+            assert!(
+                !lbl.contains("$backlink_count"),
+                "raw $backlink_count leaked into visible label: {lbl}"
+            );
+        }
+    }
+
+    rt_dv.update(|s, _| {
+        if let Some(tb) = s.kb.tab_by_id_mut("kbtab-dataview")
+            && let Some(dv) = tb.data_view.as_mut()
+        {
+            dv.view.layout = KbViewLayout::Card;
+        }
+    });
+    rt_dv.frame(0.0);
+    let dv_els = rt_dv.elements();
+    let card_a_el = dv_els
+        .iter()
+        .find(|el| el.key.as_deref() == Some("kb-dv-card-p0-adr/ADR-0001 知识库架构总览.md"))
+        .expect("card 1");
+    let card_a = card_a_el.rect;
+    let card_b = element_rect(
+        &rt_dv,
+        "kb-dv-card-p0-adr/ADR-0002 原生行内 Live Preview 渲染策略.md",
+    )
+    .expect("card 2");
+    assert!(
+        card_a[0] + card_a[2] <= card_b[0] + 0.5,
+        "adjacent cards must never overlap: card_a={card_a:?}, card_b={card_b:?}"
+    );
+    let card_a_prefix = format!("{}/", card_a_el.path);
+    for child in dv_els.iter().filter(|el| el.path.starts_with(&card_a_prefix)) {
+        assert!(
+            child.rect[0] + child.rect[2] <= card_a[0] + card_a[2] + 1.0,
+            "card child `{}` ({:?}) overflowed card bounds {card_a:?}",
+            child.path,
+            child.rect
+        );
+    }
+    let mut nameless = Vec::new();
+    collect_nameless_controls(&rt_dv.accessibility_json(), &mut nameless);
+    assert!(nameless.is_empty(), "Card view a11y: {nameless:?}");
+
+    // 3. Distill modal with 30-line body MUST clip inside `kb-distill-body-wrap` above footer buttons!
+    let mut d_state = DesktopState {
+        theme_mode: ThemeMode::Light,
+        ..DesktopState::default()
+    };
+    d_state.load_kb_workspace_scene_fixture(false);
+    let long_body = (1..=30)
+        .map(|i| format!("第 {i} 行长沉淀内容：验证多行正文严格裁切并可内部滚动，绝不遮挡底部操作栏。"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    d_state.kb_open_distill_modal(
+        pigcode_protocol::ThreadId("th_long_distill".into()),
+        Some(pigcode_protocol::RunId("run_9a40bb1f-7ae9-46c6-9f46-8093694b6de9".into())),
+        long_body,
+    );
+    let mut rt_d = Runtime::new(d_state, view, (1360.0, 860.0), Env::new(true, 2.0));
+    rt_d.frame(0.0);
+    let wrap_rect = element_rect(&rt_d, "kb-distill-body-wrap").expect("body wrap");
+    let commit_rect = element_rect(&rt_d, "kb-distill-commit-btn").expect("commit btn");
+    assert!(
+        wrap_rect[1] + wrap_rect[3] < commit_rect[1],
+        "Distill body wrap ({wrap_rect:?}) must end strictly above footer commit button ({commit_rect:?})"
+    );
+    let mut nameless = Vec::new();
+    collect_nameless_controls(&rt_d.accessibility_json(), &mut nameless);
+    assert!(nameless.is_empty(), "Distill modal TextArea a11y: {nameless:?}");
+
+    // 4. History inspector formats long `agent:run_<uuid>` actors concisely!
+    let mut h_state = DesktopState {
+        theme_mode: ThemeMode::Light,
+        ..DesktopState::default()
+    };
+    h_state.load_kb_workspace_scene_fixture(false);
+    h_state.kb.inspector.open = true;
+    h_state.kb.inspector.tab = KbInspectorTab::History;
+    h_state.kb.inspector.history = vec![KbSnapshotSummary {
+        id: KbSnapshotId("snap_agent_long".into()),
+        batch_group_id: Some("bg_1".into()),
+        note_key: "nk_1".into(),
+        rel_path: "adr/ADR-0001 知识库架构总览.md".into(),
+        revision: 2,
+        reason: KbSnapshotReason::AgentWrite,
+        actor: "agent:run_9a40bb1f-7ae9-46c6-9f46-8093694b6de9".into(),
+        byte_size: 705,
+        created_at: "2026-12-08T10:00:00Z".into(),
+    }];
+    let mut rt_h = Runtime::new(h_state, view, (1360.0, 860.0), Env::new(true, 2.0));
+    rt_h.frame(0.0);
+    let ax_hist = serde_json::to_string(&rt_h.accessibility_json()).expect("hist ax");
+    assert!(
+        ax_hist.contains("Agent · 9a40bb1f") && !ax_hist.contains("8093694b6de9"),
+        "long agent:run_<uuid> actor must be shortened cleanly in History inspector"
+    );
+}
