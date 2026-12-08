@@ -47,10 +47,9 @@ use crate::state::{
     MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage, PrimaryNav,
     ProjectUiItem, QueuedFollowUp, RemoteHostDialog, RemotePairingBanner, RunningSendMode,
     SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection, SkillEditorDraft,
-    SkillImportDraft, ThreadDisplay,
-    TurnCheckpointDiff, UsageAggSortBy, UsageDateField, UsageDropdownKind, UsageRingDisplay,
-    UsageTopTab, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
-    detect_claude_gateway_preset, sample_usage_summary, schedule_label_for_mins,
+    SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, UsageAggSortBy, UsageDateField,
+    UsageDropdownKind, UsageRingDisplay, UsageTopTab, WorkbenchDiffScope, WorkbenchTab,
+    WorkbenchTabKind, detect_claude_gateway_preset, sample_usage_summary, schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -150,6 +149,17 @@ impl DesktopState {
         if self.expire_toast_if_needed() {
             changed = true;
         }
+        let bg_toasts: Vec<String> = {
+            let mut guard = self
+                .pending_background_toasts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.drain(..).collect()
+        };
+        for msg in bg_toasts {
+            self.show_toast(msg);
+            changed = true;
+        }
         if self.sync_turn_nav_active_from_scroll() {
             changed = true;
         }
@@ -159,6 +169,27 @@ impl DesktopState {
         if self.poll_browser_probe() {
             changed = true;
         }
+        changed |= self.workbench.browser_pane.poll_updates();
+        if !self.workbench.browser_url_edit.focused
+            && let Some(synced_url) = self.workbench.browser_pane.url_sync_pending.take()
+        {
+            self.workbench.browser_url_edit.replace_text(&synced_url);
+            changed = true;
+        }
+        changed |= self.sync_browser_workbench_tabs();
+        changed |= self.sync_full_view_chat_turn_state();
+        if self.workbench.computer_use_pane.poll_updates() {
+            if let Some(msg) = self.workbench.computer_use_pane.newly_granted_toast.take() {
+                self.show_toast(msg);
+            }
+            changed = true;
+        }
+        self.sync_cua_pip_overlays();
+        let on_cu_settings = self.nav == PrimaryNav::Settings
+            && self.settings.section == SettingsSection::ComputerUse;
+        self.workbench
+            .computer_use_pane
+            .poll_permissions_if_needed(on_cu_settings);
         if self.poll_usage_dashboard() {
             changed = true;
         }
@@ -227,6 +258,7 @@ impl DesktopState {
                 self.local_lan_addr = lan_addr;
                 self.local_profile_dir = Some(profile_dir);
                 self.load_scheduled_tasks_from_profile();
+                self.load_computer_use_settings_from_disk();
                 self.local_host_error = None;
                 self.selected_host_id = host_id.0.clone();
                 if self.settings.active_host_id.is_empty()
@@ -276,7 +308,8 @@ impl DesktopState {
                     .insert(host_id.0.clone(), payload.agent_defaults);
                 self.draft_default_model_by_host
                     .insert(host_id.0.clone(), payload.default_model_id);
-                if host_id.0 == self.selected_host_id && matches!(self.home_view, HomeView::NewThread)
+                if host_id.0 == self.selected_host_id
+                    && matches!(self.home_view, HomeView::NewThread)
                 {
                     self.draft_fallback_notice = payload.fallback_notice;
                 }
@@ -353,6 +386,7 @@ impl DesktopState {
                         cap_changed = Some(*kind);
                     }
                     HostEvent::ThreadEvent { event: tev } => {
+                        self.observe_automation_thread_event_for_host(&host_id, tev);
                         match &tev.payload {
                             ThreadEventPayload::RunCompleted { .. } => {
                                 terminal_run_thread = Some((tev.thread_id.0.clone(), true));
@@ -371,6 +405,13 @@ impl DesktopState {
                             if let ThreadEventPayload::MessageUser { attachments, .. } =
                                 &tev.payload
                                 && !attachments.is_empty()
+                            {
+                                should_fetch_attachments = Some(tev.thread_id.clone());
+                            }
+                            if let ThreadEventPayload::ToolCompleted {
+                                output: Some(raw), ..
+                            } = &tev.payload
+                                && raw.contains("\"attachmentId\"")
                             {
                                 should_fetch_attachments = Some(tev.thread_id.clone());
                             }
@@ -660,7 +701,40 @@ impl DesktopState {
                     bytes = bytes.len(),
                     "loaded image attachment"
                 );
-                let _ = self.cache_canonical_attachment_bytes(&attachment_id.0, bytes);
+                let _ = self.cache_canonical_attachment_bytes(&attachment_id.0, Arc::clone(&bytes));
+                let active_tid = match &self.home_view {
+                    HomeView::Thread(tid) => Some(tid.as_str()),
+                    _ => None,
+                };
+                let targets: Vec<(String, String, String, bool)> = self
+                    .cua_pip
+                    .windows
+                    .iter()
+                    .filter(|w| {
+                        w.kind == crate::state::AutomationPreviewKind::ComputerUse
+                            && w.latest_attachment_id.as_deref() == Some(attachment_id.0.as_str())
+                    })
+                    .map(|w| {
+                        let update_global = w.active && active_tid == Some(w.thread_id.as_str());
+                        (
+                            w.thread_id.clone(),
+                            w.preview_cache_key(),
+                            w.target_app.clone(),
+                            update_global,
+                        )
+                    })
+                    .collect();
+                for (tid, cache_key, label, update_global) in targets {
+                    self.workbench
+                        .computer_use_pane
+                        .load_agent_preview_png_bytes_for_window(
+                            &tid,
+                            &cache_key,
+                            Arc::clone(&bytes),
+                            &label,
+                            update_global,
+                        );
+                }
             }
             BridgeEvent::AttachmentReadFailed { attachment_id } => {
                 self.attachment_read_inflight.remove(&attachment_id.0);
@@ -1385,9 +1459,7 @@ impl DesktopState {
                                 .agents
                                 .iter()
                                 .filter_map(|a| {
-                                    a.usage_limits
-                                        .as_ref()
-                                        .map(|l| (a.id.clone(), l.clone()))
+                                    a.usage_limits.as_ref().map(|l| (a.id.clone(), l.clone()))
                                 })
                                 .collect();
                             let mut merged = draft.instances;
@@ -1410,7 +1482,10 @@ impl DesktopState {
                     if matches_active {
                         self.draft_fallback_notice = draft.fallback_notice;
                         if let Some(default_iid) = draft.default_instance_id {
-                            self.apply_resolved_draft_selection(&default_iid, draft.default_model_id);
+                            self.apply_resolved_draft_selection(
+                                &default_iid,
+                                draft.default_model_id,
+                            );
                         }
                     }
                 }
@@ -2245,14 +2320,14 @@ impl DesktopState {
             let is_visible_model = |mid: &str| {
                 !mid.eq_ignore_ascii_case("default") && !inst.hidden_models.iter().any(|h| h == mid)
             };
-            let host_default_model = if slot.default_instance_id.as_deref() == Some(inst.id.as_str())
-            {
-                self.draft_default_model_by_host
-                    .get(&self.selected_host_id)
-                    .and_then(|m| m.as_deref())
-            } else {
-                None
-            };
+            let host_default_model =
+                if slot.default_instance_id.as_deref() == Some(inst.id.as_str()) {
+                    self.draft_default_model_by_host
+                        .get(&self.selected_host_id)
+                        .and_then(|m| m.as_deref())
+                } else {
+                    None
+                };
             let mut normalized_effort: Option<String> = None;
             let model_id = self
                 .selected_model_id
@@ -3119,6 +3194,105 @@ impl DesktopState {
                 let _ = self.open_new_workbench_terminal();
                 Some(None)
             }
+            "/computer" | "/computer-use" | "/cu" => {
+                clear_composer(self);
+                if args.is_empty() {
+                    self.open_workbench_computer_use();
+                    return Some(None);
+                }
+                let target_host = self.active_thread_host_id();
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:computer-use") {
+                    self.toggle_mcp_server_on_host(target_host, "builtin:computer-use", true);
+                    self.show_toast("已自动启用内置 Computer Use 能力（桌面接管）");
+                }
+                if let Some(skill) = self
+                    .settings
+                    .skills
+                    .iter()
+                    .find(|s| s.name == "pigcode-computer-use" && s.enabled)
+                    .cloned()
+                {
+                    self.composer.push_pending_skill(SkillRef {
+                        id: skill.id,
+                        name: skill.name,
+                    });
+                }
+                let prompt = format!(
+                    "请使用内置 `pigcode-computer-use` MCP 工具完成以下桌面操作，并在关键步骤遵守安全策略与人工审批：{args}"
+                );
+                Some(Some(prompt))
+            }
+            "/browser" | "/browser-use" => {
+                clear_composer(self);
+                if args.is_empty() {
+                    self.open_workbench_browser(None);
+                    return Some(None);
+                }
+                if crate::ui::workbench::looks_like_url(&args) {
+                    let normalized = crate::ui::workbench::normalize_browser_url(&args);
+                    self.open_workbench_browser(Some(&normalized));
+                    return Some(None);
+                }
+                // Do not pre-open an empty localhost:3000 placeholder tab before the Agent calls
+                // `browser_open`; `observe_automation_thread_event` opens the live Agent Browser
+                // tab directly at 45% width + 1280×720 Fit once navigation begins.
+                let target_host = self.active_thread_host_id();
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
+                    self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
+                    self.show_toast("已自动启用内置 Browser Use 能力（CEF 浏览器控制）");
+                }
+                if let Some(skill) = self
+                    .settings
+                    .skills
+                    .iter()
+                    .find(|s| s.name == "pigcode-browser-use" && s.enabled)
+                    .cloned()
+                {
+                    self.composer.push_pending_skill(SkillRef {
+                        id: skill.id,
+                        name: skill.name,
+                    });
+                }
+                let routing_hint = if self.settings.browser_route_agent_to_builtin {
+                    "当前已开启「优先使用内置浏览器」，除非用户明确指定使用本机 Chrome，请优先调用 `browser_open` 在内置 CEF 浏览器中执行"
+                } else {
+                    "可根据上下文选择 `browser_open`（内置 CEF 浏览器）或 `browser_attach_chrome`（用户授权附着本机 Chrome 144+ 标签页）"
+                };
+                let prompt = format!(
+                    "请使用内置 `pigcode-browser-use` MCP 工具（{routing_hint}）完成以下网页操作：{args}"
+                );
+                Some(Some(prompt))
+            }
+            "/chrome" => {
+                clear_composer(self);
+                if args.is_empty() {
+                    self.settings.browser_advanced_open = true;
+                    self.open_settings(SettingsSection::BrowserUse);
+                    self.show_toast("已打开浏览器控制设置（可查看本机 Chrome 144+ 接入状态）");
+                    return Some(None);
+                }
+                let target_host = self.active_thread_host_id();
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
+                    self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
+                    self.show_toast("已自动启用内置 Browser Use 能力（支持附着本机 Chrome 144+）");
+                }
+                if let Some(skill) = self
+                    .settings
+                    .skills
+                    .iter()
+                    .find(|s| s.name == "pigcode-browser-use" && s.enabled)
+                    .cloned()
+                {
+                    self.composer.push_pending_skill(SkillRef {
+                        id: skill.id,
+                        name: skill.name,
+                    });
+                }
+                let prompt = format!(
+                    "请使用内置 `pigcode-browser-use` MCP 工具中的 `browser_attach_chrome` 连接用户本机已打开远程调试的 Chrome 144+ 标签页完成以下操作：{args}"
+                );
+                Some(Some(prompt))
+            }
             "/review" => {
                 clear_composer(self);
                 if self.workbench.diff_file_count > 0 {
@@ -3256,8 +3430,14 @@ impl DesktopState {
         let was_new_thread = matches!(self.home_view, HomeView::NewThread);
         self.composer.edit.replace_text(&prompt);
         if self.composer.submit() {
+            let skill_refs = self
+                .composer
+                .messages
+                .last()
+                .map(|m| m.skill_refs.clone())
+                .unwrap_or_default();
             if self.live_mode {
-                self.dispatch_submitted_message(prompt, Vec::new(), Vec::new(), tx);
+                self.dispatch_submitted_message(prompt, Vec::new(), skill_refs, tx);
             } else {
                 if was_new_thread {
                     self.home_view = HomeView::Thread("th_showcase".into());
@@ -4803,16 +4983,30 @@ impl DesktopState {
         let Some(tl) = self.store.timeline(thread_id) else {
             return;
         };
-        let missing: Vec<pigcode_protocol::AttachmentId> = tl
-            .projected_turns()
-            .into_iter()
-            .flat_map(|turn| turn.user_attachments)
-            .map(|att| att.id)
-            .filter(|id| {
-                !self.attachment_images.contains_key(&id.0)
-                    && !self.attachment_read_inflight.contains(&id.0)
-            })
-            .collect();
+        let mut missing: Vec<pigcode_protocol::AttachmentId> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for turn in tl.projected_turns() {
+            for att in turn.user_attachments {
+                if !self.attachment_images.contains_key(&att.id.0)
+                    && !self.attachment_read_inflight.contains(&att.id.0)
+                    && seen.insert(att.id.0.clone())
+                {
+                    missing.push(att.id);
+                }
+            }
+            for item in &turn.work {
+                if let pigcode_client::TurnWorkItem::Tool { tool, .. } = item {
+                    for shot in pigcode_client::extract_tool_screenshot_attachments(tool) {
+                        if !self.attachment_images.contains_key(&shot.attachment_id)
+                            && !self.attachment_read_inflight.contains(&shot.attachment_id)
+                            && seen.insert(shot.attachment_id.clone())
+                        {
+                            missing.push(pigcode_protocol::AttachmentId(shot.attachment_id));
+                        }
+                    }
+                }
+            }
+        }
         for att_id in missing {
             if self.attachment_read_inflight.insert(att_id.0.clone()) {
                 self.send_bridge(BridgeCommand::AttachmentRead {
@@ -4949,6 +5143,7 @@ impl DesktopState {
 
     /// Opens the full-window zoomable `rune_kit::Preview` image lightbox.
     pub fn open_image_lightbox(&mut self, title: String, image: Image) {
+        self.workbench.browser_pane.handle_focus_change(false);
         let natural_size = image
             .intrinsic_size()
             .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]))
@@ -5901,6 +6096,15 @@ impl DesktopState {
             }
             SettingsSection::Mcp => self.refresh_settings_mcp(),
             SettingsSection::Skills => self.refresh_settings_skills(),
+            SettingsSection::BrowserUse => {
+                self.load_computer_use_settings_from_disk();
+                self.refresh_settings_mcp();
+            }
+            SettingsSection::ComputerUse => {
+                self.load_computer_use_settings_from_disk();
+                self.refresh_settings_mcp();
+                self.workbench.computer_use_pane.refresh_environment();
+            }
             SettingsSection::Agents => {
                 if self.settings.acp_registry_entries.is_empty()
                     && !self.settings.acp_registry_loading
@@ -6442,16 +6646,41 @@ impl DesktopState {
         });
     }
 
+    /// Resolves the Host owning the currently viewed thread (falling back to the selected host).
+    #[must_use]
+    pub fn active_thread_host_id(&self) -> HostId {
+        if let HomeView::Thread(tid) = &self.home_view
+            && let Some(th) = self.store.thread(&ThreadId(tid.clone()))
+        {
+            return th.host_id.clone();
+        }
+        if !self.selected_host_id.is_empty() {
+            HostId(self.selected_host_id.clone())
+        } else {
+            self.settings_target_host_id()
+        }
+    }
+
     pub fn toggle_mcp_server(&mut self, id: &str, enabled: bool) {
-        if let Some(s) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) {
+        let host_id = self.settings_target_host_id();
+        self.toggle_mcp_server_on_host(host_id, id, enabled);
+    }
+
+    pub fn toggle_mcp_server_on_host(&mut self, host_id: HostId, id: &str, enabled: bool) {
+        if host_id == self.settings_target_host_id()
+            && let Some(s) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id)
+        {
             s.enabled = enabled;
         }
         if !self.live_mode {
             self.composer.available_mcps = self.settings.mcp_servers.clone();
             return;
         }
-        let host_id = self.settings_target_host_id();
-        let project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        let project_id = if host_id == self.settings_target_host_id() {
+            self.settings.mcp_project_id.clone().map(ProjectId)
+        } else {
+            None
+        };
         self.send_bridge(BridgeCommand::McpToggle {
             host_id,
             params: McpToggleParams {
@@ -6461,6 +6690,1614 @@ impl DesktopState {
             },
             list_project_id: project_id,
         });
+    }
+
+    #[must_use]
+    pub fn is_configuring_remote_host(&self) -> bool {
+        self.live_mode
+            && self
+                .local_host_id
+                .as_ref()
+                .is_some_and(|local| *local != self.settings_target_host_id())
+    }
+
+    #[must_use]
+    pub fn is_builtin_mcp_enabled(&self, id: &str) -> bool {
+        self.settings
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.enabled)
+    }
+
+    #[must_use]
+    pub fn is_builtin_mcp_enabled_on_host(&self, host_id: &HostId, id: &str) -> bool {
+        if *host_id == self.settings_target_host_id() {
+            return self.is_builtin_mcp_enabled(id);
+        }
+        self.composer
+            .available_mcps
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.enabled)
+    }
+
+    /// Opens the Workbench `ComputerUse` tab and refreshes native OS permissions & windows.
+    /// Generic openings clear any pinned floating-window preview key so Workbench shows the full
+    /// Computer Use session view; use `open_workbench_computer_use_for_preview` when expanding a
+    /// specific stacked floating card.
+    pub fn open_workbench_computer_use(&mut self) {
+        self.open_workbench_computer_use_for_preview(None);
+    }
+
+    pub fn open_workbench_computer_use_for_preview(&mut self, preview_key: Option<String>) {
+        self.workbench.computer_use_pane.active_preview_key = preview_key;
+        self.nav = PrimaryNav::Home;
+        self.workbench.open = true;
+        self.ensure_workbench_expanded_width();
+        self.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: "tab:computer-use".into(),
+            kind: WorkbenchTabKind::ComputerUse,
+            title: "桌面接管".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        self.workbench.computer_use_pane.refresh_environment();
+    }
+
+    /// Opens the Workbench `Browser` tab and optionally navigates immediately to `url`.
+    pub fn open_workbench_browser(&mut self, url: Option<&str>) {
+        self.nav = PrimaryNav::Home;
+        self.workbench.open = true;
+        self.ensure_workbench_expanded_width();
+        let existing_wb_tab = self
+            .workbench
+            .tabs
+            .iter()
+            .find(|t| t.kind == WorkbenchTabKind::Browser)
+            .map(|t| t.id.clone());
+        let (wb_tab_id, cef_tab_id) = if let Some(existing_id) = existing_wb_tab {
+            let target_cef = existing_id
+                .strip_prefix("tab:browser:")
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| self.workbench.browser_pane.tab_id.clone());
+            if target_cef != self.workbench.browser_pane.tab_id {
+                self.workbench.browser_pane.switch_webpage_tab(&target_cef);
+            }
+            (existing_id, target_cef)
+        } else {
+            let cef_id = self.workbench.browser_pane.tab_id.clone();
+            (format!("tab:browser:{cef_id}"), cef_id)
+        };
+        let initial_title = self.browser_tab_display_title(&cef_tab_id, url);
+        self.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: wb_tab_id,
+            kind: WorkbenchTabKind::Browser,
+            title: initial_title,
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        if let Some(target) = url {
+            self.workbench.browser_url_edit.replace_text(target);
+            self.workbench.browser_pane.navigate(target);
+        }
+        self.probe_local_preview_url();
+    }
+
+    /// Opens a fresh top-level webpage tab directly on the primary Workbench tab bar (zero nested
+    /// second-layer tab bar).
+    pub fn open_new_workbench_browser_tab(&mut self) {
+        let home = self.workbench.browser_pane.effective_homepage();
+        self.workbench.browser_pane.open_new_webpage_tab(&home);
+        let new_cef_id = self.workbench.browser_pane.tab_id.clone();
+        self.nav = PrimaryNav::Home;
+        self.workbench.open = true;
+        self.ensure_workbench_expanded_width();
+        self.workbench.open_or_focus(WorkbenchTab {
+            id: format!("tab:browser:{new_cef_id}"),
+            kind: WorkbenchTabKind::Browser,
+            title: "新标签页".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        self.workbench.browser_url_edit.replace_text(&home);
+    }
+
+    /// Opens the Workbench `Browser` tab and attaches directly to the Agent's live CEF `tab_id`
+    /// without reloading or clobbering the active page.
+    pub fn open_workbench_browser_tab(
+        &mut self,
+        tab_id: &str,
+        owner_thread: Option<&str>,
+        url_hint: Option<&str>,
+    ) {
+        self.nav = PrimaryNav::Home;
+        self.workbench.open = true;
+        self.ensure_workbench_expanded_width();
+        self.workbench
+            .browser_pane
+            .attach_agent_tab(tab_id, owner_thread, url_hint);
+        let target_wb_id = format!("tab:browser:{tab_id}");
+        let display_title = self.browser_tab_display_title(tab_id, url_hint);
+        // Reuse an unused placeholder top-level browser tab in-place instead of duplicating tabs.
+        if let Some(placeholder_pos) = self.workbench.tabs.iter().position(|t| {
+            t.kind == WorkbenchTabKind::Browser
+                && (t.id == "tab:browser"
+                    || t.id == "tab:browser:workbench-browser"
+                    || t.id == "tab:browser:workbench-browser-main")
+                && !self
+                    .workbench
+                    .browser_pane
+                    .open_tabs
+                    .iter()
+                    .any(|e| Some(e.tab_id.as_str()) == t.id.strip_prefix("tab:browser:"))
+        }) {
+            self.workbench.tabs[placeholder_pos].id = target_wb_id.clone();
+            self.workbench.tabs[placeholder_pos].title = display_title;
+            self.workbench.active_tab_id = Some(target_wb_id);
+        } else {
+            self.workbench.open_or_replace_new_tab(WorkbenchTab {
+                id: target_wb_id,
+                kind: WorkbenchTabKind::Browser,
+                title: display_title,
+                badge: None,
+                closable: true,
+                preview: false,
+            });
+        }
+        let active_url = self.workbench.browser_pane.url.trim().to_owned();
+        if !active_url.is_empty() && active_url != "about:blank" {
+            self.workbench.browser_url_edit.replace_text(&active_url);
+        }
+    }
+
+    fn browser_tab_display_title(&self, cef_tab_id: &str, url_hint: Option<&str>) -> String {
+        if let Some(entry) = self
+            .workbench
+            .browser_pane
+            .open_tabs
+            .iter()
+            .find(|e| e.tab_id == cef_tab_id)
+        {
+            let t = entry.title.trim();
+            if !t.is_empty() && t != "内置浏览器" && t != "Agent 浏览器" && t != "about:blank"
+            {
+                return t.to_owned();
+            }
+            if let Ok(u) = url::Url::parse(entry.url.trim())
+                && let Some(host) = u.host_str()
+            {
+                return host.to_owned();
+            }
+        }
+        if let Some(raw) = url_hint
+            && let Ok(u) = url::Url::parse(raw.trim())
+            && let Some(host) = u.host_str()
+        {
+            return host.to_owned();
+        }
+        "浏览器".to_owned()
+    }
+
+    /// Synchronizes live CEF webpage titles & Agent activity badges into top-level Workbench
+    /// `Browser` tabs so every webpage behaves as a first-class single-level tab.
+    pub fn sync_browser_workbench_tabs(&mut self) -> bool {
+        let mut changed = false;
+        let active_cef = self.workbench.browser_pane.tab_id.clone();
+        let entries = self.workbench.browser_pane.open_tabs.clone();
+        for tab in &mut self.workbench.tabs {
+            if tab.kind != WorkbenchTabKind::Browser {
+                continue;
+            }
+            let cef_id = tab
+                .id
+                .strip_prefix("tab:browser:")
+                .unwrap_or(active_cef.as_str());
+            if let Some(entry) = entries.iter().find(|e| e.tab_id == cef_id) {
+                let next_title = {
+                    let t = entry.title.trim();
+                    if !t.is_empty()
+                        && t != "内置浏览器"
+                        && t != "Agent 浏览器"
+                        && t != "about:blank"
+                    {
+                        t.to_owned()
+                    } else if let Ok(u) = url::Url::parse(entry.url.trim())
+                        && let Some(host) = u.host_str()
+                    {
+                        host.to_owned()
+                    } else {
+                        "浏览器".to_owned()
+                    }
+                };
+                if tab.title != next_title {
+                    tab.title = next_title;
+                    changed = true;
+                }
+                let next_badge = match entry.control_state {
+                    pigcode_browser_engine::TabControlState::AgentControlled { .. } => {
+                        Some("●".to_owned())
+                    }
+                    pigcode_browser_engine::TabControlState::AwaitingHumanTakeover { .. } => {
+                        Some("待接管".to_owned())
+                    }
+                    _ => None,
+                };
+                if tab.badge != next_badge {
+                    tab.badge = next_badge;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Host-scoped entry point: ignores automation preview events emitted by remote Hosts (or
+    /// before `local_host_id` is established in live mode) so remote Agent runs never hijack the
+    /// local CEF Sidecar or local Computer Use preview pane.
+    pub fn observe_automation_thread_event_for_host(
+        &mut self,
+        host_id: &HostId,
+        ev: &pigcode_protocol::ThreadEvent,
+    ) {
+        match self.local_host_id.as_ref() {
+            Some(local_id) if local_id != host_id => return,
+            None if self.live_mode => return,
+            _ => {}
+        }
+        self.observe_automation_thread_event(ev);
+    }
+
+    fn cleanup_evicted_previews(&mut self, evicted: Vec<crate::state::EvictedPreview>) {
+        for item in evicted {
+            self.workbench
+                .computer_use_pane
+                .remove_window_preview(&item.cache_key);
+            if let Some(btid) = item.browser_tab_id {
+                self.workbench.browser_pane.remove_tab_pixels(&btid);
+            }
+        }
+    }
+
+    /// Observes live `ThreadEvent`s for Browser Use & Computer Use tools to keep the per-session
+    /// cascading in-app floating preview windows, live GPU frame buffers, and right-hand Workbench
+    /// synchronized.
+    pub fn observe_automation_thread_event(&mut self, ev: &pigcode_protocol::ThreadEvent) {
+        use crate::state::AutomationPreviewKind;
+
+        // Always process run termination for the tracked preview thread even if the user switched
+        // to another thread mid-run, so `preview.active` never gets stuck in active state.
+        if matches!(
+            ev.payload,
+            ThreadEventPayload::RunCompleted { .. }
+                | ThreadEventPayload::RunFailed { .. }
+                | ThreadEventPayload::RunInterrupted { .. }
+        ) {
+            let is_completed = matches!(ev.payload, ThreadEventPayload::RunCompleted { .. });
+            let finished_cua = self
+                .cua_pip
+                .mark_thread_run_finished(&ev.thread_id.0, is_completed);
+            let is_active_thread = matches!(
+                &self.home_view,
+                HomeView::Thread(tid) if tid == &ev.thread_id.0
+            );
+            if let Some((cache_key, label)) = finished_cua.into_iter().last() {
+                let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
+                    &self.resolve_cu_profile_dir(),
+                    &ev.thread_id.0,
+                );
+                self.workbench
+                    .computer_use_pane
+                    .load_agent_preview_png_for_window(
+                        &ev.thread_id.0,
+                        Some(&cache_key),
+                        &preview_path,
+                        &label,
+                        is_active_thread,
+                    );
+            }
+            self.sync_cua_pip_overlays();
+            return;
+        }
+
+        let is_active_thread = matches!(
+            &self.home_view,
+            HomeView::Thread(tid) if tid == &ev.thread_id.0
+        );
+
+        match &ev.payload {
+            ThreadEventPayload::ToolStarted {
+                tool_id,
+                tool_name,
+                summary,
+                input,
+                ..
+            } => {
+                let Some((kind, bare)) = classify_automation_tool(tool_name) else {
+                    return;
+                };
+                let run_id = ev.run_id.as_ref().map(|r| r.0.clone());
+                match kind {
+                    AutomationPreviewKind::Browser => {
+                        if matches!(
+                            bare,
+                            "browser_check_url"
+                                | "browser_list_tabs"
+                                | "browser_tabs"
+                                | "browser_close"
+                                | "browser_close_tab"
+                                | "browser_finalize_tabs"
+                        ) {
+                            return;
+                        }
+                        let explicit_tab_id = input
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("tabId")
+                                    .or_else(|| v.get("tab_id"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let reuse_tab = input
+                            .as_ref()
+                            .and_then(|v| v.get("reuseTab").and_then(serde_json::Value::as_bool))
+                            .unwrap_or(true);
+                        let existing_agent_tab = self
+                            .cua_pip
+                            .active_agent_browser_tab
+                            .get(&ev.thread_id.0)
+                            .cloned()
+                            .or_else(|| {
+                                self.cua_pip
+                                    .windows
+                                    .iter()
+                                    .rev()
+                                    .find(|w| {
+                                        w.thread_id == ev.thread_id.0
+                                            && w.kind == AutomationPreviewKind::Browser
+                                            && w.browser_tab_id
+                                                .as_deref()
+                                                .is_some_and(|tid| !tid.starts_with("pending:"))
+                                    })
+                                    .and_then(|w| w.browser_tab_id.clone())
+                            });
+                        let tab_id = if let Some(tid) = explicit_tab_id {
+                            tid
+                        } else if bare == "browser_open"
+                            && !reuse_tab
+                            && existing_agent_tab.is_some()
+                        {
+                            format!("pending:{tool_id}")
+                        } else {
+                            existing_agent_tab
+                                .unwrap_or_else(|| format!("workbench-browser-{}", ev.thread_id.0))
+                        };
+                        let url_hint = input
+                            .as_ref()
+                            .and_then(|v| v.get("url").and_then(serde_json::Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let action_label = browser_tool_action_label(bare).to_owned();
+
+                        if is_active_thread
+                            && !tab_id.starts_with("pending:")
+                            && !is_external_chrome_grant(&tab_id)
+                        {
+                            if self.is_workbench_focused_on_other_browser_tab(&tab_id) {
+                                self.workbench.browser_pane.observe_agent_tab(
+                                    &tab_id,
+                                    Some(&ev.thread_id.0),
+                                    url_hint.as_deref(),
+                                );
+                            } else {
+                                self.workbench.browser_pane.attach_agent_tab(
+                                    &tab_id,
+                                    Some(&ev.thread_id.0),
+                                    url_hint.as_deref(),
+                                );
+                            }
+                        }
+
+                        let (title, resolved_url) =
+                            self.resolve_browser_tab_meta(&tab_id, url_hint.as_deref());
+
+                        let (_win_id, evicted) = self.cua_pip.upsert_browser_window(
+                            &ev.thread_id.0,
+                            &tab_id,
+                            run_id,
+                            Some(tool_id.as_str()),
+                            title,
+                            resolved_url,
+                            action_label,
+                            false,
+                        );
+                        self.cleanup_evicted_previews(evicted);
+                        self.sync_cua_pip_overlays();
+                    }
+                    AutomationPreviewKind::ComputerUse => {
+                        if matches!(
+                            bare,
+                            "computer_windows"
+                                | "computer_displays"
+                                | "computer_permissions"
+                                | "computer_list_granted_apps"
+                        ) {
+                            return;
+                        }
+                        let action_label = computer_tool_action_label(bare).to_owned();
+                        let explicit_app = input
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("app")
+                                    .or_else(|| v.get("appName"))
+                                    .or_else(|| v.get("title"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
+                            .map(ToOwned::to_owned);
+                        let explicit_window_id = input
+                            .as_ref()
+                            .and_then(|v| v.get("windowId").and_then(serde_json::Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let fallback_label = explicit_app
+                            .clone()
+                            .or_else(|| {
+                                summary
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .unwrap_or_else(|| {
+                                self.workbench.computer_use_pane.display_capture_label()
+                            });
+
+                        let res = self.cua_pip.upsert_cua_window(
+                            &ev.thread_id.0,
+                            run_id,
+                            Some(tool_id.as_str()),
+                            explicit_app.as_deref(),
+                            explicit_window_id.as_deref(),
+                            &fallback_label,
+                            action_label,
+                            false,
+                        );
+                        if let Some((old_key, new_key)) = res.renamed_cache_key {
+                            self.workbench
+                                .computer_use_pane
+                                .rename_window_preview(&old_key, &new_key);
+                        }
+                        self.cleanup_evicted_previews(res.evicted);
+                        self.sync_cua_pip_overlays();
+                    }
+                }
+            }
+            ThreadEventPayload::ToolCompleted {
+                tool_id,
+                tool_name,
+                is_error,
+                output,
+                ..
+            } => {
+                let Some((kind, bare)) = classify_automation_tool(tool_name) else {
+                    return;
+                };
+                match kind {
+                    AutomationPreviewKind::Browser => {
+                        let parsed = output
+                            .as_deref()
+                            .and_then(pigcode_client::parse_leading_json);
+                        if matches!(bare, "browser_close" | "browser_close_tab") {
+                            if !*is_error
+                                && let Some(closed_id) = parsed.as_ref().and_then(|v| {
+                                    v.get("closed")
+                                        .or_else(|| v.get("detached"))
+                                        .or_else(|| v.get("tabId"))
+                                        .or_else(|| v.get("tab_id"))
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                            {
+                                let closed_id = closed_id.trim();
+                                if !closed_id.is_empty() {
+                                    self.cua_pip.remove_browser_tab(&ev.thread_id.0, closed_id);
+                                    self.workbench.browser_pane.remove_tab_pixels(closed_id);
+                                    self.sync_cua_pip_overlays();
+                                }
+                            }
+                            return;
+                        }
+                        if bare == "browser_finalize_tabs" {
+                            if !*is_error
+                                && let Some(closed_list) = parsed
+                                    .as_ref()
+                                    .and_then(|v| v.get("closed"))
+                                    .and_then(serde_json::Value::as_array)
+                            {
+                                let mut removed_any = false;
+                                for item in closed_list {
+                                    if let Some(tid) =
+                                        item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                    {
+                                        removed_any |=
+                                            self.cua_pip.remove_browser_tab(&ev.thread_id.0, tid);
+                                        self.workbench.browser_pane.remove_tab_pixels(tid);
+                                    }
+                                }
+                                if removed_any {
+                                    self.sync_cua_pip_overlays();
+                                }
+                            }
+                            return;
+                        }
+                        if matches!(
+                            bare,
+                            "browser_check_url" | "browser_list_tabs" | "browser_tabs"
+                        ) {
+                            return;
+                        }
+                        let out_tab_id = parsed
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("tabId")
+                                    .or_else(|| v.get("tab_id"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let out_url = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("url").and_then(serde_json::Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+
+                        if *is_error {
+                            let pending_tab = format!("pending:{tool_id}");
+                            let removed_pending = self
+                                .cua_pip
+                                .remove_browser_tab(&ev.thread_id.0, &pending_tab);
+                            if !removed_pending
+                                && let Some(win) = self.cua_pip.windows.iter_mut().rev().find(|w| {
+                                    w.thread_id == ev.thread_id.0
+                                        && w.kind == AutomationPreviewKind::Browser
+                                        && (w.pending_call_id.as_deref() == Some(tool_id.as_str())
+                                            || out_tab_id.is_some_and(|tid| {
+                                                w.browser_tab_id.as_deref() == Some(tid)
+                                            }))
+                                })
+                            {
+                                win.pending_call_id = None;
+                                win.action_label = "浏览器步骤出错".to_owned();
+                            }
+                            self.sync_cua_pip_overlays();
+                        } else {
+                            let pending_match_tab = self
+                                .cua_pip
+                                .windows
+                                .iter()
+                                .rev()
+                                .find(|w| {
+                                    w.thread_id == ev.thread_id.0
+                                        && w.kind == AutomationPreviewKind::Browser
+                                        && w.pending_call_id.as_deref() == Some(tool_id.as_str())
+                                })
+                                .and_then(|w| w.browser_tab_id.clone())
+                                .filter(|tid| !tid.starts_with("pending:"));
+                            let agent_tab = self
+                                .cua_pip
+                                .active_agent_browser_tab
+                                .get(&ev.thread_id.0)
+                                .cloned();
+                            let tab_id = out_tab_id
+                                .map(ToOwned::to_owned)
+                                .or(pending_match_tab)
+                                .or(agent_tab)
+                                .unwrap_or_else(|| format!("workbench-browser-{}", ev.thread_id.0));
+
+                            if is_active_thread && !is_external_chrome_grant(&tab_id) {
+                                if self.is_workbench_focused_on_other_browser_tab(&tab_id) {
+                                    self.workbench.browser_pane.observe_agent_tab(
+                                        &tab_id,
+                                        Some(&ev.thread_id.0),
+                                        out_url,
+                                    );
+                                } else {
+                                    self.workbench.browser_pane.attach_agent_tab(
+                                        &tab_id,
+                                        Some(&ev.thread_id.0),
+                                        out_url,
+                                    );
+                                }
+                            }
+                            let (title, resolved_url) =
+                                self.resolve_browser_tab_meta(&tab_id, out_url);
+                            let (_win_id, evicted) = self.cua_pip.upsert_browser_window(
+                                &ev.thread_id.0,
+                                &tab_id,
+                                ev.run_id.as_ref().map(|r| r.0.clone()),
+                                Some(tool_id.as_str()),
+                                title,
+                                resolved_url,
+                                "页面已更新".to_owned(),
+                                true,
+                            );
+                            self.cleanup_evicted_previews(evicted);
+                            self.sync_cua_pip_overlays();
+                        }
+                    }
+                    AutomationPreviewKind::ComputerUse => {
+                        if matches!(
+                            bare,
+                            "computer_windows"
+                                | "computer_displays"
+                                | "computer_permissions"
+                                | "computer_list_granted_apps"
+                        ) {
+                            return;
+                        }
+                        let parsed = output
+                            .as_deref()
+                            .and_then(pigcode_client::parse_leading_json);
+                        if *is_error {
+                            if let Some(removed_key) = self
+                                .cua_pip
+                                .rollback_failed_cua_call(&ev.thread_id.0, Some(tool_id.as_str()))
+                            {
+                                self.workbench
+                                    .computer_use_pane
+                                    .remove_window_preview(&removed_key);
+                            }
+                            self.sync_cua_pip_overlays();
+                        } else {
+                            let detected_app = parsed.as_ref().and_then(|v| {
+                                v.get("postState")
+                                    .and_then(|ps| ps.get("frontmostApp"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .or_else(|| {
+                                        v.get("window")
+                                            .and_then(|w| w.get("appName"))
+                                            .and_then(serde_json::Value::as_str)
+                                    })
+                                    .or_else(|| {
+                                        v.get("appName").and_then(serde_json::Value::as_str)
+                                    })
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            });
+                            let detected_bundle = parsed.as_ref().and_then(|v| {
+                                v.get("window")
+                                    .and_then(|w| w.get("identity"))
+                                    .and_then(|id| {
+                                        id.get("bundleId")
+                                            .or_else(|| id.get("executable"))
+                                            .and_then(serde_json::Value::as_str)
+                                    })
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            });
+                            let detected_wid = parsed.as_ref().and_then(|v| {
+                                v.get("windowId")
+                                    .or_else(|| v.get("window").and_then(|w| w.get("windowId")))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            });
+                            let last_att_id = parsed.as_ref().and_then(extract_last_attachment_id);
+
+                            let res = self.cua_pip.upsert_cua_window(
+                                &ev.thread_id.0,
+                                ev.run_id.as_ref().map(|r| r.0.clone()),
+                                Some(tool_id.as_str()),
+                                detected_app,
+                                detected_wid,
+                                "桌面控制",
+                                "桌面画面已更新".to_owned(),
+                                true,
+                            );
+                            if let Some((old_key, new_key)) = res.renamed_cache_key {
+                                self.workbench
+                                    .computer_use_pane
+                                    .rename_window_preview(&old_key, &new_key);
+                            }
+                            self.cleanup_evicted_previews(res.evicted);
+
+                            let (cache_key, label) = if let Some(win) =
+                                self.cua_pip.window_mut(&ev.thread_id.0, &res.window_id)
+                            {
+                                if let Some(bundle) = detected_bundle {
+                                    win.record_alias(bundle);
+                                }
+                                if let Some(ref att_id) = last_att_id {
+                                    win.latest_attachment_id = Some(att_id.clone());
+                                }
+                                (win.preview_cache_key(), win.target_app.clone())
+                            } else {
+                                (
+                                    format!("{}::{}", ev.thread_id.0, res.window_id),
+                                    detected_app.unwrap_or("Agent 桌面画面").to_owned(),
+                                )
+                            };
+
+                            if let Some(ref att_id) = last_att_id
+                                && let Some(bytes) = self.attachment_bytes.get(att_id).cloned()
+                            {
+                                self.workbench
+                                    .computer_use_pane
+                                    .load_agent_preview_png_bytes_for_window(
+                                        &ev.thread_id.0,
+                                        &cache_key,
+                                        bytes,
+                                        &label,
+                                        is_active_thread,
+                                    );
+                            }
+                            let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
+                                &self.resolve_cu_profile_dir(),
+                                &ev.thread_id.0,
+                            );
+                            self.workbench
+                                .computer_use_pane
+                                .load_agent_preview_png_for_window(
+                                    &ev.thread_id.0,
+                                    Some(&cache_key),
+                                    &preview_path,
+                                    &label,
+                                    is_active_thread,
+                                );
+                            self.sync_cua_pip_overlays();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_workbench_focused_on_other_browser_tab(&self, tab_id: &str) -> bool {
+        if !self.workbench.open {
+            return false;
+        }
+        let Some(active) = self.workbench.active_tab() else {
+            return false;
+        };
+        if active.kind != WorkbenchTabKind::Browser {
+            return false;
+        }
+        if let Some(wb_cef_id) = active.id.strip_prefix("tab:browser:") {
+            wb_cef_id != tab_id
+        } else {
+            self.workbench.browser_pane.tab_id != tab_id
+        }
+    }
+
+    fn resolve_browser_tab_meta(
+        &self,
+        tab_id: &str,
+        url_hint: Option<&str>,
+    ) -> (String, Option<String>) {
+        let bp = &self.workbench.browser_pane;
+        let entry = bp.tab_entry(tab_id);
+        let raw_title = entry
+            .map(|e| e.title.trim())
+            .filter(|t| !t.is_empty() && *t != "内置浏览器" && *t != "Agent 浏览器")
+            .or_else(|| {
+                (bp.tab_id == tab_id)
+                    .then(|| bp.title.trim())
+                    .filter(|t| !t.is_empty() && *t != "内置浏览器" && *t != "Agent 浏览器")
+            });
+        let title = raw_title.unwrap_or("内置浏览器").to_owned();
+        let resolved_url = url_hint
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && *u != "about:blank")
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                entry
+                    .map(|e| e.url.trim())
+                    .filter(|u| !u.is_empty() && *u != "about:blank")
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                (bp.tab_id == tab_id)
+                    .then(|| bp.url.trim())
+                    .filter(|u| !u.is_empty() && *u != "about:blank")
+                    .map(ToOwned::to_owned)
+            });
+        (title, resolved_url)
+    }
+
+    /// Attaches the lightweight click-through top-center CUA operation indicator overlay.
+    pub fn attach_cua_indicator_overlay(
+        &mut self,
+        indicator: rune::OverlayHandle<crate::ui::cua_pip_overlay::CuaIndicatorOverlayState>,
+    ) {
+        if let Some(wn) = indicator.window_number() {
+            self.workbench
+                .computer_use_pane
+                .excluded_windows
+                .add(u64::from(wn));
+        }
+        self.cua_indicator_overlay = Some(indicator);
+        self.sync_cua_pip_overlays();
+    }
+
+    /// Handles an interactive user command targeting one specific in-app floating preview window.
+    pub fn handle_cua_pip_action(
+        &mut self,
+        thread_id: &str,
+        window_id: &str,
+        action: crate::ui::cua_pip_overlay::CuaPipAction,
+    ) {
+        use crate::state::AutomationPreviewKind;
+        use crate::ui::cua_pip_overlay::CuaPipAction;
+
+        let Some(win_snapshot) = self.cua_pip.window(thread_id, window_id).cloned() else {
+            return;
+        };
+        match action {
+            CuaPipAction::BringToFront => {
+                // Only reorder floating preview z-order — never call `switch_webpage_tab` here,
+                // which would mutate Workbench state and send `SetVisibility(false)` to the
+                // Agent's currently active CEF tab.
+                self.cua_pip.bring_to_front(thread_id, window_id);
+            }
+            CuaPipAction::FocusTargetApp => {
+                self.cua_pip.bring_to_front(thread_id, window_id);
+                if win_snapshot.kind == AutomationPreviewKind::Browser {
+                    self.open_browser_from_in_app_pip(&win_snapshot);
+                } else {
+                    let app = win_snapshot.target_app.trim().to_owned();
+                    if !app.is_empty() && app != "桌面控制" && app != "桌面画面" {
+                        self.workbench.computer_use_pane.focus_target_app(&app);
+                    } else if let Some(cb) = &self.focus_window_cb {
+                        cb();
+                    }
+                }
+            }
+            CuaPipAction::OpenInWorkbench => {
+                self.cua_pip.bring_to_front(thread_id, window_id);
+                if win_snapshot.kind == AutomationPreviewKind::Browser {
+                    self.open_browser_from_in_app_pip(&win_snapshot);
+                } else {
+                    self.open_workbench_computer_use_for_preview(Some(
+                        win_snapshot.preview_cache_key(),
+                    ));
+                }
+            }
+            CuaPipAction::TakeOverBrowser => {
+                self.cua_pip.bring_to_front(thread_id, window_id);
+                self.open_browser_from_in_app_pip(&win_snapshot);
+                self.workbench.browser_pane.take_over();
+            }
+            CuaPipAction::ReturnBrowser => {
+                self.cua_pip.bring_to_front(thread_id, window_id);
+                if let Some(ref tab_id) = win_snapshot.browser_tab_id
+                    && !tab_id.starts_with("pending:")
+                {
+                    self.workbench.browser_pane.return_control_for(tab_id);
+                } else {
+                    self.workbench.browser_pane.return_control();
+                }
+            }
+            CuaPipAction::ToggleKillSwitch => {
+                self.workbench.computer_use_pane.trip_or_reset_kill_switch();
+                self.sync_cua_pip_overlays();
+            }
+            CuaPipAction::Dismiss => {
+                self.cua_pip.dismiss_window(thread_id, window_id);
+                self.sync_cua_pip_overlays();
+            }
+        }
+    }
+
+    fn open_browser_from_in_app_pip(&mut self, win: &crate::state::FloatingPreviewWindow) {
+        let tab_id = win
+            .browser_tab_id
+            .clone()
+            .filter(|s| !s.trim().is_empty() && !s.starts_with("pending:"));
+        let url_hint = win.browser_url.clone().filter(|u| u.starts_with("http"));
+        if let Some(tab_id) = tab_id
+            && !is_external_chrome_grant(&tab_id)
+        {
+            self.open_workbench_browser_tab(&tab_id, Some(&win.thread_id), url_hint.as_deref());
+        } else {
+            self.open_workbench_browser(url_hint.as_deref());
+        }
+    }
+
+    /// Synchronizes live Browser tab metadata across all stacked preview windows, refreshes the
+    /// active Computer Use window's Host-persisted preview PNG, and updates the global top-center
+    /// CUA safety indicator.
+    pub fn sync_cua_pip_overlays(&mut self) {
+        use crate::state::AutomationPreviewKind;
+
+        // 1. Keep every stacked Browser preview window's title & URL synchronized with CEF tabs.
+        let bp = &self.workbench.browser_pane;
+        for win in &mut self.cua_pip.windows {
+            if win.kind != AutomationPreviewKind::Browser || !win.should_show() {
+                continue;
+            }
+            let Some(tab_id) = win.browser_tab_id.as_deref() else {
+                continue;
+            };
+            if tab_id.starts_with("pending:") {
+                continue;
+            }
+            if let Some(entry) = bp.tab_entry(tab_id) {
+                let t = entry.title.trim();
+                if !t.is_empty() && t != "内置浏览器" && t != "Agent 浏览器" {
+                    win.target_app = t.to_owned();
+                }
+                let u = entry.url.trim();
+                if !u.is_empty() && u != "about:blank" {
+                    win.browser_url = Some(u.to_owned());
+                }
+            } else if bp.tab_id == tab_id {
+                let t = bp.title.trim();
+                if !t.is_empty() && t != "内置浏览器" && t != "Agent 浏览器" {
+                    win.target_app = t.to_owned();
+                }
+                let u = bp.url.trim();
+                if !u.is_empty() && u != "about:blank" {
+                    win.browser_url = Some(u.to_owned());
+                }
+            }
+        }
+
+        // 2. Keep polling Host-persisted redacted PNG into the Agent's active CUA window (never
+        //    redirected by the user bringing another app's floating card to the front).
+        let active_tid = match &self.home_view {
+            HomeView::Thread(tid) => Some(tid.as_str()),
+            _ => None,
+        };
+        let polling_cua = self
+            .cua_pip
+            .active_cua_window_for_polling(active_tid)
+            .map(|w| {
+                (
+                    w.thread_id.clone(),
+                    w.preview_cache_key(),
+                    w.target_app.clone(),
+                )
+            });
+        if let Some((ref tid, ref cache_key, ref target_app)) = polling_cua {
+            let label = if target_app.trim().is_empty() {
+                "桌面控制".to_owned()
+            } else {
+                target_app.clone()
+            };
+            let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
+                &self.resolve_cu_profile_dir(),
+                tid,
+            );
+            let _ = self
+                .workbench
+                .computer_use_pane
+                .load_agent_preview_png_for_window(
+                    tid,
+                    Some(cache_key),
+                    &preview_path,
+                    &label,
+                    true,
+                );
+        }
+
+        // 3. Synchronize the lightweight OS-level click-through top-center CUA safety indicator.
+        let active_cua = self
+            .cua_pip
+            .active_cua_indicator_window()
+            .map(|w| (w.target_app.clone(), w.action_label.clone()));
+        let tripped = self.workbench.computer_use_pane.kill_switch.is_tripped();
+        let show_ind = self.cua_pip.should_show_indicator(tripped);
+        let dark = self.theme_mode == ThemeMode::Dark;
+        let (target_app, action_label) = match active_cua {
+            Some((app, act)) => (
+                if app.trim().is_empty() {
+                    self.workbench.computer_use_pane.display_capture_label()
+                } else {
+                    app
+                },
+                act,
+            ),
+            None => (
+                self.workbench.computer_use_pane.display_capture_label(),
+                String::new(),
+            ),
+        };
+
+        let sig = format!("{dark}|{target_app}|{action_label}");
+        let state_dirty = self.cua_pip.last_pushed_sig != sig;
+
+        if let Some(ind) = &self.cua_indicator_overlay {
+            if let Some(wn) = ind.window_number() {
+                self.workbench
+                    .computer_use_pane
+                    .excluded_windows
+                    .add(u64::from(wn));
+            }
+            if state_dirty {
+                let target_clone = target_app;
+                let action_clone = action_label;
+                ind.update(move |st, _tx| {
+                    st.dark = dark;
+                    st.target_app = target_clone;
+                    st.action_label = action_clone;
+                });
+            }
+            if show_ind != self.cua_pip.last_pushed_indicator {
+                if show_ind {
+                    ind.show();
+                } else {
+                    ind.hide();
+                }
+                self.cua_pip.last_pushed_indicator = show_ind;
+            }
+        }
+
+        if state_dirty {
+            self.cua_pip.last_pushed_sig = sig;
+        }
+    }
+
+    /// Loads `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` into Settings UI state,
+    /// and refreshes cached runtime probes (never polled synchronously during `view()`).
+    pub fn load_computer_use_settings_from_disk(&mut self) {
+        let cef_probe = pigcode_browser_engine::probe_cef_runtime();
+        self.settings.cef_runtime_ready = pigcode_browser_engine::discover_cef_sidecar_executable()
+            .is_some()
+            && cef_probe.cef_feature_compiled;
+        self.settings.local_chrome_devtools_ready =
+            pigcode_host::computer_use::has_local_chrome_devtools_port();
+
+        let dir = self.resolve_cu_profile_dir();
+        let path = dir.join("computer-use.json");
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(cfg) = serde_json::from_str::<pigcode_computer_use::ComputerUseConfig>(&raw)
+        {
+            self.settings
+                .cu_hotkey_edit
+                .replace_text(&cfg.kill_switch_hotkey);
+            self.workbench
+                .computer_use_pane
+                .kill_switch
+                .set_hotkey(&cfg.kill_switch_hotkey);
+            self.settings.cu_config = cfg;
+        }
+        let browser_path = dir.join("browser-settings.json");
+        if let Ok(raw) = std::fs::read_to_string(&browser_path)
+            && let Ok(prefs) = serde_json::from_str::<BrowserSettingsDisk>(&raw)
+        {
+            self.settings.browser_route_agent_to_builtin = prefs.route_agent_to_builtin;
+            self.settings
+                .browser_managed_binary_edit
+                .replace_text(&prefs.managed_chrome_binary);
+            self.settings
+                .browser_remote_cdp_edit
+                .replace_text(&prefs.remote_cdp_url);
+            let trimmed_home = prefs.default_homepage.trim();
+            if !trimmed_home.is_empty() {
+                self.settings
+                    .browser_homepage_edit
+                    .replace_text(trimmed_home);
+                self.workbench.browser_pane.default_homepage =
+                    crate::ui::workbench::normalize_browser_url(trimmed_home);
+            }
+            if self.workbench.browser_pane.shared_profile != prefs.shared_profile {
+                self.workbench.browser_pane.shared_profile = prefs.shared_profile;
+            }
+        }
+        self.settings.browser_site_permissions =
+            pigcode_browser_engine::BrowserSitePermissionsStore::load(&dir);
+        let bookmarks_path = dir.join("browser-bookmarks.json");
+        if let Ok(raw) = std::fs::read_to_string(&bookmarks_path)
+            && let Ok(list) = serde_json::from_str::<Vec<crate::state::ImportedBookmark>>(&raw)
+        {
+            self.settings.browser_bookmarks = list;
+        }
+    }
+
+    /// Persists `<profileDir>/computer-use.json` atomically without touching browser settings,
+    /// rolling back in-memory hotkey mutations if writing fails.
+    pub fn save_computer_use_config_to_disk(&mut self) -> Result<(), String> {
+        use std::io::Write as _;
+
+        let hotkey = self.settings.cu_hotkey_edit.text.trim().to_owned();
+        let prev_hotkey = self.settings.cu_config.kill_switch_hotkey.clone();
+        if !hotkey.is_empty() {
+            validate_kill_switch_hotkey(&hotkey)?;
+            self.settings.cu_config.kill_switch_hotkey = hotkey.clone();
+        }
+        let dir = self.resolve_cu_profile_dir();
+        let write_res: Result<(), String> = (|| {
+            std::fs::create_dir_all(&dir).map_err(|err| format!("创建配置目录失败：{err}"))?;
+            let json = serde_json::to_vec_pretty(&self.settings.cu_config)
+                .map_err(|err| format!("序列化桌面接管策略失败：{err}"))?;
+            let mut cu_tmp = tempfile::NamedTempFile::new_in(&dir)
+                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+            cu_tmp
+                .write_all(&json)
+                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+            cu_tmp
+                .persist(dir.join("computer-use.json"))
+                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            self.settings.cu_config.kill_switch_hotkey = prev_hotkey;
+            return Err(err);
+        }
+        if !hotkey.is_empty() {
+            self.workbench
+                .computer_use_pane
+                .kill_switch
+                .set_hotkey(&hotkey);
+        }
+        Ok(())
+    }
+
+    pub fn save_browser_settings_to_disk(&mut self) -> Result<(), String> {
+        use std::io::Write as _;
+        let remote = self.settings.browser_remote_cdp_edit.text.trim();
+        if !remote.is_empty() {
+            pigcode_browser_engine::profile::remote_cdp_endpoint(remote)?;
+        }
+        let binary = self.settings.browser_managed_binary_edit.text.trim();
+        if !binary.is_empty()
+            && !(std::path::Path::new(binary).is_absolute()
+                && std::path::Path::new(binary).is_file())
+        {
+            return Err("请选择宿主上 Chrome 可执行文件的绝对路径".into());
+        }
+        let homepage_raw = self.settings.browser_homepage_edit.text.trim().to_owned();
+        let next_homepage = if homepage_raw.is_empty() {
+            "https://www.baidu.com".to_owned()
+        } else {
+            crate::ui::workbench::normalize_browser_url(&homepage_raw)
+        };
+        let dir = self.resolve_cu_profile_dir();
+        let prefs = BrowserSettingsDisk {
+            route_agent_to_builtin: self.settings.browser_route_agent_to_builtin,
+            default_homepage: homepage_raw,
+            shared_profile: self.workbench.browser_pane.shared_profile,
+            managed_chrome_binary: binary.to_owned(),
+            remote_cdp_url: remote.to_owned(),
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&prefs).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.persist(dir.join("browser-settings.json"))
+            .map_err(|e| format!("保存浏览器连接设置失败：{e}"))?;
+        self.workbench.browser_pane.default_homepage = next_homepage;
+        Ok(())
+    }
+
+    fn resolve_cu_profile_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = &self.local_profile_dir {
+            return dir.clone();
+        }
+        pigcode_host::HostConfig::resolve(None)
+            .unwrap_or_else(|_| pigcode_host::HostConfig::local_default())
+            .profile_dir
+    }
+
+    /// Adds an app identifier to the OS-specific allowlist or denylist (`Allow` / `Deny`),
+    /// rolling back in-memory state if persisting to disk fails.
+    pub fn add_computer_use_app_rule(&mut self, decision: pigcode_computer_use::AllowDeny) {
+        let raw = self.settings.cu_allow_app_edit.text.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        if matches!(decision, pigcode_computer_use::AllowDeny::Allow)
+            && let Some(reason) = pigcode_computer_use::PolicyEngine::hard_block_app_query(&raw)
+        {
+            self.show_toast(reason);
+            return;
+        }
+        let prev_entry = {
+            #[cfg(target_os = "macos")]
+            {
+                self.settings
+                    .cu_config
+                    .macos
+                    .bundle_ids
+                    .insert(raw.clone(), decision)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                self.settings
+                    .cu_config
+                    .windows
+                    .aumids
+                    .insert(raw.clone(), decision)
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                self.settings
+                    .cu_config
+                    .linux
+                    .desktop_ids
+                    .insert(raw.clone(), decision)
+            }
+        };
+        if let Err(err) = self.save_computer_use_config_to_disk() {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(prev) = prev_entry {
+                    self.settings.cu_config.macos.bundle_ids.insert(raw, prev);
+                } else {
+                    self.settings.cu_config.macos.bundle_ids.remove(&raw);
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(prev) = prev_entry {
+                    self.settings.cu_config.windows.aumids.insert(raw, prev);
+                } else {
+                    self.settings.cu_config.windows.aumids.remove(&raw);
+                }
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                if let Some(prev) = prev_entry {
+                    self.settings.cu_config.linux.desktop_ids.insert(raw, prev);
+                } else {
+                    self.settings.cu_config.linux.desktop_ids.remove(&raw);
+                }
+            }
+            self.show_toast(err);
+            return;
+        }
+        self.settings.cu_allow_app_edit.clear();
+        match decision {
+            pigcode_computer_use::AllowDeny::Allow => {
+                self.show_toast(format!("已加入始终允许列表：{raw}"));
+            }
+            pigcode_computer_use::AllowDeny::Deny => {
+                self.show_toast(format!("已加入禁止控制列表：{raw}"));
+            }
+        }
+    }
+
+    /// Removes an app identifier from the current OS's allowlist/denylist map, rolling back on
+    /// disk write failure.
+    pub fn remove_computer_use_app_rule(&mut self, key: &str) {
+        let prev_entry = {
+            #[cfg(target_os = "macos")]
+            {
+                self.settings.cu_config.macos.bundle_ids.remove(key)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                self.settings.cu_config.windows.aumids.remove(key)
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                self.settings.cu_config.linux.desktop_ids.remove(key)
+            }
+        };
+        if let Err(err) = self.save_computer_use_config_to_disk() {
+            if let Some(prev) = prev_entry {
+                #[cfg(target_os = "macos")]
+                {
+                    self.settings
+                        .cu_config
+                        .macos
+                        .bundle_ids
+                        .insert(key.to_owned(), prev);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    self.settings
+                        .cu_config
+                        .windows
+                        .aumids
+                        .insert(key.to_owned(), prev);
+                }
+                #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+                {
+                    self.settings
+                        .cu_config
+                        .linux
+                        .desktop_ids
+                        .insert(key.to_owned(), prev);
+                }
+            }
+            self.show_toast(err);
+            return;
+        }
+        self.show_toast(format!("已移除应用规则：{key}"));
+    }
+
+    /// Saves a persistent site permission rule into `<profileDir>/browser-site-permissions.json`.
+    pub fn set_browser_site_permission(
+        &mut self,
+        decision: pigcode_browser_engine::SitePermissionDecision,
+    ) {
+        let origin = self
+            .settings
+            .browser_perm_origin_edit
+            .text
+            .trim()
+            .to_owned();
+        if origin.is_empty() {
+            self.show_toast("请先输入站点域名（如 https://example.com）");
+            return;
+        }
+        let kind = self.settings.browser_perm_kind;
+        if let Err(err) = self
+            .settings
+            .browser_site_permissions
+            .set(&origin, kind, decision)
+        {
+            self.show_toast(err);
+            return;
+        }
+        let dir = self.resolve_cu_profile_dir();
+        match self.settings.browser_site_permissions.save(&dir) {
+            Ok(()) => {
+                self.settings.browser_perm_origin_edit.clear();
+                let label = kind.display_label();
+                let act = match decision {
+                    pigcode_browser_engine::SitePermissionDecision::Allow => "允许",
+                    pigcode_browser_engine::SitePermissionDecision::Deny => "拒绝",
+                    pigcode_browser_engine::SitePermissionDecision::Ask => "每次询问",
+                };
+                self.show_toast(format!("已保存站点权限：{origin} · {label} → {act}"));
+            }
+            Err(err) => self.show_toast(err),
+        }
+    }
+
+    /// Removes a persisted site permission rule and updates `browser-site-permissions.json`.
+    pub fn remove_browser_site_permission(
+        &mut self,
+        origin: &str,
+        kind: pigcode_browser_engine::SitePermissionKind,
+    ) {
+        if self.settings.browser_site_permissions.remove(origin, kind) {
+            let dir = self.resolve_cu_profile_dir();
+            if let Err(err) = self.settings.browser_site_permissions.save(&dir) {
+                self.show_toast(err);
+            } else {
+                self.show_toast(format!(
+                    "已移除站点权限：{origin} · {}",
+                    kind.display_label()
+                ));
+            }
+        }
+    }
+
+    /// Safely imports read-only HTTP(S) bookmarks from local Chrome / Edge / Brave / Arc `Bookmarks`
+    /// JSON files without ever touching encrypted cookie or password databases.
+    pub fn import_system_browser_bookmarks(&mut self) {
+        fn collect_bookmarks(
+            node: &serde_json::Value,
+            source: &str,
+            seen: &mut std::collections::HashSet<String>,
+            out: &mut Vec<crate::state::ImportedBookmark>,
+        ) {
+            if out.len() >= 200 {
+                return;
+            }
+            if node.get("type").and_then(serde_json::Value::as_str) == Some("url")
+                && let Some(url) = node.get("url").and_then(serde_json::Value::as_str)
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && seen.insert(url.to_owned())
+            {
+                let title = node
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(url)
+                    .chars()
+                    .take(80)
+                    .collect();
+                out.push(crate::state::ImportedBookmark {
+                    title,
+                    url: url.to_owned(),
+                    source: source.to_owned(),
+                });
+            }
+            if let Some(children) = node.get("children").and_then(serde_json::Value::as_array) {
+                for child in children {
+                    collect_bookmarks(child, source, seen, out);
+                }
+            }
+        }
+
+        let mut candidates: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            let app_sup = home.join("Library/Application Support");
+            candidates.push(("Chrome", app_sup.join("Google/Chrome/Default/Bookmarks")));
+            candidates.push(("Edge", app_sup.join("Microsoft Edge/Default/Bookmarks")));
+            candidates.push((
+                "Brave",
+                app_sup.join("BraveSoftware/Brave-Browser/Default/Bookmarks"),
+            ));
+            candidates.push(("Arc", app_sup.join("Arc/User Data/Default/Bookmarks")));
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+            candidates.push((
+                "Chrome",
+                local.join(r"Google\Chrome\User Data\Default\Bookmarks"),
+            ));
+            candidates.push((
+                "Edge",
+                local.join(r"Microsoft\Edge\User Data\Default\Bookmarks"),
+            ));
+            candidates.push((
+                "Brave",
+                local.join(r"BraveSoftware\Brave-Browser\User Data\Default\Bookmarks"),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            let cfg = home.join(".config");
+            candidates.push(("Chrome", cfg.join("google-chrome/Default/Bookmarks")));
+            candidates.push(("Chromium", cfg.join("chromium/Default/Bookmarks")));
+            candidates.push(("Edge", cfg.join("microsoft-edge/Default/Bookmarks")));
+            candidates.push((
+                "Brave",
+                cfg.join("BraveSoftware/Brave-Browser/Default/Bookmarks"),
+            ));
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut imported = Vec::new();
+        let mut sources_found = Vec::new();
+        for (source, path) in candidates {
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(roots) = val.get("roots").and_then(serde_json::Value::as_object)
+            {
+                let before = imported.len();
+                for root_val in roots.values() {
+                    collect_bookmarks(root_val, source, &mut seen, &mut imported);
+                }
+                if imported.len() > before {
+                    sources_found.push(source);
+                }
+            }
+        }
+
+        if imported.is_empty() {
+            let msg = "未在本机 Chrome / Edge / Brave / Arc 中发现可读取的 HTTP(S) 书签".to_owned();
+            self.settings.browser_bookmarks_status = Some(msg.clone());
+            self.show_toast(msg);
+            return;
+        }
+
+        let dir = self.resolve_cu_profile_dir();
+        drop(std::fs::create_dir_all(&dir));
+        if let Ok(json) = serde_json::to_string_pretty(&imported) {
+            drop(std::fs::write(dir.join("browser-bookmarks.json"), json));
+        }
+        let summary = format!(
+            "已安全导入 {} 条书签（来源：{}）",
+            imported.len(),
+            sources_found.join(" / ")
+        );
+        self.settings.browser_bookmarks = imported;
+        self.settings.browser_bookmarks_status = Some(summary.clone());
+        self.show_toast(summary);
+    }
+
+    /// Clears built-in CEF HTTP / Code / GPU / ServiceWorker caches while keeping Cookies and logins.
+    pub fn clear_builtin_browser_cache(&mut self) {
+        let cache_root = self.resolve_cu_profile_dir().join("browser-cache");
+        let subdirs = [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "GrShaderCache",
+            "GraphiteDawnCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "ShaderCache",
+            "Default/Cache",
+            "Default/Code Cache",
+            "Default/GPUCache",
+            "Default/Service Worker/CacheStorage",
+        ];
+        let mut removed = 0usize;
+        for rel in subdirs {
+            let p = cache_root.join(rel);
+            if p.exists() && std::fs::remove_dir_all(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.show_toast("已清除内置浏览器缓存（已保留登录态与 Cookie）");
+        } else {
+            self.show_toast("内置浏览器暂无可清除的缓存");
+        }
+    }
+
+    /// Gracefully disconnects the built-in CEF browser and wipes all cached profile data (Cookies,
+    /// site storage, history, caches, and silent downloads) asynchronously off the UI thread so
+    /// waiting for CEF file locks never freezes the UI frame loop.
+    pub fn clear_all_builtin_browser_data(&mut self) {
+        self.workbench.browser_pane.disconnect_sidecar();
+        let profile_dir = self.resolve_cu_profile_dir();
+        let toasts = Arc::clone(&self.pending_background_toasts);
+        let wake = self.wake_cb.clone();
+        self.show_toast("正在后台清除内置浏览器数据…");
+        let spawned = std::thread::Builder::new()
+            .name("pigcode-browser-wipe".to_owned())
+            .spawn(move || {
+                let socket_path = pigcode_browser_engine::default_sidecar_socket_path(&profile_dir);
+                for _ in 0..10 {
+                    if !socket_path.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                let cache_root = profile_dir.join("browser-cache");
+                let downloads_root = profile_dir
+                    .join("run")
+                    .join("browser-frames")
+                    .join("downloads");
+                let mut cleared_any = false;
+                let mut errors: Vec<String> = Vec::new();
+                for (label, target) in [
+                    ("浏览器缓存与站点数据", cache_root),
+                    ("下载目录", downloads_root),
+                ] {
+                    if !target.exists() {
+                        continue;
+                    }
+                    let mut last_err = None;
+                    for attempt in 0..5 {
+                        match std::fs::remove_dir_all(&target) {
+                            Ok(()) => {
+                                cleared_any = true;
+                                last_err = None;
+                                break;
+                            }
+                            Err(err) => {
+                                last_err = Some(err);
+                                if attempt < 4 {
+                                    std::thread::sleep(Duration::from_millis(80));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = last_err {
+                        errors.push(format!("{label}（{err}）"));
+                    }
+                }
+                let msg = if !errors.is_empty() {
+                    format!(
+                        "部分浏览器数据未能清除，请关闭占用进程后重试：{}",
+                        errors.join("；")
+                    )
+                } else if cleared_any {
+                    "已清除全部内置浏览器数据（Cookie、站点数据与缓存）".to_owned()
+                } else {
+                    "内置浏览器暂无本地数据可清除".to_owned()
+                };
+                toasts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_back(msg);
+                if let Some(cb) = wake {
+                    cb();
+                }
+            });
+        if let Err(err) = spawned {
+            self.show_toast(format!("启动后台清理线程失败：{err}"));
+        }
     }
 
     /// Group-aware toggle for deduplicated MCP rows: turning OFF disables every currently enabled
@@ -7913,13 +9750,7 @@ impl DesktopState {
         let hid = self.usage_host_id();
         self.store
             .host_slot(&hid)
-            .map(|slot| {
-                slot.agents
-                    .iter()
-                    .filter(|a| a.enabled)
-                    .cloned()
-                    .collect()
-            })
+            .map(|slot| slot.agents.iter().filter(|a| a.enabled).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -7945,6 +9776,7 @@ impl DesktopState {
     /// Navigates to the dedicated full-width「用量」page and refreshes telemetry + limits.
     pub fn open_usage_page(&mut self) {
         self.nav = PrimaryNav::Usage;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.rail_hovered = None;
         self.usage.ring_menu_open = false;
         self.usage.open_dropdown = None;
@@ -8641,7 +10473,8 @@ impl DesktopState {
         };
 
         let win = pick_critical_window(inst, now_ms);
-        let remaining_pct = win.map(|w| (100.0 - w.used_percent.clamp(0.0, 100.0)).clamp(0.0, 100.0) as f32);
+        let remaining_pct =
+            win.map(|w| (100.0 - w.used_percent.clamp(0.0, 100.0)).clamp(0.0, 100.0) as f32);
         UsageRingDisplay {
             remaining_pct,
             instance_id: Some(inst.id.clone()),
@@ -8753,10 +10586,7 @@ impl DesktopState {
         self.general_defaults_menu = None;
         let host_id = self.settings_target_host_id();
         if !self.live_mode {
-            let entry = self
-                .agent_defaults_by_host
-                .entry(host_id.0)
-                .or_default();
+            let entry = self.agent_defaults_by_host.entry(host_id.0).or_default();
             entry.default_selection = selection;
             self.show_toast("已更新全局默认 Agent");
             return;
@@ -8777,10 +10607,7 @@ impl DesktopState {
         self.general_defaults_menu = None;
         let host_id = self.settings_target_host_id();
         if !self.live_mode {
-            let entry = self
-                .agent_defaults_by_host
-                .entry(host_id.0)
-                .or_default();
+            let entry = self.agent_defaults_by_host.entry(host_id.0).or_default();
             entry.fallback_selection = selection;
             self.show_toast("已更新自动回退 Agent");
             return;
@@ -12547,4 +14374,248 @@ fn resolve_legacy_leveled_model(
         .iter()
         .find(|opt| opt.value.eq_ignore_ascii_case(level))?;
     Some((base_model.id.clone(), matched_effort.value.clone()))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserSettingsDisk {
+    #[serde(default = "default_true_bool")]
+    route_agent_to_builtin: bool,
+    #[serde(default)]
+    default_homepage: String,
+    #[serde(default)]
+    shared_profile: bool,
+    #[serde(default)]
+    managed_chrome_binary: String,
+    #[serde(default)]
+    remote_cdp_url: String,
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+fn is_external_chrome_grant(tab_id: &str) -> bool {
+    tab_id.starts_with("local-chrome-")
+        || tab_id.starts_with("managed-chrome-")
+        || tab_id.starts_with("remote-cdp-")
+}
+
+fn classify_automation_tool(
+    tool_name: &str,
+) -> Option<(crate::state::AutomationPreviewKind, &str)> {
+    use crate::state::AutomationPreviewKind;
+
+    let trimmed = tool_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed
+        .rsplit("__")
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit(['/', ':', '.'])
+        .next()
+        .unwrap_or(trimmed);
+    let is_pigcode_browser = matches!(
+        bare,
+        "browser_open"
+            | "browser_tabs"
+            | "browser_list_tabs"
+            | "browser_run"
+            | "browser_snapshot"
+            | "browser_find"
+            | "browser_query"
+            | "browser_element_info"
+            | "browser_read_page"
+            | "browser_get_text"
+            | "browser_get_page_text"
+            | "browser_click"
+            | "browser_type"
+            | "browser_key"
+            | "browser_scroll"
+            | "browser_screenshot"
+            | "browser_console_messages"
+            | "browser_network_requests"
+            | "browser_diagnostics"
+            | "browser_resize"
+            | "browser_upload_image"
+            | "browser_list_downloads"
+            | "browser_download_media"
+            | "browser_recording"
+            | "browser_clipboard"
+            | "browser_update_plan"
+            | "browser_finalize_tabs"
+            | "browser_request_human"
+            | "browser_request_human_takeover"
+            | "browser_attach_chrome"
+            | "browser_close"
+            | "browser_close_tab"
+    );
+    if trimmed.contains("pigcode-browser-use") || is_pigcode_browser {
+        return Some((AutomationPreviewKind::Browser, bare));
+    }
+    let is_pigcode_computer = matches!(
+        bare,
+        "computer_permissions"
+            | "computer_windows"
+            | "computer_displays"
+            | "computer_switch_display"
+            | "computer_screenshot"
+            | "computer_appshot"
+            | "computer_ax_snapshot"
+            | "computer_ax_elements"
+            | "computer_ax_find"
+            | "computer_ax_press"
+            | "computer_ax_set_value"
+            | "computer_ax_perform_action"
+            | "computer_ax_select_text"
+            | "computer_click"
+            | "computer_type"
+            | "computer_paste"
+            | "computer_key"
+            | "computer_scroll"
+            | "computer_open_app"
+            | "computer_focus_app"
+            | "computer_request_access"
+            | "computer_list_granted_apps"
+            | "computer_read_clipboard"
+            | "computer_write_clipboard"
+            | "computer_clipboard"
+            | "computer_run"
+    );
+    if trimmed.contains("pigcode-computer-use") || is_pigcode_computer {
+        return Some((AutomationPreviewKind::ComputerUse, bare));
+    }
+    None
+}
+
+fn extract_last_attachment_id(parsed: &serde_json::Value) -> Option<String> {
+    if let Some(steps) = parsed.get("steps").and_then(serde_json::Value::as_array) {
+        for step in steps.iter().rev() {
+            if let Some(att) = step
+                .get("attachmentId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(att.to_owned());
+            }
+        }
+    }
+    parsed
+        .get("attachmentId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn browser_tool_action_label(bare: &str) -> &'static str {
+    match bare {
+        "browser_open" => "正在打开网页",
+        "browser_snapshot"
+        | "browser_find"
+        | "browser_query"
+        | "browser_read_page"
+        | "browser_get_text"
+        | "browser_get_page_text" => "正在分析页面结构",
+        "browser_run" => "正在执行页面操作",
+        "browser_screenshot" => "正在截取页面画面",
+        "browser_recording" => "正在录制操作动图",
+        "browser_upload_image" => "正在上传图片",
+        "browser_request_human" | "browser_request_human_takeover" => "等待人工接管浏览器",
+        "browser_finalize_tabs" | "browser_tabs" => "正在整理标签页",
+        "browser_console_messages" | "browser_network_requests" => "正在检查控制台与网络",
+        "browser_attach_chrome" => "正在接入本机 Chrome",
+        _ => "正在操控内置浏览器",
+    }
+}
+
+fn computer_tool_action_label(bare: &str) -> &'static str {
+    match bare {
+        "computer_appshot" | "computer_screenshot" => "正在截取桌面画面",
+        "computer_ax_snapshot" | "computer_ax_find" | "computer_ax_elements" => {
+            "正在读取界面控件树"
+        }
+        "computer_ax_press" | "computer_ax_set_value" | "computer_ax_select_text" => {
+            "正在操作原生界面控件"
+        }
+        "computer_open_app" | "computer_focus_app" => "正在切换目标应用",
+        "computer_run" | "computer_click" | "computer_type" | "computer_key"
+        | "computer_scroll" | "computer_paste" => "正在执行桌面操作",
+        "computer_windows" | "computer_displays" => "正在扫描桌面窗口",
+        _ => "正在执行桌面控制",
+    }
+}
+
+pub(crate) fn validate_kill_switch_hotkey(hotkey: &str) -> Result<(), String> {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        return Err("急停快捷键不能为空".to_owned());
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return Err("急停快捷键格式无效，需包含修饰键与主键（如 Ctrl+Shift+Esc）".to_owned());
+    }
+    let mut seen_mods: HashSet<&'static str> = HashSet::new();
+    let mut key_count = 0usize;
+    for part in parts {
+        let lower = part.to_ascii_lowercase();
+        let canonical_mod = match lower.as_str() {
+            "ctrl" | "control" => Some("ctrl"),
+            "cmd" | "command" | "meta" | "super" => Some("meta"),
+            "alt" | "option" => Some("alt"),
+            "shift" => Some("shift"),
+            _ => None,
+        };
+        if let Some(m) = canonical_mod {
+            if !seen_mods.insert(m) {
+                return Err(format!("急停快捷键包含重复修饰键：{part}"));
+            }
+            continue;
+        }
+        let supported_key = matches!(
+            lower.as_str(),
+            "esc"
+                | "escape"
+                | "space"
+                | "tab"
+                | "enter"
+                | "return"
+                | "backspace"
+                | "delete"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "pause"
+                | "break"
+                | "f1"
+                | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        ) || (part.len() == 1 && part.as_bytes()[0].is_ascii_alphanumeric());
+        if supported_key {
+            key_count += 1;
+        } else {
+            return Err(format!("急停快捷键包含不支持的按键：{part}"));
+        }
+    }
+    if seen_mods.is_empty() || key_count != 1 {
+        return Err("急停快捷键须由至少一个修饰键加一个主键组成（如 Ctrl+Shift+Esc）".to_owned());
+    }
+    Ok(())
 }

@@ -24,6 +24,9 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
 memchr = { workspace = true }
+pigcode-browser-engine = { workspace = true }
+pigcode-computer-use = { workspace = true }
+pigcode-computer-use-native = { workspace = true }
 pigcode-protocol = { workspace = true }
 portable-pty = { workspace = true }
 qrcode = { workspace = true }
@@ -42,6 +45,7 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-tungstenite = { workspace = true }
 toml = { workspace = true }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
@@ -56,7 +60,6 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 pigcode-client = { workspace = true }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

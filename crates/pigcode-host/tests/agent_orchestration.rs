@@ -73,9 +73,8 @@ type CreateSessionBehaviorFn = Arc<
         + Sync,
 >;
 
-type SteerBehaviorFn = Arc<
-    dyn Fn(SteerTurnRequest) -> BoxFuture<'static, Result<bool, AgentError>> + Send + Sync,
->;
+type SteerBehaviorFn =
+    Arc<dyn Fn(SteerTurnRequest) -> BoxFuture<'static, Result<bool, AgentError>> + Send + Sync>;
 
 type CompactBehaviorFn = Arc<
     dyn Fn(
@@ -143,11 +142,7 @@ impl MockAdapter {
         self
     }
 
-    fn with_compaction(
-        mut self,
-        support: AgentCompactionSupport,
-        f: CompactBehaviorFn,
-    ) -> Self {
+    fn with_compaction(mut self, support: AgentCompactionSupport, f: CompactBehaviorFn) -> Self {
         self.compaction_support = support;
         self.compact_fn = Some(f);
         self
@@ -2520,7 +2515,12 @@ async fn run_scheduler_steer_run_supports_native_steer_and_non_steerable_fallbac
         )
         .await;
     let plain_tid = harness
-        .create_thread("steer-plain", "mock-plain", PermissionMode::FullAccess, false)
+        .create_thread(
+            "steer-plain",
+            "mock-plain",
+            PermissionMode::FullAccess,
+            false,
+        )
         .await;
 
     // 1. Steering an idle thread returns `steered: false, run_id: None`.
@@ -2878,15 +2878,14 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
     assert!(fork_res.copied_events > 0);
     let forked_tid = fork_res.thread.id.clone();
     let r_fork = scheduler
-        .start_run(StartRunRequest::new(forked_tid.clone(), "Try alternative B"))
+        .start_run(StartRunRequest::new(
+            forked_tid.clone(),
+            "Try alternative B",
+        ))
         .await
         .expect("start forked run");
     assert_eq!(
-        scheduler
-            .wait_for_run(&r_fork.run_id)
-            .await
-            .unwrap()
-            .status,
+        scheduler.wait_for_run(&r_fork.run_id).await.unwrap().status,
         RunStatus::Completed
     );
     {
@@ -3008,7 +3007,12 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
     // 6. Agents where `supports_instructions == false` (Codex / OpenCode / Antigravity) must
     //    reject focus instructions cleanly while succeeding on bare `/compact` (and clearing stale usage).
     let no_focus_tid = harness
-        .create_thread("no-focus-thread", "mock-no-focus", PermissionMode::FullAccess, false)
+        .create_thread(
+            "no-focus-thread",
+            "mock-no-focus",
+            PermissionMode::FullAccess,
+            false,
+        )
         .await;
     let noop_res = scheduler
         .compact_thread(CompactThreadRequest::new(no_focus_tid.clone()))
@@ -3022,7 +3026,11 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
         .await
         .expect("start nf turn");
     assert_eq!(
-        scheduler.wait_for_run(&nf_turn.run_id).await.unwrap().status,
+        scheduler
+            .wait_for_run(&nf_turn.run_id)
+            .await
+            .unwrap()
+            .status,
         RunStatus::Completed
     );
     let mut bad_focus_req = CompactThreadRequest::new(no_focus_tid.clone());
@@ -3052,4 +3060,359 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
     assert_eq!(cleared_usage.context_used_tokens, 0);
 
     harness.storage.shutdown().await.expect("shutdown db");
+}
+
+#[tokio::test]
+async fn desktop_and_browser_endpoints_are_issued_by_the_scheduler_and_expire_with_the_turn() {
+    use pigcode_host::capabilities::{CompiledMcpTransport, McpScanRoots, SkillScanRoots};
+    use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+    use pigcode_protocol::methods::McpToggleParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = HostConfig::local_default();
+    cfg.profile_dir = dir.path().join("profile");
+    cfg.db_path = None;
+    let mut options = HostStartOptions::new(cfg);
+    options.lan_config_override = Some(None);
+    options.mcp_scan_roots_override = Some(McpScanRoots::default());
+    options.skill_scan_roots_override = Some(SkillScanRoots::default());
+    let (tx, mut turns) = tokio::sync::mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::clone(&resume);
+    let adapter = MockAdapter::new(
+        "fixture-browser",
+        Arc::new(move |_, _| {
+            let release = release.clone();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(Default::default())
+            })
+        }),
+    )
+    .with_create_session(Arc::new(move |request| {
+        let endpoints = ["builtin:browser-use", "builtin:computer-use"].map(|id| {
+            let server = request
+                .compiled_mcp
+                .iter()
+                .find(|server| server.id == id)
+                .unwrap();
+            let CompiledMcpTransport::Http { url, .. } = &server.transport else {
+                panic!("expected HTTP transport")
+            };
+            url.clone()
+        });
+        tx.send(endpoints).unwrap();
+        Box::pin(async move {
+            Ok(AdapterSessionHandle {
+                session_id: request.host_session_id,
+                native_session_id: None,
+                live_only: false,
+            })
+        })
+    }));
+    options.extra_adapters.push(Arc::new(adapter));
+    options.computer_use_backend_override =
+        Some(Arc::new(pigcode_computer_use::StubPlatformBackend));
+    let mut host = HostRuntime::start_with_options(options).await.unwrap();
+    for id in ["builtin:browser-use", "builtin:computer-use"] {
+        host.mcp_manager()
+            .unwrap()
+            .toggle(
+                McpToggleParams {
+                    id: id.into(),
+                    enabled: true,
+                    project_id: None,
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let storage = host.storage().unwrap();
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "Browser".into(),
+            root_path: dir.path().display().to_string(),
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Browser".into(),
+            default_agent_id: "fixture-browser".into(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scheduler = host.scheduler().unwrap();
+    let mut req = StartRunRequest::new(thread.id.clone(), "test run context");
+    req.enable_checkpoints = Some(false);
+    let started = scheduler.start_run(req).await.unwrap();
+    let [endpoint, desktop] = tokio::time::timeout(Duration::from_secs(10), turns.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let url = url::Url::parse(&endpoint).unwrap();
+    let addr = host.mcp_endpoint().unwrap().addr;
+    let body=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"browser_check_url","arguments":{"url":"https://example.com","threadId":thread.id,"runId":started.run_id}}}).to_string();
+    let request = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+        url.path(),
+        addr,
+        body.len(),
+        body
+    );
+    let (status, body) = send_raw_http_request(addr, &request).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["result"]["isError"],
+        false
+    );
+    let other_route = request.replace(url.path(), url.path().strip_suffix("/browser-use").unwrap());
+    assert_eq!(send_raw_http_request(addr, &other_route).await.0, 404);
+    let desktop_url = url::Url::parse(&desktop).unwrap();
+    let desktop_body=json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"computer_permissions","arguments":{}}}).to_string();
+    let desktop_request = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+        desktop_url.path(),
+        addr,
+        desktop_body.len(),
+        desktop_body
+    );
+    let (code, response) = send_raw_http_request(addr, &desktop_request).await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["result"]["isError"],
+        false
+    );
+    for (path, bad) in [
+        (desktop_url.path(), "browser-use"),
+        (url.path(), "computer-use"),
+    ] {
+        let base = path.rsplit_once('/').unwrap().0;
+        let wrong = desktop_request.replace(desktop_url.path(), &format!("{base}/{bad}"));
+        assert_eq!(send_raw_http_request(addr, &wrong).await.0, 404);
+    }
+    // Finish the adapter turn while a real desktop batch owns the desktop lease.
+    let batch=json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"computer_run",
+        "arguments":{"actions":[{"action":"wait","duration_ms":1},{"action":"wait","duration_ms":30000},
+            {"action":"cursor_position"}]}}}).to_string();
+    let pending = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+        desktop_url.path(),
+        addr,
+        batch.len(),
+        batch
+    );
+    let pending = tokio::spawn(async move { send_raw_http_request(addr, &pending).await });
+    let audit = dir.path().join("profile/logs/computer-use-audit.jsonl");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !std::fs::read_to_string(&audit)
+            .unwrap_or_default()
+            .contains("\"wait\"")
+        {
+            assert!(!pending.is_finished(), "batch exited before first action");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first step audited");
+    resume.notify_one();
+    scheduler.wait_for_run(&started.run_id).await.unwrap();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, 403);
+    assert!(
+        !std::fs::read_to_string(audit)
+            .unwrap()
+            .contains("cursor_position")
+    );
+    assert_eq!(send_raw_http_request(addr, &request).await.0, 404);
+    assert_eq!(send_raw_http_request(addr, &desktop_request).await.0, 404);
+    // A client can send valid headers and its JSON body in separate writes.
+    // It must still receive the expired-route response on a closing connection.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (headers, body) = desktop_request.split_once("\r\n\r\n").unwrap();
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(format!("{headers}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), socket.readable())
+                .await
+                .is_err()
+        );
+        socket.write_all(body.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), socket.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found"));
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enabled_reuses_fingerprint()
+ {
+    use pigcode_host::capabilities::{McpScanRoots, SkillScanRoots};
+    use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+    use pigcode_protocol::methods::McpToggleParams;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = HostConfig::local_default();
+    cfg.profile_dir = dir.path().join("profile");
+    cfg.db_path = None;
+    let mut options = HostStartOptions::new(cfg);
+    options.lan_config_override = Some(None);
+    options.mcp_scan_roots_override = Some(McpScanRoots::default());
+    options.skill_scan_roots_override = Some(SkillScanRoots::default());
+
+    let (tx, mut seen) =
+        tokio::sync::mpsc::unbounded_channel::<(Vec<String>, String, Option<String>)>();
+    let adapter = MockAdapter::new(
+        "fixture-skill-bu",
+        Arc::new(move |_, _| Box::pin(async move { Ok(Default::default()) })),
+    )
+    .with_create_session(Arc::new(move |request| {
+        let ids: Vec<String> = request
+            .compiled_mcp
+            .iter()
+            .map(|server| server.id.clone())
+            .collect();
+        let browser_url = request
+            .compiled_mcp
+            .iter()
+            .find(|s| s.id == "builtin:browser-use")
+            .and_then(|s| match &s.transport {
+                pigcode_host::capabilities::CompiledMcpTransport::Http { url, .. } => {
+                    Some(url.clone())
+                }
+                _ => None,
+            });
+        drop(tx.send((ids, request.capabilities_fingerprint.clone(), browser_url)));
+        Box::pin(async move {
+            Ok(AdapterSessionHandle {
+                session_id: request.host_session_id,
+                native_session_id: None,
+                live_only: false,
+            })
+        })
+    }));
+    options.extra_adapters.push(Arc::new(adapter));
+    options.computer_use_backend_override =
+        Some(Arc::new(pigcode_computer_use::StubPlatformBackend));
+    let mut host = HostRuntime::start_with_options(options).await.unwrap();
+
+    // Explicitly toggle builtin:browser-use OFF (builtin:computer-use is OFF by default).
+    host.mcp_manager()
+        .unwrap()
+        .toggle(
+            McpToggleParams {
+                id: "builtin:browser-use".into(),
+                enabled: false,
+                project_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let storage = host.storage().unwrap();
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "SkillAutoMount".into(),
+            root_path: dir.path().display().to_string(),
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "SkillAutoMount".into(),
+            default_agent_id: "fixture-skill-bu".into(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    let scheduler = host.scheduler().unwrap();
+    // P0-6: Raw prompt substrings MUST NOT bypass Host MCP disable settings.
+    let mut req = StartRunRequest::new(
+        thread.id.clone(),
+        "请使用 $pigcode-browser-use 和 $pigcode-computer-use 打开 https://example.com",
+    );
+    req.enable_checkpoints = Some(false);
+    let started = scheduler.start_run(req).await.unwrap();
+    scheduler.wait_for_run(&started.run_id).await.unwrap();
+
+    let (mounted, _, _) = seen.recv().await.expect("adapter create_session called");
+    assert!(
+        !mounted
+            .iter()
+            .any(|id| id == "builtin:browser-use" || id == "builtin:computer-use"),
+        "disabled built-in UI MCP must never be mounted via prompt substring, got {mounted:?}"
+    );
+
+    // P1 3.1.1: Once explicitly enabled, consecutive runs on the same thread must preserve both
+    // the thread-stable subroute URL and `mcp_fingerprint` (no per-run `|ui-run:` cache busting).
+    host.mcp_manager()
+        .unwrap()
+        .toggle(
+            McpToggleParams {
+                id: "builtin:browser-use".into(),
+                enabled: true,
+                project_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let mut req1 = StartRunRequest::new(thread.id.clone(), "turn 1");
+    req1.enable_checkpoints = Some(false);
+    let r1 = scheduler.start_run(req1).await.unwrap();
+    scheduler.wait_for_run(&r1.run_id).await.unwrap();
+    let (m1, fp1, url1) = seen.recv().await.expect("turn 1 session");
+    assert!(m1.iter().any(|id| id == "builtin:browser-use"));
+    assert!(
+        !fp1.contains("|ui-run:"),
+        "fingerprint must not contain run_id: {fp1}"
+    );
+    assert!(url1.is_some());
+
+    let mut req2 = StartRunRequest::new(thread.id.clone(), "turn 2");
+    req2.enable_checkpoints = Some(false);
+    let r2 = scheduler.start_run(req2).await.unwrap();
+    scheduler.wait_for_run(&r2.run_id).await.unwrap();
+    let (m2, fp2, url2) = seen.recv().await.expect("turn 2 session");
+    assert!(m2.iter().any(|id| id == "builtin:browser-use"));
+    assert_eq!(fp1, fp2, "mcp_fingerprint must remain stable across turns");
+    assert_eq!(
+        url1, url2,
+        "thread-scoped browser subroute URL must remain stable across turns"
+    );
+
+    host.shutdown().await;
 }

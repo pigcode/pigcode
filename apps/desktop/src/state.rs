@@ -9,7 +9,7 @@
 //! - Settings pages (General, Appearance, Mobile, Remote Hosts, Agent) & `⌘K` command palette.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,23 +27,28 @@ use pigcode_protocol::{
     AgentInstanceOrigin, AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary,
     AgentUsageLimits, AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
     AgentVersionInfo, AgentVersionStatus, CheckpointId, DeviceSummary, HostEvent, HostId,
-    HostSummary,
-    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
-    McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION, PermissionMode, ProjectId,
-    ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadId, ThreadStatus,
-    ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry,
-    UsageLogSortBy, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus,
-    WorktreeSummary,
+    HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION,
+    PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadId, ThreadStatus, ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown,
+    UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange,
+    UsageTimeBucket, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
-use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
+use rune::{
+    Anim, Curve, Easing, Image, ImageCache, Ime, Live, OverlayHandle, Phase, PointerPress, Spring,
+    TextEdit, Tx,
+};
 use rune_kit::ImageZoom;
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
 use serde::{Deserialize, Serialize};
 
 use crate::app_update::{AppUpdateDownload, AppUpdateRelease};
+use crate::browser_pane::BrowserPaneState;
 use crate::composer::{ComposerImageDraft, ComposerState};
+use crate::computer_use_pane::ComputerUsePaneState;
 use crate::host_bridge::{BridgeCommand, HostBridge, HostM3Status};
 use crate::terminal_view::TerminalViewState;
+use crate::ui::cua_pip_overlay::CuaIndicatorOverlayState;
 use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, MotionPref, ThemeMode};
 use crate::workspace_fs::{WorkspaceFilesState, diff_stats, load_workspace_git_diff};
 
@@ -54,6 +59,9 @@ pub const SIDEBAR_DEFAULT_W: f32 = 260.0;
 pub const SIDEBAR_MIN_W: f32 = 190.0;
 pub const SIDEBAR_MAX_W: f32 = 400.0;
 pub const WORKBENCH_DEFAULT_W: f32 = 420.0;
+/// Default right workbench expansion ratio (45% of available content width).
+pub const WORKBENCH_DEFAULT_RATIO: f32 = 0.45;
+pub const WORKBENCH_DEFAULT_MIN_EXPANDED_W: f32 = 520.0;
 pub const WORKBENCH_MIN_W: f32 = 240.0;
 pub const WORKBENCH_MAXIMIZE_SNAP_MARGIN: f32 = 160.0;
 pub const MAIN_MIN_W: f32 = 340.0;
@@ -371,6 +379,8 @@ pub enum SettingsSection {
     Agents,
     Mcp,
     Skills,
+    BrowserUse,
+    ComputerUse,
     Daemon,
 }
 
@@ -385,6 +395,8 @@ impl SettingsSection {
             Self::Agents => "Agent",
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
+            Self::BrowserUse => "浏览器控制",
+            Self::ComputerUse => "桌面控制",
             Self::Daemon => "守护进程与中继",
         }
     }
@@ -441,6 +453,7 @@ pub enum WorkbenchTabKind {
     FilePreview(String),
     Terminal(usize),
     Browser,
+    ComputerUse,
     Checkpoints,
 }
 
@@ -631,11 +644,223 @@ impl Default for ScheduleDraftForm {
     }
 }
 
+/// Active surface shown inside Side Pane Full View (`⇧⌘F`): either the preview tab or full-width conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FullViewSurface {
+    #[default]
+    SidePane,
+    Conversation,
+}
+
+/// Visual state of the floating conversation window overlaid on top of Side Pane Full View.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FloatingChatMode {
+    #[default]
+    Collapsed,
+    Expanded,
+    Minimized,
+}
+
+/// Seven edge/corner snap anchors for the floating conversation window inside Full View.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FloatingChatAnchor {
+    TopLeft,
+    TopRight,
+    LeftCenter,
+    RightCenter,
+    BottomLeft,
+    BottomCenter,
+    #[default]
+    BottomRight,
+}
+
+impl FloatingChatAnchor {
+    pub const ALL: [Self; 7] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::LeftCenter,
+        Self::RightCenter,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+}
+
+pub const FLOATING_CHAT_MAX_W: f32 = 560.0;
+pub const FLOATING_CHAT_EXPANDED_MAX_H: f32 = 640.0;
+pub const FLOATING_CHAT_MINIMIZED_SIZE: f32 = 48.0;
+pub const FLOATING_CHAT_MARGIN: f32 = 16.0;
+pub const FLOATING_CHAT_DRAG_CLICK_EPS: f32 = 4.0;
+
+/// Ephemeral geometry and presentation state for the Full View floating conversation host.
+#[derive(Debug, Clone, Default)]
+pub struct FullViewChatState {
+    pub surface: FullViewSurface,
+    pub floating_mode: FloatingChatMode,
+    pub anchor: FloatingChatAnchor,
+    pub controls_visible: bool,
+    pub menu_open: bool,
+    /// Temporary drag position `[left, top]` inside the full-view slot while dragging; `None` snaps to `anchor`.
+    pub drag_pos: Option<[f32; 2]>,
+    pub drag_origin: Option<[f32; 2]>,
+    /// Measured `[width, height]` of the full-view content slot below the tab strip.
+    pub slot_size: [f32; 2],
+    /// Measured `[width, height]` of the floating chat card itself for exact bottom/center anchor snapping.
+    pub measured_size: [f32; 2],
+    /// Completed assistant reply preview shown above the collapsed floating composer (`(turn_key, preview)`).
+    pub answer_bubble: Option<(String, String)>,
+    pub seen_answer_turn_key: Option<String>,
+}
+
+impl FullViewChatState {
+    #[must_use]
+    pub fn effective_slot_size(&self) -> [f32; 2] {
+        [self.slot_size[0].max(360.0), self.slot_size[1].max(260.0)]
+    }
+
+    #[must_use]
+    pub fn floating_width(&self) -> f32 {
+        let [slot_w, _] = self.effective_slot_size();
+        match self.floating_mode {
+            FloatingChatMode::Minimized => FLOATING_CHAT_MINIMIZED_SIZE,
+            FloatingChatMode::Collapsed | FloatingChatMode::Expanded => {
+                FLOATING_CHAT_MAX_W.min((slot_w - FLOATING_CHAT_MARGIN * 2.0).max(260.0))
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn expanded_height(&self) -> f32 {
+        let [_, slot_h] = self.effective_slot_size();
+        FLOATING_CHAT_EXPANDED_MAX_H.min((slot_h - FLOATING_CHAT_MARGIN * 2.0).max(260.0))
+    }
+
+    #[must_use]
+    pub fn estimated_card_size(&self) -> [f32; 2] {
+        let w = self.floating_width();
+        let h = match self.floating_mode {
+            FloatingChatMode::Minimized => FLOATING_CHAT_MINIMIZED_SIZE,
+            FloatingChatMode::Expanded => self.expanded_height(),
+            FloatingChatMode::Collapsed => {
+                if self.measured_size[1] > 24.0 {
+                    self.measured_size[1]
+                } else {
+                    84.0
+                }
+            }
+        };
+        [w, h]
+    }
+
+    #[must_use]
+    pub fn anchor_position(&self, anchor: FloatingChatAnchor, width: f32, height: f32) -> [f32; 2] {
+        let [slot_w, slot_h] = self.effective_slot_size();
+        let m = FLOATING_CHAT_MARGIN;
+        let max_x = (slot_w - width - m).max(m);
+        let max_y = (slot_h - height - m).max(m);
+        let mid_x = ((slot_w - width) * 0.5).clamp(m, max_x);
+        let mid_y = ((slot_h - height) * 0.5).clamp(m, max_y);
+        match anchor {
+            FloatingChatAnchor::TopLeft => [m, m],
+            FloatingChatAnchor::TopRight => [max_x, m],
+            FloatingChatAnchor::LeftCenter => [m, mid_y],
+            FloatingChatAnchor::RightCenter => [max_x, mid_y],
+            FloatingChatAnchor::BottomLeft => [m, max_y],
+            FloatingChatAnchor::BottomCenter => [mid_x, max_y],
+            FloatingChatAnchor::BottomRight => [max_x, max_y],
+        }
+    }
+
+    #[must_use]
+    pub fn clamp_pos(&self, pos: [f32; 2], width: f32, height: f32) -> [f32; 2] {
+        let [slot_w, slot_h] = self.effective_slot_size();
+        let m = FLOATING_CHAT_MARGIN;
+        let max_x = (slot_w - width - m).max(m);
+        let max_y = (slot_h - height - m).max(m);
+        [pos[0].clamp(m, max_x), pos[1].clamp(m, max_y)]
+    }
+
+    #[must_use]
+    pub fn resolved_position(&self) -> [f32; 2] {
+        let [w, h] = self.estimated_card_size();
+        if let Some(pos) = self.drag_pos {
+            self.clamp_pos(pos, w, h)
+        } else {
+            self.anchor_position(self.anchor, w, h)
+        }
+    }
+
+    #[must_use]
+    pub fn nearest_anchor(&self, pos: [f32; 2], width: f32, height: f32) -> FloatingChatAnchor {
+        let mut best = self.anchor;
+        let mut best_dist = f32::INFINITY;
+        for candidate in FloatingChatAnchor::ALL {
+            let [ax, ay] = self.anchor_position(candidate, width, height);
+            let dx = pos[0] - ax;
+            let dy = pos[1] - ay;
+            let dist = dx * dx + dy * dy;
+            if dist < best_dist {
+                best_dist = dist;
+                best = candidate;
+            }
+        }
+        best
+    }
+
+    #[must_use]
+    pub fn is_top_anchored(&self) -> bool {
+        matches!(
+            self.anchor,
+            FloatingChatAnchor::TopLeft | FloatingChatAnchor::TopRight
+        )
+    }
+
+    /// Handles pointer drag on the floating chat grip or minimized orb.
+    /// Returns `true` when pointer release happened within `< 4px` (a click rather than a drag).
+    pub fn handle_drag(&mut self, dx: f32, dy: f32, phase: Phase) -> bool {
+        let [w, h] = self.estimated_card_size();
+        match phase {
+            Phase::Down => {
+                let origin = self.resolved_position();
+                self.drag_origin = Some(origin);
+                self.drag_pos = Some(origin);
+                false
+            }
+            Phase::Move => {
+                let origin = self.drag_origin.unwrap_or_else(|| self.resolved_position());
+                let moved = (dx * dx + dy * dy).sqrt() >= FLOATING_CHAT_DRAG_CLICK_EPS;
+                if moved {
+                    self.menu_open = false;
+                }
+                self.drag_pos = Some(self.clamp_pos([origin[0] + dx, origin[1] + dy], w, h));
+                false
+            }
+            Phase::Up => {
+                let origin = self
+                    .drag_origin
+                    .take()
+                    .unwrap_or_else(|| self.resolved_position());
+                let dist = (dx * dx + dy * dy).sqrt();
+                let final_pos = self.clamp_pos([origin[0] + dx, origin[1] + dy], w, h);
+                self.drag_pos = None;
+                if dist < FLOATING_CHAT_DRAG_CLICK_EPS {
+                    true
+                } else {
+                    self.anchor = self.nearest_anchor(final_pos, w, h);
+                    false
+                }
+            }
+        }
+    }
+}
+
 pub struct WorkbenchState {
     pub open: bool,
     pub maximized: bool,
     pub width: f32,
+    pub width_user_customized: bool,
     pub rendered_width: f32,
+    pub full_view_chat: FullViewChatState,
     pub tabs: Vec<WorkbenchTab>,
     pub active_tab_id: Option<String>,
     pub recently_closed: Vec<WorkbenchTab>,
@@ -645,6 +870,8 @@ pub struct WorkbenchState {
     pub browser_url_edit: TextEdit,
     pub browser_probe: Arc<Mutex<LocalPreviewProbeStatus>>,
     pub browser_probe_snapshot: LocalPreviewProbeStatus,
+    pub browser_pane: BrowserPaneState,
+    pub computer_use_pane: ComputerUsePaneState,
     pub files: WorkspaceFilesState,
     pub terminals: HashMap<usize, TerminalViewState>,
     pub diff_state: DiffState,
@@ -653,6 +880,9 @@ pub struct WorkbenchState {
     pub diff_base_checkpoint_id: Option<String>,
     pub diff_to_checkpoint_id: Option<String>,
     pub diff_base_picker_open: bool,
+    pub browser_more_menu_open: bool,
+    pub cu_more_menu_open: bool,
+    pub cu_window_picker_open: bool,
     pub pending_diff_scroll_path: Option<String>,
     pub pending_diff_scroll_awaiting_load: bool,
     pub diff_file_count: usize,
@@ -695,7 +925,9 @@ impl WorkbenchState {
             open: true,
             maximized: false,
             width: WORKBENCH_DEFAULT_W,
+            width_user_customized: false,
             rendered_width: WORKBENCH_DEFAULT_W,
+            full_view_chat: FullViewChatState::default(),
             tabs: vec![
                 WorkbenchTab {
                     id: "tab:files".into(),
@@ -730,6 +962,8 @@ impl WorkbenchState {
             browser_url_edit: TextEdit::new("http://localhost:3000"),
             browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
             browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
+            browser_pane: BrowserPaneState::default(),
+            computer_use_pane: ComputerUsePaneState::default(),
             files,
             terminals: HashMap::new(),
             diff_state,
@@ -738,6 +972,9 @@ impl WorkbenchState {
             diff_base_checkpoint_id: None,
             diff_to_checkpoint_id: None,
             diff_base_picker_open: false,
+            browser_more_menu_open: false,
+            cu_more_menu_open: false,
+            cu_window_picker_open: false,
             pending_diff_scroll_path: None,
             pending_diff_scroll_awaiting_load: false,
             diff_file_count,
@@ -779,7 +1016,9 @@ impl WorkbenchState {
             open: false,
             maximized: false,
             width: WORKBENCH_DEFAULT_W,
+            width_user_customized: false,
             rendered_width: WORKBENCH_DEFAULT_W,
+            full_view_chat: FullViewChatState::default(),
             tabs: Vec::new(),
             active_tab_id: None,
             recently_closed: Vec::new(),
@@ -789,6 +1028,8 @@ impl WorkbenchState {
             browser_url_edit: TextEdit::new("http://localhost:3000"),
             browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
             browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
+            browser_pane: BrowserPaneState::default(),
+            computer_use_pane: ComputerUsePaneState::default(),
             files: WorkspaceFilesState::empty(),
             terminals: HashMap::new(),
             diff_state,
@@ -797,6 +1038,9 @@ impl WorkbenchState {
             diff_base_checkpoint_id: None,
             diff_to_checkpoint_id: None,
             diff_base_picker_open: false,
+            browser_more_menu_open: false,
+            cu_more_menu_open: false,
+            cu_window_picker_open: false,
             pending_diff_scroll_path: None,
             pending_diff_scroll_awaiting_load: false,
             diff_file_count: 0,
@@ -815,12 +1059,25 @@ impl WorkbenchState {
     }
 
     pub fn select_tab(&mut self, id: &str) {
-        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id).cloned() {
+            let is_browser = tab.kind == WorkbenchTabKind::Browser;
             if let WorkbenchTabKind::FilePreview(path) = &tab.kind {
                 let p = path.clone();
                 self.files.ensure_loaded(&p);
             }
+            if is_browser {
+                if let Some(cef_tab_id) = tab.id.strip_prefix("tab:browser:") {
+                    self.browser_pane.switch_webpage_tab(cef_tab_id);
+                    let active_url = self.browser_pane.url.trim().to_owned();
+                    if !active_url.is_empty() && active_url != "about:blank" {
+                        self.browser_url_edit.replace_text(&active_url);
+                    }
+                }
+            } else {
+                self.browser_pane.handle_focus_change(false);
+            }
             self.active_tab_id = Some(id.to_owned());
+            self.full_view_chat.surface = FullViewSurface::SidePane;
             self.open = true;
         }
     }
@@ -833,6 +1090,7 @@ impl WorkbenchState {
 
     /// Opens a fresh `"新标签页"` launcher tab and resets its search/URL input.
     pub fn open_new_tab(&mut self) {
+        self.browser_pane.handle_focus_change(false);
         let seq = self.next_new_tab_seq;
         self.next_new_tab_seq += 1;
         let id = format!("tab:new:{seq}");
@@ -854,8 +1112,12 @@ impl WorkbenchState {
     /// already-open singleton tab and closing the `"新标签页"`), falling back to `open_or_focus`
     /// when the active tab is not a `NewTab`.
     pub fn open_or_replace_new_tab(&mut self, tab: WorkbenchTab) {
+        if tab.kind != WorkbenchTabKind::Browser {
+            self.browser_pane.handle_focus_change(false);
+        }
         self.open = true;
         self.add_menu_open = false;
+        self.full_view_chat.surface = FullViewSurface::SidePane;
         if let WorkbenchTabKind::FilePreview(ref path) = tab.kind {
             self.files.ensure_loaded(path);
         }
@@ -879,7 +1141,11 @@ impl WorkbenchState {
     }
 
     pub fn open_or_focus(&mut self, tab: WorkbenchTab) {
+        if tab.kind != WorkbenchTabKind::Browser {
+            self.browser_pane.handle_focus_change(false);
+        }
         self.open = true;
+        self.full_view_chat.surface = FullViewSurface::SidePane;
         if let WorkbenchTabKind::FilePreview(ref path) = tab.kind {
             self.files.ensure_loaded(path);
         }
@@ -946,6 +1212,14 @@ impl WorkbenchState {
         if let WorkbenchTabKind::Terminal(seq) = removed.kind {
             self.terminals.remove(&seq);
         }
+        if removed.kind == WorkbenchTabKind::Browser
+            && let Some(cef_tab_id) = removed.id.strip_prefix("tab:browser:")
+        {
+            self.browser_pane.close_or_detach_workbench_tab(cef_tab_id);
+        }
+        if removed.kind == WorkbenchTabKind::ComputerUse {
+            self.computer_use_pane.active_preview_key = None;
+        }
         if !matches!(removed.kind, WorkbenchTabKind::NewTab) {
             self.recently_closed.push(removed);
             if self.recently_closed.len() > RECENTLY_CLOSED_LIMIT {
@@ -955,13 +1229,27 @@ impl WorkbenchState {
         if self.tabs.is_empty() {
             self.open = false;
             self.maximized = false;
+            self.full_view_chat.surface = FullViewSurface::SidePane;
+            self.full_view_chat.menu_open = false;
             self.add_menu_open = false;
             self.active_tab_id = None;
+            self.browser_pane.handle_focus_change(false);
             return;
         }
         if self.active_tab_id.as_deref() == Some(id) {
             let next_idx = idx.min(self.tabs.len().saturating_sub(1));
             self.active_tab_id = self.tabs.get(next_idx).map(|t| t.id.clone());
+            if let Some(next_tab) = self.active_tab().cloned() {
+                if next_tab.kind == WorkbenchTabKind::Browser {
+                    if let Some(cef_tab_id) = next_tab.id.strip_prefix("tab:browser:") {
+                        self.browser_pane.switch_webpage_tab(cef_tab_id);
+                    }
+                } else {
+                    self.browser_pane.handle_focus_change(false);
+                }
+            } else {
+                self.browser_pane.handle_focus_change(false);
+            }
         }
     }
 
@@ -2114,6 +2402,15 @@ pub struct QueuedFollowUp {
     pub plan_mode: bool,
 }
 
+/// One read-only HTTP(S) bookmark imported from system Chrome/Edge/Brave/Arc `Bookmarks` JSON.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedBookmark {
+    pub title: String,
+    pub url: String,
+    pub source: String,
+}
+
 pub struct SettingsState {
     pub section: SettingsSection,
     pub search_edit: TextEdit,
@@ -2219,6 +2516,25 @@ pub struct SettingsState {
     pub appearance_ui_size_edit: TextEdit,
     pub appearance_content_size_edit: TextEdit,
     pub appearance_code_size_edit: TextEdit,
+    // Computer Use & Built-in Browser policy settings (persisted to `<profileDir>/computer-use.json`)
+    pub cu_config: pigcode_computer_use::ComputerUseConfig,
+    pub cu_allow_app_edit: TextEdit,
+    pub cu_hotkey_edit: TextEdit,
+    pub browser_homepage_edit: TextEdit,
+    pub browser_managed_binary_edit: TextEdit,
+    pub browser_remote_cdp_edit: TextEdit,
+    pub browser_route_agent_to_builtin: bool,
+    // Persistent site permissions (`<profileDir>/browser-site-permissions.json`) & imported bookmarks
+    pub browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore,
+    pub browser_perm_origin_edit: TextEdit,
+    pub browser_perm_kind: pigcode_browser_engine::SitePermissionKind,
+    pub browser_perm_kind_menu_open: bool,
+    pub cef_runtime_ready: bool,
+    pub local_chrome_devtools_ready: bool,
+    pub browser_bookmarks: Vec<ImportedBookmark>,
+    pub browser_bookmarks_status: Option<String>,
+    pub browser_advanced_open: bool,
+    pub cu_advanced_open: bool,
 }
 
 impl SettingsState {
@@ -2483,6 +2799,80 @@ impl SettingsState {
                         },
                     ],
                     latency_ms: 2,
+                    error: None,
+                    probed_at_ms: 1_764_750_000_000,
+                }),
+            },
+            McpServerEntry {
+                id: "builtin:browser-use".into(),
+                name: "pigcode-browser-use".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::Builtin {},
+                pack: None,
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:0/mcp/browser-use".into(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: Vec::new(),
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: Some(McpProbeSummary {
+                    ok: true,
+                    protocol_version: Some("2025-03-26".into()),
+                    server_name: Some("pigcode-browser-use".into()),
+                    server_version: Some("0.1.0".into()),
+                    tools: vec![
+                        McpToolSummary {
+                            name: "browser_open".into(),
+                            description: Some("在内置 CEF 浏览器中打开网页标签".into()),
+                        },
+                        McpToolSummary {
+                            name: "browser_run".into(),
+                            description: Some("批量执行语义化网页点击、输入与截图".into()),
+                        },
+                        McpToolSummary {
+                            name: "browser_request_human".into(),
+                            description: Some(
+                                "暂停运行并交由用户在内置浏览器完成登录或验证".into(),
+                            ),
+                        },
+                    ],
+                    latency_ms: 1,
+                    error: None,
+                    probed_at_ms: 1_764_750_000_000,
+                }),
+            },
+            McpServerEntry {
+                id: "builtin:computer-use".into(),
+                name: "pigcode-computer-use".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::Builtin {},
+                pack: None,
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:0/mcp/computer-use".into(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: Vec::new(),
+                },
+                enabled: false,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: Some(McpProbeSummary {
+                    ok: true,
+                    protocol_version: Some("2025-03-26".into()),
+                    server_name: Some("pigcode-computer-use".into()),
+                    server_version: Some("0.1.0".into()),
+                    tools: vec![
+                        McpToolSummary {
+                            name: "computer_appshot".into(),
+                            description: Some("抓取脱敏窗口截图与语义 AX 树（Appshots）".into()),
+                        },
+                        McpToolSummary {
+                            name: "computer_run".into(),
+                            description: Some("在安全策略与急停保护下批量执行原生桌面操作".into()),
+                        },
+                    ],
+                    latency_ms: 1,
                     error: None,
                     probed_at_ms: 1_764_750_000_000,
                 }),
@@ -3368,6 +3758,24 @@ impl SettingsState {
             appearance_ui_size_edit: TextEdit::new("13"),
             appearance_content_size_edit: TextEdit::new("14"),
             appearance_code_size_edit: TextEdit::new("13"),
+            cu_config: pigcode_computer_use::ComputerUseConfig::default(),
+            cu_allow_app_edit: TextEdit::new(""),
+            cu_hotkey_edit: TextEdit::new("Ctrl+Shift+Esc"),
+            browser_homepage_edit: TextEdit::new("https://www.baidu.com"),
+            browser_managed_binary_edit: TextEdit::new(""),
+            browser_remote_cdp_edit: TextEdit::new(""),
+            browser_route_agent_to_builtin: true,
+            browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore::default(
+            ),
+            browser_perm_origin_edit: TextEdit::new(""),
+            browser_perm_kind: pigcode_browser_engine::SitePermissionKind::Camera,
+            browser_perm_kind_menu_open: false,
+            cef_runtime_ready: false,
+            local_chrome_devtools_ready: false,
+            browser_bookmarks: Vec::new(),
+            browser_bookmarks_status: None,
+            browser_advanced_open: false,
+            cu_advanced_open: false,
         }
     }
 }
@@ -3406,6 +3814,7 @@ pub enum PreviewIconKind {
     Search,
     Pencil,
     Globe,
+    Laptop,
     Terminal,
     Plug,
     Spark,
@@ -3759,6 +4168,946 @@ pub struct UserMessageMenuState {
 }
 
 /// Complete desktop application state.
+/// Kind of live automation preview pinned in the active thread panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AutomationPreviewKind {
+    Browser,
+    #[default]
+    ComputerUse,
+}
+
+pub const IN_APP_CUA_PIP_W: f32 = 304.0;
+pub const IN_APP_CUA_PIP_H: f32 = 228.0;
+pub const IN_APP_BROWSER_PIP_W: f32 = 344.0;
+pub const IN_APP_BROWSER_PIP_H: f32 = 248.0;
+pub const IN_APP_CUA_PIP_MIN_W: f32 = 236.0;
+pub const IN_APP_CUA_PIP_MIN_H: f32 = 34.0;
+pub const IN_APP_CUA_PIP_MARGIN: f32 = 16.0;
+/// Diagonal cascade offset (`-28px` X, `-34px` Y) between stacked in-app floating preview windows
+/// so every background window's full 32px titlebar peeks out cleanly above newer windows.
+pub const IN_APP_PIP_CASCADE_STEP_X: f32 = 28.0;
+pub const IN_APP_PIP_CASCADE_STEP_Y: f32 = 34.0;
+pub const IN_APP_PIP_CASCADE_SLOTS: usize = 5;
+pub const IN_APP_PIP_MAX_PER_THREAD: usize = 8;
+
+/// Normalizes an application name or bundle identifier into a canonical lookup key for per-session
+/// floating preview deduplication.
+#[must_use]
+pub fn normalize_cua_app_key(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let base = trimmed.rsplit('.').next().unwrap_or(&trimmed);
+    let compact = base.trim_end_matches(".app").trim();
+    match compact {
+        "计算器" | "calculator" => "calculator".to_owned(),
+        "备忘录" | "notes" => "notes".to_owned(),
+        "文本编辑" | "textedit" => "textedit".to_owned(),
+        "访达" | "finder" => "finder".to_owned(),
+        "预览" | "preview" => "preview".to_owned(),
+        "日历" | "calendar" => "calendar".to_owned(),
+        "时钟" | "clock" => "clock".to_owned(),
+        "词典" | "dictionary" => "dictionary".to_owned(),
+        "提醒事项" | "reminders" => "reminders".to_owned(),
+        "终端" | "terminal" => "terminal".to_owned(),
+        "系统设置" | "system settings" | "systempreferences" => "systemsettings".to_owned(),
+        "safari浏览器" | "safari" => "safari".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// One independent in-app floating live preview window (either a built-in CEF browser tab or a
+/// Computer Use target app/window) belonging to a single chat session (`thread_id`).
+#[derive(Debug, Clone)]
+pub struct FloatingPreviewWindow {
+    /// Stable unique identifier within the session (`browser:<tab_id>` or `cua:<app_key>`).
+    pub id: String,
+    pub kind: AutomationPreviewKind,
+    pub thread_id: String,
+    pub run_id: Option<String>,
+    pub dismissed_run_id: Option<String>,
+    pub visible: bool,
+    pub active: bool,
+    pub completed: bool,
+    pub minimized: bool,
+    /// Stepped cascade slot (`0` = bottom-right anchor; `1, 2, ...` step up-left by `(-28, -34)`).
+    pub cascade_slot: usize,
+    /// Explicit `[x, y]` position inside `unified-content-container` after user drag; `None`
+    /// uses the window's cascade slot.
+    pub pos: Option<[f32; 2]>,
+    pub drag_origin: Option<[f32; 2]>,
+    pub browser_tab_id: Option<String>,
+    pub browser_url: Option<String>,
+    pub target_app: String,
+    pub previous_target_app: Option<String>,
+    pub target_window_id: Option<String>,
+    pub app_aliases: Vec<String>,
+    pub action_label: String,
+    pub pending_call_id: Option<String>,
+    pub has_succeeded: bool,
+    pub latest_attachment_id: Option<String>,
+}
+
+impl FloatingPreviewWindow {
+    #[must_use]
+    pub fn preview_cache_key(&self) -> String {
+        format!("{}::{}", self.thread_id, self.id)
+    }
+
+    #[must_use]
+    pub fn is_dismissed_for_current_run(&self) -> bool {
+        self.dismissed_run_id.as_deref() == Some(self.run_id.as_deref().unwrap_or("__manual__"))
+    }
+
+    #[must_use]
+    pub fn should_show(&self) -> bool {
+        self.visible && !self.is_dismissed_for_current_run()
+    }
+
+    #[must_use]
+    pub fn card_size(&self) -> [f32; 2] {
+        if self.minimized {
+            [IN_APP_CUA_PIP_MIN_W, IN_APP_CUA_PIP_MIN_H]
+        } else {
+            match self.kind {
+                AutomationPreviewKind::Browser => [IN_APP_BROWSER_PIP_W, IN_APP_BROWSER_PIP_H],
+                AutomationPreviewKind::ComputerUse => [IN_APP_CUA_PIP_W, IN_APP_CUA_PIP_H],
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_position(&self, container_size: [f32; 2], bottom_reserve: f32) -> [f32; 2] {
+        let cw = container_size[0].max(260.0);
+        let ch = container_size[1].max(240.0);
+        let [w, h] = self.card_size();
+        let m = IN_APP_CUA_PIP_MARGIN;
+        let max_x = (cw - w - m).max(m);
+        let max_y = (ch - h - m).max(m);
+        let base_y = (ch - h - m - bottom_reserve.max(0.0)).max(m);
+        match self.pos {
+            Some([px, py]) => [px.clamp(m, max_x), py.clamp(m, max_y)],
+            None => {
+                let row = (self.cascade_slot % IN_APP_PIP_CASCADE_SLOTS) as f32;
+                let col = (self.cascade_slot / IN_APP_PIP_CASCADE_SLOTS) as f32;
+                let x = (max_x - row * IN_APP_PIP_CASCADE_STEP_X - col * 96.0).clamp(m, max_x);
+                let y = (base_y - row * IN_APP_PIP_CASCADE_STEP_Y).clamp(m, max_y);
+                [x, y]
+            }
+        }
+    }
+
+    pub fn handle_drag(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        phase: Phase,
+        container_size: [f32; 2],
+        bottom_reserve: f32,
+    ) {
+        let cw = container_size[0].max(260.0);
+        let ch = container_size[1].max(240.0);
+        let [w, h] = self.card_size();
+        let m = IN_APP_CUA_PIP_MARGIN;
+        let max_x = (cw - w - m).max(m);
+        let max_y = (ch - h - m).max(m);
+        match phase {
+            Phase::Down => {
+                let origin = self.resolved_position(container_size, bottom_reserve);
+                self.drag_origin = Some(origin);
+            }
+            Phase::Move => {
+                if dx.abs() > 1.5 || dy.abs() > 1.5 || self.pos.is_some() {
+                    let origin = self
+                        .drag_origin
+                        .unwrap_or_else(|| self.resolved_position(container_size, bottom_reserve));
+                    self.pos = Some([
+                        (origin[0] + dx).clamp(m, max_x),
+                        (origin[1] + dy).clamp(m, max_y),
+                    ]);
+                }
+            }
+            Phase::Up => {
+                if let Some(origin) = self.drag_origin.take()
+                    && (dx.abs() > 1.5 || dy.abs() > 1.5 || self.pos.is_some())
+                {
+                    self.pos = Some([
+                        (origin[0] + dx).clamp(m, max_x),
+                        (origin[1] + dy).clamp(m, max_y),
+                    ]);
+                }
+            }
+        }
+    }
+
+    pub fn reset_position(&mut self) {
+        self.pos = None;
+        self.drag_origin = None;
+    }
+
+    pub fn toggle_minimized(&mut self) {
+        self.minimized = !self.minimized;
+    }
+
+    pub fn dismiss(&mut self) {
+        self.visible = false;
+        self.drag_origin = None;
+        self.dismissed_run_id = self.run_id.clone().or_else(|| Some("__manual__".into()));
+    }
+
+    pub fn record_alias(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = normalize_cua_app_key(trimmed);
+        if !norm.is_empty() && !self.app_aliases.iter().any(|a| a == &norm) {
+            self.app_aliases.push(norm);
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if !self.app_aliases.iter().any(|a| a == &low) {
+            self.app_aliases.push(low);
+        }
+    }
+
+    #[must_use]
+    pub fn matches_app(&self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let norm = normalize_cua_app_key(trimmed);
+        let low = trimmed.to_ascii_lowercase();
+        self.app_aliases.iter().any(|a| a == &norm || a == &low)
+            || normalize_cua_app_key(&self.target_app) == norm
+    }
+}
+
+/// Cleanup metadata for an evicted floating preview window (used to release per-window GPU pixels).
+#[derive(Debug, Clone)]
+pub struct EvictedPreview {
+    pub cache_key: String,
+    pub browser_tab_id: Option<String>,
+}
+
+/// Result of upserting a Computer Use floating preview window.
+#[derive(Debug, Clone)]
+pub struct UpsertCuaResult {
+    pub window_id: String,
+    pub renamed_cache_key: Option<(String, String)>,
+    pub evicted: Vec<EvictedPreview>,
+}
+
+/// Per-session cascading multi-window manager for unified Browser Use & Computer Use in-app
+/// floating live preview windows, plus tracking for the global click-through CUA safety indicator.
+#[derive(Debug, Clone, Default)]
+pub struct CuaPipSessionState {
+    /// All floating preview windows across sessions, ordered back-to-front by z-order (the last
+    /// visible window in a thread renders on top).
+    pub windows: Vec<FloatingPreviewWindow>,
+    /// Per-thread Agent-active Computer Use window ID (decoupled from user z-order clicks).
+    pub active_agent_cua_window: HashMap<String, String>,
+    /// Per-thread Agent-active Browser tab ID (decoupled from user z-order clicks).
+    pub active_agent_browser_tab: HashMap<String, String>,
+    pub last_pushed_indicator: bool,
+    pub last_pushed_sig: String,
+}
+
+impl CuaPipSessionState {
+    #[must_use]
+    pub fn visible_windows_for_thread(&self, thread_id: &str) -> Vec<&FloatingPreviewWindow> {
+        self.windows
+            .iter()
+            .filter(|w| w.thread_id == thread_id && w.should_show())
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn top_visible_window_for_thread(&self, thread_id: &str) -> Option<&FloatingPreviewWindow> {
+        self.windows
+            .iter()
+            .rev()
+            .find(|w| w.thread_id == thread_id && w.should_show())
+    }
+
+    #[must_use]
+    pub fn has_visible_window_for_thread(
+        &self,
+        thread_id: &str,
+        kind: Option<AutomationPreviewKind>,
+    ) -> bool {
+        self.windows.iter().any(|w| {
+            w.thread_id == thread_id
+                && w.should_show()
+                && kind.is_none_or(|expected| w.kind == expected)
+        })
+    }
+
+    #[must_use]
+    pub fn window(&self, thread_id: &str, window_id: &str) -> Option<&FloatingPreviewWindow> {
+        self.windows
+            .iter()
+            .find(|w| w.thread_id == thread_id && w.id == window_id)
+    }
+
+    pub fn window_mut(
+        &mut self,
+        thread_id: &str,
+        window_id: &str,
+    ) -> Option<&mut FloatingPreviewWindow> {
+        self.windows
+            .iter_mut()
+            .find(|w| w.thread_id == thread_id && w.id == window_id)
+    }
+
+    /// Returns the Agent's active Computer Use window (decoupled from user z-order and preview
+    /// dismissal) so the OS-level click-through `Ctrl+Shift+Esc` safety cue always stays visible
+    /// while desktop automation is actively running.
+    #[must_use]
+    pub fn active_cua_indicator_window(&self) -> Option<&FloatingPreviewWindow> {
+        for (tid, wid) in &self.active_agent_cua_window {
+            if let Some(w) = self.window(tid, wid)
+                && w.kind == AutomationPreviewKind::ComputerUse
+                && w.active
+            {
+                return Some(w);
+            }
+        }
+        self.windows
+            .iter()
+            .rev()
+            .find(|w| w.kind == AutomationPreviewKind::ComputerUse && w.active)
+    }
+
+    /// Returns the Agent's active Computer Use window to receive live PNG frame polling (preferring
+    /// the Agent's current active target, never redirected by the user clicking a sibling card).
+    #[must_use]
+    pub fn active_cua_window_for_polling(
+        &self,
+        preferred_thread: Option<&str>,
+    ) -> Option<&FloatingPreviewWindow> {
+        if let Some(tid) = preferred_thread
+            && let Some(wid) = self.active_agent_cua_window.get(tid)
+            && let Some(w) = self.window(tid, wid)
+            && w.kind == AutomationPreviewKind::ComputerUse
+            && w.active
+        {
+            return Some(w);
+        }
+        self.active_cua_indicator_window()
+    }
+
+    #[must_use]
+    pub fn should_show_indicator(&self, tripped: bool) -> bool {
+        !tripped && self.active_cua_indicator_window().is_some()
+    }
+
+    /// Promotes `(thread_id, window_id)` to the top of the z-order stack without shifting its
+    /// screen position so the window stays steady under the pointer.
+    pub fn bring_to_front(&mut self, thread_id: &str, window_id: &str) -> bool {
+        let Some(idx) = self
+            .windows
+            .iter()
+            .position(|w| w.thread_id == thread_id && w.id == window_id)
+        else {
+            return false;
+        };
+        if idx + 1 < self.windows.len() {
+            let win = self.windows.remove(idx);
+            self.windows.push(win);
+            return true;
+        }
+        false
+    }
+
+    /// Compacts `cascade_slot` values for visible unpinned windows in `thread_id` into dense
+    /// `0, 1, 2, ...` indices while preserving each window's relative cascade order.
+    fn compact_cascade_slots_for_thread(&mut self, thread_id: &str) {
+        let mut indices: Vec<(usize, usize)> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.thread_id == thread_id && w.should_show() && w.pos.is_none())
+            .map(|(i, w)| (i, w.cascade_slot))
+            .collect();
+        // Keep smaller cascade slots first; break ties so newer windows (higher vec index) stay closer to 0.
+        indices.sort_by(|(i1, s1), (i2, s2)| s1.cmp(s2).then_with(|| i2.cmp(i1)));
+        for (slot, (idx, _)) in indices.into_iter().enumerate() {
+            self.windows[idx].cascade_slot = slot;
+        }
+    }
+
+    fn bump_cascade_slots_for_thread(&mut self, thread_id: &str) {
+        self.compact_cascade_slots_for_thread(thread_id);
+        for w in &mut self.windows {
+            if w.thread_id == thread_id && w.should_show() && w.pos.is_none() {
+                w.cascade_slot = w.cascade_slot.saturating_add(1);
+            }
+        }
+    }
+
+    fn enforce_thread_cap(&mut self, thread_id: &str) -> Vec<EvictedPreview> {
+        let mut evicted = Vec::new();
+        while self
+            .windows
+            .iter()
+            .filter(|w| w.thread_id == thread_id)
+            .count()
+            > IN_APP_PIP_MAX_PER_THREAD
+        {
+            let evict_idx = self
+                .windows
+                .iter()
+                .position(|w| w.thread_id == thread_id && (!w.active || !w.should_show()))
+                .or_else(|| self.windows.iter().position(|w| w.thread_id == thread_id));
+            if let Some(idx) = evict_idx {
+                let removed = self.windows.remove(idx);
+                if self
+                    .active_agent_cua_window
+                    .get(thread_id)
+                    .map(String::as_str)
+                    == Some(removed.id.as_str())
+                {
+                    self.active_agent_cua_window.remove(thread_id);
+                }
+                if let Some(ref btid) = removed.browser_tab_id
+                    && self
+                        .active_agent_browser_tab
+                        .get(thread_id)
+                        .map(String::as_str)
+                        == Some(btid.as_str())
+                {
+                    self.active_agent_browser_tab.remove(thread_id);
+                }
+                evicted.push(EvictedPreview {
+                    cache_key: removed.preview_cache_key(),
+                    browser_tab_id: removed.browser_tab_id,
+                });
+            } else {
+                break;
+            }
+        }
+        if !evicted.is_empty() {
+            self.compact_cascade_slots_for_thread(thread_id);
+        }
+        evicted
+    }
+
+    /// Creates or focuses a Browser tab floating preview window inside `thread_id`, cascading
+    /// newly opened tabs diagonally so prior tabs remain readable and clickable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_browser_window(
+        &mut self,
+        thread_id: &str,
+        tab_id: &str,
+        run_id: Option<String>,
+        call_id: Option<&str>,
+        title: String,
+        url: Option<String>,
+        action_label: String,
+        mark_succeeded: bool,
+    ) -> (String, Vec<EvictedPreview>) {
+        let target_id = format!("browser:{tab_id}");
+        if !tab_id.starts_with("pending:") {
+            self.active_agent_browser_tab
+                .insert(thread_id.to_owned(), tab_id.to_owned());
+        }
+        let existing_idx = self
+            .windows
+            .iter()
+            .position(|w| {
+                w.thread_id == thread_id
+                    && w.kind == AutomationPreviewKind::Browser
+                    && w.browser_tab_id.as_deref() == Some(tab_id)
+            })
+            .or_else(|| {
+                call_id.and_then(|cid| {
+                    self.windows.iter().position(|w| {
+                        w.thread_id == thread_id
+                            && w.kind == AutomationPreviewKind::Browser
+                            && w.pending_call_id.as_deref() == Some(cid)
+                    })
+                })
+            });
+
+        if let Some(idx) = existing_idx {
+            let mut win = self.windows.remove(idx);
+            if let Some(cid) = call_id {
+                // Remove any orphaned `browser:pending:{cid}` placeholder when a real tab_id
+                // matched an already-open tab window.
+                let pending_id = format!("browser:pending:{cid}");
+                self.windows.retain(|w| {
+                    !(w.thread_id == thread_id
+                        && w.kind == AutomationPreviewKind::Browser
+                        && w.id == pending_id)
+                });
+                for w in &mut self.windows {
+                    if w.thread_id == thread_id
+                        && w.kind == AutomationPreviewKind::Browser
+                        && w.pending_call_id.as_deref() == Some(cid)
+                    {
+                        w.pending_call_id = None;
+                    }
+                }
+            }
+            if win.run_id != run_id {
+                win.dismissed_run_id = None;
+            }
+            win.id = target_id.clone();
+            win.browser_tab_id = Some(tab_id.to_owned());
+            if let Some(u) = url {
+                win.browser_url = Some(u);
+            }
+            if !title.trim().is_empty()
+                && (win.target_app.trim().is_empty() || title != "内置浏览器")
+            {
+                win.target_app = title;
+            }
+            win.run_id = run_id;
+            win.action_label = action_label;
+            win.active = true;
+            win.completed = false;
+            win.visible = !win.is_dismissed_for_current_run();
+            if mark_succeeded {
+                win.has_succeeded = true;
+                win.pending_call_id = None;
+            } else if let Some(cid) = call_id {
+                win.pending_call_id = Some(cid.to_owned());
+            }
+            self.windows.push(win);
+            self.compact_cascade_slots_for_thread(thread_id);
+            return (target_id, Vec::new());
+        }
+
+        self.bump_cascade_slots_for_thread(thread_id);
+        self.windows.push(FloatingPreviewWindow {
+            id: target_id.clone(),
+            kind: AutomationPreviewKind::Browser,
+            thread_id: thread_id.to_owned(),
+            run_id,
+            dismissed_run_id: None,
+            visible: true,
+            active: true,
+            completed: false,
+            minimized: false,
+            cascade_slot: 0,
+            pos: None,
+            drag_origin: None,
+            browser_tab_id: Some(tab_id.to_owned()),
+            browser_url: url,
+            target_app: if title.trim().is_empty() {
+                "内置浏览器".to_owned()
+            } else {
+                title
+            },
+            previous_target_app: None,
+            target_window_id: None,
+            app_aliases: Vec::new(),
+            action_label,
+            pending_call_id: (!mark_succeeded)
+                .then(|| call_id.map(ToOwned::to_owned))
+                .flatten(),
+            has_succeeded: mark_succeeded,
+            latest_attachment_id: None,
+        });
+        let evicted = self.enforce_thread_cap(thread_id);
+        (target_id, evicted)
+    }
+
+    /// Creates or focuses a Computer Use target app/window floating preview inside `thread_id`,
+    /// deduplicating by `pending_call_id`, `window_id`, or normalized app alias.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_cua_window(
+        &mut self,
+        thread_id: &str,
+        run_id: Option<String>,
+        call_id: Option<&str>,
+        app_name: Option<&str>,
+        window_id: Option<&str>,
+        fallback_label: &str,
+        action_label: String,
+        mark_succeeded: bool,
+    ) -> UpsertCuaResult {
+        let clean_app = app_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()));
+        let clean_wid = window_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let call_match_idx = call_id.and_then(|cid| {
+            self.windows.iter().position(|w| {
+                w.thread_id == thread_id
+                    && w.kind == AutomationPreviewKind::ComputerUse
+                    && w.pending_call_id.as_deref() == Some(cid)
+            })
+        });
+        let call_matched_valid = if let Some(idx) = call_match_idx {
+            let win = &mut self.windows[idx];
+            if win.has_succeeded
+                && win.id != "cua:__desktop__"
+                && clean_app.is_some_and(|app| !win.matches_app(app))
+            {
+                // A no-arg call provisionally tagged this confirmed app on ToolStarted, then
+                // completed on a genuinely different frontmost app: clear the pending tag here and
+                // route to the detected app's own window so aliases/pixels never mix across apps.
+                win.pending_call_id = None;
+                None
+            } else {
+                Some(idx)
+            }
+        } else {
+            None
+        };
+
+        let existing_idx = call_matched_valid
+            .or_else(|| {
+                clean_wid.and_then(|wid| {
+                    self.windows.iter().position(|w| {
+                        w.thread_id == thread_id
+                            && w.kind == AutomationPreviewKind::ComputerUse
+                            && w.target_window_id.as_deref() == Some(wid)
+                    })
+                })
+            })
+            .or_else(|| {
+                clean_app.and_then(|app| {
+                    self.windows.iter().position(|w| {
+                        w.thread_id == thread_id
+                            && w.kind == AutomationPreviewKind::ComputerUse
+                            && w.matches_app(app)
+                    })
+                })
+            })
+            .or_else(|| {
+                // When a tool call omits both `app` and `windowId` (e.g. `computer_screenshot` or
+                // `computer_key` against the current target), reuse the Agent's active CUA window
+                // (never hijacked by user z-order clicks); or upgrade a generic placeholder once a
+                // real app name arrives.
+                if clean_app.is_none() && clean_wid.is_none() {
+                    self.active_agent_cua_window
+                        .get(thread_id)
+                        .and_then(|aid| {
+                            self.windows.iter().position(|w| {
+                                w.thread_id == thread_id
+                                    && w.kind == AutomationPreviewKind::ComputerUse
+                                    && w.id == *aid
+                            })
+                        })
+                        .or_else(|| {
+                            self.windows.iter().rposition(|w| {
+                                w.thread_id == thread_id
+                                    && w.kind == AutomationPreviewKind::ComputerUse
+                            })
+                        })
+                } else {
+                    self.windows.iter().rposition(|w| {
+                        w.thread_id == thread_id
+                            && w.kind == AutomationPreviewKind::ComputerUse
+                            && w.id == "cua:__desktop__"
+                    })
+                }
+            });
+
+        // Only the target CUA app currently driven by the Agent should remain `active = true`.
+        for w in &mut self.windows {
+            if w.thread_id == thread_id && w.kind == AutomationPreviewKind::ComputerUse {
+                w.active = false;
+            }
+        }
+
+        if let Some(idx) = existing_idx {
+            let mut win = self.windows.remove(idx);
+            let old_cache_key = win.preview_cache_key();
+            if win.run_id != run_id {
+                win.dismissed_run_id = None;
+            }
+            if let Some(app) = clean_app {
+                if !win.target_app.trim().is_empty() && win.target_app != app {
+                    win.previous_target_app = Some(win.target_app.clone());
+                }
+                win.target_app = app.to_owned();
+                win.record_alias(app);
+                if win.id == "cua:__desktop__" {
+                    let norm = normalize_cua_app_key(app);
+                    if !norm.is_empty() {
+                        win.id = format!("cua:{norm}");
+                    }
+                }
+            } else if win.target_app.trim().is_empty() {
+                win.target_app = fallback_label.to_owned();
+            }
+            if let Some(wid) = clean_wid {
+                win.target_window_id = Some(wid.to_owned());
+            }
+            win.run_id = run_id;
+            win.action_label = action_label;
+            win.active = true;
+            win.completed = false;
+            win.visible = !win.is_dismissed_for_current_run();
+            if mark_succeeded {
+                win.has_succeeded = true;
+                win.previous_target_app = None;
+                win.pending_call_id = None;
+            } else if let Some(cid) = call_id {
+                win.pending_call_id = Some(cid.to_owned());
+            }
+            let new_cache_key = win.preview_cache_key();
+            let renamed_cache_key =
+                (old_cache_key != new_cache_key).then_some((old_cache_key, new_cache_key));
+            let out_id = win.id.clone();
+            self.windows.push(win);
+            self.active_agent_cua_window
+                .insert(thread_id.to_owned(), out_id.clone());
+            self.compact_cascade_slots_for_thread(thread_id);
+            return UpsertCuaResult {
+                window_id: out_id,
+                renamed_cache_key,
+                evicted: Vec::new(),
+            };
+        }
+
+        let norm_key = clean_app
+            .map(normalize_cua_app_key)
+            .filter(|k| !k.is_empty())
+            .or_else(|| clean_wid.map(|w| format!("win-{w}")))
+            .unwrap_or_else(|| "__desktop__".to_owned());
+        let id = format!("cua:{norm_key}");
+        let display_app = clean_app
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| fallback_label.to_owned());
+
+        self.bump_cascade_slots_for_thread(thread_id);
+        let mut created = FloatingPreviewWindow {
+            id: id.clone(),
+            kind: AutomationPreviewKind::ComputerUse,
+            thread_id: thread_id.to_owned(),
+            run_id,
+            dismissed_run_id: None,
+            visible: true,
+            active: true,
+            completed: false,
+            minimized: false,
+            cascade_slot: 0,
+            pos: None,
+            drag_origin: None,
+            browser_tab_id: None,
+            browser_url: None,
+            target_app: display_app,
+            previous_target_app: None,
+            target_window_id: clean_wid.map(ToOwned::to_owned),
+            app_aliases: Vec::new(),
+            action_label,
+            pending_call_id: (!mark_succeeded)
+                .then(|| call_id.map(ToOwned::to_owned))
+                .flatten(),
+            has_succeeded: mark_succeeded,
+            latest_attachment_id: None,
+        };
+        if let Some(app) = clean_app {
+            created.record_alias(app);
+        }
+        self.windows.push(created);
+        self.active_agent_cua_window
+            .insert(thread_id.to_owned(), id.clone());
+        let evicted = self.enforce_thread_cap(thread_id);
+        UpsertCuaResult {
+            window_id: id,
+            renamed_cache_key: None,
+            evicted,
+        }
+    }
+
+    pub fn remove_browser_tab(&mut self, thread_id: &str, tab_id: &str) -> bool {
+        let before = self.windows.len();
+        self.windows.retain(|w| {
+            !(w.thread_id == thread_id
+                && w.kind == AutomationPreviewKind::Browser
+                && w.browser_tab_id.as_deref() == Some(tab_id))
+        });
+        let removed = self.windows.len() != before;
+        if removed {
+            if self
+                .active_agent_browser_tab
+                .get(thread_id)
+                .map(String::as_str)
+                == Some(tab_id)
+            {
+                let next = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| {
+                        w.thread_id == thread_id
+                            && w.kind == AutomationPreviewKind::Browser
+                            && w.browser_tab_id
+                                .as_deref()
+                                .is_some_and(|tid| !tid.starts_with("pending:"))
+                    })
+                    .and_then(|w| w.browser_tab_id.clone());
+                if let Some(next_tid) = next {
+                    self.active_agent_browser_tab
+                        .insert(thread_id.to_owned(), next_tid);
+                } else {
+                    self.active_agent_browser_tab.remove(thread_id);
+                }
+            }
+            self.compact_cascade_slots_for_thread(thread_id);
+        }
+        removed
+    }
+
+    /// Rolls back a failed CUA tool call (e.g. policy-blocked `open_app("com.apple.Terminal")`):
+    /// removes a brand-new window that never succeeded, or restores `previous_target_app` on an
+    /// already-active window.
+    pub fn rollback_failed_cua_call(
+        &mut self,
+        thread_id: &str,
+        call_id: Option<&str>,
+    ) -> Option<String> {
+        let idx = call_id
+            .and_then(|cid| {
+                self.windows.iter().position(|w| {
+                    w.thread_id == thread_id
+                        && w.kind == AutomationPreviewKind::ComputerUse
+                        && w.pending_call_id.as_deref() == Some(cid)
+                })
+            })
+            .or_else(|| {
+                self.active_agent_cua_window.get(thread_id).and_then(|aid| {
+                    self.windows.iter().position(|w| {
+                        w.thread_id == thread_id
+                            && w.kind == AutomationPreviewKind::ComputerUse
+                            && w.id == *aid
+                    })
+                })
+            })
+            .or_else(|| {
+                self.windows.iter().rposition(|w| {
+                    w.thread_id == thread_id
+                        && w.kind == AutomationPreviewKind::ComputerUse
+                        && w.active
+                })
+            })?;
+
+        if !self.windows[idx].has_succeeded && self.windows[idx].pending_call_id.is_some() {
+            let removed = self.windows.remove(idx);
+            if self
+                .active_agent_cua_window
+                .get(thread_id)
+                .map(String::as_str)
+                == Some(removed.id.as_str())
+            {
+                let next = self
+                    .windows
+                    .iter_mut()
+                    .rev()
+                    .find(|w| {
+                        w.thread_id == thread_id && w.kind == AutomationPreviewKind::ComputerUse
+                    })
+                    .map(|w| {
+                        if removed.active && !w.completed {
+                            w.active = true;
+                        }
+                        w.id.clone()
+                    });
+                if let Some(next_id) = next {
+                    self.active_agent_cua_window
+                        .insert(thread_id.to_owned(), next_id);
+                } else {
+                    self.active_agent_cua_window.remove(thread_id);
+                }
+            }
+            self.compact_cascade_slots_for_thread(thread_id);
+            return Some(removed.preview_cache_key());
+        }
+        let win = &mut self.windows[idx];
+        win.pending_call_id = None;
+        if let Some(prev) = win.previous_target_app.take() {
+            win.target_app = prev;
+        }
+        win.action_label = "桌面步骤出错".to_owned();
+        None
+    }
+
+    /// Marks every window belonging to `thread_id` finished when a run terminates, returning
+    /// `(preview_cache_key, target_app)` for active CUA windows so their final frame can refresh.
+    pub fn mark_thread_run_finished(
+        &mut self,
+        thread_id: &str,
+        completed_cleanly: bool,
+    ) -> Vec<(String, String)> {
+        let preferred_cua_id = self.active_agent_cua_window.remove(thread_id);
+        self.active_agent_browser_tab.remove(thread_id);
+        let mut cua_to_refresh = Vec::new();
+        for w in &mut self.windows {
+            if w.thread_id != thread_id {
+                continue;
+            }
+            let was_active = w.active || preferred_cua_id.as_deref() == Some(w.id.as_str());
+            w.active = false;
+            w.completed = completed_cleanly;
+            w.pending_call_id = None;
+            w.action_label = match w.kind {
+                AutomationPreviewKind::Browser => {
+                    if completed_cleanly {
+                        "浏览已完成".to_owned()
+                    } else {
+                        "浏览已结束".to_owned()
+                    }
+                }
+                AutomationPreviewKind::ComputerUse => {
+                    if was_active {
+                        cua_to_refresh.push((w.preview_cache_key(), w.target_app.clone()));
+                    }
+                    if completed_cleanly {
+                        "桌面操控已完成".to_owned()
+                    } else {
+                        "桌面操控已结束".to_owned()
+                    }
+                }
+            };
+        }
+        cua_to_refresh
+    }
+
+    pub fn handle_drag(
+        &mut self,
+        thread_id: &str,
+        window_id: &str,
+        delta: [f32; 2],
+        phase: Phase,
+        container_size: [f32; 2],
+        bottom_reserve: f32,
+    ) {
+        if matches!(phase, Phase::Down) {
+            self.bring_to_front(thread_id, window_id);
+        }
+        if let Some(win) = self.window_mut(thread_id, window_id) {
+            win.handle_drag(delta[0], delta[1], phase, container_size, bottom_reserve);
+        }
+    }
+
+    pub fn reset_position(&mut self, thread_id: &str, window_id: &str) {
+        if let Some(win) = self.window_mut(thread_id, window_id) {
+            win.reset_position();
+            win.cascade_slot = 0;
+        }
+        self.compact_cascade_slots_for_thread(thread_id);
+    }
+
+    pub fn toggle_minimized(&mut self, thread_id: &str, window_id: &str) {
+        self.bring_to_front(thread_id, window_id);
+        if let Some(win) = self.window_mut(thread_id, window_id) {
+            win.toggle_minimized();
+        }
+    }
+
+    pub fn dismiss_window(&mut self, thread_id: &str, window_id: &str) {
+        if let Some(win) = self.window_mut(thread_id, window_id) {
+            win.dismiss();
+        }
+        self.compact_cascade_slots_for_thread(thread_id);
+    }
+}
+
 pub struct DesktopState {
     pub store: ClientStore,
     pub live_mode: bool,
@@ -3794,6 +5143,7 @@ pub struct DesktopState {
     pub active_splitter: Option<SplitterId>,
     pub hovered_splitter: Option<SplitterId>,
     pub content_width: f32,
+    pub content_height: f32,
     pub main_col_width: f32,
     pub main_col_height: f32,
     /// Measured width of `thread-transcript-stage` (reflects actual available width even when
@@ -3938,6 +5288,15 @@ pub struct DesktopState {
     pub thread_details_popover_open: bool,
     /// Transient composer context-window details popover open state.
     pub composer_context_popover_open: bool,
+    /// Per-session cascading in-app floating preview & top-center indicator session coordinator.
+    pub cua_pip: CuaPipSessionState,
+    pub cua_indicator_overlay: Option<OverlayHandle<CuaIndicatorOverlayState>>,
+    /// Last measured `[width, height]` of `thread-conversation-col` used to clamp the floating PiP.
+    pub conversation_col_size: [f32; 2],
+    /// Last measured height of the bottom composer dock so dragged PiP cards never cover it.
+    pub composer_dock_height: f32,
+    /// Completion toasts pushed by off-UI-thread maintenance workers (e.g. browser data wipe).
+    pub pending_background_toasts: Arc<Mutex<VecDeque<String>>>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -4332,6 +5691,7 @@ impl Default for DesktopState {
             active_splitter: None,
             hovered_splitter: None,
             content_width: 1306.0,
+            content_height: 814.0,
             main_col_width: 960.0,
             main_col_height: 814.0,
             transcript_stage_width: 0.0,
@@ -4424,6 +5784,11 @@ impl Default for DesktopState {
             thread_details_open: false,
             thread_details_popover_open: false,
             composer_context_popover_open: false,
+            cua_pip: CuaPipSessionState::default(),
+            cua_indicator_overlay: None,
+            conversation_col_size: [760.0, 740.0],
+            composer_dock_height: 136.0,
+            pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -4583,6 +5948,7 @@ impl DesktopState {
             active_splitter: None,
             hovered_splitter: None,
             content_width: 1306.0,
+            content_height: 814.0,
             main_col_width: 960.0,
             main_col_height: 814.0,
             transcript_stage_width: 0.0,
@@ -4672,6 +6038,11 @@ impl DesktopState {
             thread_details_open: false,
             thread_details_popover_open: false,
             composer_context_popover_open: false,
+            cua_pip: CuaPipSessionState::default(),
+            cua_indicator_overlay: None,
+            conversation_col_size: [760.0, 740.0],
+            composer_dock_height: 136.0,
+            pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -4763,11 +6134,32 @@ impl DesktopState {
         self.sidebar_width = width.clamp(SIDEBAR_MIN_W, avail_max);
     }
 
+    /// Default expanded width (45% of available space outside sidebar, floor 520px when room permits).
+    #[must_use]
+    pub fn workbench_default_expanded_width(&self) -> f32 {
+        let full = self.workbench_full_avail();
+        let split_max = self.workbench_split_max();
+        let min_preferred = WORKBENCH_DEFAULT_MIN_EXPANDED_W.min(split_max);
+        (full * WORKBENCH_DEFAULT_RATIO)
+            .max(min_preferred)
+            .clamp(WORKBENCH_MIN_W, split_max)
+    }
+
+    /// Expands the workbench to the 45% default width when opening a preview surface and the user
+    /// has not manually dragged a custom divider position.
+    pub fn ensure_workbench_expanded_width(&mut self) {
+        if !self.workbench.width_user_customized && self.content_width > 640.0 {
+            self.workbench.width = self.workbench_default_expanded_width();
+        }
+    }
+
     /// Clamps right workbench width across the entire available split span (no 680px cap)
     /// while guaranteeing the center pane keeps at least `MAIN_MIN_W`.
+    #[cfg(test)]
     pub fn set_workbench_width(&mut self, width: f32) {
         let avail_max = self.workbench_split_max();
         self.workbench.width = width.clamp(WORKBENCH_MIN_W, avail_max);
+        self.workbench.width_user_customized = true;
     }
 
     /// Continuous full-span drag for the right workbench divider:
@@ -4776,14 +6168,32 @@ impl DesktopState {
     /// `WORKBENCH_MAXIMIZE_SNAP_MARGIN` of `full_avail` (preserving pre-maximized `width`),
     /// and drags cleanly back into split view when pulled rightward from full-width.
     pub fn drag_workbench_to(&mut self, requested: f32) {
+        let was_maximized = self.workbench.maximized;
         let full_avail = self.workbench_full_avail();
         let snap_threshold = (full_avail - WORKBENCH_MAXIMIZE_SNAP_MARGIN).max(WORKBENCH_MIN_W);
         if requested >= snap_threshold {
             self.workbench.maximized = true;
+            if !was_maximized {
+                self.workbench.full_view_chat.surface = FullViewSurface::SidePane;
+                self.workbench.full_view_chat.menu_open = false;
+                self.workbench.full_view_chat.answer_bubble = None;
+                self.workbench.full_view_chat.measured_size = [0.0, 0.0];
+                self.workbench.full_view_chat.seen_answer_turn_key = self
+                    .latest_completed_assistant_turn_preview()
+                    .map(|(k, _)| k);
+            }
         } else {
             self.workbench.maximized = false;
+            if was_maximized {
+                self.workbench.full_view_chat.surface = FullViewSurface::SidePane;
+                self.workbench.full_view_chat.menu_open = false;
+                self.workbench.full_view_chat.answer_bubble = None;
+                self.workbench.full_view_chat.drag_pos = None;
+                self.workbench.full_view_chat.drag_origin = None;
+            }
             let split_max = self.workbench_split_max();
             self.workbench.width = requested.clamp(WORKBENCH_MIN_W, split_max);
+            self.workbench.width_user_customized = true;
         }
     }
 
@@ -4793,7 +6203,18 @@ impl DesktopState {
             return;
         }
         let split_max = self.workbench_split_max();
-        if self.workbench.width > split_max {
+        if !self.workbench.width_user_customized
+            && self.workbench.open
+            && self.content_width > 640.0
+            && self.workbench.active_tab().is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    WorkbenchTabKind::Browser | WorkbenchTabKind::ComputerUse
+                )
+            })
+        {
+            self.workbench.width = self.workbench_default_expanded_width();
+        } else if self.workbench.width > split_max {
             self.workbench.width = split_max;
         } else if self.workbench.width < WORKBENCH_MIN_W {
             self.workbench.width = WORKBENCH_MIN_W;
@@ -4849,6 +6270,11 @@ impl DesktopState {
         self.composer_attach_menu_open = false;
         self.composer_context_popover_open = false;
         self.usage.ring_menu_open = false;
+        self.workbench.browser_pane.handle_focus_change(false);
+        self.workbench.computer_use_pane.active_preview_key = None;
+        self.workbench.full_view_chat.answer_bubble = None;
+        self.workbench.full_view_chat.seen_answer_turn_key = None;
+        self.workbench.full_view_chat.menu_open = false;
         self.unfocus_all_terminals();
         self.composer.edit.focused = true;
         self.request_draft_options_for_active_project();
@@ -4898,6 +6324,7 @@ impl DesktopState {
         tx: &mut Tx,
     ) {
         self.user_message_menu = None;
+        self.workbench.browser_pane.handle_focus_change(false);
         if self.live_mode {
             if self.is_active_thread_running() {
                 self.show_toast("请先停止当前运行后再撤销消息");
@@ -4992,6 +6419,10 @@ impl DesktopState {
         self.thread_details_popover_open = false;
         self.composer_context_popover_open = false;
         self.user_message_menu = None;
+        self.workbench.browser_pane.handle_focus_change(false);
+        self.workbench.full_view_chat.answer_bubble = None;
+        self.workbench.full_view_chat.seen_answer_turn_key = None;
+        self.workbench.full_view_chat.menu_open = false;
         self.unfocus_all_terminals();
     }
 
@@ -5128,6 +6559,12 @@ impl DesktopState {
             }
         }
         self.on_thread_opened_live(thread_id);
+        self.workbench.computer_use_pane.active_preview_key = None;
+        self.workbench.full_view_chat.answer_bubble = None;
+        self.workbench.full_view_chat.menu_open = false;
+        self.workbench.full_view_chat.seen_answer_turn_key = self
+            .latest_completed_assistant_turn_preview()
+            .map(|(k, _)| k);
         self.sync_composer_thread_mentions();
     }
 
@@ -5243,6 +6680,8 @@ impl DesktopState {
         self.sidebar_open = true;
         self.settings.section = section;
         self.settings.agent_version_picker_open = false;
+        self.settings.browser_perm_kind_menu_open = false;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.general_defaults_menu = None;
         self.usage.ring_menu_open = false;
         self.rail_hovered = None;
@@ -5260,6 +6699,9 @@ impl DesktopState {
         self.palette.selected = 0;
         self.palette.query.focused = true;
         self.composer.edit.focused = false;
+        self.workbench.browser_pane.handle_focus_change(false);
+        self.workbench.full_view_chat.answer_bubble = None;
+        self.workbench.full_view_chat.menu_open = false;
         self.unfocus_all_terminals();
         tx.focus_when_shown("palette_search_input", false);
     }
@@ -5375,6 +6817,10 @@ impl DesktopState {
             self.workbench.open = false;
             self.workbench.maximized = false;
             self.workbench.add_menu_open = false;
+            self.workbench.full_view_chat.menu_open = false;
+            self.workbench.full_view_chat.answer_bubble = None;
+            self.workbench.computer_use_pane.active_preview_key = None;
+            self.workbench.browser_pane.handle_focus_change(false);
         } else {
             self.workbench.open = true;
             if self.workbench.tabs.is_empty() {
@@ -5384,9 +6830,139 @@ impl DesktopState {
     }
 
     pub fn toggle_workbench_maximize(&mut self) {
-        if self.workbench.open {
-            self.workbench.maximized = !self.workbench.maximized;
+        if !self.workbench.maximized {
+            self.nav = PrimaryNav::Home;
+            if !self.workbench.open {
+                self.workbench.open = true;
+                if self.workbench.tabs.is_empty() {
+                    self.workbench.open_new_tab();
+                }
+            }
+            self.workbench.maximized = true;
+            self.workbench.full_view_chat.surface = FullViewSurface::SidePane;
+            self.workbench.full_view_chat.floating_mode = FloatingChatMode::Collapsed;
+            self.workbench.full_view_chat.menu_open = false;
+            self.workbench.full_view_chat.controls_visible = false;
+            self.workbench.full_view_chat.drag_pos = None;
+            self.workbench.full_view_chat.drag_origin = None;
+            self.workbench.full_view_chat.answer_bubble = None;
+            if let Some(last_key) = self
+                .latest_completed_assistant_turn_preview()
+                .map(|(k, _)| k)
+            {
+                self.workbench.full_view_chat.seen_answer_turn_key = Some(last_key);
+            }
+        } else {
+            self.workbench.maximized = false;
+            self.workbench.full_view_chat.surface = FullViewSurface::SidePane;
+            self.workbench.full_view_chat.menu_open = false;
+            self.workbench.full_view_chat.controls_visible = false;
+            self.workbench.full_view_chat.drag_pos = None;
+            self.workbench.full_view_chat.drag_origin = None;
+            self.workbench.full_view_chat.answer_bubble = None;
+            self.clamp_panes_to_content_width();
         }
+    }
+
+    pub fn open_full_view_conversation_tab(&mut self) {
+        if !self.workbench.maximized {
+            return;
+        }
+        self.workbench.full_view_chat.surface = FullViewSurface::Conversation;
+        self.workbench.full_view_chat.menu_open = false;
+        self.workbench.full_view_chat.answer_bubble = None;
+        self.workbench.browser_pane.handle_focus_change(false);
+        if let Some((turn_key, _)) = self.latest_completed_assistant_turn_preview() {
+            self.workbench.full_view_chat.seen_answer_turn_key = Some(turn_key);
+        }
+    }
+
+    pub fn set_full_view_floating_mode(&mut self, mode: FloatingChatMode, tx: Option<&mut Tx>) {
+        self.workbench.full_view_chat.floating_mode = mode;
+        self.workbench.full_view_chat.menu_open = false;
+        self.workbench.full_view_chat.drag_pos = None;
+        self.workbench.full_view_chat.drag_origin = None;
+        self.workbench.full_view_chat.measured_size = [0.0, 0.0];
+        if mode == FloatingChatMode::Expanded {
+            self.workbench.full_view_chat.answer_bubble = None;
+            if let Some((turn_key, _)) = self.latest_completed_assistant_turn_preview() {
+                self.workbench.full_view_chat.seen_answer_turn_key = Some(turn_key);
+            }
+        }
+        if matches!(
+            mode,
+            FloatingChatMode::Collapsed | FloatingChatMode::Expanded
+        ) && let Some(tx) = tx
+        {
+            self.workbench.browser_pane.handle_focus_change(false);
+            self.composer.edit.focused = true;
+            tx.focus_when_shown("composer_input", false);
+        }
+    }
+
+    pub fn latest_completed_assistant_turn_preview(&self) -> Option<(String, String)> {
+        if self.is_active_thread_running() {
+            return None;
+        }
+        let tl = self.active_timeline()?;
+        let last_turn = tl.projected_turns().into_iter().last()?;
+        let body = last_turn
+            .answer
+            .as_ref()
+            .filter(|a| !a.streaming)
+            .map(|a| a.text.as_str())?;
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let plain: String = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let preview: String = if plain.chars().count() > 140 {
+            let mut s: String = plain.chars().take(139).collect();
+            s.push('…');
+            s
+        } else {
+            plain
+        };
+        Some((last_turn.key, preview))
+    }
+
+    pub fn sync_full_view_chat_turn_state(&mut self) -> bool {
+        if !self.workbench.open
+            || !self.workbench.maximized
+            || self.workbench.full_view_chat.surface != FullViewSurface::SidePane
+        {
+            return false;
+        }
+        let mut changed = false;
+        let has_pending = self
+            .active_timeline()
+            .and_then(|tl| tl.first_pending_request())
+            .is_some();
+        if has_pending && self.workbench.full_view_chat.floating_mode == FloatingChatMode::Minimized
+        {
+            self.workbench.full_view_chat.floating_mode = FloatingChatMode::Collapsed;
+            changed = true;
+        }
+        if let Some((turn_key, preview)) = self.latest_completed_assistant_turn_preview()
+            && self
+                .workbench
+                .full_view_chat
+                .seen_answer_turn_key
+                .as_deref()
+                != Some(turn_key.as_str())
+        {
+            self.workbench.full_view_chat.seen_answer_turn_key = Some(turn_key.clone());
+            if self.workbench.full_view_chat.floating_mode == FloatingChatMode::Collapsed {
+                self.workbench.full_view_chat.answer_bubble = Some((turn_key, preview));
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn open_new_workbench_terminal(&mut self) -> usize {
@@ -5417,6 +6993,9 @@ impl DesktopState {
     pub fn focus_terminal(&mut self, tx: &mut Tx) {
         self.composer.edit.focused = false;
         self.palette.query.focused = false;
+        self.workbench.browser_pane.handle_focus_change(false);
+        self.workbench.full_view_chat.answer_bubble = None;
+        self.workbench.full_view_chat.menu_open = false;
         self.unfocus_all_terminals();
         self.terminal_drawer_open = true;
         if self.bottom_terminals.is_empty() {
@@ -5431,6 +7010,9 @@ impl DesktopState {
     pub fn focus_workbench_terminal(&mut self, seq: usize, tx: &mut Tx) {
         self.composer.edit.focused = false;
         self.palette.query.focused = false;
+        self.workbench.browser_pane.handle_focus_change(false);
+        self.workbench.full_view_chat.answer_bubble = None;
+        self.workbench.full_view_chat.menu_open = false;
         self.unfocus_all_terminals();
         if let Some(term) = self.workbench.terminals.get_mut(&seq) {
             term.focused = true;
@@ -5462,6 +7044,18 @@ impl DesktopState {
     }
 
     pub fn on_ime(&mut self, ime: &Ime, _tx: &mut Tx) -> bool {
+        if self.palette.open || self.onboarding.open || self.image_lightbox.is_some() {
+            return false;
+        }
+        let browser_visible = self.nav == PrimaryNav::Home
+            && self.workbench.open
+            && self
+                .workbench
+                .active_tab()
+                .is_some_and(|t| t.kind == WorkbenchTabKind::Browser);
+        if browser_visible && self.workbench.browser_pane.handle_ime(ime) {
+            return true;
+        }
         if let Some(term) = self.active_bottom_terminal_mut()
             && term.handle_ime(ime)
         {
@@ -6199,10 +7793,24 @@ pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
     let now = now_unix_ms();
     let day_ms: i64 = 24 * 3_600_000;
     let labels = ["11-28", "11-29", "11-30", "12-01", "12-02", "12-03", "今日"];
-    let agy_toks = [1_620_000u64, 2_380_000, 1_940_000, 3_120_000, 2_760_000, 1_480_000, 2_890_000];
-    let claude_toks = [820_000u64, 1_140_000, 910_000, 1_490_000, 1_240_000, 690_000, 1_110_000];
-    let codex_toks = [410_000u64, 640_000, 490_000, 810_000, 660_000, 380_000, 620_000];
-    let opencode_toks = [380_000u64, 540_000, 730_000, 610_000, 820_000, 490_000, 780_000];
+    let agy_toks = [
+        1_620_000u64,
+        2_380_000,
+        1_940_000,
+        3_120_000,
+        2_760_000,
+        1_480_000,
+        2_890_000,
+    ];
+    let claude_toks = [
+        820_000u64, 1_140_000, 910_000, 1_490_000, 1_240_000, 690_000, 1_110_000,
+    ];
+    let codex_toks = [
+        410_000u64, 640_000, 490_000, 810_000, 660_000, 380_000, 620_000,
+    ];
+    let opencode_toks = [
+        380_000u64, 540_000, 730_000, 610_000, 820_000, 490_000, 780_000,
+    ];
     let buckets: Vec<UsageTimeBucket> = (0..7)
         .map(|i| {
             let start = now - (6 - i as i64) * day_ms;
@@ -6289,7 +7897,8 @@ pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
             cache_creation_tokens: cache_create,
             reasoning_tokens: (output_toks * 38) / 100,
             total_tokens,
-            cache_hit_rate: cached_read as f64 / (fresh_in + cache_create + cached_read).max(1) as f64,
+            cache_hit_rate: cached_read as f64
+                / (fresh_in + cache_create + cached_read).max(1) as f64,
             estimated_cost_usd: Some(total_cost),
             total_turns,
             avg_latency_ms: Some(9_420.0),

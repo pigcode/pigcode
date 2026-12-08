@@ -49,6 +49,9 @@ enum Command {
     /// Start the headless Pigcode host runtime in the foreground.
     Start(StartArgs),
 
+    /// Verify the installed Chromium renderer using an isolated local page.
+    BrowserCheck,
+
     /// Query the running host status over the local admin socket.
     Status,
 
@@ -314,6 +317,23 @@ async fn run_cli(cli: Cli) -> ExitCode {
 
     match cli.command {
         Command::Start(args) => cmd_start(profile_dir, args, cli.json).await,
+        Command::BrowserCheck => match browser_check().await {
+            Ok(path) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        json!({"renderer":"CEF","javascript":true,"javascriptDialog":true,"engine":path})
+                    );
+                } else {
+                    println!("CEF 页面交互已通过 {}", path.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                emit_error(cli.json, &err);
+                ExitCode::FAILURE
+            }
+        },
         Command::Status => cmd_status(profile_dir, cli.json).await,
         Command::Name { display_name } => cmd_name(profile_dir, display_name, cli.json).await,
         Command::Relay { action } => cmd_relay(profile_dir, action, cli.json).await,
@@ -322,6 +342,29 @@ async fn run_cli(cli: Cli) -> ExitCode {
         Command::Revoke { device_id, yes: _ } => cmd_revoke(profile_dir, device_id, cli.json).await,
         Command::Stop { reason } => cmd_stop(profile_dir, reason.into(), cli.json).await,
     }
+}
+
+async fn browser_check() -> Result<PathBuf, String> {
+    let engine =
+        pigcode_browser_engine::discover_cef_sidecar_executable().ok_or("未找到配套 CEF 引擎")?;
+    let scratch = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let mut config = HostConfig::local_default();
+    config.profile_dir = scratch.path().to_owned();
+    config.db_path = None;
+    let mut opts = HostStartOptions::new(config);
+    opts.lan_config_override = Some(None);
+    opts.mcp_scan_roots_override = Some(Default::default());
+    opts.skill_scan_roots_override = Some(Default::default());
+    let mut host = HostRuntime::start_with_options(opts)
+        .await
+        .map_err(|err| err.to_string())?;
+    let result = host
+        .computer_use()
+        .ok_or("浏览器服务不可用")?
+        .verify_cef_renderer()
+        .await;
+    host.shutdown().await;
+    result.map(|()| engine)
 }
 
 async fn cmd_start(profile_dir: PathBuf, args: StartArgs, json_out: bool) -> ExitCode {

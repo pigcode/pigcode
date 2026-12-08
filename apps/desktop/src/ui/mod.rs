@@ -5,12 +5,14 @@
 //! + floating overlays (`Menu`, `Tooltip`, `PopupList`, `⌘K` Command Palette, toast).
 
 pub mod command_palette;
+pub mod cua_pip_overlay;
 pub mod file_viewer;
 pub mod icons;
 pub mod model_picker;
 pub mod onboarding;
 pub mod settings;
 pub mod settings_agents;
+pub mod settings_computer_use;
 pub mod settings_mcp;
 pub mod settings_skills;
 pub mod shell;
@@ -28,7 +30,8 @@ use rune::{
 use rune_kit::{Preview, TooltipAppearance, TooltipStyle, scrim};
 
 use crate::state::{
-    DesktopState, PrimaryNav, SIDEBAR_DEFAULT_W, SettingsSection, SplitterId, WORKBENCH_DEFAULT_W,
+    DesktopState, FloatingChatMode, FullViewSurface, PrimaryNav, SIDEBAR_DEFAULT_W,
+    SettingsSection, SplitterId,
 };
 use crate::ui::shell::RING_MARGIN;
 use crate::ui::theme::PigcodeTheme;
@@ -78,17 +81,24 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 
     let sidebar_divider = build_vertical_divider(SplitterId::Sidebar, show_sidebar, state, &t);
 
-    let main_pane = match state.nav {
-        PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
-        PrimaryNav::Usage => usage::build_usage_main(state, &t, &mut layer),
-        PrimaryNav::Settings => settings::build_settings_main(state, &t, &mut layer),
-    };
-
     let show_workbench = state.nav == PrimaryNav::Home && state.workbench.open;
     let maximized = show_workbench && state.workbench.maximized;
     let show_wb_splitter = show_workbench && !maximized;
     let workbench_divider =
         build_vertical_divider(SplitterId::Workbench, show_wb_splitter, state, &t);
+
+    // Only build the split-view `main_pane` when NOT in Side Pane Full View; in Full View,
+    // `build_workbench` either hosts `build_home_main` under the pinned `[对话]` tab or mounts
+    // the Floating Conversation Host over the 100% preview surface (preserving unique element keys).
+    let main_pane = if maximized {
+        None
+    } else {
+        Some(match state.nav {
+            PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
+            PrimaryNav::Usage => usage::build_usage_main(state, &t, &mut layer),
+            PrimaryNav::Settings => settings::build_settings_main(state, &t, &mut layer),
+        })
+    };
 
     let mut workbench_shell = el()
         .key("workbench-shell")
@@ -113,8 +123,8 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .min_h(0.0)
         .child(sidebar_shell)
         .child(sidebar_divider);
-    if !maximized {
-        panes_row = panes_row.child(main_pane).child(workbench_divider);
+    if let Some(pane) = main_pane {
+        panes_row = panes_row.child(pane).child(workbench_divider);
     }
     panes_row = panes_row.child(workbench_shell);
 
@@ -185,6 +195,8 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         ))
         .child(wb_spacer);
 
+    let in_app_cua_pips = cua_pip_overlay::build_in_app_cua_floating_previews(state, &t);
+
     let mut content_container = el()
         .key("unified-content-container")
         .w_full()
@@ -201,9 +213,13 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                     s.clamp_panes_to_content_width();
                 }
             }
+            if rect[3] > 200.0 {
+                s.content_height = rect[3];
+            }
         })
         .child(panes_row)
-        .child(splitter_track);
+        .child(splitter_track)
+        .children(in_app_cua_pips);
     if !t.reduce_motion {
         content_container = content_container.motion(PANEL_SPRING);
     }
@@ -286,6 +302,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     command_palette::mount_command_palette(state, &t, &mut layer);
     onboarding::mount_onboarding_modal(state, &t, &mut layer);
     mount_image_lightbox(state, &t, &mut layer);
+    mount_automation_pip_capsule(state, &t, &mut layer);
 
     if let Some(msg) = &state.toast_message {
         let toast = el()
@@ -320,6 +337,178 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             tx.focus_when_shown("composer_input", false);
         }
     })
+}
+
+/// Mounts a minimal floating PiP status capsule ONLY while Computer Use or Browser Use automation
+/// is actively running / awaiting human takeover / tripped (zero clutter when idle).
+fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    use pigcode_browser_engine::TabControlState;
+
+    // Yield to the OS-level standalone native CUA Auto-PiP overlay when it is visible
+    // (unless tripped for urgent visibility).
+    let cu = &state.workbench.computer_use_pane;
+    let bp = &state.workbench.browser_pane;
+    let active_tid = match &state.home_view {
+        crate::state::HomeView::Thread(tid) => Some(tid.as_str()),
+        _ => None,
+    };
+    let has_cua_pip = active_tid.is_some_and(|tid| {
+        state.cua_pip.has_visible_window_for_thread(
+            tid,
+            Some(crate::state::AutomationPreviewKind::ComputerUse),
+        )
+    });
+    let has_browser_pip = active_tid.is_some_and(|tid| {
+        state
+            .cua_pip
+            .has_visible_window_for_thread(tid, Some(crate::state::AutomationPreviewKind::Browser))
+    });
+    let cu_tripped = cu.kill_switch.is_tripped();
+    // In-app CUA floating cards already show urgent red `已紧急停止` + `恢复`, so yield the
+    // legacy status capsule whenever an in-app CUA preview card is visible.
+    let cu_active = (cu.live_stream_enabled || cu_tripped || cu.human_taken_over) && !has_cua_pip;
+    let bu_active =
+        (bp.recording || !matches!(bp.control_state, TabControlState::Idle)) && !has_browser_pip;
+    if !cu_active && !bu_active {
+        return;
+    }
+    // Never duplicate status in a floating PiP capsule when the right Workbench already shows the
+    // matching Browser or Computer Use panel (except when tripped for urgent visibility).
+    if !cu_tripped
+        && state.workbench.open
+        && let Some(active) = state.workbench.active_tab()
+    {
+        let wb_covers =
+            (bu_active && !cu_active && active.kind == crate::state::WorkbenchTabKind::Browser)
+                || (cu_active
+                    && !bu_active
+                    && active.kind == crate::state::WorkbenchTabKind::ComputerUse);
+        if wb_covers {
+            return;
+        }
+    }
+
+    let cursor = t.interactive_cursor();
+    let (dot_color, status_label) = if cu_tripped {
+        (t.danger, "桌面接管已急停")
+    } else if matches!(
+        bp.control_state,
+        TabControlState::AwaitingHumanTakeover { .. }
+    ) {
+        (t.warning, "浏览器等待人工接管")
+    } else if matches!(bp.control_state, TabControlState::AgentControlled { .. }) {
+        (t.primary_bg, "Agent 正在操控内置浏览器")
+    } else if matches!(bp.control_state, TabControlState::HumanTakenOver { .. }) {
+        (t.success, "已由人工接管浏览器")
+    } else if bp.recording {
+        (t.danger, "浏览器录制中")
+    } else if cu.human_taken_over {
+        (t.warning, "桌面已暂停等待人工接管")
+    } else {
+        (t.success, "桌面实时观察中")
+    };
+
+    let pill_btn =
+        |key: &'static str, label: &'static str, fg: Color, on_click: fn(&mut DesktopState)| {
+            el().key(key)
+                .role("button")
+                .label(label)
+                .cursor(cursor)
+                .h(24.0)
+                .px(9.0)
+                .radius(12.0)
+                .center()
+                .fill(Color::TRANSPARENT)
+                .hover(t.hover)
+                .press(t.selected)
+                .transition(Transition::none())
+                .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .press_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .on_press(on_click)
+                .child(text(label).font(t.ty_small).color(fg))
+        };
+
+    let mut capsule = row()
+        .key("automation-pip-capsule")
+        .role("status")
+        .h(34.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(17.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .box_shadow(t.overlay_shadow_key)
+        .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
+        .child(text(status_label).font(t.ty_caption).color(t.text_primary));
+
+    if bu_active {
+        capsule = capsule.child(pill_btn(
+            "pip-view-browser",
+            "查看",
+            t.text_secondary,
+            |s| {
+                let active_tid = match &s.home_view {
+                    crate::state::HomeView::Thread(tid) => Some(tid.clone()),
+                    _ => None,
+                };
+                if let Some(tid) = active_tid
+                    && let Some(tab_id) = s.cua_pip.active_agent_browser_tab.get(&tid).cloned()
+                {
+                    let url_hint = s
+                        .cua_pip
+                        .window(&tid, &format!("browser:{tab_id}"))
+                        .and_then(|w| w.browser_url.clone())
+                        .filter(|u| u.starts_with("http"));
+                    s.open_workbench_browser_tab(&tab_id, Some(&tid), url_hint.as_deref());
+                } else {
+                    s.open_workbench_browser(None);
+                }
+            },
+        ));
+        match bp.control_state {
+            TabControlState::AgentControlled { .. } => {
+                capsule = capsule.child(pill_btn(
+                    "pip-browser-takeover",
+                    "人工接管",
+                    t.warning,
+                    |s| s.workbench.browser_pane.take_over(),
+                ));
+            }
+            TabControlState::AwaitingHumanTakeover { .. }
+            | TabControlState::HumanTakenOver { .. } => {
+                capsule = capsule.child(pill_btn(
+                    "pip-browser-return",
+                    "交还 Agent",
+                    t.primary_bg,
+                    |s| s.workbench.browser_pane.return_control(),
+                ));
+            }
+            TabControlState::Idle => {}
+        }
+    } else if cu_active {
+        capsule = capsule
+            .child(pill_btn("pip-view-cu", "查看", t.text_secondary, |s| {
+                s.open_workbench_computer_use();
+            }))
+            .child(pill_btn(
+                "pip-cu-kill",
+                if cu_tripped {
+                    "恢复操控"
+                } else {
+                    "紧急停止"
+                },
+                if cu_tripped { t.primary_bg } else { t.danger },
+                |s| s.workbench.computer_use_pane.trip_or_reset_kill_switch(),
+            ));
+    }
+
+    let wrapper = row()
+        .key("automation-pip-wrap")
+        .pin(Some(0.0), Some(shell::TOPBAR_H + 8.0), Some(0.0), None)
+        .justify_center()
+        .child(capsule);
+    layer.push(wrapper);
 }
 
 /// Mounts the full-window zoomable `rune_kit::Preview` image lightbox over a translucent scrim.
@@ -550,7 +739,10 @@ fn build_vertical_splitter_anchor(
                 SplitterId::Sidebar => s.set_sidebar_width(SIDEBAR_DEFAULT_W),
                 SplitterId::Workbench => {
                     s.workbench.maximized = false;
-                    s.set_workbench_width(WORKBENCH_DEFAULT_W);
+                    s.workbench.width_user_customized = false;
+                    let target = s.workbench_default_expanded_width();
+                    s.workbench.width = target;
+                    s.clamp_panes_to_content_width();
                 }
                 SplitterId::Terminal | SplitterId::FileExplorer => {}
             });
@@ -595,6 +787,37 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         }
         if state.workbench.diff_base_picker_open {
             state.workbench.diff_base_picker_open = false;
+            return true;
+        }
+        if state.workbench.browser_more_menu_open {
+            state.workbench.browser_more_menu_open = false;
+            return true;
+        }
+        if state.workbench.browser_pane.responsive_preset_menu_open
+            || state.workbench.browser_pane.responsive_zoom_menu_open
+        {
+            state.workbench.browser_pane.responsive_preset_menu_open = false;
+            state.workbench.browser_pane.responsive_zoom_menu_open = false;
+            return true;
+        }
+        if state.workbench.full_view_chat.menu_open {
+            state.workbench.full_view_chat.menu_open = false;
+            return true;
+        }
+        if state.workbench.open
+            && state.workbench.maximized
+            && state.workbench.full_view_chat.surface == FullViewSurface::SidePane
+            && state.workbench.full_view_chat.floating_mode == FloatingChatMode::Expanded
+        {
+            state.set_full_view_floating_mode(FloatingChatMode::Collapsed, None);
+            return true;
+        }
+        if state.workbench.cu_more_menu_open {
+            state.workbench.cu_more_menu_open = false;
+            return true;
+        }
+        if state.workbench.cu_window_picker_open {
+            state.workbench.cu_window_picker_open = false;
             return true;
         }
         if state.workbench.open && state.workbench.files.find_open {
@@ -673,6 +896,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.settings.default_host_menu_open
             || state.settings.mcp_project_menu_open
             || state.settings.skills_project_menu_open
+            || state.settings.browser_perm_kind_menu_open
             || state.usage.ring_menu_open
             || state.usage.open_dropdown.is_some()
             || state.general_defaults_menu.is_some()
@@ -690,6 +914,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.default_host_menu_open = false;
             state.settings.mcp_project_menu_open = false;
             state.settings.skills_project_menu_open = false;
+            state.settings.browser_perm_kind_menu_open = false;
             state.usage.ring_menu_open = false;
             state.usage.open_dropdown = None;
             state.general_defaults_menu = None;
@@ -784,6 +1009,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                     state.workbench.files.open_find(tx);
                     return true;
                 }
+            }
+            ('f', true) => {
+                state.toggle_workbench_maximize();
+                return true;
             }
             ('b', true) => {
                 state.toggle_sidebar();

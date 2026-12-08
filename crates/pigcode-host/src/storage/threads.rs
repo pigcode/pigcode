@@ -1093,7 +1093,8 @@ impl StorageHandle {
     ) -> Result<(ThreadSummary, u64), StorageError> {
         self.run(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let res = fork_thread_in_tx(&tx, &source_thread_id, through_seq, title_override, host_id)?;
+            let res =
+                fork_thread_in_tx(&tx, &source_thread_id, through_seq, title_override, host_id)?;
             tx.commit()?;
             Ok(res)
         })

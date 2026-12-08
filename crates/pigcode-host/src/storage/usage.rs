@@ -193,7 +193,12 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
     if m.contains("gpt-5") {
         return Some(400_000);
     }
-    if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("-o3") || m.contains("-o4") {
+    if m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.contains("-o3")
+        || m.contains("-o4")
+    {
         return Some(200_000);
     }
     if m.contains("gpt-4o") || m.contains("gpt-4-turbo") || m.contains("chatgpt-4o") {
@@ -222,7 +227,11 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
         if m.contains("glm-5.2") || m.contains("glm-5.3") || m.contains("glm-5.4") {
             return Some(1_000_000);
         }
-        if m.contains("glm-5") || m.contains("glm-4.5") || m.contains("glm-4.6") || m.contains("glm-4.7") {
+        if m.contains("glm-5")
+            || m.contains("glm-4.5")
+            || m.contains("glm-4.6")
+            || m.contains("glm-4.7")
+        {
             return Some(200_000);
         }
         return Some(128_000);
@@ -430,20 +439,67 @@ pub(crate) fn get_thread_context_usage_conn(
     };
 
     if use_run_usage && let Some(last) = run_rows.last() {
-        let last_input = last.last_input_tokens.unwrap_or(last.input_tokens);
-        let last_cache_creation = last
+        let mut last_input = last.last_input_tokens.unwrap_or(last.input_tokens);
+        let mut last_cache_creation = last
             .last_cache_creation_tokens
             .unwrap_or(last.cache_creation_tokens);
-        let last_cache_read = last
+        let mut last_cache_read = last
             .last_cache_read_tokens
             .unwrap_or_else(|| last.cached_input_tokens.saturating_sub(last_cache_creation));
-        let last_output = last.last_output_tokens.unwrap_or(last.output_tokens);
-        let last_reasoning = last.last_reasoning_tokens.unwrap_or(last.reasoning_tokens);
-        let context_used = last.context_used_tokens.unwrap_or_else(|| {
+        let mut last_output = last.last_output_tokens.unwrap_or(last.output_tokens);
+        let mut last_reasoning = last.last_reasoning_tokens.unwrap_or(last.reasoning_tokens);
+        let mut context_used = last.context_used_tokens.unwrap_or_else(|| {
             last_input
                 .saturating_add(last_cache_read)
                 .saturating_add(last_cache_creation)
         });
+
+        // Self-heal legacy Claude multi-call rows (or multi-call rows with unknown stream context)
+        // where `run_usage` previously fell back to storing the cumulative sum across all tool
+        // roundtrips instead of the final single-request window occupancy.
+        let looks_like_legacy_cumulative = last.last_cache_creation_tokens.is_none()
+            && last.last_input_tokens == Some(last.input_tokens)
+            && last.last_cache_read_tokens == Some(last.cached_input_tokens)
+            && context_used > 0;
+        let missing_single_call_context =
+            last.context_used_tokens.is_none() && last.last_input_tokens.is_none();
+        if (looks_like_legacy_cumulative || missing_single_call_context) && !session_ids.is_empty()
+        {
+            let ext_candidate = ext_rows.last().and_then(|ext| {
+                let ext_ctx = ext
+                    .input_tokens
+                    .saturating_add(ext.cached_input_tokens)
+                    .saturating_add(ext.cache_creation_tokens);
+                (ext_ctx > 0 && (missing_single_call_context || ext_ctx < context_used)).then_some(
+                    (
+                        ext_ctx,
+                        ext.input_tokens,
+                        ext.cached_input_tokens,
+                        ext.cache_creation_tokens,
+                        ext.output_tokens,
+                        ext.reasoning_tokens,
+                    ),
+                )
+            });
+            if let Some((ctx, inp, cr, cc, out, reas)) = ext_candidate {
+                context_used = ctx;
+                last_input = inp;
+                last_cache_read = cr;
+                last_cache_creation = cc;
+                last_output = out;
+                last_reasoning = reas;
+            } else if let Some(recovered) = session_ids.iter().rev().find_map(|sid| {
+                crate::agents::claude::normalize::read_last_claude_session_context_usage(sid)
+            }) && let Some(rec_ctx) = recovered.context_used_tokens.filter(|&v| v > 0)
+                && (missing_single_call_context || rec_ctx < context_used)
+            {
+                context_used = rec_ctx;
+                last_input = recovered.last_input_tokens.unwrap_or(0);
+                last_cache_read = recovered.last_cache_read_tokens.unwrap_or(0);
+                last_cache_creation = recovered.last_cache_creation_tokens.unwrap_or(0);
+                last_output = recovered.last_output_tokens.unwrap_or(last_output);
+            }
+        }
 
         let mut total_input = 0_u64;
         let mut total_output = 0_u64;
@@ -1107,7 +1163,11 @@ fn build_time_buckets(
             let end_aligned = ((now_ms / hour_ms) + 1) * hour_ms;
             let start_aligned = end_aligned - 24 * hour_ms;
             let specs = build_hourly_buckets(start_aligned, end_aligned, false);
-            (Some(now_ms.saturating_sub(ROLLING_DAY_MS)), Some(now_ms + 1), specs)
+            (
+                Some(now_ms.saturating_sub(ROLLING_DAY_MS)),
+                Some(now_ms + 1),
+                specs,
+            )
         }
         UsageRange::Last7Days => build_recent_days_window(now_ms, 7),
         UsageRange::Last14Days => build_recent_days_window(now_ms, 14),
@@ -1125,8 +1185,13 @@ fn build_time_buckets(
                 let hour_ms = 60 * 60 * 1000_i64;
                 let aligned_start = (start_ms / hour_ms) * hour_ms;
                 let aligned_end = ((end_ms + hour_ms - 1) / hour_ms) * hour_ms;
-                let multi_day = local_day_start_ms(start_ms, 0) != local_day_start_ms(end_ms.saturating_sub(1), 0);
-                build_hourly_buckets(aligned_start, aligned_end.max(aligned_start + hour_ms), multi_day)
+                let multi_day = local_day_start_ms(start_ms, 0)
+                    != local_day_start_ms(end_ms.saturating_sub(1), 0);
+                build_hourly_buckets(
+                    aligned_start,
+                    aligned_end.max(aligned_start + hour_ms),
+                    multi_day,
+                )
             } else {
                 build_day_span_buckets(start_ms, end_ms)
             };
@@ -1199,13 +1264,8 @@ pub(crate) fn query_usage_summary_conn(
         .map(|m| (m.instance_id.as_str(), m))
         .collect();
 
-    let (range_start_ms, range_end_ms, _) = build_time_buckets(
-        params.range,
-        params.start_ms,
-        params.end_ms,
-        now_ms,
-        None,
-    );
+    let (range_start_ms, range_end_ms, _) =
+        build_time_buckets(params.range, params.start_ms, params.end_ms, now_ms, None);
     let min_ts = range_start_ms.unwrap_or(0);
     let max_ts = range_end_ms.unwrap_or(i64::MAX);
 
@@ -1243,8 +1303,18 @@ pub(crate) fn query_usage_summary_conn(
             ))
         })?;
         for row in rows {
-            let (run_id, thread_id, instance_id, agent_id, model_id, input, output, cached, cost, ts) =
-                row?;
+            let (
+                run_id,
+                thread_id,
+                instance_id,
+                agent_id,
+                model_id,
+                input,
+                output,
+                cached,
+                cost,
+                ts,
+            ) = row?;
             let provider_kind = meta_by_id
                 .get(instance_id.as_str())
                 .map(|m| m.provider_kind.clone())
@@ -1286,7 +1356,11 @@ pub(crate) fn query_usage_summary_conn(
         run_dedup
             .entry((r.instance_id.clone(), r.total_tokens()))
             .or_default()
-            .push((normalize_model_for_dedup(&r.model_id), r.created_at_ms, false));
+            .push((
+                normalize_model_for_dedup(&r.model_id),
+                r.created_at_ms,
+                false,
+            ));
     }
 
     // 2. Load cached `external_usage_records` in window and deduplicate against `run_usage`.
@@ -1591,10 +1665,12 @@ pub(crate) fn query_usage_summary_conn(
         0.0
     };
     kpis.estimated_cost_usd = kpi_has_cost.then(|| round_usd(kpi_cost));
-    kpis.avg_latency_ms = (kpi_lat_count > 0).then(|| round_1dp(kpi_lat_sum / kpi_lat_count as f64));
+    kpis.avg_latency_ms =
+        (kpi_lat_count > 0).then(|| round_1dp(kpi_lat_sum / kpi_lat_count as f64));
     kpis.avg_first_token_ms =
         (kpi_ttft_count > 0).then(|| round_1dp(kpi_ttft_sum / kpi_ttft_count as f64));
-    kpis.avg_output_tps = (kpi_tps_count > 0).then(|| round_1dp(kpi_tps_sum / kpi_tps_count as f64));
+    kpis.avg_output_tps =
+        (kpi_tps_count > 0).then(|| round_1dp(kpi_tps_sum / kpi_tps_count as f64));
 
     let buckets: Vec<UsageTimeBucket> = bucket_specs
         .into_iter()
@@ -1603,12 +1679,14 @@ pub(crate) fn query_usage_summary_conn(
             let mut by_instance: Vec<UsageBucketSlice> = acc
                 .slices
                 .into_iter()
-                .map(|(instance_id, (provider_kind, total_tokens, cost_usd))| UsageBucketSlice {
-                    instance_id,
-                    provider_kind,
-                    total_tokens,
-                    cost_usd: round_usd(cost_usd),
-                })
+                .map(
+                    |(instance_id, (provider_kind, total_tokens, cost_usd))| UsageBucketSlice {
+                        instance_id,
+                        provider_kind,
+                        total_tokens,
+                        cost_usd: round_usd(cost_usd),
+                    },
+                )
                 .collect();
             by_instance.sort_by(|a, b| {
                 b.total_tokens
@@ -1825,7 +1903,10 @@ mod thread_context_usage_tests {
 
     #[test]
     fn infers_known_model_context_windows_and_returns_none_for_unknown() {
-        assert_eq!(infer_model_context_window("claude-sonnet-4-6"), Some(200_000));
+        assert_eq!(
+            infer_model_context_window("claude-sonnet-4-6"),
+            Some(200_000)
+        );
         assert_eq!(
             infer_model_context_window("claude-opus-4-6[1m]"),
             Some(1_000_000)
@@ -1939,5 +2020,80 @@ mod thread_context_usage_tests {
         assert_eq!(latest.last_cache_creation_tokens, 1000);
         assert_eq!(latest.last_output_tokens, 420);
         assert_eq!(latest.turn_count, 1);
+    }
+
+    #[test]
+    fn heals_legacy_cumulative_run_usage_using_per_call_external_records() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at)
+             VALUES ('p_heal', 'Heal', '/tmp/heal', '2026-12-06T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, project_id, title, default_agent_id, last_model_id, permission_mode, created_at, updated_at)
+             VALUES ('th_heal', 'p_heal', 'Legacy', 'claude', 'opencode-go/deepseek-v4.1-flash', 'full-access', '2026-12-06T00:00:00Z', '2026-12-06T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_sessions (id, thread_id, agent_id, native_session_id, cwd, status, created_at)
+             VALUES ('as_heal', 'th_heal', 'claude', 'ses_legacy_22calls', '/tmp/heal', 'active', '2026-12-06T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        // Per-call external records from the 22-step turn (last call = 60,397 tokens).
+        conn.execute(
+            "INSERT INTO external_usage_records (
+                record_key, instance_id, provider_kind, model_id,
+                input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens, reasoning_tokens,
+                cost_usd, session_id, created_at_ms
+             ) VALUES
+             ('c1', 'claude', 'claude', 'deepseek-v4.1-flash', 20000, 300, 10000, 0, 0, 0.05, 'ses_legacy_22calls', 40000),
+             ('c22', 'claude', 'claude', 'deepseek-v4.1-flash', 749, 676, 59648, 0, 0, 0.04, 'ses_legacy_22calls', 49000)",
+            [],
+        )
+        .unwrap();
+        // Legacy corrupted run_usage row (last_cache_creation_tokens = NULL, last_input == input,
+        // last_cache_read == cached_input, context_used == 1,007,128).
+        record_run_usage_conn(
+            &conn,
+            &NewRunUsage {
+                run_id: RunId("run_legacy".to_owned()),
+                thread_id: ThreadId("th_heal".to_owned()),
+                instance_id: "claude".to_owned(),
+                agent_id: "claude".to_owned(),
+                model_id: Some("deepseek-v4.1-flash".to_owned()),
+                input_tokens: 80_152,
+                output_tokens: 6_017,
+                cached_input_tokens: 926_976,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 0,
+                context_used_tokens: Some(1_007_128),
+                context_window: Some(1_000_000),
+                last_input_tokens: Some(80_152),
+                last_cache_read_tokens: Some(926_976),
+                last_cache_creation_tokens: None,
+                last_output_tokens: Some(6_017),
+                last_reasoning_tokens: None,
+                cost_usd: Some(1.01),
+                created_at_ms: 50_000,
+            },
+        )
+        .unwrap();
+
+        let healed = get_thread_context_usage_conn(&conn, &ThreadId("th_heal".to_owned()))
+            .unwrap()
+            .expect("healed context usage");
+        // Current window occupancy healed to last single request (60,397 / 1M = 6.0%)!
+        assert_eq!(healed.context_used_tokens, 60_397);
+        assert_eq!(healed.last_input_tokens, 749);
+        assert_eq!(healed.last_cache_read_tokens, 59_648);
+        assert_eq!(healed.last_output_tokens, 676);
+        // Cumulative session billing stays exact (1,007,128 input + 6,017 output, $1.01)!
+        assert_eq!(healed.total_input_tokens, 1_007_128);
+        assert_eq!(healed.total_output_tokens, 6_017);
+        assert_eq!(healed.total_cost_usd, Some(1.01));
     }
 }

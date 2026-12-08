@@ -1,0 +1,56 @@
+# cargo-deny policy for pigcode-cef-engine (isolated workspace under apps/cef-sidecar)
+# Run locally with: `cargo deny --manifest-path apps/cef-sidecar/Cargo.toml check`
+
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+ignore = [
+    # Direct dep via pigcode-browser-engine, tracked with root workspace M3 jiff/time migration.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; no security vulnerability, migration to jiff/time tracked for M3" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    # Permissive BSD-style license used by build-only `libbz2-rs-sys` (unpacks official CEF .tar.bz2).
+    "bzip2-1.0.6",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -52,9 +52,7 @@ pub struct ResolvedCodexBinary {
 /// 1. Explicit `launch_config.binary_path` (no silent fallback if explicitly invalid)
 /// 2. `PIGCODE_CODEX_PATH` environment variable
 /// 3. `codex` searched across `effective_path` / `PATH`
-pub fn resolve_codex_binary(
-    config: &AgentLaunchConfig,
-) -> Result<ResolvedCodexBinary, AgentError> {
+pub fn resolve_codex_binary(config: &AgentLaunchConfig) -> Result<ResolvedCodexBinary, AgentError> {
     if let Some(explicit) = config
         .binary_path
         .as_deref()
@@ -183,9 +181,8 @@ pub async fn probe_codex_app_server(
 
         let notif_line =
             serde_json::to_string(&build_initialized_notification()).unwrap_or_default();
-        let acct_line =
-            serde_json::to_string(&build_rpc_request(2, "account/read", json!({})))
-                .unwrap_or_default();
+        let acct_line = serde_json::to_string(&build_rpc_request(2, "account/read", json!({})))
+            .unwrap_or_default();
         let models_line = serde_json::to_string(&build_rpc_request(
             3,
             "model/list",
@@ -213,12 +210,13 @@ pub async fn probe_codex_app_server(
 
         while !(got_account && got_models) && lines_read < 256 {
             let mut buf = Vec::new();
-            let n = reader
-                .read_until(b'\n', &mut buf)
-                .await
-                .map_err(|err| AgentError::Process {
-                    message: format!("读取 codex app-server stdout 失败: {err}"),
-                })?;
+            let n =
+                reader
+                    .read_until(b'\n', &mut buf)
+                    .await
+                    .map_err(|err| AgentError::Process {
+                        message: format!("读取 codex app-server stdout 失败: {err}"),
+                    })?;
             if n == 0 {
                 break;
             }
@@ -236,10 +234,8 @@ pub async fn probe_codex_app_server(
                         snapshot.auth = parse_account_read_response(&result);
                         got_account = true;
                     } else if id.as_u64() == Some(3) {
-                        snapshot.models = parse_model_list_response_with_home(
-                            &result,
-                            codex_home_dir.as_deref(),
-                        );
+                        snapshot.models =
+                            parse_model_list_response_with_home(&result, codex_home_dir.as_deref());
                         got_models = true;
                     }
                 }
@@ -488,9 +484,8 @@ fn parse_model_list_response_with_home(
             .filter(|def| efforts.is_empty() || efforts.iter().any(|e| e.value == *def))
             .or_else(|| efforts.first().map(|e| e.value.clone()));
 
-        let context_window =
-            resolve_catalog_model_context_window(id, Some("codex"), codex_home)
-                .and_then(|v| u32::try_from(v).ok());
+        let context_window = resolve_catalog_model_context_window(id, Some("codex"), codex_home)
+            .and_then(|v| u32::try_from(v).ok());
 
         parsed.push((
             is_default,
@@ -559,11 +554,7 @@ pub fn fallback_codex_models() -> Vec<AgentModelOption> {
 
 /// Builds a process-tree-isolated [`Command`] targeting the `codex` binary with child-only env.
 #[must_use]
-pub fn build_codex_command(
-    binary: &Path,
-    args: &[String],
-    config: &AgentLaunchConfig,
-) -> Command {
+pub fn build_codex_command(binary: &Path, args: &[String], config: &AgentLaunchConfig) -> Command {
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let resolved = resolve_windows_shim_command(binary, &os_args);
     let mut cmd = Command::new(&resolved.program);

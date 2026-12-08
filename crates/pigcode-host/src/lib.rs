@@ -3,6 +3,7 @@
 pub mod admin_socket;
 pub mod agents;
 pub mod capabilities;
+pub mod computer_use;
 pub mod config;
 pub mod crypto;
 pub mod git;
@@ -48,6 +49,7 @@ use crate::capabilities::{
     AgentVersionManager, CapabilitySecretStore, InstanceAuthManager, InstanceScanRoots, McpManager,
     McpScanRoots, SkillScanRoots, SkillsManager, cleanup_stale_runtime_files,
 };
+use crate::computer_use::{ComputerUseMountOverrides, ComputerUseSubsystem};
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
 use crate::git::{CheckpointEngine, GitCli};
@@ -160,6 +162,13 @@ pub struct HostStartOptions {
     pub agent_version_endpoints_override: Option<AgentVersionEndpoints>,
     /// Optional explicit configuration override for Agent usage & rate-limit probes (for tests).
     pub agent_usage_config_override: Option<AgentUsageConfig>,
+    /// Optional explicit Computer Use OS backend override (for deterministic integration tests).
+    pub computer_use_backend_override: Option<Arc<dyn pigcode_computer_use::PlatformBackend>>,
+    /// Optional shared [`pigcode_computer_use::KillSwitch`] (lets embedded Desktop share live abort state).
+    pub computer_use_kill_switch_override: Option<pigcode_computer_use::KillSwitch>,
+    /// Optional shared [`pigcode_computer_use_native::ExcludedWindowRegistry`] (prevents self-capture).
+    pub computer_use_excluded_windows_override:
+        Option<pigcode_computer_use_native::ExcludedWindowRegistry>,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -198,6 +207,9 @@ impl HostStartOptions {
             instance_scan_roots_override: None,
             agent_version_endpoints_override: None,
             agent_usage_config_override: None,
+            computer_use_backend_override: None,
+            computer_use_kill_switch_override: None,
+            computer_use_excluded_windows_override: None,
         }
     }
 }
@@ -294,6 +306,7 @@ struct RunningHost {
     mcp_manager: McpManager,
     skills_manager: SkillsManager,
     acp_registry: AcpRegistryManager,
+    computer_use: ComputerUseSubsystem,
     mcp_bridge: McpBridge,
     storage: StorageHandle,
     git_cli: GitCli,
@@ -516,7 +529,11 @@ impl HostRuntime {
             Some(roots) => {
                 SkillsManager::with_scan_roots(&config.profile_dir, settings_store.clone(), roots)
             }
-            None => SkillsManager::new(&config.profile_dir, settings_store.clone()),
+            None => {
+                let mgr = SkillsManager::new(&config.profile_dir, settings_store.clone());
+                mgr.seed_builtin_official_skills();
+                mgr
+            }
         };
 
         let mut acp_registry =
@@ -558,6 +575,7 @@ impl HostRuntime {
             Some(mcp_bridge.endpoint()),
             Some(process_tree.clone()),
         );
+        scheduler.set_mcp_bridge(mcp_bridge.handle());
         scheduler.set_mcp_manager(Some(mcp_manager.clone()));
         scheduler.set_skills_manager(Some(skills_manager.clone()));
         let agent_usage = match options.agent_usage_config_override {
@@ -569,6 +587,29 @@ impl HostRuntime {
             None => AgentUsageManager::new(Some(config.effective_path()), process_tree),
         };
         scheduler.set_agent_usage(Some(agent_usage));
+
+        let computer_use = match ComputerUseSubsystem::mount(
+            &config.profile_dir,
+            &mcp_bridge.handle(),
+            &mcp_manager,
+            scheduler.approvals().clone(),
+            storage.clone(),
+            ComputerUseMountOverrides {
+                backend: options.computer_use_backend_override,
+                kill_switch: options.computer_use_kill_switch_override,
+                excluded_windows: options.computer_use_excluded_windows_override,
+            },
+        ) {
+            Ok(cu) => cu,
+            Err(err) => {
+                scheduler.shutdown().await;
+                mcp_bridge.shutdown().await;
+                if let Err(shut_err) = storage.shutdown().await {
+                    debug!(error = %shut_err, "storage shutdown failed after ComputerUse mount error");
+                }
+                return Err(HostRuntimeError::McpBridge(err));
+            }
+        };
 
         // Step 10: Start TransportService (Relay v1 + LAN WS) and attach RoleRpcDispatcher.
         let role_dispatcher = Arc::new(RoleRpcDispatcher::new_deferred());
@@ -744,6 +785,7 @@ impl HostRuntime {
                 mcp_manager,
                 skills_manager,
                 acp_registry,
+                computer_use,
                 mcp_bridge,
                 storage,
                 git_cli,
@@ -899,6 +941,12 @@ impl HostRuntime {
         self.running.as_ref().map(|r| &r.desktop_activity)
     }
 
+    /// Returns the live Host [`ComputerUseSubsystem`] (`builtin:computer-use` & `builtin:browser-use`).
+    #[must_use]
+    pub fn computer_use(&self) -> Option<&ComputerUseSubsystem> {
+        self.running.as_ref().map(|r| &r.computer_use)
+    }
+
     /// Returns the live Host [`McpManager`] when running.
     #[must_use]
     pub fn mcp_manager(&self) -> Option<&McpManager> {
@@ -1008,7 +1056,8 @@ impl HostRuntime {
         running.scheduler.shutdown().await;
         running.acp_adapter.dispose_all().await;
 
-        // Step 3: Stop shared local MCP bridge and local admin socket server.
+        // Step 3: Stop browser sidecar, shared local MCP bridge, and local admin socket server.
+        running.computer_use.shutdown().await;
         running.mcp_bridge.shutdown().await;
         running.admin_server.shutdown().await;
 

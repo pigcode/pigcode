@@ -130,7 +130,7 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
         id: "cmd:plan",
         label: "/plan",
         insert_text: "/plan ",
-        description: "切换计划模式，或在后方输入任务以计划模式执行",
+        description: "切换计划模式，或在后方输入内容以计划模式执行",
         badge: Some("命令"),
         kind: TriggerKind::Command,
     },
@@ -171,6 +171,30 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
         label: "/terminal",
         insert_text: "/terminal",
         description: "打开新的嵌入式 PTY 终端标签页",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
+        id: "cmd:computer",
+        label: "/computer",
+        insert_text: "/computer ",
+        description: "打开「桌面接管」页签，或在后方输入指令调用 Computer Use 控制桌面应用",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
+        id: "cmd:browser",
+        label: "/browser",
+        insert_text: "/browser ",
+        description: "打开「内置浏览器」页签，或在后方输入网址/指令调用 CEF Browser Use",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
+        id: "cmd:chrome",
+        label: "/chrome",
+        insert_text: "/chrome ",
+        description: "查看本机 Chrome 144+ 远程调试状态，或附着控制已打开的本机 Chrome 标签页",
         badge: Some("命令"),
         kind: TriggerKind::Command,
     },
@@ -1515,9 +1539,7 @@ fn score_mcp_candidates(
 
     let active_mcps: Vec<&McpServerEntry> = mcps
         .iter()
-        .filter(|m| {
-            m.enabled && m.shadowed_by.is_none() && !matches!(m.source, McpServerSource::Builtin {})
-        })
+        .filter(|m| m.enabled && m.shadowed_by.is_none() && m.id != "builtin:pigcode")
         .collect();
     let deduped = deduplicate_mcp_entries(active_mcps);
 

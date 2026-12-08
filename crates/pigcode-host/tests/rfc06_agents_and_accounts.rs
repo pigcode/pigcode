@@ -235,7 +235,13 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
     assert!(!claude.customized);
     assert!(claude.can_sign_in);
     assert!(!claude.can_sign_out);
-    for slot_id in ["codex", "opencode-acp", "antigravity-acp", "kiro-acp", "goose-acp"] {
+    for slot_id in [
+        "codex",
+        "opencode-acp",
+        "antigravity-acp",
+        "kiro-acp",
+        "goose-acp",
+    ] {
         let slot = initial
             .instances
             .iter()
@@ -439,7 +445,10 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
     )
     .await;
     assert_eq!(readded.instance.id, "opencode-acp");
-    assert_eq!(readded.instance.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+    assert_eq!(
+        readded.instance.origin,
+        Some(AgentInstanceOrigin::BuiltinDefault)
+    );
     assert!(readded.instance.customized);
     assert_eq!(readded.instance.accent_color.as_deref(), Some("#2563EB"));
     assert_eq!(

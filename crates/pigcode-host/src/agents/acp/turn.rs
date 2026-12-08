@@ -399,7 +399,9 @@ fn parse_acp_compaction_status(kind: &str, update: &Value) -> Option<AcpCompacti
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && !(err_type == "compaction.failed" && s.contains('\n')))
+                    .filter(|s| {
+                        !s.is_empty() && !(err_type == "compaction.failed" && s.contains('\n'))
+                    })
                     .map(ToOwned::to_owned);
                 Some(AcpCompactionStatus::Failed(err_msg))
             }
@@ -745,7 +747,7 @@ impl TurnNormalizer {
                 tool_id: tool_id.clone(),
                 tool_name: entry.tool_name.clone(),
                 summary: entry.summary.clone(),
-                input,
+                input: input.as_ref().map(strip_large_base64_fields),
                 parent_tool_use_id: entry.parent_tool_use_id.clone(),
             });
         }
@@ -828,7 +830,7 @@ impl TurnNormalizer {
                 tool_id: tool_id.clone(),
                 tool_name: entry.tool_name.clone(),
                 summary: entry.summary.clone(),
-                input,
+                input: input.as_ref().map(strip_large_base64_fields),
                 parent_tool_use_id: entry.parent_tool_use_id.clone(),
             });
         }
@@ -1863,7 +1865,7 @@ fn extract_tool_output(update: &Value) -> Option<String> {
             if !s.is_empty() {
                 parts.push(s.to_owned());
             }
-        } else if let Ok(serialized) = serde_json::to_string(raw_output)
+        } else if let Ok(serialized) = serde_json::to_string(&strip_large_base64_fields(raw_output))
             && !serialized.is_empty()
         {
             parts.push(serialized);
@@ -1877,17 +1879,56 @@ fn extract_tool_output(update: &Value) -> Option<String> {
     }
 }
 
+fn strip_large_base64_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if let Value::String(s) = v
+                    && s.len() > 2048
+                    && (k.eq_ignore_ascii_case("data")
+                        || k.eq_ignore_ascii_case("blob")
+                        || k.eq_ignore_ascii_case("base64")
+                        || k.eq_ignore_ascii_case("image_url")
+                        || k.eq_ignore_ascii_case("imageUrl")
+                        || k.eq_ignore_ascii_case("image_base64")
+                        || k.eq_ignore_ascii_case("imageBase64")
+                        || k.eq_ignore_ascii_case("data_url")
+                        || k.eq_ignore_ascii_case("dataUrl"))
+                {
+                    let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
+                    out.insert(
+                        k.clone(),
+                        Value::String(format!("[binary payload omitted, ~{approx_kib} KiB]")),
+                    );
+                } else {
+                    out.insert(k.clone(), strip_large_base64_fields(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_large_base64_fields).collect()),
+        other => other.clone(),
+    }
+}
+
 fn extract_tool_content_item(item: &Value) -> Option<String> {
     if let Some(s) = item.as_str() {
         return Some(s.to_owned());
     }
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
     match item_type {
-        "content" => item
-            .get("content")
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        "content" => item.get("content").and_then(|c| {
+            if c.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+            {
+                Some(format_acp_image_placeholder(c))
+            } else {
+                c.get("text").and_then(Value::as_str).map(ToOwned::to_owned)
+            }
+        }),
+        "image" => Some(format_acp_image_placeholder(item)),
         "text" => item
             .get("text")
             .and_then(Value::as_str)
@@ -1911,6 +1952,17 @@ fn extract_tool_content_item(item: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
     }
+}
+
+fn format_acp_image_placeholder(item: &Value) -> String {
+    let mime = item
+        .get("mimeType")
+        .or_else(|| item.get("mime_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("image/png");
+    let b64_len = item.get("data").and_then(Value::as_str).map_or(0, str::len);
+    let approx_kib = ((b64_len * 3) / 4).div_ceil(1024);
+    format!("[image: {mime}, ~{approx_kib} KiB]")
 }
 
 fn append_tool_output(buf: &mut String, text: &str) {
@@ -2040,7 +2092,12 @@ mod context_usage_tests {
                 "opencode/compaction": { "status": "started" }
             }
         }));
-        assert!(started.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+        assert!(
+            started
+                .events
+                .iter()
+                .all(|e| matches!(e, AgentEvent::Activity))
+        );
 
         // Assistant text chunks during compact mode must be absorbed (no visible bubble)
         // while preserving any `Tokens: X -> Y` token telemetry in the hidden reply buffer.
@@ -2048,7 +2105,12 @@ mod context_usage_tests {
             "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": "Compacted conversation. Tokens: 64,000 -> 11,000" }
         }));
-        assert!(absorbed.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+        assert!(
+            absorbed
+                .events
+                .iter()
+                .all(|e| matches!(e, AgentEvent::Activity))
+        );
 
         let done = norm.handle_session_update(&json!({
             "sessionUpdate": "session_info_update",
@@ -2056,7 +2118,11 @@ mod context_usage_tests {
                 "opencode/compaction": { "status": "completed" }
             }
         }));
-        assert!(done.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+        assert!(
+            done.events
+                .iter()
+                .all(|e| matches!(e, AgentEvent::Activity))
+        );
         assert_eq!(
             norm.finish_compaction(Some("end_turn")),
             AcpCompactionOutcome::Compacted {

@@ -852,18 +852,33 @@ model_context_window = 128000
             Some(1_048_576)
         );
         assert_eq!(
-            catalog.resolve(&["opencode-go/deepseek-v4.1-flash"], Some("opencode"), true, None),
+            catalog.resolve(
+                &["opencode-go/deepseek-v4.1-flash"],
+                Some("opencode"),
+                true,
+                None
+            ),
             Some(1_000_000)
         );
 
         // 3. Codex `config.toml` global override applies to Codex threads (`include=true`) ONLY,
         //    never to per-model catalog rows (`include=false`) or non-Codex agents.
         assert_eq!(
-            catalog.resolve(&["opencode-go/iceman-contributor-free"], Some("codex"), true, None),
+            catalog.resolve(
+                &["opencode-go/iceman-contributor-free"],
+                Some("codex"),
+                true,
+                None
+            ),
             Some(950_000)
         );
         assert_eq!(
-            catalog.resolve(&["opencode-go/iceman-contributor-free"], Some("codex"), false, None),
+            catalog.resolve(
+                &["opencode-go/iceman-contributor-free"],
+                Some("codex"),
+                false,
+                None
+            ),
             Some(262_144)
         );
         assert_eq!(

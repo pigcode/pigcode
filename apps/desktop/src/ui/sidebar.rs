@@ -10,9 +10,9 @@
 //!   mark read/unread, archive/unarchive), zero secondary hover darkening on active rows.
 //! - NO bottom host bar (host management & adding hosts live exclusively in Settings).
 
+use pigcode_protocol::{AgentModelSelection, HostId};
 use pigcode_protocol::{ProjectId, ThreadStatus, WorktreeStatus};
 use rune::{Anim, Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
-use pigcode_protocol::{AgentModelSelection, HostId};
 use rune_kit::{Menu, MenuEntry, MenuItem, Placement, TextInput, popover, scrim};
 
 use crate::state::{
@@ -1643,7 +1643,9 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(sec_row(SettingsSection::Agents, &icons::BOT))
         .child(sec_row(SettingsSection::Mcp, &icons::PLUG))
         .child(sec_row(SettingsSection::Skills, &icons::SPARK))
-        .child(sec_row(SettingsSection::Daemon, &icons::GLOBE))
+        .child(sec_row(SettingsSection::BrowserUse, &icons::GLOBE))
+        .child(sec_row(SettingsSection::ComputerUse, &icons::LAPTOP))
+        .child(sec_row(SettingsSection::Daemon, &icons::SHIELD))
 }
 
 fn flat_nav_row(

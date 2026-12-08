@@ -162,10 +162,8 @@ pub async fn sync_external_usage_sources(
     }
 
     let mut watermarks = storage.load_usage_sync_states().await.unwrap_or_default();
-    let needs_reset = watermarks
-        .get(USAGE_SYNC_VERSION_KEY)
-        .map(|(_, v)| *v)
-        != Some(USAGE_SYNC_SCHEMA_VERSION);
+    let needs_reset =
+        watermarks.get(USAGE_SYNC_VERSION_KEY).map(|(_, v)| *v) != Some(USAGE_SYNC_SCHEMA_VERSION);
     if needs_reset {
         watermarks.clear();
     }
@@ -174,17 +172,18 @@ pub async fn sync_external_usage_sources(
     let roots_owned = roots.clone();
     let now_ms = Utc::now().timestamp_millis();
 
-    let (records, mut next_watermarks, has_more_backfill) = tokio::task::spawn_blocking(move || {
-        scan_all_targets_blocking(
-            &targets_owned,
-            &roots_owned,
-            &watermarks,
-            now_ms,
-            CODEX_SYNC_BACKFILL_ZST_BUDGET_BYTES,
-        )
-    })
-    .await
-    .unwrap_or_default();
+    let (records, mut next_watermarks, has_more_backfill) =
+        tokio::task::spawn_blocking(move || {
+            scan_all_targets_blocking(
+                &targets_owned,
+                &roots_owned,
+                &watermarks,
+                now_ms,
+                CODEX_SYNC_BACKFILL_ZST_BUDGET_BYTES,
+            )
+        })
+        .await
+        .unwrap_or_default();
 
     if needs_reset {
         next_watermarks.push(UsageSyncWatermark {
@@ -354,11 +353,9 @@ fn scan_all_targets_blocking(
 
     for target in ordered {
         if target.provider == InstanceProviderKind::Antigravity {
-            for conv_dir in resolve_antigravity_conversation_dirs(
-                target,
-                roots,
-                has_unisolated_antigravity,
-            ) {
+            for conv_dir in
+                resolve_antigravity_conversation_dirs(target, roots, has_unisolated_antigravity)
+            {
                 let canonical = canonical_or_self(&conv_dir);
                 if !claimed_dirs.insert((InstanceProviderKind::Antigravity, canonical)) {
                     continue;
@@ -532,45 +529,43 @@ pub fn scan_claude_dir_incremental(
 
     let worker_count = pending.len().clamp(1, SCAN_WORKER_THREADS);
     let cursor = AtomicUsize::new(0);
-    let results: Vec<(Vec<ExternalUsageRecord>, Vec<UsageSyncWatermark>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            handles.push(s.spawn(|| {
-                let usage_finder = memchr::memmem::Finder::new(b"\"usage\"");
-                let user_finder = memchr::memmem::Finder::new(b"\"type\":\"user\"");
-                let user_finder_sp = memchr::memmem::Finder::new(b"\"type\": \"user\"");
-                let ts_finder = memchr::memmem::Finder::new(b"\"timestamp\"");
-                let mut line_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-                let mut local_records = Vec::new();
-                let mut local_watermarks = Vec::new();
-                loop {
-                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some((mtime_ns, path, sync_key)) = pending.get(idx) else {
-                        break;
-                    };
-                    scan_single_claude_file(
-                        instance_id,
-                        path,
-                        *mtime_ns,
-                        sync_key,
-                        now_ms,
-                        &usage_finder,
-                        &user_finder,
-                        &user_finder_sp,
-                        &ts_finder,
-                        &mut line_buf,
-                        &mut local_records,
-                        &mut local_watermarks,
-                    );
-                }
-                (local_records, local_watermarks)
-            }));
-        }
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
-    });
+    let results: Vec<(Vec<ExternalUsageRecord>, Vec<UsageSyncWatermark>)> =
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(s.spawn(|| {
+                    let usage_finder = memchr::memmem::Finder::new(b"\"usage\"");
+                    let user_finder = memchr::memmem::Finder::new(b"\"type\":\"user\"");
+                    let user_finder_sp = memchr::memmem::Finder::new(b"\"type\": \"user\"");
+                    let ts_finder = memchr::memmem::Finder::new(b"\"timestamp\"");
+                    let mut line_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+                    let mut local_records = Vec::new();
+                    let mut local_watermarks = Vec::new();
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some((mtime_ns, path, sync_key)) = pending.get(idx) else {
+                            break;
+                        };
+                        scan_single_claude_file(
+                            instance_id,
+                            path,
+                            *mtime_ns,
+                            sync_key,
+                            now_ms,
+                            &usage_finder,
+                            &user_finder,
+                            &user_finder_sp,
+                            &ts_finder,
+                            &mut line_buf,
+                            &mut local_records,
+                            &mut local_watermarks,
+                        );
+                    }
+                    (local_records, local_watermarks)
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
 
     for (recs, wms) in results {
         out_records.extend(recs);
@@ -912,7 +907,10 @@ fn is_opencode_db_filename(name: &str) -> bool {
         return false;
     };
     !rest.is_empty()
-        && rest.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && rest
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
         && rest
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -1223,7 +1221,8 @@ fn scan_opencode_db_inner(
                  ORDER BY wm",
             )
             .and_then(|mut s| {
-                let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                let rows =
+                    s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
                 Ok(rows.flatten().collect())
             })
             .unwrap_or_default()
@@ -1235,7 +1234,8 @@ fn scan_opencode_db_inner(
                  ORDER BY wm",
             )
             .and_then(|mut s| {
-                let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                let rows =
+                    s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
                 Ok(rows.flatten().collect())
             })
             .unwrap_or_default()
@@ -1321,7 +1321,8 @@ fn scan_opencode_db_inner(
                  ORDER BY wm",
             )
             .and_then(|mut s| {
-                let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                let rows =
+                    s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
                 Ok(rows.flatten().collect())
             })
             .unwrap_or_default();
@@ -1405,11 +1406,16 @@ fn scan_opencode_legacy_json_dir(
     out_watermarks: &mut Vec<UsageSyncWatermark>,
 ) {
     let mut files = Vec::new();
-    collect_files_by_predicate(dir, 0, &|p| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    }, &mut files);
+    collect_files_by_predicate(
+        dir,
+        0,
+        &|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        },
+        &mut files,
+    );
 
     for (mtime, path) in files {
         let Some(msg_id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
@@ -1599,10 +1605,7 @@ fn scan_codex_dir_with_budget(
                         (local_records, local_watermarks)
                     }));
                 }
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok())
-                    .collect()
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
 
         for (recs, wms) in results {
@@ -1681,7 +1684,10 @@ fn parse_codex_token_tuple(obj: &serde_json::Map<String, Value>) -> CodexTokenTu
             .get("cache_write_input_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        output: obj.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        output: obj
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         reasoning: obj
             .get("reasoning_output_tokens")
             .and_then(Value::as_u64)
@@ -2232,9 +2238,7 @@ fn pb_extract_duration_ms(buf: &[u8]) -> Option<u64> {
     if !saw_any {
         return None;
     }
-    let ms = secs
-        .saturating_mul(1_000)
-        .saturating_add(nanos / 1_000_000);
+    let ms = secs.saturating_mul(1_000).saturating_add(nanos / 1_000_000);
     (ms > 0 && ms < 1_800_000).then_some(ms)
 }
 
@@ -2307,18 +2311,13 @@ fn normalize_antigravity_model_name(raw: &str) -> String {
     } else {
         lower
     };
-    let slug: String = with_effort
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-");
+    let slug: String = with_effort.split_whitespace().collect::<Vec<_>>().join("-");
 
     // Rewrite `claude-5.5-sonnet-high` -> `claude-sonnet-5-5-high`.
     if let Some(rest) = slug.strip_prefix("claude-") {
         let parts: Vec<&str> = rest.split('-').collect();
         if parts.len() >= 2
-            && parts[0]
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '.')
+            && parts[0].chars().all(|c| c.is_ascii_digit() || c == '.')
             && matches!(parts[1], "sonnet" | "opus" | "haiku" | "fable" | "mythos")
         {
             let ver = parts[0].replace('.', "-");
@@ -2516,16 +2515,15 @@ pub fn scan_antigravity_conversations_dir_incremental(
         } else {
             now_ms
         };
-        let conv_stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("conv");
+        let conv_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("conv");
 
         // Conversation-level fallback timestamp from `trajectory_metadata_blob`.
         let traj_ts_ms: Option<i64> = if tables.contains("trajectory_metadata_blob") {
-            conn.query_row("SELECT data FROM trajectory_metadata_blob LIMIT 1", [], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
+            conn.query_row(
+                "SELECT data FROM trajectory_metadata_blob LIMIT 1",
+                [],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
             .ok()
             .and_then(|blob| {
                 pb_decode_fields(&blob).into_iter().find_map(|(f, val)| {
@@ -2561,8 +2559,8 @@ pub fn scan_antigravity_conversations_dir_incremental(
         );
         let mut step_records: Vec<AgyStepRecord> = Vec::new();
         if tables.contains("steps")
-            && let Ok(mut stmt) =
-                conn.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx")
+            && let Ok(mut stmt) = conn
+                .prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx")
             && let Ok(rows) = stmt.query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
             })
@@ -2701,15 +2699,17 @@ pub fn scan_antigravity_conversations_dir_incremental(
             })
         {
             for (gm_idx, data_blob) in rows.flatten() {
-                let Some(meta_slice) = pb_decode_fields(&data_blob).into_iter().find_map(|(f, v)| {
-                    if f == 1
-                        && let PbVal::Bytes(b) = v
-                    {
-                        Some(b)
-                    } else {
-                        None
-                    }
-                }) else {
+                let Some(meta_slice) =
+                    pb_decode_fields(&data_blob).into_iter().find_map(|(f, v)| {
+                        if f == 1
+                            && let PbVal::Bytes(b) = v
+                        {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    })
+                else {
                     continue;
                 };
 
@@ -2818,13 +2818,14 @@ pub fn scan_antigravity_conversations_dir_incremental(
                         entry_model_id
                     };
                     let exact_ts = gen_ts
-                        .or_else(|| u.resp_id.as_deref().and_then(|rid| resp_ts.get(rid).copied()))
+                        .or_else(|| {
+                            u.resp_id
+                                .as_deref()
+                                .and_then(|rid| resp_ts.get(rid).copied())
+                        })
                         .or_else(|| {
                             last_step_index.and_then(|si| {
-                                step_ts
-                                    .get(&si)
-                                    .or_else(|| step_ts.get(&(si + 1)))
-                                    .copied()
+                                step_ts.get(&si).or_else(|| step_ts.get(&(si + 1))).copied()
                             })
                         });
                     let fallback_timing = u
@@ -2850,7 +2851,9 @@ pub fn scan_antigravity_conversations_dir_incremental(
                     };
                     let dedup_key = match u.dedup_id {
                         Some(id) => format!("antigravity:{instance_id}:id:{id}"),
-                        None => format!("antigravity:{instance_id}:{conv_stem}:gen:{gm_idx}:{u_idx}"),
+                        None => {
+                            format!("antigravity:{instance_id}:{conv_stem}:gen:{gm_idx}:{u_idx}")
+                        }
                     };
                     let model_quality = if is_concrete_antigravity_model(&entry_model) {
                         4
@@ -2907,7 +2910,9 @@ pub fn scan_antigravity_conversations_dir_incremental(
                 };
                 let dedup_key = match u.dedup_id {
                     Some(id) => format!("antigravity:{instance_id}:id:{id}"),
-                    None => format!("antigravity:{instance_id}:{conv_stem}:step:{step_idx}:{u_idx}"),
+                    None => {
+                        format!("antigravity:{instance_id}:{conv_stem}:step:{step_idx}:{u_idx}")
+                    }
                 };
                 let model_quality = if is_concrete_antigravity_model(&step_model) {
                     4
@@ -3211,7 +3216,9 @@ fn lookup_model_pricing_per_million(model_id: &str) -> Option<(f64, f64, f64, f6
         // Gemini / Antigravity family
         "gemini-4-neon" | "gemini-pro-orchestrator-neon" => Some((3.0, 15.0, 0.15, 0.0)),
         "gemini-4-hydrogen" => Some((1.50, 7.50, 0.075, 0.0)),
-        "gemini-4-argon" | "gemini-4-carbon" | "gemini-pro-orchestrator-argon"
+        "gemini-4-argon"
+        | "gemini-4-carbon"
+        | "gemini-pro-orchestrator-argon"
         | "gemini-pro-orchestrator" => Some((2.0, 10.0, 0.10, 0.0)),
         "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash" => {
             Some((0.75, 3.75, 0.075, 0.0))
@@ -3258,7 +3265,9 @@ fn lookup_model_pricing_per_million(model_id: &str) -> Option<(f64, f64, f64, f6
         "kimi-k2" | "kimi-k2-0905" => Some((0.55, 2.20, 0.10, 0.0)),
 
         // Doubao Seed family
-        "doubao-seed-2-0-code" | "doubao-seed-2.0-code" | "doubao-seed-2-0-pro"
+        "doubao-seed-2-0-code"
+        | "doubao-seed-2.0-code"
+        | "doubao-seed-2-0-pro"
         | "doubao-seed-2.0-pro" => Some((0.47, 2.37, 0.09, 0.0)),
         "doubao-seed-2-1-pro" | "doubao-seed-2.1-pro" => Some((0.84, 4.20, 0.17, 0.0)),
         "doubao-seed-2-1-turbo" | "doubao-seed-2.1-turbo" => Some((0.42, 2.10, 0.08, 0.0)),
@@ -3531,7 +3540,13 @@ pub fn estimate_cost_usd(
     output_tokens: u64,
     cached_input_tokens: u64,
 ) -> Option<f64> {
-    estimate_cost_usd_detailed(model_id, input_tokens, output_tokens, cached_input_tokens, 0)
+    estimate_cost_usd_detailed(
+        model_id,
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        0,
+    )
 }
 
 fn collect_jsonl_files(
@@ -3682,8 +3697,14 @@ mod tests {
     #[test]
     fn pricing_table_aligns_with_cc_switch_for_modern_models_and_cache_write() {
         // claude-opus-5-5: 4 / 20 / 0.20 / 5
-        let opus = estimate_cost_usd_detailed("claude-opus-5-5", 1_000_000, 1_000_000, 1_000_000, 1_000_000)
-            .expect("opus-5-5 priced");
+        let opus = estimate_cost_usd_detailed(
+            "claude-opus-5-5",
+            1_000_000,
+            1_000_000,
+            1_000_000,
+            1_000_000,
+        )
+        .expect("opus-5-5 priced");
         assert!((opus - 29.20).abs() < 1e-6, "got {opus}");
 
         // gpt-6.2-sol: 2 / 10 / 0.10 / 2.50
@@ -3692,18 +3713,26 @@ mod tests {
         assert!((sol - 8.0).abs() < 1e-6, "got {sol}");
 
         // gemini-4-neon-xhigh -> strips -xhigh -> 3 / 15 / 0.15
-        let neon = estimate_cost_usd_detailed("gemini-4-neon-xhigh", 1_000_000, 100_000, 10_000_000, 0)
-            .expect("gemini-4-neon-xhigh priced");
+        let neon =
+            estimate_cost_usd_detailed("gemini-4-neon-xhigh", 1_000_000, 100_000, 10_000_000, 0)
+                .expect("gemini-4-neon-xhigh priced");
         assert!((neon - 6.0).abs() < 1e-6, "got {neon}");
 
         // deepseek-v4.1-flash: 0.30 / 1.20 / 0.006
-        let ds = estimate_cost_usd_detailed("deepseek-v4.1-flash", 1_000_000, 1_000_000, 10_000_000, 0)
-            .expect("deepseek-v4.1-flash priced");
+        let ds =
+            estimate_cost_usd_detailed("deepseek-v4.1-flash", 1_000_000, 1_000_000, 10_000_000, 0)
+                .expect("deepseek-v4.1-flash priced");
         assert!((ds - 1.56).abs() < 1e-6, "got {ds}");
 
         // Free & unlisted models stay None (never fabricated).
-        assert_eq!(estimate_cost_usd_detailed("glm-5.4", 1_000_000, 100_000, 0, 0), None);
-        assert_eq!(estimate_cost_usd_detailed("mimo-v2-pro-free", 1_000_000, 100_000, 0, 0), None);
+        assert_eq!(
+            estimate_cost_usd_detailed("glm-5.4", 1_000_000, 100_000, 0, 0),
+            None
+        );
+        assert_eq!(
+            estimate_cost_usd_detailed("mimo-v2-pro-free", 1_000_000, 100_000, 0, 0),
+            None
+        );
     }
 
     #[tokio::test]
@@ -3785,7 +3814,10 @@ mod tests {
             )
             .unwrap();
         oc_db
-            .execute("INSERT INTO session VALUES ('s1', ?1)", rusqlite::params![now_ms])
+            .execute(
+                "INSERT INTO session VALUES ('s1', ?1)",
+                rusqlite::params![now_ms],
+            )
             .unwrap();
         let oc_done = json!({
             "role": "assistant",
@@ -3842,7 +3874,11 @@ mod tests {
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-        fs::write(codex_dir.join("sessions/2026/12/04/rollout.jsonl"), codex_lines).unwrap();
+        fs::write(
+            codex_dir.join("sessions/2026/12/04/rollout.jsonl"),
+            codex_lines,
+        )
+        .unwrap();
 
         let roots = UsageSyncRoots {
             claude_native_dir: Some(claude_dir),
@@ -3985,7 +4021,10 @@ mod tests {
             .unwrap();
         // Same message_id also mirrored in legacy `message` table -> MUST NOT double count!
         oc_db
-            .execute("INSERT INTO session VALUES ('ses_v2', ?1)", rusqlite::params![now_ms])
+            .execute(
+                "INSERT INTO session VALUES ('ses_v2', ?1)",
+                rusqlite::params![now_ms],
+            )
             .unwrap();
         oc_db
             .execute(
@@ -4122,7 +4161,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_antigravity_native_dirs_even_when_default_slot_has_isolated_oauth_config_dir_and_gemini_home_env() {
+    async fn sync_antigravity_native_dirs_even_when_default_slot_has_isolated_oauth_config_dir_and_gemini_home_env()
+     {
         let temp = tempfile::tempdir().unwrap();
         let storage = StorageHandle::open(temp.path().join("host.db")).unwrap();
         let now_ms = Utc::now().timestamp_millis();
@@ -4292,14 +4332,9 @@ mod tests {
             .await
             .unwrap();
 
-        let synced_at = sync_external_usage_sources(
-            &[],
-            &UsageSyncRoots::default(),
-            &storage,
-            None,
-            true,
-        )
-        .await;
+        let synced_at =
+            sync_external_usage_sources(&[], &UsageSyncRoots::default(), &storage, None, true)
+                .await;
 
         let summary = storage
             .query_usage_summary(
@@ -4381,7 +4416,11 @@ mod tests {
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-        fs::write(claude_dir.join("projects/p1/ses-claude-alpha.jsonl"), claude_lines).unwrap();
+        fs::write(
+            claude_dir.join("projects/p1/ses-claude-alpha.jsonl"),
+            claude_lines,
+        )
+        .unwrap();
 
         // 2. OpenCode v2 with firstToken / streamed / completed + reasoning tokens
         let oc_dir = dir.path().join("opencode_v2_timing");
@@ -4441,7 +4480,11 @@ mod tests {
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-        fs::write(codex_dir.join("sessions/2026/12/04/rollout.jsonl"), codex_lines).unwrap();
+        fs::write(
+            codex_dir.join("sessions/2026/12/04/rollout.jsonl"),
+            codex_lines,
+        )
+        .unwrap();
 
         // 4. Antigravity DB with gen_metadata durations (f=11 TTFT = 2.0s, f=12 latency = 12.0s) & thinking tokens (f=9)
         let agy_root = dir.path().join("gemini_v2");
@@ -4594,8 +4637,14 @@ mod tests {
         assert_eq!(full.recent_logs[0].latency_ms, Some(6_500));
         assert_eq!(full.recent_logs[0].reasoning_tokens, 500);
         assert_eq!(full.recent_logs[0].cache_creation_tokens, 2_000);
-        assert_eq!(full.recent_logs[0].data_source.as_deref(), Some("opencode_v2"));
-        assert_eq!(full.recent_logs[0].session_id.as_deref(), Some("ses-oc-beta"));
+        assert_eq!(
+            full.recent_logs[0].data_source.as_deref(),
+            Some("opencode_v2")
+        );
+        assert_eq!(
+            full.recent_logs[0].session_id.as_deref(),
+            Some("ses-oc-beta")
+        );
 
         // 2. Page 2 (0-indexed page = 1) returns the remaining 2 logs
         let page2 = storage

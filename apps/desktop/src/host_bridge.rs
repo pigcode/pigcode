@@ -37,16 +37,15 @@ use pigcode_protocol::methods::{
     PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams,
     RelayClearResult, RelayTestAndSaveParams, RelayTestAndSaveResult, RelayViewResult,
     RunAnswerQuestionParams, RunInterruptParams, RunRespondApprovalParams, RunStartParams,
-    RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
-    SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
-    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadCompactParams,
-    ThreadCompactResult, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsParams,
-    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadForkParams,
-    ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindParams, ThreadRewindResult,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams, UsageSummaryParams,
-    UsageSummaryResult,
-    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
-    desktop_only, shared,
+    RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams, SkillDeleteResult,
+    SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
+    SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
+    ThreadCompactParams, ThreadCompactResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult,
+    ThreadForkParams, ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindParams,
+    ThreadRewindResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
+    UsageSummaryParams, UsageSummaryResult, WorktreeCreateParams, WorktreeCreateResult,
+    WorktreeListParams, WorktreeListResult, desktop_only, shared,
 };
 use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
@@ -818,10 +817,15 @@ impl HostBridge {
         )
     }
 
-    /// Boots the embedded production `HostRuntime` using resolved platform `profileDir` and
-    /// current machine hostname.
+    /// Boots the embedded production `HostRuntime` while sharing Desktop's live Computer Use
+    /// `KillSwitch` and `ExcludedWindowRegistry` so UI emergency-stop and self-capture exclusion
+    /// take effect immediately inside Host-driven MCP Agent runs.
     #[must_use]
-    pub fn start_default(wake_cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn start_default_with_computer_use(
+        wake_cb: Arc<dyn Fn() + Send + Sync>,
+        kill_switch: Option<pigcode_computer_use::KillSwitch>,
+        excluded_windows: Option<pigcode_computer_use_native::ExcludedWindowRegistry>,
+    ) -> Self {
         let mut cfg = HostConfig::resolve(None).unwrap_or_else(|_| HostConfig::local_default());
         cfg.runtime = "desktop".into();
         if let Ok(name) = sysinfo::System::host_name() {
@@ -830,7 +834,10 @@ impl HostBridge {
                 cfg.display_name = trimmed;
             }
         }
-        Self::start_with_options(HostStartOptions::new(cfg), wake_cb)
+        let mut options = HostStartOptions::new(cfg);
+        options.computer_use_kill_switch_override = kill_switch;
+        options.computer_use_excluded_windows_override = excluded_windows;
+        Self::start_with_options(options, wake_cb)
     }
 
     /// Boots the embedded `HostRuntime` with custom [`HostStartOptions`] (used for isolated
@@ -1683,25 +1690,19 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             images,
             skill_refs,
         } => {
-            let attachment_ids = match upload_images_to_host(
-                ctx,
-                &host_id,
-                Some(thread_id.clone()),
-                images,
-            )
-            .await
-            {
-                Ok(ids) => ids,
-                Err(err) => {
-                    ctx.emitter.send(BridgeEvent::RunSteerOutcome {
-                        local_steer_id,
-                        thread_id,
-                        steered: false,
-                        error: Some(format!("上传插话图片失败: {err}")),
-                    });
-                    return;
-                }
-            };
+            let attachment_ids =
+                match upload_images_to_host(ctx, &host_id, Some(thread_id.clone()), images).await {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        ctx.emitter.send(BridgeEvent::RunSteerOutcome {
+                            local_steer_id,
+                            thread_id,
+                            steered: false,
+                            error: Some(format!("上传插话图片失败: {err}")),
+                        });
+                        return;
+                    }
+                };
             let res: Result<RunSteerResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
@@ -1935,7 +1936,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             match res {
                 Ok(result) => {
-                    ctx.emitter.send(BridgeEvent::ThreadRewoundResult { thread_id, result });
+                    ctx.emitter
+                        .send(BridgeEvent::ThreadRewoundResult { thread_id, result });
                 }
                 Err(err) => ctx
                     .emitter
@@ -1988,7 +1990,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             match res {
                 Ok(result) => {
-                    ctx.emitter.send(BridgeEvent::ThreadCompacted { thread_id, result });
+                    ctx.emitter
+                        .send(BridgeEvent::ThreadCompacted { thread_id, result });
                 }
                 Err(err) => ctx
                     .emitter
@@ -2405,32 +2408,34 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 result: Err(err),
             }),
         },
-        BridgeCommand::UsageSummary { host_id, params } => match resolve_rpc_target(ctx, &host_id) {
-            Ok(target) => {
-                let emitter = ctx.emitter.clone();
-                drop(tokio::spawn(async move {
-                    let result = match &target {
-                        RpcTarget::Local(_) => {
-                            target
-                                .call_typed::<_, UsageSummaryResult>(
-                                    desktop_only::USAGE_SUMMARY,
-                                    Some(&params),
-                                )
+        BridgeCommand::UsageSummary { host_id, params } => {
+            match resolve_rpc_target(ctx, &host_id) {
+                Ok(target) => {
+                    let emitter = ctx.emitter.clone();
+                    drop(tokio::spawn(async move {
+                        let result = match &target {
+                            RpcTarget::Local(_) => {
+                                target
+                                    .call_typed::<_, UsageSummaryResult>(
+                                        desktop_only::USAGE_SUMMARY,
+                                        Some(&params),
+                                    )
+                                    .await
+                            }
+                            RpcTarget::Remote(remote) => remote
+                                .usage_summary(&params)
                                 .await
-                        }
-                        RpcTarget::Remote(remote) => remote
-                            .usage_summary(&params)
-                            .await
-                            .map_err(|e| e.to_string()),
-                    };
-                    emitter.send(BridgeEvent::UsageSummaryLoaded { host_id, result });
-                }));
+                                .map_err(|e| e.to_string()),
+                        };
+                        emitter.send(BridgeEvent::UsageSummaryLoaded { host_id, result });
+                    }));
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::UsageSummaryLoaded {
+                    host_id,
+                    result: Err(err),
+                }),
             }
-            Err(err) => ctx.emitter.send(BridgeEvent::UsageSummaryLoaded {
-                host_id,
-                result: Err(err),
-            }),
-        },
+        }
         BridgeCommand::AgentDefaultsGet { host_id } => match resolve_rpc_target(ctx, &host_id) {
             Ok(target) => {
                 let emitter = ctx.emitter.clone();
@@ -3646,14 +3651,11 @@ async fn hydrate_local_host(
                 default_model_id: None,
                 fallback_notice: None,
             });
-    let agent_defaults = local_call::<Value, AgentDefaultsGetResult>(
-        rpc,
-        desktop_only::AGENT_DEFAULTS_GET,
-        None,
-    )
-    .await
-    .map(|r| r.defaults)
-    .unwrap_or_default();
+    let agent_defaults =
+        local_call::<Value, AgentDefaultsGetResult>(rpc, desktop_only::AGENT_DEFAULTS_GET, None)
+            .await
+            .map(|r| r.defaults)
+            .unwrap_or_default();
     let relay_view = local_call::<Value, RelayViewResult>(rpc, desktop_only::RELAY_VIEW, None)
         .await
         .ok();
@@ -3704,11 +3706,16 @@ async fn hydrate_local_host(
         let has_wts = !wts.is_empty();
         worktrees.insert(proj.id.clone(), wts);
         let (is_git, branch) = if let Some(root) = proj.root_path.clone() {
-            tokio::task::spawn_blocking(move || {
-                let (is_git, branch, _) = inspect_local_git(Path::new(&root));
-                (is_git, branch)
-            })
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    let (is_git, branch, _) = inspect_local_git(Path::new(&root));
+                    (is_git, branch)
+                }),
+            )
             .await
+            .ok()
+            .and_then(Result::ok)
             .unwrap_or((false, None))
         } else {
             (false, None)

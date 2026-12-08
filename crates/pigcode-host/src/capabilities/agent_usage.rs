@@ -1055,8 +1055,7 @@ impl AgentUsageManager {
                                     saw_unauthorized = true;
                                     continue;
                                 }
-                                last_probe_error =
-                                    Some("无法解析 OpenCode Go 额度响应".to_owned());
+                                last_probe_error = Some("无法解析 OpenCode Go 额度响应".to_owned());
                                 break;
                             }
                         }
@@ -1964,11 +1963,8 @@ pub fn parse_opencode_go_usage_json(raw: &str, checked_at_ms: i64) -> Option<Age
             };
             round_percent(raw_pct)
         };
-        let resets_at_ms = parse_positive_timestamp_ms(
-            entry
-                .get("resetsAt")
-                .or_else(|| entry.get("resets_at")),
-        );
+        let resets_at_ms =
+            parse_positive_timestamp_ms(entry.get("resetsAt").or_else(|| entry.get("resets_at")));
         windows.push(AgentUsageWindow {
             id: id.to_owned(),
             kind,
@@ -2026,7 +2022,12 @@ pub fn resolve_opencode_data_dir(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(home).join(".local").join("share").join("opencode"));
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("opencode"),
+        );
     }
     if let Some(cfg) = target.config_dir.as_deref() {
         if cfg.join("opencode.db").is_file() || cfg.join("auth.json").is_file() {

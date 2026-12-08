@@ -5,6 +5,8 @@
 //! Wire shapes follow the MIT-licensed `anthropics/claude-agent-sdk-python` reference protocol.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -275,6 +277,8 @@ pub struct ResultMessage {
     #[serde(default)]
     pub usage: Option<Value>,
     #[serde(default)]
+    pub num_turns: Option<u32>,
+    #[serde(default)]
     pub total_cost_usd: Option<f64>,
     #[serde(default, alias = "modelUsage")]
     pub model_usage: Option<Value>,
@@ -375,6 +379,10 @@ enum AssistantContentBlock {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AnthropicStreamEvent {
+    MessageStart {
+        #[serde(default)]
+        message: Value,
+    },
     ContentBlockStart {
         #[serde(default)]
         index: usize,
@@ -391,9 +399,85 @@ enum AnthropicStreamEvent {
         #[serde(default)]
         index: usize,
     },
+    MessageDelta {
+        #[serde(default)]
+        usage: Option<Value>,
+    },
     MessageStop,
     #[serde(other)]
     Other,
+}
+
+/// Accumulated token usage for the currently streaming main-thread Anthropic API call.
+///
+/// Native Anthropic SSE sends prompt/cache counts in `message_start` and final `output_tokens`
+/// in `message_delta`, whereas OpenAI-compatible proxies (e.g. `opencode-go` / DeepSeek) may
+/// emit zeroes in `message_start` and deliver the real prompt + cache + output counts only in
+/// `message_delta`. Merging non-zero fields across both frames handles both protocols accurately.
+#[derive(Debug, Clone, Default)]
+struct StreamCallUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
+}
+
+impl StreamCallUsage {
+    fn merge_value(&mut self, usage_val: &Value) {
+        let Some(u) = usage_val.as_object() else {
+            return;
+        };
+        if let Some(v) = u.get("input_tokens").and_then(Value::as_u64)
+            && (v > 0 || self.input_tokens == 0)
+        {
+            self.input_tokens = v;
+        }
+        if let Some(v) = u.get("output_tokens").and_then(Value::as_u64)
+            && (v > 0 || self.output_tokens == 0)
+        {
+            self.output_tokens = v;
+        }
+        if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64)
+            && (v > 0 || self.cache_read_input_tokens == 0)
+        {
+            self.cache_read_input_tokens = v;
+        }
+        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64)
+            && (v > 0 || self.cache_creation_input_tokens == 0)
+        {
+            self.cache_creation_input_tokens = v;
+        }
+    }
+
+    fn to_turn_usage_stats(&self, tracked_model_id: Option<&str>) -> Option<TurnUsageStats> {
+        let cached_input_tokens = self
+            .cache_read_input_tokens
+            .saturating_add(self.cache_creation_input_tokens);
+        let context_used = self.input_tokens.saturating_add(cached_input_tokens);
+        if context_used == 0 {
+            return None;
+        }
+        let model_id = tracked_model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Some(TurnUsageStats {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_input_tokens,
+            cache_creation_tokens: self.cache_creation_input_tokens,
+            reasoning_tokens: 0,
+            context_used_tokens: Some(context_used),
+            context_window: None,
+            last_input_tokens: Some(self.input_tokens),
+            last_cache_read_tokens: Some(self.cache_read_input_tokens),
+            last_cache_creation_tokens: Some(self.cache_creation_input_tokens),
+            last_output_tokens: Some(self.output_tokens),
+            last_reasoning_tokens: None,
+            cost_usd: None,
+            model_id,
+        })
+    }
 }
 
 /// Typed delta payload inside `content_block_delta.delta`, with `#[serde(other)]`.
@@ -475,6 +559,10 @@ pub struct StreamNormalizer {
     stream_tool_blocks: HashMap<(Option<String>, usize), String>,
     last_assistant_error: Option<String>,
     last_context_usage: Option<TurnUsageStats>,
+    current_stream_usage: Option<StreamCallUsage>,
+    main_stream_calls: u32,
+    seen_main_assistant_ids: HashSet<String>,
+    anonymous_main_assistant_calls: u32,
     /// True when executing a manual `/compact` command turn (absorbs hidden command output and
     /// requires `compact_boundary` evidence, matching Orca `claude-command-turn.ts`).
     compact_mode: bool,
@@ -514,6 +602,13 @@ impl StreamNormalizer {
     pub fn last_text(&self, parent_tool_use_id: Option<&str>) -> Option<&str> {
         let key = parent_tool_use_id.map(ToOwned::to_owned);
         self.last_text_by_scope.get(&key).map(String::as_str)
+    }
+
+    fn observed_main_api_calls(&self) -> u32 {
+        let assistant_calls = u32::try_from(self.seen_main_assistant_ids.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.anonymous_main_assistant_calls);
+        self.main_stream_calls.max(assistant_calls)
     }
 
     /// Processes a single parsed [`ClaudeWireMessage`] and returns normalized events or control actions.
@@ -585,6 +680,32 @@ impl StreamNormalizer {
         };
 
         match parsed {
+            AnthropicStreamEvent::MessageStart { message } => {
+                if let Some(model) = message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "<synthetic>")
+                {
+                    self.model_id = Some(model.to_owned());
+                }
+                if parent_tool_use_id.is_none() {
+                    self.main_stream_calls = self.main_stream_calls.saturating_add(1);
+                    let mut usage = StreamCallUsage::default();
+                    if let Some(u) = message.get("usage") {
+                        usage.merge_value(u);
+                    }
+                    let maybe_stats = usage.to_turn_usage_stats(self.model_id.as_deref());
+                    self.current_stream_usage = Some(usage);
+                    if let Some(stats) = maybe_stats {
+                        self.last_context_usage = Some(stats.clone());
+                        return NormalizedAction::Events(vec![AgentEvent::ContextUsageUpdated(
+                            stats,
+                        )]);
+                    }
+                }
+                NormalizedAction::Events(vec![AgentEvent::Activity])
+            }
             AnthropicStreamEvent::ContentBlockStart {
                 index,
                 content_block,
@@ -636,7 +757,27 @@ impl StreamNormalizer {
                 self.stream_tool_blocks.remove(&(parent_tool_use_id, index));
                 NormalizedAction::Events(vec![AgentEvent::Activity])
             }
+            AnthropicStreamEvent::MessageDelta { usage } => {
+                if parent_tool_use_id.is_none()
+                    && let Some(u) = usage.as_ref()
+                {
+                    let cur = self
+                        .current_stream_usage
+                        .get_or_insert_with(Default::default);
+                    cur.merge_value(u);
+                    if let Some(stats) = cur.to_turn_usage_stats(self.model_id.as_deref()) {
+                        self.last_context_usage = Some(stats.clone());
+                        return NormalizedAction::Events(vec![AgentEvent::ContextUsageUpdated(
+                            stats,
+                        )]);
+                    }
+                }
+                NormalizedAction::Events(vec![AgentEvent::Activity])
+            }
             AnthropicStreamEvent::MessageStop => {
+                if parent_tool_use_id.is_none() {
+                    self.current_stream_usage = None;
+                }
                 self.stream_tool_blocks
                     .retain(|(scope, _), _| scope != &parent_tool_use_id);
                 NormalizedAction::Events(vec![AgentEvent::Activity])
@@ -673,13 +814,29 @@ impl StreamNormalizer {
             return NormalizedAction::Events(vec![AgentEvent::Activity]);
         }
         let mut events = Vec::new();
-        if parent_tool_use_id.is_none()
-            && let Some(usage_val) = env.message.usage.as_ref()
-            && let Some(stats) =
-                extract_claude_assistant_usage(usage_val, self.model_id.as_deref())
-        {
-            self.last_context_usage = Some(stats.clone());
-            events.push(AgentEvent::ContextUsageUpdated(stats));
+        if parent_tool_use_id.is_none() {
+            if let Some(msg_id) = non_empty_trimmed(env.message.id) {
+                self.seen_main_assistant_ids.insert(msg_id);
+            } else {
+                self.anonymous_main_assistant_calls =
+                    self.anonymous_main_assistant_calls.saturating_add(1);
+            }
+            if let Some(usage_val) = env.message.usage.as_ref()
+                && let Some(stats) =
+                    extract_claude_assistant_usage(usage_val, self.model_id.as_deref())
+            {
+                if stats.context_used_tokens.unwrap_or(0) > 0 {
+                    self.last_context_usage = Some(stats.clone());
+                    events.push(AgentEvent::ContextUsageUpdated(stats));
+                } else if stats.last_output_tokens.unwrap_or(0) > 0
+                    && let Some(prev) = self.last_context_usage.as_mut()
+                {
+                    // Never clobber valid prompt/cache context occupancy with an output-only delta.
+                    prev.last_output_tokens = stats.last_output_tokens;
+                    prev.output_tokens = stats.output_tokens;
+                    events.push(AgentEvent::ContextUsageUpdated(prev.clone()));
+                }
+            }
         }
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
@@ -735,7 +892,7 @@ impl StreamNormalizer {
                             tool_id,
                             tool_name,
                             summary,
-                            input: (!input.is_null()).then_some(input),
+                            input: (!input.is_null()).then(|| strip_large_base64_fields(&input)),
                             parent_tool_use_id: parent_tool_use_id.clone(),
                         });
                         if let Some(steps) = maybe_plan_steps {
@@ -968,10 +1125,33 @@ impl StreamNormalizer {
             }
         }
 
+        let is_multi_api_call =
+            res.num_turns.unwrap_or(0) > 1 || self.observed_main_api_calls() > 1;
+        let recovered_from_jsonl = if self
+            .last_context_usage
+            .as_ref()
+            .and_then(|u| u.context_used_tokens)
+            .unwrap_or(0)
+            == 0
+            && is_multi_api_call
+        {
+            self.native_session_id
+                .as_deref()
+                .and_then(read_last_claude_session_context_usage)
+        } else {
+            None
+        };
+        let effective_last_context = self
+            .last_context_usage
+            .as_ref()
+            .filter(|u| u.context_used_tokens.unwrap_or(0) > 0)
+            .or(recovered_from_jsonl.as_ref());
+
         let usage = extract_claude_result_usage(
             &res,
             self.model_id.as_deref(),
-            self.last_context_usage.as_ref(),
+            effective_last_context,
+            is_multi_api_call,
         );
         let outcome = TurnOutcome {
             native_session_id: self.native_session_id.clone(),
@@ -1060,10 +1240,119 @@ fn extract_claude_context_window(
     map.values().find_map(read_window)
 }
 
+/// Reads the last main-thread (non-sidechain, non-synthetic) `assistant` entry's single-request
+/// context usage from Claude Code's native session JSONL (`<claude_dir>/projects/*/<session_id>.jsonl`).
+///
+/// Used both as a fallback when a streaming proxy omits per-message usage on multi-tool turns and
+/// to heal historical `run_usage` rows that previously stored the multi-call cumulative sum.
+pub(crate) fn read_last_claude_session_context_usage(session_id: &str) -> Option<TurnUsageStats> {
+    let mut dirs = Vec::new();
+    if let Some(cfg) = std::env::var_os("CLAUDE_CONFIG_DIR")
+        && !cfg.is_empty()
+    {
+        dirs.push(PathBuf::from(cfg));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let default_dir = PathBuf::from(home).join(".claude");
+        if !dirs.contains(&default_dir) {
+            dirs.push(default_dir);
+        }
+    }
+    read_last_claude_session_context_usage_in_dirs(session_id, &dirs)
+}
+
+pub(crate) fn read_last_claude_session_context_usage_in_dirs(
+    session_id: &str,
+    claude_dirs: &[PathBuf],
+) -> Option<TurnUsageStats> {
+    let sid = session_id.trim();
+    if sid.is_empty()
+        || sid.contains('/')
+        || sid.contains('\\')
+        || sid.contains("..")
+        || sid.contains('\0')
+    {
+        return None;
+    }
+    let filename = format!("{sid}.jsonl");
+    let mut best_match: Option<(std::time::SystemTime, PathBuf)> = None;
+    for dir in claude_dirs {
+        let projects_dir = dir.join("projects");
+        let Ok(entries) = std::fs::read_dir(&projects_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(&filename);
+            if let Ok(meta) = std::fs::metadata(&candidate)
+                && meta.is_file()
+            {
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if best_match
+                    .as_ref()
+                    .is_none_or(|(prev, _)| modified >= *prev)
+                {
+                    best_match = Some((modified, candidate));
+                }
+            }
+        }
+    }
+    let (_, path) = best_match?;
+    parse_last_claude_jsonl_context_usage(&path)
+}
+
+fn parse_last_claude_jsonl_context_usage(path: &Path) -> Option<TurnUsageStats> {
+    const TAIL_CAP_BYTES: u64 = 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_CAP_BYTES);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((len - start).min(TAIL_CAP_BYTES) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if val.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(msg) = val.get("message").and_then(Value::as_object) else {
+            continue;
+        };
+        let model = msg
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if model == Some("<synthetic>") {
+            continue;
+        }
+        let Some(usage_val) = msg.get("usage") else {
+            continue;
+        };
+        if let Some(stats) = extract_claude_assistant_usage(usage_val, model)
+            && stats.context_used_tokens.unwrap_or(0) > 0
+        {
+            return Some(stats);
+        }
+    }
+    None
+}
+
 fn extract_claude_result_usage(
     res: &ResultMessage,
     tracked_model_id: Option<&str>,
     last_context: Option<&TurnUsageStats>,
+    is_multi_api_call: bool,
 ) -> Option<TurnUsageStats> {
     let usage_obj = res.usage.as_ref().and_then(Value::as_object);
     let input_tokens = usage_obj
@@ -1091,27 +1380,44 @@ fn extract_claude_result_usage(
                 .and_then(Value::as_object)
                 .and_then(|m| m.keys().next().cloned())
         });
-    let context_window = extract_claude_context_window(res.model_usage.as_ref(), model_id.as_deref());
+    let context_window =
+        extract_claude_context_window(res.model_usage.as_ref(), model_id.as_deref());
 
+    // `res.usage` is the cumulative sum across ALL API calls made during this turn. Only fall back
+    // to it as single-request context occupancy when this turn performed at most 1 API call; on
+    // multi-call tool loops (`num_turns > 1`), summing all calls would massively over-report the
+    // live context window (e.g. 22 calls × 45K -> 1.01M instead of the true 60K).
+    let allow_result_fallback = !is_multi_api_call;
     let context_used_tokens = last_context
         .and_then(|c| c.context_used_tokens)
         .filter(|&v| v > 0)
         .or_else(|| {
+            if !allow_result_fallback {
+                return None;
+            }
             let sum = input_tokens.saturating_add(cached_input_tokens);
             (sum > 0).then_some(sum)
         });
-    let last_input_tokens = last_context
-        .and_then(|c| c.last_input_tokens)
-        .or((input_tokens > 0 || cached_input_tokens > 0).then_some(input_tokens));
-    let last_cache_read_tokens = last_context
-        .and_then(|c| c.last_cache_read_tokens)
-        .or((cache_read > 0 || cache_create > 0 || input_tokens > 0).then_some(cache_read));
+    let last_input_tokens = last_context.and_then(|c| c.last_input_tokens).or_else(|| {
+        (allow_result_fallback && (input_tokens > 0 || cached_input_tokens > 0))
+            .then_some(input_tokens)
+    });
+    let last_cache_read_tokens =
+        last_context
+            .and_then(|c| c.last_cache_read_tokens)
+            .or_else(|| {
+                (allow_result_fallback && (cache_read > 0 || cache_create > 0 || input_tokens > 0))
+                    .then_some(cache_read)
+            });
     let last_cache_creation_tokens = last_context
         .and_then(|c| c.last_cache_creation_tokens)
-        .or((cache_create > 0).then_some(cache_create));
+        .or_else(|| {
+            (allow_result_fallback && (input_tokens > 0 || cached_input_tokens > 0))
+                .then_some(cache_create)
+        });
     let last_output_tokens = last_context
         .and_then(|c| c.last_output_tokens)
-        .or((output_tokens > 0).then_some(output_tokens));
+        .or_else(|| (allow_result_fallback && output_tokens > 0).then_some(output_tokens));
 
     let stats = TurnUsageStats {
         input_tokens,
@@ -1464,13 +1770,76 @@ fn flatten_tool_result_content(value: &Value) -> Option<String> {
             for item in items {
                 if let Some(s) = item.as_str() {
                     parts.push(s.to_owned());
+                } else if item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                {
+                    let mime = item
+                        .get("source")
+                        .and_then(|src| src.get("media_type"))
+                        .or_else(|| item.get("mimeType"))
+                        .or_else(|| item.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    let b64_len = item
+                        .get("source")
+                        .and_then(|src| src.get("data"))
+                        .or_else(|| item.get("data"))
+                        .and_then(Value::as_str)
+                        .map_or(0, str::len);
+                    let approx_kib = ((b64_len * 3) / 4).div_ceil(1024);
+                    parts.push(format!("[image: {mime}, ~{approx_kib} KiB]"));
                 } else if let Some(text) = item.get("text").and_then(Value::as_str) {
                     parts.push(text.to_owned());
                 }
             }
             (!parts.is_empty()).then(|| parts.join("\n"))
         }
-        other => serde_json::to_string(other).ok(),
+        other => serde_json::to_string(&strip_large_base64_fields(other)).ok(),
+    }
+}
+
+pub(crate) fn strip_large_base64_fields(value: &Value) -> Value {
+    match value {
+        Value::String(s)
+            if s.len() > 2048
+                && s.starts_with("data:")
+                && s[..s.len().min(128)].contains(";base64,") =>
+        {
+            let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
+            Value::String(format!("[binary payload omitted, ~{approx_kib} KiB]"))
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if let Value::String(s) = v
+                    && s.len() > 2048
+                    && (k.eq_ignore_ascii_case("data")
+                        || k.eq_ignore_ascii_case("blob")
+                        || k.eq_ignore_ascii_case("base64")
+                        || k.eq_ignore_ascii_case("image_url")
+                        || k.eq_ignore_ascii_case("imageUrl")
+                        || k.eq_ignore_ascii_case("image_base64")
+                        || k.eq_ignore_ascii_case("imageBase64")
+                        || k.eq_ignore_ascii_case("data_url")
+                        || k.eq_ignore_ascii_case("dataUrl")
+                        || ((k.eq_ignore_ascii_case("url") || k.eq_ignore_ascii_case("uri"))
+                            && s.starts_with("data:")))
+                {
+                    let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
+                    out.insert(
+                        k.clone(),
+                        Value::String(format!("[binary payload omitted, ~{approx_kib} KiB]")),
+                    );
+                } else {
+                    out.insert(k.clone(), strip_large_base64_fields(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_large_base64_fields).collect()),
+        other => other.clone(),
     }
 }
 
@@ -1508,7 +1877,17 @@ fn extract_error_value_string(val: &Value) -> Option<String> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.len() > 2048
+                && trimmed.starts_with("data:")
+                && trimmed[..trimmed.len().min(128)].contains(";base64,")
+            {
+                let approx_kib = ((trimmed.len() * 3) / 4).div_ceil(1024);
+                return Some(format!("[binary payload omitted, ~{approx_kib} KiB]"));
+            }
+            Some(trimmed.to_owned())
         }
         Value::Object(map) => map
             .get("message")
@@ -1517,9 +1896,9 @@ fn extract_error_value_string(val: &Value) -> Option<String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| serde_json::to_string(val).ok()),
+            .or_else(|| serde_json::to_string(&strip_large_base64_fields(val)).ok()),
         Value::Null => None,
-        other => serde_json::to_string(other).ok(),
+        other => serde_json::to_string(&strip_large_base64_fields(other)).ok(),
     }
 }
 
@@ -1925,5 +2304,129 @@ mod tests {
             }
             other => panic!("expected ContextCompacted, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stream_event_message_start_and_delta_preserve_single_request_context_on_multi_call_turn() {
+        let mut norm = StreamNormalizer::new(Some("sess-stream-usage".into()));
+
+        // Call 1 (via stream_event, proxy omits usage on assistant frame).
+        let start1 = parse_wire_message(
+            r#"{"type":"stream_event","session_id":"sess-stream-usage","event":{"type":"message_start","message":{"id":"msg_1","model":"deepseek-v4.1-flash","usage":{"input_tokens":12000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}}"#,
+        )
+        .expect("parse start1");
+        let _ = norm.normalize_message(start1);
+        let stop1 = parse_wire_message(
+            r#"{"type":"stream_event","session_id":"sess-stream-usage","event":{"type":"message_stop"}}"#,
+        )
+        .expect("parse stop1");
+        let _ = norm.normalize_message(stop1);
+
+        // Call 22 (final call): message_start carries prompt=0 (proxy style), message_delta carries
+        // real last-request context (749 fresh + 59648 cache_read = 60397) + 676 output.
+        let start2 = parse_wire_message(
+            r#"{"type":"stream_event","session_id":"sess-stream-usage","event":{"type":"message_start","message":{"id":"msg_22","model":"deepseek-v4.1-flash","usage":{"input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}}"#,
+        )
+        .expect("parse start2");
+        let _ = norm.normalize_message(start2);
+        let delta2 = parse_wire_message(
+            r#"{"type":"stream_event","session_id":"sess-stream-usage","event":{"type":"message_delta","usage":{"input_tokens":749,"cache_read_input_tokens":59648,"output_tokens":676}}}"#,
+        )
+        .expect("parse delta2");
+        match norm.normalize_message(delta2) {
+            NormalizedAction::Events(ev) => {
+                assert!(ev.iter().any(|e| matches!(
+                    e,
+                    AgentEvent::ContextUsageUpdated(stats)
+                        if stats.context_used_tokens == Some(60_397)
+                            && stats.last_input_tokens == Some(749)
+                            && stats.last_cache_read_tokens == Some(59_648)
+                            && stats.last_output_tokens == Some(676)
+                )));
+            }
+            other => panic!("expected ContextUsageUpdated from message_delta, got {other:?}"),
+        }
+
+        // Assistant frame omits usage (or carries output-only usage) — must NOT clobber 60397!
+        let asst = parse_wire_message(
+            r#"{"type":"assistant","session_id":"sess-stream-usage","message":{"id":"msg_22","model":"deepseek-v4.1-flash","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":0,"output_tokens":680}}}"#,
+        )
+        .expect("parse asst");
+        let _ = norm.normalize_message(asst);
+
+        // Final result carries 22-call cumulative totals (1.01M). Context MUST remain 60,397!
+        let res = parse_wire_message(
+            r#"{"type":"result","subtype":"success","session_id":"sess-stream-usage","num_turns":22,"total_cost_usd":1.01,"usage":{"input_tokens":80152,"cache_read_input_tokens":926976,"cache_creation_input_tokens":0,"output_tokens":6017},"modelUsage":{"deepseek-v4.1-flash":{"contextWindow":1000000}}}"#,
+        )
+        .expect("parse result");
+        match norm.normalize_message(res) {
+            NormalizedAction::Completed { outcome, .. } => {
+                let usage = outcome.usage.expect("turn usage");
+                assert_eq!(usage.context_used_tokens, Some(60_397));
+                assert_eq!(usage.last_input_tokens, Some(749));
+                assert_eq!(usage.last_cache_read_tokens, Some(59_648));
+                assert_eq!(usage.last_cache_creation_tokens, Some(0));
+                assert_eq!(usage.last_output_tokens, Some(680));
+                assert_eq!(usage.context_window, Some(1_000_000));
+                // Cumulative billing totals still preserved verbatim!
+                assert_eq!(usage.input_tokens, 80_152);
+                assert_eq!(usage.cached_input_tokens, 926_976);
+                assert_eq!(usage.output_tokens, 6_017);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_turn_result_without_per_call_usage_never_overcounts_context_window() {
+        let mut norm = StreamNormalizer::new(Some("sess-no-local-jsonl-999999".into()));
+        let res = parse_wire_message(
+            r#"{"type":"result","subtype":"success","session_id":"sess-no-local-jsonl-999999","num_turns":22,"total_cost_usd":1.01,"usage":{"input_tokens":80152,"cache_read_input_tokens":926976,"output_tokens":6017},"modelUsage":{"deepseek-v4.1-flash":{"contextWindow":1000000}}}"#,
+        )
+        .expect("parse result");
+        match norm.normalize_message(res) {
+            NormalizedAction::Completed { outcome, .. } => {
+                let usage = outcome.usage.expect("turn usage");
+                // Must NOT fabricate single-request context from 22-call cumulative sum!
+                assert_eq!(usage.context_used_tokens, None);
+                assert_eq!(usage.last_input_tokens, None);
+                assert_eq!(usage.last_cache_read_tokens, None);
+                // Cumulative totals still tracked accurately.
+                assert_eq!(usage.input_tokens, 80_152);
+                assert_eq!(usage.cached_input_tokens, 926_976);
+                assert_eq!(usage.output_tokens, 6_017);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_last_claude_session_context_usage_skips_sidechain_and_synthetic() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj = tmp.path().join("projects").join("-tmp-demo");
+        std::fs::create_dir_all(&proj).expect("mkdir");
+        let jsonl = proj.join("sess-heal-1.jsonl");
+        let content = concat!(
+            r#"{"type":"assistant","isSidechain":false,"message":{"model":"deepseek-v4.1-flash","usage":{"input_tokens":1000,"cache_read_input_tokens":10000,"output_tokens":100}}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":false,"message":{"model":"deepseek-v4.1-flash","usage":{"input_tokens":749,"cache_read_input_tokens":59648,"cache_creation_input_tokens":0,"output_tokens":676}}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"message":{"model":"deepseek-v4.1-flash","usage":{"input_tokens":500,"cache_read_input_tokens":1000,"output_tokens":50}}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":false,"message":{"model":"<synthetic>","usage":{"input_tokens":1,"cache_read_input_tokens":0,"output_tokens":1}}}"#,
+            "\n",
+        );
+        std::fs::write(&jsonl, content).expect("write jsonl");
+
+        let recovered = read_last_claude_session_context_usage_in_dirs(
+            "sess-heal-1",
+            &[tmp.path().to_path_buf()],
+        )
+        .expect("recovered context usage");
+        assert_eq!(recovered.context_used_tokens, Some(60_397));
+        assert_eq!(recovered.last_input_tokens, Some(749));
+        assert_eq!(recovered.last_cache_read_tokens, Some(59_648));
+        assert_eq!(recovered.last_cache_creation_tokens, Some(0));
+        assert_eq!(recovered.last_output_tokens, Some(676));
     }
 }

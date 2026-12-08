@@ -223,8 +223,18 @@ fn build_header(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> 
     // Top-level segmented switcher: `账号额度 | 用量分析` (Quotas first, uniform `ty_caption` weight).
     let mut top_tabs = segmented_track("usage-top-tabs", t);
     let tab_specs: [(&'static str, &'static str, UsageTopTab, Option<Color>); 2] = [
-        ("usage-top-tab-quotas", "账号额度", UsageTopTab::Quotas, quota_alert_dot),
-        ("usage-top-tab-analytics", "用量分析", UsageTopTab::Analytics, None),
+        (
+            "usage-top-tab-quotas",
+            "账号额度",
+            UsageTopTab::Quotas,
+            quota_alert_dot,
+        ),
+        (
+            "usage-top-tab-analytics",
+            "用量分析",
+            UsageTopTab::Analytics,
+            None,
+        ),
     ];
     for (el_key, label, tab, dot_color) in tab_specs {
         let active = state.usage.top_tab == tab;
@@ -315,9 +325,13 @@ fn build_header(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> 
     )
     .child(icon(&icons::REFRESH, 13.0).color(t.text_secondary))
     .child(
-        text(if refresh_busy { "同步中…" } else { "刷新" })
-            .font(t.ty_caption)
-            .color(t.text_primary),
+        text(if refresh_busy {
+            "同步中…"
+        } else {
+            "刷新"
+        })
+        .font(t.ty_caption)
+        .color(t.text_primary),
     );
     right_controls = right_controls.child(refresh_btn);
 
@@ -338,11 +352,7 @@ fn build_header(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> 
         .child(hairline(t.hairline))
 }
 
-fn build_auto_refresh_dropdown(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_auto_refresh_dropdown(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let open = state.usage.open_dropdown == Some(UsageDropdownKind::RefreshInterval);
     let label = match state.usage.refresh_interval_secs {
         0 => "自动：关".to_owned(),
@@ -374,11 +384,13 @@ fn build_auto_refresh_dropdown(
         trigger = trigger.hover(t.hover).press(t.selected);
     }
     trigger = trigger
-        .child(icon(&icons::CLOCK, 12.0).color(if state.usage.refresh_interval_secs > 0 {
-            t.text_secondary
-        } else {
-            t.text_muted
-        }))
+        .child(
+            icon(&icons::CLOCK, 12.0).color(if state.usage.refresh_interval_secs > 0 {
+                t.text_secondary
+            } else {
+                t.text_muted
+            }),
+        )
         .child(text(label).font(t.ty_caption).color(t.text_primary))
         .child(icon(&icons::CHEVRON_DOWN, 11.0).color(t.text_muted));
 
@@ -419,11 +431,7 @@ fn build_auto_refresh_dropdown(
     trigger
 }
 
-fn build_date_range_trigger(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_date_range_trigger(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let open = state.usage.open_dropdown == Some(UsageDropdownKind::DateRange);
     let label = active_range_button_label(state);
     let mut trigger = instant_interactive(
@@ -797,7 +805,11 @@ fn build_date_field_tag(
             .h(28.0)
             .radius(6.0)
             .center()
-            .fill(if active { t.selected } else { Color::TRANSPARENT })
+            .fill(if active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
             .cursor(t.interactive_cursor())
             .on_press(on_press),
     );
@@ -1026,8 +1038,8 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
         .instance_filter
         .as_deref()
         .and_then(|id| agents.iter().find(|a| a.id == id));
-    let inst_label = selected_agent
-        .map_or_else(|| "全部实例".to_owned(), |a| a.display_name.clone());
+    let inst_label =
+        selected_agent.map_or_else(|| "全部实例".to_owned(), |a| a.display_name.clone());
     let inst_open = state.usage.open_dropdown == Some(UsageDropdownKind::Instance);
     let mut inst_dd = instant_interactive(
         row()
@@ -1064,15 +1076,13 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
         ));
     }
     inst_dd = inst_dd
-        .child(
-            text(inst_label)
-                .font(t.ty_caption)
-                .color(if state.usage.instance_filter.is_some() {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }),
-        )
+        .child(text(inst_label).font(t.ty_caption).color(
+            if state.usage.instance_filter.is_some() {
+                t.text_primary
+            } else {
+                t.text_secondary
+            },
+        ))
         .child(icon(&icons::CHEVRON_DOWN, 11.0).color(t.text_muted));
 
     if inst_open {
@@ -1467,11 +1477,7 @@ fn build_hero_kpi_strip(state: &DesktopState, t: &PigcodeTheme) -> El {
                                 .radius(5.0)
                                 .fill(inner_surface)
                                 .border(0.5, t.hairline)
-                                .child(
-                                    text(total_exact)
-                                        .font(t.ty_cv_mono_sm)
-                                        .color(t.text_muted),
-                                ),
+                                .child(text(total_exact).font(t.ty_cv_mono_sm).color(t.text_muted)),
                         ),
                 ),
         );
@@ -1711,19 +1717,15 @@ fn build_trend_chart_section(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     let chart_body = match state.usage.summary.as_ref() {
         Some(s) if !s.buckets.is_empty() => build_smooth_area_chart(state, s, t),
-        _ => el()
-            .w_full()
-            .h(180.0)
-            .center()
-            .child(
-                text(if state.usage.loading {
-                    "正在聚合本地消耗趋势…"
-                } else {
-                    "当前筛选范围内暂无消耗数据"
-                })
-                .font(t.ty_caption)
-                .color(t.text_muted),
-            ),
+        _ => el().w_full().h(180.0).center().child(
+            text(if state.usage.loading {
+                "正在聚合本地消耗趋势…"
+            } else {
+                "当前筛选范围内暂无消耗数据"
+            })
+            .font(t.ty_caption)
+            .color(t.text_muted),
+        ),
     };
 
     col()
@@ -1868,7 +1870,10 @@ fn build_smooth_area_chart(
             (
                 "缓存命中",
                 c_read,
-                buckets.iter().map(|b| b.cached_input_tokens as f64).collect(),
+                buckets
+                    .iter()
+                    .map(|b| b.cached_input_tokens as f64)
+                    .collect(),
             ),
             (
                 "新增输入",
@@ -1878,7 +1883,10 @@ fn build_smooth_area_chart(
             (
                 "缓存写入",
                 c_write,
-                buckets.iter().map(|b| b.cache_creation_tokens as f64).collect(),
+                buckets
+                    .iter()
+                    .map(|b| b.cache_creation_tokens as f64)
+                    .collect(),
             ),
             (
                 "输出",
@@ -1923,12 +1931,11 @@ fn build_smooth_area_chart(
     // Legend bar (rest) or live per-bucket breakdown (hover)
     let readout_row = if let Some(idx) = hovered {
         let b = &buckets[idx];
-        let mut r = row()
-            .w_full()
-            .h(22.0)
-            .gap(12.0)
-            .center_y()
-            .child(text(b.label.clone()).font(t.ty_cv_mono_sm).color(t.text_primary));
+        let mut r = row().w_full().h(22.0).gap(12.0).center_y().child(
+            text(b.label.clone())
+                .font(t.ty_cv_mono_sm)
+                .color(t.text_primary),
+        );
         match metric {
             UsageChartMetric::Tokens if has_channel_detail => {
                 for (lbl, col_c, val) in [
@@ -2087,10 +2094,12 @@ fn build_smooth_area_chart(
     .a11y_hidden();
 
     // Transparent hover-tracking hit columns aligned to each point's Voronoi band
-    let mut hit_row = row()
-        .key("usage-chart-hit-overlay")
-        .px(8.0)
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    let mut hit_row = row().key("usage-chart-hit-overlay").px(8.0).pin(
+        Some(0.0),
+        Some(0.0),
+        Some(0.0),
+        Some(0.0),
+    );
     for idx in 0..buckets.len() {
         let weight = if buckets.len() > 1 && (idx == 0 || idx + 1 == buckets.len()) {
             0.5
@@ -2178,7 +2187,8 @@ fn build_smooth_area_chart(
         } else {
             row().grow(weight).h_full().center()
         };
-        axis_labels = axis_labels.child(cell.child(text(lbl).font(t.ty_small).color(fg).truncate()));
+        axis_labels =
+            axis_labels.child(cell.child(text(lbl).font(t.ty_small).color(fg).truncate()));
     }
     let axis_row = row()
         .w_full()
@@ -2219,13 +2229,18 @@ fn build_detail_section(
         }));
     }
 
-    let count_caption = state.usage.summary.as_ref().map_or_else(String::new, |s| {
-        match state.usage.detail_tab {
-            UsageDetailTab::RecentLogs => format!("共 {} 条", format_int_commas(s.total_log_count)),
-            UsageDetailTab::ByModel => format!("{} 个模型", s.by_model.len()),
-            UsageDetailTab::ByInstance => format!("{} 个实例", s.by_instance.len()),
-        }
-    });
+    let count_caption =
+        state
+            .usage
+            .summary
+            .as_ref()
+            .map_or_else(String::new, |s| match state.usage.detail_tab {
+                UsageDetailTab::RecentLogs => {
+                    format!("共 {} 条", format_int_commas(s.total_log_count))
+                }
+                UsageDetailTab::ByModel => format!("{} 个模型", s.by_model.len()),
+                UsageDetailTab::ByInstance => format!("{} 个实例", s.by_instance.len()),
+            });
 
     let sort_control = match state.usage.detail_tab {
         UsageDetailTab::RecentLogs => build_log_sort_dropdown(state, t, layer),
@@ -2266,11 +2281,7 @@ fn build_detail_section(
         .child(table)
 }
 
-fn build_log_sort_dropdown(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_log_sort_dropdown(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let open = state.usage.open_dropdown == Some(UsageDropdownKind::LogSort);
     let label = log_sort_label(state.usage.sort_by);
     let mut trigger = instant_interactive(
@@ -2341,11 +2352,7 @@ fn build_log_sort_dropdown(
     trigger
 }
 
-fn build_agg_sort_dropdown(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_agg_sort_dropdown(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let open = state.usage.open_dropdown == Some(UsageDropdownKind::AggSort);
     let label = state.usage.agg_sort_by.label();
     let mut trigger = instant_interactive(
@@ -2437,8 +2444,14 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
         .py(7.0)
         .gap(10.0)
         .center_y()
-        .child(el().w(w_time).child(text("时间").font(t.ty_small).color(t.text_muted)))
-        .child(el().w(w_inst).child(text("实例").font(t.ty_small).color(t.text_muted)))
+        .child(
+            el().w(w_time)
+                .child(text("时间").font(t.ty_small).color(t.text_muted)),
+        )
+        .child(
+            el().w(w_inst)
+                .child(text("实例").font(t.ty_small).color(t.text_muted)),
+        )
         .child(
             el().grow(1.0)
                 .shrink()
@@ -2466,7 +2479,11 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
                 .child(text("费用").font(t.ty_small).color(t.text_muted)),
         );
 
-    let mut list = col().w_full().min_w(0.0).child(header).child(hairline(t.hairline));
+    let mut list = col()
+        .w_full()
+        .min_w(0.0)
+        .child(header)
+        .child(hairline(t.hairline));
 
     for (idx, entry) in summary.recent_logs.iter().enumerate() {
         let selected = state.usage.selected_log_id.as_deref() == Some(entry.id.as_str());
@@ -2492,24 +2509,25 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
             String::new()
         };
 
-        let (perf_primary, perf_sub) = match (entry.output_tps, entry.latency_ms, entry.first_token_ms) {
-            (Some(tps), Some(lat), Some(ft)) => (
-                format_tps(tps),
-                format!(
-                    "{} · 首 {}",
-                    format_latency_short(lat),
-                    format_latency_short(ft)
+        let (perf_primary, perf_sub) =
+            match (entry.output_tps, entry.latency_ms, entry.first_token_ms) {
+                (Some(tps), Some(lat), Some(ft)) => (
+                    format_tps(tps),
+                    format!(
+                        "{} · 首 {}",
+                        format_latency_short(lat),
+                        format_latency_short(ft)
+                    ),
                 ),
-            ),
-            (Some(tps), Some(lat), None) => (format_tps(tps), format_latency_short(lat)),
-            (Some(tps), None, _) => (format_tps(tps), String::new()),
-            (None, Some(lat), Some(ft)) => (
-                format_latency_short(lat),
-                format!("首字 {}", format_latency_short(ft)),
-            ),
-            (None, Some(lat), None) => (format_latency_short(lat), String::new()),
-            (None, None, _) => ("—".to_owned(), String::new()),
-        };
+                (Some(tps), Some(lat), None) => (format_tps(tps), format_latency_short(lat)),
+                (Some(tps), None, _) => (format_tps(tps), String::new()),
+                (None, Some(lat), Some(ft)) => (
+                    format_latency_short(lat),
+                    format!("首字 {}", format_latency_short(ft)),
+                ),
+                (None, Some(lat), None) => (format_latency_short(lat), String::new()),
+                (None, None, _) => ("—".to_owned(), String::new()),
+            };
 
         let cost_text = entry
             .cost_usd
@@ -2556,7 +2574,12 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
                     .color(t.text_primary),
             );
             if !cache_sub.is_empty() {
-                c = c.child(text(cache_sub).font(t.ty_small).color(t.text_muted).truncate());
+                c = c.child(
+                    text(cache_sub)
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate(),
+                );
             }
             c
         };
@@ -2568,23 +2591,33 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
                     .color(t.text_primary),
             );
             if !out_sub.is_empty() {
-                c = c.child(text(out_sub).font(t.ty_small).color(t.text_muted).truncate());
+                c = c.child(
+                    text(out_sub)
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate(),
+                );
             }
             c
         };
 
         let perf_col = {
             let mut c = col().w(w_perf).items_end().gap(1.0).child(
-                text(perf_primary)
-                    .font(t.ty_cv_mono_sm)
-                    .color(if entry.output_tps.is_some() || entry.latency_ms.is_some() {
+                text(perf_primary).font(t.ty_cv_mono_sm).color(
+                    if entry.output_tps.is_some() || entry.latency_ms.is_some() {
                         t.text_primary
                     } else {
                         t.text_muted
-                    }),
+                    },
+                ),
             );
             if !perf_sub.is_empty() {
-                c = c.child(text(perf_sub).font(t.ty_small).color(t.text_muted).truncate());
+                c = c.child(
+                    text(perf_sub)
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate(),
+                );
             }
             c
         };
@@ -2688,9 +2721,15 @@ fn build_pagination_bar(
 
     if total_pages > 1 {
         pager = pager
-            .child(build_pager_btn("usage-page-first", "首页", can_prev, t, |s| {
-                s.set_usage_page(0);
-            }))
+            .child(build_pager_btn(
+                "usage-page-first",
+                "首页",
+                can_prev,
+                t,
+                |s| {
+                    s.set_usage_page(0);
+                },
+            ))
             .child(build_pager_btn(
                 "usage-page-prev",
                 "上一页",
@@ -2792,7 +2831,10 @@ fn build_by_model_table(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .min_w(120.0)
                 .child(text("模型").font(t.ty_small).color(t.text_muted)),
         )
-        .child(el().w(104.0).child(text("占比").font(t.ty_small).color(t.text_muted)))
+        .child(
+            el().w(104.0)
+                .child(text("占比").font(t.ty_small).color(t.text_muted)),
+        )
         .child(
             el().w(78.0)
                 .justify_end()
@@ -2824,7 +2866,11 @@ fn build_by_model_table(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .child(text("估算费用").font(t.ty_small).color(t.text_muted)),
         );
 
-    let mut list = col().w_full().min_w(0.0).child(header).child(hairline(t.hairline));
+    let mut list = col()
+        .w_full()
+        .min_w(0.0)
+        .child(header)
+        .child(hairline(t.hairline));
     for (idx, m) in rows.iter().enumerate() {
         let share = (m.total_tokens as f64 / total_tokens * 100.0).clamp(0.0, 100.0);
         let selected = state.usage.model_filter.as_deref() == Some(m.model_id.as_str());
@@ -2904,13 +2950,17 @@ fn build_by_model_table(state: &DesktopState, t: &PigcodeTheme) -> El {
                 ),
             )
             .child(
-                el().w(86.0).justify_end().child(
-                    text(tps_str).font(t.ty_caption).color(if m.avg_output_tps.is_some() {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
-                ),
+                el().w(86.0)
+                    .justify_end()
+                    .child(
+                        text(tps_str)
+                            .font(t.ty_caption)
+                            .color(if m.avg_output_tps.is_some() {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            }),
+                    ),
             )
             .child(
                 el().w(62.0).justify_end().child(
@@ -2920,13 +2970,17 @@ fn build_by_model_table(state: &DesktopState, t: &PigcodeTheme) -> El {
                 ),
             )
             .child(
-                el().w(78.0).justify_end().child(
-                    text(cost_str).font(t.ty_caption).color(if m.cost_usd.is_some() {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
-                ),
+                el().w(78.0)
+                    .justify_end()
+                    .child(
+                        text(cost_str)
+                            .font(t.ty_caption)
+                            .color(if m.cost_usd.is_some() {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            }),
+                    ),
             );
 
         list = list.child(r);
@@ -2975,7 +3029,10 @@ fn build_by_instance_table(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .min_w(120.0)
                 .child(text("实例").font(t.ty_small).color(t.text_muted)),
         )
-        .child(el().w(116.0).child(text("占比").font(t.ty_small).color(t.text_muted)))
+        .child(
+            el().w(116.0)
+                .child(text("占比").font(t.ty_small).color(t.text_muted)),
+        )
         .child(
             el().w(92.0)
                 .justify_end()
@@ -3002,15 +3059,20 @@ fn build_by_instance_table(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .child(text("估算费用").font(t.ty_small).color(t.text_muted)),
         );
 
-    let mut list = col().w_full().min_w(0.0).child(header).child(hairline(t.hairline));
+    let mut list = col()
+        .w_full()
+        .min_w(0.0)
+        .child(header)
+        .child(hairline(t.hairline));
     for (idx, inst) in rows.iter().enumerate() {
-        let color =
-            instance_chart_color(&inst.provider_kind, inst.accent_color.as_deref(), t.dark);
+        let color = instance_chart_color(&inst.provider_kind, inst.accent_color.as_deref(), t.dark);
         let selected = state.usage.instance_filter.as_deref() == Some(inst.instance_id.as_str());
         let iid = inst.instance_id.clone();
 
         let hit_str = format!("{:.1}%", inst.cache_hit_rate * 100.0);
-        let tps_str = inst.avg_output_tps.map_or_else(|| "—".to_owned(), format_tps);
+        let tps_str = inst
+            .avg_output_tps
+            .map_or_else(|| "—".to_owned(), format_tps);
         let cost_str = inst
             .cost_usd
             .map_or_else(|| "未定价".to_owned(), format_cost_usd);
@@ -3081,13 +3143,15 @@ fn build_by_instance_table(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .child(text(hit_str).font(t.ty_caption).color(t.text_secondary)),
             )
             .child(
-                el().w(90.0).justify_end().child(
-                    text(tps_str).font(t.ty_caption).color(if inst.avg_output_tps.is_some() {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
-                ),
+                el().w(90.0)
+                    .justify_end()
+                    .child(text(tps_str).font(t.ty_caption).color(
+                        if inst.avg_output_tps.is_some() {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        },
+                    )),
             )
             .child(
                 el().w(64.0).justify_end().child(
@@ -3097,13 +3161,17 @@ fn build_by_instance_table(state: &DesktopState, t: &PigcodeTheme) -> El {
                 ),
             )
             .child(
-                el().w(82.0).justify_end().child(
-                    text(cost_str).font(t.ty_caption).color(if inst.cost_usd.is_some() {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
-                ),
+                el().w(82.0)
+                    .justify_end()
+                    .child(
+                        text(cost_str)
+                            .font(t.ty_caption)
+                            .color(if inst.cost_usd.is_some() {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            }),
+                    ),
             );
 
         list = list.child(r);
@@ -3133,16 +3201,13 @@ fn build_share_cell(pct: f64, color: Color, width: f32, t: &PigcodeTheme) -> El 
     .h(4.0)
     .a11y_hidden();
 
-    row()
-        .w(width)
-        .gap(8.0)
-        .center_y()
-        .child(bar)
-        .child(
-            el().w(38.0)
-                .justify_end()
-                .child(text(format!("{pct:.1}%")).font(t.ty_small).color(t.text_muted)),
-        )
+    row().w(width).gap(8.0).center_y().child(bar).child(
+        el().w(38.0).justify_end().child(
+            text(format!("{pct:.1}%"))
+                .font(t.ty_small)
+                .color(t.text_muted),
+        ),
+    )
 }
 
 // ============================================================================
@@ -3376,7 +3441,12 @@ fn build_request_detail_drawer(
             row()
                 .w_full()
                 .center_y()
-                .child(text("Token 构成").font(t.ty_small).color(t.text_muted).grow(1.0))
+                .child(
+                    text("Token 构成")
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .grow(1.0),
+                )
                 .child(
                     text(format!("合计 {}", format_int_commas(total_tokens)))
                         .font(t.ty_small)
@@ -3419,27 +3489,43 @@ fn build_request_detail_drawer(
             row()
                 .w_full()
                 .center_y()
-                .child(text("费用拆分").font(t.ty_small).color(t.text_muted).grow(1.0))
                 .child(
-                    text(log.cost_usd.map_or_else(|| "未定价".to_owned(), format_usd_6))
+                    text("费用拆分")
                         .font(t.ty_small)
-                        .color(if log.cost_usd.is_some() {
-                            t.text_primary
-                        } else {
-                            t.text_muted
-                        }),
+                        .color(t.text_muted)
+                        .grow(1.0),
+                )
+                .child(
+                    text(
+                        log.cost_usd
+                            .map_or_else(|| "未定价".to_owned(), format_usd_6),
+                    )
+                    .font(t.ty_small)
+                    .color(if log.cost_usd.is_some() {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    }),
                 ),
         )
         .child(hairline(t.hairline));
 
     if let Some(total_c) = log.cost_usd {
         if let Some(in_c) = log.input_cost_usd {
-            cost_section =
-                cost_section.child(build_drawer_kv_row("输入成本", &format_usd_6(in_c), None, t));
+            cost_section = cost_section.child(build_drawer_kv_row(
+                "输入成本",
+                &format_usd_6(in_c),
+                None,
+                t,
+            ));
         }
         if let Some(out_c) = log.output_cost_usd {
-            cost_section =
-                cost_section.child(build_drawer_kv_row("输出成本", &format_usd_6(out_c), None, t));
+            cost_section = cost_section.child(build_drawer_kv_row(
+                "输出成本",
+                &format_usd_6(out_c),
+                None,
+                t,
+            ));
         }
         if let Some(cr_c) = log.cache_read_cost_usd {
             cost_section = cost_section.child(build_drawer_kv_row(
@@ -3459,7 +3545,12 @@ fn build_request_detail_drawer(
         }
         cost_section = cost_section
             .child(hairline(t.hairline))
-            .child(build_drawer_kv_row("总费用", &format_usd_6(total_c), None, t));
+            .child(build_drawer_kv_row(
+                "总费用",
+                &format_usd_6(total_c),
+                None,
+                t,
+            ));
     } else {
         cost_section = cost_section.child(
             text("当前模型为免费或未收录至公开费率表，未估算费用。")
@@ -3618,12 +3709,7 @@ fn build_drawer_metric_cell(label: &str, value: &str, sub: &str, t: &PigcodeThem
         .child(text(sub).font(t.ty_small).color(t.text_muted).truncate())
 }
 
-fn build_drawer_kv_row(
-    label: &str,
-    value: &str,
-    dot_color: Option<Color>,
-    t: &PigcodeTheme,
-) -> El {
+fn build_drawer_kv_row(label: &str, value: &str, dot_color: Option<Color>, t: &PigcodeTheme) -> El {
     let mut left = row().gap(6.0).center_y();
     if let Some(dc) = dot_color {
         left = left.child(el().size(6.0, 6.0).radius(3.0).fill(dc));
@@ -3723,7 +3809,11 @@ fn resolve_selected_quota_instance<'a>(
     }
     agents
         .iter()
-        .find(|a| a.usage_limits.as_ref().is_some_and(|u| !u.windows.is_empty()))
+        .find(|a| {
+            a.usage_limits
+                .as_ref()
+                .is_some_and(|u| !u.windows.is_empty())
+        })
         .or_else(|| agents.first())
 }
 
@@ -3771,10 +3861,12 @@ fn short_window_chip_label(win: &AgentUsageWindow) -> String {
     {
         return "5H".to_owned();
     }
-    if suffix.contains("每周") || suffix.contains("周") || win.kind == AgentUsageWindowKind::Weekly {
+    if suffix.contains("每周") || suffix.contains("周") || win.kind == AgentUsageWindowKind::Weekly
+    {
         return "周".to_owned();
     }
-    if suffix.contains("每月") || suffix.contains("月") || win.kind == AgentUsageWindowKind::Monthly {
+    if suffix.contains("每月") || suffix.contains("月") || win.kind == AgentUsageWindowKind::Monthly
+    {
         return "月".to_owned();
     }
     suffix.chars().take(4).collect()
@@ -3830,7 +3922,11 @@ fn quota_account_rail_subtitle(inst: &AgentInstanceOption) -> String {
 }
 
 /// Evaluates linear pacing delta (`remaining_frac - time_left_frac`) into a subtle status hint.
-fn pacing_status_hint(remaining_pct: f64, pacing: Option<f32>, t: &PigcodeTheme) -> Option<(&'static str, Color)> {
+fn pacing_status_hint(
+    remaining_pct: f64,
+    pacing: Option<f32>,
+    t: &PigcodeTheme,
+) -> Option<(&'static str, Color)> {
     let p = pacing? as f64;
     let rem_frac = (remaining_pct / 100.0).clamp(0.0, 1.0);
     let delta = rem_frac - p;
@@ -3948,7 +4044,11 @@ fn build_quota_account_rail(
         }
         right_meta = right_meta.child(text(pct_label).font(t.ty_cv_mono_sm).color(pct_color));
 
-        let icon_tile_bg = if is_selected { inner_surface } else { t.field_bg };
+        let icon_tile_bg = if is_selected {
+            inner_surface
+        } else {
+            t.field_bg
+        };
         let top_line = row()
             .w_full()
             .min_w(0.0)
@@ -4161,7 +4261,11 @@ fn build_quota_account_header_card(
         row()
             .key(format!("usage-pin-ring-{}", inst.id))
             .role("button")
-            .label(if pinned { "取消固定圆环" } else { "固定到圆环" })
+            .label(if pinned {
+                "取消固定圆环"
+            } else {
+                "固定到圆环"
+            })
             .h(30.0)
             .px(10.0)
             .radius(8.0)
@@ -4183,19 +4287,19 @@ fn build_quota_account_header_card(
         pin_btn = pin_btn.hover(t.hover).press(t.selected);
     }
     pin_btn = pin_btn
-        .child(icon(&icons::PIN, 12.0).color(if pinned {
-            t.text_primary
-        } else {
-            t.text_muted
-        }))
+        .child(icon(&icons::PIN, 12.0).color(if pinned { t.text_primary } else { t.text_muted }))
         .child(
-            text(if pinned { "圆环已固定" } else { "固定到圆环" })
-                .font(t.ty_small)
-                .color(if pinned {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }),
+            text(if pinned {
+                "圆环已固定"
+            } else {
+                "固定到圆环"
+            })
+            .font(t.ty_small)
+            .color(if pinned {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }),
         );
 
     let analytics_btn = instant_interactive(
@@ -4290,17 +4394,12 @@ fn build_quota_gauge_card(
         .find(|p| p.windows.iter().any(|(w, _)| w.id == focused.id))
         .unwrap_or(&pools[0]);
 
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(8.0)
-        .child(
-            text("核心额度")
-                .font(t.ty_caption)
-                .color(t.text_primary)
-                .grow(1.0),
-        );
+    let mut header = row().w_full().min_w(0.0).center_y().gap(8.0).child(
+        text("核心额度")
+            .font(t.ty_caption)
+            .color(t.text_primary)
+            .grow(1.0),
+    );
 
     if active_pool.windows.len() > 1 {
         let mut switcher = row()
@@ -4562,10 +4661,7 @@ fn build_radial_quota_gauge(
                 .truncate(),
         );
 
-    el().w_full()
-        .h(144.0)
-        .child(arc)
-        .child(center_readout)
+    el().w_full().h(144.0).child(arc).child(center_readout)
 }
 
 /// Right cockpit card: grouped quota pools / windows with hatched progress tracks,
@@ -4991,21 +5087,15 @@ fn build_quota_local_usage_card(
 
     if models.is_empty() {
         return card.child(
-            el().w_full()
-                .py(18.0)
-                .center()
-                .child(
-                    text("暂无该实例的模型消耗记录，发起对话或点击「刷新」同步本地日志")
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
+            el().w_full().py(18.0).center().child(
+                text("暂无该实例的模型消耗记录，发起对话或点击「刷新」同步本地日志")
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            ),
         );
     }
 
-    let max_tokens = models
-        .first()
-        .map(|m| m.total_tokens.max(1))
-        .unwrap_or(1);
+    let max_tokens = models.first().map(|m| m.total_tokens.max(1)).unwrap_or(1);
 
     let mut list = col()
         .w_full()
@@ -5120,7 +5210,9 @@ fn mount_dropdown_surface(
         .fill(Color::TRANSPARENT),
     );
     let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
-    layer.push(popover::anchored(&t.kit, surface, anchor_key, placement, 6.0));
+    layer.push(popover::anchored(
+        &t.kit, surface, anchor_key, placement, 6.0,
+    ));
 }
 
 fn segmented_track(key: impl Into<String>, t: &PigcodeTheme) -> El {
@@ -5334,7 +5426,10 @@ fn active_range_button_label(state: &DesktopState) -> String {
                 .usage
                 .custom_start_ms
                 .and_then(|ms| Local.timestamp_millis_opt(ms).single())
-                .map_or_else(|| "自定义".to_owned(), |dt| dt.format("%m-%d %H:%M").to_string());
+                .map_or_else(
+                    || "自定义".to_owned(),
+                    |dt| dt.format("%m-%d %H:%M").to_string(),
+                );
             if state.usage.custom_live_end {
                 format!("{s_lbl} → 至今")
             } else {
@@ -5342,7 +5437,10 @@ fn active_range_button_label(state: &DesktopState) -> String {
                     .usage
                     .custom_end_ms
                     .and_then(|ms| Local.timestamp_millis_opt(ms).single())
-                    .map_or_else(|| "结束".to_owned(), |dt| dt.format("%m-%d %H:%M").to_string());
+                    .map_or_else(
+                        || "结束".to_owned(),
+                        |dt| dt.format("%m-%d %H:%M").to_string(),
+                    );
                 format!("{s_lbl} → {e_lbl}")
             }
         }
@@ -5470,21 +5568,15 @@ fn format_tps(tps: f64) -> String {
 }
 
 fn format_timestamp_short(ms: i64) -> String {
-    Local
-        .timestamp_millis_opt(ms)
-        .single()
-        .map_or_else(
-            || "—".to_owned(),
-            |dt| dt.format("%m-%d %H:%M:%S").to_string(),
-        )
+    Local.timestamp_millis_opt(ms).single().map_or_else(
+        || "—".to_owned(),
+        |dt| dt.format("%m-%d %H:%M:%S").to_string(),
+    )
 }
 
 fn format_timestamp_full(ms: i64) -> String {
-    Local
-        .timestamp_millis_opt(ms)
-        .single()
-        .map_or_else(
-            || "—".to_owned(),
-            |dt| dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-        )
+    Local.timestamp_millis_opt(ms).single().map_or_else(
+        || "—".to_owned(),
+        |dt| dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+    )
 }

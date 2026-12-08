@@ -18,8 +18,8 @@ use rune::{
 use rune_kit::{Placement, Switch, TextArea, TextInput, popover, scrim};
 
 use crate::state::{
-    ApprovalDecision, DesktopState, HomeView, RunningSendMode, SCHEDULE_PRESETS, ScheduledTask,
-    SplitterId, TERMINAL_DRAWER_DEFAULT_FRAC,
+    ApprovalDecision, DesktopState, FloatingChatMode, HomeView, RunningSendMode, SCHEDULE_PRESETS,
+    ScheduledTask, SplitterId, TERMINAL_DRAWER_DEFAULT_FRAC,
 };
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
 use crate::ui::icons;
@@ -1500,6 +1500,11 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .pt(8.0)
         .pb(12.0)
         .items_center()
+        .on_layout(|s: &mut DesktopState, rect| {
+            if rect[3] > 20.0 {
+                s.composer_dock_height = rect[3];
+            }
+        })
         .child(dock_inner);
 
     let conversation_col = col()
@@ -1509,6 +1514,11 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
+        .on_layout(|s: &mut DesktopState, rect| {
+            if rect[2] > 100.0 && rect[3] > 100.0 {
+                s.conversation_col_size = [rect[2], rect[3]];
+            }
+        })
         .child(transcript)
         .child(bottom_dock);
 
@@ -1537,6 +1547,557 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .child(header)
         .children(offline_banner)
         .child(body_content)
+}
+
+/// Builds the 7-anchor draggable Floating Conversation Host overlaid on top of
+/// Side Pane Full View (`⇧⌘F`) when viewing a preview tab (`FullViewSurface::SidePane`).
+///
+/// Shares the single `state.composer` (`"composer_input"`) and active thread timeline so users
+/// can send prompts, review replies, approve requests, and inspect the transcript without leaving
+/// 100% full-width Browser / Files / Diff / Terminal previews.
+pub fn build_full_view_floating_chat(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let fv = &state.workbench.full_view_chat;
+    let pos = fv.resolved_position();
+    let cursor = t.interactive_cursor();
+    let is_running = state.is_active_thread_running();
+    let has_pending = if state.live_mode {
+        state
+            .active_timeline()
+            .and_then(|tl| tl.first_pending_request())
+            .is_some()
+    } else {
+        state.approval_decision == ApprovalDecision::Pending
+    };
+
+    if fv.floating_mode == FloatingChatMode::Minimized {
+        let dot_color = if has_pending {
+            Some(t.warning)
+        } else if is_running {
+            Some(t.primary_bg)
+        } else {
+            None
+        };
+        let drag_cursor = if fv.drag_pos.is_some() {
+            Cursor::Grabbing
+        } else {
+            Cursor::Grab
+        };
+        let mut orb = el()
+            .key("wb-floating-chat-minimized")
+            .role("button")
+            .label("恢复浮动对话窗")
+            .help("点击恢复对话，拖动停靠 7 锚点")
+            .absolute(pos[0], pos[1])
+            .size(48.0, 48.0)
+            .radius(24.0)
+            .center()
+            .fill(t.elevated_bg)
+            .border(1.0, t.control_border)
+            .box_shadow(t.overlay_shadow_key)
+            .cursor(drag_cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+                let is_click = s.workbench.full_view_chat.handle_drag(d.dx, d.dy, d.phase);
+                if is_click {
+                    s.set_full_view_floating_mode(FloatingChatMode::Collapsed, Some(tx));
+                } else {
+                    tx.instant();
+                }
+            })
+            .child(icon(&icons::MESSAGE_SQUARE, 18.0).color(t.text_primary));
+        if let Some(color) = dot_color {
+            orb = orb.child(
+                el().absolute(33.0, 7.0)
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(color)
+                    .border(1.0, t.elevated_bg)
+                    .a11y_hidden(),
+            );
+        }
+        return orb;
+    }
+
+    let width = fv.floating_width();
+    let title = state
+        .active_thread()
+        .map(|th| th.title.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("新会话");
+
+    let pending_card = if state.live_mode {
+        state
+            .active_timeline()
+            .and_then(|tl| tl.first_pending_request())
+            .map(|req| build_live_pending_request_card(req, state, t))
+    } else if state.approval_decision == ApprovalDecision::Pending
+        && !matches!(state.home_view, HomeView::NewThread | HomeView::Schedules)
+    {
+        Some(build_approval_card(state, t))
+    } else {
+        None
+    };
+
+    let composer_card = build_floating_composer_card(state, t, layer);
+    let drag_cursor = if fv.drag_pos.is_some() {
+        Cursor::Grabbing
+    } else {
+        Cursor::Grab
+    };
+
+    mount_full_view_chat_menu(state, t, layer);
+
+    let icon_ctrl = |key: &'static str,
+                     label: &'static str,
+                     glyph: &'static Icon,
+                     on_click: fn(&mut DesktopState, &mut Tx)| {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .help(label)
+            .size(22.0, 22.0)
+            .radius(5.0)
+            .center()
+            .cursor(cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(on_click)
+            .child(icon(glyph, 12.5).color(t.text_secondary))
+    };
+
+    let mut grip_btn = el()
+        .key("wb-floating-chat-grip")
+        .role("button")
+        .label("拖动或打开菜单")
+        .help("拖动停靠到 7 锚点，点击打开菜单")
+        .size(22.0, 22.0)
+        .radius(5.0)
+        .center()
+        .cursor(drag_cursor)
+        .fill(if fv.menu_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+            let is_click = s.workbench.full_view_chat.handle_drag(d.dx, d.dy, d.phase);
+            if is_click {
+                s.workbench.full_view_chat.menu_open = !s.workbench.full_view_chat.menu_open;
+            } else {
+                tx.instant();
+            }
+        })
+        .child(icon(&icons::GRIP_VERTICAL, 12.5).color(if fv.menu_open {
+            t.text_primary
+        } else {
+            t.text_muted
+        }));
+    if !fv.menu_open {
+        grip_btn = grip_btn.hover(t.hover);
+    }
+
+    if fv.floating_mode == FloatingChatMode::Expanded {
+        let height = fv.expanded_height();
+        let header_bar = row()
+            .key("wb-floating-chat-expanded-header")
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .gap(6.0)
+            .center_y()
+            .cursor(drag_cursor)
+            .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+                let _ = s.workbench.full_view_chat.handle_drag(d.dx, d.dy, d.phase);
+                tx.instant();
+            })
+            .child(icon(&icons::MESSAGE_SQUARE, 13.5).color(t.text_secondary))
+            .child(
+                text(title)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .children(is_running.then(|| el().size(6.0, 6.0).radius(3.0).fill(t.primary_bg)))
+            .child(icon_ctrl(
+                "wb-floating-chat-minimize",
+                "最小化对话窗",
+                &icons::MINUS,
+                |s, _tx| s.set_full_view_floating_mode(FloatingChatMode::Minimized, None),
+            ))
+            .child(icon_ctrl(
+                "wb-floating-chat-collapse",
+                "收起为单行输入框",
+                &icons::CHEVRON_DOWN,
+                |s, tx| s.set_full_view_floating_mode(FloatingChatMode::Collapsed, Some(tx)),
+            ))
+            .child(icon_ctrl(
+                "wb-floating-chat-full-conv",
+                "在完整视图中打开对话",
+                &icons::MAXIMIZE_2,
+                |s, _tx| s.open_full_view_conversation_tab(),
+            ))
+            .child(grip_btn);
+
+        let middle = match &state.home_view {
+            HomeView::Thread(_) | HomeView::PendingThread(_) => {
+                build_transcript_stage(state, t, layer)
+            }
+            HomeView::NewThread | HomeView::Schedules => col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .center()
+                .px(20.0)
+                .gap(6.0)
+                .child(icon(&icons::CUBE_LOGO, 22.0).color(t.text_muted))
+                .child(
+                    text("在下方输入指令，边看全屏预览边与 Agent 协作")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
+        };
+
+        let bottom = col()
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .children(pending_card)
+            .child(composer_card);
+
+        return col()
+            .key("wb-floating-chat-expanded")
+            .absolute(pos[0], pos[1])
+            .size(width, height)
+            .radius(16.0)
+            .fill(t.content_bg)
+            .border(0.5, t.control_border)
+            .box_shadow(t.overlay_shadow_key)
+            .clip_rounded(16.0)
+            .on_layout(|s: &mut DesktopState, rect| {
+                if rect[2] > 60.0 && rect[3] > 60.0 {
+                    s.workbench.full_view_chat.measured_size = [rect[2], rect[3]];
+                }
+            })
+            .child(header_bar)
+            .child(hairline(t.hairline).w_full())
+            .child(middle)
+            .child(hairline(t.hairline).w_full())
+            .child(bottom);
+    }
+
+    // Collapsed mode: compact 560px elevated capsule with quiet top control bar + optional 2-line answer bubble.
+    let answer_bubble = fv.answer_bubble.as_ref().map(|(_, preview)| {
+        row()
+            .key("wb-floating-chat-answer-bubble")
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(8.0)
+            .center_y()
+            .radius(14.0)
+            .fill(t.elevated_bg)
+            .border(0.5, t.control_border)
+            .box_shadow(t.overlay_shadow_key)
+            .cursor(cursor)
+            .hover(t.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                s.set_full_view_floating_mode(FloatingChatMode::Expanded, Some(tx));
+            })
+            .child(
+                text(preview.clone())
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .max_lines(2)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                el().key("wb-floating-chat-answer-dismiss")
+                    .role("button")
+                    .label("关闭回复气泡")
+                    .size(20.0, 20.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(cursor)
+                    .hover(t.selected)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(|s: &mut DesktopState| {
+                        s.workbench.full_view_chat.answer_bubble = None;
+                    })
+                    .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+            )
+    });
+
+    let controls_emphasized =
+        fv.controls_visible || state.composer.edit.focused || fv.menu_open || is_running;
+    let controls_strip = row()
+        .key("wb-floating-chat-controls")
+        .w_full()
+        .h(26.0)
+        .px(10.0)
+        .gap(5.0)
+        .center_y()
+        .opacity(if controls_emphasized { 1.0 } else { 0.62 })
+        .cursor(drag_cursor)
+        .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+            let _ = s.workbench.full_view_chat.handle_drag(d.dx, d.dy, d.phase);
+            tx.instant();
+        })
+        .child(icon(&icons::MESSAGE_SQUARE, 12.0).color(t.text_muted))
+        .child(
+            text(if is_running {
+                format!("{title} · 运行中")
+            } else {
+                title.to_owned()
+            })
+            .font(t.ty_small)
+            .color(if is_running {
+                t.text_primary
+            } else {
+                t.text_secondary
+            })
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+        )
+        .children(is_running.then(|| el().size(6.0, 6.0).radius(3.0).fill(t.primary_bg)))
+        .child(icon_ctrl(
+            "wb-floating-chat-minimize",
+            "最小化对话窗",
+            &icons::MINUS,
+            |s, _tx| s.set_full_view_floating_mode(FloatingChatMode::Minimized, None),
+        ))
+        .child(icon_ctrl(
+            "wb-floating-chat-expand",
+            "展开对话面板",
+            &icons::CHEVRON_UP,
+            |s, tx| s.set_full_view_floating_mode(FloatingChatMode::Expanded, Some(tx)),
+        ))
+        .child(grip_btn);
+
+    let capsule_shell = col()
+        .key("wb-floating-chat-collapsed-card")
+        .w_full()
+        .radius(18.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .box_shadow(t.overlay_shadow_key)
+        .pt(3.0)
+        .pb(6.0)
+        .px(6.0)
+        .gap(4.0)
+        .child(controls_strip)
+        .children(pending_card)
+        .child(composer_card);
+
+    let mut stack = col()
+        .key("wb-floating-chat-collapsed")
+        .absolute(pos[0], pos[1])
+        .w(width)
+        .gap(8.0)
+        .on_hover_change(|s: &mut DesktopState, inside, _tx: &mut Tx| {
+            s.workbench.full_view_chat.controls_visible = inside;
+        })
+        .on_layout(|s: &mut DesktopState, rect| {
+            if rect[2] > 60.0 && rect[3] > 24.0 {
+                s.workbench.full_view_chat.measured_size = [rect[2], rect[3]];
+            }
+        });
+
+    if fv.is_top_anchored() {
+        stack = stack.child(capsule_shell).children(answer_bubble);
+    } else {
+        stack = stack.children(answer_bubble).child(capsule_shell);
+    }
+    stack
+}
+
+fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    mount_composer_popup(state, t, "composer_box", layer);
+    let drop_hover = state.composer.image_drop_hover;
+    let expanded = state.composer.is_expanded(false) || drop_hover;
+    let composer_placeholder = if state.is_active_thread_running() {
+        match state.settings.running_send_mode {
+            RunningSendMode::Queue => "接着说…（Enter 排队，⌘↩ 立即插话）",
+            RunningSendMode::Steer => "接着说…（Enter 立即插话，⌘↩ 排队）",
+        }
+    } else {
+        "接着说…"
+    };
+    let editor = TextArea::new(&state.composer.edit)
+        .plain()
+        .label("浮动对话输入框")
+        .placeholder(composer_placeholder)
+        .auto_grow(1, 5)
+        .width(None)
+        .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
+        .on_key(|s: &mut DesktopState, ev, tx| {
+            let was_expanded = s.composer.is_expanded(false);
+            let handled = s.handle_composer_key_tx(ev, tx);
+            if s.composer.is_expanded(false) != was_expanded {
+                tx.focus_when_shown("composer_input", false);
+            }
+            handled
+        })
+        .on_change(|s: &mut DesktopState, tx| {
+            let was_expanded = s.composer.is_expanded(false);
+            s.sync_composer_after_change();
+            if s.composer.is_expanded(false) != was_expanded {
+                tx.focus_when_shown("composer_input", false);
+            }
+        })
+        .on_input_paste(|s: &mut DesktopState, content, tx| {
+            let was_expanded = s.composer.is_expanded(false);
+            let consumed = s.handle_composer_paste(content);
+            if consumed && s.composer.is_expanded(false) != was_expanded {
+                tx.focus_when_shown("composer_input", false);
+            }
+            consumed
+        })
+        .build(&t.kit)
+        .key("composer_input");
+
+    let attach_btn = build_composer_attach_trigger("composer-attach-btn", state, t);
+    mount_composer_attach_menu(state, t, "composer-attach-btn", layer);
+    let skills_strip = build_composer_skills_strip(state, t);
+    let attach_strip = build_composer_attachments_strip(state, t);
+    let right_cluster = build_agent_and_send_cluster(state, t, layer);
+    let box_border_w = if drop_hover { 1.0 } else { 0.5 };
+    let box_border_col = if drop_hover {
+        t.focus_border
+    } else {
+        t.control_border
+    };
+
+    if expanded {
+        let bottom_bar = row()
+            .key("composer-bottom-bar")
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(attach_btn)
+            .child(el().grow(1.0))
+            .child(right_cluster);
+        let mut card = col()
+            .key("composer_box")
+            .w_full()
+            .px(10.0)
+            .pt(8.0)
+            .pb(6.0)
+            .gap(6.0)
+            .radius(14.0)
+            .fill(t.content_bg)
+            .border(box_border_w, box_border_col);
+        if let Some(strip) = skills_strip {
+            card = card.child(strip);
+        }
+        if let Some(strip) = attach_strip {
+            card = card.child(strip);
+        }
+        card.child(editor).child(bottom_bar)
+    } else {
+        row()
+            .key("composer_box")
+            .w_full()
+            .min_h(38.0)
+            .px(8.0)
+            .py(6.0)
+            .gap(6.0)
+            .center_y()
+            .radius(14.0)
+            .fill(t.content_bg)
+            .border(box_border_w, box_border_col)
+            .child(attach_btn)
+            .child(el().grow(1.0).shrink().min_w(0.0).child(editor))
+            .child(right_cluster)
+    }
+}
+
+fn mount_full_view_chat_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    if !state.workbench.full_view_chat.menu_open {
+        return;
+    }
+    let cursor = t.interactive_cursor();
+    let is_expanded = state.workbench.full_view_chat.floating_mode == FloatingChatMode::Expanded;
+    layer.push(
+        scrim::<DesktopState>("wb-floating-chat-menu-scrim", |s| {
+            s.workbench.full_view_chat.menu_open = false;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let item =
+        |key: &'static str, label: &'static str, on_click: fn(&mut DesktopState, &mut Tx)| {
+            row()
+                .key(key)
+                .role("menuitem")
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .radius(6.0)
+                .center_y()
+                .cursor(cursor)
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(on_click)
+                .child(text(label).font(t.ty_caption).color(t.text_primary))
+        };
+    let menu_body = col()
+        .w(188.0)
+        .padding(4.0)
+        .gap(2.0)
+        .child(item(
+            "wb-floating-menu-open-full-conv",
+            "在完整视图中打开对话",
+            |s, _tx| s.open_full_view_conversation_tab(),
+        ))
+        .child(item(
+            "wb-floating-menu-toggle-expand",
+            if is_expanded {
+                "收起为单行输入框"
+            } else {
+                "展开浮动对话面板"
+            },
+            |s, tx| {
+                let next = if s.workbench.full_view_chat.floating_mode == FloatingChatMode::Expanded
+                {
+                    FloatingChatMode::Collapsed
+                } else {
+                    FloatingChatMode::Expanded
+                };
+                s.set_full_view_floating_mode(next, Some(tx));
+            },
+        ))
+        .child(item(
+            "wb-floating-menu-minimize",
+            "最小化编辑器",
+            |s, _tx| s.set_full_view_floating_mode(FloatingChatMode::Minimized, None),
+        ));
+    let surface = popover::raised(&t.kit, menu_body, 10.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "wb-floating-chat-grip",
+        Placement::TopEnd,
+        6.0,
+    ));
 }
 
 fn details_plan_progress(state: &DesktopState) -> (usize, usize) {
@@ -2110,25 +2671,21 @@ fn build_live_pending_request_card(
                 deny_feedback_btn = deny_feedback_btn.hover(t.hover).press(t.selected);
             }
 
-            buttons = buttons
-                .child(deny_feedback_btn)
-                .child(
-                    instant_interactive(
-                        el().key("approval-deny-btn")
-                            .role("button")
-                            .h(24.0)
-                            .px(10.0)
-                            .radius(12.0)
-                            .center()
-                            .cursor(t.interactive_cursor())
-                            .hover(t.hover)
-                            .press(t.selected)
-                            .on_press(|s: &mut DesktopState| {
-                                s.respond_pending_approval(ProtoApprovalDecision::Deny);
-                            })
-                            .child(text("拒绝").font(t.ty_caption).color(t.text_secondary)),
-                    ),
-                );
+            buttons = buttons.child(deny_feedback_btn).child(instant_interactive(
+                el().key("approval-deny-btn")
+                    .role("button")
+                    .h(24.0)
+                    .px(10.0)
+                    .radius(12.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(|s: &mut DesktopState| {
+                        s.respond_pending_approval(ProtoApprovalDecision::Deny);
+                    })
+                    .child(text("拒绝").font(t.ty_caption).color(t.text_secondary)),
+            ));
 
             let actions = row()
                 .w_full()
@@ -2196,22 +2753,20 @@ fn build_live_pending_request_card(
                                     .key("approval-deny-feedback-input"),
                             ),
                     )
-                    .child(
-                        instant_interactive(
-                            el().key("approval-deny-feedback-submit-btn")
-                                .role("button")
-                                .h(28.0)
-                                .px(12.0)
-                                .radius(14.0)
-                                .center()
-                                .cursor(t.interactive_cursor())
-                                .fill(t.primary_bg)
-                                .on_press(|s: &mut DesktopState| {
-                                    s.submit_pending_approval_deny_feedback();
-                                })
-                                .child(text("发送并拒绝").font(t.ty_caption).color(t.primary_fg)),
-                        ),
-                    );
+                    .child(instant_interactive(
+                        el().key("approval-deny-feedback-submit-btn")
+                            .role("button")
+                            .h(28.0)
+                            .px(12.0)
+                            .radius(14.0)
+                            .center()
+                            .cursor(t.interactive_cursor())
+                            .fill(t.primary_bg)
+                            .on_press(|s: &mut DesktopState| {
+                                s.submit_pending_approval_deny_feedback();
+                            })
+                            .child(text("发送并拒绝").font(t.ty_caption).color(t.primary_fg)),
+                    ));
                 card = card.child(feedback_row);
             }
 
@@ -2256,7 +2811,10 @@ fn push_diff_lines_capped(
     }
 }
 
-fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Option<ApprovalDiffPreview> {
+fn extract_approval_diff_preview(
+    tool_name: &str,
+    input: Option<&Value>,
+) -> Option<ApprovalDiffPreview> {
     const MAX_PREVIEW_LINES: usize = 40;
     let obj = input?.as_object()?;
     let file_path = obj
@@ -2311,7 +2869,10 @@ fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Opti
             }
             matched_any = true;
             if idx > 0 && lines.len() < MAX_PREVIEW_LINES {
-                lines.push((ApprovalDiffLineKind::Header, format!("@@ 修改 #{} @@", idx + 1)));
+                lines.push((
+                    ApprovalDiffLineKind::Header,
+                    format!("@@ 修改 #{} @@", idx + 1),
+                ));
             }
             push_diff_lines_capped(
                 &mut lines,
@@ -2351,7 +2912,8 @@ fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Opti
                 truncated += 1;
                 continue;
             }
-            let kind = if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@") {
+            let kind = if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@")
+            {
                 ApprovalDiffLineKind::Header
             } else if raw.starts_with('+') {
                 ApprovalDiffLineKind::Added
@@ -2377,14 +2939,12 @@ fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Opti
                               lines: &mut Vec<(ApprovalDiffLineKind, String)>,
                               truncated: &mut usize|
          -> bool {
-            let diff_str = val
-                .as_str()
-                .or_else(|| {
-                    val.get("diff")
-                        .or_else(|| val.get("unified_diff"))
-                        .or_else(|| val.get("patch"))
-                        .and_then(Value::as_str)
-                });
+            let diff_str = val.as_str().or_else(|| {
+                val.get("diff")
+                    .or_else(|| val.get("unified_diff"))
+                    .or_else(|| val.get("patch"))
+                    .and_then(Value::as_str)
+            });
             let Some(diff_text) = diff_str else {
                 return false;
             };
@@ -2509,18 +3069,14 @@ fn build_approval_diff_preview_box(
             ApprovalDiffLineKind::Context => (Color::TRANSPARENT, t.text_primary),
         };
         diff_lines = diff_lines.child(
-            el().w_full()
-                .px(10.0)
-                .py(1.5)
-                .fill(bg)
-                .child(
-                    text(line)
-                        .font(t.ty_cv_mono)
-                        .color(fg)
-                        .wrap()
-                        .selectable(true)
-                        .selection_color(t.selection_bg),
-                ),
+            el().w_full().px(10.0).py(1.5).fill(bg).child(
+                text(line)
+                    .font(t.ty_cv_mono)
+                    .color(fg)
+                    .wrap()
+                    .selectable(true)
+                    .selection_color(t.selection_bg),
+            ),
         );
     }
     if diff.truncated_lines > 0 {
@@ -2626,7 +3182,11 @@ fn build_live_plan_approval_card(
                             s.selected_plan_mode = false;
                             s.respond_pending_approval(ProtoApprovalDecision::AllowOnce);
                         })
-                        .child(text("批准并开始执行").font(t.ty_caption).color(t.primary_fg)),
+                        .child(
+                            text("批准并开始执行")
+                                .font(t.ty_caption)
+                                .color(t.primary_fg),
+                        ),
                 )
                 .child(
                     el().key("approval-session-btn")
@@ -2788,9 +3348,10 @@ fn build_sticky_plan_progress_bar(state: &DesktopState, t: &PigcodeTheme) -> Opt
             let dot = match step.status {
                 PlanStepStatus::Completed => icon(&icons::CHECK, 11.5).color(t.success),
                 PlanStepStatus::InProgress => el().size(6.0, 6.0).radius(3.0).fill(t.warning),
-                PlanStepStatus::Pending | PlanStepStatus::Skipped => {
-                    el().size(6.0, 6.0).radius(3.0).border(1.0, t.control_border)
-                }
+                PlanStepStatus::Pending | PlanStepStatus::Skipped => el()
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .border(1.0, t.control_border),
             };
             list = list.child(
                 row()
@@ -2848,22 +3409,20 @@ fn build_plan_execute_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> 
                 .truncate()
                 .grow(1.0),
         )
-        .child(
-            instant_interactive(
-                el().key("plan-execute-now-btn")
-                    .role("button")
-                    .h(24.0)
-                    .px(12.0)
-                    .radius(12.0)
-                    .center()
-                    .cursor(t.interactive_cursor())
-                    .fill(t.primary_bg)
-                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                        s.execute_current_plan_tx(tx);
-                    })
-                    .child(text("按此计划执行").font(t.ty_caption).color(t.primary_fg)),
-            ),
-        );
+        .child(instant_interactive(
+            el().key("plan-execute-now-btn")
+                .role("button")
+                .h(24.0)
+                .px(12.0)
+                .radius(12.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .fill(t.primary_bg)
+                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.execute_current_plan_tx(tx);
+                })
+                .child(text("按此计划执行").font(t.ty_caption).color(t.primary_fg)),
+        ));
     Some(bar)
 }
 
@@ -2904,40 +3463,34 @@ fn build_composer_follow_up_queue_strip(state: &DesktopState, t: &PigcodeTheme) 
         );
 
     if total > 3 {
-        header = header.child(
-            instant_interactive(
-                el().key("follow-up-queue-toggle-btn")
-                    .role("button")
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(5.0)
-                    .cursor(cursor)
-                    .hover(t.hover)
-                    .on_press(|s: &mut DesktopState| {
-                        s.follow_up_queue_expanded = !s.follow_up_queue_expanded;
+        header = header.child(instant_interactive(
+            el().key("follow-up-queue-toggle-btn")
+                .role("button")
+                .px(6.0)
+                .py(2.0)
+                .radius(5.0)
+                .cursor(cursor)
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.follow_up_queue_expanded = !s.follow_up_queue_expanded;
+                })
+                .child(
+                    text(if state.follow_up_queue_expanded {
+                        "收起"
+                    } else {
+                        "展开全部"
                     })
-                    .child(
-                        text(if state.follow_up_queue_expanded {
-                            "收起"
-                        } else {
-                            "展开全部"
-                        })
-                        .font(t.ty_small)
-                        .color(t.text_secondary),
-                    ),
-            ),
-        );
+                    .font(t.ty_small)
+                    .color(t.text_secondary),
+                ),
+        ));
     }
 
     let mut rows_col = col().w_full().pb(4.0);
     for (idx, item) in items.iter().take(visible_len).enumerate() {
         let item_id = item.id;
         let preview = {
-            let collapsed: String = item
-                .text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let collapsed: String = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
             if !collapsed.is_empty() {
                 collapsed
             } else if !item.attachments.is_empty() {
@@ -2989,67 +3542,61 @@ fn build_composer_follow_up_queue_strip(state: &DesktopState, t: &PigcodeTheme) 
             item_row = item_row.child(text(meta).font(t.ty_small).color(t.text_muted));
         }
         item_row = item_row
-            .child(
-                instant_interactive(
-                    el().key(format!("follow-up-steer-{item_id}"))
-                        .role("button")
-                        .label(steer_help)
-                        .help(steer_help)
-                        .help_above()
-                        .h(20.0)
-                        .px(7.0)
-                        .radius(10.0)
-                        .center()
-                        .cursor(cursor)
-                        .fill(t.content_bg)
-                        .border(0.5, t.control_border)
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.steer_queued_follow_up(item_id);
-                        })
-                        .child(text(steer_label).font(t.ty_small).color(t.text_primary)),
-                ),
-            )
-            .child(
-                instant_interactive(
-                    el().key(format!("follow-up-edit-{item_id}"))
-                        .role("button")
-                        .label("编辑待发消息")
-                        .help("移回输入框编辑")
-                        .help_above()
-                        .size(20.0, 20.0)
-                        .radius(5.0)
-                        .center()
-                        .cursor(cursor)
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                            s.edit_queued_follow_up(item_id);
-                            tx.focus_when_shown("composer_input", false);
-                        })
-                        .child(icon(&icons::PENCIL, 11.5).color(t.text_secondary)),
-                ),
-            )
-            .child(
-                instant_interactive(
-                    el().key(format!("follow-up-remove-{item_id}"))
-                        .role("button")
-                        .label("移除待发消息")
-                        .help("从队列移除")
-                        .help_above()
-                        .size(20.0, 20.0)
-                        .radius(5.0)
-                        .center()
-                        .cursor(cursor)
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.remove_queued_follow_up(item_id);
-                        })
-                        .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
-                ),
-            );
+            .child(instant_interactive(
+                el().key(format!("follow-up-steer-{item_id}"))
+                    .role("button")
+                    .label(steer_help)
+                    .help(steer_help)
+                    .help_above()
+                    .h(20.0)
+                    .px(7.0)
+                    .radius(10.0)
+                    .center()
+                    .cursor(cursor)
+                    .fill(t.content_bg)
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.steer_queued_follow_up(item_id);
+                    })
+                    .child(text(steer_label).font(t.ty_small).color(t.text_primary)),
+            ))
+            .child(instant_interactive(
+                el().key(format!("follow-up-edit-{item_id}"))
+                    .role("button")
+                    .label("编辑待发消息")
+                    .help("移回输入框编辑")
+                    .help_above()
+                    .size(20.0, 20.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(cursor)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.edit_queued_follow_up(item_id);
+                        tx.focus_when_shown("composer_input", false);
+                    })
+                    .child(icon(&icons::PENCIL, 11.5).color(t.text_secondary)),
+            ))
+            .child(instant_interactive(
+                el().key(format!("follow-up-remove-{item_id}"))
+                    .role("button")
+                    .label("移除待发消息")
+                    .help("从队列移除")
+                    .help_above()
+                    .size(20.0, 20.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(cursor)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.remove_queued_follow_up(item_id);
+                    })
+                    .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+            ));
 
         rows_col = rows_col.child(item_row);
     }
@@ -3170,15 +3717,13 @@ fn build_live_question_card(
                                 } else {
                                     t.field_bg
                                 })
-                                .child(
-                                    text(format!("{}", opt_idx + 1))
-                                        .font(t.ty_small)
-                                        .color(if is_sel {
-                                            t.primary_fg
-                                        } else {
-                                            t.text_secondary
-                                        }),
-                                ),
+                                .child(text(format!("{}", opt_idx + 1)).font(t.ty_small).color(
+                                    if is_sel {
+                                        t.primary_fg
+                                    } else {
+                                        t.text_secondary
+                                    },
+                                )),
                         )
                         .child(body);
                     if !is_sel {
@@ -3215,15 +3760,13 @@ fn build_live_question_card(
                         .on_press(move |s: &mut DesktopState| {
                             s.toggle_question_option(&qid, &lbl, multi);
                         })
-                        .child(
-                            text(format!("{}.", opt_idx + 1))
-                                .font(t.ty_small)
-                                .color(if is_sel {
-                                    t.primary_fg.alpha(0.78)
-                                } else {
-                                    t.text_muted
-                                }),
-                        )
+                        .child(text(format!("{}.", opt_idx + 1)).font(t.ty_small).color(
+                            if is_sel {
+                                t.primary_fg.alpha(0.78)
+                            } else {
+                                t.text_muted
+                            },
+                        ))
                         .child(text(opt.label.clone()).font(t.ty_caption).color(if is_sel {
                             t.primary_fg
                         } else {
@@ -3963,7 +4506,11 @@ fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                 .on_press(|s: &mut DesktopState| {
                     s.open_usage_page();
                 })
-                .child(text("查看用量 →").font(t.ty_caption).color(t.text_secondary)),
+                .child(
+                    text("查看用量 →")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
         ))
         .child(instant_interactive(
             el().key("composer-quota-dismiss-btn")
@@ -4044,7 +4591,11 @@ fn build_draft_fallback_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                             .on_press(|s: &mut DesktopState| {
                                 s.open_usage_page();
                             })
-                            .child(text("查看用量 →").font(t.ty_caption).color(t.text_secondary)),
+                            .child(
+                                text("查看用量 →")
+                                    .font(t.ty_caption)
+                                    .color(t.text_secondary),
+                            ),
                     ))
                     .child(instant_interactive(
                         el().key("composer-fallback-dismiss-btn")
@@ -4361,7 +4912,11 @@ fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &
                     .child(icon(&icons::ARROW_UP, 11.0).color(t.text_primary))
                     .child(text(pill_label).font(t.ty_caption).color(t.text_primary)),
             );
-            row().gap(5.0).center_y().child(running_send_btn).child(stop_btn)
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(running_send_btn)
+                .child(stop_btn)
         } else {
             stop_btn
         }
@@ -4455,8 +5010,8 @@ fn build_context_ring_icon(
 
     let full_ring: Vec<[f32; 2]> = (0..segments)
         .map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2
-                + (i as f32 / segments as f32) * std::f32::consts::TAU;
+            let a =
+                -std::f32::consts::FRAC_PI_2 + (i as f32 / segments as f32) * std::f32::consts::TAU;
             [cx + r * a.cos(), cy + r * a.sin()]
         })
         .collect();
@@ -4490,22 +5045,6 @@ fn build_context_ring_icon(
     canvas(shape).size(size, size).a11y_hidden()
 }
 
-fn build_context_usage_bar(
-    used_pct: f32,
-    bar_color: Color,
-    track_color: Color,
-    height: f32,
-) -> El {
-    crate::ui::usage::build_remaining_quota_bar(
-        used_pct,
-        None,
-        bar_color,
-        track_color,
-        Color::TRANSPARENT,
-        height,
-    )
-}
-
 fn build_composer_context_indicator(
     state: &DesktopState,
     t: &PigcodeTheme,
@@ -4526,12 +5065,7 @@ fn build_composer_context_indicator(
         _ => t.text_secondary,
     };
     let track_color = t.text_muted.alpha(if t.dark { 0.28 } else { 0.22 });
-    let ring = build_context_ring_icon(
-        used_pct.map(|p| p as f32),
-        accent_color,
-        track_color,
-        13.0,
-    );
+    let ring = build_context_ring_icon(used_pct.map(|p| p as f32), accent_color, track_color, 13.0);
 
     let chip_label = match used_pct {
         Some(p) if p > 0.0 && p < 1.0 => "<1%".to_owned(),
@@ -4594,6 +5128,93 @@ fn build_composer_context_indicator(
     Some(chip)
 }
 
+fn build_segmented_context_bar(
+    usage: &ThreadContextUsage,
+    context_window: u64,
+    colors: [Color; 4],
+    height: f32,
+) -> El {
+    let [
+        cache_read_color,
+        cache_write_color,
+        fresh_color,
+        track_color,
+    ] = colors;
+    let win = context_window.max(1) as f32;
+    let total_frac = (usage.context_used_tokens as f32 / win).clamp(0.0, 1.0);
+    let breakdown_sum = usage
+        .last_cache_read_tokens
+        .saturating_add(usage.last_cache_creation_tokens)
+        .saturating_add(usage.last_input_tokens);
+    let (cr_share, cw_share, fi_share) = if breakdown_sum > 0 {
+        let denom = breakdown_sum as f32;
+        (
+            usage.last_cache_read_tokens as f32 / denom,
+            usage.last_cache_creation_tokens as f32 / denom,
+            usage.last_input_tokens as f32 / denom,
+        )
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+    rune::canvas_with(move |size, _scale| {
+        let w = size[0].max(1.0);
+        let h = size[1].max(1.0);
+        let r = h * 0.5;
+        let mut shape = Shape::new().rounded_rect([0.0, 0.0, w, h], r, track_color);
+        let fill_w = (w * total_frac).clamp(0.0, w);
+        if fill_w <= 0.5 {
+            return shape;
+        }
+        let eff_w = fill_w.max(h.min(w));
+        let mut segs: Vec<(f32, Color)> = Vec::with_capacity(3);
+        if cr_share > 0.0001 {
+            segs.push((cr_share, cache_read_color));
+        }
+        if cw_share > 0.0001 {
+            segs.push((cw_share, cache_write_color));
+        }
+        if fi_share > 0.0001 || segs.is_empty() {
+            segs.push((fi_share.max(0.01), fresh_color));
+        }
+        let mut x = 0.0_f32;
+        let seg_count = segs.len();
+        for (idx, (share, color)) in segs.into_iter().enumerate() {
+            let remaining = (eff_w - x).max(0.0);
+            if remaining <= 0.25 {
+                break;
+            }
+            let seg_w = if idx + 1 == seg_count {
+                remaining
+            } else {
+                (eff_w * share).max(2.0).min(remaining)
+            };
+            if idx == 0 && seg_count == 1 {
+                shape = shape.rounded_rect([0.0, 0.0, seg_w, h], r, color);
+            } else if idx == 0 {
+                shape = shape.rounded_rect([0.0, 0.0, (seg_w + r).min(eff_w), h], r, color);
+                if seg_w < eff_w {
+                    shape = shape.rect(
+                        [seg_w.max(r), 0.0, r.min((eff_w - seg_w).max(0.0)), h],
+                        track_color,
+                    );
+                }
+            } else if idx + 1 == seg_count {
+                shape = shape.rounded_rect([x, 0.0, seg_w, h], r, color);
+                if x > 0.0 {
+                    shape = shape.rect([x, 0.0, r.min(seg_w), h], color);
+                }
+            } else {
+                shape = shape.rect([x, 0.0, seg_w, h], color);
+            }
+            x += seg_w;
+        }
+        shape
+    })
+    .w_full()
+    .h(height)
+    .a11y_hidden()
+}
+
 fn mount_composer_context_popover(
     usage: &ThreadContextUsage,
     used_pct: Option<f64>,
@@ -4607,37 +5228,52 @@ fn mount_composer_context_popover(
         Some(p) if p >= 70.0 => t.warning,
         _ => t.text_primary,
     };
-    let bar_color = match used_pct {
+    let fresh_bar_color = match used_pct {
         Some(p) if p >= 85.0 => t.danger,
         Some(p) if p >= 70.0 => t.warning,
-        _ => t.text_primary.alpha(if t.dark { 0.85 } else { 0.78 }),
+        _ => t.code_syntax.info,
     };
+    let cache_read_color = t.success.alpha(if t.dark { 0.88 } else { 0.82 });
+    let cache_write_color = t.warning.alpha(if t.dark { 0.85 } else { 0.82 });
     let track_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.16 });
 
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(8.0)
-        .child(
-            text("当前上下文")
-                .font(t.ty_ui_medium)
-                .color(t.text_primary)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
-    if let Some(win) = usage.context_window.filter(|&w| w > 0) {
+    let pct_str = used_pct.map(|p| {
+        if p > 0.0 && p < 1.0 {
+            "<1%".to_owned()
+        } else if p < 10.0 {
+            format!("{p:.1}%")
+        } else {
+            format!("{:.0}%", p.round())
+        }
+    });
+
+    // Header row: 「上下文」 + 「已用 X%」 + 「1M 上限」 cap pill (OpenBot-aligned).
+    let mut header = row().w_full().min_w(0.0).center_y().gap(6.0).child(
+        text("当前上下文")
+            .font(t.ty_ui_medium)
+            .color(t.text_primary),
+    );
+    if let Some(ref pct) = pct_str {
         header = header.child(
-            el().px(5.0)
+            el().px(5.5)
                 .py(1.5)
                 .radius(4.0)
-                .fill(t.field_bg)
+                .fill(status_color.alpha(if t.dark { 0.16 } else { 0.10 }))
                 .child(
-                    text(format!("{} 上限", format_context_window_cap(win)))
+                    text(format!("已用 {pct}"))
                         .font(t.ty_small)
-                        .color(t.text_muted),
+                        .color(status_color),
                 ),
+        );
+    }
+    header = header.child(el().grow(1.0).shrink().min_w(0.0));
+    if let Some(win) = usage.context_window.filter(|&w| w > 0) {
+        header = header.child(
+            el().px(5.0).py(1.5).radius(4.0).fill(t.field_bg).child(
+                text(format!("{} 上限", format_context_window_cap(win)))
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            ),
         );
     }
 
@@ -4647,98 +5283,93 @@ fn mount_composer_context_popover(
             format_compact_tokens(usage.context_used_tokens),
             format_context_window_cap(win)
         ),
-        None => format!("{} tokens", format_compact_tokens(usage.context_used_tokens)),
+        None => format!(
+            "{} tokens",
+            format_compact_tokens(usage.context_used_tokens)
+        ),
     };
-    let mut hero_row = row()
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(8.0)
-        .child(
-            text(hero_left)
-                .font(t.ty_ui_semibold)
-                .color(t.text_primary)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
-    if let Some(p) = used_pct {
-        let pct_str = if p > 0.0 && p < 1.0 {
-            "<1%".to_owned()
-        } else if p < 10.0 {
-            format!("{p:.1}%")
-        } else {
-            format!("{:.0}%", p.round())
-        };
-        hero_row = hero_row.child(text(pct_str).font(t.ty_cv_mono).color(status_color));
+    let mut hero_row = row().w_full().min_w(0.0).center_y().gap(8.0).child(
+        text(hero_left)
+            .font(t.ty_ui_semibold)
+            .color(t.text_primary)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
+    if let Some(model) = usage
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hero_row = hero_row.child(text(model).font(t.ty_small).color(t.text_muted).truncate());
     }
 
-    let mut summary_sec = col().w_full().min_w(0.0).gap(6.0).child(header).child(hero_row);
-    if let (Some(win), Some(p)) = (usage.context_window.filter(|&w| w > 0), used_pct) {
-        summary_sec = summary_sec.child(build_context_usage_bar(
-            p as f32,
-            bar_color,
-            track_color,
-            4.0,
+    let mut summary_sec = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(header)
+        .child(hero_row);
+    if let Some(win) = usage.context_window.filter(|&w| w > 0) {
+        summary_sec = summary_sec.child(el().key("composer-context-segmented-bar").w_full().child(
+            build_segmented_context_bar(
+                usage,
+                win,
+                [
+                    cache_read_color,
+                    cache_write_color,
+                    fresh_bar_color,
+                    track_color,
+                ],
+                6.0,
+            ),
         ));
         let remaining = win.saturating_sub(usage.context_used_tokens);
-        let mut sub_row = row().w_full().min_w(0.0).center_y().gap(8.0).child(
-            text(format!("剩余 {} 可用", format_compact_tokens(remaining)))
-                .font(t.ty_small)
-                .color(t.text_muted),
-        );
-        if let Some(model) = usage
-            .model_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            sub_row = sub_row.child(el().grow(1.0).shrink().min_w(0.0)).child(
-                text(model)
-                    .font(t.ty_small)
-                    .color(t.text_muted)
-                    .truncate(),
-            );
-        }
-        summary_sec = summary_sec.child(sub_row);
-    } else {
-        let sub_text = match usage
-            .model_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(model) => format!("模型 {model} · 未声明窗口上限"),
-            None => "当前模型未声明窗口上限".to_owned(),
-        };
         summary_sec = summary_sec.child(
-            text(sub_text)
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!("剩余 {} 可用", format_compact_tokens(remaining)))
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(text("单次窗口占用").font(t.ty_small).color(t.text_muted)),
+        );
+    } else {
+        summary_sec = summary_sec.child(
+            text("当前模型未声明窗口上限")
                 .font(t.ty_small)
                 .color(t.text_muted)
                 .truncate(),
         );
     }
 
-    let kv_row = |label: &str, value: String, value_color: Color| {
-        row()
-            .w_full()
-            .min_w(0.0)
-            .center_y()
-            .gap(8.0)
-            .child(
-                text(label)
-                    .font(t.ty_caption)
-                    .color(t.text_secondary)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            )
-            .child(text(value).font(t.ty_cv_mono_sm).color(value_color))
+    let kv_row = |dot: Option<Color>, label: &str, value: String, value_color: Color| {
+        let mut r = row().w_full().min_w(0.0).center_y().gap(6.0);
+        if let Some(c) = dot {
+            r = r.child(el().size(6.0, 6.0).radius(3.0).fill(c).a11y_hidden());
+        }
+        r.child(
+            text(label)
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(text(value).font(t.ty_cv_mono_sm).color(value_color))
     };
 
-    // Breakdown of latest single-turn context occupancy.
+    // Section 1: Current single-request context window composition (OpenBot segmented legend).
     let mut turn_sec = col().w_full().min_w(0.0).gap(5.0).child(
-        text("本轮上下文构成")
+        text("当前窗口构成 · 最近一次请求")
             .font(t.ty_small)
             .color(t.text_muted),
     );
@@ -4747,11 +5378,6 @@ fn mount_composer_context_popover(
         || usage.last_cache_creation_tokens > 0
         || usage.last_output_tokens > 0;
     if has_turn_breakdown {
-        turn_sec = turn_sec.child(kv_row(
-            "新输入",
-            format_compact_tokens(usage.last_input_tokens),
-            t.text_primary,
-        ));
         let input_denom = usage
             .last_input_tokens
             .saturating_add(usage.last_cache_read_tokens)
@@ -4761,7 +5387,7 @@ fn mount_composer_context_popover(
                 .clamp(0.0, 100.0)
                 .round();
             format!(
-                "{} · {:.0}%",
+                "{} · 命中 {:.0}%",
                 format_compact_tokens(usage.last_cache_read_tokens),
                 hit_pct
             )
@@ -4769,7 +5395,8 @@ fn mount_composer_context_popover(
             format_compact_tokens(usage.last_cache_read_tokens)
         };
         turn_sec = turn_sec.child(kv_row(
-            "缓存读取",
+            Some(cache_read_color),
+            "缓存命中",
             cache_read_val,
             if usage.last_cache_read_tokens > 0 {
                 t.text_primary
@@ -4779,9 +5406,25 @@ fn mount_composer_context_popover(
         ));
         if usage.last_cache_creation_tokens > 0 {
             turn_sec = turn_sec.child(kv_row(
+                Some(cache_write_color),
                 "缓存写入",
                 format_compact_tokens(usage.last_cache_creation_tokens),
                 t.text_primary,
+            ));
+        }
+        turn_sec = turn_sec.child(kv_row(
+            Some(fresh_bar_color),
+            "新输入",
+            format_compact_tokens(usage.last_input_tokens),
+            t.text_primary,
+        ));
+        if let Some(win) = usage.context_window.filter(|&w| w > 0) {
+            let remaining = win.saturating_sub(usage.context_used_tokens);
+            turn_sec = turn_sec.child(kv_row(
+                Some(track_color),
+                "剩余可用",
+                format_compact_tokens(remaining),
+                t.text_muted,
             ));
         }
         let output_val = if usage.last_reasoning_tokens > 0 {
@@ -4793,16 +5436,17 @@ fn mount_composer_context_popover(
         } else {
             format_compact_tokens(usage.last_output_tokens)
         };
-        turn_sec = turn_sec.child(kv_row("最近输出", output_val, t.text_primary));
+        turn_sec = turn_sec.child(kv_row(None, "最近回复输出", output_val, t.text_primary));
     } else {
         turn_sec = turn_sec.child(kv_row(
-            "上下文占用",
+            Some(fresh_bar_color),
+            "窗口占用",
             format_compact_tokens(usage.context_used_tokens),
             t.text_primary,
         ));
     }
 
-    // Cumulative thread totals & provenance.
+    // Section 2: Cumulative session billing (explicitly separated from live window occupancy).
     let total_tokens = usage
         .total_input_tokens
         .saturating_add(usage.total_output_tokens);
@@ -4824,18 +5468,28 @@ fn mount_composer_context_popover(
         .w_full()
         .min_w(0.0)
         .gap(5.0)
-        .child(text("本会话累计").font(t.ty_small).color(t.text_muted))
+        .child(
+            text("本会话累计消耗（含多步工具调用）")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        )
         .child(kv_row(
-            "请求轮次",
+            None,
+            "对话轮次",
             format!("{} 轮", usage.turn_count.max(1)),
             t.text_primary,
         ))
-        .child(kv_row("累计消耗", total_display, t.text_primary))
-        .child(kv_row("数据来源", source_label.to_owned(), t.text_muted));
+        .child(kv_row(None, "累计消耗", total_display, t.text_primary))
+        .child(kv_row(
+            None,
+            "数据来源",
+            source_label.to_owned(),
+            t.text_muted,
+        ));
 
     let mut body = col()
         .key("composer-context-popover")
-        .w(284.0)
+        .w(296.0)
         .px(14.0)
         .py(12.0)
         .gap(10.0)

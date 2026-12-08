@@ -36,7 +36,7 @@ use crate::agents::handoff::{
     DEFAULT_HANDOFF_TOKEN_BUDGET, FreshSessionHandoffRequest, HandoffConfig,
     MAX_SESSION_NOT_FOUND_RETRIES, compose_handoff_prompt, prepare_fresh_session_handoff,
 };
-use crate::agents::mcp_bridge::McpBridgeEndpoint;
+use crate::agents::mcp_bridge::{McpBridgeEndpoint, McpBridgeHandle, ToolCallContext};
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
 use crate::capabilities::skills::{
     ResolvedTurnSkill, SkillsManager, format_turn_prompt_with_skills,
@@ -373,6 +373,7 @@ struct SchedulerInner {
     approvals: ApprovalBridge,
     events_tx: broadcast::Sender<HostEvent>,
     mcp_endpoint: Mutex<Option<McpBridgeEndpoint>>,
+    mcp_bridge: Mutex<Option<McpBridgeHandle>>,
     mcp_manager: Mutex<Option<McpManager>>,
     skills_manager: Mutex<Option<SkillsManager>>,
     agent_usage: Mutex<Option<AgentUsageManager>>,
@@ -426,6 +427,7 @@ impl RunScheduler {
                 approvals,
                 events_tx,
                 mcp_endpoint: Mutex::new(None),
+                mcp_bridge: Mutex::new(None),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
@@ -464,6 +466,7 @@ impl RunScheduler {
                 approvals,
                 events_tx,
                 mcp_endpoint: Mutex::new(mcp_endpoint),
+                mcp_bridge: Mutex::new(None),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
@@ -483,7 +486,16 @@ impl RunScheduler {
         *guard = endpoint;
     }
 
-    /// Attaches or replaces the host [`McpManager`] used to compile per-run MCP server sets.
+    /// Supplies the issuer of browser credentials for scheduled turns.
+    pub(crate) fn set_mcp_bridge(&self, bridge: McpBridgeHandle) {
+        *self
+            .inner
+            .mcp_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(bridge);
+    }
+
+    /// Attaches the [`McpManager`] used to compile per-run MCP server sets.
     pub fn set_mcp_manager(&self, manager: Option<McpManager>) {
         let mut guard = self
             .inner
@@ -1357,9 +1369,8 @@ impl RunScheduler {
                     .is_some_and(|id| !id.trim().is_empty())
             })
             .or_else(|| {
-                active_native_session.filter(|s| {
-                    s.agent_id == agent_id && s.instance_id == instance_id
-                })
+                active_native_session
+                    .filter(|s| s.agent_id == agent_id && s.instance_id == instance_id)
             });
 
         let Some(session_record) = resumable_session else {
@@ -1368,7 +1379,8 @@ impl RunScheduler {
                     compacted: false,
                     mode: "noop".to_owned(),
                     summary_tokens: None,
-                    message: "当前会话尚未建立可压缩的原生上下文，请先发送至少一轮消息。".to_owned(),
+                    message: "当前会话尚未建立可压缩的原生上下文，请先发送至少一轮消息。"
+                        .to_owned(),
                 },
                 None,
             ));
@@ -2366,14 +2378,12 @@ impl RunScheduler {
             });
         }
 
-        let prompt_with_fallback = if !is_compact_run
-            && !job.adapter.handles_images()
-            && !job.attachments.is_empty()
-        {
-            format_prompt_with_attachment_fallback(&job.prompt, &job.attachments)
-        } else {
-            job.prompt.clone()
-        };
+        let prompt_with_fallback =
+            if !is_compact_run && !job.adapter.handles_images() && !job.attachments.is_empty() {
+                format_prompt_with_attachment_fallback(&job.prompt, &job.attachments)
+            } else {
+                job.prompt.clone()
+            };
         let base_prompt =
             format_turn_prompt_with_skills(&prompt_with_fallback, &job.resolved_skills);
         let mut effective_prompt = base_prompt.clone();
@@ -2466,7 +2476,7 @@ impl RunScheduler {
             guard.clone()
         };
 
-        let (compiled_mcp, mcp_fingerprint) = if let Some(mgr) = self.mcp_manager() {
+        let (mut compiled_mcp, mcp_fingerprint) = if let Some(mgr) = self.mcp_manager() {
             match mgr.compile_for_session(
                 Some(&job.project_id),
                 job.project_root.as_deref(),
@@ -2485,6 +2495,64 @@ impl RunScheduler {
         } else {
             (Vec::new(), String::new())
         };
+
+        // Bind each enabled UI surface to a thread-stable subroute URL whose active run context is
+        // switched per turn via an RAII turn guard. Keeping the URL stable preserves persistent
+        // Claude/Codex/ACP subprocess reuse across turns while closing the route between runs.
+        let bridge = self
+            .inner
+            .mcp_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut _surface_guards = Vec::new();
+        for server in &mut compiled_mcp {
+            let prefix = match server.id.as_str() {
+                crate::computer_use::BUILTIN_BROWSER_USE_MCP_ID => {
+                    crate::computer_use::BROWSER_USE_SUBROUTE_PREFIX
+                }
+                crate::computer_use::BUILTIN_COMPUTER_USE_MCP_ID => {
+                    crate::computer_use::COMPUTER_USE_SUBROUTE_PREFIX
+                }
+                _ => continue,
+            };
+            let bridge = bridge.as_ref().ok_or_else(|| RunOutcomeError::Failed {
+                code: ErrorCode::InternalError,
+                message: format!("{} 缺少宿主运行上下文", server.id),
+            })?;
+            let hb_tx = stall_tx.clone();
+            let guard = bridge
+                .activate_thread_subroute(
+                    ToolCallContext {
+                        host_id: self.inner.config.host_id.clone(),
+                        thread_id: job.thread_id.clone(),
+                        run_id: job.run_id.clone(),
+                        bot_id: None,
+                        initiator_kind: "agent".into(),
+                        root_run_id: None,
+                        handoff_depth: 0,
+                        permission_mode: Some(job.policy.permission_mode),
+                        plan_mode: job.policy.plan_mode,
+                        workspace_path: Some(job.workspace_path.clone()),
+                        cancel: job.cancel.clone(),
+                        activity_heartbeat: Some(Arc::new(move || {
+                            hb_tx.send_modify(|state| {
+                                state.activity_seq = state.activity_seq.wrapping_add(1);
+                            });
+                        })),
+                    },
+                    prefix,
+                )
+                .map_err(|err| RunOutcomeError::Failed {
+                    code: ErrorCode::InternalError,
+                    message: err.to_string(),
+                })?;
+            server.transport = crate::capabilities::CompiledMcpTransport::Http {
+                url: guard.endpoint().url.clone(),
+                headers: Default::default(),
+            };
+            _surface_guards.push(guard);
+        }
 
         let (claude_settings_json, claude_skills_fp) = if job.agent_id == "claude" {
             if let Some(skills_mgr) = self.skills_manager() {
@@ -2565,7 +2633,13 @@ impl RunScheduler {
             };
 
             type TurnAttemptResult = Result<
-                (String, TurnOutcome, Option<String>, Option<u64>, Option<ThreadContextUsage>),
+                (
+                    String,
+                    TurnOutcome,
+                    Option<String>,
+                    Option<u64>,
+                    Option<ThreadContextUsage>,
+                ),
                 (Option<String>, AgentError),
             >;
             let turn_result: TurnAttemptResult = match job.adapter.create_session(create_req).await
@@ -2746,7 +2820,9 @@ impl RunScheduler {
                             let effective_model_id = observed_model_id
                                 .or_else(|| job.policy.model_id.clone())
                                 .or_else(|| {
-                                    prior_context_usage.as_ref().and_then(|p| p.model_id.clone())
+                                    prior_context_usage
+                                        .as_ref()
+                                        .and_then(|p| p.model_id.clone())
                                 });
                             let effective_context_window = prior_context_usage
                                 .as_ref()
@@ -2758,7 +2834,9 @@ impl RunScheduler {
                                         .launch_config
                                         .env
                                         .get("CODEX_HOME")
-                                        .or_else(|| job.launch_config.env.get("OPENCODE_CONFIG_DIR"))
+                                        .or_else(|| {
+                                            job.launch_config.env.get("OPENCODE_CONFIG_DIR")
+                                        })
                                         .map(std::path::Path::new);
                                     resolve_thread_model_context_window(
                                         &cands,
@@ -3163,16 +3241,7 @@ impl RunScheduler {
                         }
 
                         stall_alerts.fetch_add(1, Ordering::AcqRel);
-                        let secs = stall_timeout.as_secs();
-                        let message = if secs > 0 {
-                            format!("Run {} has produced no events for {secs}s.", run_id.0)
-                        } else {
-                            format!(
-                                "Run {} has produced no events for {}ms.",
-                                run_id.0,
-                                stall_timeout.as_millis()
-                            )
-                        };
+                        let message = format_run_stalled_notice(stall_timeout);
                         if let Ok(event) = inner
                             .storage
                             .append_event(NewThreadEvent::new(
@@ -3420,6 +3489,19 @@ impl RunEventSink for SchedulerEventSink {
                             .map_err(|err| AgentError::Internal {
                                 message: err.to_string(),
                             })?;
+                        if let Some(bridge) = self
+                            .inner
+                            .mcp_bridge
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                        {
+                            bridge.update_thread_subroute_policy(
+                                &self.thread_id,
+                                permission_mode,
+                                plan_mode,
+                            );
+                        }
                         if let Ok(Some(summary)) = self
                             .inner
                             .storage
@@ -3574,15 +3656,14 @@ impl RunEventSink for SchedulerEventSink {
                             .observed_model_id()
                             .or_else(|| self.policy_model_id.clone())
                             .or_else(|| prior.and_then(|p| p.model_id.clone()));
-                        let context_window =
-                            prior.and_then(|p| p.context_window).or_else(|| {
-                                let cands: Vec<&str> = model_id.as_deref().into_iter().collect();
-                                resolve_thread_model_context_window(
-                                    &cands,
-                                    self.attribution.agent_id.as_deref(),
-                                    None,
-                                )
-                            });
+                        let context_window = prior.and_then(|p| p.context_window).or_else(|| {
+                            let cands: Vec<&str> = model_id.as_deref().into_iter().collect();
+                            resolve_thread_model_context_window(
+                                &cands,
+                                self.attribution.agent_id.as_deref(),
+                                None,
+                            )
+                        });
                         let usage = ThreadContextUsage {
                             context_used_tokens: new_ctx_used,
                             context_window,
@@ -3638,7 +3719,9 @@ impl RunEventSink for SchedulerEventSink {
                         .last_cache_creation_tokens
                         .unwrap_or(stats.cache_creation_tokens);
                     let last_cache_read = stats.last_cache_read_tokens.unwrap_or_else(|| {
-                        stats.cached_input_tokens.saturating_sub(last_cache_creation)
+                        stats
+                            .cached_input_tokens
+                            .saturating_sub(last_cache_creation)
                     });
                     let last_output = stats.last_output_tokens.unwrap_or(stats.output_tokens);
                     let last_reasoning = stats
@@ -3752,6 +3835,20 @@ fn format_compact_tokens(tokens: u64) -> String {
         format!("{:.1}K", tokens as f64 / 1_000.0)
     } else {
         tokens.to_string()
+    }
+}
+
+fn format_run_stalled_notice(stall_timeout: Duration) -> String {
+    let secs = stall_timeout.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!(
+            "当前任务已超过 {} 分钟无新进展，可能正在等待响应或系统权限确认。",
+            secs / 60
+        )
+    } else if secs > 0 {
+        format!("当前任务已超过 {secs} 秒无新进展，可能正在等待响应或系统权限确认。")
+    } else {
+        format!("当前任务已超过 {}ms 无新进展。", stall_timeout.as_millis())
     }
 }
 

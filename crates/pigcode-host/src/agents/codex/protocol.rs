@@ -547,11 +547,7 @@ pub enum InboundCodexServerRequest {
 
 /// Parses a `codex app-server` server-initiated request into a Pigcode approval or question.
 #[must_use]
-pub fn parse_server_request(
-    id: &Value,
-    method: &str,
-    params: &Value,
-) -> InboundCodexServerRequest {
+pub fn parse_server_request(id: &Value, method: &str, params: &Value) -> InboundCodexServerRequest {
     let agent_request_id = Some(rpc_id_key(id));
     match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
@@ -606,9 +602,9 @@ pub fn parse_server_request(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let summary = reason.or_else(|| {
-                grant_root.map(|r| format!("允许修改目录文件: {r}"))
-            }).or_else(|| Some("修改工作区文件".to_owned()));
+            let summary = reason
+                .or_else(|| grant_root.map(|r| format!("允许修改目录文件: {r}")))
+                .or_else(|| Some("修改工作区文件".to_owned()));
             InboundCodexServerRequest::FileChangeApproval {
                 legacy_v1,
                 request: ApprovalRequest {
@@ -757,10 +753,7 @@ fn parse_user_input_questions(params: &Value) -> Vec<QuestionItem> {
 
 /// Formats the JSON-RPC `result` payload responding to a command/file/read approval request.
 #[must_use]
-pub fn build_approval_result_payload(
-    legacy_v1: bool,
-    resolution: &ApprovalResolution,
-) -> Value {
+pub fn build_approval_result_payload(legacy_v1: bool, resolution: &ApprovalResolution) -> Value {
     let decision = if legacy_v1 {
         match resolution.decision {
             ApprovalDecision::AllowOnce => "approved",
@@ -815,7 +808,11 @@ pub fn build_user_input_result_payload(resolution: &QuestionResolution) -> Value
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
-            if let Some(custom) = custom_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(custom) = custom_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 vals.push(custom.to_owned());
             }
             answers_map.insert(question_id.clone(), json!({ "answers": vals }));
@@ -850,13 +847,17 @@ mod tests {
             r#"{"method":"item/agentMessage/delta","params":{"threadId":"t1","delta":"hi"}}"#,
         )
         .unwrap();
-        assert!(matches!(notif, CodexWireMessage::Notification { method, .. } if method == "item/agentMessage/delta"));
+        assert!(
+            matches!(notif, CodexWireMessage::Notification { method, .. } if method == "item/agentMessage/delta")
+        );
 
         let req = parse_wire_message(
             r#"{"id":9,"method":"item/commandExecution/requestApproval","params":{"command":"rm -rf tmp"}}"#,
         )
         .unwrap();
-        assert!(matches!(req, CodexWireMessage::ServerRequest { method, .. } if method == "item/commandExecution/requestApproval"));
+        assert!(
+            matches!(req, CodexWireMessage::ServerRequest { method, .. } if method == "item/commandExecution/requestApproval")
+        );
     }
 
     #[test]

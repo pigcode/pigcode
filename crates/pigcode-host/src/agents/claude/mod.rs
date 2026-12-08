@@ -200,14 +200,14 @@ impl ClaudeAdapter {
             });
         }
 
-        let session =
-            self.get_session(&request.session_id)
-                .ok_or_else(|| AgentError::Process {
-                    message: format!(
-                        "unknown Claude adapter session handle `{}`",
-                        request.session_id
-                    ),
-                })?;
+        let session = self
+            .get_session(&request.session_id)
+            .ok_or_else(|| AgentError::Process {
+                message: format!(
+                    "unknown Claude adapter session handle `{}`",
+                    request.session_id
+                ),
+            })?;
 
         let _ = session.interrupt_tx.send_replace(false);
         let mut interrupt_rx = session.interrupt_tx.subscribe();

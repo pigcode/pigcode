@@ -575,7 +575,9 @@ impl RoleRpcDispatcher {
             })
             .and_then(|d| d.default_selection)
             .map(|s| s.instance_id);
-        attached.mobile.set_instances(instances, default_instance_id);
+        attached
+            .mobile
+            .set_instances(instances, default_instance_id);
     }
 
     /// Dispatches a local (in-process embedded desktop) JSON-RPC 2.0 request and synchronizes

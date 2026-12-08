@@ -553,8 +553,8 @@ impl AgentAdapter for AcpAdapter {
                     message: format!("ACP session `{session_id}` not found in live session pool"),
                 });
             };
-            let supports_instructions = !session.compaction_usage_is_stale
-                && request.instructions.is_some();
+            let supports_instructions =
+                !session.compaction_usage_is_stale && request.instructions.is_some();
             let outcome = session
                 .compact_turn(request, supports_instructions, sink)
                 .await;

@@ -5,7 +5,10 @@ members = [
     "crates/pigcode-host",
     "crates/pigcode-client",
     "crates/pigcode-terminal",
+    "crates/pigcode-computer-use",
+    "crates/pigcode-computer-use-native",
     "apps/desktop",
+    "apps/browser-engine",
 ]
 
 [workspace.package]
@@ -20,6 +23,9 @@ pigcode-protocol = { path = "crates/pigcode-protocol" }
 pigcode-host = { path = "crates/pigcode-host" }
 pigcode-client = { path = "crates/pigcode-client" }
 pigcode-terminal = { path = "crates/pigcode-terminal" }
+pigcode-computer-use = { path = "crates/pigcode-computer-use" }
+pigcode-computer-use-native = { path = "crates/pigcode-computer-use-native" }
+pigcode-browser-engine = { path = "apps/browser-engine" }
 
 # Rune UI (pre-release): keep URL and rev identical across all Rune deps and [patch.crates-io].
 # Run `python3 scripts/check-rune-pins.py` after bumping.

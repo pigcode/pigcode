@@ -5,6 +5,7 @@
 pub mod acp_registry;
 pub mod agent_usage;
 pub mod agent_versions;
+pub mod builtin_skills;
 pub mod instance_auth;
 pub mod mcp;
 pub mod skills;
@@ -735,7 +736,7 @@ fn strip_headers_on_cross_origin_redirect(headers: &mut BTreeMap<String, String>
     });
 }
 
-async fn send_http_once(
+pub(crate) async fn send_http_once(
     method: Method,
     url: &Url,
     headers: &BTreeMap<String, String>,

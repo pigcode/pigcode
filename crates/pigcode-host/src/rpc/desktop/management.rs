@@ -56,11 +56,11 @@ use crate::capabilities::{
     detect_instance_provider, expand_tilde_path, extract_installed_registry_info,
     remove_managed_instance_dir_safely, validate_target_version,
 };
-use crate::storage::UsageInstanceMeta;
 use crate::rpc::desktop::{
     CallContext, DesktopRpcInner, RpcResult, decode_optional_params, decode_required_params,
     encode_result, map_storage_error, map_transport_error,
 };
+use crate::storage::UsageInstanceMeta;
 
 /// Top-level `settings.json` key persisting configured Agent instances (without plaintext secrets).
 pub const KEY_AGENT_INSTANCES: &str = "agents.instances";
@@ -1974,7 +1974,9 @@ pub(crate) async fn usage_summary(inner: &DesktopRpcInner, params: Option<Value>
 }
 
 /// Loads persisted global/project default Agent selection and quota-exhaustion fallback config.
-pub(crate) fn load_agent_defaults(inner: &DesktopRpcInner) -> Result<AgentDefaultsConfig, RpcError> {
+pub(crate) fn load_agent_defaults(
+    inner: &DesktopRpcInner,
+) -> Result<AgentDefaultsConfig, RpcError> {
     let outcome = inner.deps.settings_store.load().map_err(|err| {
         RpcError::new(
             ErrorCode::InternalError,
@@ -2157,7 +2159,14 @@ pub(crate) fn resolve_new_thread_selection(
             instances
                 .iter()
                 .find(|inst| inst.id == sel.instance_id && inst.enabled && inst.available)
-                .map(|inst| (inst, sel.model_id.clone().or_else(|| inst.default_model_id.clone())))
+                .map(|inst| {
+                    (
+                        inst,
+                        sel.model_id
+                            .clone()
+                            .or_else(|| inst.default_model_id.clone()),
+                    )
+                })
         })
         .or_else(|| {
             instances
@@ -2176,14 +2185,10 @@ pub(crate) fn resolve_new_thread_selection(
         };
     };
 
-    if let Some(exhausted_win) =
-        exhausted_usage_window(primary, primary_model.as_deref(), now_ms)
+    if let Some(exhausted_win) = exhausted_usage_window(primary, primary_model.as_deref(), now_ms)
         && let Some(fb_sel) = defaults.fallback_selection.as_ref()
         && let Some(fb_inst) = instances.iter().find(|inst| {
-            inst.id == fb_sel.instance_id
-                && inst.id != primary.id
-                && inst.enabled
-                && inst.available
+            inst.id == fb_sel.instance_id && inst.id != primary.id && inst.enabled && inst.available
         })
     {
         let fb_model = fb_sel
@@ -3113,8 +3118,10 @@ pub(crate) async fn collect_agent_instances(
             let acp_adapter = std::sync::Arc::clone(&acp_adapter);
 
             pending_probes.push(Box::pin(async move {
-                let (det_res, models_res) =
-                    tokio::join!(acp_adapter.detect(&launch_cfg), acp_adapter.list_models(&launch_cfg));
+                let (det_res, models_res) = tokio::join!(
+                    acp_adapter.detect(&launch_cfg),
+                    acp_adapter.list_models(&launch_cfg)
+                );
                 let version = det_res.ok().and_then(|det| det.version);
                 let models = match models_res {
                     Ok(models) => models,
@@ -3275,7 +3282,9 @@ fn instance_family_rank(opt: &AgentInstanceOption) -> u8 {
 }
 
 fn instance_sort_bucket(opt: &AgentInstanceOption) -> u8 {
-    if matches!(opt.origin, Some(AgentInstanceOrigin::BuiltinDefault)) && opt.enabled && opt.available
+    if matches!(opt.origin, Some(AgentInstanceOrigin::BuiltinDefault))
+        && opt.enabled
+        && opt.available
     {
         0
     } else if !opt.enabled {
@@ -3586,8 +3595,7 @@ fn enrich_option_from_stored(
         option.customized = true;
     } else if (is_builtin_default_claude_id(&stored.instance_id)
         && stored.agent_id == CLAUDE_ADAPTER_ID)
-        || (is_builtin_default_codex_id(&stored.instance_id)
-            && stored.agent_id == CODEX_ADAPTER_ID)
+        || (is_builtin_default_codex_id(&stored.instance_id) && stored.agent_id == CODEX_ADAPTER_ID)
         || is_builtin_default_acp_preset_id(&stored.instance_id)
     {
         option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
@@ -3922,7 +3930,10 @@ fn default_native_stored_record(instance_id: &str, agent_id: &str) -> StoredAgen
 /// Both `claude-acp` and `codex-acp` are intentionally excluded so they do not duplicate
 /// native `claude` (`ClaudeAdapter`) and native `codex` (`CodexAdapter` over `codex app-server`).
 pub(crate) fn is_builtin_default_acp_preset_id(id: &str) -> bool {
-    matches!(id, "opencode-acp" | "antigravity-acp" | "kiro-acp" | "goose-acp")
+    matches!(
+        id,
+        "opencode-acp" | "antigravity-acp" | "kiro-acp" | "goose-acp"
+    )
 }
 
 /// True for any permanent `BuiltinDefault` Agent slot (native `claude`, native `codex`,
@@ -4684,12 +4695,8 @@ mod tests {
             Some("claude-sonnet-4-5"),
             vec![expired_win],
         );
-        let res_reset = resolve_new_thread_selection(
-            &[claude_reset, codex.clone()],
-            &defaults,
-            None,
-            now_ms,
-        );
+        let res_reset =
+            resolve_new_thread_selection(&[claude_reset, codex.clone()], &defaults, None, now_ms);
         assert_eq!(res_reset.instance_id.as_deref(), Some("claude"));
         assert_eq!(res_reset.model_id.as_deref(), Some("claude-opus-4-5"));
         assert!(res_reset.fallback_notice.is_none());
@@ -4727,7 +4734,10 @@ mod tests {
         );
         assert_eq!(res_oc_go.instance_id.as_deref(), Some("codex-acp"));
         assert_eq!(
-            res_oc_go.fallback_notice.as_ref().map(|n| n.window_label.as_str()),
+            res_oc_go
+                .fallback_notice
+                .as_ref()
+                .map(|n| n.window_label.as_str()),
             Some("Go · 5 小时")
         );
     }

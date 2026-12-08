@@ -468,7 +468,9 @@ impl DesktopRpcDispatcher {
             shared::RELAY_ACKNOWLEDGE => management::relay_acknowledge(&self.inner, &ctx, params),
             shared::PROJECT_LIST => projects::project_list(&self.inner, params).await,
             shared::THREAD_LIST => threads::thread_list(&self.inner, params).await,
-            shared::THREAD_DRAFT_OPTIONS => threads::thread_draft_options(&self.inner, params).await,
+            shared::THREAD_DRAFT_OPTIONS => {
+                threads::thread_draft_options(&self.inner, params).await
+            }
             shared::THREAD_CREATE => threads::thread_create(&self.inner, params).await,
             shared::THREAD_UPDATE => threads::thread_update(&self.inner, params).await,
             shared::THREAD_SUBSCRIBE => threads::thread_subscribe(&self.inner, &ctx, params).await,

@@ -20,8 +20,7 @@ use pigcode_protocol::methods::{
     SkillImportResult, SkillListParams, SkillListResult, SkillReadParams, SkillReadResult,
     SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
     ThreadChangedParams, ThreadContextUsageParams, ThreadDeltaParams, ThreadEventParams,
-    ThreadRewoundParams,
-    desktop_only, notifications, shared,
+    ThreadRewoundParams, desktop_only, notifications, shared,
 };
 use pigcode_protocol::noise::{
     NoiseError, NoiseHandshake, NoiseTransport, StaticPrivateKey, StaticPublicKey,

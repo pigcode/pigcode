@@ -112,7 +112,10 @@ pub fn ensure_columns_exist(
     let added = missing.len();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (name, def) in missing {
-        tx.execute(&format!("ALTER TABLE {table_name} ADD COLUMN {name} {def}"), [])?;
+        tx.execute(
+            &format!("ALTER TABLE {table_name} ADD COLUMN {name} {def}"),
+            [],
+        )?;
     }
     tx.commit()?;
     Ok(added)
@@ -123,7 +126,10 @@ pub fn apply_additive_schema_hooks(
     conn: &mut Connection,
     extra_hooks: &[AdditiveSchemaHook],
 ) -> Result<(), StorageError> {
-    for hook in BUILTIN_ADDITIVE_SCHEMA_HOOKS.iter().chain(extra_hooks.iter()) {
+    for hook in BUILTIN_ADDITIVE_SCHEMA_HOOKS
+        .iter()
+        .chain(extra_hooks.iter())
+    {
         debug!(hook = hook.name, "applying additive v1 SQLite schema hook");
         (hook.apply)(conn)?;
     }
@@ -275,7 +281,10 @@ fn ensure_run_usage_table(conn: &mut Connection) -> Result<(), StorageError> {
         .collect();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (name, def) in missing {
-        tx.execute(&format!("ALTER TABLE run_usage ADD COLUMN {name} {def}"), [])?;
+        tx.execute(
+            &format!("ALTER TABLE run_usage ADD COLUMN {name} {def}"),
+            [],
+        )?;
     }
     tx.execute(
         "CREATE INDEX IF NOT EXISTS idx_run_usage_thread_time ON run_usage(thread_id, created_at_ms)",
@@ -781,7 +790,10 @@ impl StorageHandle {
     /// Applies a modular additive v1 schema hook idempotently on the running DB actor thread.
     pub async fn apply_additive_hook(&self, hook: AdditiveSchemaHook) -> Result<(), StorageError> {
         self.run(move |conn| {
-            debug!(hook = hook.name, "applying runtime additive v1 SQLite schema hook");
+            debug!(
+                hook = hook.name,
+                "applying runtime additive v1 SQLite schema hook"
+            );
             (hook.apply)(conn)
         })
         .await
@@ -1016,7 +1028,10 @@ mod additive_hook_tests {
         let _ = ensure_columns_exist(
             conn,
             "phase0_ext_items",
-            &[("extra_tag", "TEXT"), ("priority", "INTEGER NOT NULL DEFAULT 0")],
+            &[
+                ("extra_tag", "TEXT"),
+                ("priority", "INTEGER NOT NULL DEFAULT 0"),
+            ],
         )?;
         Ok(())
     }
@@ -1044,7 +1059,10 @@ mod additive_hook_tests {
                 let added_again = ensure_columns_exist(
                     conn,
                     "phase0_ext_items",
-                    &[("extra_tag", "TEXT"), ("priority", "INTEGER NOT NULL DEFAULT 0")],
+                    &[
+                        ("extra_tag", "TEXT"),
+                        ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                    ],
                 )?;
                 let count: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM pragma_table_info('phase0_ext_items')",

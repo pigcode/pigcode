@@ -49,6 +49,7 @@ pub enum ToolFamily {
     WebFetch,
     Shell,
     Browser,
+    ComputerUse,
     Mcp,
     Skill,
     Subagent,
@@ -74,6 +75,7 @@ pub enum SummaryCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SummaryIconKind {
     Browser,
+    ComputerUse,
     Change,
     Run,
     Explore,
@@ -161,12 +163,30 @@ pub struct TurnAnswer {
     pub streaming: bool,
 }
 
+/// Canonical notice key emitted by `pigcode-host` when a run stays silent past `stall_timeout`.
+pub const RUN_STALLED_NOTICE_KEY: &str = "run.stalled";
+
 /// System notice rendered outside the collapsible `work` region so it remains visible when collapsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnNotice {
     pub key: String,
+    /// Optional semantic notice key from `ThreadEventPayload::Notice.key` (e.g. `"run.stalled"`).
+    pub notice_key: Option<String>,
     pub level: NoticeLevel,
     pub message: String,
+    /// `true` when subsequent forward activity or clean completion has superseded a transient
+    /// notice (such as `"run.stalled"`).
+    pub resolved: bool,
+}
+
+impl TurnNotice {
+    /// Returns `true` when this notice is a scheduler stall alert (`"run.stalled"` or its legacy
+    /// persisted English message format).
+    #[must_use]
+    pub fn is_stall_notice(&self) -> bool {
+        self.notice_key.as_deref() == Some(RUN_STALLED_NOTICE_KEY)
+            || self.message.contains("has produced no events for ")
+    }
 }
 
 /// Checkpoint recorded for a turn (kept outside `work` so checkpoints never split summary groups).
@@ -288,6 +308,9 @@ pub enum WorkEntry {
 pub struct SummaryCounts {
     pub explore: usize,
     pub run: usize,
+    pub browser: usize,
+    pub computer_use: usize,
+    pub computer_use_app: Option<String>,
     pub files: Vec<String>,
     pub unresolved: usize,
 }
@@ -296,8 +319,21 @@ impl SummaryCounts {
     /// Total counted tool actions (excluding reasoning items).
     #[must_use]
     pub fn total_actions(&self) -> usize {
-        self.explore + self.run + self.files.len() + self.unresolved
+        self.explore
+            + self.run
+            + self.browser
+            + self.computer_use
+            + self.files.len()
+            + self.unresolved
     }
+}
+
+/// Inline screenshot attachment reference extracted from a Browser Use or Computer Use tool output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolScreenshotAttachment {
+    pub attachment_id: String,
+    pub image_size: Option<[u32; 2]>,
+    pub label: Option<String>,
 }
 
 /// Single tool invocation merged from `ToolStarted` + live `DeltaKind::Tool` + `ToolCompleted`.
@@ -945,6 +981,7 @@ impl ThreadTimeline {
                         ev.seq,
                         &ev.created_at,
                     );
+                    builders[idx].resolve_stall_notices();
                     builders[idx].turn.work.push(TurnWorkItem::Reasoning {
                         key: format!("reasoning-{}", ev.seq),
                         seq: Some(ev.seq),
@@ -966,6 +1003,7 @@ impl ThreadTimeline {
                         ev.seq,
                         &ev.created_at,
                     );
+                    builders[idx].resolve_stall_notices();
                     builders[idx].turn.work.push(TurnWorkItem::Message {
                         key: format!("msg-{}", ev.seq),
                         seq: ev.seq,
@@ -1006,6 +1044,7 @@ impl ThreadTimeline {
                         pending_approval: false,
                     };
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     if let Some(inp) = input.as_ref() {
                         builder.tool_inputs.insert(tool_id.clone(), inp.clone());
                     }
@@ -1045,6 +1084,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     let status = if *is_error {
                         ToolStatus::Error
                     } else {
@@ -1091,6 +1131,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     let subagent = TurnSubagentCall {
                         tool_id: tool_id.clone(),
                         name: name.clone(),
@@ -1127,6 +1168,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     if let Some(&pos) = builder.subagent_positions.get(tool_id)
                         && let Some(TurnWorkItem::Subagent { subagent, .. }) =
                             builder.turn.work.get_mut(pos)
@@ -1151,6 +1193,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.pending_approvals.retain(|(id, _)| id != request_id);
                     builder
                         .pending_approvals
@@ -1168,6 +1211,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.pending_approvals.retain(|(id, _)| id != request_id);
                     if !builder.explicitly_ended
                         && builder.pending_approvals.is_empty()
@@ -1189,6 +1233,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     if !builder.pending_questions.contains(request_id) {
                         builder.pending_questions.push(request_id.clone());
                     }
@@ -1226,6 +1271,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.pending_questions.retain(|id| id != request_id);
                     if let Some(&pos) = builder.question_positions.get(&request_id.0)
                         && let Some(TurnWorkItem::Question { question, .. }) =
@@ -1260,7 +1306,11 @@ impl ThreadTimeline {
                         label: label.clone(),
                     });
                 }
-                ThreadEventPayload::Notice { message, level, .. } => {
+                ThreadEventPayload::Notice {
+                    key,
+                    message,
+                    level,
+                } => {
                     // Notices live outside `turn.work` so they stay visible when work is collapsed.
                     let idx = ensure_turn_for_event(
                         &mut builders,
@@ -1271,8 +1321,10 @@ impl ThreadTimeline {
                     );
                     builders[idx].turn.notices.push(TurnNotice {
                         key: format!("notice-{}", ev.seq),
+                        notice_key: key.clone(),
                         level: level.unwrap_or(NoticeLevel::Info),
                         message: message.clone(),
+                        resolved: false,
                     });
                 }
                 ThreadEventPayload::RunCompleted { .. } => {
@@ -1284,6 +1336,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.explicitly_ended = true;
                     builder.pending_approvals.clear();
                     builder.pending_questions.clear();
@@ -1299,6 +1352,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.explicitly_ended = true;
                     builder.pending_approvals.clear();
                     builder.pending_questions.clear();
@@ -1315,6 +1369,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.explicitly_ended = true;
                     builder.pending_approvals.clear();
                     builder.pending_questions.clear();
@@ -1322,7 +1377,14 @@ impl ThreadTimeline {
                     builder.turn.ended_at = Some(ev.created_at.clone());
                     builder.turn.interrupted_reason = reason.clone();
                 }
-                ThreadEventPayload::PlanUpdated { .. } | ThreadEventPayload::Unknown => {}
+                ThreadEventPayload::PlanUpdated { .. } => {
+                    if let Some(run_id) = ev.run_id.as_ref()
+                        && let Some(&idx) = run_to_turn.get(&run_id.0)
+                    {
+                        builders[idx].resolve_stall_notices();
+                    }
+                }
+                ThreadEventPayload::Unknown => {}
             }
         }
 
@@ -1584,6 +1646,19 @@ fn tool_change_file_path(tool: &TurnToolCall) -> Option<String> {
         .and_then(normalize_file_path)
 }
 
+/// Strips `mcp__<server>__` transport prefixes so UI renderers display clean tool names.
+#[must_use]
+pub fn strip_mcp_tool_prefix(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some(rest) = trimmed.strip_prefix("mcp__")
+        && let Some((_, tool)) = rest.split_once("__")
+        && !tool.is_empty()
+    {
+        return tool;
+    }
+    trimmed
+}
+
 /// Classifies a tool name into its semantic [`ToolFamily`], matching `pigcode-electron`'s
 /// `tool-identity.ts`.
 #[must_use]
@@ -1592,14 +1667,24 @@ pub fn classify_tool_family(name: &str) -> ToolFamily {
     if lower.is_empty() {
         return ToolFamily::Unknown;
     }
-    if lower.starts_with("mcp__") {
-        return ToolFamily::Mcp;
-    }
-    if lower.starts_with("browser_")
-        || lower.starts_with("browser.")
-        || lower.starts_with("playwright")
+    // Classify built-in Browser Use and Computer Use MCP tools BEFORE the generic `mcp__`
+    // fallback so they receive first-class icons, labels, and transcript cards.
+    let short = strip_mcp_tool_prefix(&lower);
+    if lower.starts_with("mcp__pigcode-browser-use__")
+        || short.starts_with("browser_")
+        || short.starts_with("browser.")
+        || short.starts_with("playwright")
     {
         return ToolFamily::Browser;
+    }
+    if lower.starts_with("mcp__pigcode-computer-use__")
+        || short.starts_with("computer_")
+        || short.starts_with("computer.")
+    {
+        return ToolFamily::ComputerUse;
+    }
+    if lower.starts_with("mcp__") {
+        return ToolFamily::Mcp;
     }
 
     match lower.as_str() {
@@ -1675,6 +1760,7 @@ pub fn summary_category(tool: &TurnToolCall) -> Option<SummaryCategory> {
         }
         ToolFamily::Shell
         | ToolFamily::Browser
+        | ToolFamily::ComputerUse
         | ToolFamily::Mcp
         | ToolFamily::Skill
         | ToolFamily::TaskOutput
@@ -1768,9 +1854,97 @@ pub fn group_summaries(work: &[TurnWorkItem]) -> Vec<WorkEntry> {
     entries
 }
 
+pub fn parse_leading_json(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    serde_json::Deserializer::from_str(trimmed)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .and_then(Result::ok)
+}
+
+/// Extracts persistent Host screenshot attachment IDs from a Browser Use or Computer Use
+/// [`TurnToolCall::output`] payload so desktop UIs can render inline clickable thumbnails.
+#[must_use]
+pub fn extract_tool_screenshot_attachments(tool: &TurnToolCall) -> Vec<ToolScreenshotAttachment> {
+    let Some(val) = tool.output.as_deref().and_then(parse_leading_json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push_from = |obj: &serde_json::Value, fallback_label: Option<String>| {
+        let Some(att_id) = obj
+            .get("attachmentId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if out
+            .iter()
+            .any(|existing: &ToolScreenshotAttachment| existing.attachment_id == att_id)
+        {
+            return;
+        }
+        let image_size = obj
+            .get("imageSize")
+            .and_then(serde_json::Value::as_array)
+            .filter(|arr| arr.len() == 2)
+            .and_then(|arr| Some([arr[0].as_u64()? as u32, arr[1].as_u64()? as u32]));
+        let label = obj
+            .get("text")
+            .or_else(|| obj.get("summary"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(fallback_label);
+        out.push(ToolScreenshotAttachment {
+            attachment_id: att_id.to_owned(),
+            image_size,
+            label,
+        });
+    };
+
+    let top_label = val
+        .get("postState")
+        .and_then(|ps| ps.get("frontmostApp"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| val.get("title").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    push_from(&val, top_label.clone());
+    if let Some(steps) = val.get("steps").and_then(serde_json::Value::as_array) {
+        for step in steps {
+            push_from(step, top_label.clone());
+        }
+    }
+    out
+}
+
+fn extract_cu_app_name_from_tool(tool: &TurnToolCall) -> Option<String> {
+    let val = tool.output.as_deref().and_then(parse_leading_json)?;
+    val.get("postState")
+        .and_then(|ps| ps.get("frontmostApp"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            val.get("window")
+                .and_then(|w| w.get("appName"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| val.get("appName").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Computes action statistics for a [`WorkEntry::SummaryGroup`].
 ///
-/// `Reasoning` items do NOT increment `explore`, `run`, `files`, or `unresolved`.
+/// `Reasoning` items do NOT increment `explore`, `run`, `browser`, `computer_use`, `files`, or `unresolved`.
 #[must_use]
 pub fn summary_counts(items: &[TurnWorkItem]) -> SummaryCounts {
     let mut counts = SummaryCounts::default();
@@ -1780,6 +1954,20 @@ pub fn summary_counts(items: &[TurnWorkItem]) -> SummaryCounts {
         };
         if is_empty_streaming_shell(tool) {
             continue;
+        }
+        match classify_tool_family(&tool.name) {
+            ToolFamily::Browser => {
+                counts.browser += 1;
+                continue;
+            }
+            ToolFamily::ComputerUse => {
+                counts.computer_use += 1;
+                if let Some(app) = extract_cu_app_name_from_tool(tool) {
+                    counts.computer_use_app = Some(app);
+                }
+                continue;
+            }
+            _ => {}
         }
         match summary_category(tool) {
             Some(SummaryCategory::Explore) => counts.explore += 1,
@@ -1800,7 +1988,7 @@ pub fn summary_counts(items: &[TurnWorkItem]) -> SummaryCounts {
 }
 
 /// Selects the highest-priority representative icon for a [`WorkEntry::SummaryGroup`]:
-/// `Browser > Change > Run > Explore > Reasoning`.
+/// `Browser > ComputerUse > Change > Run > Explore > Reasoning`.
 #[must_use]
 pub fn summary_icon_kind(items: &[TurnWorkItem]) -> SummaryIconKind {
     let mut best: Option<(u8, SummaryIconKind)> = None;
@@ -1811,13 +1999,16 @@ pub fn summary_icon_kind(items: &[TurnWorkItem]) -> SummaryIconKind {
         if is_empty_streaming_shell(tool) {
             continue;
         }
-        let candidate = if classify_tool_family(&tool.name) == ToolFamily::Browser {
+        let family = classify_tool_family(&tool.name);
+        let candidate = if family == ToolFamily::Browser {
             Some((0u8, SummaryIconKind::Browser))
+        } else if family == ToolFamily::ComputerUse {
+            Some((1u8, SummaryIconKind::ComputerUse))
         } else {
             match summary_category(tool) {
-                Some(SummaryCategory::Change) => Some((1u8, SummaryIconKind::Change)),
-                Some(SummaryCategory::Run) => Some((2u8, SummaryIconKind::Run)),
-                Some(SummaryCategory::Explore) => Some((3u8, SummaryIconKind::Explore)),
+                Some(SummaryCategory::Change) => Some((2u8, SummaryIconKind::Change)),
+                Some(SummaryCategory::Run) => Some((3u8, SummaryIconKind::Run)),
+                Some(SummaryCategory::Explore) => Some((4u8, SummaryIconKind::Explore)),
                 None => None,
             }
         };
@@ -2037,6 +2228,14 @@ impl TurnBuilder {
         })
     }
 
+    fn resolve_stall_notices(&mut self) {
+        for notice in &mut self.turn.notices {
+            if notice.is_stall_notice() {
+                notice.resolved = true;
+            }
+        }
+    }
+
     fn implicitly_end(&mut self) {
         self.explicitly_ended = true;
         self.pending_approvals.clear();
@@ -2045,10 +2244,14 @@ impl TurnBuilder {
             self.turn.status = TurnStatus::Interrupted;
         } else {
             self.turn.status = TurnStatus::Completed;
+            self.resolve_stall_notices();
         }
     }
 
     fn finalize(mut self) -> ProjectedTurn {
+        if self.turn.status == TurnStatus::Completed {
+            self.resolve_stall_notices();
+        }
         if self.turn.status.is_ended() {
             // Stop any still-running tools/subagents left behind when a turn ends.
             for item in &mut self.turn.work {
@@ -3562,5 +3765,88 @@ mod tests {
             TimelineItem::UserMessage { seq: 6, skill_refs, .. }
                 if skill_refs.len() == 1 && skill_refs[0].id == "project-agents:review"
         )));
+    }
+
+    #[test]
+    fn stall_notice_tracks_resolution_and_recognizes_legacy_format() {
+        let mut tl = ThreadTimeline::default();
+        tl.apply_event(mk_event(
+            1,
+            Some("run_s1"),
+            "2026-12-07T01:00:00Z",
+            ThreadEventPayload::MessageUser {
+                text: "请打开 example.com".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+        ));
+        tl.apply_event(mk_event(
+            2,
+            Some("run_s1"),
+            "2026-12-07T01:00:01Z",
+            ThreadEventPayload::RunStarted {
+                agent_id: Some("claude".into()),
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        tl.apply_event(mk_event(
+            3,
+            Some("run_s1"),
+            "2026-12-07T01:02:01Z",
+            ThreadEventPayload::Notice {
+                key: Some(RUN_STALLED_NOTICE_KEY.into()),
+                message: "Run run_s1 has produced no events for 120s.".into(),
+                level: Some(NoticeLevel::Warning),
+            },
+        ));
+
+        // While still silent and running, stall notice remains unresolved.
+        let active_turns = tl.projected_turns();
+        assert_eq!(active_turns.len(), 1);
+        assert_eq!(active_turns[0].notices.len(), 1);
+        assert!(active_turns[0].notices[0].is_stall_notice());
+        assert_eq!(
+            active_turns[0].notices[0].notice_key.as_deref(),
+            Some(RUN_STALLED_NOTICE_KEY)
+        );
+        assert!(!active_turns[0].notices[0].resolved);
+
+        // Once forward activity arrives, earlier stall notice is marked resolved.
+        tl.apply_event(mk_event(
+            4,
+            Some("run_s1"),
+            "2026-12-07T01:05:00Z",
+            ThreadEventPayload::MessageAssistant {
+                text: "已打开 https://example.com。".into(),
+                parent_tool_use_id: None,
+            },
+        ));
+        let resumed_turns = tl.projected_turns();
+        assert!(resumed_turns[0].notices[0].resolved);
+
+        // Legacy stall notice persisted without `key` is still recognized.
+        let mut legacy = ThreadTimeline::default();
+        legacy.apply_event(mk_event(
+            1,
+            Some("run_legacy"),
+            "2026-12-07T01:00:00Z",
+            ThreadEventPayload::Notice {
+                key: None,
+                message: "Run run_legacy has produced no events for 120s.".into(),
+                level: Some(NoticeLevel::Warning),
+            },
+        ));
+        legacy.apply_event(mk_event(
+            2,
+            Some("run_legacy"),
+            "2026-12-07T01:02:05Z",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+        let legacy_turns = legacy.projected_turns();
+        assert!(legacy_turns[0].notices[0].is_stall_notice());
+        assert!(legacy_turns[0].notices[0].resolved);
     }
 }

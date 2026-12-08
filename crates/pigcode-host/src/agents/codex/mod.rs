@@ -178,9 +178,9 @@ impl AgentAdapter for CodexAdapter {
         &'a self,
         config: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(async move {
-            list_codex_models(config, &self.probe_cache, self.probe_timeout).await
-        })
+        Box::pin(
+            async move { list_codex_models(config, &self.probe_cache, self.probe_timeout).await },
+        )
     }
 
     fn invalidate_model_cache(&self, _config: Option<&AgentLaunchConfig>) {
@@ -297,15 +297,12 @@ impl AgentAdapter for CodexAdapter {
                     .sessions
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard
-                    .get(&request.session_id)
-                    .cloned()
-                    .or_else(|| {
-                        guard
-                            .values()
-                            .find(|s| s.host_session_id == request.host_session_id)
-                            .cloned()
-                    })
+                guard.get(&request.session_id).cloned().or_else(|| {
+                    guard
+                        .values()
+                        .find(|s| s.host_session_id == request.host_session_id)
+                        .cloned()
+                })
             };
             let Some(session) = session else {
                 return Err(AgentError::SessionNotFound {
@@ -512,7 +509,9 @@ for line in sys.stdin:
         assert!(det.available);
         assert_eq!(det.version.as_deref(), Some("0.173.0"));
         assert_eq!(
-            det.auth.as_ref().and_then(|a| a.subscription_type.as_deref()),
+            det.auth
+                .as_ref()
+                .and_then(|a| a.subscription_type.as_deref()),
             Some("pro")
         );
 
@@ -581,15 +580,30 @@ for line in sys.stdin:
         let events = sink.snapshot();
         assert!(events.iter().any(|e| matches!(
             e,
-            AgentEvent::Delta { kind: DeltaKind::Reasoning, .. }
+            AgentEvent::Delta {
+                kind: DeltaKind::Reasoning,
+                ..
+            }
         )));
         assert!(events.iter().any(|e| matches!(
             e,
             AgentEvent::MessageAssistant { text, .. } if text == "All done!"
         )));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::PlanUpdated { .. })));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::ContextUsageUpdated(_))));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::RateLimitObserved { .. })));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::PlanUpdated { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ContextUsageUpdated(_)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::RateLimitObserved { .. }))
+        );
 
         // Missing thread resume maps to SessionNotFound for Pigcode handoff recovery.
         let missing_err = adapter
@@ -741,10 +755,7 @@ for raw in sys.stdin:
         }
         assert!(steered, "expected live Codex turn/steer to succeed");
 
-        let outcome = turn_handle
-            .await
-            .expect("turn join")
-            .expect("turn outcome");
+        let outcome = turn_handle.await.expect("turn join").expect("turn outcome");
         assert_eq!(outcome.stop_reason.as_deref(), Some("completed"));
         let events = sink.snapshot();
         assert!(events.iter().any(|e| matches!(

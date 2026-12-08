@@ -96,6 +96,7 @@ struct PendingWaiter {
     thread_id: ThreadId,
     run_id: RunId,
     permission_suggestions: Option<serde_json::Value>,
+    scrub_options_on_finish: bool,
     sender: WaiterSender,
 }
 
@@ -265,6 +266,57 @@ impl ApprovalBridge {
         .await
     }
 
+    /// A trusted workbench gesture can resolve the same card as the chat client.
+    pub(crate) async fn request_browser_handoff(
+        &self,
+        thread: &ThreadId,
+        run: &RunId,
+        question: QuestionItem,
+        cancel: &CancelSignal,
+        workbench_answer: Option<BoxFuture<'_, Option<Vec<QuestionAnswer>>>>,
+    ) -> Result<QuestionResolution, ApprovalError> {
+        let hook = self.lookup_run_hook(run);
+        self.request_question_inner(
+            thread,
+            run,
+            &ItemAttribution::default(),
+            QuestionRequest {
+                agent_request_id: None,
+                questions: vec![question],
+            },
+            cancel,
+            hook.as_ref(),
+            true,
+            workbench_answer,
+        )
+        .await
+    }
+
+    /// Shows sensitive choices on the pending-request card without copying them to thread history.
+    pub(crate) async fn request_host_private_question(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        question: QuestionItem,
+        cancel: &CancelSignal,
+    ) -> Result<QuestionResolution, ApprovalError> {
+        let hook = self.lookup_run_hook(run_id);
+        self.request_question_inner(
+            thread_id,
+            run_id,
+            &ItemAttribution::default(),
+            QuestionRequest {
+                agent_request_id: None,
+                questions: vec![question],
+            },
+            cancel,
+            hook.as_ref(),
+            false,
+            None,
+        )
+        .await
+    }
+
     fn lookup_run_hook(&self, run_id: &RunId) -> Option<InteractionStateHook> {
         let guard = self
             .state
@@ -296,11 +348,18 @@ impl ApprovalBridge {
             return Ok(ApprovalResolution::denied("host shutting down"));
         }
 
+        let mut sanitized_payload = request.payload;
+        if let Some(input) = sanitized_payload.input.take() {
+            sanitized_payload.input = Some(
+                crate::agents::claude::normalize::strip_large_base64_fields(&input),
+            );
+        }
+
         let new_req = NewPendingRequest::approval(
             thread_id.clone(),
             run_id.clone(),
             request.agent_request_id.clone(),
-            &request.payload,
+            &sanitized_payload,
         )?;
         let record = self.storage.create_pending_request(new_req).await?;
         let request_id = record.id.clone();
@@ -320,6 +379,7 @@ impl ApprovalBridge {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
                         permission_suggestions: request.permission_suggestions.clone(),
+                        scrub_options_on_finish: false,
                         sender: WaiterSender::Approval(tx),
                     },
                 );
@@ -358,7 +418,7 @@ impl ApprovalBridge {
                     Some(run_id.clone()),
                     ThreadEventPayload::ApprovalRequested {
                         request_id: request_id.clone(),
-                        approval: request.payload,
+                        approval: sanitized_payload,
                     },
                 )
                 .with_attribution(attribution.clone()),
@@ -421,6 +481,31 @@ impl ApprovalBridge {
         cancel: &CancelSignal,
         state_hook: Option<&InteractionStateHook>,
     ) -> Result<QuestionResolution, ApprovalError> {
+        self.request_question_inner(
+            thread_id,
+            run_id,
+            attribution,
+            request,
+            cancel,
+            state_hook,
+            true,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_question_inner(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        attribution: &ItemAttribution,
+        request: QuestionRequest,
+        cancel: &CancelSignal,
+        state_hook: Option<&InteractionStateHook>,
+        record_options: bool,
+        workbench_answer: Option<BoxFuture<'_, Option<Vec<QuestionAnswer>>>>,
+    ) -> Result<QuestionResolution, ApprovalError> {
         if cancel.is_cancelled() {
             return Ok(QuestionResolution::cancelled("run interrupted"));
         }
@@ -437,7 +522,7 @@ impl ApprovalBridge {
         let record = self.storage.create_pending_request(new_req).await?;
         let request_id = record.id.clone();
 
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         let registered = {
             let mut guard = self
                 .state
@@ -452,6 +537,7 @@ impl ApprovalBridge {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
                         permission_suggestions: None,
+                        scrub_options_on_finish: !record_options,
                         sender: WaiterSender::Question(tx),
                     },
                 );
@@ -472,6 +558,14 @@ impl ApprovalBridge {
                 json!({ "answered": false, "reason": reason }),
             )
             .await;
+            if !record_options
+                && let Err(err) = self
+                    .storage
+                    .scrub_pending_request_question_options(request_id.clone())
+                    .await
+            {
+                debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
+            }
             return Ok(QuestionResolution::cancelled(reason));
         }
 
@@ -481,6 +575,12 @@ impl ApprovalBridge {
         self.update_run_status_best_effort(run_id, RunStatus::WaitingInput)
             .await;
 
+        let mut questions = request.questions;
+        if !record_options {
+            for question in &mut questions {
+                question.options.clear();
+            }
+        }
         let event = self
             .storage
             .append_event(
@@ -489,7 +589,7 @@ impl ApprovalBridge {
                     Some(run_id.clone()),
                     ThreadEventPayload::QuestionRequested {
                         request_id: request_id.clone(),
-                        questions: request.questions,
+                        questions,
                     },
                 )
                 .with_attribution(attribution.clone()),
@@ -502,11 +602,20 @@ impl ApprovalBridge {
 
         let resolution = tokio::select! {
             biased;
-            res = rx => {
+            res = &mut rx => {
                 match res {
                     Ok(answer) => answer,
                     Err(_) => QuestionResolution::cancelled("question channel closed"),
                 }
+            }
+            Some(answers) = async {
+                match workbench_answer {
+                    Some(answer) => answer.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                self.answer_question(&request_id, answers).await?;
+                rx.await.unwrap_or_else(|_| QuestionResolution::cancelled("question channel closed"))
             }
             () = cancel.cancelled() => {
                 let removed = {
@@ -524,6 +633,14 @@ impl ApprovalBridge {
                         json!({ "answered": false, "reason": "run-interrupted" }),
                     )
                     .await;
+                    if !record_options
+                        && let Err(err) = self
+                            .storage
+                            .scrub_pending_request_question_options(request_id.clone())
+                            .await
+                    {
+                        debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
+                    }
                 }
                 QuestionResolution::cancelled("run interrupted")
             }
@@ -651,13 +768,54 @@ impl ApprovalBridge {
             });
         }
 
+        let waiter_wants_scrub = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .waiters
+                .get(request_id)
+                .is_some_and(|w| w.scrub_options_on_finish)
+        };
+        let is_private_picker = waiter_wants_scrub
+            || crate::storage::payload_has_private_chrome_picker(&existing.payload)
+            || answers
+                .iter()
+                .any(|a| crate::storage::is_private_chrome_picker_question_id(&a.question_id));
+
+        // Never persist or broadcast host Chrome tab titles/URLs selected by the user; keep the
+        // real selection strictly in memory for the waiting desktop picker.
+        let persisted_answers: Vec<QuestionAnswer> = if is_private_picker {
+            answers
+                .iter()
+                .map(|a| QuestionAnswer {
+                    question_id: a.question_id.clone(),
+                    selected: a
+                        .selected
+                        .iter()
+                        .map(|choice| {
+                            if choice == "取消接入" {
+                                choice.clone()
+                            } else {
+                                "已选择桌面浏览器标签页".to_owned()
+                            }
+                        })
+                        .collect(),
+                    custom_text: None,
+                })
+                .collect()
+        } else {
+            answers.clone()
+        };
+
         let outcome = self
             .storage
             .resolve_pending_request(
                 request_id.clone(),
                 json!({
                     "answered": true,
-                    "answers": answers,
+                    "answers": persisted_answers,
                 }),
             )
             .await?;
@@ -674,6 +832,17 @@ impl ApprovalBridge {
             guard.waiters.remove(request_id)
         };
 
+        let scrub_options =
+            is_private_picker || waiter.as_ref().is_some_and(|w| w.scrub_options_on_finish);
+        if scrub_options
+            && let Err(err) = self
+                .storage
+                .scrub_pending_request_question_options(request_id.clone())
+                .await
+        {
+            debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
+        }
+
         let event = self
             .storage
             .append_event(NewThreadEvent::new(
@@ -681,7 +850,7 @@ impl ApprovalBridge {
                 Some(outcome.record.run_id.clone()),
                 ThreadEventPayload::QuestionAnswered {
                     request_id: request_id.clone(),
-                    answers: answers.clone(),
+                    answers: persisted_answers,
                 },
             ))
             .await?;
@@ -775,12 +944,26 @@ impl ApprovalBridge {
                     json!({ "answered": false, "reason": reason })
                 }
             };
-            to_expire.push((request_id, waiter.thread_id, waiter.run_id, resolution_json));
+            to_expire.push((
+                request_id,
+                waiter.thread_id,
+                waiter.run_id,
+                resolution_json,
+                waiter.scrub_options_on_finish,
+            ));
         }
 
-        for (request_id, thread_id, run_id, resolution_json) in to_expire {
+        for (request_id, thread_id, run_id, resolution_json, scrub_options) in to_expire {
             self.expire_request_in_storage(&request_id, &thread_id, &run_id, resolution_json)
                 .await;
+            if scrub_options
+                && let Err(err) = self
+                    .storage
+                    .scrub_pending_request_question_options(request_id.clone())
+                    .await
+            {
+                debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
+            }
         }
     }
 
@@ -925,8 +1108,8 @@ mod tests {
 
     #[tokio::test]
     async fn host_tool_approval_and_question_bridge_end_to_end_and_pause_run_hook() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use crate::storage::{NewAgentSession, NewProject, NewRun, NewThread};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let storage = StorageHandle::open(":memory:").expect("open in-memory db");
         let project = storage
