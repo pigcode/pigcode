@@ -1,5 +1,6 @@
 //! ScreenCaptureKit capture with a window-server freshness check.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -80,19 +81,34 @@ define_class!(
             sample: &CMSampleBuffer,
             output_type: SCStreamOutputType,
         ) {
-            let state = self.ivars();
-            if output_type != SCStreamOutputType::Screen
-                || state.complete.load(Ordering::Acquire)
-                || !is_fresh_frame(sample, state.after)
-            {
-                return;
-            }
-            // SAFETY: the checked sample belongs to this ScreenCaptureKit screen callback.
-            let Some(buffer) = (unsafe { sample.image_buffer() }) else {
-                return;
-            };
-            if !state.complete.swap(true, Ordering::AcqRel) {
-                drop(state.result.try_send(copy_pixels(&buffer)));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    let state = self.ivars();
+                    if output_type != SCStreamOutputType::Screen
+                        || state.complete.load(Ordering::Acquire)
+                        || !is_fresh_frame(sample, state.after)
+                    {
+                        return;
+                    }
+                    // SAFETY: the checked sample belongs to this ScreenCaptureKit screen callback.
+                    let Some(buffer) = (unsafe { sample.image_buffer() }) else {
+                        return;
+                    };
+                    if !state.complete.swap(true, Ordering::AcqRel) {
+                        drop(state.result.try_send(copy_pixels(&buffer)));
+                    }
+                });
+            }));
+            if result.is_err() {
+                tracing::error!("macOS ScreenCaptureKit one-shot sample callback panicked");
+                let state = self.ivars();
+                if !state.complete.swap(true, Ordering::AcqRel) {
+                    drop(
+                        state
+                            .result
+                            .try_send(Err(capture_error("截图回调发生内部异常"))),
+                    );
+                }
             }
         }
     }
@@ -129,39 +145,73 @@ define_class!(
             sample: &CMSampleBuffer,
             output_type: SCStreamOutputType,
         ) {
-            autoreleasepool(|_| {
-                let state = self.ivars();
-                if output_type != SCStreamOutputType::Screen
-                    || state.stopped.load(Ordering::Acquire)
-                    || !is_live_frame_ready(sample)
-                {
-                    return;
-                }
-                // SAFETY: the checked sample belongs to this ScreenCaptureKit screen callback.
-                let Some(buffer) = (unsafe { sample.image_buffer() }) else {
-                    return;
-                };
-                let Ok(pixels) = copy_pixels(&buffer) else {
-                    return;
-                };
-                if state.stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                (state.on_frame)(LiveFrame {
-                    width: pixels.width,
-                    height: pixels.height,
-                    rgba: pixels.rgba,
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    let state = self.ivars();
+                    if output_type != SCStreamOutputType::Screen
+                        || state.stopped.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    match sample_frame_status(sample) {
+                        Some(SCFrameStatus::Stopped) => {
+                            state.stopped.store(true, Ordering::Release);
+                            let _sent = state.external_stop.try_send(()).is_ok();
+                            return;
+                        }
+                        Some(status) if accepts_live_frame(status) => {}
+                        _ => return,
+                    }
+                    // SAFETY: the checked sample belongs to this ScreenCaptureKit screen callback.
+                    let Some(buffer) = (unsafe { sample.image_buffer() }) else {
+                        return;
+                    };
+                    let Ok(pixels) = copy_pixels(&buffer) else {
+                        return;
+                    };
+                    if state.stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    (state.on_frame)(LiveFrame {
+                        width: pixels.width,
+                        height: pixels.height,
+                        rgba: pixels.rgba,
+                    });
                 });
-            });
+            }));
+            if result.is_err() {
+                tracing::error!(
+                    "macOS ScreenCaptureKit live stream sample callback panicked; stopping stream"
+                );
+                let state = self.ivars();
+                state.stopped.store(true, Ordering::Release);
+                let _sent = state.external_stop.try_send(()).is_ok();
+            }
         }
     }
 
     unsafe impl SCStreamDelegate for PigcodeLiveStreamOutput {
         #[unsafe(method(stream:didStopWithError:))]
-        fn stream_did_stop_with_error(&self, _stream: &SCStream, _error: Option<&NSError>) {
-            let state = self.ivars();
-            state.stopped.store(true, Ordering::Release);
-            let _sent = state.external_stop.try_send(()).is_ok();
+        fn stream_did_stop_with_error(&self, _stream: &SCStream, error: Option<&NSError>) {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    if let Some(err) = error {
+                        tracing::debug!(
+                            error = %err.localizedDescription(),
+                            "macOS ScreenCaptureKit live stream stopped with error"
+                        );
+                    }
+                    let state = self.ivars();
+                    state.stopped.store(true, Ordering::Release);
+                    let _sent = state.external_stop.try_send(()).is_ok();
+                });
+            }));
+            if result.is_err() {
+                tracing::error!("macOS ScreenCaptureKit didStopWithError callback panicked");
+                let state = self.ivars();
+                state.stopped.store(true, Ordering::Release);
+                let _sent = state.external_stop.try_send(()).is_ok();
+            }
         }
     }
 );
@@ -238,7 +288,14 @@ fn compute_live_stream_dimensions(
 fn teardown_sc_stream(stream: &SCStream, output: &PigcodeLiveStreamOutput) {
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
     let stop_handler = RcBlock::new(move |_error: *mut NSError| {
-        let _sent = done_tx.try_send(()).is_ok();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            autoreleasepool(|_| {
+                let _sent = done_tx.try_send(()).is_ok();
+            });
+        }));
+        if result.is_err() {
+            tracing::error!("macOS ScreenCaptureKit live stream stop handler panicked");
+        }
     });
     // SAFETY: `stream` and `output` remain retained on this controller thread until after
     // ScreenCaptureKit's stop completion (or bounded timeout) and output removal finish.
@@ -353,13 +410,22 @@ pub(super) fn start_window_live_stream(
 
                 let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), BackendError>>(1);
                 let start_handler = RcBlock::new(move |error: *mut NSError| {
-                    // SAFETY: ScreenCaptureKit supplies this error object for the callback's lifetime.
-                    let res = if let Some(error) = unsafe { error.as_ref() } {
-                        Err(capture_error(error.localizedDescription().to_string()))
-                    } else {
-                        Ok(())
-                    };
-                    drop(start_tx.try_send(res));
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        autoreleasepool(|_| {
+                            // SAFETY: ScreenCaptureKit supplies this error object for the callback's lifetime.
+                            let res = if let Some(error) = unsafe { error.as_ref() } {
+                                Err(capture_error(error.localizedDescription().to_string()))
+                            } else {
+                                Ok(())
+                            };
+                            drop(start_tx.try_send(res));
+                        });
+                    }));
+                    if result.is_err() {
+                        tracing::error!(
+                            "macOS ScreenCaptureKit live stream start handler panicked"
+                        );
+                    }
                 });
                 // SAFETY: `stream`, `output`, and `queue` stay alive on this thread until after
                 // teardown finishes.
@@ -400,6 +466,7 @@ pub(super) fn start_window_live_stream(
                         stopped_worker.store(true, Ordering::Release);
                         autoreleasepool(|_| {
                             teardown_sc_stream(&running.stream, &running.output);
+                            drop(running);
                         });
                         return;
                     }
@@ -449,15 +516,22 @@ fn catalog() -> Result<Catalog, BackendError> {
     let (tx, rx) = mpsc::sync_channel(1);
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
-            // SAFETY: ScreenCaptureKit supplies these objects for the duration of the callback.
-            let result = if let Some(error) = unsafe { error.as_ref() } {
-                Err(capture_error(error.localizedDescription().to_string()))
-            } else {
-                unsafe { Retained::retain(content) }
-                    .map(Catalog)
-                    .ok_or_else(|| capture_error("系统未返回可采集的窗口与显示器"))
-            };
-            drop(tx.try_send(result));
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    // SAFETY: ScreenCaptureKit supplies these objects for the duration of the callback.
+                    let result = if let Some(error) = unsafe { error.as_ref() } {
+                        Err(capture_error(error.localizedDescription().to_string()))
+                    } else {
+                        unsafe { Retained::retain(content) }
+                            .map(Catalog)
+                            .ok_or_else(|| capture_error("系统未返回可采集的窗口与显示器"))
+                    };
+                    drop(tx.try_send(result));
+                });
+            }));
+            if caught.is_err() {
+                tracing::error!("macOS ScreenCaptureKit catalog callback panicked");
+            }
         },
     );
     // SAFETY: the framework retains the completion handler and calls it asynchronously.
@@ -596,9 +670,16 @@ fn capture_on_worker(
         stream
     };
     let handler = RcBlock::new(move |error: *mut NSError| {
-        // SAFETY: ScreenCaptureKit supplies this error object for the callback's lifetime.
-        if let Some(error) = unsafe { error.as_ref() } {
-            drop(tx.try_send(Err(capture_error(error.localizedDescription().to_string()))));
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            autoreleasepool(|_| {
+                // SAFETY: ScreenCaptureKit supplies this error object for the callback's lifetime.
+                if let Some(error) = unsafe { error.as_ref() } {
+                    drop(tx.try_send(Err(capture_error(error.localizedDescription().to_string()))));
+                }
+            });
+        }));
+        if caught.is_err() {
+            tracing::error!("macOS ScreenCaptureKit one-shot start handler panicked");
         }
     });
     // SAFETY: stream, callback target and sample queue live until after the stream is stopped.
@@ -619,7 +700,14 @@ fn capture_on_worker(
     output.ivars().complete.store(true, Ordering::Release);
     let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
     let stop_handler = RcBlock::new(move |_error: *mut NSError| {
-        let _sent = stop_tx.try_send(()).is_ok();
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            autoreleasepool(|_| {
+                let _sent = stop_tx.try_send(()).is_ok();
+            });
+        }));
+        if caught.is_err() {
+            tracing::error!("macOS ScreenCaptureKit one-shot stop handler panicked");
+        }
     });
     // SAFETY: wait briefly for ScreenCaptureKit's async stop callback and detach output before dropping
     // `stream`/`output`/`queue` so no in-flight callback races teardown.
@@ -635,9 +723,10 @@ fn capture_on_worker(
     result
 }
 
-fn sample_frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+fn sample_frame_info(sample: &CMSampleBuffer) -> Option<(SCFrameStatus, Option<u64>)> {
     // SAFETY: the documented sample attachments are a toll-free bridged array of dictionaries.
-    // `SCStreamFrameInfoStatus` holds an NSNumber wrapping `SCFrameStatus`.
+    // `SCStreamFrameInfoStatus` and `SCStreamFrameInfoDisplayTime` hold `NSNumber` values; verify
+    // dynamic types before reading.
     unsafe {
         let attachments = sample.sample_attachments_array(false)?;
         let attachments =
@@ -647,43 +736,26 @@ fn sample_frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
             .objectForKey(SCStreamFrameInfoStatus)?
             .downcast::<NSNumber>()
             .ok()?;
-        Some(SCFrameStatus(status.longLongValue() as isize))
+        let status = SCFrameStatus(status.longLongValue() as isize);
+        let display_time = info
+            .objectForKey(SCStreamFrameInfoDisplayTime)
+            .and_then(|n| n.downcast::<NSNumber>().ok())
+            .map(|n| n.unsignedLongLongValue());
+        Some((status, display_time))
     }
+}
+
+fn sample_frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+    sample_frame_info(sample).map(|(status, _)| status)
 }
 
 fn accepts_live_frame(status: SCFrameStatus) -> bool {
     matches!(status, SCFrameStatus::Complete | SCFrameStatus::Started)
 }
 
-fn is_live_frame_ready(sample: &CMSampleBuffer) -> bool {
-    sample_frame_status(sample).is_some_and(accepts_live_frame)
-}
-
 fn is_fresh_frame(sample: &CMSampleBuffer, after: u64) -> bool {
-    // SAFETY: the documented sample attachments are a toll-free bridged array of dictionaries.
-    // The keys below have NSNumber values. Check the dynamic value type before using it.
-    unsafe {
-        let Some(attachments) = sample.sample_attachments_array(false) else {
-            return false;
-        };
-        let attachments =
-            &*((&*attachments as *const _) as *const NSArray<NSDictionary<NSString, NSObject>>);
-        let Some(info) = attachments.firstObject() else {
-            return false;
-        };
-        let Some(status) = info
-            .objectForKey(SCStreamFrameInfoStatus)
-            .and_then(|n| n.downcast::<NSNumber>().ok())
-        else {
-            return false;
-        };
-        let status = SCFrameStatus(status.longLongValue() as isize);
-        let display_time = info
-            .objectForKey(SCStreamFrameInfoDisplayTime)
-            .and_then(|n| n.downcast::<NSNumber>().ok())
-            .map(|n| n.unsignedLongLongValue());
-        accepts_frame(status, display_time, after)
-    }
+    sample_frame_info(sample)
+        .is_some_and(|(status, display_time)| accepts_frame(status, display_time, after))
 }
 
 fn accepts_frame(status: SCFrameStatus, display_time: Option<u64>, after: u64) -> bool {
@@ -714,26 +786,29 @@ fn copy_pixels(buffer: &CVPixelBuffer) -> Result<CapturedPixels, BackendError> {
     rgba.try_reserve_exact(len)
         .map_err(|error| capture_error(error.to_string()))?;
     let flags = CVPixelBufferLockFlags::ReadOnly;
+    let base_was_null;
     // SAFETY: the frame owns the buffer throughout the matching read-only lock and unlock.
+    // Unlock immediately after copying rows so the IOSurface read lock is never held during swizzle.
     unsafe {
         if CVPixelBufferLockBaseAddress(buffer, flags) != 0 {
             return Err(capture_error("无法锁定画面的像素缓冲区"));
         }
         let base = CVPixelBufferGetBaseAddress(buffer).cast::<u8>();
-        if !base.is_null() {
+        base_was_null = base.is_null();
+        if !base_was_null {
             let pixels = std::slice::from_raw_parts(base, read_len);
             for row in 0..height {
                 let offset = row * stride;
                 rgba.extend_from_slice(&pixels[offset..offset + row_bytes]);
             }
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
         }
         let _ = CVPixelBufferUnlockBaseAddress(buffer, flags);
-        if base.is_null() {
-            return Err(capture_error("系统没有提供画面的像素数据"));
-        }
+    }
+    if base_was_null {
+        return Err(capture_error("系统没有提供画面的像素数据"));
+    }
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
     }
     Ok(CapturedPixels {
         width: width as u32,

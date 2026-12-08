@@ -30,7 +30,9 @@ use pigcode_computer_use::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT,
 };
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
@@ -77,11 +79,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GW_HWNDNEXT, GetAncestor, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    WindowFromPhysicalPoint, WindowFromPoint,
+    EnumWindows, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SetForegroundWindow, ShowWindow, WS_EX_TRANSPARENT, WindowFromPhysicalPoint,
 };
 use windows_sys::core::BOOL;
 
@@ -1105,10 +1107,15 @@ impl PlatformBackend for WindowsNativeBackend {
         on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync>,
     ) -> Result<Box<dyn WindowStreamHandle>, BackendError> {
         let win = input_window(self.list_windows_sync()?, Some(window_id), None)?;
-        let backend = self.clone();
-        let wid = win.window_id;
+        let hwnd_num = win
+            .window_id
+            .parse::<u64>()
+            .map_err(|_| BackendError::NotFound(format!("invalid HWND `{window_id}`")))?;
+        let expected_pid = win.pid;
+        let window_name = win.title;
+        let excluded = self.excluded.clone();
         start_polling_window_stream("pigcode-cu-win-stream", max_dim, fps, on_frame, move || {
-            backend.capture_rgba_sync(Some(&wid))
+            capture_pinned_hwnd_frame(hwnd_num, expected_pid, &window_name, &excluded)
         })
     }
 
@@ -1128,8 +1135,9 @@ impl PlatformBackend for WindowsNativeBackend {
             x: rx as i32,
             y: ry as i32,
         };
-        // SAFETY: Win32 hit-test returning an opaque HWND under `pt` without dereferencing it.
-        let hit = unsafe { WindowFromPoint(pt) };
+        // SAFETY: Win32 physical-coordinate hit-test returning an opaque HWND under `pt`
+        // (matching `PhysicalDpi::enter()` and `verify_pointer_window`) without dereferencing it.
+        let hit = unsafe { WindowFromPhysicalPoint(pt) };
         if hit.is_null() {
             return OcclusionProbe::Uncertain;
         }
@@ -1137,7 +1145,8 @@ impl PlatformBackend for WindowsNativeBackend {
         let root = unsafe { GetAncestor(hit, GA_ROOT) };
         let mut candidate = if root.is_null() { hit } else { root };
 
-        let is_excluded_hwnd = |hwnd: HWND| self.excluded.contains(hwnd as usize as u64);
+        let excluded_ids = self.excluded.snapshot();
+        let is_excluded_hwnd = |hwnd: HWND| excluded_ids.contains(&(hwnd as usize as u64));
         if !is_excluded_hwnd(candidate) && !is_excluded_hwnd(hit) {
             let mut pid: u32 = 0;
             // SAFETY: queries owning PID of top-level HWND into stack slot.
@@ -1154,7 +1163,7 @@ impl PlatformBackend for WindowsNativeBackend {
         }
 
         // Point landed on one of Pigcode's own excluded windows/overlays; walk behind it in z-order.
-        for _ in 0..256 {
+        for _ in 0..4096 {
             // SAFETY: traverses next sibling top-level HWND in z-order.
             candidate = unsafe { GetWindow(candidate, GW_HWNDNEXT) };
             if candidate.is_null() {
@@ -1165,6 +1174,25 @@ impl PlatformBackend for WindowsNativeBackend {
             }
             // SAFETY: read-only visibility and minimized checks on valid sibling HWND.
             if unsafe { IsWindowVisible(candidate) == 0 || IsIconic(candidate) != 0 } {
+                continue;
+            }
+            let mut cloaked: u32 = 0;
+            // SAFETY: queries DWM cloaking flag (UWP suspended / other virtual desktop windows).
+            let is_cloaked = unsafe {
+                DwmGetWindowAttribute(
+                    candidate,
+                    DWMWA_CLOAKED as u32,
+                    (&raw mut cloaked).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                ) == 0
+                    && cloaked != 0
+            };
+            if is_cloaked {
+                continue;
+            }
+            // SAFETY: read-only extended style query to skip click-through overlay HWNDs.
+            let ex_style = unsafe { GetWindowLongW(candidate, GWL_EXSTYLE) } as u32;
+            if (ex_style & WS_EX_TRANSPARENT) != 0 {
                 continue;
             }
             let mut rect = RECT {
@@ -1203,6 +1231,89 @@ impl PlatformBackend for WindowsNativeBackend {
         }
         OcclusionProbe::Uncertain
     }
+}
+
+fn capture_pinned_hwnd_frame(
+    hwnd_num: u64,
+    expected_pid: u32,
+    window_name: &str,
+    excluded: &ExcludedWindowRegistry,
+) -> Result<RawCaptureFrame, BackendError> {
+    if excluded.contains(hwnd_num) {
+        return Err(BackendError::PermissionDenied(
+            "目标 Windows 窗口已加入桌面操作保护名单".to_owned(),
+        ));
+    }
+    let _dpi = PhysicalDpi::enter();
+    let hwnd = hwnd_num as usize as HWND;
+    // SAFETY: read-only Win32 liveness check on opaque HWND without dereferencing it.
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return Err(BackendError::NotFound("目标 Windows 窗口已关闭".to_owned()));
+    }
+    let mut pid: u32 = 0;
+    // SAFETY: queries owning PID of live HWND into stack slot to guard against HWND recycling.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid != expected_pid {
+        return Err(BackendError::NotFound(
+            "目标 Windows 窗口句柄已变更或进程已退出".to_owned(),
+        ));
+    }
+    // SAFETY: read-only visibility and minimized checks on verified live HWND.
+    if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
+        return Err(BackendError::Execution(
+            "目标 Windows 窗口当前不可见或已最小化".to_owned(),
+        ));
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: queries window frame bounds (preferring DWM extended frame bounds).
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&raw mut rect).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    } == 0;
+    if !dwm_ok && unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return Err(BackendError::Execution(
+            "无法读取目标 Windows 窗口几何边界".to_owned(),
+        ));
+    }
+    let w = rect.right.saturating_sub(rect.left).max(0) as u32;
+    let h = rect.bottom.saturating_sub(rect.top).max(0) as u32;
+    if w == 0 || h == 0 {
+        return Err(BackendError::Execution(
+            "目标 Windows 窗口尺寸为零".to_owned(),
+        ));
+    }
+    let rgba = capture_hwnd_print_window(hwnd, w, h)?;
+    Ok(RawCaptureFrame {
+        width: w,
+        height: h,
+        rgba,
+        freshness: CaptureFreshness::Unverified,
+        scope: pigcode_computer_use::CaptureScope::Window,
+        display: DisplayInfo {
+            id: format!("hwnd_{hwnd_num}"),
+            name: window_name.to_owned(),
+            origin_x: rect.left,
+            origin_y: rect.top,
+            logical_width: w,
+            logical_height: h,
+            physical_width: w,
+            physical_height: h,
+            scale_factor: 1.0,
+            is_primary: false,
+        },
+        sensitive_rects: Vec::new(),
+    })
 }
 
 fn approved_point(target: &TargetContext) -> Result<[i32; 2], BackendError> {

@@ -1335,20 +1335,242 @@ impl PlatformBackend for LinuxNativeBackend {
             ));
         }
         let win = input_window(self.list_windows_sync()?, Some(window_id), None)?;
-        let backend = self.clone();
-        let wid = win.window_id;
+        let xid = win
+            .window_id
+            .parse::<Window>()
+            .map_err(|_| BackendError::NotFound(format!("invalid X11 window ID `{window_id}`")))?;
+        let mut session = PinnedX11StreamSession::new(
+            self.display_name.clone(),
+            self.excluded.clone(),
+            xid,
+            win.pid,
+        );
         start_polling_window_stream(
             "pigcode-cu-linux-stream",
             max_dim,
             fps,
             on_frame,
-            move || backend.capture_rgba_sync(Some(&wid)),
+            move || session.capture_once(),
         )
     }
 
     fn probe_point_occlusion(&self, _x: f32, _y: f32, _target_pid: u32) -> OcclusionProbe {
+        // Wayland compositors intentionally withhold cross-client global z-order stacking from
+        // unprivileged clients, and headless Xvfb sessions run isolated from the user's desktop;
+        // fail open to `Visible` so ghost cursor overlays remain functional.
         OcclusionProbe::Visible
     }
+}
+
+struct PinnedX11StreamSession {
+    display_name: Option<String>,
+    excluded: ExcludedWindowRegistry,
+    xid: Window,
+    expected_pid: u32,
+    conn: Option<(RustConnection, usize, u32)>,
+}
+
+enum PinnedX11Error {
+    ConnectionBroken(String),
+    Fatal(BackendError),
+    Transient(BackendError),
+}
+
+impl PinnedX11StreamSession {
+    fn new(
+        display_name: Option<String>,
+        excluded: ExcludedWindowRegistry,
+        xid: Window,
+        expected_pid: u32,
+    ) -> Self {
+        Self {
+            display_name,
+            excluded,
+            xid,
+            expected_pid,
+            conn: None,
+        }
+    }
+
+    fn ensure_connected(&mut self) -> Result<&(RustConnection, usize, u32), BackendError> {
+        if self.conn.is_none() {
+            let (conn, screen_num) = x11rb::connect(self.display_name.as_deref())
+                .map_err(|err| BackendError::Execution(format!("X11 实时流连接失败：{err}")))?;
+            let atom_wm_pid = intern_atom(&conn, b"_NET_WM_PID")?;
+            self.conn = Some((conn, screen_num, atom_wm_pid));
+        }
+        Ok(self
+            .conn
+            .as_ref()
+            .expect("X11 live stream connection initialized"))
+    }
+
+    fn capture_once(&mut self) -> Result<RawCaptureFrame, BackendError> {
+        let xid = self.xid;
+        let expected_pid = self.expected_pid;
+        if self.excluded.contains(u64::from(xid)) {
+            return Err(BackendError::PermissionDenied(
+                "目标 X11 窗口已加入桌面操作保护名单".to_owned(),
+            ));
+        }
+        for attempt in 0..2 {
+            let result = {
+                let (conn, screen_num, atom_wm_pid) = self.ensure_connected()?;
+                capture_pinned_x11_window(conn, *screen_num, *atom_wm_pid, xid, expected_pid)
+            };
+            match result {
+                Ok(frame) => return Ok(frame),
+                Err(PinnedX11Error::ConnectionBroken(msg)) if attempt == 0 => {
+                    self.conn = None;
+                    tracing::debug!(
+                        error = %msg,
+                        "X11 live stream connection dropped; reconnecting once"
+                    );
+                }
+                Err(PinnedX11Error::ConnectionBroken(msg)) => {
+                    self.conn = None;
+                    return Err(BackendError::Execution(format!("X11 连接中断：{msg}")));
+                }
+                Err(PinnedX11Error::Fatal(err)) | Err(PinnedX11Error::Transient(err)) => {
+                    return Err(err);
+                }
+            }
+        }
+        Err(BackendError::Execution("X11 实时流采集失败".to_owned()))
+    }
+}
+
+fn classify_x11_reply_err(err: ReplyError, context: &str) -> PinnedX11Error {
+    match err {
+        ReplyError::ConnectionError(conn_err) => {
+            PinnedX11Error::ConnectionBroken(format!("{context}: {conn_err}"))
+        }
+        ReplyError::X11Error(xerr)
+            if matches!(
+                xerr.error_kind,
+                x11rb::protocol::ErrorKind::Window | x11rb::protocol::ErrorKind::Drawable
+            ) =>
+        {
+            PinnedX11Error::Fatal(BackendError::NotFound(format!(
+                "目标 X11 窗口已关闭（{context}）"
+            )))
+        }
+        ReplyError::X11Error(xerr) => PinnedX11Error::Transient(BackendError::Execution(format!(
+            "{context} failed: {xerr:?}"
+        ))),
+    }
+}
+
+fn capture_pinned_x11_window(
+    conn: &RustConnection,
+    screen_num: usize,
+    atom_wm_pid: u32,
+    xid: Window,
+    expected_pid: u32,
+) -> Result<RawCaptureFrame, PinnedX11Error> {
+    use x11rb::protocol::xproto::MapState;
+
+    let root = conn.setup().roots[screen_num].root;
+
+    // 1. Verify window still exists and is viewable (not unmapped/minimized).
+    let attrs = conn
+        .get_window_attributes(xid)
+        .map_err(|e| classify_x11_reply_err(ReplyError::from(e), "GetWindowAttributes"))?
+        .reply()
+        .map_err(|e| classify_x11_reply_err(e, "GetWindowAttributes"))?;
+    if attrs.map_state != MapState::VIEWABLE {
+        return Err(PinnedX11Error::Transient(BackendError::Execution(
+            "目标 X11 窗口当前不可见或已最小化".to_owned(),
+        )));
+    }
+
+    // 2. Verify `_NET_WM_PID` still matches `expected_pid` to guard against XID recycling.
+    let pid_reply = conn
+        .get_property(false, xid, atom_wm_pid, AtomEnum::CARDINAL, 0, 1)
+        .map_err(|e| classify_x11_reply_err(ReplyError::from(e), "GetProperty(_NET_WM_PID)"))?
+        .reply()
+        .map_err(|e| classify_x11_reply_err(e, "GetProperty(_NET_WM_PID)"))?;
+    let live_pid = pid_reply
+        .value32()
+        .and_then(|mut it| it.next())
+        .unwrap_or(0);
+    if live_pid != expected_pid {
+        return Err(PinnedX11Error::Fatal(BackendError::NotFound(
+            "目标 X11 窗口进程已变更或句柄已被复用".to_owned(),
+        )));
+    }
+
+    // 3. Grab window geometry and pixels directly on the pinned XID.
+    let geom = conn
+        .get_geometry(xid)
+        .map_err(|e| classify_x11_reply_err(ReplyError::from(e), "GetGeometry"))?
+        .reply()
+        .map_err(|e| classify_x11_reply_err(e, "GetGeometry"))?;
+    let (w, h) = (u32::from(geom.width), u32::from(geom.height));
+    if w == 0 || h == 0 {
+        return Err(PinnedX11Error::Transient(BackendError::Execution(
+            "目标 X11 窗口尺寸为零".to_owned(),
+        )));
+    }
+
+    let reply = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            xid,
+            0,
+            0,
+            geom.width,
+            geom.height,
+            u32::MAX,
+        )
+        .map_err(|e| classify_x11_reply_err(ReplyError::from(e), "GetImage"))?
+        .reply()
+        .map_err(|e| classify_x11_reply_err(e, "GetImage"))?;
+
+    let mut rgba = reply.data;
+    let expected_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected_len != Some(rgba.len()) {
+        return Err(PinnedX11Error::Transient(BackendError::Execution(format!(
+            "unexpected X11 ZPixmap byte length {} for {}x{}",
+            rgba.len(),
+            w,
+            h
+        ))));
+    }
+    let (chunks, _) = rgba.as_chunks_mut::<4>();
+    for px in chunks {
+        px.swap(0, 2); // BGRX -> RGBA
+        px[3] = 255;
+    }
+
+    let origin = conn
+        .translate_coordinates(xid, root, 0, 0)
+        .map_err(|e| classify_x11_reply_err(ReplyError::from(e), "TranslateCoordinates"))?
+        .reply()
+        .map_err(|e| classify_x11_reply_err(e, "TranslateCoordinates"))?;
+
+    Ok(RawCaptureFrame {
+        width: w,
+        height: h,
+        rgba,
+        freshness: CaptureFreshness::Unverified,
+        scope: CaptureScope::Window,
+        display: DisplayInfo {
+            id: format!("x11_{xid}"),
+            name: "Linux Display".to_owned(),
+            origin_x: i32::from(origin.dst_x),
+            origin_y: i32::from(origin.dst_y),
+            logical_width: w,
+            logical_height: h,
+            physical_width: w,
+            physical_height: h,
+            scale_factor: 1.0,
+            is_primary: false,
+        },
+        sensitive_rects: Vec::new(),
+    })
 }
 
 async fn with_atspi_deadline<T>(

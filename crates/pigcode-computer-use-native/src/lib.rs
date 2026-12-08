@@ -186,8 +186,9 @@ pub fn classify_occlusion_from_z_order(
     }
     let px = f64::from(x);
     let py = f64::from(y);
+    let excluded_ids = excluded.ids.read().unwrap_or_else(|p| p.into_inner());
     for entry in entries {
-        if entry.window_id != 0 && excluded.contains(entry.window_id) {
+        if entry.window_id != 0 && excluded_ids.contains(&entry.window_id) {
             continue;
         }
         if entry.layer != 0 {
@@ -221,22 +222,51 @@ pub fn classify_occlusion_from_z_order(
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
+const POLLING_MAX_CONSECUTIVE_TRANSIENT_ERRORS: u32 = 15;
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+const POLLING_MAX_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 pub(crate) struct PollingWindowLiveStream {
-    stopped: Arc<AtomicBool>,
+    stop_signal: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+impl PollingWindowLiveStream {
+    fn signal_stop(&self) {
+        let (lock, cvar) = &*self.stop_signal;
+        let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !*stopped {
+            *stopped = true;
+            cvar.notify_all();
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 impl pigcode_computer_use::WindowStreamHandle for PollingWindowLiveStream {
     fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
+        self.signal_stop();
     }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 impl Drop for PollingWindowLiveStream {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
+        self.signal_stop();
     }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+fn is_fatal_stream_error(err: &BackendError) -> bool {
+    matches!(
+        err,
+        BackendError::PermissionDenied(_)
+            | BackendError::Unsupported(_)
+            | BackendError::NotFound(_)
+            | BackendError::NotConnected { .. }
+    )
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
@@ -286,41 +316,121 @@ pub(crate) fn start_polling_window_stream<F>(
     capture_fn: F,
 ) -> Result<Box<dyn pigcode_computer_use::WindowStreamHandle>, BackendError>
 where
-    F: Fn() -> Result<pigcode_computer_use::backend::RawCaptureFrame, BackendError>
+    F: FnMut() -> Result<pigcode_computer_use::backend::RawCaptureFrame, BackendError>
         + Send
         + 'static,
 {
     let fps_clamped = fps.clamp(1, 8);
     let frame_interval = std::time::Duration::from_millis((1000 / u64::from(fps_clamped)).max(1));
-    let stopped = Arc::new(AtomicBool::new(false));
-    let stopped_worker = Arc::clone(&stopped);
+    start_polling_window_stream_with_policy(
+        thread_name,
+        max_dim,
+        frame_interval,
+        POLLING_MAX_ERROR_BACKOFF,
+        POLLING_MAX_CONSECUTIVE_TRANSIENT_ERRORS,
+        on_frame,
+        capture_fn,
+    )
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+fn start_polling_window_stream_with_policy<F>(
+    thread_name: &str,
+    max_dim: u32,
+    frame_interval: std::time::Duration,
+    max_error_backoff: std::time::Duration,
+    max_consecutive_errors: u32,
+    on_frame: Arc<dyn Fn(pigcode_computer_use::LiveFrame) + Send + Sync>,
+    mut capture_fn: F,
+) -> Result<Box<dyn pigcode_computer_use::WindowStreamHandle>, BackendError>
+where
+    F: FnMut() -> Result<pigcode_computer_use::backend::RawCaptureFrame, BackendError>
+        + Send
+        + 'static,
+{
+    let stop_signal = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let stop_signal_worker = Arc::clone(&stop_signal);
 
     std::thread::Builder::new()
         .name(thread_name.to_owned())
         .spawn(move || {
-            let sleep_chunk = std::time::Duration::from_millis(20);
-            while !stopped_worker.load(Ordering::Acquire) {
-                let tick_start = std::time::Instant::now();
-                if let Ok(raw) = capture_fn()
-                    && !stopped_worker.load(Ordering::Acquire)
-                    && let Some(live) =
-                        scale_live_frame_to_max_dim(raw.width, raw.height, raw.rgba, max_dim)
-                {
-                    on_frame(live);
+            let is_stopped = || -> bool {
+                *stop_signal_worker
+                    .0
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            };
+            let mark_stopped = || {
+                let (lock, cvar) = &*stop_signal_worker;
+                let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if !*stopped {
+                    *stopped = true;
+                    cvar.notify_all();
                 }
-                while !stopped_worker.load(Ordering::Acquire) {
-                    let elapsed = tick_start.elapsed();
-                    if elapsed >= frame_interval {
+            };
+            let wait_until_or_stopped = |deadline: std::time::Instant| -> bool {
+                let (lock, cvar) = &*stop_signal_worker;
+                let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                while !*stopped {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    let (guard, timeout_res) = cvar
+                        .wait_timeout(stopped, deadline - now)
+                        .unwrap_or_else(|p| p.into_inner());
+                    stopped = guard;
+                    if timeout_res.timed_out() {
                         break;
                     }
-                    let remaining = frame_interval - elapsed;
-                    std::thread::sleep(remaining.min(sleep_chunk));
+                }
+                *stopped
+            };
+
+            let mut consecutive_errors: u32 = 0;
+            while !is_stopped() {
+                let tick_start = std::time::Instant::now();
+                let next_wait = match capture_fn() {
+                    Ok(raw) => {
+                        consecutive_errors = 0;
+                        if !is_stopped()
+                            && let Some(live) =
+                                scale_live_frame_to_max_dim(raw.width, raw.height, raw.rgba, max_dim)
+                        {
+                            on_frame(live);
+                        }
+                        frame_interval
+                    }
+                    Err(err) if is_fatal_stream_error(&err) => {
+                        tracing::debug!(error = %err, "live preview polling stream stopping on fatal error");
+                        mark_stopped();
+                        break;
+                    }
+                    Err(err) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if consecutive_errors >= max_consecutive_errors.max(1) {
+                            tracing::warn!(
+                                error = %err,
+                                consecutive_errors,
+                                "live preview polling stream stopping after repeated transient errors"
+                            );
+                            mark_stopped();
+                            break;
+                        }
+                        let mult = consecutive_errors.min(4);
+                        frame_interval
+                            .saturating_mul(mult)
+                            .min(max_error_backoff.max(frame_interval))
+                    }
+                };
+                if wait_until_or_stopped(tick_start + next_wait) {
+                    break;
                 }
             }
         })
         .map_err(|err| BackendError::Execution(format!("无法启动实时预览采集线程: {err}")))?;
 
-    Ok(Box::new(PollingWindowLiveStream { stopped }))
+    Ok(Box::new(PollingWindowLiveStream { stop_signal }))
 }
 
 /// OS privacy/automation permission categories surfaced in Pigcode's Desktop Computer Use pane.
@@ -1643,6 +1753,146 @@ mod tests {
             classify_occlusion_from_z_order(300.0, 300.0, 0, &excluded, &entries),
             OcclusionProbe::Uncertain
         );
+    }
+
+    #[test]
+    fn classify_occlusion_handles_negative_multi_monitor_coords_and_nan_alpha() {
+        let excluded = ExcludedWindowRegistry::new();
+        let entries = vec![
+            // Non-finite alpha must be skipped rather than falsely occluding.
+            ZOrderWindowEntry {
+                window_id: 1,
+                owner_pid: 222,
+                layer: 0,
+                alpha: f64::NAN,
+                x: -1600.0,
+                y: -400.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            // Target window mounted on a secondary display left/above primary.
+            ZOrderWindowEntry {
+                window_id: 2,
+                owner_pid: 111,
+                layer: 0,
+                alpha: 1.0,
+                x: -1440.0,
+                y: -300.0,
+                width: 600.0,
+                height: 400.0,
+            },
+        ];
+
+        assert_eq!(
+            classify_occlusion_from_z_order(-1200.0, -100.0, 111, &excluded, &entries),
+            OcclusionProbe::Visible
+        );
+        assert_eq!(
+            classify_occlusion_from_z_order(-1441.0, -100.0, 111, &excluded, &entries),
+            OcclusionProbe::Uncertain
+        );
+    }
+
+    #[test]
+    fn scale_live_frame_to_max_dim_handles_zero_invalid_len_and_passthrough() {
+        // Zero dimensions rejected.
+        assert!(scale_live_frame_to_max_dim(0, 100, Vec::new(), 640).is_none());
+        assert!(scale_live_frame_to_max_dim(100, 0, Vec::new(), 640).is_none());
+        // Mismatched RGBA length rejected.
+        assert!(scale_live_frame_to_max_dim(10, 10, vec![0u8; 10], 640).is_none());
+        // Smaller than max_dim passes through without upscaling.
+        let src = vec![42u8; 64 * 32 * 4];
+        let passthrough =
+            scale_live_frame_to_max_dim(64, 32, src.clone(), 512).expect("passthrough frame");
+        assert_eq!((passthrough.width, passthrough.height), (64, 32));
+        assert_eq!(passthrough.rgba, src);
+    }
+
+    #[test]
+    fn polling_window_live_stream_stops_immediately_on_fatal_error() {
+        use std::sync::atomic::AtomicUsize;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let handle = start_polling_window_stream_with_policy(
+            "pigcode-test-fatal-stop",
+            256,
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(20),
+            5,
+            Arc::new(|_| panic!("no frame should be delivered on fatal error")),
+            move || {
+                attempts_cb.fetch_add(1, Ordering::Relaxed);
+                Err(BackendError::NotFound("window closed".to_owned()))
+            },
+        )
+        .expect("start stream");
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        drop(handle);
+    }
+
+    #[test]
+    fn polling_window_live_stream_resets_transient_errors_and_exits_at_threshold() {
+        use pigcode_computer_use::backend::RawCaptureFrame;
+        use pigcode_computer_use::{CaptureFreshness, CaptureScope};
+        use std::sync::atomic::AtomicUsize;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let frames_cb = Arc::clone(&frames);
+
+        // Fail twice transiently, succeed once (resetting streak), then fail 3 times to hit cap=3.
+        let handle = start_polling_window_stream_with_policy(
+            "pigcode-test-transient-cap",
+            256,
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_millis(5),
+            3,
+            Arc::new(move |_| {
+                frames_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            move || {
+                let n = attempts_cb.fetch_add(1, Ordering::Relaxed);
+                if n == 2 {
+                    Ok(RawCaptureFrame {
+                        width: 16,
+                        height: 16,
+                        rgba: vec![255u8; 16 * 16 * 4],
+                        display: DisplayInfo {
+                            id: "d".to_owned(),
+                            name: "d".to_owned(),
+                            origin_x: 0,
+                            origin_y: 0,
+                            logical_width: 16,
+                            logical_height: 16,
+                            physical_width: 16,
+                            physical_height: 16,
+                            scale_factor: 1.0,
+                            is_primary: true,
+                        },
+                        freshness: CaptureFreshness::Unverified,
+                        scope: CaptureScope::Window,
+                        sensitive_rects: Vec::new(),
+                    })
+                } else {
+                    Err(BackendError::Execution("minimized".to_owned()))
+                }
+            },
+        )
+        .expect("start stream");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while attempts.load(Ordering::Relaxed) < 6 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        // 2 transient errors + 1 ok (resets counter) + 3 transient errors (hits threshold) = 6 total.
+        assert_eq!(frames.load(Ordering::Relaxed), 1);
+        assert_eq!(attempts.load(Ordering::Relaxed), 6);
+        drop(handle);
     }
 
     #[test]

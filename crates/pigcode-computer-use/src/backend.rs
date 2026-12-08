@@ -195,7 +195,11 @@ pub struct RawCaptureFrame {
     pub sensitive_rects: Vec<RectU32>,
 }
 
-/// Single straight-alpha RGBA8 frame pushed by a persistent live preview window stream.
+/// Single composited RGBA8 window frame pushed by a persistent live preview stream.
+///
+/// macOS `ScreenCaptureKit` outputs composited BGRA→RGBA8 frames (opaque window interior with
+/// compositor-supplied rounded-corner alpha); Windows and Linux polling streams output opaque
+/// RGBA8 frames (`alpha = 255`).
 #[derive(Debug, Clone)]
 pub struct LiveFrame {
     pub width: u32,
@@ -374,7 +378,7 @@ pub trait PlatformBackend: Send + Sync {
         Box::pin(async {})
     }
 
-    /// Starts a persistent background live preview stream for `window_id`, pushing straight-alpha
+    /// Starts a persistent background live preview stream for `window_id`, pushing composited
     /// RGBA8 frames to `on_frame` scaled within `max_dim` at up to `fps` frames per second.
     fn start_window_stream(
         &self,

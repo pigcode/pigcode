@@ -1335,8 +1335,12 @@ impl MacOsNativeBackend {
         let cg_window_id = window_id
             .parse::<u32>()
             .map_err(|_| BackendError::NotFound("无效的 macOS 窗口 ID".to_owned()))?;
-        let windows =
-            self.window_info_with_preview(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, 0, false, false)?;
+        let windows = self.window_info_with_preview(
+            K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
+            cg_window_id,
+            false,
+            false,
+        )?;
         let win = input_window(windows, Some(window_id), None)?;
         if !win.onscreen {
             return Err(BackendError::NotFound(
