@@ -5424,6 +5424,12 @@ pub struct DesktopState {
     /// Per-session cascading in-app floating preview & top-center indicator session coordinator.
     pub cua_pip: CuaPipSessionState,
     pub cua_indicator_overlay: Option<OverlayHandle<CuaIndicatorOverlayState>>,
+    /// Transient in-process visual telemetry bus shared with the local embedded Host runtime.
+    pub cua_visual_bus: Arc<pigcode_computer_use::CuaVisualEventBus>,
+    /// Multi-session OS-level click-through Ghost Cursor overlay coordinator.
+    pub ghost_cursors: crate::ui::cua_ghost_cursor_overlay::GhostCursorOverlayManager,
+    /// Last active thread ID synced for CUA per-window live preview streams.
+    pub last_cua_live_stream_thread: Option<String>,
     /// Last measured `[width, height]` of `thread-conversation-col` used to clamp the floating PiP.
     pub conversation_col_size: [f32; 2],
     /// Last measured height of the bottom composer dock so dragged PiP cards never cover it.
@@ -5919,6 +5925,9 @@ impl Default for DesktopState {
             composer_context_popover_open: false,
             cua_pip: CuaPipSessionState::default(),
             cua_indicator_overlay: None,
+            cua_visual_bus: pigcode_computer_use::CuaVisualEventBus::new(),
+            ghost_cursors: crate::ui::cua_ghost_cursor_overlay::GhostCursorOverlayManager::new(),
+            last_cua_live_stream_thread: None,
             conversation_col_size: [760.0, 740.0],
             composer_dock_height: 136.0,
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
@@ -6173,6 +6182,9 @@ impl DesktopState {
             composer_context_popover_open: false,
             cua_pip: CuaPipSessionState::default(),
             cua_indicator_overlay: None,
+            cua_visual_bus: pigcode_computer_use::CuaVisualEventBus::new(),
+            ghost_cursors: crate::ui::cua_ghost_cursor_overlay::GhostCursorOverlayManager::new(),
+            last_cua_live_stream_thread: None,
             conversation_col_size: [760.0, 740.0],
             composer_dock_height: 136.0,
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
@@ -6402,6 +6414,7 @@ impl DesktopState {
         self.composer_context_popover_open = false;
         self.usage.ring_menu_open = false;
         self.workbench.browser_pane.handle_focus_change(false);
+        self.sync_cua_live_streams_for_active_view();
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.seen_answer_turn_key = None;
         self.workbench.full_view_chat.menu_open = false;
@@ -6550,6 +6563,7 @@ impl DesktopState {
         self.composer_context_popover_open = false;
         self.user_message_menu = None;
         self.workbench.browser_pane.handle_focus_change(false);
+        self.sync_cua_live_streams_for_active_view();
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.seen_answer_turn_key = None;
         self.workbench.full_view_chat.menu_open = false;
@@ -6689,6 +6703,7 @@ impl DesktopState {
             }
         }
         self.on_thread_opened_live(thread_id);
+        self.sync_cua_live_streams_for_active_view();
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.menu_open = false;
         self.workbench.full_view_chat.seen_answer_turn_key = self
@@ -6811,6 +6826,7 @@ impl DesktopState {
         self.settings.agent_version_picker_open = false;
         self.settings.browser_perm_kind_menu_open = false;
         self.workbench.browser_pane.handle_focus_change(false);
+        self.sync_cua_live_streams_for_active_view();
         self.general_defaults_menu = None;
         self.usage.ring_menu_open = false;
         self.rail_hovered = None;

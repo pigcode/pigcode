@@ -3590,6 +3590,17 @@ fn main() {
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());
         let mut changed = s.poll_runtime();
+        let (ghost_status, telemetry_changed) = s.poll_cua_visual_telemetry_with_change();
+        changed |= telemetry_changed;
+        match ghost_status {
+            ui::cua_ghost_cursor_overlay::GhostTickStatus::Animating => {
+                tx.wake_after(std::time::Duration::from_millis(16));
+            }
+            ui::cua_ghost_cursor_overlay::GhostTickStatus::VisibleIdle => {
+                tx.wake_after(std::time::Duration::from_millis(100));
+            }
+            ui::cua_ghost_cursor_overlay::GhostTickStatus::Idle => {}
+        }
         changed |= s.poll_image_lightbox(now, tx);
         changed |= s.sync_runtime_font_families(tx);
         changed |= s.drain_pending_transcript_scroll(tx);
@@ -3634,6 +3645,7 @@ fn main() {
     let handle = app.handle();
     let wake_handle = handle.clone();
     let focus_handle = handle.clone();
+    let shared_excluded_windows = pigcode_computer_use_native::ExcludedWindowRegistry::new();
     let cua_indicator_overlay = if !is_snap_mode {
         Some(ui::cua_pip_overlay::register_cua_indicator_overlay(
             &mut app,
@@ -3642,6 +3654,14 @@ fn main() {
     } else {
         None
     };
+    let ghost_cursor_overlays = if !is_snap_mode {
+        ui::cua_ghost_cursor_overlay::register_ghost_cursor_overlays(
+            &mut app,
+            shared_excluded_windows.clone(),
+        )
+    } else {
+        Vec::new()
+    };
 
     app.on_ready(move |win| {
         let wh = wake_handle.clone();
@@ -3649,6 +3669,8 @@ fn main() {
         let eh = win.clone();
         let own_win_num = win.window_number();
         let cua_indicator_ready = cua_indicator_overlay.clone();
+        let ghost_overlays_ready = ghost_cursor_overlays.clone();
+        let shared_excluded_ready = shared_excluded_windows.clone();
         handle.update(move |s, _tx| {
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wh.wake());
             let set_exclude_cb: Arc<dyn Fn(bool) + Send + Sync> =
@@ -3662,6 +3684,9 @@ fn main() {
             s.workbench
                 .browser_pane
                 .attach_runtime_context(resolved_profile_dir, Arc::clone(&wake_cb));
+            s.workbench
+                .computer_use_pane
+                .replace_excluded_windows(shared_excluded_ready);
             s.workbench.computer_use_pane.attach_window_context(
                 Arc::clone(&wake_cb),
                 set_exclude_cb,
@@ -3670,6 +3695,10 @@ fn main() {
             if let Some(ind_ov) = cua_indicator_ready {
                 s.attach_cua_indicator_overlay(ind_ov);
             }
+            let cua_visual_bus = pigcode_computer_use::CuaVisualEventBus::new();
+            cua_visual_bus.set_wake(Arc::clone(&wake_cb));
+            s.cua_visual_bus = Arc::clone(&cua_visual_bus);
+            s.set_ghost_cursor_overlays(ghost_overlays_ready);
             s.attach_attachment_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {
                 s.allow_startup_update_check = true;
@@ -3677,6 +3706,7 @@ fn main() {
                     Arc::clone(&wake_cb),
                     Some(s.workbench.computer_use_pane.kill_switch.clone()),
                     Some(s.workbench.computer_use_pane.excluded_windows.clone()),
+                    Some(cua_visual_bus),
                 );
                 s.attach_host_bridge(bridge);
             }
@@ -18700,5 +18730,520 @@ new file mode 100644
         assert!(rt.find("wb-launch-browser").is_some());
         assert!(rt.find("wb-launch-files").is_some());
         assert!(rt.find("wb-launch-computer-use").is_none());
+    }
+
+    struct MockLiveStreamHandle {
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl pigcode_computer_use::WindowStreamHandle for MockLiveStreamHandle {
+        fn stop(&self) {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct MockLiveStreamRecord {
+        window_id: String,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+        on_frame: Arc<dyn Fn(pigcode_computer_use::LiveFrame) + Send + Sync>,
+    }
+
+    struct MockDesktopCuaBackend {
+        streams: std::sync::Mutex<Vec<MockLiveStreamRecord>>,
+        occlusion: std::sync::Mutex<pigcode_computer_use::OcclusionProbe>,
+    }
+
+    impl MockDesktopCuaBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                streams: std::sync::Mutex::new(Vec::new()),
+                occlusion: std::sync::Mutex::new(pigcode_computer_use::OcclusionProbe::Visible),
+            })
+        }
+
+        fn set_occlusion(&self, probe: pigcode_computer_use::OcclusionProbe) {
+            *self.occlusion.lock().unwrap_or_else(|p| p.into_inner()) = probe;
+        }
+
+        fn push_frame(&self, idx: usize, width: u32, height: u32, rgba: Vec<u8>) {
+            let cb = {
+                let guard = self.streams.lock().unwrap_or_else(|p| p.into_inner());
+                Arc::clone(&guard[idx].on_frame)
+            };
+            cb(pigcode_computer_use::LiveFrame {
+                width,
+                height,
+                rgba,
+            });
+        }
+
+        fn stream_count(&self) -> usize {
+            self.streams.lock().unwrap_or_else(|p| p.into_inner()).len()
+        }
+
+        fn is_stream_stopped(&self, idx: usize) -> bool {
+            let guard = self.streams.lock().unwrap_or_else(|p| p.into_inner());
+            guard[idx].stopped.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn stream_window_id(&self, idx: usize) -> String {
+            self.streams.lock().unwrap_or_else(|p| p.into_inner())[idx]
+                .window_id
+                .clone()
+        }
+    }
+
+    impl pigcode_computer_use::PlatformBackend for MockDesktopCuaBackend {
+        fn execution_tier(&self) -> pigcode_computer_use::ExecutionTier {
+            pigcode_computer_use::ExecutionTier::DirectHost
+        }
+
+        fn check_permissions(
+            &self,
+        ) -> pigcode_computer_use::backend::BoxFuture<
+            '_,
+            Result<pigcode_computer_use::PermissionStatus, pigcode_computer_use::BackendError>,
+        > {
+            Box::pin(async {
+                Ok(pigcode_computer_use::PermissionStatus {
+                    os: "macos".into(),
+                    screen_capture: pigcode_computer_use::PermissionState::Granted,
+                    accessibility: pigcode_computer_use::PermissionState::Granted,
+                    input_injection: pigcode_computer_use::PermissionState::Granted,
+                    input_monitoring: pigcode_computer_use::PermissionState::Granted,
+                    recommended_tier: pigcode_computer_use::ExecutionTier::DirectHost,
+                    guidance: Vec::new(),
+                })
+            })
+        }
+
+        fn list_displays(
+            &self,
+        ) -> pigcode_computer_use::backend::BoxFuture<
+            '_,
+            Result<Vec<pigcode_computer_use::DisplayInfo>, pigcode_computer_use::BackendError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_windows(
+            &self,
+        ) -> pigcode_computer_use::backend::BoxFuture<
+            '_,
+            Result<Vec<pigcode_computer_use::WindowInfo>, pigcode_computer_use::BackendError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn inspect_target<'a>(
+            &'a self,
+            _action: &'a pigcode_computer_use::ComputerAction,
+            _window_id: Option<&'a str>,
+        ) -> pigcode_computer_use::backend::BoxFuture<
+            'a,
+            Result<pigcode_computer_use::TargetContext, pigcode_computer_use::BackendError>,
+        > {
+            Box::pin(async { Ok(pigcode_computer_use::TargetContext::default()) })
+        }
+
+        fn capture_rgba(
+            &self,
+            _window_id: Option<&str>,
+        ) -> pigcode_computer_use::backend::BoxFuture<
+            '_,
+            Result<
+                pigcode_computer_use::backend::RawCaptureFrame,
+                pigcode_computer_use::BackendError,
+            >,
+        > {
+            Box::pin(async {
+                Err(pigcode_computer_use::BackendError::Unsupported(
+                    "mock".into(),
+                ))
+            })
+        }
+
+        fn ax_snapshot(
+            &self,
+            _window_id: Option<&str>,
+            _max_depth: u8,
+        ) -> pigcode_computer_use::backend::BoxFuture<
+            '_,
+            Result<Vec<pigcode_computer_use::AxNode>, pigcode_computer_use::BackendError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn cursor_position(
+            &self,
+        ) -> pigcode_computer_use::backend::BoxFuture<
+            '_,
+            Result<[i32; 2], pigcode_computer_use::BackendError>,
+        > {
+            Box::pin(async { Ok([0, 0]) })
+        }
+
+        fn execute_action<'a>(
+            &'a self,
+            _action: &'a pigcode_computer_use::ComputerAction,
+            _target: &'a pigcode_computer_use::TargetContext,
+            _synthetic_event_magic: u64,
+        ) -> pigcode_computer_use::backend::BoxFuture<
+            'a,
+            Result<pigcode_computer_use::ActionExecution, pigcode_computer_use::BackendError>,
+        > {
+            Box::pin(async {
+                Err(pigcode_computer_use::BackendError::Unsupported(
+                    "mock".into(),
+                ))
+            })
+        }
+
+        fn start_window_stream(
+            &self,
+            window_id: &str,
+            _max_dim: u32,
+            _fps: u32,
+            on_frame: Arc<dyn Fn(pigcode_computer_use::LiveFrame) + Send + Sync>,
+        ) -> Result<
+            Box<dyn pigcode_computer_use::WindowStreamHandle>,
+            pigcode_computer_use::BackendError,
+        > {
+            let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.streams
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(MockLiveStreamRecord {
+                    window_id: window_id.to_owned(),
+                    stopped: Arc::clone(&stopped),
+                    on_frame,
+                });
+            Ok(Box::new(MockLiveStreamHandle { stopped }))
+        }
+
+        fn probe_point_occlusion(
+            &self,
+            _x: f32,
+            _y: f32,
+            _target_pid: u32,
+        ) -> pigcode_computer_use::OcclusionProbe {
+            *self.occlusion.lock().unwrap_or_else(|p| p.into_inner())
+        }
+    }
+
+    #[test]
+    fn ghost_cursor_telemetry_and_live_stream_lifecycle_end_to_end() {
+        use crate::ui::cua_ghost_cursor_overlay::{
+            GHOST_OVERLAY_H, GHOST_OVERLAY_W, GHOST_TIP_LOCAL_X, GHOST_TIP_LOCAL_Y, GhostTickStatus,
+        };
+        use crate::ui::cua_pip_overlay::CuaPipAction;
+        use pigcode_computer_use::{CuaVisualEvent, OcclusionProbe, derive_session_colors};
+
+        let mock_backend = MockDesktopCuaBackend::new();
+        let mut state = DesktopState::default();
+        state.appearance.reduce_motion = crate::ui::theme::MotionPref::On;
+        state
+            .workbench
+            .computer_use_pane
+            .set_backend_for_test(mock_backend.clone());
+        state.home_view = HomeView::Thread("th_a".into());
+        state.nav = PrimaryNav::Home;
+
+        let t0 = std::time::Instant::now();
+
+        // 1. TargetBound + PointerClick on active thread starts live stream and shows ghost cursor
+        //    at exact negative multi-monitor OverlayPlacement::Rect.
+        state.cua_visual_bus.emit(CuaVisualEvent::TargetBound {
+            thread_id: "th_a".into(),
+            pid: Some(501),
+            window_id: Some("win-calc".into()),
+            app_name: "Calculator".into(),
+        });
+        state.cua_visual_bus.emit(CuaVisualEvent::PointerClick {
+            thread_id: "th_a".into(),
+            x: -200.0,
+            y: 90.0,
+            double_click: false,
+            action_title: Some("点击「7」".into()),
+        });
+
+        let (status, ui_changed) = state.poll_cua_visual_telemetry_at(t0);
+        assert_eq!(status, GhostTickStatus::Animating);
+        assert!(ui_changed);
+        assert_eq!(mock_backend.stream_count(), 1);
+        assert_eq!(mock_backend.stream_window_id(0), "win-calc");
+        assert!(!mock_backend.is_stream_stopped(0));
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            1
+        );
+
+        let snap_a = state
+            .ghost_cursors
+            .session_snapshot("th_a")
+            .expect("th_a ghost cursor");
+        assert!(snap_a.visible && snap_a.overlay_shown && snap_a.has_ripple);
+        assert_eq!(
+            snap_a.placement_rect,
+            Some(rune::OverlayPlacement::Rect {
+                x: -200.0 - GHOST_TIP_LOCAL_X,
+                y: 90.0 - GHOST_TIP_LOCAL_Y,
+                width: GHOST_OVERLAY_W,
+                height: GHOST_OVERLAY_H,
+            })
+        );
+
+        // 2. Push multiple rapid LiveFrames -> Drop-Oldest keeps only latest frame in window_previews (zero disk I/O).
+        mock_backend.push_frame(0, 2, 2, vec![10u8; 16]);
+        mock_backend.push_frame(0, 2, 2, vec![20u8; 16]);
+        mock_backend.push_frame(0, 4, 2, vec![99u8; 32]);
+        assert!(state.workbench.computer_use_pane.poll_updates());
+        let win_a = state
+            .cua_pip
+            .windows
+            .iter()
+            .find(|w| w.thread_id == "th_a")
+            .cloned()
+            .expect("cua preview for th_a");
+        let cache_key_a = win_a.preview_cache_key();
+        let preview_a = state
+            .workbench
+            .computer_use_pane
+            .window_preview(&cache_key_a)
+            .expect("window preview populated by live stream");
+        assert_eq!(
+            preview_a.live_frame_count, 1,
+            "Drop-Oldest inbox must coalesce 3 rapid frames into 1 upload of the latest frame"
+        );
+        assert_eq!(preview_a.last_frame_size, Some((4, 2)));
+
+        // Same-dimension subsequent frame updates in-place via `Pixels::update_rects`.
+        mock_backend.push_frame(0, 4, 2, vec![123u8; 32]);
+        assert!(state.workbench.computer_use_pane.poll_updates());
+        let preview_a = state
+            .workbench
+            .computer_use_pane
+            .window_preview(&cache_key_a)
+            .expect("preview exists");
+        assert_eq!(preview_a.live_frame_count, 2);
+
+        // 3. Second concurrent session upgrades both cursors to 11-color palette (and doesn't steal
+        //    live stream while th_a is the viewed thread).
+        state.cua_visual_bus.emit(CuaVisualEvent::TargetBound {
+            thread_id: "th_b".into(),
+            pid: Some(502),
+            window_id: Some("win-notes".into()),
+            app_name: "Notes".into(),
+        });
+        state.cua_visual_bus.emit(CuaVisualEvent::PointerClick {
+            thread_id: "th_b".into(),
+            x: 340.0,
+            y: 180.0,
+            double_click: false,
+            action_title: Some("输入备忘".into()),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(16));
+        assert_eq!(state.ghost_cursors.visible_session_count(), 2);
+        assert_eq!(
+            state.ghost_cursors.session_snapshot("th_a").unwrap().colors,
+            derive_session_colors("th_a", true)
+        );
+        assert_eq!(
+            state.ghost_cursors.session_snapshot("th_b").unwrap().colors,
+            derive_session_colors("th_b", true)
+        );
+        assert_eq!(
+            mock_backend.stream_count(),
+            1,
+            "background thread th_b must not start a live preview stream while th_a is active"
+        );
+
+        // 4. TurnEnded on th_a hides ONLY th_a's ghost cursor and stops ONLY th_a's stream while
+        //    keeping the crisp last frame in window_previews AND keeping th_b's cursor visible.
+        state.cua_visual_bus.emit(CuaVisualEvent::TurnEnded {
+            thread_id: "th_a".into(),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(32));
+        assert!(
+            !state
+                .ghost_cursors
+                .session_snapshot("th_a")
+                .unwrap()
+                .visible
+        );
+        assert!(
+            !state
+                .ghost_cursors
+                .session_snapshot("th_a")
+                .unwrap()
+                .overlay_shown
+        );
+        assert!(
+            state
+                .ghost_cursors
+                .session_snapshot("th_b")
+                .unwrap()
+                .visible
+        );
+        assert!(
+            state
+                .ghost_cursors
+                .session_snapshot("th_b")
+                .unwrap()
+                .overlay_shown
+        );
+        assert!(mock_backend.is_stream_stopped(0));
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+        assert_eq!(
+            state
+                .workbench
+                .computer_use_pane
+                .window_preview(&cache_key_a)
+                .map(|p| p.live_frame_count),
+            Some(2),
+            "TurnEnded must retain the crisp last frame in window_previews"
+        );
+
+        // 5. Switching to th_b starts th_b's live stream; minimizing stops it; restoring restarts it;
+        //    dismissing stops it; switching away stops it; kill-switch hides cursors & stops streams.
+        state.open_thread("th_b");
+        assert_eq!(mock_backend.stream_count(), 2);
+        assert_eq!(mock_backend.stream_window_id(1), "win-notes");
+        assert!(!mock_backend.is_stream_stopped(1));
+
+        let win_b = state
+            .cua_pip
+            .windows
+            .iter()
+            .find(|w| w.thread_id == "th_b")
+            .cloned()
+            .expect("cua preview for th_b");
+        // Collapse card -> stops stream.
+        state.handle_cua_pip_action("th_b", &win_b.id, CuaPipAction::ToggleMinimized);
+        assert!(mock_backend.is_stream_stopped(1));
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+
+        // Restore card -> restarts stream.
+        state.handle_cua_pip_action("th_b", &win_b.id, CuaPipAction::ToggleMinimized);
+        assert_eq!(mock_backend.stream_count(), 3);
+        assert!(!mock_backend.is_stream_stopped(2));
+
+        // Switch thread away -> stops stream.
+        state.open_thread("th_other");
+        assert!(mock_backend.is_stream_stopped(2));
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+
+        // Switch back to th_b -> resumes stream.
+        state.open_thread("th_b");
+        assert_eq!(mock_backend.stream_count(), 4);
+        assert!(!mock_backend.is_stream_stopped(3));
+
+        // Occlusion probe on th_b: 3 Uncertain ticks hide, Occluded hides immediately.
+        mock_backend.set_occlusion(OcclusionProbe::Uncertain);
+        let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(200));
+        assert!(
+            state
+                .ghost_cursors
+                .session_snapshot("th_b")
+                .unwrap()
+                .overlay_shown
+        );
+        let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(300));
+        assert!(
+            state
+                .ghost_cursors
+                .session_snapshot("th_b")
+                .unwrap()
+                .overlay_shown
+        );
+        let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(400));
+        assert!(
+            !state
+                .ghost_cursors
+                .session_snapshot("th_b")
+                .unwrap()
+                .overlay_shown
+        );
+        mock_backend.set_occlusion(OcclusionProbe::Visible);
+        let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(500));
+        assert!(
+            state
+                .ghost_cursors
+                .session_snapshot("th_b")
+                .unwrap()
+                .overlay_shown
+        );
+
+        // Tripping kill-switch hides ghost cursors AND stops active live stream immediately.
+        state.toggle_cua_kill_switch();
+        assert!(state.workbench.computer_use_pane.kill_switch_tripped());
+        assert!(mock_backend.is_stream_stopped(3));
+        assert_eq!(state.ghost_cursors.visible_session_count(), 0);
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+
+        // Reset kill-switch -> resumes stream; Dismiss card -> stops stream and blocks restart on TargetBound.
+        state.toggle_cua_kill_switch();
+        assert_eq!(mock_backend.stream_count(), 5);
+        assert!(!mock_backend.is_stream_stopped(4));
+        state.handle_cua_pip_action("th_b", &win_b.id, CuaPipAction::Dismiss);
+        assert!(mock_backend.is_stream_stopped(4));
+        state.cua_visual_bus.emit(CuaVisualEvent::TargetBound {
+            thread_id: "th_b".into(),
+            pid: Some(502),
+            window_id: Some("win-notes".into()),
+            app_name: "Notes".into(),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(600));
+        assert_eq!(
+            mock_backend.stream_count(),
+            5,
+            "dismissed preview card must not restart live stream on TargetBound in same run"
+        );
+
+        // SessionClosed frees slot and tombstones late events.
+        state.cua_visual_bus.emit(CuaVisualEvent::SessionClosed {
+            thread_id: "th_b".into(),
+        });
+        state.cua_visual_bus.emit(CuaVisualEvent::PointerClick {
+            thread_id: "th_b".into(),
+            x: 100.0,
+            y: 100.0,
+            double_click: false,
+            action_title: Some("迟到点击".into()),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(700));
+        assert!(state.ghost_cursors.is_session_closed("th_b"));
+        assert!(state.ghost_cursors.session_snapshot("th_b").is_none());
+
+        // Dropping ComputerUsePaneState stops any active WindowStreamHandle cleanly.
+        {
+            let mut pane = crate::computer_use_pane::ComputerUsePaneState::default();
+            pane.set_backend_for_test(mock_backend.clone());
+            assert!(pane.ensure_live_stream_for_window(
+                "th_drop",
+                "th_drop::cua:finder",
+                "win-finder",
+                "Finder"
+            ));
+            assert_eq!(mock_backend.stream_count(), 6);
+            assert!(!mock_backend.is_stream_stopped(5));
+        }
+        assert!(
+            mock_backend.is_stream_stopped(5),
+            "Drop for ComputerUsePaneState must stop all active WindowStreamHandles"
+        );
     }
 }

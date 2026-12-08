@@ -5,6 +5,7 @@
 //! + floating overlays (`Menu`, `Tooltip`, `PopupList`, `⌘K` Command Palette, toast).
 
 pub mod command_palette;
+pub mod cua_ghost_cursor_overlay;
 pub mod cua_pip_overlay;
 pub mod file_viewer;
 pub mod icons;
@@ -479,7 +480,7 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
     }
     if cu_active {
         capsule = capsule.child(pill_btn("pip-cu-kill", "恢复操控", t.primary_bg, |s| {
-            s.workbench.computer_use_pane.trip_or_reset_kill_switch()
+            s.toggle_cua_kill_switch();
         }));
     }
 

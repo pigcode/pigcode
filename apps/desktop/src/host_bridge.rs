@@ -824,13 +824,14 @@ impl HostBridge {
     }
 
     /// Boots the embedded production `HostRuntime` while sharing Desktop's live Computer Use
-    /// `KillSwitch` and `ExcludedWindowRegistry` so UI emergency-stop and self-capture exclusion
-    /// take effect immediately inside Host-driven MCP Agent runs.
+    /// `KillSwitch`, `ExcludedWindowRegistry`, and transient `CuaVisualEventBus` so UI emergency
+    /// stop, self-capture exclusion, ghost cursors, and live preview streams stay synchronized.
     #[must_use]
     pub fn start_default_with_computer_use(
         wake_cb: Arc<dyn Fn() + Send + Sync>,
         kill_switch: Option<pigcode_computer_use::KillSwitch>,
         excluded_windows: Option<pigcode_computer_use_native::ExcludedWindowRegistry>,
+        visual_bus: Option<Arc<pigcode_computer_use::CuaVisualEventBus>>,
     ) -> Self {
         let mut cfg = HostConfig::resolve(None).unwrap_or_else(|_| HostConfig::local_default());
         cfg.runtime = "desktop".into();
@@ -843,6 +844,7 @@ impl HostBridge {
         let mut options = HostStartOptions::new(cfg);
         options.computer_use_kill_switch_override = kill_switch;
         options.computer_use_excluded_windows_override = excluded_windows;
+        options.computer_use_visual_bus_override = visual_bus;
         Self::start_with_options(options, wake_cb)
     }
 

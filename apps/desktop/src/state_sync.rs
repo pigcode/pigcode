@@ -6987,6 +6987,9 @@ impl DesktopState {
                 | ThreadEventPayload::RunInterrupted { .. }
         ) {
             let is_completed = matches!(ev.payload, ThreadEventPayload::RunCompleted { .. });
+            self.workbench
+                .computer_use_pane
+                .stop_live_streams_for_thread(&ev.thread_id.0);
             let finished_cua = self
                 .cua_pip
                 .mark_thread_run_finished(&ev.thread_id.0, is_completed);
@@ -6994,7 +6997,12 @@ impl DesktopState {
                 &self.home_view,
                 HomeView::Thread(tid) if tid == &ev.thread_id.0
             );
-            if let Some((cache_key, label)) = finished_cua.into_iter().last() {
+            if let Some((cache_key, label)) = finished_cua.into_iter().last()
+                && !self
+                    .workbench
+                    .computer_use_pane
+                    .has_live_stream_frames(&cache_key)
+            {
                 let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
                     &self.resolve_cu_profile_dir(),
                     &ev.thread_id.0,
@@ -7189,6 +7197,32 @@ impl DesktopState {
                                 .rename_window_preview(&old_key, &new_key);
                         }
                         self.cleanup_evicted_previews(res.evicted);
+                        if self.active_cua_stream_thread_id() == Some(ev.thread_id.0.as_str())
+                            && let Some(win) = self.cua_pip.window(&ev.thread_id.0, &res.window_id)
+                            && win.should_show()
+                            && !win.minimized
+                            && let Some(wid) = win
+                                .target_window_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            let cache_key = win.preview_cache_key();
+                            let label = win.target_app.clone();
+                            let wid_owned = wid.to_owned();
+                            if self
+                                .workbench
+                                .computer_use_pane
+                                .ensure_live_stream_for_window(
+                                    &ev.thread_id.0,
+                                    &cache_key,
+                                    &wid_owned,
+                                    &label,
+                                )
+                            {
+                                self.last_cua_live_stream_thread = Some(ev.thread_id.0.clone());
+                            }
+                        }
                         self.sync_cua_pip_overlays();
                     }
                 }
@@ -7440,32 +7474,69 @@ impl DesktopState {
                                 )
                             };
 
-                            if let Some(ref att_id) = last_att_id
-                                && let Some(bytes) = self.attachment_bytes.get(att_id).cloned()
+                            if self.active_cua_stream_thread_id() == Some(ev.thread_id.0.as_str())
+                                && let Some(win) =
+                                    self.cua_pip.window(&ev.thread_id.0, &res.window_id)
+                                && win.should_show()
+                                && !win.minimized
+                                && let Some(wid) = win
+                                    .target_window_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                             {
-                                self.workbench
+                                let wid_owned = wid.to_owned();
+                                if self
+                                    .workbench
                                     .computer_use_pane
-                                    .load_agent_preview_png_bytes_for_window(
+                                    .ensure_live_stream_for_window(
                                         &ev.thread_id.0,
                                         &cache_key,
-                                        bytes,
+                                        &wid_owned,
+                                        &label,
+                                    )
+                                {
+                                    self.last_cua_live_stream_thread = Some(ev.thread_id.0.clone());
+                                }
+                            }
+
+                            let live_active_with_frames = self
+                                .workbench
+                                .computer_use_pane
+                                .is_streaming_preview(&cache_key)
+                                && self
+                                    .workbench
+                                    .computer_use_pane
+                                    .has_live_stream_frames(&cache_key);
+                            if !live_active_with_frames {
+                                if let Some(ref att_id) = last_att_id
+                                    && let Some(bytes) = self.attachment_bytes.get(att_id).cloned()
+                                {
+                                    self.workbench
+                                        .computer_use_pane
+                                        .load_agent_preview_png_bytes_for_window(
+                                            &ev.thread_id.0,
+                                            &cache_key,
+                                            bytes,
+                                            &label,
+                                            is_active_thread,
+                                        );
+                                }
+                                let preview_path =
+                                    pigcode_host::computer_use::live_cu_preview_png_path(
+                                        &self.resolve_cu_profile_dir(),
+                                        &ev.thread_id.0,
+                                    );
+                                self.workbench
+                                    .computer_use_pane
+                                    .load_agent_preview_png_for_window(
+                                        &ev.thread_id.0,
+                                        Some(&cache_key),
+                                        &preview_path,
                                         &label,
                                         is_active_thread,
                                     );
                             }
-                            let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
-                                &self.resolve_cu_profile_dir(),
-                                &ev.thread_id.0,
-                            );
-                            self.workbench
-                                .computer_use_pane
-                                .load_agent_preview_png_for_window(
-                                    &ev.thread_id.0,
-                                    Some(&cache_key),
-                                    &preview_path,
-                                    &label,
-                                    is_active_thread,
-                                );
                             self.sync_cua_pip_overlays();
                         }
                     }
@@ -7542,6 +7613,232 @@ impl DesktopState {
         self.sync_cua_pip_overlays();
     }
 
+    /// Attaches the pre-registered compact click-through Ghost Cursor overlay handles.
+    pub fn set_ghost_cursor_overlays(
+        &mut self,
+        overlays: Vec<
+            rune::OverlayHandle<crate::ui::cua_ghost_cursor_overlay::GhostCursorOverlayState>,
+        >,
+    ) {
+        self.ghost_cursors.set_overlays(overlays);
+        self.ghost_cursors
+            .register_created_window_numbers(&self.workbench.computer_use_pane.excluded_windows);
+    }
+
+    /// Toggles the Computer Use emergency kill-switch, immediately hiding all ghost cursors and
+    /// tearing down active live preview streams when tripped.
+    pub fn toggle_cua_kill_switch(&mut self) {
+        self.workbench.computer_use_pane.trip_or_reset_kill_switch();
+        if self.workbench.computer_use_pane.kill_switch_tripped() {
+            self.ghost_cursors.hide_all();
+            self.workbench.computer_use_pane.stop_all_live_streams();
+        } else {
+            self.resume_active_thread_cua_live_streams();
+        }
+        self.sync_cua_pip_overlays();
+    }
+
+    fn active_cua_stream_thread_id(&self) -> Option<&str> {
+        if self.nav != PrimaryNav::Home || self.workbench.computer_use_pane.kill_switch_tripped() {
+            return None;
+        }
+        match &self.home_view {
+            HomeView::Thread(tid) => Some(tid.as_str()),
+            _ => None,
+        }
+    }
+
+    fn resume_active_thread_cua_live_streams(&mut self) {
+        let Some(active_tid) = self.active_cua_stream_thread_id().map(ToOwned::to_owned) else {
+            return;
+        };
+        let targets: Vec<(String, String, String)> = self
+            .cua_pip
+            .windows
+            .iter()
+            .filter(|w| {
+                w.kind == crate::state::AutomationPreviewKind::ComputerUse
+                    && w.thread_id == active_tid
+                    && w.active
+                    && w.should_show()
+                    && !w.minimized
+            })
+            .filter_map(|w| {
+                let wid = w.target_window_id.as_deref()?.trim();
+                (!wid.is_empty())
+                    .then(|| (w.preview_cache_key(), wid.to_owned(), w.target_app.clone()))
+            })
+            .collect();
+        for (cache_key, wid, label) in targets {
+            self.workbench
+                .computer_use_pane
+                .ensure_live_stream_for_window(&active_tid, &cache_key, &wid, &label);
+        }
+    }
+
+    /// Reconciles active CUA live preview streams whenever the visible thread or top-level nav
+    /// changes: stops inactive threads' streams and resumes visible active cards on the current
+    /// thread without retry loops when streaming is unsupported.
+    pub fn sync_cua_live_streams_for_active_view(&mut self) {
+        let current = self.active_cua_stream_thread_id().map(ToOwned::to_owned);
+        if current == self.last_cua_live_stream_thread {
+            if current.is_none() && self.workbench.computer_use_pane.active_live_stream_count() > 0
+            {
+                self.workbench.computer_use_pane.stop_all_live_streams();
+            }
+            return;
+        }
+        self.last_cua_live_stream_thread = current.clone();
+        match current.as_deref() {
+            Some(active_tid) => {
+                self.workbench
+                    .computer_use_pane
+                    .stop_live_streams_except_thread(active_tid);
+                self.resume_active_thread_cua_live_streams();
+            }
+            None => {
+                self.workbench.computer_use_pane.stop_all_live_streams();
+            }
+        }
+    }
+
+    /// Drains transient Computer Use visual telemetry (`CuaVisualEventBus`), drives the
+    /// multi-session Ghost Cursor overlay pool, and manages per-window live preview streams.
+    #[allow(dead_code)]
+    pub fn poll_cua_visual_telemetry(
+        &mut self,
+    ) -> crate::ui::cua_ghost_cursor_overlay::GhostTickStatus {
+        self.poll_cua_visual_telemetry_at(Instant::now()).0
+    }
+
+    /// Same as [`Self::poll_cua_visual_telemetry`], also reporting whether main-window UI state
+    /// (`cua_pip` or live preview `Pixels`) changed on this tick.
+    pub fn poll_cua_visual_telemetry_with_change(
+        &mut self,
+    ) -> (crate::ui::cua_ghost_cursor_overlay::GhostTickStatus, bool) {
+        self.poll_cua_visual_telemetry_at(Instant::now())
+    }
+
+    /// Deterministic time-parameterized telemetry tick for production and tests.
+    pub fn poll_cua_visual_telemetry_at(
+        &mut self,
+        now: Instant,
+    ) -> (crate::ui::cua_ghost_cursor_overlay::GhostTickStatus, bool) {
+        use pigcode_computer_use::{CuaVisualEvent, normalize_visual_thread_id};
+
+        let reduce_motion = matches!(
+            self.appearance.reduce_motion,
+            crate::ui::theme::MotionPref::On
+        );
+        self.ghost_cursors.set_reduce_motion(reduce_motion);
+
+        let drained = self.cua_visual_bus.drain();
+        let mut ui_changed = false;
+        let mut live_stream_started = false;
+
+        for ev in drained {
+            match &ev {
+                CuaVisualEvent::TargetBound {
+                    thread_id,
+                    window_id,
+                    app_name,
+                    ..
+                } => {
+                    let tid = normalize_visual_thread_id(thread_id);
+                    let existing_run_id = self
+                        .cua_pip
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| {
+                            w.thread_id == tid
+                                && w.kind == crate::state::AutomationPreviewKind::ComputerUse
+                        })
+                        .and_then(|w| w.run_id.clone());
+                    let clean_app = app_name.trim();
+                    let action_label = if clean_app.is_empty() {
+                        "正在操控桌面".to_owned()
+                    } else {
+                        format!("正在操控「{clean_app}」")
+                    };
+                    let res = self.cua_pip.upsert_cua_window(
+                        &tid,
+                        existing_run_id,
+                        None,
+                        (!clean_app.is_empty()).then_some(clean_app),
+                        window_id.as_deref(),
+                        "桌面控制",
+                        action_label,
+                        false,
+                    );
+                    if let Some((old_key, new_key)) = res.renamed_cache_key {
+                        self.workbench
+                            .computer_use_pane
+                            .rename_window_preview(&old_key, &new_key);
+                    }
+                    self.cleanup_evicted_previews(res.evicted);
+                    ui_changed = true;
+
+                    let is_active_thread = self.active_cua_stream_thread_id() == Some(tid.as_str());
+                    if is_active_thread
+                        && let Some(win) = self.cua_pip.window(&tid, &res.window_id)
+                        && win.should_show()
+                        && !win.minimized
+                        && let Some(wid) = win
+                            .target_window_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        let cache_key = win.preview_cache_key();
+                        let label = win.target_app.clone();
+                        let wid_owned = wid.to_owned();
+                        if self
+                            .workbench
+                            .computer_use_pane
+                            .ensure_live_stream_for_window(&tid, &cache_key, &wid_owned, &label)
+                        {
+                            self.last_cua_live_stream_thread = Some(tid.clone());
+                            live_stream_started = true;
+                        }
+                    }
+                }
+                CuaVisualEvent::TurnEnded { thread_id }
+                | CuaVisualEvent::SessionClosed { thread_id } => {
+                    let tid = normalize_visual_thread_id(thread_id);
+                    self.workbench
+                        .computer_use_pane
+                        .stop_live_streams_for_thread(&tid);
+                    if !thread_id.is_empty() && tid != *thread_id {
+                        self.workbench
+                            .computer_use_pane
+                            .stop_live_streams_for_thread(thread_id);
+                    }
+                }
+                _ => {}
+            }
+            self.ghost_cursors.handle_event(ev);
+        }
+
+        if self.workbench.computer_use_pane.kill_switch_tripped() {
+            self.ghost_cursors.hide_all();
+            self.workbench.computer_use_pane.stop_all_live_streams();
+        }
+
+        if live_stream_started {
+            ui_changed |= self.workbench.computer_use_pane.poll_updates();
+        }
+        if ui_changed {
+            self.sync_cua_pip_overlays();
+        }
+
+        let backend = Arc::clone(self.workbench.computer_use_pane.backend());
+        let status = self.ghost_cursors.tick(now, &backend);
+        self.ghost_cursors
+            .register_created_window_numbers(&self.workbench.computer_use_pane.excluded_windows);
+        (status, ui_changed)
+    }
+
     /// Handles an interactive user command targeting one specific in-app floating preview window.
     pub fn handle_cua_pip_action(
         &mut self,
@@ -7612,10 +7909,47 @@ impl DesktopState {
                 }
             }
             CuaPipAction::ToggleKillSwitch => {
-                self.workbench.computer_use_pane.trip_or_reset_kill_switch();
+                self.toggle_cua_kill_switch();
+            }
+            CuaPipAction::ToggleMinimized => {
+                self.cua_pip.toggle_minimized(thread_id, window_id);
+                if let Some(win) = self.cua_pip.window(thread_id, window_id).cloned()
+                    && win.kind == AutomationPreviewKind::ComputerUse
+                {
+                    let cache_key = win.preview_cache_key();
+                    if win.minimized {
+                        self.workbench
+                            .computer_use_pane
+                            .stop_live_stream_for_window(&cache_key);
+                    } else if win.active
+                        && win.should_show()
+                        && self.active_cua_stream_thread_id() == Some(thread_id)
+                        && let Some(wid) = win
+                            .target_window_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        && self
+                            .workbench
+                            .computer_use_pane
+                            .ensure_live_stream_for_window(
+                                thread_id,
+                                &cache_key,
+                                wid,
+                                &win.target_app,
+                            )
+                    {
+                        self.last_cua_live_stream_thread = Some(thread_id.to_owned());
+                    }
+                }
                 self.sync_cua_pip_overlays();
             }
             CuaPipAction::Dismiss => {
+                if win_snapshot.kind == AutomationPreviewKind::ComputerUse {
+                    self.workbench
+                        .computer_use_pane
+                        .stop_live_stream_for_window(&win_snapshot.preview_cache_key());
+                }
                 self.cua_pip.dismiss_window(thread_id, window_id);
                 self.sync_cua_pip_overlays();
             }
@@ -7642,6 +7976,8 @@ impl DesktopState {
     /// CUA safety indicator.
     pub fn sync_cua_pip_overlays(&mut self) {
         use crate::state::AutomationPreviewKind;
+
+        self.sync_cua_live_streams_for_active_view();
 
         // 1. Keep every stacked Browser preview window's title & URL synchronized with CEF tabs.
         let bp = &self.workbench.browser_pane;
@@ -7692,7 +8028,16 @@ impl DesktopState {
                     w.target_app.clone(),
                 )
             });
-        if let Some((ref tid, ref cache_key, ref target_app)) = polling_cua {
+        if let Some((ref tid, ref cache_key, ref target_app)) = polling_cua
+            && !(self
+                .workbench
+                .computer_use_pane
+                .is_streaming_preview(cache_key)
+                && self
+                    .workbench
+                    .computer_use_pane
+                    .has_live_stream_frames(cache_key))
+        {
             let label = if target_app.trim().is_empty() {
                 "桌面控制".to_owned()
             } else {

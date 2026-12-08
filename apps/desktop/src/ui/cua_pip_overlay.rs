@@ -59,6 +59,7 @@ pub enum CuaPipAction {
     ToggleKillSwitch,
     TakeOverBrowser,
     ReturnBrowser,
+    ToggleMinimized,
     Dismiss,
 }
 
@@ -506,7 +507,9 @@ fn build_single_floating_window(
         } else {
             &icons::MINUS
         },
-        Box::new(move |s| s.cua_pip.toggle_minimized(&tid_min, &wid_min)),
+        Box::new(move |s| {
+            s.handle_cua_pip_action(&tid_min, &wid_min, CuaPipAction::ToggleMinimized);
+        }),
     );
 
     let wb_btn = is_browser.then(|| {
