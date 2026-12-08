@@ -366,23 +366,20 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
     let cu_tripped = cu.kill_switch.is_tripped();
     // In-app CUA floating cards already show urgent red `已紧急停止` + `恢复`, so yield the
     // legacy status capsule whenever an in-app CUA preview card is visible.
-    let cu_active = (cu.live_stream_enabled || cu_tripped || cu.human_taken_over) && !has_cua_pip;
+    let cu_active = cu_tripped && !has_cua_pip;
     let bu_active =
         (bp.recording || !matches!(bp.control_state, TabControlState::Idle)) && !has_browser_pip;
     if !cu_active && !bu_active {
         return;
     }
     // Never duplicate status in a floating PiP capsule when the right Workbench already shows the
-    // matching Browser or Computer Use panel (except when tripped for urgent visibility).
+    // matching Browser panel (except when tripped for urgent visibility).
     if !cu_tripped
         && state.workbench.open
         && let Some(active) = state.workbench.active_tab()
     {
         let wb_covers =
-            (bu_active && !cu_active && active.kind == crate::state::WorkbenchTabKind::Browser)
-                || (cu_active
-                    && !bu_active
-                    && active.kind == crate::state::WorkbenchTabKind::ComputerUse);
+            bu_active && !cu_active && active.kind == crate::state::WorkbenchTabKind::Browser;
         if wb_covers {
             return;
         }
@@ -390,7 +387,7 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
 
     let cursor = t.interactive_cursor();
     let (dot_color, status_label) = if cu_tripped {
-        (t.danger, "桌面接管已急停")
+        (t.danger, "桌面控制已急停")
     } else if matches!(
         bp.control_state,
         TabControlState::AwaitingHumanTakeover { .. }
@@ -402,10 +399,8 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
         (t.success, "已由人工接管浏览器")
     } else if bp.recording {
         (t.danger, "浏览器录制中")
-    } else if cu.human_taken_over {
-        (t.warning, "桌面已暂停等待人工接管")
     } else {
-        (t.success, "桌面实时观察中")
+        (t.success, "桌面控制运行中")
     };
 
     let pill_btn =
@@ -487,20 +482,16 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
             TabControlState::Idle => {}
         }
     } else if cu_active {
-        capsule = capsule
-            .child(pill_btn("pip-view-cu", "查看", t.text_secondary, |s| {
-                s.open_workbench_computer_use();
-            }))
-            .child(pill_btn(
-                "pip-cu-kill",
-                if cu_tripped {
-                    "恢复操控"
-                } else {
-                    "紧急停止"
-                },
-                if cu_tripped { t.primary_bg } else { t.danger },
-                |s| s.workbench.computer_use_pane.trip_or_reset_kill_switch(),
-            ));
+        capsule = capsule.child(pill_btn(
+            "pip-cu-kill",
+            if cu_tripped {
+                "恢复操控"
+            } else {
+                "紧急停止"
+            },
+            if cu_tripped { t.primary_bg } else { t.danger },
+            |s| s.workbench.computer_use_pane.trip_or_reset_kill_switch(),
+        ));
     }
 
     let wrapper = row()
@@ -810,14 +801,6 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             && state.workbench.full_view_chat.floating_mode == FloatingChatMode::Expanded
         {
             state.set_full_view_floating_mode(FloatingChatMode::Collapsed, None);
-            return true;
-        }
-        if state.workbench.cu_more_menu_open {
-            state.workbench.cu_more_menu_open = false;
-            return true;
-        }
-        if state.workbench.cu_window_picker_open {
-            state.workbench.cu_window_picker_open = false;
             return true;
         }
         if state.workbench.open && state.workbench.files.find_open {

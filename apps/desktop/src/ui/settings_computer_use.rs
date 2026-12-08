@@ -11,6 +11,7 @@
 use pigcode_browser_engine::{SitePermissionDecision, SitePermissionKind};
 use pigcode_computer_use::{AllowDeny, PermissionState};
 use pigcode_computer_use_native::OsPermissionKind;
+use pigcode_protocol::{McpServerEntry, McpServerSource, McpTransport};
 use rune::{Anim, Color, El, Transition, col, hairline, icon, row, text};
 use rune_kit::{Placement, Switch, popover, scrim};
 
@@ -483,12 +484,91 @@ fn build_browser_advanced_group(
 // Settings → 桌面控制 (Computer Use)
 // ============================================================================
 
+fn contains_cua_driver(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("cua-driver")
+}
+
+fn is_enabled_external_cua_driver(server: &McpServerEntry) -> bool {
+    if !server.enabled
+        || server.id.starts_with("builtin:")
+        || matches!(server.source, McpServerSource::Builtin {})
+    {
+        return false;
+    }
+    if contains_cua_driver(&server.id) || contains_cua_driver(&server.name) {
+        return true;
+    }
+    match &server.transport {
+        McpTransport::Stdio { command, args, .. } => {
+            contains_cua_driver(command) || args.iter().any(|arg| contains_cua_driver(arg))
+        }
+        McpTransport::Http { url, .. } | McpTransport::Sse { url, .. } => contains_cua_driver(url),
+    }
+}
+
+/// Returns enabled external MCP servers on the current host that conflict with built-in
+/// `builtin:computer-use` (matching `cua-driver` case-insensitively in `id`, `name`, `command`,
+/// `args`, or transport `url`).
+///
+/// Returns an empty list when `builtin:computer-use` is disabled on the current host.
+#[must_use]
+pub fn conflicting_external_cua_driver_servers(
+    servers: &[McpServerEntry],
+    builtin_computer_use_enabled: bool,
+) -> Vec<&McpServerEntry> {
+    if !builtin_computer_use_enabled {
+        return Vec::new();
+    }
+    servers
+        .iter()
+        .filter(|server| is_enabled_external_cua_driver(server))
+        .collect()
+}
+
+fn append_external_cua_conflict_rows(
+    mut group: El,
+    state: &DesktopState,
+    cu_enabled: bool,
+    t: &PigcodeTheme,
+) -> El {
+    for (idx, ext) in
+        conflicting_external_cua_driver_servers(&state.settings.mcp_servers, cu_enabled)
+            .into_iter()
+            .enumerate()
+    {
+        let ext_id = ext.id.clone();
+        let ext_name = ext.name.clone();
+        let row_key = if idx == 0 {
+            "settings-cu-external-cua-conflict".to_owned()
+        } else {
+            format!("settings-cu-external-cua-conflict-{idx}")
+        };
+        let btn_id = if idx == 0 {
+            "settings-cu-disable-external-cua".to_owned()
+        } else {
+            format!("settings-cu-disable-external-cua-{idx}")
+        };
+        let desc = format!(
+            "外部 MCP「{}」已启用，可能导致 Agent 优先走外部工具而跳过内置虚拟光标与实时预览",
+            ext.name
+        );
+        let disable_btn = pill_secondary_btn(btn_id, "停用外部项", None, false, t, move |s| {
+            s.toggle_mcp_server(&ext_id, false);
+            s.show_toast(format!("已停用外部 MCP「{ext_name}」"));
+        });
+        group = group.child(hairline(t.hairline).w_full()).child(
+            settings_flat_row("检测到外部 cua-driver 冲突", desc, disable_btn, t).key(row_key),
+        );
+    }
+    group
+}
+
 pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El {
     let cu_enabled = state.is_builtin_mcp_enabled("builtin:computer-use");
     let cu_pane = &state.workbench.computer_use_pane;
 
     if state.is_configuring_remote_host() {
-        let remote_group = col()
+        let mut remote_group = col()
             .key("settings-cu-remote-group")
             .w_full()
             .child(settings_group_header("远程主机开关", None, t))
@@ -519,6 +599,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
                 quiet_badge("仅限本机", t.text_muted, t),
                 t,
             ));
+        remote_group = append_external_cua_conflict_rows(remote_group, state, cu_enabled, t);
         return col()
             .key("settings-computer-use-page")
             .w_full()
@@ -532,16 +613,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
             .child(remote_group);
     }
 
-    let open_cu_btn = pill_secondary_btn(
-        "settings-cu-open-pane-btn",
-        "打开桌面接管",
-        Some(&icons::LAPTOP),
-        false,
-        t,
-        |s| s.open_workbench_computer_use(),
-    );
-
-    let core_group = col()
+    let mut core_group = col()
         .key("settings-cu-core-group")
         .w_full()
         .child(settings_group_header("基本设置", None, t))
@@ -582,6 +654,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
                 .key("settings-cu-exclude-self-toggle"),
             t,
         ));
+    core_group = append_external_cua_conflict_rows(core_group, state, cu_enabled, t);
 
     // ---- 系统权限（辅助功能 + 屏幕录制 + 输入监控） ----
     let (scr_st, ax_st, inp_st) = match &cu_pane.permissions {
@@ -888,7 +961,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         .child(section_header(
             "桌面控制",
             "管理本机桌面操控开关与系统级辅助权限",
-            Some(open_cu_btn),
+            None,
             t,
         ))
         .child(core_group)

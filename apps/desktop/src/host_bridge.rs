@@ -107,6 +107,8 @@ pub struct DesktopUiPrefs {
     pub auto_check_app_updates: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_ring_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_layout: Option<crate::state::PersistedWorkbenchLayout>,
 }
 
 /// Host M3 capability status surfaced from `host.status` (APNs offline push + remote terminal).

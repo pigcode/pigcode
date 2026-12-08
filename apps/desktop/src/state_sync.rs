@@ -3197,28 +3197,26 @@ impl DesktopState {
             "/computer" | "/computer-use" | "/cu" => {
                 clear_composer(self);
                 if args.is_empty() {
-                    self.open_workbench_computer_use();
+                    self.open_settings(SettingsSection::ComputerUse);
                     return Some(None);
                 }
                 let target_host = self.active_thread_host_id();
                 if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:computer-use") {
                     self.toggle_mcp_server_on_host(target_host, "builtin:computer-use", true);
-                    self.show_toast("已自动启用内置 Computer Use 能力（桌面接管）");
+                    self.show_toast("已自动启用内置 Computer Use 能力（桌面控制）");
                 }
-                if let Some(skill) = self
-                    .settings
-                    .skills
-                    .iter()
-                    .find(|s| s.name == "pigcode-computer-use" && s.enabled)
-                    .cloned()
-                {
+                if let Some(skill) = find_enabled_builtin_skill(
+                    &self.settings.skills,
+                    "computer-use",
+                    "pigcode-computer-use",
+                ) {
                     self.composer.push_pending_skill(SkillRef {
-                        id: skill.id,
-                        name: skill.name,
+                        id: skill.id.clone(),
+                        name: skill.name.clone(),
                     });
                 }
                 let prompt = format!(
-                    "请使用内置 `pigcode-computer-use` MCP 工具完成以下桌面操作，并在关键步骤遵守安全策略与人工审批：{args}"
+                    "请使用内置 `computer-use` MCP 工具完成以下桌面操作，并在关键步骤遵守安全策略与人工审批：{args}"
                 );
                 Some(Some(prompt))
             }
@@ -3241,16 +3239,14 @@ impl DesktopState {
                     self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
                     self.show_toast("已自动启用内置 Browser Use 能力（CEF 浏览器控制）");
                 }
-                if let Some(skill) = self
-                    .settings
-                    .skills
-                    .iter()
-                    .find(|s| s.name == "pigcode-browser-use" && s.enabled)
-                    .cloned()
-                {
+                if let Some(skill) = find_enabled_builtin_skill(
+                    &self.settings.skills,
+                    "browser-use",
+                    "pigcode-browser-use",
+                ) {
                     self.composer.push_pending_skill(SkillRef {
-                        id: skill.id,
-                        name: skill.name,
+                        id: skill.id.clone(),
+                        name: skill.name.clone(),
                     });
                 }
                 let routing_hint = if self.settings.browser_route_agent_to_builtin {
@@ -3259,7 +3255,7 @@ impl DesktopState {
                     "可根据上下文选择 `browser_open`（内置 CEF 浏览器）或 `browser_attach_chrome`（用户授权附着本机 Chrome 144+ 标签页）"
                 };
                 let prompt = format!(
-                    "请使用内置 `pigcode-browser-use` MCP 工具（{routing_hint}）完成以下网页操作：{args}"
+                    "请使用内置 `browser-use` MCP 工具（{routing_hint}）完成以下网页操作：{args}"
                 );
                 Some(Some(prompt))
             }
@@ -3276,20 +3272,18 @@ impl DesktopState {
                     self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
                     self.show_toast("已自动启用内置 Browser Use 能力（支持附着本机 Chrome 144+）");
                 }
-                if let Some(skill) = self
-                    .settings
-                    .skills
-                    .iter()
-                    .find(|s| s.name == "pigcode-browser-use" && s.enabled)
-                    .cloned()
-                {
+                if let Some(skill) = find_enabled_builtin_skill(
+                    &self.settings.skills,
+                    "browser-use",
+                    "pigcode-browser-use",
+                ) {
                     self.composer.push_pending_skill(SkillRef {
-                        id: skill.id,
-                        name: skill.name,
+                        id: skill.id.clone(),
+                        name: skill.name.clone(),
                     });
                 }
                 let prompt = format!(
-                    "请使用内置 `pigcode-browser-use` MCP 工具中的 `browser_attach_chrome` 连接用户本机已打开远程调试的 Chrome 144+ 标签页完成以下操作：{args}"
+                    "请使用内置 `browser-use` MCP 工具中的 `browser_attach_chrome` 连接用户本机已打开远程调试的 Chrome 144+ 标签页完成以下操作：{args}"
                 );
                 Some(Some(prompt))
             }
@@ -5508,6 +5502,7 @@ impl DesktopState {
             onboarding_completed: Some(self.settings.onboarding_completed),
             auto_check_app_updates: Some(self.settings.auto_check_app_updates),
             usage_ring_instance_id: self.usage_ring_instance_id.clone(),
+            workbench_layout: None,
         })));
     }
 
@@ -5580,6 +5575,9 @@ impl DesktopState {
         }
         self.usage_ring_instance_id = prefs.usage_ring_instance_id;
         self.pending_restore_thread_id = prefs.last_thread_id;
+        if let Some(layout) = prefs.workbench_layout {
+            self.workbench.restore_persisted_layout(layout);
+        }
         for (k, v) in prefs.host_colors {
             let dot = match v.as_str() {
                 "Violet" => HostDotColor::Violet,
@@ -6722,30 +6720,6 @@ impl DesktopState {
             .is_some_and(|s| s.enabled)
     }
 
-    /// Opens the Workbench `ComputerUse` tab and refreshes native OS permissions & windows.
-    /// Generic openings clear any pinned floating-window preview key so Workbench shows the full
-    /// Computer Use session view; use `open_workbench_computer_use_for_preview` when expanding a
-    /// specific stacked floating card.
-    pub fn open_workbench_computer_use(&mut self) {
-        self.open_workbench_computer_use_for_preview(None);
-    }
-
-    pub fn open_workbench_computer_use_for_preview(&mut self, preview_key: Option<String>) {
-        self.workbench.computer_use_pane.active_preview_key = preview_key;
-        self.nav = PrimaryNav::Home;
-        self.workbench.open = true;
-        self.ensure_workbench_expanded_width();
-        self.workbench.open_or_replace_new_tab(WorkbenchTab {
-            id: "tab:computer-use".into(),
-            kind: WorkbenchTabKind::ComputerUse,
-            title: "桌面接管".into(),
-            badge: None,
-            closable: true,
-            preview: false,
-        });
-        self.workbench.computer_use_pane.refresh_environment();
-    }
-
     /// Opens the Workbench `Browser` tab and optionally navigates immediately to `url`.
     pub fn open_workbench_browser(&mut self, url: Option<&str>) {
         self.nav = PrimaryNav::Home;
@@ -7565,10 +7539,6 @@ impl DesktopState {
                 self.cua_pip.bring_to_front(thread_id, window_id);
                 if win_snapshot.kind == AutomationPreviewKind::Browser {
                     self.open_browser_from_in_app_pip(&win_snapshot);
-                } else {
-                    self.open_workbench_computer_use_for_preview(Some(
-                        win_snapshot.preview_cache_key(),
-                    ));
                 }
             }
             CuaPipAction::TakeOverBrowser => {
@@ -7818,15 +7788,15 @@ impl DesktopState {
         let write_res: Result<(), String> = (|| {
             std::fs::create_dir_all(&dir).map_err(|err| format!("创建配置目录失败：{err}"))?;
             let json = serde_json::to_vec_pretty(&self.settings.cu_config)
-                .map_err(|err| format!("序列化桌面接管策略失败：{err}"))?;
+                .map_err(|err| format!("序列化桌面控制策略失败：{err}"))?;
             let mut cu_tmp = tempfile::NamedTempFile::new_in(&dir)
-                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+                .map_err(|err| format!("保存桌面控制策略失败：{err}"))?;
             cu_tmp
                 .write_all(&json)
-                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+                .map_err(|err| format!("保存桌面控制策略失败：{err}"))?;
             cu_tmp
                 .persist(dir.join("computer-use.json"))
-                .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+                .map_err(|err| format!("保存桌面控制策略失败：{err}"))?;
             Ok(())
         })();
         if let Err(err) = write_res {
@@ -14401,7 +14371,22 @@ fn is_external_chrome_grant(tab_id: &str) -> bool {
         || tab_id.starts_with("remote-cdp-")
 }
 
-fn classify_automation_tool(
+fn find_enabled_builtin_skill<'a>(
+    skills: &'a [SkillSummary],
+    primary: &str,
+    legacy: &str,
+) -> Option<&'a SkillSummary> {
+    skills
+        .iter()
+        .find(|s| s.enabled && (s.name == primary || s.slug == primary))
+        .or_else(|| {
+            skills
+                .iter()
+                .find(|s| s.enabled && (s.name == legacy || s.slug == legacy))
+        })
+}
+
+pub(crate) fn classify_automation_tool(
     tool_name: &str,
 ) -> Option<(crate::state::AutomationPreviewKind, &str)> {
     use crate::state::AutomationPreviewKind;
@@ -14410,6 +14395,7 @@ fn classify_automation_tool(
     if trimmed.is_empty() {
         return None;
     }
+    let lower = trimmed.to_ascii_lowercase();
     let bare = trimmed
         .rsplit("__")
         .next()
@@ -14417,8 +14403,9 @@ fn classify_automation_tool(
         .rsplit(['/', ':', '.'])
         .next()
         .unwrap_or(trimmed);
+    let bare_lower = bare.to_ascii_lowercase();
     let is_pigcode_browser = matches!(
-        bare,
+        bare_lower.as_str(),
         "browser_open"
             | "browser_tabs"
             | "browser_list_tabs"
@@ -14452,11 +14439,19 @@ fn classify_automation_tool(
             | "browser_close"
             | "browser_close_tab"
     );
-    if trimmed.contains("pigcode-browser-use") || is_pigcode_browser {
+    let is_browser_server = lower.starts_with("mcp__browser-use__")
+        || lower.starts_with("mcp__pigcode-browser-use__")
+        || lower == "browser-use"
+        || lower == "pigcode-browser-use"
+        || lower.contains("pigcode-browser-use")
+        || lower.starts_with("browser-use/")
+        || lower.starts_with("browser-use:")
+        || lower.starts_with("browser-use.");
+    if is_browser_server || is_pigcode_browser {
         return Some((AutomationPreviewKind::Browser, bare));
     }
     let is_pigcode_computer = matches!(
-        bare,
+        bare_lower.as_str(),
         "computer_permissions"
             | "computer_windows"
             | "computer_displays"
@@ -14484,7 +14479,15 @@ fn classify_automation_tool(
             | "computer_clipboard"
             | "computer_run"
     );
-    if trimmed.contains("pigcode-computer-use") || is_pigcode_computer {
+    let is_computer_server = lower.starts_with("mcp__computer-use__")
+        || lower.starts_with("mcp__pigcode-computer-use__")
+        || lower == "computer-use"
+        || lower == "pigcode-computer-use"
+        || lower.contains("pigcode-computer-use")
+        || lower.starts_with("computer-use/")
+        || lower.starts_with("computer-use:")
+        || lower.starts_with("computer-use.");
+    if is_computer_server || is_pigcode_computer {
         return Some((AutomationPreviewKind::ComputerUse, bare));
     }
     None

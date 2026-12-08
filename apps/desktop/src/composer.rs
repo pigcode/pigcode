@@ -178,7 +178,7 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
         id: "cmd:computer",
         label: "/computer",
         insert_text: "/computer ",
-        description: "打开「桌面接管」页签，或在后方输入指令调用 Computer Use 控制桌面应用",
+        description: "打开桌面控制设置，或在后方输入指令调用 computer-use 控制桌面应用",
         badge: Some("命令"),
         kind: TriggerKind::Command,
     },

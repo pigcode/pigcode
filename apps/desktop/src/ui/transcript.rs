@@ -5434,7 +5434,7 @@ fn render_automation_tool_row(
         );
     }
 
-    if is_visual_capture && !is_error && !is_running {
+    if is_browser && is_visual_capture && !is_error && !is_running {
         let parsed_out = tool
             .output
             .as_deref()
@@ -5466,23 +5466,18 @@ fn render_automation_tool_row(
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(move |s: &mut DesktopState| {
-                    if is_browser {
-                        if let Some(ref tid) = jump_tab_id {
-                            let active_tid = match &s.home_view {
-                                crate::state::HomeView::Thread(t) => Some(t.clone()),
-                                _ => None,
-                            };
-                            s.open_workbench_browser_tab(
-                                tid,
-                                active_tid.as_deref(),
-                                jump_url.as_deref(),
-                            );
-                        } else {
-                            s.open_workbench_browser(jump_url.as_deref());
-                        }
+                    if let Some(ref tid) = jump_tab_id {
+                        let active_tid = match &s.home_view {
+                            crate::state::HomeView::Thread(t) => Some(t.clone()),
+                            _ => None,
+                        };
+                        s.open_workbench_browser_tab(
+                            tid,
+                            active_tid.as_deref(),
+                            jump_url.as_deref(),
+                        );
                     } else {
-                        s.workbench.computer_use_pane.active_preview_key = None;
-                        s.open_workbench_computer_use();
+                        s.open_workbench_browser(jump_url.as_deref());
                     }
                 })
                 .child(

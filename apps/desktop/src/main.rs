@@ -16647,11 +16647,12 @@ new file mode 100644
         assert!(rt.find("settings-bu-profile-mode").is_some());
         assert!(rt.find("settings-bu-copy-chrome-inspect").is_some());
 
-        // 2b. Dedicated Settings -> 电脑控制 page renders minimal default rows,
-        //     with advanced options collapsed until toggled open.
+        // 2b. Dedicated Settings -> 桌面控制 page renders minimal default rows without
+        //     the removed "打开桌面接管" button, and with advanced options collapsed until toggled.
         rt.update(|s, _| s.open_settings(SettingsSection::ComputerUse));
         rt.frame(0.0);
         assert!(rt.find("settings-computer-use-page").is_some());
+        assert!(rt.find("settings-cu-open-pane-btn").is_none());
         assert!(rt.find("settings-cu-master-toggle").is_some());
         assert!(rt.find("settings-cu-exclude-self-toggle").is_some());
         assert!(rt.find("settings-cu-perm-guide").is_some());
@@ -16689,32 +16690,35 @@ new file mode 100644
                 .iter()
                 .any(|c| c.label == "/computer")
         );
-        // `/computer <prompt>` enables MCP + skill without force-opening the cramped right workbench;
-        // bare `/computer` opens the manual 45% Desktop Control workbench tab.
-        rt.update(|s, _| s.workbench.open = false);
+        // `/computer <prompt>` enables MCP + skill without force-opening right workbench;
+        // bare `/computer` opens Settings -> ComputerUse without opening any workbench tab.
+        rt.update(|s, _| {
+            s.nav = PrimaryNav::Home;
+            s.workbench.open = false;
+            s.workbench.tabs.clear();
+        });
         rt.update(|s, tx| {
             let res = s.try_execute_slash_command("/computer 帮我打开计算器", tx);
             assert!(
-                matches!(res, Some(Some(ref p)) if p.contains("pigcode-computer-use")),
+                matches!(res, Some(Some(ref p)) if p.contains("`computer-use`")),
                 "expected rewritten computer-use prompt, got {res:?}"
             );
         });
         assert!(
             !rt.state.workbench.open,
-            "/computer <prompt> must yield to OS-level Auto-PiP instead of force-splitting right workbench"
+            "/computer <prompt> must yield to in-app floating preview instead of force-splitting right workbench"
         );
         rt.update(|s, tx| {
             let res = s.try_execute_slash_command("/computer", tx);
             assert!(matches!(res, Some(None)));
         });
-        assert!(rt.state.workbench.open);
+        assert_eq!(rt.state.nav, PrimaryNav::Settings);
+        assert_eq!(rt.state.settings.section, SettingsSection::ComputerUse);
         assert!(
-            rt.state
-                .workbench
-                .tabs
-                .iter()
-                .any(|t| matches!(t.kind, crate::state::WorkbenchTabKind::ComputerUse))
+            !rt.state.workbench.open,
+            "bare `/computer` must navigate to Settings -> ComputerUse without opening Workbench"
         );
+        assert!(rt.state.workbench.tabs.is_empty());
 
         rt.update(|s, _| {
             s.composer.edit.replace_text("/chr");
@@ -16730,19 +16734,34 @@ new file mode 100644
         rt.update(|s, tx| {
             let res = s.try_execute_slash_command("/chrome 总结当前打开的 Chrome 页面", tx);
             assert!(
-                matches!(res, Some(Some(ref p)) if p.contains("browser_attach_chrome")),
+                matches!(res, Some(Some(ref p)) if p.contains("browser_attach_chrome") && p.contains("`browser-use`")),
                 "expected rewritten /chrome prompt, got {res:?}"
             );
         });
 
-        // 5. Command Palette (`⌘K`) exposes Computer Use, Browser, and Settings entries.
+        // 5. Command Palette (`⌘K`) has ZERO legacy Desktop Takeover entries and preserves Settings entries.
         rt.update(|s, tx| {
             s.open_command_palette(tx);
-            s.palette.query.replace_text("computer");
+            s.palette.query.replace_text("");
         });
+        let all_pal = crate::ui::command_palette::filtered_entries(&rt.state);
+        assert!(
+            all_pal.iter().all(|e| {
+                !e.title.contains("桌面接管")
+                    && !e.subtitle.as_deref().unwrap_or("").contains("桌面接管")
+            }),
+            "command palette must not expose any legacy Desktop Takeover entry"
+        );
+        rt.update(|s, _| s.palette.query.replace_text("computer"));
         let pal = crate::ui::command_palette::filtered_entries(&rt.state);
-        assert!(pal.iter().any(|e| e.title.contains("桌面接管")));
-        assert!(pal.iter().any(|e| e.title.contains("桌面控制设置")));
+        assert!(pal.iter().all(|e| !e.title.contains("桌面接管")));
+        assert!(pal.iter().any(|e| {
+            e.title.contains("桌面控制设置")
+                && matches!(
+                    e.action,
+                    crate::ui::command_palette::PaletteAction::OpenComputerUseSettings
+                )
+        }));
         rt.update(|s, _| s.palette.query.replace_text("browser"));
         let pal_bu = crate::ui::command_palette::filtered_entries(&rt.state);
         assert!(pal_bu.iter().any(|e| e.title.contains("浏览器控制设置")));
@@ -16937,8 +16956,9 @@ new file mode 100644
         assert!(rt.find("wb-tab-fullview-conversation").is_none());
 
         // Stage 3: Computer Use mounts an independent **in-app floating CUA preview window**
-        // cascaded on top of the session's Browser window, supports drag, minimize/expand, yields
-        // when right Workbench opens `桌面接管`, and shows `✓ 已完成` on completion.
+        // cascaded on top of the session's Browser window, supports drag, minimize/expand, never
+        // renders a `[◧]` workbench expand button, double-click focuses target app, and shows
+        // `✓ 已完成` on completion.
         rt.update(|s, _| s.workbench.open = false);
         let cu_start = ThreadEvent {
             seq: 201,
@@ -17059,30 +17079,50 @@ new file mode 100644
             .is_some()
         );
 
-        // Opening right Workbench `桌面接管` tab automatically yields only the CUA floating card,
-        // leaving the session's Browser floating preview intact!
-        rt.click(&ui::cua_pip_overlay::floating_preview_key(
-            calc_win_id,
-            "workbench-btn",
-        ));
-        rt.frame(0.0);
-        assert!(rt.state.workbench.open);
+        // CUA floating preview MUST NOT render `[◧]` workbench expand button (Browser keeps it),
+        // and double-clicking the CUA stage triggers `FocusTargetApp` without opening Workbench.
         assert!(
             rt.find(&ui::cua_pip_overlay::floating_preview_key(
                 calc_win_id,
-                "card"
+                "workbench-btn",
             ))
-            .is_none()
+            .is_none(),
+            "CUA floating preview must not render [◧] workbench expand button"
         );
         assert!(
             rt.find(&ui::cua_pip_overlay::floating_preview_key(
                 &browser_win_id,
-                "card"
+                "workbench-btn",
             ))
-            .is_some()
+            .is_some(),
+            "Browser floating preview must preserve [◧] workbench expand button"
         );
-        rt.update(|s, _| s.workbench.open = false);
-        rt.frame(0.0);
+        let (sx, sy) = rt
+            .find(&ui::cua_pip_overlay::floating_preview_key(
+                calc_win_id,
+                "stage",
+            ))
+            .expect("cua stage");
+        for _ in 0..2 {
+            rt.pointer_move(sx, sy);
+            rt.pointer_down(sx, sy);
+            rt.frame(1.0 / 120.0);
+            rt.pointer_up(sx, sy);
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(
+            !rt.state.workbench.open,
+            "double-clicking CUA floating preview must not open Workbench"
+        );
+        assert_eq!(
+            rt.state
+                .workbench
+                .computer_use_pane
+                .last_focused_app()
+                .as_deref(),
+            Some("Calculator"),
+            "double-clicking CUA floating preview must trigger FocusTargetApp"
+        );
         assert!(
             rt.find(&ui::cua_pip_overlay::floating_preview_key(
                 calc_win_id,
@@ -17526,20 +17566,19 @@ new file mode 100644
         });
         rt.frame(0.0);
 
-        // Opening `cua:notes` in right Workbench yields ONLY `cua:notes`, keeping `cua:calculator` visible!
-        rt.click(&floating_preview_key("cua:notes", "workbench-btn"));
-        rt.frame(0.0);
+        // CUA floating cards do NOT render `[◧]` workbench expand buttons, while Browser cards do.
         assert!(
-            rt.find(&floating_preview_key("cua:notes", "card"))
+            rt.find(&floating_preview_key("cua:notes", "workbench-btn"))
                 .is_none()
         );
         assert!(
-            rt.find(&floating_preview_key("cua:calculator", "card"))
-                .is_some(),
-            "opening one CUA app in Workbench must keep sibling CUA app floating cards visible"
+            rt.find(&floating_preview_key("cua:calculator", "workbench-btn"))
+                .is_none()
         );
-        rt.update(|s, _| s.workbench.open = false);
-        rt.frame(0.0);
+        assert!(
+            rt.find(&floating_preview_key("browser:tab-alpha", "workbench-btn"))
+                .is_some()
+        );
 
         // Opening `tab-alpha` in the right Workbench yields ONLY `browser:tab-alpha`, keeping the
         // other 3 stacked preview windows visible!
@@ -18022,5 +18061,305 @@ new file mode 100644
             (tx - vx).abs() <= 4.0 && ty > vy + 100.0,
             "takeover pill ({tx}, {ty}) must sit horizontally centered near bottom of viewport ({vx}, {vy})"
         );
+    }
+
+    #[test]
+    fn legacy_persisted_workbench_layout_drops_computer_use_and_preserves_other_tabs() {
+        use crate::host_bridge::DesktopUiPrefs;
+        use crate::state::{PersistedWorkbenchLayout, WorkbenchTabKind};
+
+        let legacy_json = serde_json::json!({
+            "tabs": [
+                {
+                    "id": "tab:computer-use",
+                    "kind": "ComputerUse",
+                    "title": "桌面控制",
+                    "closable": true,
+                    "preview": false
+                },
+                {
+                    "id": "tab:computer-use-snake",
+                    "kind": "computer_use",
+                    "title": "桌面控制",
+                    "closable": true,
+                    "preview": false
+                },
+                {
+                    "id": "tab:browser:tab-1",
+                    "kind": "Browser",
+                    "title": "内置浏览器",
+                    "closable": true,
+                    "preview": false
+                },
+                {
+                    "id": "tab:files",
+                    "kind": "Files",
+                    "title": "文件",
+                    "closable": true,
+                    "preview": false
+                },
+                {
+                    "id": "tab:diff",
+                    "kind": "Diff",
+                    "title": "改动",
+                    "closable": true,
+                    "preview": false
+                },
+                {
+                    "id": "tab:terminal:1",
+                    "kind": { "Terminal": 1 },
+                    "title": "终端 1",
+                    "closable": true,
+                    "preview": false
+                }
+            ],
+            "activeTabId": "tab:computer-use"
+        });
+
+        let layout: PersistedWorkbenchLayout = serde_json::from_value(legacy_json)
+            .expect("legacy layout with ComputerUse must deserialize without failing");
+        let kinds: Vec<WorkbenchTabKind> = layout.tabs.iter().map(|t| t.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                WorkbenchTabKind::Browser,
+                WorkbenchTabKind::Files,
+                WorkbenchTabKind::Diff,
+                WorkbenchTabKind::Terminal(1),
+            ]
+        );
+        // Dangling active_tab_id referencing the dropped ComputerUse tab falls back cleanly.
+        assert_eq!(layout.active_tab_id.as_deref(), Some("tab:browser:tab-1"));
+
+        // Also verify round-trip through `DesktopUiPrefs` + `apply_ui_prefs`.
+        let prefs_json = serde_json::json!({
+            "workbenchLayout": {
+                "tabs": [
+                    { "id": "tab:cu", "kind": "ComputerUse", "title": "legacy" },
+                    { "id": "tab:files", "kind": "Files", "title": "文件" }
+                ],
+                "activeTabId": "tab:cu"
+            }
+        });
+        let prefs: DesktopUiPrefs =
+            serde_json::from_value(prefs_json).expect("DesktopUiPrefs with legacy workbenchLayout");
+        let mut state = DesktopState::new_live();
+        state.apply_ui_prefs(prefs);
+        assert_eq!(state.workbench.tabs.len(), 1);
+        assert_eq!(state.workbench.tabs[0].kind, WorkbenchTabKind::Files);
+        assert_eq!(state.workbench.active_tab_id.as_deref(), Some("tab:files"));
+    }
+
+    #[test]
+    fn classify_automation_tool_matches_new_and_legacy_computer_and_browser_names() {
+        use crate::state::AutomationPreviewKind;
+        use crate::state_sync::classify_automation_tool;
+
+        for (tool, expected_bare) in [
+            ("mcp__computer-use__computer_open_app", "computer_open_app"),
+            ("mcp__computer-use__click", "click"),
+            ("MCP__COMPUTER-USE__SCREENSHOT", "SCREENSHOT"),
+            (
+                "mcp__pigcode-computer-use__computer_appshot",
+                "computer_appshot",
+            ),
+            ("mcp__pigcode-computer-use__click", "click"),
+            ("computer-use/computer_click", "computer_click"),
+        ] {
+            assert_eq!(
+                classify_automation_tool(tool),
+                Some((AutomationPreviewKind::ComputerUse, expected_bare)),
+                "expected ComputerUse for `{tool}`"
+            );
+        }
+
+        for (tool, expected_bare) in [
+            ("mcp__browser-use__browser_open", "browser_open"),
+            ("mcp__browser-use__navigate", "navigate"),
+            ("MCP__BROWSER-USE__SNAPSHOT", "SNAPSHOT"),
+            ("mcp__pigcode-browser-use__browser_open", "browser_open"),
+            ("mcp__pigcode-browser-use__navigate", "navigate"),
+            ("browser-use:browser_screenshot", "browser_screenshot"),
+        ] {
+            assert_eq!(
+                classify_automation_tool(tool),
+                Some((AutomationPreviewKind::Browser, expected_bare)),
+                "expected Browser for `{tool}`"
+            );
+        }
+
+        // External `cua-driver` and unrelated tools must NOT be misclassified as built-in CUA/Browser.
+        assert_eq!(classify_automation_tool("mcp__cua-driver__click"), None);
+        assert_eq!(classify_automation_tool("read_file"), None);
+        assert_eq!(classify_automation_tool(""), None);
+    }
+
+    #[test]
+    fn external_cua_driver_conflict_detection_and_settings_disable_control() {
+        use crate::ui::settings_computer_use::conflicting_external_cua_driver_servers;
+        use pigcode_protocol::{McpServerEntry, McpServerScope, McpServerSource, McpTransport};
+        use std::collections::BTreeMap;
+
+        let mk_stdio = |id: &str,
+                        name: &str,
+                        source: McpServerSource,
+                        enabled: bool,
+                        cmd: &str,
+                        args: Vec<&str>| McpServerEntry {
+            id: id.into(),
+            name: name.into(),
+            scope: McpServerScope::Global {},
+            source,
+            pack: None,
+            transport: McpTransport::Stdio {
+                command: cmd.into(),
+                args: args.into_iter().map(Into::into).collect(),
+                cwd: None,
+                env: BTreeMap::new(),
+                secret_env_keys: Vec::new(),
+            },
+            enabled,
+            agent_allowlist: Vec::new(),
+            shadowed_by: None,
+            last_probe: None,
+        };
+
+        let servers = vec![
+            mk_stdio(
+                "builtin:cua-driver",
+                "cua-driver",
+                McpServerSource::Builtin {},
+                true,
+                "cua-driver",
+                vec![],
+            ),
+            mk_stdio(
+                "ext:claude:cua-driver-by-name",
+                "CUA-Driver",
+                McpServerSource::ExternalCli {
+                    cli: "claude".into(),
+                    path: Some("~/.claude.json".into()),
+                },
+                true,
+                "npx",
+                vec!["-y", "other-pkg"],
+            ),
+            mk_stdio(
+                "ext:claude:cua-driver-disabled",
+                "cua-driver",
+                McpServerSource::ExternalCli {
+                    cli: "claude".into(),
+                    path: Some("~/.claude.json".into()),
+                },
+                false,
+                "cua-driver",
+                vec![],
+            ),
+            mk_stdio(
+                "ext:claude:by-command",
+                "desktop-helper",
+                McpServerSource::ExternalCli {
+                    cli: "claude".into(),
+                    path: None,
+                },
+                true,
+                "/usr/local/bin/CUA-DRIVER",
+                vec![],
+            ),
+            mk_stdio(
+                "ext:claude:by-args",
+                "mcp-runner",
+                McpServerSource::Managed {},
+                true,
+                "npx",
+                vec!["-y", "@vendor/cua-driver-mcp"],
+            ),
+            mk_stdio(
+                "ext:claude:cua-driver-id-only",
+                "generic-tool",
+                McpServerSource::Managed {},
+                true,
+                "node",
+                vec!["index.js"],
+            ),
+            mk_stdio(
+                "ext:claude:unrelated",
+                "context7",
+                McpServerSource::Managed {},
+                true,
+                "npx",
+                vec!["-y", "@upstash/context7-mcp"],
+            ),
+        ];
+
+        // When builtin:computer-use is OFF, report zero conflicts.
+        assert!(conflicting_external_cua_driver_servers(&servers, false).is_empty());
+
+        // When builtin:computer-use is ON, match enabled external servers by name/id/command/args,
+        // ignoring disabled and `builtin:` servers.
+        let found_ids: Vec<&str> = conflicting_external_cua_driver_servers(&servers, true)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(
+            found_ids,
+            vec![
+                "ext:claude:cua-driver-by-name",
+                "ext:claude:by-command",
+                "ext:claude:by-args",
+                "ext:claude:cua-driver-id-only",
+            ]
+        );
+
+        // End-to-end Settings UI: renders flat-hairline conflict row & clicking "停用外部项"
+        // disables the external MCP in Pigcode and clears the conflict row.
+        let mut state = DesktopState::default();
+        state.toggle_mcp_server("builtin:computer-use", true);
+        state.settings.mcp_servers.push(mk_stdio(
+            "ext:claude:cua-driver",
+            "cua-driver",
+            McpServerSource::ExternalCli {
+                cli: "claude".into(),
+                path: Some("~/.claude.json".into()),
+            },
+            true,
+            "npx",
+            vec!["-y", "cua-driver"],
+        ));
+        state.open_settings(SettingsSection::ComputerUse);
+
+        let mut rt = Runtime::new(state, view, (1320.0, 920.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-cu-open-pane-btn").is_none());
+        assert!(rt.find("settings-cu-external-cua-conflict").is_some());
+        assert!(rt.find("settings-cu-disable-external-cua").is_some());
+
+        rt.click("settings-cu-disable-external-cua");
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .settings
+                .mcp_servers
+                .iter()
+                .find(|s| s.id == "ext:claude:cua-driver")
+                .is_some_and(|s| !s.enabled),
+            "clicking disable button must disable external cua-driver MCP in Pigcode"
+        );
+        assert!(rt.find("settings-cu-external-cua-conflict").is_none());
+        assert!(rt.find("settings-cu-disable-external-cua").is_none());
+    }
+
+    #[test]
+    fn workbench_new_tab_launcher_omits_desktop_takeover_and_keeps_browser() {
+        let mut state = DesktopState::default();
+        state.workbench.open = true;
+        state.workbench.tabs.clear();
+        state.workbench.open_new_tab();
+
+        let mut rt = Runtime::new(state, view, (1320.0, 860.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("wb-launch-browser").is_some());
+        assert!(rt.find("wb-launch-files").is_some());
+        assert!(rt.find("wb-launch-computer-use").is_none());
     }
 }

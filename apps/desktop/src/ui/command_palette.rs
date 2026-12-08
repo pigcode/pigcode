@@ -22,7 +22,6 @@ pub enum PaletteAction {
     OpenDiff,
     ToggleTerminal,
     OpenBrowser,
-    OpenComputerUse,
     CompactThread,
     OpenUsage,
     OpenSettings,
@@ -162,13 +161,6 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::OpenBrowser,
             ),
             (
-                "打开桌面接管（Computer Use）",
-                "在右侧工作台打开原生桌面预览、Appshots 与硬件急停面板",
-                "",
-                &icons::LAPTOP,
-                PaletteAction::OpenComputerUse,
-            ),
-            (
                 "压缩当前会话上下文",
                 "总结当前对话历史并重置底层 Agent 上下文窗口（/compact）",
                 "",
@@ -272,9 +264,6 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
         }
         PaletteAction::OpenBrowser => {
             state.open_workbench_browser(None);
-        }
-        PaletteAction::OpenComputerUse => {
-            state.open_workbench_computer_use();
         }
         PaletteAction::CompactThread => {
             state.compact_active_thread(None);

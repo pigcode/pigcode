@@ -445,15 +445,21 @@ pub struct ThreadDisplay {
 }
 
 /// Dynamic tab types inside the right multi-tab workbench (referencing `anomalyco/opencode-rune`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkbenchTabKind {
+    #[serde(alias = "new_tab", alias = "newTab")]
     NewTab,
+    #[serde(alias = "files")]
     Files,
+    #[serde(alias = "diff")]
     Diff,
+    #[serde(alias = "file_preview", alias = "filePreview")]
     FilePreview(String),
+    #[serde(alias = "terminal")]
     Terminal(usize),
+    #[serde(alias = "browser")]
     Browser,
-    ComputerUse,
+    #[serde(alias = "checkpoints")]
     Checkpoints,
 }
 
@@ -509,14 +515,95 @@ pub struct TurnNavScrollMetrics {
     pub turn_tops: Vec<f32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkbenchTab {
     pub id: String,
     pub kind: WorkbenchTabKind,
     pub title: String,
+    #[serde(default)]
     pub badge: Option<String>,
+    #[serde(default = "default_workbench_tab_closable")]
     pub closable: bool,
+    #[serde(default)]
     pub preview: bool,
+}
+
+const fn default_workbench_tab_closable() -> bool {
+    true
+}
+
+/// Persisted right-workbench tab layout snapshot.
+///
+/// Gracefully skips removed legacy tab kinds (such as `"ComputerUse"` / `"computer_use"`)
+/// during deserialization and reconciles `active_tab_id` so old profiles never crash or render
+/// blank tabs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedWorkbenchLayout {
+    pub tabs: Vec<WorkbenchTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
+}
+
+/// Deserializes a list of persisted [`WorkbenchTab`] entries, silently dropping any removed
+/// legacy tab kind (such as `"ComputerUse"` / `"computer_use"`) or unrecognized variant.
+pub fn deserialize_workbench_tabs<'de, D>(deserializer: D) -> Result<Vec<WorkbenchTab>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct RawWorkbenchTab {
+        id: String,
+        kind: serde_json::Value,
+        title: String,
+        #[serde(default)]
+        badge: Option<String>,
+        #[serde(default = "default_workbench_tab_closable")]
+        closable: bool,
+        #[serde(default)]
+        preview: bool,
+    }
+
+    let raw_tabs = Vec::<RawWorkbenchTab>::deserialize(deserializer)?;
+    let mut tabs = Vec::with_capacity(raw_tabs.len());
+    for raw in raw_tabs {
+        if let Ok(kind) = serde_json::from_value::<WorkbenchTabKind>(raw.kind) {
+            tabs.push(WorkbenchTab {
+                id: raw.id,
+                kind,
+                title: raw.title,
+                badge: raw.badge,
+                closable: raw.closable,
+                preview: raw.preview,
+            });
+        }
+    }
+    Ok(tabs)
+}
+
+impl<'de> Deserialize<'de> for PersistedWorkbenchLayout {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawLayout {
+            #[serde(default, deserialize_with = "deserialize_workbench_tabs")]
+            tabs: Vec<WorkbenchTab>,
+            #[serde(default, alias = "active_tab_id")]
+            active_tab_id: Option<String>,
+        }
+        let raw = RawLayout::deserialize(deserializer)?;
+        let active_tab_id = raw
+            .active_tab_id
+            .filter(|aid| raw.tabs.iter().any(|t| t.id == *aid))
+            .or_else(|| raw.tabs.first().map(|t| t.id.clone()));
+        Ok(Self {
+            tabs: raw.tabs,
+            active_tab_id,
+        })
+    }
 }
 
 /// Checkpoint creation phase matching legacy Pigcode Electron & Host `CheckpointPhase`.
@@ -881,8 +968,6 @@ pub struct WorkbenchState {
     pub diff_to_checkpoint_id: Option<String>,
     pub diff_base_picker_open: bool,
     pub browser_more_menu_open: bool,
-    pub cu_more_menu_open: bool,
-    pub cu_window_picker_open: bool,
     pub pending_diff_scroll_path: Option<String>,
     pub pending_diff_scroll_awaiting_load: bool,
     pub diff_file_count: usize,
@@ -973,8 +1058,6 @@ impl WorkbenchState {
             diff_to_checkpoint_id: None,
             diff_base_picker_open: false,
             browser_more_menu_open: false,
-            cu_more_menu_open: false,
-            cu_window_picker_open: false,
             pending_diff_scroll_path: None,
             pending_diff_scroll_awaiting_load: false,
             diff_file_count,
@@ -1039,8 +1122,6 @@ impl WorkbenchState {
             diff_to_checkpoint_id: None,
             diff_base_picker_open: false,
             browser_more_menu_open: false,
-            cu_more_menu_open: false,
-            cu_window_picker_open: false,
             pending_diff_scroll_path: None,
             pending_diff_scroll_awaiting_load: false,
             diff_file_count: 0,
@@ -1051,6 +1132,25 @@ impl WorkbenchState {
             confirming_checkpoint_id: None,
             next_terminal_seq: 1,
         }
+    }
+
+    pub fn restore_persisted_layout(&mut self, layout: PersistedWorkbenchLayout) {
+        if layout.tabs.is_empty() {
+            return;
+        }
+        for tab in &layout.tabs {
+            if let WorkbenchTabKind::Terminal(seq) = tab.kind {
+                self.terminals.entry(seq).or_default();
+                if seq >= self.next_terminal_seq {
+                    self.next_terminal_seq = seq.saturating_add(1);
+                }
+            }
+        }
+        self.active_tab_id = layout
+            .active_tab_id
+            .filter(|aid| layout.tabs.iter().any(|t| t.id == *aid))
+            .or_else(|| layout.tabs.first().map(|t| t.id.clone()));
+        self.tabs = layout.tabs;
     }
 
     pub fn active_tab(&self) -> Option<&WorkbenchTab> {
@@ -1216,9 +1316,6 @@ impl WorkbenchState {
             && let Some(cef_tab_id) = removed.id.strip_prefix("tab:browser:")
         {
             self.browser_pane.close_or_detach_workbench_tab(cef_tab_id);
-        }
-        if removed.kind == WorkbenchTabKind::ComputerUse {
-            self.computer_use_pane.active_preview_key = None;
         }
         if !matches!(removed.kind, WorkbenchTabKind::NewTab) {
             self.recently_closed.push(removed);
@@ -2805,7 +2902,7 @@ impl SettingsState {
             },
             McpServerEntry {
                 id: "builtin:browser-use".into(),
-                name: "pigcode-browser-use".into(),
+                name: "browser-use".into(),
                 scope: McpServerScope::Global {},
                 source: McpServerSource::Builtin {},
                 pack: None,
@@ -2820,7 +2917,7 @@ impl SettingsState {
                 last_probe: Some(McpProbeSummary {
                     ok: true,
                     protocol_version: Some("2025-03-26".into()),
-                    server_name: Some("pigcode-browser-use".into()),
+                    server_name: Some("browser-use".into()),
                     server_version: Some("0.1.0".into()),
                     tools: vec![
                         McpToolSummary {
@@ -2845,7 +2942,7 @@ impl SettingsState {
             },
             McpServerEntry {
                 id: "builtin:computer-use".into(),
-                name: "pigcode-computer-use".into(),
+                name: "computer-use".into(),
                 scope: McpServerScope::Global {},
                 source: McpServerSource::Builtin {},
                 pack: None,
@@ -2854,13 +2951,13 @@ impl SettingsState {
                     headers: BTreeMap::new(),
                     secret_header_keys: Vec::new(),
                 },
-                enabled: false,
+                enabled: true,
                 agent_allowlist: Vec::new(),
                 shadowed_by: None,
                 last_probe: Some(McpProbeSummary {
                     ok: true,
                     protocol_version: Some("2025-03-26".into()),
-                    server_name: Some("pigcode-computer-use".into()),
+                    server_name: Some("computer-use".into()),
                     server_version: Some("0.1.0".into()),
                     tools: vec![
                         McpToolSummary {
@@ -6206,12 +6303,10 @@ impl DesktopState {
         if !self.workbench.width_user_customized
             && self.workbench.open
             && self.content_width > 640.0
-            && self.workbench.active_tab().is_some_and(|t| {
-                matches!(
-                    t.kind,
-                    WorkbenchTabKind::Browser | WorkbenchTabKind::ComputerUse
-                )
-            })
+            && self
+                .workbench
+                .active_tab()
+                .is_some_and(|t| t.kind == WorkbenchTabKind::Browser)
         {
             self.workbench.width = self.workbench_default_expanded_width();
         } else if self.workbench.width > split_max {
@@ -6271,7 +6366,6 @@ impl DesktopState {
         self.composer_context_popover_open = false;
         self.usage.ring_menu_open = false;
         self.workbench.browser_pane.handle_focus_change(false);
-        self.workbench.computer_use_pane.active_preview_key = None;
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.seen_answer_turn_key = None;
         self.workbench.full_view_chat.menu_open = false;
@@ -6559,7 +6653,6 @@ impl DesktopState {
             }
         }
         self.on_thread_opened_live(thread_id);
-        self.workbench.computer_use_pane.active_preview_key = None;
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.menu_open = false;
         self.workbench.full_view_chat.seen_answer_turn_key = self
@@ -6819,7 +6912,6 @@ impl DesktopState {
             self.workbench.add_menu_open = false;
             self.workbench.full_view_chat.menu_open = false;
             self.workbench.full_view_chat.answer_bubble = None;
-            self.workbench.computer_use_pane.active_preview_key = None;
             self.workbench.browser_pane.handle_focus_change(false);
         } else {
             self.workbench.open = true;

@@ -12,10 +12,10 @@
 //! - Each window has its own independent GPU pixel buffer (`BrowserPaneState::tab_pixels_for` for
 //!   each browser tab, `ComputerUsePaneState::window_preview` for each desktop app), independent
 //!   drag position, double-click header reset, click-to-front z-order promotion, minimize-to-pill,
-//!   Workbench expansion (`[◧]`), and dismiss (`[×]`).
-//! - When the right Workbench already shows a specific browser `tab_id` (or Computer Use), only
-//!   the matching floating preview window yields; sibling preview windows in the same session stay
-//!   visible for side-by-side reference.
+//!   Browser Workbench expansion (`[◧]`), and dismiss (`[×]`).
+//! - When the right Workbench already shows a specific browser `tab_id`, only that matching
+//!   floating browser preview window yields; sibling browser and desktop preview windows in the
+//!   same session stay visible for side-by-side reference.
 //! - For Computer Use only, a single global click-through OS-level top-center safety indicator
 //!   (`OverlayInput::None`, `KeyPolicy::None`) stays visible while any CUA window is actively
 //!   dispatching desktop input so the `Ctrl+Shift+Esc` emergency stop cue remains visible above
@@ -25,7 +25,7 @@ use pigcode_browser_engine::TabControlState;
 use rune::{
     Align, Anim, App, AppHandle, Color, Cursor, Cx, Drag, El, KeyPolicy, OverlayHandle,
     OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Shadow,
-    SurfaceFit, TextStyle, Transition, Tx, col, el, hairline, icon, row, text,
+    Spring, SurfaceFit, TextStyle, Transition, Tx, col, el, hairline, icon, row, text,
 };
 
 use crate::state::{
@@ -145,21 +145,14 @@ pub fn build_in_app_cua_floating_previews(state: &DesktopState, t: &PigcodeTheme
     }
 
     let bp = &state.workbench.browser_pane;
-    let cu = &state.workbench.computer_use_pane;
     let showing_full_view_conversation = state.workbench.maximized
         && state.workbench.full_view_chat.surface == FullViewSurface::Conversation;
     let active_wb_tab = (state.workbench.open && !showing_full_view_conversation)
         .then(|| state.workbench.active_tab())
         .flatten();
 
-    let active_thread_prefix = format!("{active_tid}::");
-    let active_cu_key = cu
-        .active_preview_key
-        .as_deref()
-        .filter(|k| k.starts_with(&active_thread_prefix));
-
-    // Filter out only the specific window already displayed in the right Workbench so sibling
-    // tabs or desktop apps in the same session remain visible.
+    // Filter out only the specific browser tab already displayed in the right Workbench so sibling
+    // browser tabs and desktop apps in the same session remain visible.
     let renderable: Vec<&FloatingPreviewWindow> = visible
         .into_iter()
         .filter(|win| {
@@ -178,18 +171,7 @@ pub fn build_in_app_cua_floating_previews(state: &DesktopState, t: &PigcodeTheme
                         || (wb_tab.id == "tab:browser" && bp.tab_id == tab_id);
                     !wb_tab_matches
                 }
-                AutomationPreviewKind::ComputerUse => {
-                    if wb_tab.kind != WorkbenchTabKind::ComputerUse {
-                        return true;
-                    }
-                    // When a specific CUA window was expanded into Workbench, yield only that card
-                    // so sibling desktop apps in the same session remain visible.
-                    if let Some(active_key) = active_cu_key {
-                        win.preview_cache_key() != active_key
-                    } else {
-                        false
-                    }
-                }
+                AutomationPreviewKind::ComputerUse => true,
             }
         })
         .collect();
@@ -298,7 +280,11 @@ fn build_single_floating_window(
     } else if !pip.target_app.trim().is_empty() {
         pip.target_app.clone()
     } else {
-        cu.display_capture_label()
+        cu.window_preview(&pip.preview_cache_key())
+            .map(|wp| wp.label.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| cu.display_capture_label())
     };
 
     let action_label = if pip.action_label.trim().is_empty() {
@@ -523,18 +509,18 @@ fn build_single_floating_window(
         Box::new(move |s| s.cua_pip.toggle_minimized(&tid_min, &wid_min)),
     );
 
-    let tid_wb = pip.thread_id.clone();
-    let wid_wb = pip.id.clone();
-    let wb_btn = icon_btn(
-        floating_preview_key(&pip.id, "workbench-btn"),
-        if is_browser {
-            "在右侧工作台打开交互浏览器"
-        } else {
-            "在右侧工作台查看"
-        },
-        &icons::PANEL_RIGHT,
-        Box::new(move |s| s.handle_cua_pip_action(&tid_wb, &wid_wb, CuaPipAction::OpenInWorkbench)),
-    );
+    let wb_btn = is_browser.then(|| {
+        let tid_wb = pip.thread_id.clone();
+        let wid_wb = pip.id.clone();
+        icon_btn(
+            floating_preview_key(&pip.id, "workbench-btn"),
+            "在右侧工作台打开交互浏览器",
+            &icons::PANEL_RIGHT,
+            Box::new(move |s| {
+                s.handle_cua_pip_action(&tid_wb, &wid_wb, CuaPipAction::OpenInWorkbench)
+            }),
+        )
+    });
 
     let tid_close = pip.thread_id.clone();
     let wid_close = pip.id.clone();
@@ -553,6 +539,7 @@ fn build_single_floating_window(
         0.64
     };
     let header = row()
+        .key(floating_preview_key(&pip.id, "header-bar"))
         .w_full()
         .h(32.0)
         .pr(6.0)
@@ -561,7 +548,7 @@ fn build_single_floating_window(
         .fill(t.field_bg.alpha(header_alpha))
         .child(drag_handle)
         .children(context_pill)
-        .child(wb_btn)
+        .children(wb_btn)
         .child(min_btn)
         .child(close_btn);
 
@@ -574,6 +561,7 @@ fn build_single_floating_window(
         .border(1.0, border_col)
         .box_shadow(t.overlay_shadow_key)
         .clip_rounded(12.0)
+        .motion(Spring::NONE)
         .transition(Transition::none())
         .child(header);
 
@@ -736,10 +724,18 @@ fn build_single_floating_window(
                 .truncate(),
         );
 
-    card.child(hairline(t.hairline).w_full())
-        .child(stage)
-        .child(hairline(t.hairline).w_full())
-        .child(footer)
+    card.child(
+        hairline(t.hairline)
+            .key(floating_preview_key(&pip.id, "sep-top"))
+            .w_full(),
+    )
+    .child(stage)
+    .child(
+        hairline(t.hairline)
+            .key(floating_preview_key(&pip.id, "sep-bottom"))
+            .w_full(),
+    )
+    .child(footer)
 }
 
 pub fn view_cua_indicator(
@@ -762,9 +758,9 @@ pub fn view_cua_indicator(
         state.target_app.clone()
     };
     let label = if state.action_label.trim().is_empty() {
-        format!("Pigcode 正在操作「{app}」")
+        format!("正在操控「{app}」")
     } else {
-        format!("Pigcode 正在操作「{app}」· {}", state.action_label)
+        format!("正在操控「{app}」· {}", state.action_label)
     };
 
     let capsule = row()
