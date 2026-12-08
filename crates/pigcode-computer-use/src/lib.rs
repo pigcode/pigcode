@@ -14,15 +14,21 @@
 //!   input takeover detection, and redacted append-only JSONL audit logging.
 //! - [`batch_runtime`]: Single-turn batch action runtime (stop-on-first-failure with canonical
 //!   backfill, pre-click anti-race target verification, and pluggable approval gate).
+//! - [`ghost_cursor`]: Pure-Rust ghost cursor kinematics (cubic Bezier glide + spring settle),
+//!   11-color multi-session palette, action badge sanitization, occlusion state machine, and
+//!   software RGBA rasterizer.
+//! - [`visual_events`]: Bounded transient visual event bus bridging CUA workers and overlay UIs.
 
 pub mod backend;
 pub mod batch_runtime;
 pub mod geometry;
+pub mod ghost_cursor;
 pub mod imaging;
 pub mod policy;
 mod screenshot_reference;
 pub mod session_guard;
 pub mod types;
+pub mod visual_events;
 
 pub use backend::{
     ActionDelivery, ActionExecution, ActionReceipt, ActionRetry, ActionVerification, BackendError,
@@ -33,6 +39,11 @@ pub use batch_runtime::{
     BatchRuntime, BatchStepOutcome, NOT_EXECUTED_AFTER_FAILURE_MSG,
 };
 pub use geometry::{CaptureTransform, DisplayInfo, RectI32, RectU32, VirtualDesktopBounds};
+pub use ghost_cursor::{
+    BADGE_MAX_CHARS, BADGE_MAX_WIDTH_PT, BADGE_OFFSET_Y_PT, ClickRipple, CursorColorSet,
+    DEFAULT_CURSOR_FILL, GhostCursorSession, OcclusionProbe, SESSION_PALETTE,
+    derive_session_colors, rasterize_cursor_rgba, sanitize_badge_title,
+};
 pub use imaging::{
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE, DEFAULT_MAX_TOOL_RESPONSE_BYTES,
     EncodedScreenshot, ImagingError,
@@ -51,3 +62,4 @@ pub use types::{
     PermissionStatus, ReturnStateMode, ScrollDirection, TargetContext, TextSelectionType,
     WindowInfo, compute_ax_diff, resolve_text_selection_range,
 };
+pub use visual_events::{CuaVisualEvent, CuaVisualEventBus};
