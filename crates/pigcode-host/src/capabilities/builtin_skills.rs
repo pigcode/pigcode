@@ -8,25 +8,31 @@ pub struct OfficialBuiltinSkill {
     pub content: &'static str,
 }
 
-pub const OFFICIAL_SKILLS_SENTINEL: &str = ".official-skills-v2";
+pub const OFFICIAL_SKILLS_SENTINEL: &str = ".official-skills-v3";
+
+/// Legacy official skill sentinel filenames removed during v3 migration.
+pub const LEGACY_OFFICIAL_SKILLS_SENTINELS: &[&str] =
+    &[".official-skills-v1", ".official-skills-v2"];
+
+/// Legacy official skill slugs retired in v3 in favor of `browser-use` and `computer-use`.
+pub const LEGACY_OFFICIAL_SKILL_SLUGS: &[&str] = &["pigcode-browser-use", "pigcode-computer-use"];
 
 pub const OFFICIAL_BUILTIN_SKILLS: &[OfficialBuiltinSkill] = &[
     OfficialBuiltinSkill {
         slug: "web-gui-tester",
         content: r#"---
 name: web-gui-tester
-description: 面向本地与线上 Web 应用的端到端 GUI 自动化测试专家：优先使用 Pigcode 内置 CEF 156 零端口 CDP、跨 iframe 无障碍快照、语义查询断言、响应式视口校验、控制台与网络报错检查以及 GIF/WebM 录屏取证。
+description: 面向本地与线上 Web 应用的端到端 GUI 自动化测试专家：优先使用内置 browser-use 浏览器、跨 iframe 无障碍快照、语义查询断言、响应式视口校验、控制台与网络报错检查以及 GIF/WebM 录屏取证。
 license: MIT
 compatibility: pigcode >= 0.1 (builtin:browser-use)
 metadata:
   category: testing
   official: "true"
-  pack: pigcode-official
 ---
 
-# Web GUI 端到端测试工作流（Pigcode Browser Use）
+# Web GUI 端到端测试工作流（browser-use）
 
-执行 Web 应用测试或验收时，遵循以下高可靠流程，不盲目依赖像素坐标猜测，不跳过控制台/网络健康检查：
+执行 Web 应用测试或验收时，优先使用内置 `browser-use` MCP 工具（`browser_*`），遵循以下高可靠流程，不盲目依赖像素坐标猜测，不跳过控制台/网络健康检查：
 
 ## 1. 启动与规划
 1. 若任务涉及多个外部域名，优先调用 `browser_update_plan` 一次性提交目标域名列表与摘要申请授权。
@@ -48,26 +54,28 @@ metadata:
 "#,
     },
     OfficialBuiltinSkill {
-        slug: "pigcode-browser-use",
+        slug: "browser-use",
         content: r#"---
-name: pigcode-browser-use
-description: Pigcode 内置 CEF 156 浏览器与本机 Chrome 144+ 操控指南：涵盖零端口 CDP 交互、跨 iframe 快照、隔离与共享登录态、人工接管登录/2FA/支付边界及录制编译 SKILL.md。
+name: browser-use
+description: 控制内置浏览器与本机 Chrome，用于打开、检查、点击、输入、截图与验证网页
 license: MIT
 compatibility: pigcode >= 0.1 (builtin:browser-use)
 metadata:
   category: automation
   official: "true"
-  pack: pigcode-official
 ---
 
-# Pigcode Browser Use 操作规范
+# Browser Use 操作规范
+
+优先使用内置 `browser-use` MCP 工具（`browser_*`）执行网页打开、语义快照、交互与取证。
 
 ## 核心原则
 1. **双模式路由**：
-   - 常规调研、开发调试与自动化优先使用内置 CEF 156（`browser_open`），不抢占系统外部浏览器窗口焦点。
+   - 常规调研、开发调试与自动化优先使用内置 CEF 浏览器（`browser_open`），不抢占系统外部浏览器窗口焦点。
    - 需要访问用户已登录的真实站点时，使用共享 Profile 或通过 `browser_attach_chrome` 请用户在 Chrome 144+ 选择并授权单个标签页。
 2. **以语义引用为核心**：
    - 使用 `browser_snapshot` / `browser_find` 获取当前文档的 `refId`；页面发生主框架导航后旧 `refId` 自动失效，务必重新获取快照。
+   - 批量动作优先在单次 `browser_run` 中合并执行；只读断言使用 `browser_query`。
    - 提取长文章正文使用 `browser_get_text`；按坐标反查元素（含 Shadow DOM / iframe）使用 `browser_element_info(x, y)`。
 3. **安全与人工接管守则**：
    - 遇到密码框、验证码/人机验证（CAPTCHA/Turnstile）、2FA、支付或下单确认时，**立即调用 `browser_request_human`** 交由用户操作，绝不尝试绕过反机器人检查。
@@ -77,22 +85,23 @@ metadata:
 "#,
     },
     OfficialBuiltinSkill {
-        slug: "pigcode-computer-use",
+        slug: "computer-use",
         content: r#"---
-name: pigcode-computer-use
-description: Pigcode 跨平台原生桌面接管（Computer Use）专家指南：支持后台窗口定向操作不抢焦点、AX 树增量 diff、任意 AX 动作、消歧文本选区、无损剪贴板富文本粘贴与多显示器隔离。
+name: computer-use
+description: 控制本机桌面应用，支持虚拟鼠标指针、实时预览、无障碍语义操作与跨显示器控制
 license: MIT
 compatibility: pigcode >= 0.1 (builtin:computer-use)
 metadata:
   category: automation
   official: "true"
-  pack: pigcode-official
 ---
 
-# Pigcode Computer Use 桌面接管规范
+# Computer Use 桌面控制规范
+
+> **通道优先级（强制）**：当内置 `computer-use` MCP 工具（`computer_*`）已启用时，**必须优先使用内置 `computer_*` 工具集**完成全部桌面应用观察与操控，**不要**改用外部 `cua-driver` MCP、手写 Playwright 脚本或临时的 AppleScript / shell GUI 脚本替代。
 
 ## 1. 先查权限与窗口，严格后台定向
-1. 调用 `computer_permissions` 与 `computer_windows` 获取可用窗口及其 `windowId`（附带 `subrole`、`textPreview`、`isMain`、`onscreen`）。
+1. 调用 `computer_permissions` 与 `computer_windows` 获取可用窗口及其 `windowId`（附带 `subrole`、`textPreview`、`isMain`、`onscreen`）；需要启动或切换应用时使用 `computer_open_app` / `computer_focus_app`。
 2. 若需操控尚未授权的应用，先通过 `computer_request_access(apps=[...])` 一次性申请会话级授权。
 3. **在 macOS 上务必传 `windowId`**，使所有鼠标、滚轮、键盘与粘贴动作定向投递到目标后台窗口，不抢占用户前台窗口与物理鼠标焦点。
 4. 多屏环境下可使用 `computer_displays` 与 `computer_switch_display(displayId=..., isolateUngrantedWindows=true)` 切换采集屏幕并遮罩未授权窗口。
@@ -113,7 +122,7 @@ metadata:
    - `retryHint == "retry"`（动作未投递且可重试）：修正前置条件后可安全重试。
    - `retryHint == "reobserve"`（已投递但未回读验证，或结果不确定）：**禁止直接重试**，必须先重新截图或获取 AX 快照确认界面状态。
    - `retryHint == "never"`（已被安全策略硬阻断、用户拒绝、或动作已核实完成）：**禁止重试**，立即向用户说明情况。
-3. 密码管理器、终端、系统安全提示与 Pigcode 自身窗口受硬阻断保护，切勿尝试绕过。
+3. 密码管理器、终端、系统安全提示与宿主自身窗口受硬阻断保护，切勿尝试绕过。
 "#,
     },
 ];

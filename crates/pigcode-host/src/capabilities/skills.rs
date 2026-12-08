@@ -422,8 +422,9 @@ impl SkillsManager {
     }
 
     /// Materializes Pigcode's curated official built-in RFC 05 `SKILL.md` skills
-    /// (`web-gui-tester`, `pigcode-browser-use`, `pigcode-computer-use`) into `<profileDir>/skills/`
-    /// once per profile directory, respecting any subsequent user edits or deletions.
+    /// (`web-gui-tester`, `browser-use`, `computer-use`) into `<profileDir>/skills/`
+    /// once per profile directory, migrating unmodified legacy v1/v2 official skill directories
+    /// while preserving user customizations and subsequent deletions.
     pub fn seed_builtin_official_skills(&self) {
         let _lock = self
             .inner
@@ -440,11 +441,49 @@ impl SkillsManager {
         {
             return;
         }
+
+        // Safely clean up unmodified legacy official skill directories (`pigcode-browser-use`,
+        // `pigcode-computer-use`) before seeding v3 replacements. Only remove a legacy directory
+        // when it is a real directory whose `SKILL.md` carries BOTH legacy official markers
+        // (`official: "true"` and `pack: pigcode-official`), ensuring user-customized skills
+        // are never deleted.
+        for legacy_slug in super::builtin_skills::LEGACY_OFFICIAL_SKILL_SLUGS {
+            let legacy_dir = skills_root.join(legacy_slug);
+            let Ok(dir_meta) = fs::symlink_metadata(&legacy_dir) else {
+                continue;
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                continue;
+            }
+            let legacy_md = legacy_dir.join(SKILL_FILE_NAME);
+            let Ok(md_meta) = fs::symlink_metadata(&legacy_md) else {
+                continue;
+            };
+            if md_meta.file_type().is_symlink() || !md_meta.is_file() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&legacy_md)
+                && is_unmodified_legacy_official_skill(&raw)
+                && let Err(err) = fs::remove_dir_all(&legacy_dir)
+            {
+                warn!(slug = legacy_slug, %err, "failed to remove legacy official skill directory");
+            }
+        }
+
         for skill in super::builtin_skills::OFFICIAL_BUILTIN_SKILLS {
             let skill_dir = skills_root.join(skill.slug);
             let skill_md = skill_dir.join(SKILL_FILE_NAME);
             if skill_md.exists() {
-                continue;
+                // Refresh unmodified legacy v1/v2 seeds sharing the same slug (e.g.
+                // `web-gui-tester`) to strip `pack: pigcode-official` while respecting
+                // user-edited skills.
+                let should_refresh = fs::symlink_metadata(&skill_md)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    && fs::read_to_string(&skill_md)
+                        .is_ok_and(|raw| is_unmodified_legacy_official_skill(&raw));
+                if !should_refresh {
+                    continue;
+                }
             }
             if ensure_private_dir(&skill_dir).is_ok()
                 && let Err(err) = write_private_file_atomic(&skill_md, skill.content.as_bytes())
@@ -452,7 +491,16 @@ impl SkillsManager {
                 warn!(slug = skill.slug, %err, "failed to seed official built-in skill");
             }
         }
-        drop(write_private_file_atomic(&sentinel, b"seeded-v1\n"));
+
+        for old_sentinel in super::builtin_skills::LEGACY_OFFICIAL_SKILLS_SENTINELS {
+            let old_path = skills_root.join(old_sentinel);
+            if fs::symlink_metadata(&old_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            {
+                drop(fs::remove_file(&old_path));
+            }
+        }
+        drop(write_private_file_atomic(&sentinel, b"seeded-v3\n"));
     }
 
     /// Returns `<project_root>/.agents/skills`, Pigcode's project-level managed skills root.
@@ -3646,6 +3694,29 @@ fn format_yaml_double_quoted(s: &str) -> String {
     out
 }
 
+/// Returns `true` only when `raw` is a legacy v1/v2 official built-in `SKILL.md` whose YAML
+/// frontmatter contains both `official: "true"` and `pack: pigcode-official`.
+fn is_unmodified_legacy_official_skill(raw: &str) -> bool {
+    let mut lines = raw.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return false;
+    }
+    let mut has_official = false;
+    let mut has_legacy_pack = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if trimmed == "official: \"true\"" {
+            has_official = true;
+        } else if trimmed == "pack: pigcode-official" {
+            has_legacy_pack = true;
+        }
+    }
+    has_official && has_legacy_pack
+}
+
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
@@ -5310,8 +5381,12 @@ Body text.
         let listed = mgr.list(None, None, false).expect("list seeded skills");
         let slugs: Vec<&str> = listed.skills.iter().map(|s| s.slug.as_str()).collect();
         assert!(slugs.contains(&"web-gui-tester"));
-        assert!(slugs.contains(&"pigcode-browser-use"));
-        assert!(slugs.contains(&"pigcode-computer-use"));
+        assert!(slugs.contains(&"browser-use"));
+        assert!(slugs.contains(&"computer-use"));
+        assert!(!slugs.contains(&"pigcode-browser-use"));
+        assert!(!slugs.contains(&"pigcode-computer-use"));
+        assert!(mgr.global_skills_dir().join(".official-skills-v3").exists());
+
         for skill in &listed.skills {
             assert!(
                 skill.diagnostic.is_none(),
@@ -5320,7 +5395,57 @@ Body text.
                 skill.diagnostic
             );
             assert!(skill.enabled);
+            assert_eq!(skill.pack, None);
+            let raw = fs::read_to_string(
+                mgr.global_skills_dir()
+                    .join(&skill.slug)
+                    .join(SKILL_FILE_NAME),
+            )
+            .expect("read seeded SKILL.md");
+            assert!(
+                raw.contains("official: \"true\""),
+                "skill `{}` must preserve official metadata marker",
+                skill.slug
+            );
+            assert!(
+                !raw.contains("pack: pigcode-official"),
+                "skill `{}` must not carry legacy pack: pigcode-official",
+                skill.slug
+            );
         }
+
+        let cu = listed
+            .skills
+            .iter()
+            .find(|s| s.slug == "computer-use")
+            .expect("computer-use skill");
+        assert_eq!(
+            cu.description,
+            "控制本机桌面应用，支持虚拟鼠标指针、实时预览、无障碍语义操作与跨显示器控制"
+        );
+        let cu_detail = mgr
+            .read(&cu.id, None, None)
+            .expect("read computer-use detail");
+        let cu_body = cu_detail.skill.body.as_str();
+        assert!(cu_body.contains("computer_*"));
+        assert!(cu_body.contains("cua-driver"));
+
+        let bu = listed
+            .skills
+            .iter()
+            .find(|s| s.slug == "browser-use")
+            .expect("browser-use skill");
+        assert_eq!(
+            bu.description,
+            "控制内置浏览器与本机 Chrome，用于打开、检查、点击、输入、截图与验证网页"
+        );
+        let bu_raw = fs::read_to_string(
+            mgr.global_skills_dir()
+                .join("browser-use")
+                .join(SKILL_FILE_NAME),
+        )
+        .expect("read browser-use SKILL.md");
+        assert!(!bu_raw.contains("pigcode-browser-use"));
 
         // Deleting one skill and calling seed again must NOT resurrect it.
         mgr.delete("managed-global:web-gui-tester", None, None)
@@ -5329,5 +5454,127 @@ Body text.
         let after = mgr.list(None, None, false).expect("list after delete");
         assert!(!after.skills.iter().any(|s| s.slug == "web-gui-tester"));
         assert_eq!(after.skills.len(), 2);
+    }
+
+    #[test]
+    fn builtin_official_skills_v3_migrates_unmodified_v2_legacy_dirs_and_cleans_sentinels() {
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let skills_root = profile.join("skills");
+        fs::create_dir_all(skills_root.join("pigcode-computer-use")).expect("mkdir legacy cu");
+        fs::create_dir_all(skills_root.join("pigcode-browser-use")).expect("mkdir legacy bu");
+        fs::create_dir_all(skills_root.join("web-gui-tester")).expect("mkdir legacy tester");
+
+        fs::write(skills_root.join(".official-skills-v1"), b"seeded-v1\n").expect("write v1");
+        fs::write(skills_root.join(".official-skills-v2"), b"seeded-v1\n").expect("write v2");
+        fs::write(
+            skills_root
+                .join("pigcode-computer-use")
+                .join(SKILL_FILE_NAME),
+            "---\nname: pigcode-computer-use\ndescription: legacy\nmetadata:\n  official: \"true\"\n  pack: pigcode-official\n---\nlegacy body\n",
+        )
+        .expect("write legacy cu");
+        fs::write(
+            skills_root.join("pigcode-browser-use").join(SKILL_FILE_NAME),
+            "---\nname: pigcode-browser-use\ndescription: legacy\nmetadata:\n  official: \"true\"\n  pack: pigcode-official\n---\nlegacy body\n",
+        )
+        .expect("write legacy bu");
+        fs::write(
+            skills_root.join("web-gui-tester").join(SKILL_FILE_NAME),
+            "---\nname: web-gui-tester\ndescription: legacy\nmetadata:\n  official: \"true\"\n  pack: pigcode-official\n---\nlegacy tester body\n",
+        )
+        .expect("write legacy tester");
+
+        let mgr = test_manager(&profile, SkillScanRoots::default());
+        mgr.seed_builtin_official_skills();
+
+        assert!(!skills_root.join("pigcode-computer-use").exists());
+        assert!(!skills_root.join("pigcode-browser-use").exists());
+        assert!(
+            skills_root
+                .join("computer-use")
+                .join(SKILL_FILE_NAME)
+                .exists()
+        );
+        assert!(
+            skills_root
+                .join("browser-use")
+                .join(SKILL_FILE_NAME)
+                .exists()
+        );
+        assert!(
+            skills_root
+                .join("web-gui-tester")
+                .join(SKILL_FILE_NAME)
+                .exists()
+        );
+        assert!(skills_root.join(".official-skills-v3").exists());
+        assert!(!skills_root.join(".official-skills-v1").exists());
+        assert!(!skills_root.join(".official-skills-v2").exists());
+
+        let tester_raw =
+            fs::read_to_string(skills_root.join("web-gui-tester").join(SKILL_FILE_NAME))
+                .expect("read migrated web-gui-tester");
+        assert!(!tester_raw.contains("pack: pigcode-official"));
+
+        let listed = mgr.list(None, None, false).expect("list migrated");
+        let slugs: Vec<&str> = listed.skills.iter().map(|s| s.slug.as_str()).collect();
+        assert_eq!(slugs.len(), 3);
+        assert!(slugs.contains(&"computer-use"));
+        assert!(slugs.contains(&"browser-use"));
+        assert!(slugs.contains(&"web-gui-tester"));
+    }
+
+    #[test]
+    fn builtin_official_skills_v3_preserves_user_customized_legacy_skill() {
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let skills_root = profile.join("skills");
+        fs::create_dir_all(skills_root.join("pigcode-computer-use")).expect("mkdir custom cu");
+        fs::create_dir_all(skills_root.join("pigcode-browser-use")).expect("mkdir legacy bu");
+        fs::write(skills_root.join(".official-skills-v2"), b"seeded-v1\n").expect("write v2");
+
+        // User customized pigcode-computer-use (no legacy `pack: pigcode-official` marker).
+        let custom_content = "---\nname: pigcode-computer-use\ndescription: Custom desktop workflow\nmetadata:\n  official: \"true\"\n---\n# My custom workflow\n";
+        fs::write(
+            skills_root
+                .join("pigcode-computer-use")
+                .join(SKILL_FILE_NAME),
+            custom_content,
+        )
+        .expect("write custom cu");
+        // Unmodified legacy pigcode-browser-use still carries both official legacy markers.
+        fs::write(
+            skills_root.join("pigcode-browser-use").join(SKILL_FILE_NAME),
+            "---\nname: pigcode-browser-use\ndescription: legacy\nmetadata:\n  official: \"true\"\n  pack: pigcode-official\n---\nlegacy body\n",
+        )
+        .expect("write legacy bu");
+
+        let mgr = test_manager(&profile, SkillScanRoots::default());
+        mgr.seed_builtin_official_skills();
+
+        // Customized legacy skill MUST be preserved untouched.
+        let preserved = fs::read_to_string(
+            skills_root
+                .join("pigcode-computer-use")
+                .join(SKILL_FILE_NAME),
+        )
+        .expect("customized legacy skill must be preserved");
+        assert_eq!(preserved, custom_content);
+
+        // Unmodified legacy browser skill MUST be cleaned up, and both v3 skills seeded.
+        assert!(!skills_root.join("pigcode-browser-use").exists());
+        assert!(
+            skills_root
+                .join("computer-use")
+                .join(SKILL_FILE_NAME)
+                .exists()
+        );
+        assert!(
+            skills_root
+                .join("browser-use")
+                .join(SKILL_FILE_NAME)
+                .exists()
+        );
     }
 }

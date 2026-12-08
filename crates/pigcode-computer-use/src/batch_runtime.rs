@@ -26,7 +26,11 @@ use crate::imaging::{
 use crate::policy::{AppIdentity, PolicyDecision, PolicyEngine, RiskLevel};
 use crate::screenshot_reference::{FrameContext, FrameReference, FrameReferences};
 use crate::session_guard::{AuditEntry, AuditLogger, DesktopLeaseManager, KillSwitch};
-use crate::types::{AxNode, AxTreeDiff, ComputerAction, ReturnStateMode, compute_ax_diff};
+use crate::types::{
+    AxNode, AxTreeDiff, ComputerAction, MouseButton, ReturnStateMode, ScrollDirection,
+    TargetContext, compute_ax_diff,
+};
+use crate::visual_events::{CuaVisualEvent, CuaVisualEventBus};
 
 /// Canonical backfill text returned for unexecuted steps after a batch step fails (matches Anthropic/Codex batch semantics).
 pub const NOT_EXECUTED_AFTER_FAILURE_MSG: &str =
@@ -176,11 +180,14 @@ pub struct BatchRuntime {
     kill_switch: KillSwitch,
     approval_gate: Arc<dyn ApprovalGate>,
     audit_logger: Option<AuditLogger>,
+    visual_bus: Option<Arc<CuaVisualEventBus>>,
     frames: Mutex<FrameReferences>,
     ax_cache: Mutex<HashMap<(String, String), Vec<AxNode>>>,
     /// Optional per-thread active display preference `(display_id, isolate_ungranted_windows)`.
     active_displays: Mutex<HashMap<String, (String, bool)>>,
 }
+
+type BoundTargetKey = (Option<u32>, Option<String>, String);
 
 impl BatchRuntime {
     #[must_use]
@@ -199,9 +206,30 @@ impl BatchRuntime {
             kill_switch,
             approval_gate,
             audit_logger,
+            visual_bus: None,
             frames: Mutex::default(),
             ax_cache: Mutex::default(),
             active_displays: Mutex::default(),
+        }
+    }
+
+    /// Attaches an optional transient [`CuaVisualEventBus`] for synchronous, non-blocking ghost
+    /// cursor and live preview telemetry.
+    #[must_use]
+    pub fn with_visual_bus(mut self, bus: Option<Arc<CuaVisualEventBus>>) -> Self {
+        self.visual_bus = bus;
+        self
+    }
+
+    /// Returns the attached transient [`CuaVisualEventBus`], if any.
+    #[must_use]
+    pub fn visual_bus(&self) -> Option<&Arc<CuaVisualEventBus>> {
+        self.visual_bus.as_ref()
+    }
+
+    fn emit_visual(&self, event: CuaVisualEvent) {
+        if let Some(bus) = &self.visual_bus {
+            bus.emit(event);
         }
     }
 
@@ -298,7 +326,7 @@ impl BatchRuntime {
         max_depth: u8,
         disable_diffing: bool,
     ) -> Result<AxTreeDiff, BackendError> {
-        self.ax_snapshot_diff_inner(thread_id, window_id, max_depth, disable_diffing, true)
+        self.ax_snapshot_diff_inner(thread_id, window_id, max_depth, disable_diffing, true, true)
             .await
     }
 
@@ -309,6 +337,7 @@ impl BatchRuntime {
         max_depth: u8,
         disable_diffing: bool,
         update_baseline: bool,
+        emit_target_bound: bool,
     ) -> Result<AxTreeDiff, BackendError> {
         if self.kill_switch.is_tripped() {
             return Err(BackendError::PermissionDenied(
@@ -350,6 +379,14 @@ impl BatchRuntime {
             } else {
                 "当前没有可读取的前台窗口，无法读取界面语义树".to_owned()
             }));
+        }
+        if emit_target_bound && let Some(win) = target_window {
+            self.emit_visual(CuaVisualEvent::TargetBound {
+                thread_id: effective_thread_id(thread_id),
+                pid: Some(win.pid),
+                window_id: Some(win.window_id.clone()),
+                app_name: win.app_name.clone(),
+            });
         }
         let resolved_wid = target_window.map(|w| w.window_id.as_str()).or(window_id);
         let current = self.backend.ax_snapshot(resolved_wid, max_depth).await?;
@@ -463,6 +500,7 @@ impl BatchRuntime {
         let mut held_buttons: Vec<(crate::types::MouseButton, crate::types::TargetContext)> =
             Vec::new();
         let mut last_target_window_id: Option<String> = None;
+        let mut last_emitted_target: Option<BoundTargetKey> = None;
         let mut any_mutating = false;
 
         for (index, action) in request.actions.iter().enumerate() {
@@ -504,6 +542,7 @@ impl BatchRuntime {
                     gate,
                     &mut held_buttons,
                     &mut last_target_window_id,
+                    &mut last_emitted_target,
                 )
                 .await;
 
@@ -585,11 +624,13 @@ impl BatchRuntime {
                             .as_deref()
                             .or(last_target_window_id.as_deref());
                         match self
-                            .ax_snapshot_diff(
+                            .ax_snapshot_diff_inner(
                                 &request.thread_id,
                                 post_wid,
                                 10,
                                 matches!(request.return_state, ReturnStateMode::Full),
+                                true,
+                                false,
                             )
                             .await
                         {
@@ -638,6 +679,7 @@ impl BatchRuntime {
         gate: &dyn ApprovalGate,
         held_buttons: &mut Vec<(crate::types::MouseButton, crate::types::TargetContext)>,
         last_target_window_id: &mut Option<String>,
+        last_emitted_target: &mut Option<BoundTargetKey>,
     ) -> Result<BatchStepOutcome, StepFailure> {
         let original = action;
         if !self.policy.lock().await.requirements().allow_computer_use {
@@ -1035,6 +1077,13 @@ impl BatchRuntime {
         if gate.is_cancelled() {
             return Err(StepFailure::blocked("宿主运行已取消"));
         }
+        self.emit_action_visual_events(
+            &request.thread_id,
+            action,
+            &target_ctx,
+            last_emitted_target,
+        )
+        .await;
         let mut screenshot_out: Option<EncodedScreenshot> = None;
         let mut capture_freshness = None;
         let mut capture_scope = None;
@@ -1094,6 +1143,7 @@ impl BatchRuntime {
                         *max_depth,
                         *disable_diffing,
                         !appshot,
+                        false,
                     )
                     .await
                     .map_err(|err| StepFailure::from_backend_error(err.before_delivery()))?;
@@ -1444,6 +1494,331 @@ impl BatchRuntime {
         })
     }
 
+    async fn resolve_ax_visual_target(
+        &self,
+        thread_id: &str,
+        window_id: Option<&str>,
+        element_id: &str,
+    ) -> Option<AxNode> {
+        self.visual_bus.as_ref()?;
+        let ids = [element_id.to_owned()];
+        if let Ok(mut nodes) = self.backend.resolve_ax_elements(window_id, &ids).await
+            && let Some(node) = nodes.pop()
+        {
+            return Some(node);
+        }
+        let cache = self.ax_cache.lock().await;
+        if let Some(wid) = window_id
+            && let Some(nodes) = cache.get(&(thread_id.to_owned(), wid.to_owned()))
+            && let Some(node) = nodes.iter().find(|n| n.id == element_id)
+        {
+            return Some(node.clone());
+        }
+        cache
+            .iter()
+            .filter(|((tid, _), _)| tid == thread_id)
+            .find_map(|(_, nodes)| nodes.iter().find(|n| n.id == element_id).cloned())
+    }
+
+    fn emit_target_bound_if_changed(
+        &self,
+        thread_id: &str,
+        pid: Option<u32>,
+        window_id: Option<String>,
+        app_name: String,
+        last_emitted_target: &mut Option<BoundTargetKey>,
+    ) {
+        let key = (pid, window_id.clone(), app_name.clone());
+        if last_emitted_target.as_ref() == Some(&key) {
+            return;
+        }
+        *last_emitted_target = Some(key);
+        self.emit_visual(CuaVisualEvent::TargetBound {
+            thread_id: thread_id.to_owned(),
+            pid,
+            window_id,
+            app_name,
+        });
+    }
+
+    async fn emit_action_visual_events(
+        &self,
+        raw_thread_id: &str,
+        action: &ComputerAction,
+        target_ctx: &TargetContext,
+        last_emitted_target: &mut Option<BoundTargetKey>,
+    ) {
+        if self.visual_bus.is_none() {
+            return;
+        }
+        let thread_id = effective_thread_id(raw_thread_id);
+        if let Some(win) = &target_ctx.window {
+            self.emit_target_bound_if_changed(
+                &thread_id,
+                Some(win.pid),
+                Some(win.window_id.clone()),
+                win.app_name.clone(),
+                last_emitted_target,
+            );
+        } else if let ComputerAction::OpenApp { app } | ComputerAction::FocusApp { app } = action
+            && !app.trim().is_empty()
+        {
+            self.emit_target_bound_if_changed(
+                &thread_id,
+                None,
+                None,
+                app.trim().to_owned(),
+                last_emitted_target,
+            );
+        }
+
+        let target_window_id = target_ctx.window.as_ref().map(|w| w.window_id.as_str());
+        let ax_node = match action.element_id() {
+            Some(element_id) => {
+                self.resolve_ax_visual_target(raw_thread_id, target_window_id, element_id)
+                    .await
+            }
+            None => None,
+        };
+        let ax_center = ax_node
+            .as_ref()
+            .and_then(|node| node.bounds)
+            .filter(|b| b.width > 0 || b.height > 0)
+            .map(|b| {
+                let [cx, cy] = b.center();
+                (cx as f32, cy as f32)
+            });
+        let ax_label = ax_node
+            .as_ref()
+            .and_then(|node| node.name.as_deref())
+            .and_then(concise_text_snippet);
+        let key_coord = target_ctx.coordinate.map(|[cx, cy]| (cx as f32, cy as f32));
+
+        match action {
+            ComputerAction::MouseMove { coordinate: [x, y] } => {
+                self.emit_visual(CuaVisualEvent::PointerMove {
+                    thread_id,
+                    x: *x as f32,
+                    y: *y as f32,
+                    action_title: Some("移动光标".to_owned()),
+                });
+            }
+            ComputerAction::Click {
+                button,
+                coordinate,
+                clicks,
+                ..
+            } => {
+                if let Some([x, y]) = coordinate.or(target_ctx.coordinate) {
+                    let title = if *button == MouseButton::Right {
+                        "右键点击"
+                    } else if *clicks >= 3 {
+                        "三击坐标"
+                    } else if *clicks == 2 {
+                        "双击坐标"
+                    } else {
+                        "点击坐标"
+                    };
+                    self.emit_visual(CuaVisualEvent::PointerClick {
+                        thread_id,
+                        x: x as f32,
+                        y: y as f32,
+                        double_click: *clicks >= 2,
+                        action_title: Some(title.to_owned()),
+                    });
+                }
+            }
+            ComputerAction::MouseDown { button } => {
+                if let Some([x, y]) = target_ctx.coordinate {
+                    let title = if *button == MouseButton::Right {
+                        "按下右键"
+                    } else {
+                        "按下鼠标"
+                    };
+                    self.emit_visual(CuaVisualEvent::PointerClick {
+                        thread_id,
+                        x: x as f32,
+                        y: y as f32,
+                        double_click: false,
+                        action_title: Some(title.to_owned()),
+                    });
+                }
+            }
+            ComputerAction::MouseUp { .. } => {
+                if let Some([x, y]) = target_ctx.coordinate {
+                    self.emit_visual(CuaVisualEvent::PointerMove {
+                        thread_id,
+                        x: x as f32,
+                        y: y as f32,
+                        action_title: Some("松开鼠标".to_owned()),
+                    });
+                }
+            }
+            ComputerAction::Drag {
+                start: [sx, sy],
+                end: [ex, ey],
+                ..
+            } => {
+                self.emit_visual(CuaVisualEvent::PointerDrag {
+                    thread_id,
+                    from: (*sx as f32, *sy as f32),
+                    to: (*ex as f32, *ey as f32),
+                    action_title: Some("拖拽".to_owned()),
+                });
+            }
+            ComputerAction::Scroll {
+                direction,
+                coordinate,
+                ..
+            } => {
+                let point = coordinate.or(target_ctx.coordinate).or_else(|| {
+                    target_ctx
+                        .window
+                        .as_ref()
+                        .filter(|w| w.bounds.width > 0 || w.bounds.height > 0)
+                        .map(|w| w.bounds.center())
+                });
+                if let Some([x, y]) = point {
+                    let title = match direction {
+                        ScrollDirection::Up => "向上滚动",
+                        ScrollDirection::Down => "向下滚动",
+                        ScrollDirection::Left => "向左滚动",
+                        ScrollDirection::Right => "向右滚动",
+                    };
+                    self.emit_visual(CuaVisualEvent::PointerScroll {
+                        thread_id,
+                        x: x as f32,
+                        y: y as f32,
+                        action_title: Some(title.to_owned()),
+                    });
+                }
+            }
+            ComputerAction::Type { text } => {
+                let title = if target_ctx.is_password_field {
+                    "输入文本".to_owned()
+                } else if let Some(snippet) = concise_text_snippet(text) {
+                    format!("输入「{snippet}」")
+                } else {
+                    "输入文本".to_owned()
+                };
+                self.emit_visual(CuaVisualEvent::KeyAction {
+                    thread_id,
+                    x: key_coord.map(|p| p.0),
+                    y: key_coord.map(|p| p.1),
+                    action_title: Some(title),
+                });
+            }
+            ComputerAction::Paste { .. } => {
+                self.emit_visual(CuaVisualEvent::KeyAction {
+                    thread_id,
+                    x: key_coord.map(|p| p.0),
+                    y: key_coord.map(|p| p.1),
+                    action_title: Some("粘贴文本".to_owned()),
+                });
+            }
+            ComputerAction::Key { combo, .. } | ComputerAction::HoldKey { combo, .. } => {
+                let pretty = format_key_combo_badge(combo);
+                let title = if pretty.is_empty() {
+                    "按键".to_owned()
+                } else {
+                    format!("按键 {pretty}")
+                };
+                self.emit_visual(CuaVisualEvent::KeyAction {
+                    thread_id,
+                    x: key_coord.map(|p| p.0),
+                    y: key_coord.map(|p| p.1),
+                    action_title: Some(title),
+                });
+            }
+            ComputerAction::AxPress { .. }
+            | ComputerAction::AxPerformAction { .. }
+            | ComputerAction::AxSetChecked { .. }
+            | ComputerAction::AxSetExpanded { .. } => {
+                let title = match action {
+                    ComputerAction::AxPress { .. } => ax_label
+                        .as_deref()
+                        .map_or_else(|| "点击控件".to_owned(), |l| format!("点击「{l}」")),
+                    ComputerAction::AxPerformAction { ax_action, .. } => ax_label
+                        .as_deref()
+                        .map_or_else(|| format!("执行 {ax_action}"), |l| format!("操作「{l}」")),
+                    ComputerAction::AxSetChecked { checked: true, .. } => ax_label
+                        .as_deref()
+                        .map_or_else(|| "勾选选项".to_owned(), |l| format!("勾选「{l}」")),
+                    ComputerAction::AxSetChecked { checked: false, .. } => ax_label
+                        .as_deref()
+                        .map_or_else(|| "取消勾选".to_owned(), |l| format!("取消勾选「{l}」")),
+                    ComputerAction::AxSetExpanded { expanded: true, .. } => ax_label
+                        .as_deref()
+                        .map_or_else(|| "展开控件".to_owned(), |l| format!("展开「{l}」")),
+                    ComputerAction::AxSetExpanded {
+                        expanded: false, ..
+                    } => ax_label
+                        .as_deref()
+                        .map_or_else(|| "收起控件".to_owned(), |l| format!("收起「{l}」")),
+                    _ => unreachable!(),
+                };
+                if let Some((x, y)) = ax_center {
+                    self.emit_visual(CuaVisualEvent::PointerClick {
+                        thread_id,
+                        x,
+                        y,
+                        double_click: false,
+                        action_title: Some(title),
+                    });
+                } else {
+                    self.emit_visual(CuaVisualEvent::KeyAction {
+                        thread_id,
+                        x: None,
+                        y: None,
+                        action_title: Some(title),
+                    });
+                }
+            }
+            ComputerAction::AxSetValue { value, .. } => {
+                let is_password =
+                    target_ctx.is_password_field || ax_node.as_ref().is_some_and(|n| n.is_password);
+                let title = if is_password {
+                    "输入文本".to_owned()
+                } else if let Some(label) = ax_label.as_deref() {
+                    format!("输入「{label}」")
+                } else if let Some(snippet) = concise_text_snippet(value) {
+                    format!("输入「{snippet}」")
+                } else {
+                    "输入文本".to_owned()
+                };
+                self.emit_visual(CuaVisualEvent::KeyAction {
+                    thread_id,
+                    x: ax_center.map(|p| p.0),
+                    y: ax_center.map(|p| p.1),
+                    action_title: Some(title),
+                });
+            }
+            ComputerAction::AxSelectText { .. } => {
+                let title = ax_label
+                    .as_deref()
+                    .map_or_else(|| "选中文本".to_owned(), |l| format!("选中「{l}」文本"));
+                self.emit_visual(CuaVisualEvent::KeyAction {
+                    thread_id,
+                    x: ax_center.map(|p| p.0),
+                    y: ax_center.map(|p| p.1),
+                    action_title: Some(title),
+                });
+            }
+            ComputerAction::Screenshot { .. }
+            | ComputerAction::DisplayScreenshot { .. }
+            | ComputerAction::ClickImage { .. }
+            | ComputerAction::Zoom { .. }
+            | ComputerAction::ListWindows
+            | ComputerAction::AxSnapshot { .. }
+            | ComputerAction::MoveWindow { .. }
+            | ComputerAction::ResizeWindow { .. }
+            | ComputerAction::CursorPosition
+            | ComputerAction::OpenApp { .. }
+            | ComputerAction::FocusApp { .. }
+            | ComputerAction::Wait { .. } => {}
+        }
+    }
+
     async fn validate_frame(
         &self,
         frame: &FrameReference,
@@ -1500,6 +1875,80 @@ impl BatchRuntime {
         }) {
             tracing::warn!(%err, "failed to append computer-use audit log entry");
         }
+    }
+}
+
+fn effective_thread_id(thread_id: &str) -> String {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn concise_text_snippet(raw: &str) -> Option<String> {
+    const MAX_SNIPPET_CHARS: usize = 12;
+    let mut cleaned = String::new();
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(MAX_SNIPPET_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{prefix}…"))
+    } else {
+        Some(prefix)
+    }
+}
+
+fn format_key_combo_badge(combo: &str) -> String {
+    let mut mods = String::new();
+    let mut keys: Vec<String> = Vec::new();
+    for part in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" | "win" => mods.push('⌘'),
+            "ctrl" | "control" => mods.push('⌃'),
+            "alt" | "option" | "opt" => mods.push('⌥'),
+            "shift" => mods.push('⇧'),
+            _ => {
+                let mut chars = part.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && ch.is_ascii_alphabetic()
+                {
+                    keys.push(ch.to_ascii_uppercase().to_string());
+                } else {
+                    keys.push(part.to_owned());
+                }
+            }
+        }
+    }
+    if mods.is_empty() {
+        keys.join("+")
+    } else if keys.is_empty() {
+        mods
+    } else {
+        format!("{mods}{}", keys.join("+"))
     }
 }
 
@@ -2226,5 +2675,436 @@ mod tests {
         assert_eq!(report.steps[0].receipt.retry_hint(), "never");
         assert!(report.steps[1].receipt.action_sent());
         assert_eq!(report.steps[1].receipt.retry_hint(), "reobserve");
+    }
+
+    struct VisualMockBackend {
+        inner: MockBackend,
+        ax_nodes: Vec<AxNode>,
+    }
+
+    impl PlatformBackend for VisualMockBackend {
+        fn execution_tier(&self) -> ExecutionTier {
+            self.inner.execution_tier()
+        }
+        fn check_permissions(&self) -> BoxFuture<'_, Result<PermissionStatus, BackendError>> {
+            self.inner.check_permissions()
+        }
+        fn list_displays(&self) -> BoxFuture<'_, Result<Vec<DisplayInfo>, BackendError>> {
+            self.inner.list_displays()
+        }
+        fn list_windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, BackendError>> {
+            self.inner.list_windows()
+        }
+        fn inspect_target<'a>(
+            &'a self,
+            action: &'a ComputerAction,
+            window_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
+            self.inner.inspect_target(action, window_id)
+        }
+        fn capture_rgba(
+            &self,
+            window_id: Option<&str>,
+        ) -> BoxFuture<'_, Result<crate::backend::RawCaptureFrame, BackendError>> {
+            self.inner.capture_rgba(window_id)
+        }
+        fn ax_snapshot(
+            &self,
+            _window_id: Option<&str>,
+            _max_depth: u8,
+        ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>> {
+            let nodes = self.ax_nodes.clone();
+            Box::pin(async move { Ok(nodes) })
+        }
+        fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
+            self.inner.cursor_position()
+        }
+        fn execute_action<'a>(
+            &'a self,
+            action: &'a ComputerAction,
+            target: &'a TargetContext,
+            magic: u64,
+        ) -> BoxFuture<'a, Result<crate::ActionExecution, BackendError>> {
+            self.inner.execute_action(action, target, magic)
+        }
+    }
+
+    #[tokio::test]
+    async fn visual_bus_emits_target_bound_and_exact_pointer_and_key_events() {
+        use crate::types::ScrollDirection;
+        use crate::visual_events::{CuaVisualEvent, CuaVisualEventBus};
+
+        let backend = Arc::new(MockBackend {
+            target_app: AppIdentity::MacOs {
+                bundle_id: "com.apple.Notes".to_owned(),
+                team_id: None,
+                code_signed: true,
+            },
+            target_pid: AtomicUsize::new(4242),
+            executed: AtomicUsize::new(0),
+        });
+        let bus = CuaVisualEventBus::new();
+        let runtime = BatchRuntime::new(
+            backend,
+            PolicyEngine::new(
+                ComputerUseRequirements::default(),
+                ComputerUseConfig::default(),
+            ),
+            DesktopLeaseManager::new(),
+            KillSwitch::new("Ctrl+Shift+Esc"),
+            Arc::new(FixedApproval(
+                ApprovalOutcome::AllowForSession,
+                AtomicUsize::new(0),
+            )),
+            None,
+        )
+        .with_visual_bus(Some(Arc::clone(&bus)));
+
+        let report = runtime
+            .execute_batch(BatchRequest {
+                title: "visual batch".to_owned(),
+                thread_id: "th_visual_1".to_owned(),
+                run_id: "run_1".to_owned(),
+                desktop_target: "direct-host".to_owned(),
+                window_id: Some("w1".to_owned()),
+                actions: vec![
+                    ComputerAction::MouseMove {
+                        coordinate: [120, 240],
+                    },
+                    ComputerAction::Click {
+                        button: MouseButton::Left,
+                        coordinate: Some([120, 240]),
+                        clicks: 2,
+                        modifiers: Vec::new(),
+                    },
+                    ComputerAction::Drag {
+                        start: [10, 20],
+                        end: [300, 400],
+                        modifiers: Vec::new(),
+                    },
+                    ComputerAction::Scroll {
+                        direction: ScrollDirection::Down,
+                        amount: 3,
+                        coordinate: Some([200, 250]),
+                        modifiers: Vec::new(),
+                    },
+                    ComputerAction::Type {
+                        text: "hello".to_owned(),
+                    },
+                    ComputerAction::Key {
+                        combo: "cmd+v".to_owned(),
+                        repeat: 1,
+                    },
+                ],
+                max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
+            })
+            .await;
+
+        assert_eq!(report.failed_actions, 0);
+        let events = bus.drain();
+        assert_eq!(
+            events.len(),
+            7,
+            "expected 1 TargetBound + 6 action events, got {events:?}"
+        );
+        assert_eq!(
+            events[0],
+            CuaVisualEvent::TargetBound {
+                thread_id: "th_visual_1".to_owned(),
+                pid: Some(4242),
+                window_id: Some("w1".to_owned()),
+                app_name: "Notes".to_owned(),
+            }
+        );
+        assert_eq!(
+            events[1],
+            CuaVisualEvent::PointerMove {
+                thread_id: "th_visual_1".to_owned(),
+                x: 120.0,
+                y: 240.0,
+                action_title: Some("移动光标".to_owned()),
+            }
+        );
+        assert_eq!(
+            events[2],
+            CuaVisualEvent::PointerClick {
+                thread_id: "th_visual_1".to_owned(),
+                x: 120.0,
+                y: 240.0,
+                double_click: true,
+                action_title: Some("双击坐标".to_owned()),
+            }
+        );
+        assert_eq!(
+            events[3],
+            CuaVisualEvent::PointerDrag {
+                thread_id: "th_visual_1".to_owned(),
+                from: (10.0, 20.0),
+                to: (300.0, 400.0),
+                action_title: Some("拖拽".to_owned()),
+            }
+        );
+        assert_eq!(
+            events[4],
+            CuaVisualEvent::PointerScroll {
+                thread_id: "th_visual_1".to_owned(),
+                x: 200.0,
+                y: 250.0,
+                action_title: Some("向下滚动".to_owned()),
+            }
+        );
+        assert!(matches!(
+            &events[5],
+            CuaVisualEvent::KeyAction {
+                thread_id,
+                action_title: Some(title),
+                ..
+            } if thread_id == "th_visual_1" && title.contains("输入")
+        ));
+        assert_eq!(
+            events[6],
+            CuaVisualEvent::KeyAction {
+                thread_id: "th_visual_1".to_owned(),
+                x: None,
+                y: None,
+                action_title: Some("按键 ⌘V".to_owned()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn visual_bus_emits_ax_bounds_center_and_redacts_password_fields() {
+        use crate::visual_events::{CuaVisualEvent, CuaVisualEventBus};
+
+        let backend = Arc::new(VisualMockBackend {
+            inner: MockBackend {
+                target_app: AppIdentity::MacOs {
+                    bundle_id: "com.apple.Notes".to_owned(),
+                    team_id: None,
+                    code_signed: true,
+                },
+                target_pid: AtomicUsize::new(5150),
+                executed: AtomicUsize::new(0),
+            },
+            ax_nodes: vec![
+                AxNode {
+                    id: "ax:save".to_owned(),
+                    role: "AXButton".to_owned(),
+                    name: Some("保存".to_owned()),
+                    value: None,
+                    bounds: Some(RectI32::new(100, 200, 80, 40)),
+                    enabled: true,
+                    focused: false,
+                    checked: None,
+                    expanded: None,
+                    is_password: false,
+                    supports_press: true,
+                    supports_set_value: false,
+                    actions: vec!["AXPress".to_owned()],
+                },
+                AxNode {
+                    id: "ax:pwd".to_owned(),
+                    role: "AXTextField".to_owned(),
+                    name: Some("密码".to_owned()),
+                    value: None,
+                    bounds: Some(RectI32::new(100, 300, 200, 30)),
+                    enabled: true,
+                    focused: true,
+                    checked: None,
+                    expanded: None,
+                    is_password: true,
+                    supports_press: false,
+                    supports_set_value: true,
+                    actions: Vec::new(),
+                },
+            ],
+        });
+        let bus = CuaVisualEventBus::new();
+        let runtime = BatchRuntime::new(
+            backend,
+            PolicyEngine::new(
+                ComputerUseRequirements::default(),
+                ComputerUseConfig::default(),
+            ),
+            DesktopLeaseManager::new(),
+            KillSwitch::new("Ctrl+Shift+Esc"),
+            Arc::new(FixedApproval(
+                ApprovalOutcome::AllowForSession,
+                AtomicUsize::new(0),
+            )),
+            None,
+        )
+        .with_visual_bus(Some(Arc::clone(&bus)));
+
+        let report = runtime
+            .execute_batch(BatchRequest {
+                title: "ax visual".to_owned(),
+                thread_id: "th_ax".to_owned(),
+                run_id: "run_ax".to_owned(),
+                desktop_target: "direct-host".to_owned(),
+                window_id: Some("w1".to_owned()),
+                actions: vec![
+                    ComputerAction::AxPress {
+                        element_id: "ax:save".to_owned(),
+                    },
+                    ComputerAction::AxSetValue {
+                        element_id: "ax:pwd".to_owned(),
+                        value: "super-secret-pass".to_owned(),
+                    },
+                ],
+                max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
+            })
+            .await;
+
+        assert_eq!(report.failed_actions, 0);
+        let events = bus.drain();
+        assert_eq!(
+            events.len(),
+            3,
+            "expected TargetBound + 2 AX events: {events:?}"
+        );
+        assert_eq!(
+            events[1],
+            CuaVisualEvent::PointerClick {
+                thread_id: "th_ax".to_owned(),
+                x: 140.0,
+                y: 220.0,
+                double_click: false,
+                action_title: Some("点击「保存」".to_owned()),
+            }
+        );
+        match &events[2] {
+            CuaVisualEvent::KeyAction {
+                thread_id,
+                x,
+                y,
+                action_title: Some(title),
+            } => {
+                assert_eq!(thread_id, "th_ax");
+                assert_eq!(*x, Some(200.0));
+                assert_eq!(*y, Some(315.0));
+                assert!(!title.contains("super-secret-pass"));
+                assert_eq!(title, "输入文本");
+            }
+            other => panic!("expected redacted KeyAction at AX center, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn visual_bus_falls_back_to_default_thread_id_and_skips_blocked_actions() {
+        use crate::visual_events::{CuaVisualEvent, CuaVisualEventBus};
+
+        // 1. Blank thread_id falls back to "default".
+        let ok_backend = Arc::new(MockBackend {
+            target_app: AppIdentity::MacOs {
+                bundle_id: "com.apple.Notes".to_owned(),
+                team_id: None,
+                code_signed: true,
+            },
+            target_pid: AtomicUsize::new(101),
+            executed: AtomicUsize::new(0),
+        });
+        let bus = CuaVisualEventBus::new();
+        let runtime = BatchRuntime::new(
+            ok_backend,
+            PolicyEngine::new(
+                ComputerUseRequirements::default(),
+                ComputerUseConfig::default(),
+            ),
+            DesktopLeaseManager::new(),
+            KillSwitch::new("Ctrl+Shift+Esc"),
+            Arc::new(FixedApproval(
+                ApprovalOutcome::AllowOnce,
+                AtomicUsize::new(0),
+            )),
+            None,
+        )
+        .with_visual_bus(Some(Arc::clone(&bus)));
+
+        let report = runtime
+            .execute_batch(BatchRequest {
+                title: "blank thread".to_owned(),
+                thread_id: "   ".to_owned(),
+                run_id: "run_1".to_owned(),
+                desktop_target: "direct-host".to_owned(),
+                window_id: Some("w1".to_owned()),
+                actions: vec![ComputerAction::Click {
+                    button: MouseButton::Left,
+                    coordinate: Some([50, 60]),
+                    clicks: 1,
+                    modifiers: Vec::new(),
+                }],
+                max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
+            })
+            .await;
+        assert_eq!(report.failed_actions, 0);
+        let events = bus.drain();
+        assert!(events.iter().all(|e| e.thread_id() == "default"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CuaVisualEvent::PointerClick {
+                thread_id,
+                x,
+                y,
+                double_click: false,
+                ..
+            } if thread_id == "default" && *x == 50.0 && *y == 60.0
+        )));
+
+        // 2. Hard-blocked terminal emits zero visual events.
+        let blocked_backend = Arc::new(MockBackend {
+            target_app: AppIdentity::MacOs {
+                bundle_id: "com.apple.Terminal".to_owned(),
+                team_id: None,
+                code_signed: true,
+            },
+            target_pid: AtomicUsize::new(202),
+            executed: AtomicUsize::new(0),
+        });
+        let blocked_runtime = BatchRuntime::new(
+            blocked_backend,
+            PolicyEngine::new(
+                ComputerUseRequirements::default(),
+                ComputerUseConfig::default(),
+            ),
+            DesktopLeaseManager::new(),
+            KillSwitch::new("Ctrl+Shift+Esc"),
+            Arc::new(FixedApproval(
+                ApprovalOutcome::AllowForSession,
+                AtomicUsize::new(0),
+            )),
+            None,
+        )
+        .with_visual_bus(Some(Arc::clone(&bus)));
+
+        let blocked_report = blocked_runtime
+            .execute_batch(BatchRequest {
+                title: "blocked click".to_owned(),
+                thread_id: "th_blocked".to_owned(),
+                run_id: "run_2".to_owned(),
+                desktop_target: "direct-host".to_owned(),
+                window_id: Some("w1".to_owned()),
+                actions: vec![ComputerAction::Click {
+                    button: MouseButton::Left,
+                    coordinate: Some([10, 20]),
+                    clicks: 1,
+                    modifiers: Vec::new(),
+                }],
+                max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
+            })
+            .await;
+        assert_eq!(blocked_report.failed_actions, 1);
+        assert!(
+            bus.drain().is_empty(),
+            "blocked actions must never emit visual cursor events"
+        );
     }
 }

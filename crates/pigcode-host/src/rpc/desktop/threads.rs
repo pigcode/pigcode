@@ -399,6 +399,10 @@ pub(crate) async fn thread_update(inner: &DesktopRpcInner, params: Option<Value>
         .map_err(map_storage_error)?
         .into_summary(inner.host_id());
 
+    if parsed.archived == Some(true) {
+        inner.deps.scheduler.emit_cua_session_closed(&updated.id.0);
+    }
+
     inner.emit_host_event(HostEvent::ThreadChanged {
         thread: updated.clone(),
     });

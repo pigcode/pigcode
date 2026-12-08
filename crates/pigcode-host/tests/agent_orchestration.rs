@@ -3362,7 +3362,7 @@ async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enab
     // P0-6: Raw prompt substrings MUST NOT bypass Host MCP disable settings.
     let mut req = StartRunRequest::new(
         thread.id.clone(),
-        "请使用 $pigcode-browser-use 和 $pigcode-computer-use 打开 https://example.com",
+        "请使用 $browser-use 和 $computer-use 以及 $pigcode-browser-use 和 $pigcode-computer-use 打开 https://example.com",
     );
     req.enable_checkpoints = Some(false);
     let started = scheduler.start_run(req).await.unwrap();

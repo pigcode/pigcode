@@ -2188,3 +2188,801 @@ async fn audit_round3_live_policy_reload_privacy_redaction_and_plan_mode() {
     drop(bu_guard_2);
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn desktop_runtime_enables_computer_use_by_default_respects_override_and_exposes_clean_names()
+{
+    use pigcode_host::computer_use::{
+        BUILTIN_BROWSER_USE_SERVER_NAME, BUILTIN_COMPUTER_USE_SERVER_NAME,
+    };
+
+    assert_eq!(BUILTIN_COMPUTER_USE_SERVER_NAME, "computer-use");
+    assert_eq!(BUILTIN_BROWSER_USE_SERVER_NAME, "browser-use");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let profile_dir = dir.path().join("desktop-profile");
+
+    // 1. Local desktop runtime enables `builtin:computer-use` by default with clean server names.
+    {
+        let mut config = HostConfig::local_default();
+        config.profile_dir = profile_dir.clone();
+        config.db_path = None;
+        config.runtime = "desktop".to_owned();
+        let mut opts = HostStartOptions::new(config);
+        opts.lan_config_override = Some(None);
+        opts.mcp_scan_roots_override = Some(McpScanRoots::default());
+        opts.skill_scan_roots_override = Some(SkillScanRoots::default());
+        opts.computer_use_backend_override = Some(Arc::new(TestCuBackend {
+            app: AppIdentity::MacOs {
+                bundle_id: "com.apple.Notes".to_owned(),
+                team_id: Some("APPLE".to_owned()),
+                code_signed: true,
+            },
+        }));
+
+        let mut runtime = HostRuntime::start_with_options(opts)
+            .await
+            .expect("start desktop host");
+        let mcp = runtime.mcp_manager().expect("mcp").clone();
+        let list = mcp.list(None, None, false).expect("mcp list");
+        let cu = list
+            .servers
+            .iter()
+            .find(|s| s.id == BUILTIN_COMPUTER_USE_MCP_ID)
+            .expect("cu entry");
+        let bu = list
+            .servers
+            .iter()
+            .find(|s| s.id == BUILTIN_BROWSER_USE_MCP_ID)
+            .expect("bu entry");
+
+        assert_eq!(cu.name, "computer-use");
+        assert_eq!(bu.name, "browser-use");
+        assert!(
+            cu.enabled,
+            "local desktop runtime must enable builtin:computer-use by default"
+        );
+        assert!(bu.enabled);
+
+        let (compiled, _) = mcp.compile_for_session(None, None, None).expect("compile");
+        let names: Vec<&str> = compiled.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"computer-use"));
+        assert!(names.contains(&"browser-use"));
+
+        // MCP initialize reports the clean serverInfo.name.
+        let cu_sub = runtime.computer_use().expect("cu subsystem");
+        let cu_init = post_mcp_jsonrpc(
+            &cu_sub.computer_use_endpoint().url,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .await;
+        assert_eq!(cu_init["result"]["serverInfo"]["name"], "computer-use");
+        let bu_init = post_mcp_jsonrpc(
+            &cu_sub.browser_use_endpoint().url,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }),
+        )
+        .await;
+        assert_eq!(bu_init["result"]["serverInfo"]["name"], "browser-use");
+
+        // Explicitly disable builtin:computer-use to verify persisted override survives restart.
+        let toggled = mcp
+            .toggle(
+                McpToggleParams {
+                    id: BUILTIN_COMPUTER_USE_MCP_ID.to_owned(),
+                    enabled: false,
+                    project_id: None,
+                },
+                None,
+            )
+            .expect("toggle cu off");
+        assert!(!toggled.enabled);
+
+        runtime.shutdown().await;
+    }
+
+    // 2. Restarting desktop runtime on the same profile strictly respects saved `enabled: false`.
+    {
+        let mut config = HostConfig::local_default();
+        config.profile_dir = profile_dir.clone();
+        config.db_path = None;
+        config.runtime = "desktop".to_owned();
+        let mut opts = HostStartOptions::new(config);
+        opts.lan_config_override = Some(None);
+        opts.mcp_scan_roots_override = Some(McpScanRoots::default());
+        opts.skill_scan_roots_override = Some(SkillScanRoots::default());
+        opts.computer_use_backend_override = Some(Arc::new(TestCuBackend {
+            app: AppIdentity::MacOs {
+                bundle_id: "com.apple.Notes".to_owned(),
+                team_id: Some("APPLE".to_owned()),
+                code_signed: true,
+            },
+        }));
+
+        let mut runtime = HostRuntime::start_with_options(opts)
+            .await
+            .expect("restart desktop host");
+        let list = runtime
+            .mcp_manager()
+            .expect("mcp")
+            .list(None, None, false)
+            .expect("list");
+        let cu = list
+            .servers
+            .iter()
+            .find(|s| s.id == BUILTIN_COMPUTER_USE_MCP_ID)
+            .expect("cu entry");
+        assert!(
+            !cu.enabled,
+            "explicit user enabled=false override must remain respected across restart"
+        );
+        runtime.shutdown().await;
+    }
+
+    // 3. Headless daemon runtime keeps `builtin:computer-use` disabled by default.
+    {
+        let headless_dir = dir.path().join("headless-profile");
+        let mut config = HostConfig::local_default();
+        config.profile_dir = headless_dir;
+        config.db_path = None;
+        config.runtime = "headless".to_owned();
+        let mut opts = HostStartOptions::new(config);
+        opts.lan_config_override = Some(None);
+        opts.mcp_scan_roots_override = Some(McpScanRoots::default());
+        opts.skill_scan_roots_override = Some(SkillScanRoots::default());
+        opts.computer_use_backend_override = Some(Arc::new(TestCuBackend {
+            app: AppIdentity::MacOs {
+                bundle_id: "com.apple.Notes".to_owned(),
+                team_id: Some("APPLE".to_owned()),
+                code_signed: true,
+            },
+        }));
+
+        let mut runtime = HostRuntime::start_with_options(opts)
+            .await
+            .expect("start headless host");
+        let list = runtime
+            .mcp_manager()
+            .expect("mcp")
+            .list(None, None, false)
+            .expect("list");
+        let cu = list
+            .servers
+            .iter()
+            .find(|s| s.id == BUILTIN_COMPUTER_USE_MCP_ID)
+            .expect("cu entry");
+        assert!(
+            !cu.enabled,
+            "headless/remote daemon runtime must keep builtin:computer-use disabled by default"
+        );
+        runtime.shutdown().await;
+    }
+}
+
+struct VisualDirectTestBackend {
+    app: AppIdentity,
+}
+
+impl PlatformBackend for VisualDirectTestBackend {
+    fn execution_tier(&self) -> ExecutionTier {
+        ExecutionTier::DirectHost
+    }
+    fn check_permissions(&self) -> BoxFuture<'_, Result<PermissionStatus, BackendError>> {
+        Box::pin(async {
+            Ok(PermissionStatus {
+                os: "macos".to_owned(),
+                screen_capture: PermissionState::Granted,
+                accessibility: PermissionState::Granted,
+                input_injection: PermissionState::Granted,
+                input_monitoring: PermissionState::Granted,
+                recommended_tier: ExecutionTier::DirectHost,
+                guidance: Vec::new(),
+            })
+        })
+    }
+    fn list_displays(&self) -> BoxFuture<'_, Result<Vec<DisplayInfo>, BackendError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn list_windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, BackendError>> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            Ok(vec![WindowInfo {
+                window_id: "win_calc".to_owned(),
+                pid: 8888,
+                title: "Calculator".to_owned(),
+                app_name: "Calculator".to_owned(),
+                identity: app,
+                bounds: RectI32::new(100, 100, 320, 480),
+                is_focused: true,
+                is_minimized: false,
+                is_sensitive_excluded: false,
+                subrole: Some("AXStandardWindow".to_owned()),
+                text_preview: None,
+                is_main: true,
+                onscreen: true,
+            }])
+        })
+    }
+    fn inspect_target<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        _window_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            if matches!(action, ComputerAction::OpenApp { .. }) {
+                return Ok(TargetContext {
+                    app_identity: Some(app),
+                    ..Default::default()
+                });
+            }
+            Ok(TargetContext {
+                window: Some(WindowInfo {
+                    window_id: "win_calc".to_owned(),
+                    pid: 8888,
+                    title: "Calculator".to_owned(),
+                    app_name: "Calculator".to_owned(),
+                    identity: app,
+                    bounds: RectI32::new(100, 100, 320, 480),
+                    is_focused: true,
+                    is_minimized: false,
+                    is_sensitive_excluded: false,
+                    subrole: Some("AXStandardWindow".to_owned()),
+                    text_preview: None,
+                    is_main: true,
+                    onscreen: true,
+                }),
+                window_scoped: true,
+                ..Default::default()
+            })
+        })
+    }
+    fn capture_rgba(
+        &self,
+        _window_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+        Box::pin(async {
+            Ok(RawCaptureFrame {
+                width: 32,
+                height: 32,
+                rgba: vec![90u8; 32 * 32 * 4],
+                display: DisplayInfo {
+                    id: "d0".to_owned(),
+                    name: "Main".to_owned(),
+                    origin_x: 0,
+                    origin_y: 0,
+                    logical_width: 32,
+                    logical_height: 32,
+                    physical_width: 32,
+                    physical_height: 32,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                },
+                sensitive_rects: Vec::new(),
+                freshness: pigcode_computer_use::CaptureFreshness::Verified,
+                scope: pigcode_computer_use::CaptureScope::Window,
+            })
+        })
+    }
+    fn ax_snapshot(
+        &self,
+        _window_id: Option<&str>,
+        _max_depth: u8,
+    ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>> {
+        Box::pin(async {
+            Ok(vec![AxNode {
+                id: "ax:digit_7".to_owned(),
+                role: "AXButton".to_owned(),
+                name: Some("7".to_owned()),
+                value: None,
+                bounds: Some(RectI32::new(120, 220, 60, 40)),
+                enabled: true,
+                focused: false,
+                is_password: false,
+                supports_press: true,
+                supports_set_value: false,
+                checked: None,
+                expanded: None,
+                actions: vec!["AXPress".to_owned()],
+            }])
+        })
+    }
+    fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
+        Box::pin(async { Ok([150, 240]) })
+    }
+    fn execute_action<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        _target: &'a TargetContext,
+        _magic: u64,
+    ) -> BoxFuture<'a, Result<pigcode_computer_use::ActionExecution, BackendError>> {
+        let name = action.kind_name().to_owned();
+        Box::pin(async move {
+            Ok(pigcode_computer_use::ActionExecution::submitted(format!(
+                "ok:{name}"
+            )))
+        })
+    }
+}
+
+#[tokio::test]
+async fn direct_computer_use_tools_emit_visual_events_without_double_emission() {
+    use pigcode_computer_use::{CuaVisualEvent, CuaVisualEventBus};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = HostConfig::local_default();
+    config.profile_dir = dir.path().to_path_buf();
+    config.db_path = None;
+    config.runtime = "desktop".to_owned();
+
+    let visual_bus = CuaVisualEventBus::new();
+    let mut opts = HostStartOptions::new(config);
+    opts.lan_config_override = Some(None);
+    opts.mcp_scan_roots_override = Some(McpScanRoots::default());
+    opts.skill_scan_roots_override = Some(SkillScanRoots::default());
+    opts.computer_use_visual_bus_override = Some(Arc::clone(&visual_bus));
+    opts.computer_use_backend_override = Some(Arc::new(VisualDirectTestBackend {
+        app: AppIdentity::MacOs {
+            bundle_id: "com.apple.calculator".to_owned(),
+            team_id: Some("APPLE".to_owned()),
+            code_signed: true,
+        },
+    }));
+
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start desktop host");
+    let storage = runtime.storage().expect("storage").clone();
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "VisualProj".to_owned(),
+            root_path: dir.path().to_string_lossy().into_owned(),
+            created_at: None,
+        })
+        .await
+        .expect("project");
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Direct Visual".to_owned(),
+            default_agent_id: "claude".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("thread");
+    let session = storage
+        .create_agent_session(NewAgentSession {
+            id: None,
+            thread_id: thread.id.clone(),
+            agent_id: "claude".to_owned(),
+            instance_id: None,
+            native_session_id: None,
+            cwd: dir.path().to_string_lossy().into_owned(),
+            status: AgentSessionStatus::Active,
+            created_at: None,
+        })
+        .await
+        .expect("agent session");
+    let run = storage
+        .create_run(NewRun {
+            id: None,
+            thread_id: thread.id.clone(),
+            agent_session_id: session.id,
+            status: RunStatus::Running,
+            started_at: None,
+        })
+        .await
+        .expect("run");
+
+    let bridge = runtime.mcp_bridge_handle().expect("bridge");
+    let (_cancel_ctrl, cancel_sig) = pigcode_host::agents::CancelSignal::channel();
+    let guard = bridge
+        .activate_thread_subroute(
+            pigcode_host::agents::ToolCallContext {
+                host_id: runtime.host_id(),
+                thread_id: thread.id.clone(),
+                run_id: run.id.clone(),
+                bot_id: None,
+                initiator_kind: "agent".into(),
+                root_run_id: None,
+                handoff_depth: 0,
+                permission_mode: Some(PermissionMode::FullAccess),
+                plan_mode: false,
+                workspace_path: Some(dir.path().to_path_buf()),
+                cancel: cancel_sig,
+                activity_heartbeat: None,
+            },
+            "computer-use",
+        )
+        .expect("activate cu subroute");
+    let cu_url = guard.endpoint().url.clone();
+
+    // 1. computer_open_app discovers the concrete window and emits TargetBound with pid + window_id.
+    let open_resp = post_mcp_jsonrpc(
+        &cu_url,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "computer_open_app", "arguments": { "app": "Calculator" } }
+        }),
+    )
+    .await;
+    assert_eq!(open_resp["result"]["isError"], json!(false), "{open_resp}");
+    let open_events = visual_bus.drain();
+    assert!(
+        open_events.iter().any(|e| matches!(
+            e,
+            CuaVisualEvent::TargetBound {
+                thread_id,
+                pid: Some(8888),
+                window_id: Some(wid),
+                app_name,
+            } if thread_id == &thread.id.0 && wid == "win_calc" && app_name == "Calculator"
+        )),
+        "expected concrete TargetBound from computer_open_app, got {open_events:?}"
+    );
+
+    // 2. computer_appshot binds the target window cleanly (no duplicate TargetBound).
+    let appshot_resp = post_mcp_jsonrpc(
+        &cu_url,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "computer_appshot", "arguments": { "windowId": "win_calc" } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        appshot_resp["result"]["isError"],
+        json!(false),
+        "{appshot_resp}"
+    );
+    let appshot_events = visual_bus.drain();
+    assert_eq!(
+        appshot_events.len(),
+        1,
+        "computer_appshot must emit one TargetBound (no duplicate across screenshot+ax): {appshot_events:?}"
+    );
+    assert!(matches!(
+        &appshot_events[0],
+        CuaVisualEvent::TargetBound {
+            thread_id,
+            pid: Some(8888),
+            window_id: Some(wid),
+            app_name,
+        } if thread_id == &thread.id.0 && wid == "win_calc" && app_name == "Calculator"
+    ));
+
+    // 3. computer_click emits exactly one PointerClick with exact coordinates (no double emission).
+    let click_resp = post_mcp_jsonrpc(
+        &cu_url,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "computer_click",
+                "arguments": { "windowId": "win_calc", "coordinate": [123, 234], "clicks": 2 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        click_resp["result"]["isError"],
+        json!(false),
+        "{click_resp}"
+    );
+    let click_events = visual_bus.drain();
+    let clicks: Vec<_> = click_events
+        .iter()
+        .filter(|e| matches!(e, CuaVisualEvent::PointerClick { .. }))
+        .collect();
+    assert_eq!(
+        clicks.len(),
+        1,
+        "must not double-emit PointerClick: {click_events:?}"
+    );
+    assert_eq!(
+        *clicks[0],
+        CuaVisualEvent::PointerClick {
+            thread_id: thread.id.0.clone(),
+            x: 123.0,
+            y: 234.0,
+            double_click: true,
+            action_title: Some("双击坐标".to_owned()),
+        }
+    );
+
+    // 4. computer_ax_press resolves AX element bounds center (120+30=150, 220+20=240) and label 「7」.
+    let ax_press_resp = post_mcp_jsonrpc(
+        &cu_url,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "computer_ax_press",
+                "arguments": { "windowId": "win_calc", "elementId": "ax:digit_7" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        ax_press_resp["result"]["isError"],
+        json!(false),
+        "{ax_press_resp}"
+    );
+    let ax_events = visual_bus.drain();
+    assert!(
+        ax_events.iter().any(|e| matches!(
+            e,
+            CuaVisualEvent::PointerClick {
+                thread_id,
+                x,
+                y,
+                double_click: false,
+                action_title: Some(title),
+            } if thread_id == &thread.id.0 && *x == 150.0 && *y == 240.0 && title == "点击「7」"
+        )),
+        "expected PointerClick at AX bounds center (150, 240) with 「7」, got {ax_events:?}"
+    );
+
+    // 5. computer_key emits KeyAction with formatted combo badge.
+    let key_resp = post_mcp_jsonrpc(
+        &cu_url,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "computer_key",
+                "arguments": { "windowId": "win_calc", "combo": "cmd+c" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(key_resp["result"]["isError"], json!(false), "{key_resp}");
+    let key_events = visual_bus.drain();
+    let keys: Vec<_> = key_events
+        .iter()
+        .filter(|e| matches!(e, CuaVisualEvent::KeyAction { .. }))
+        .collect();
+    assert_eq!(
+        keys.len(),
+        1,
+        "must not double-emit KeyAction: {key_events:?}"
+    );
+    assert_eq!(
+        *keys[0],
+        CuaVisualEvent::KeyAction {
+            thread_id: thread.id.0.clone(),
+            x: None,
+            y: None,
+            action_title: Some("按键 ⌘C".to_owned()),
+        }
+    );
+
+    drop(guard);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_runtime_emits_turn_ended_on_terminal_run_events_and_session_closed_on_archive() {
+    use pigcode_computer_use::{CuaVisualEvent, CuaVisualEventBus};
+    use pigcode_host::agents::{
+        AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentFeatures,
+        AgentLaunchConfig, AgentSlashCommand, CreateSessionRequest, RunEventSink, SendTurnRequest,
+        StartRunRequest, TurnOutcome,
+    };
+    use pigcode_protocol::rpc::RpcRequest;
+    use pigcode_protocol::{AgentModelOption, RunId};
+
+    struct ScriptedOutcomeAdapter {
+        started_tx: tokio::sync::mpsc::UnboundedSender<RunId>,
+    }
+
+    impl AgentAdapter for ScriptedOutcomeAdapter {
+        fn id(&self) -> &str {
+            "scripted-visual"
+        }
+        fn display_name(&self) -> &str {
+            "Scripted Visual"
+        }
+        fn features(&self) -> AgentFeatures {
+            AgentFeatures::default()
+        }
+        fn detect<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<AgentDetection, AgentError>> {
+            Box::pin(async { Ok(AgentDetection::default()) })
+        }
+        fn list_models<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_commands<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn create_session<'a>(
+            &'a self,
+            request: CreateSessionRequest,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+            Box::pin(async move {
+                Ok(AdapterSessionHandle {
+                    session_id: request.host_session_id,
+                    native_session_id: None,
+                    live_only: false,
+                })
+            })
+        }
+        fn send<'a>(
+            &'a self,
+            request: SendTurnRequest,
+            _sink: Arc<dyn RunEventSink>,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+            let started_tx = self.started_tx.clone();
+            Box::pin(async move {
+                drop(started_tx.send(request.run_id.clone()));
+                if request.prompt.contains("WAIT_CANCEL") {
+                    request.cancel.cancelled().await;
+                    Err(AgentError::Interrupted {
+                        reason: "cancelled by test".to_owned(),
+                    })
+                } else if request.prompt.contains("FAIL") {
+                    Err(AgentError::Process {
+                        message: "synthetic failure".to_owned(),
+                    })
+                } else {
+                    Ok(TurnOutcome::default())
+                }
+            })
+        }
+        fn interrupt<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _run_id: &'a RunId,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn dispose<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = HostConfig::local_default();
+    config.profile_dir = dir.path().to_path_buf();
+    config.db_path = None;
+    config.runtime = "desktop".to_owned();
+
+    let visual_bus = CuaVisualEventBus::new();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut opts = HostStartOptions::new(config);
+    opts.lan_config_override = Some(None);
+    opts.mcp_scan_roots_override = Some(McpScanRoots::default());
+    opts.skill_scan_roots_override = Some(SkillScanRoots::default());
+    opts.computer_use_visual_bus_override = Some(Arc::clone(&visual_bus));
+    opts.computer_use_backend_override = Some(Arc::new(pigcode_computer_use::StubPlatformBackend));
+    opts.extra_adapters
+        .push(Arc::new(ScriptedOutcomeAdapter { started_tx }));
+
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start host");
+    let storage = runtime.storage().expect("storage").clone();
+    let scheduler = runtime.scheduler().expect("scheduler").clone();
+
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "LifecycleProj".to_owned(),
+            root_path: dir.path().to_string_lossy().into_owned(),
+            created_at: None,
+        })
+        .await
+        .expect("project");
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "TurnEnded Test".to_owned(),
+            default_agent_id: "scripted-visual".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("thread");
+
+    // 1. RunCompleted -> TurnEnded.
+    let mut req_ok = StartRunRequest::new(thread.id.clone(), "OK");
+    req_ok.enable_checkpoints = Some(false);
+    let r_ok = scheduler.start_run(req_ok).await.expect("start ok");
+    let rep_ok = scheduler.wait_for_run(&r_ok.run_id).await.expect("wait ok");
+    assert_eq!(rep_ok.status, RunStatus::Completed);
+    let _ = started_rx.recv().await;
+    assert_eq!(
+        visual_bus.drain(),
+        vec![CuaVisualEvent::TurnEnded {
+            thread_id: thread.id.0.clone(),
+        }]
+    );
+
+    // 2. RunFailed -> TurnEnded.
+    let mut req_fail = StartRunRequest::new(thread.id.clone(), "FAIL");
+    req_fail.enable_checkpoints = Some(false);
+    let r_fail = scheduler.start_run(req_fail).await.expect("start fail");
+    let rep_fail = scheduler
+        .wait_for_run(&r_fail.run_id)
+        .await
+        .expect("wait fail");
+    assert_eq!(rep_fail.status, RunStatus::Failed);
+    let _ = started_rx.recv().await;
+    assert_eq!(
+        visual_bus.drain(),
+        vec![CuaVisualEvent::TurnEnded {
+            thread_id: thread.id.0.clone(),
+        }]
+    );
+
+    // 3. RunInterrupted -> TurnEnded.
+    let mut req_int = StartRunRequest::new(thread.id.clone(), "WAIT_CANCEL");
+    req_int.enable_checkpoints = Some(false);
+    let r_int = scheduler.start_run(req_int).await.expect("start cancel");
+    let started_id = timeout(Duration::from_secs(5), started_rx.recv())
+        .await
+        .expect("started timeout")
+        .expect("started id");
+    assert_eq!(started_id, r_int.run_id);
+    scheduler
+        .interrupt_run(&thread.id, Some(&r_int.run_id))
+        .await
+        .expect("interrupt run");
+    let rep_int = scheduler
+        .wait_for_run(&r_int.run_id)
+        .await
+        .expect("wait cancel");
+    assert_eq!(rep_int.status, RunStatus::Interrupted);
+    assert_eq!(
+        visual_bus.drain(),
+        vec![CuaVisualEvent::TurnEnded {
+            thread_id: thread.id.0.clone(),
+        }]
+    );
+
+    // 4. Archiving the thread via Desktop RPC emits SessionClosed.
+    let desktop_rpc = runtime.desktop_rpc().expect("desktop rpc");
+    let archive_resp = desktop_rpc
+        .dispatch_local(RpcRequest::new(
+            "archive-99",
+            "thread.update",
+            Some(json!({ "threadId": thread.id.0, "archived": true })),
+        ))
+        .await;
+    assert!(
+        matches!(archive_resp, pigcode_protocol::rpc::RpcMessage::Success(_)),
+        "expected archive success, got {archive_resp:?}"
+    );
+    assert_eq!(
+        visual_bus.drain(),
+        vec![CuaVisualEvent::SessionClosed {
+            thread_id: thread.id.0.clone(),
+        }]
+    );
+
+    runtime.shutdown().await;
+}

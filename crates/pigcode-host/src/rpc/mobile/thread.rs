@@ -454,6 +454,9 @@ pub(crate) async fn handle_thread_update(
     };
 
     let summary = record.into_summary(inner.device_store.host_id());
+    if parsed.archived == Some(true) {
+        inner.scheduler.emit_cua_session_closed(&summary.id.0);
+    }
     dispatcher.publish_event(HostEvent::ThreadChanged {
         thread: summary.clone(),
     });

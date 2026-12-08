@@ -198,6 +198,14 @@ impl HostConfig {
         })
     }
 
+    /// Returns `true` when this host is running inside the local Desktop app runtime rather
+    /// than a headless/remote daemon.
+    #[must_use]
+    pub fn is_desktop_runtime(&self) -> bool {
+        self.runtime.eq_ignore_ascii_case("desktop")
+            || self.runtime.to_ascii_lowercase().starts_with("desktop-")
+    }
+
     /// Ensures `profile_dir` exists on disk with `0o700` permissions on POSIX.
     pub fn ensure_profile_dir(&self) -> Result<(), ConfigError> {
         ensure_profile_dir(&self.profile_dir)

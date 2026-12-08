@@ -169,6 +169,9 @@ pub struct HostStartOptions {
     /// Optional shared [`pigcode_computer_use_native::ExcludedWindowRegistry`] (prevents self-capture).
     pub computer_use_excluded_windows_override:
         Option<pigcode_computer_use_native::ExcludedWindowRegistry>,
+    /// Optional shared [`pigcode_computer_use::CuaVisualEventBus`] bridging CUA actions and
+    /// run lifecycle transitions (`TurnEnded`, `SessionClosed`) to the local Desktop overlay UI.
+    pub computer_use_visual_bus_override: Option<Arc<pigcode_computer_use::CuaVisualEventBus>>,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -210,6 +213,7 @@ impl HostStartOptions {
             computer_use_backend_override: None,
             computer_use_kill_switch_override: None,
             computer_use_excluded_windows_override: None,
+            computer_use_visual_bus_override: None,
         }
     }
 }
@@ -587,6 +591,7 @@ impl HostRuntime {
             None => AgentUsageManager::new(Some(config.effective_path()), process_tree),
         };
         scheduler.set_agent_usage(Some(agent_usage));
+        scheduler.set_cua_visual_bus(options.computer_use_visual_bus_override.clone());
 
         let computer_use = match ComputerUseSubsystem::mount(
             &config.profile_dir,
@@ -598,6 +603,8 @@ impl HostRuntime {
                 backend: options.computer_use_backend_override,
                 kill_switch: options.computer_use_kill_switch_override,
                 excluded_windows: options.computer_use_excluded_windows_override,
+                visual_bus: options.computer_use_visual_bus_override,
+                is_desktop_runtime: config.is_desktop_runtime(),
             },
         ) {
             Ok(cu) => cu,

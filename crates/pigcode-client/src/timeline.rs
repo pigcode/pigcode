@@ -1670,14 +1670,16 @@ pub fn classify_tool_family(name: &str) -> ToolFamily {
     // Classify built-in Browser Use and Computer Use MCP tools BEFORE the generic `mcp__`
     // fallback so they receive first-class icons, labels, and transcript cards.
     let short = strip_mcp_tool_prefix(&lower);
-    if lower.starts_with("mcp__pigcode-browser-use__")
+    if lower.starts_with("mcp__browser-use__")
+        || lower.starts_with("mcp__pigcode-browser-use__")
         || short.starts_with("browser_")
         || short.starts_with("browser.")
         || short.starts_with("playwright")
     {
         return ToolFamily::Browser;
     }
-    if lower.starts_with("mcp__pigcode-computer-use__")
+    if lower.starts_with("mcp__computer-use__")
+        || lower.starts_with("mcp__pigcode-computer-use__")
         || short.starts_with("computer_")
         || short.starts_with("computer.")
     {
@@ -3848,5 +3850,87 @@ mod tests {
         let legacy_turns = legacy.projected_turns();
         assert!(legacy_turns[0].notices[0].is_stall_notice());
         assert!(legacy_turns[0].notices[0].resolved);
+    }
+
+    #[test]
+    fn classify_tool_family_and_summary_match_both_new_and_legacy_cua_and_browser_names() {
+        for cu_tool in [
+            "mcp__computer-use__computer_click",
+            "mcp__computer-use__computer_open_app",
+            "mcp__computer-use__click",
+            "mcp__pigcode-computer-use__computer_click",
+            "mcp__pigcode-computer-use__computer_appshot",
+            "mcp__pigcode-computer-use__click",
+            "MCP__COMPUTER-USE__SCREENSHOT",
+        ] {
+            assert_eq!(
+                classify_tool_family(cu_tool),
+                ToolFamily::ComputerUse,
+                "expected ToolFamily::ComputerUse for `{cu_tool}`"
+            );
+        }
+
+        for bu_tool in [
+            "mcp__browser-use__browser_open",
+            "mcp__browser-use__browser_screenshot",
+            "mcp__browser-use__navigate",
+            "mcp__pigcode-browser-use__browser_open",
+            "mcp__pigcode-browser-use__browser_run",
+            "mcp__pigcode-browser-use__navigate",
+            "MCP__BROWSER-USE__SCREENSHOT",
+        ] {
+            assert_eq!(
+                classify_tool_family(bu_tool),
+                ToolFamily::Browser,
+                "expected ToolFamily::Browser for `{bu_tool}`"
+            );
+        }
+
+        assert_eq!(
+            strip_mcp_tool_prefix("mcp__computer-use__computer_click"),
+            "computer_click"
+        );
+        assert_eq!(
+            strip_mcp_tool_prefix("mcp__pigcode-computer-use__computer_click"),
+            "computer_click"
+        );
+        assert_eq!(
+            strip_mcp_tool_prefix("mcp__browser-use__browser_open"),
+            "browser_open"
+        );
+        assert_eq!(
+            strip_mcp_tool_prefix("mcp__pigcode-browser-use__browser_open"),
+            "browser_open"
+        );
+
+        let mk_cu_item = |id: &str, name: &str| TurnWorkItem::Tool {
+            key: format!("tool-{id}"),
+            tool: TurnToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                summary: None,
+                command: None,
+                file_path: None,
+                output: Some(r#"{"window":{"appName":"Calculator"}}"#.to_owned()),
+                status: ToolStatus::Completed,
+                pending_approval: false,
+            },
+        };
+        let cu_items = vec![
+            mk_cu_item("1", "mcp__computer-use__click"),
+            mk_cu_item("2", "mcp__pigcode-computer-use__computer_appshot"),
+        ];
+        let cu_counts = summary_counts(&cu_items);
+        assert_eq!(cu_counts.computer_use, 2);
+        assert_eq!(cu_counts.computer_use_app.as_deref(), Some("Calculator"));
+        assert_eq!(summary_icon_kind(&cu_items), SummaryIconKind::ComputerUse);
+
+        let bu_items = vec![
+            mk_cu_item("3", "mcp__browser-use__open"),
+            mk_cu_item("4", "mcp__pigcode-browser-use__browser_snapshot"),
+        ];
+        let bu_counts = summary_counts(&bu_items);
+        assert_eq!(bu_counts.browser, 2);
+        assert_eq!(summary_icon_kind(&bu_items), SummaryIconKind::Browser);
     }
 }

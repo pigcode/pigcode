@@ -377,6 +377,7 @@ struct SchedulerInner {
     mcp_manager: Mutex<Option<McpManager>>,
     skills_manager: Mutex<Option<SkillsManager>>,
     agent_usage: Mutex<Option<AgentUsageManager>>,
+    cua_visual_bus: Mutex<Option<Arc<pigcode_computer_use::CuaVisualEventBus>>>,
     process_tree: Option<ProcessTreeRegistry>,
     pool: Mutex<PoolState>,
 }
@@ -431,6 +432,7 @@ impl RunScheduler {
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
+                cua_visual_bus: Mutex::new(None),
                 process_tree: None,
                 pool: Mutex::new(PoolState::default()),
             }),
@@ -470,6 +472,7 @@ impl RunScheduler {
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
+                cua_visual_bus: Mutex::new(None),
                 process_tree,
                 pool: Mutex::new(PoolState::default()),
             }),
@@ -555,6 +558,56 @@ impl RunScheduler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Attaches an optional transient [`pigcode_computer_use::CuaVisualEventBus`] so terminal
+    /// run events (`RunCompleted`, `RunFailed`, `RunInterrupted`) and thread closures emit
+    /// immediate `TurnEnded` / `SessionClosed` signals to the Desktop overlay.
+    pub fn set_cua_visual_bus(&self, bus: Option<Arc<pigcode_computer_use::CuaVisualEventBus>>) {
+        let mut guard = self
+            .inner
+            .cua_visual_bus
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = bus;
+    }
+
+    /// Emits [`pigcode_computer_use::CuaVisualEvent::SessionClosed`] for an archived or deleted
+    /// thread on the attached visual event bus (if any).
+    pub fn emit_cua_session_closed(&self, thread_id: &str) {
+        let bus = self
+            .inner
+            .cua_visual_bus
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(bus) = bus {
+            let trimmed = thread_id.trim();
+            let tid = if trimmed.is_empty() {
+                "default".to_owned()
+            } else {
+                trimmed.to_owned()
+            };
+            bus.emit(pigcode_computer_use::CuaVisualEvent::SessionClosed { thread_id: tid });
+        }
+    }
+
+    fn emit_cua_turn_ended(&self, thread_id: &str) {
+        let bus = self
+            .inner
+            .cua_visual_bus
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(bus) = bus {
+            let trimmed = thread_id.trim();
+            let tid = if trimmed.is_empty() {
+                "default".to_owned()
+            } else {
+                trimmed.to_owned()
+            };
+            bus.emit(pigcode_computer_use::CuaVisualEvent::TurnEnded { thread_id: tid });
+        }
     }
 
     /// Returns `true` if any currently running or queued run targets `instance_id`.
@@ -1938,6 +1991,8 @@ impl RunScheduler {
             .await
         {
             self.broadcast_event(HostEvent::ThreadEvent { event });
+        } else {
+            self.emit_cua_turn_ended(&job.thread_id.0);
         }
         self.emit_thread_changed(&job.thread_id).await;
 
@@ -2303,6 +2358,8 @@ impl RunScheduler {
             .await
         {
             self.broadcast_event(HostEvent::ThreadEvent { event });
+        } else {
+            self.emit_cua_turn_ended(&thread_id.0);
         }
         self.emit_thread_changed(&thread_id).await;
 
@@ -3304,6 +3361,16 @@ impl RunScheduler {
     }
 
     fn broadcast_event(&self, event: HostEvent) {
+        if let HostEvent::ThreadEvent { event: ref te } = event
+            && matches!(
+                te.payload,
+                ThreadEventPayload::RunCompleted { .. }
+                    | ThreadEventPayload::RunFailed { .. }
+                    | ThreadEventPayload::RunInterrupted { .. }
+            )
+        {
+            self.emit_cua_turn_ended(&te.thread_id.0);
+        }
         if self.inner.events_tx.send(event).is_err() {
             debug!("no active host event subscribers for scheduler event");
         }

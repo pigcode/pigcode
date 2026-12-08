@@ -32,9 +32,9 @@ use pigcode_browser_engine::{
 };
 use pigcode_computer_use::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, AuditLogger, BatchRequest, BatchRuntime,
-    ComputerAction, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE, DesktopLeaseManager,
-    KillSwitch, PasteFormat, PlatformBackend, PolicyDecision, PolicyEngine, ReturnStateMode,
-    RiskLevel, TextSelectionType,
+    ComputerAction, CuaVisualEvent, CuaVisualEventBus, DEFAULT_MAX_IMAGE_BYTES,
+    DEFAULT_MAX_LONG_EDGE, DesktopLeaseManager, KillSwitch, PasteFormat, PlatformBackend,
+    PolicyDecision, PolicyEngine, ReturnStateMode, RiskLevel, TextSelectionType,
 };
 use pigcode_computer_use_native::{
     ExcludedWindowRegistry, HardwareKillSwitchGuard, default_native_backend, read_system_clipboard,
@@ -64,7 +64,7 @@ use local_chrome::{LocalChromeTabs, Source as ChromeSource};
 pub const BUILTIN_COMPUTER_USE_MCP_ID: &str = "builtin:computer-use";
 
 /// Canonical MCP server name exposed to Agents for OS Computer Use.
-pub const BUILTIN_COMPUTER_USE_SERVER_NAME: &str = "pigcode-computer-use";
+pub const BUILTIN_COMPUTER_USE_SERVER_NAME: &str = "computer-use";
 
 /// Sub-route prefix mounted under `/mcp/<uuid>/computer-use`.
 pub const COMPUTER_USE_SUBROUTE_PREFIX: &str = "computer-use";
@@ -73,7 +73,7 @@ pub const COMPUTER_USE_SUBROUTE_PREFIX: &str = "computer-use";
 pub const BUILTIN_BROWSER_USE_MCP_ID: &str = "builtin:browser-use";
 
 /// Canonical MCP server name exposed to Agents for Built-in CEF Browser Use.
-pub const BUILTIN_BROWSER_USE_SERVER_NAME: &str = "pigcode-browser-use";
+pub const BUILTIN_BROWSER_USE_SERVER_NAME: &str = "browser-use";
 
 /// Sub-route prefix mounted under `/mcp/<uuid>/browser-use`.
 pub const BROWSER_USE_SUBROUTE_PREFIX: &str = "browser-use";
@@ -809,6 +809,9 @@ pub struct ComputerUseMountOverrides {
     pub backend: Option<Arc<dyn PlatformBackend>>,
     pub kill_switch: Option<KillSwitch>,
     pub excluded_windows: Option<ExcludedWindowRegistry>,
+    pub visual_bus: Option<Arc<CuaVisualEventBus>>,
+    /// Enables `builtin:computer-use` by default on local Desktop runtimes (headless daemons keep `false`).
+    pub is_desktop_runtime: bool,
 }
 
 /// Live Host subsystem holding Computer Use & Browser Use runtimes, leases, kill-switch, and mounted endpoints.
@@ -819,6 +822,7 @@ pub struct ComputerUseSubsystem {
     kill_switch: KillSwitch,
     leases: DesktopLeaseManager,
     excluded_windows: ExcludedWindowRegistry,
+    visual_bus: Option<Arc<CuaVisualEventBus>>,
     backend: Arc<dyn PlatformBackend>,
     browser_sidecar: Arc<BrowserSidecarManager>,
     local_chrome: Arc<LocalChromeTabs>,
@@ -892,20 +896,25 @@ impl ComputerUseSubsystem {
             profile_dir.to_owned(),
         ));
 
-        let runtime = Arc::new(BatchRuntime::new(
-            Arc::clone(&backend),
-            initial_policy,
-            leases.clone(),
-            kill_switch.clone(),
-            Arc::clone(&approval_gate) as Arc<dyn ApprovalGate>,
-            Some(audit_logger),
-        ));
+        let visual_bus = overrides.visual_bus;
+        let runtime = Arc::new(
+            BatchRuntime::new(
+                Arc::clone(&backend),
+                initial_policy,
+                leases.clone(),
+                kill_switch.clone(),
+                Arc::clone(&approval_gate) as Arc<dyn ApprovalGate>,
+                Some(audit_logger),
+            )
+            .with_visual_bus(visual_bus.clone()),
+        );
 
         let cu_handler = Arc::new(ComputerUseMcpSubroute {
             approvals: approval_gate.approvals.clone(),
             profile_dir: profile_dir.to_path_buf(),
             backend: Arc::clone(&backend),
             runtime,
+            visual_bus: visual_bus.clone(),
             kill_switch: kill_switch.clone(),
             last_active_run: Mutex::new(None),
             storage: storage.clone(),
@@ -945,7 +954,7 @@ impl ComputerUseSubsystem {
             id: BUILTIN_COMPUTER_USE_MCP_ID.to_owned(),
             name: BUILTIN_COMPUTER_USE_SERVER_NAME.to_owned(),
             endpoint: cu_endpoint.clone(),
-            default_enabled: false,
+            default_enabled: overrides.is_desktop_runtime,
             tools: computer_use_tool_descriptors()
                 .into_iter()
                 .map(|d| McpToolSummary {
@@ -961,12 +970,18 @@ impl ComputerUseSubsystem {
             kill_switch,
             leases,
             excluded_windows,
+            visual_bus,
             backend,
             browser_sidecar,
             local_chrome,
             _kill_switch_guard: kill_switch_guard,
             cancel_controller: Arc::new(cancel_controller),
         })
+    }
+
+    #[must_use]
+    pub fn visual_bus(&self) -> Option<&Arc<CuaVisualEventBus>> {
+        self.visual_bus.as_ref()
     }
 
     #[must_use]
@@ -1187,6 +1202,7 @@ struct ComputerUseMcpSubroute {
     profile_dir: PathBuf,
     backend: Arc<dyn PlatformBackend>,
     runtime: Arc<BatchRuntime>,
+    visual_bus: Option<Arc<CuaVisualEventBus>>,
     kill_switch: KillSwitch,
     last_active_run: Mutex<Option<(String, String)>>,
     storage: StorageHandle,
@@ -1247,13 +1263,31 @@ fn app_query_matches_window(app_query: &str, win: &pigcode_computer_use::WindowI
 }
 
 impl ComputerUseMcpSubroute {
+    fn emit_target_bound_window(&self, thread_id: &str, win: &pigcode_computer_use::WindowInfo) {
+        if let Some(bus) = &self.visual_bus {
+            let trimmed = thread_id.trim();
+            let tid = if trimmed.is_empty() {
+                "default".to_owned()
+            } else {
+                trimmed.to_owned()
+            };
+            bus.emit(CuaVisualEvent::TargetBound {
+                thread_id: tid,
+                pid: Some(win.pid),
+                window_id: Some(win.window_id.clone()),
+                app_name: win.app_name.clone(),
+            });
+        }
+    }
+
     /// Fails closed on window enumeration errors or missing target/focused windows, returning the
-    /// verified concrete `window_id` so subsequent AX reads stay bound to the exact checked window.
+    /// verified concrete [`pigcode_computer_use::WindowInfo`] so subsequent AX reads stay bound
+    /// to the exact checked window.
     async fn verify_window_read_allowed(
         &self,
         thread_id: &str,
         window_id: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<pigcode_computer_use::WindowInfo, String> {
         let windows = self
             .backend
             .list_windows()
@@ -1289,7 +1323,7 @@ impl ComputerUseMcpSubroute {
             }
             PolicyDecision::Allow | PolicyDecision::PromptUser { .. } => {}
         }
-        Ok(win.window_id)
+        Ok(win)
     }
 
     async fn dispatch_tool(
@@ -1770,8 +1804,10 @@ impl ComputerUseMcpSubroute {
                     .and_then(Value::as_u64)
                     .map_or(10u8, |d| d.clamp(1, 16) as u8);
                 if tool_name == "computer_ax_find" {
-                    self.verify_window_read_allowed(&ctx.thread_id.0, window_id)
+                    let verified_win = self
+                        .verify_window_read_allowed(&ctx.thread_id.0, window_id)
                         .await?;
+                    self.emit_target_bound_window(&ctx.thread_id.0, &verified_win);
                     let filter = AxFilter::parse(args.get("filter"))?;
                     let mut nodes = self
                         .backend
@@ -1822,9 +1858,11 @@ impl ComputerUseMcpSubroute {
             }
             "computer_ax_elements" => {
                 let window_id = args.get("windowId").and_then(Value::as_str);
-                let verified_wid = self
+                let verified_win = self
                     .verify_window_read_allowed(&ctx.thread_id.0, window_id)
                     .await?;
+                self.emit_target_bound_window(&ctx.thread_id.0, &verified_win);
+                let verified_wid = verified_win.window_id;
                 let max_depth = args
                     .get("maxDepth")
                     .and_then(Value::as_u64)
@@ -2082,20 +2120,22 @@ impl ComputerUseMcpSubroute {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
-                    if let Some(win) = matched_window
-                        && let Some(McpContentBlock::Text { text }) = out.content.first_mut()
-                        && let Ok(mut parsed) = serde_json::from_str::<Value>(text)
-                    {
-                        parsed["window"] = json!({
-                            "windowId": win.window_id,
-                            "pid": win.pid,
-                            "appName": win.app_name,
-                            "title": win.title,
-                            "identity": win.identity,
-                            "bounds": win.bounds,
-                        });
-                        if let Ok(pretty) = serde_json::to_string_pretty(&parsed) {
-                            *text = pretty;
+                    if let Some(win) = matched_window {
+                        self.emit_target_bound_window(&ctx.thread_id.0, &win);
+                        if let Some(McpContentBlock::Text { text }) = out.content.first_mut()
+                            && let Ok(mut parsed) = serde_json::from_str::<Value>(text)
+                        {
+                            parsed["window"] = json!({
+                                "windowId": win.window_id,
+                                "pid": win.pid,
+                                "appName": win.app_name,
+                                "title": win.title,
+                                "identity": win.identity,
+                                "bounds": win.bounds,
+                            });
+                            if let Ok(pretty) = serde_json::to_string_pretty(&parsed) {
+                                *text = pretty;
+                            }
                         }
                     }
                 }
