@@ -35,6 +35,7 @@ use pigcode_computer_use::{
     ComputerAction, CuaVisualEvent, CuaVisualEventBus, DEFAULT_MAX_IMAGE_BYTES,
     DEFAULT_MAX_LONG_EDGE, DesktopLeaseManager, KillSwitch, PasteFormat, PlatformBackend,
     PolicyDecision, PolicyEngine, ReturnStateMode, RiskLevel, TextSelectionType,
+    normalize_visual_thread_id,
 };
 use pigcode_computer_use_native::{
     ExcludedWindowRegistry, HardwareKillSwitchGuard, default_native_backend, read_system_clipboard,
@@ -1267,14 +1268,8 @@ fn app_query_matches_window(app_query: &str, win: &pigcode_computer_use::WindowI
 impl ComputerUseMcpSubroute {
     fn emit_target_bound_window(&self, thread_id: &str, win: &pigcode_computer_use::WindowInfo) {
         if let Some(bus) = &self.visual_bus {
-            let trimmed = thread_id.trim();
-            let tid = if trimmed.is_empty() {
-                "default".to_owned()
-            } else {
-                trimmed.to_owned()
-            };
             bus.emit(CuaVisualEvent::TargetBound {
-                thread_id: tid,
+                thread_id: normalize_visual_thread_id(thread_id),
                 pid: Some(win.pid),
                 window_id: Some(win.window_id.clone()),
                 app_name: win.app_name.clone(),

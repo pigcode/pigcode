@@ -172,8 +172,10 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
         return encode_result(&ProjectRemoveResult { removed: false });
     };
 
-    // Refuse removal while any thread in this project has a running or queued Agent turn.
+    // Refuse removal while any thread in this project has a running or queued Agent turn,
+    // and collect thread IDs so any active CUA visual sessions are closed when the project is removed.
     let mut cursor: Option<String> = None;
+    let mut project_thread_ids: Vec<String> = Vec::new();
     loop {
         let page = inner
             .deps
@@ -198,6 +200,7 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
                     ),
                 ));
             }
+            project_thread_ids.push(thread.id.0.clone());
         }
 
         match page.next_cursor {
@@ -209,6 +212,9 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
     match inner.deps.storage.delete_project(project.id.clone()).await {
         Ok(removed) => {
             if removed {
+                for tid in &project_thread_ids {
+                    inner.deps.scheduler.emit_cua_session_closed(tid);
+                }
                 inner.emit_host_event(HostEvent::ProjectChanged {
                     project: project.for_role(DeviceRole::Desktop),
                     removed: true,
@@ -225,6 +231,9 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
                     .await
                     .map_err(map_storage_error)?
                     .for_role(DeviceRole::Desktop);
+                for tid in &project_thread_ids {
+                    inner.deps.scheduler.emit_cua_session_closed(tid);
+                }
                 inner.emit_host_event(HostEvent::ProjectChanged {
                     project: archived,
                     removed: true,

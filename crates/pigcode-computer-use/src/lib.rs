@@ -66,4 +66,6 @@ pub use types::{
     PermissionStatus, ReturnStateMode, ScrollDirection, TargetContext, TextSelectionType,
     WindowInfo, compute_ax_diff, resolve_text_selection_range,
 };
-pub use visual_events::{CuaVisualEvent, CuaVisualEventBus, MAX_PENDING_VISUAL_EVENTS};
+pub use visual_events::{
+    CuaVisualEvent, CuaVisualEventBus, MAX_PENDING_VISUAL_EVENTS, normalize_visual_thread_id,
+};

@@ -433,7 +433,7 @@ impl SkillsManager {
             .unwrap_or_else(|p| p.into_inner());
         let skills_root = self.global_skills_dir();
         let sentinel = skills_root.join(super::builtin_skills::OFFICIAL_SKILLS_SENTINEL);
-        if sentinel.exists() {
+        if fs::symlink_metadata(&sentinel).is_ok() {
             return;
         }
         if ensure_private_dir(&self.inner.profile_dir).is_err()
@@ -441,6 +441,8 @@ impl SkillsManager {
         {
             return;
         }
+
+        let mut all_succeeded = true;
 
         // Gate legacy v1/v2 migration strictly on the presence of a legacy official sentinel
         // (`.official-skills-v1` or `.official-skills-v2`).
@@ -457,6 +459,8 @@ impl SkillsManager {
         // 1. A legacy sentinel exists (`.official-skills-v1`/`.official-skills-v2`),
         // 2. It is a real directory containing ONLY `SKILL.md` (zero extra user files/subdirs), and
         // 3. Its normalized `SKILL.md` SHA-256 matches an exact historically shipped v1/v2 revision.
+        // Uses non-recursive `remove_file` + `remove_dir` so any concurrently added file fails
+        // with `DirectoryNotEmpty` instead of deleting user data.
         if has_legacy_sentinel {
             for legacy_slug in super::builtin_skills::LEGACY_OFFICIAL_SKILL_SLUGS {
                 let legacy_dir = skills_root.join(legacy_slug);
@@ -470,38 +474,91 @@ impl SkillsManager {
                     continue;
                 }
                 let legacy_md = legacy_dir.join(SKILL_FILE_NAME);
-                if let Ok(raw) = fs::read_to_string(&legacy_md)
-                    && is_unmodified_legacy_official_skill(legacy_slug, &raw)
-                    && let Err(err) = fs::remove_dir_all(&legacy_dir)
-                {
-                    warn!(slug = legacy_slug, %err, "failed to remove legacy official skill directory");
+                match fs::read_to_string(&legacy_md) {
+                    Ok(raw) if is_unmodified_legacy_official_skill(legacy_slug, &raw) => {
+                        if let Err(err) = fs::remove_file(&legacy_md) {
+                            all_succeeded = false;
+                            warn!(slug = legacy_slug, %err, "failed to remove legacy official SKILL.md");
+                            continue;
+                        }
+                        if let Err(err) = fs::remove_dir(&legacy_dir) {
+                            all_succeeded = false;
+                            warn!(slug = legacy_slug, %err, "failed to remove legacy official skill directory");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        all_succeeded = false;
+                        warn!(slug = legacy_slug, %err, "failed to read legacy official SKILL.md");
+                    }
                 }
             }
         }
 
         for skill in super::builtin_skills::OFFICIAL_BUILTIN_SKILLS {
             let skill_dir = skills_root.join(skill.slug);
-            let skill_md = skill_dir.join(SKILL_FILE_NAME);
-            if skill_md.exists() {
-                // Refresh unmodified legacy v1/v2 seeds sharing the same slug (e.g.
-                // `web-gui-tester`) to strip `pack: pigcode-official` ONLY when migrating from a
-                // legacy sentinel and the file matches an exact shipped v1/v2 SHA-256 digest.
-                let should_refresh = has_legacy_sentinel
-                    && fs::symlink_metadata(&skill_md)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-                    && fs::read_to_string(&skill_md)
-                        .is_ok_and(|raw| is_unmodified_legacy_official_skill(skill.slug, &raw));
-                if !should_refresh {
+            match fs::symlink_metadata(&skill_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        continue;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    all_succeeded = false;
+                    warn!(slug = skill.slug, %err, "failed to inspect official skill directory");
                     continue;
                 }
             }
-            if ensure_private_dir(&skill_dir).is_ok()
-                && let Err(err) = write_private_file_atomic(&skill_md, skill.content.as_bytes())
-            {
+
+            let skill_md = skill_dir.join(SKILL_FILE_NAME);
+            match fs::symlink_metadata(&skill_md) {
+                Ok(meta) => {
+                    // Refresh unmodified legacy v1/v2 seeds sharing the same slug (e.g.
+                    // `web-gui-tester`) to strip `pack: pigcode-official` ONLY when migrating
+                    // from a legacy sentinel, the path is a regular non-symlink file, and its
+                    // content matches an exact shipped v1/v2 SHA-256 digest.
+                    if !has_legacy_sentinel || meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    match fs::read_to_string(&skill_md) {
+                        Ok(raw) if is_unmodified_legacy_official_skill(skill.slug, &raw) => {}
+                        Ok(_) => continue,
+                        Err(err) => {
+                            all_succeeded = false;
+                            warn!(slug = skill.slug, %err, "failed to read existing official SKILL.md");
+                            continue;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    all_succeeded = false;
+                    warn!(slug = skill.slug, %err, "failed to inspect official SKILL.md");
+                    continue;
+                }
+            }
+
+            if let Err(err) = ensure_private_dir(&skill_dir) {
+                all_succeeded = false;
+                warn!(slug = skill.slug, %err, "failed to prepare official skill directory");
+                continue;
+            }
+            if let Err(err) = write_private_file_atomic(&skill_md, skill.content.as_bytes()) {
+                all_succeeded = false;
                 warn!(slug = skill.slug, %err, "failed to seed official built-in skill");
             }
         }
 
+        if !all_succeeded {
+            return;
+        }
+
+        // Write `.official-skills-v3` FIRST; remove stale v1/v2 sentinels ONLY after v3 persists.
+        if let Err(err) = write_private_file_atomic(&sentinel, b"seeded-v3\n") {
+            warn!(%err, "failed to write official skills v3 sentinel");
+            return;
+        }
         if has_legacy_sentinel {
             for old_sentinel in super::builtin_skills::LEGACY_OFFICIAL_SKILLS_SENTINELS {
                 let old_path = skills_root.join(old_sentinel);
@@ -512,7 +569,6 @@ impl SkillsManager {
                 }
             }
         }
-        drop(write_private_file_atomic(&sentinel, b"seeded-v3\n"));
     }
 
     /// Returns `<project_root>/.agents/skills`, Pigcode's project-level managed skills root.
@@ -5862,5 +5918,60 @@ metadata:
             );
             assert!(skills_root.join(".official-skills-v3").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_official_skills_v3_does_not_follow_or_modify_symlinked_skill_dirs_or_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile-symlink");
+        let skills_root = profile.join("skills");
+        let outside_dir = dir.path().join("outside-target");
+        fs::create_dir_all(&skills_root).expect("mkdir skills");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        fs::write(skills_root.join(".official-skills-v2"), b"seeded-v1\n").expect("write v2");
+
+        // 1. Symlinked target skill directory (`computer-use -> outside_dir`).
+        symlink(&outside_dir, skills_root.join("computer-use")).expect("symlink skill dir");
+
+        // 2. Dangling symlink at `browser-use/SKILL.md`.
+        fs::create_dir_all(skills_root.join("browser-use")).expect("mkdir bu dir");
+        let dangling_target = dir.path().join("never-created-file.md");
+        symlink(
+            &dangling_target,
+            skills_root.join("browser-use").join(SKILL_FILE_NAME),
+        )
+        .expect("symlink dangling SKILL.md");
+
+        let mgr = test_manager(&profile, SkillScanRoots::default());
+        mgr.seed_builtin_official_skills();
+
+        // Neither symlink target may be created or modified.
+        assert!(
+            !outside_dir.join(SKILL_FILE_NAME).exists(),
+            "seeding must never follow symlinked skill directory"
+        );
+        assert!(
+            !dangling_target.exists(),
+            "seeding must never write through dangling SKILL.md symlink"
+        );
+        assert!(
+            fs::symlink_metadata(skills_root.join("browser-use").join(SKILL_FILE_NAME))
+                .expect("dangling symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "dangling SKILL.md symlink must not be overwritten"
+        );
+        // Unrelated normal official skill still seeds and sentinel completes cleanly.
+        assert!(
+            skills_root
+                .join("web-gui-tester")
+                .join(SKILL_FILE_NAME)
+                .exists()
+        );
+        assert!(skills_root.join(".official-skills-v3").exists());
+        assert!(!skills_root.join(".official-skills-v2").exists());
     }
 }

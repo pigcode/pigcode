@@ -575,24 +575,22 @@ impl RunScheduler {
     /// Emits [`pigcode_computer_use::CuaVisualEvent::SessionClosed`] for an archived or deleted
     /// thread on the attached visual event bus (if any).
     pub fn emit_cua_session_closed(&self, thread_id: &str) {
-        let bus = self
-            .inner
-            .cua_visual_bus
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(bus) = bus {
-            let trimmed = thread_id.trim();
-            let tid = if trimmed.is_empty() {
-                "default".to_owned()
-            } else {
-                trimmed.to_owned()
-            };
-            bus.emit(pigcode_computer_use::CuaVisualEvent::SessionClosed { thread_id: tid });
-        }
+        self.emit_cua_visual(thread_id, |thread_id| {
+            pigcode_computer_use::CuaVisualEvent::SessionClosed { thread_id }
+        });
     }
 
     fn emit_cua_turn_ended(&self, thread_id: &str) {
+        self.emit_cua_visual(thread_id, |thread_id| {
+            pigcode_computer_use::CuaVisualEvent::TurnEnded { thread_id }
+        });
+    }
+
+    fn emit_cua_visual(
+        &self,
+        thread_id: &str,
+        build: impl FnOnce(String) -> pigcode_computer_use::CuaVisualEvent,
+    ) {
         let bus = self
             .inner
             .cua_visual_bus
@@ -600,13 +598,9 @@ impl RunScheduler {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(bus) = bus {
-            let trimmed = thread_id.trim();
-            let tid = if trimmed.is_empty() {
-                "default".to_owned()
-            } else {
-                trimmed.to_owned()
-            };
-            bus.emit(pigcode_computer_use::CuaVisualEvent::TurnEnded { thread_id: tid });
+            bus.emit(build(pigcode_computer_use::normalize_visual_thread_id(
+                thread_id,
+            )));
         }
     }
 

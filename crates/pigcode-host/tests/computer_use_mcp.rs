@@ -2913,6 +2913,7 @@ async fn host_runtime_emits_turn_ended_on_terminal_run_events_and_session_closed
         })
         .await
         .expect("project");
+    let project_id = project.id.clone();
     let thread = storage
         .create_thread(NewThread {
             id: None,
@@ -2998,6 +2999,25 @@ async fn host_runtime_emits_turn_ended_on_terminal_run_events_and_session_closed
     assert!(
         matches!(archive_resp, pigcode_protocol::rpc::RpcMessage::Success(_)),
         "expected archive success, got {archive_resp:?}"
+    );
+    assert_eq!(
+        visual_bus.drain(),
+        vec![CuaVisualEvent::SessionClosed {
+            thread_id: thread.id.0.clone(),
+        }]
+    );
+
+    // 5. Removing (archiving) a project containing threads emits SessionClosed for its threads.
+    let remove_resp = desktop_rpc
+        .dispatch_local(RpcRequest::new(
+            "remove-project-100",
+            "project.remove",
+            Some(json!({ "projectId": project_id.0 })),
+        ))
+        .await;
+    assert!(
+        matches!(remove_resp, pigcode_protocol::rpc::RpcMessage::Success(_)),
+        "expected project.remove success, got {remove_resp:?}"
     );
     assert_eq!(
         visual_bus.drain(),

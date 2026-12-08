@@ -30,7 +30,7 @@ use crate::types::{
     AxNode, AxTreeDiff, ComputerAction, MouseButton, ReturnStateMode, ScrollDirection,
     TargetContext, compute_ax_diff,
 };
-use crate::visual_events::{CuaVisualEvent, CuaVisualEventBus};
+use crate::visual_events::{CuaVisualEvent, CuaVisualEventBus, normalize_visual_thread_id};
 
 /// Canonical backfill text returned for unexecuted steps after a batch step fails (matches Anthropic/Codex batch semantics).
 pub const NOT_EXECUTED_AFTER_FAILURE_MSG: &str =
@@ -382,7 +382,7 @@ impl BatchRuntime {
         }
         if emit_target_bound && let Some(win) = target_window {
             self.emit_visual(CuaVisualEvent::TargetBound {
-                thread_id: effective_thread_id(thread_id),
+                thread_id: normalize_visual_thread_id(thread_id),
                 pid: Some(win.pid),
                 window_id: Some(win.window_id.clone()),
                 app_name: win.app_name.clone(),
@@ -1551,23 +1551,13 @@ impl BatchRuntime {
         if self.visual_bus.is_none() {
             return;
         }
-        let thread_id = effective_thread_id(raw_thread_id);
+        let thread_id = normalize_visual_thread_id(raw_thread_id);
         if let Some(win) = &target_ctx.window {
             self.emit_target_bound_if_changed(
                 &thread_id,
                 Some(win.pid),
                 Some(win.window_id.clone()),
                 win.app_name.clone(),
-                last_emitted_target,
-            );
-        } else if let ComputerAction::OpenApp { app } | ComputerAction::FocusApp { app } = action
-            && !app.trim().is_empty()
-        {
-            self.emit_target_bound_if_changed(
-                &thread_id,
-                None,
-                None,
-                app.trim().to_owned(),
                 last_emitted_target,
             );
         }
@@ -1583,7 +1573,7 @@ impl BatchRuntime {
         let ax_center = ax_node
             .as_ref()
             .and_then(|node| node.bounds)
-            .filter(|b| b.width > 0 || b.height > 0)
+            .filter(|b| b.width > 0 && b.height > 0)
             .map(|b| {
                 let [cx, cy] = b.center();
                 (cx as f32, cy as f32)
@@ -1610,14 +1600,18 @@ impl BatchRuntime {
                 ..
             } => {
                 if let Some([x, y]) = coordinate.or(target_ctx.coordinate) {
-                    let title = if *button == MouseButton::Right {
-                        "右键点击"
-                    } else if *clicks >= 3 {
-                        "三击坐标"
-                    } else if *clicks == 2 {
-                        "双击坐标"
-                    } else {
-                        "点击坐标"
+                    let title = match button {
+                        MouseButton::Right => "右键点击",
+                        MouseButton::Middle => "中键点击",
+                        MouseButton::Left => {
+                            if *clicks >= 3 {
+                                "三击坐标"
+                            } else if *clicks == 2 {
+                                "双击坐标"
+                            } else {
+                                "点击坐标"
+                            }
+                        }
                     };
                     self.emit_visual(CuaVisualEvent::PointerClick {
                         thread_id,
@@ -1630,10 +1624,10 @@ impl BatchRuntime {
             }
             ComputerAction::MouseDown { button } => {
                 if let Some([x, y]) = target_ctx.coordinate {
-                    let title = if *button == MouseButton::Right {
-                        "按下右键"
-                    } else {
-                        "按下鼠标"
+                    let title = match button {
+                        MouseButton::Right => "按下右键",
+                        MouseButton::Middle => "按下中键",
+                        MouseButton::Left => "按下鼠标",
                     };
                     self.emit_visual(CuaVisualEvent::PointerClick {
                         thread_id,
@@ -1675,7 +1669,7 @@ impl BatchRuntime {
                     target_ctx
                         .window
                         .as_ref()
-                        .filter(|w| w.bounds.width > 0 || w.bounds.height > 0)
+                        .filter(|w| w.bounds.width > 0 && w.bounds.height > 0)
                         .map(|w| w.bounds.center())
                 });
                 if let Some([x, y]) = point {
@@ -1717,11 +1711,15 @@ impl BatchRuntime {
                 });
             }
             ComputerAction::Key { combo, .. } | ComputerAction::HoldKey { combo, .. } => {
-                let pretty = format_key_combo_badge(combo);
-                let title = if pretty.is_empty() {
+                let title = if target_ctx.is_password_field {
                     "按键".to_owned()
                 } else {
-                    format!("按键 {pretty}")
+                    let pretty = format_key_combo_badge(combo);
+                    if pretty.is_empty() {
+                        "按键".to_owned()
+                    } else {
+                        format!("按键 {pretty}")
+                    }
                 };
                 self.emit_visual(CuaVisualEvent::KeyAction {
                     thread_id,
@@ -1878,54 +1876,84 @@ impl BatchRuntime {
     }
 }
 
-fn effective_thread_id(thread_id: &str) -> String {
-    let trimmed = thread_id.trim();
-    if trimmed.is_empty() {
-        "default".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 fn concise_text_snippet(raw: &str) -> Option<String> {
     const MAX_SNIPPET_CHARS: usize = 12;
-    let mut cleaned = String::new();
-    let mut prev_space = false;
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
     for ch in raw.chars() {
-        if ch.is_control() {
-            if !prev_space && !cleaned.is_empty() {
-                cleaned.push(' ');
-                prev_space = true;
+        if ch.is_control() || ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
             }
             continue;
         }
-        if ch.is_whitespace() {
-            if !prev_space && !cleaned.is_empty() {
-                cleaned.push(' ');
-                prev_space = true;
+        if pending_space {
+            if count >= MAX_SNIPPET_CHARS {
+                truncated = true;
+                break;
             }
-        } else {
-            cleaned.push(ch);
-            prev_space = false;
+            out.push(' ');
+            count += 1;
+            pending_space = false;
         }
+        if count >= MAX_SNIPPET_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
     }
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+
+    if out.is_empty() {
         return None;
     }
-    let mut chars = trimmed.chars();
-    let prefix: String = chars.by_ref().take(MAX_SNIPPET_CHARS).collect();
-    if chars.next().is_some() {
-        Some(format!("{prefix}…"))
+    let trimmed = out.trim_end();
+    if truncated {
+        Some(format!("{trimmed}…"))
     } else {
-        Some(prefix)
+        Some(trimmed.to_owned())
     }
 }
 
 fn format_key_combo_badge(combo: &str) -> String {
+    let trimmed = combo.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Preserve literal `+` keys (e.g. `"+"` -> `"+"`, `"cmd++"` -> `"⌘+"`, `"cmd+shift++"` -> `"⌘⇧+"`).
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        if rest == "+" {
+            tokens.push("+");
+            break;
+        }
+        if let Some(pos) = rest.find('+') {
+            let head = rest[..pos].trim();
+            let after = rest[pos + 1..].trim_start();
+            if !head.is_empty() {
+                tokens.push(head);
+            }
+            if after == "+" {
+                tokens.push("+");
+                break;
+            }
+            rest = after;
+        } else {
+            let tail = rest.trim();
+            if !tail.is_empty() {
+                tokens.push(tail);
+            }
+            break;
+        }
+    }
+
     let mut mods = String::new();
     let mut keys: Vec<String> = Vec::new();
-    for part in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+    for part in tokens {
         match part.to_ascii_lowercase().as_str() {
             "cmd" | "command" | "meta" | "super" | "win" => mods.push('⌘'),
             "ctrl" | "control" => mods.push('⌃'),
@@ -3105,6 +3133,396 @@ mod tests {
         assert!(
             bus.drain().is_empty(),
             "blocked actions must never emit visual cursor events"
+        );
+    }
+
+    #[tokio::test]
+    async fn visual_bus_redacts_key_combo_on_password_fields_and_formats_edge_cases() {
+        use crate::visual_events::{CuaVisualEvent, CuaVisualEventBus};
+
+        struct PasswordFieldBackend {
+            inner: MockBackend,
+        }
+
+        impl PlatformBackend for PasswordFieldBackend {
+            fn execution_tier(&self) -> ExecutionTier {
+                self.inner.execution_tier()
+            }
+            fn check_permissions(&self) -> BoxFuture<'_, Result<PermissionStatus, BackendError>> {
+                self.inner.check_permissions()
+            }
+            fn list_displays(&self) -> BoxFuture<'_, Result<Vec<DisplayInfo>, BackendError>> {
+                self.inner.list_displays()
+            }
+            fn list_windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, BackendError>> {
+                self.inner.list_windows()
+            }
+            fn inspect_target<'a>(
+                &'a self,
+                action: &'a ComputerAction,
+                window_id: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
+                Box::pin(async move {
+                    let mut ctx = self.inner.inspect_target(action, window_id).await?;
+                    ctx.is_password_field = true;
+                    Ok(ctx)
+                })
+            }
+            fn capture_rgba(
+                &self,
+                window_id: Option<&str>,
+            ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+                self.inner.capture_rgba(window_id)
+            }
+            fn ax_snapshot(
+                &self,
+                window_id: Option<&str>,
+                max_depth: u8,
+            ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>> {
+                self.inner.ax_snapshot(window_id, max_depth)
+            }
+            fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
+                self.inner.cursor_position()
+            }
+            fn execute_action<'a>(
+                &'a self,
+                action: &'a ComputerAction,
+                target: &'a TargetContext,
+                magic: u64,
+            ) -> BoxFuture<'a, Result<crate::ActionExecution, BackendError>> {
+                self.inner.execute_action(action, target, magic)
+            }
+        }
+
+        let backend = Arc::new(PasswordFieldBackend {
+            inner: MockBackend {
+                target_app: AppIdentity::MacOs {
+                    bundle_id: "com.apple.Notes".to_owned(),
+                    team_id: None,
+                    code_signed: true,
+                },
+                target_pid: AtomicUsize::new(700),
+                executed: AtomicUsize::new(0),
+            },
+        });
+        let bus = CuaVisualEventBus::new();
+        let runtime = BatchRuntime::new(
+            backend,
+            PolicyEngine::new(
+                ComputerUseRequirements::default(),
+                ComputerUseConfig::default(),
+            ),
+            DesktopLeaseManager::new(),
+            KillSwitch::new("Ctrl+Shift+Esc"),
+            Arc::new(FixedApproval(
+                ApprovalOutcome::AllowForSession,
+                AtomicUsize::new(0),
+            )),
+            None,
+        )
+        .with_visual_bus(Some(Arc::clone(&bus)));
+
+        let report = runtime
+            .execute_batch(BatchRequest {
+                title: "password keys".to_owned(),
+                thread_id: "th_pwd_keys".to_owned(),
+                run_id: "run_pwd".to_owned(),
+                desktop_target: "direct-host".to_owned(),
+                window_id: Some("w1".to_owned()),
+                actions: vec![
+                    ComputerAction::Key {
+                        combo: "s".to_owned(),
+                        repeat: 1,
+                    },
+                    ComputerAction::HoldKey {
+                        combo: "shift+a".to_owned(),
+                        duration_ms: 50,
+                    },
+                    ComputerAction::Click {
+                        button: MouseButton::Middle,
+                        coordinate: Some([10, 20]),
+                        clicks: 1,
+                        modifiers: Vec::new(),
+                    },
+                ],
+                max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
+            })
+            .await;
+
+        assert_eq!(report.failed_actions, 0);
+        let events = bus.drain();
+        assert_eq!(
+            events[1],
+            CuaVisualEvent::KeyAction {
+                thread_id: "th_pwd_keys".to_owned(),
+                x: None,
+                y: None,
+                action_title: Some("按键".to_owned()),
+            }
+        );
+        assert_eq!(
+            events[2],
+            CuaVisualEvent::KeyAction {
+                thread_id: "th_pwd_keys".to_owned(),
+                x: None,
+                y: None,
+                action_title: Some("按键".to_owned()),
+            }
+        );
+        assert_eq!(
+            events[3],
+            CuaVisualEvent::PointerClick {
+                thread_id: "th_pwd_keys".to_owned(),
+                x: 10.0,
+                y: 20.0,
+                double_click: false,
+                action_title: Some("中键点击".to_owned()),
+            }
+        );
+
+        // Literal `+` combo formatting and snippet truncation edge cases.
+        assert_eq!(format_key_combo_badge("+"), "+");
+        assert_eq!(format_key_combo_badge("cmd++"), "⌘+");
+        assert_eq!(format_key_combo_badge("cmd+shift++"), "⌘⇧+");
+        assert_eq!(format_key_combo_badge("cmd + +"), "⌘+");
+        assert_eq!(
+            concise_text_snippet("hello world 12345").as_deref(),
+            Some("hello world…")
+        );
+        assert_eq!(
+            concise_text_snippet("123456789012   ").as_deref(),
+            Some("123456789012")
+        );
+        assert_eq!(
+            concise_text_snippet(&"x".repeat(100_000)).as_deref(),
+            Some("xxxxxxxxxxxx…")
+        );
+    }
+
+    #[tokio::test]
+    async fn visual_bus_emits_projected_logical_coordinates_for_click_image() {
+        use crate::visual_events::{CuaVisualEvent, CuaVisualEventBus};
+
+        struct RetinaOffsetBackend {
+            app: AppIdentity,
+        }
+
+        impl PlatformBackend for RetinaOffsetBackend {
+            fn execution_tier(&self) -> ExecutionTier {
+                ExecutionTier::DirectHost
+            }
+            fn check_permissions(&self) -> BoxFuture<'_, Result<PermissionStatus, BackendError>> {
+                Box::pin(async {
+                    Ok(PermissionStatus {
+                        os: "macos".to_owned(),
+                        screen_capture: PermissionState::Granted,
+                        accessibility: PermissionState::Granted,
+                        input_injection: PermissionState::Granted,
+                        input_monitoring: PermissionState::Granted,
+                        recommended_tier: ExecutionTier::DirectHost,
+                        guidance: Vec::new(),
+                    })
+                })
+            }
+            fn list_displays(&self) -> BoxFuture<'_, Result<Vec<DisplayInfo>, BackendError>> {
+                Box::pin(async {
+                    Ok(vec![DisplayInfo {
+                        id: "d_left".to_owned(),
+                        name: "Left Retina".to_owned(),
+                        origin_x: -400,
+                        origin_y: 100,
+                        logical_width: 200,
+                        logical_height: 100,
+                        physical_width: 400,
+                        physical_height: 200,
+                        scale_factor: 2.0,
+                        is_primary: false,
+                    }])
+                })
+            }
+            fn list_windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, BackendError>> {
+                let app = self.app.clone();
+                Box::pin(async move {
+                    Ok(vec![WindowInfo {
+                        window_id: "w_retina".to_owned(),
+                        pid: 909,
+                        title: "Notes".to_owned(),
+                        app_name: "Notes".to_owned(),
+                        identity: app,
+                        bounds: RectI32::new(-400, 100, 200, 100),
+                        is_focused: true,
+                        is_minimized: false,
+                        is_sensitive_excluded: false,
+                        subrole: Some("AXStandardWindow".to_owned()),
+                        text_preview: None,
+                        is_main: true,
+                        onscreen: true,
+                    }])
+                })
+            }
+            fn inspect_target<'a>(
+                &'a self,
+                action: &'a ComputerAction,
+                _window_id: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
+                let app = self.app.clone();
+                Box::pin(async move {
+                    Ok(TargetContext {
+                        window: Some(WindowInfo {
+                            window_id: "w_retina".to_owned(),
+                            pid: 909,
+                            title: "Notes".to_owned(),
+                            app_name: "Notes".to_owned(),
+                            identity: app,
+                            bounds: RectI32::new(-400, 100, 200, 100),
+                            is_focused: true,
+                            is_minimized: false,
+                            is_sensitive_excluded: false,
+                            subrole: Some("AXStandardWindow".to_owned()),
+                            text_preview: None,
+                            is_main: true,
+                            onscreen: true,
+                        }),
+                        coordinate: action.target_coordinate(),
+                        window_scoped: true,
+                        ..Default::default()
+                    })
+                })
+            }
+            fn capture_rgba(
+                &self,
+                _window_id: Option<&str>,
+            ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+                Box::pin(async {
+                    Ok(RawCaptureFrame {
+                        width: 400,
+                        height: 200,
+                        rgba: vec![120u8; 400 * 200 * 4],
+                        freshness: CaptureFreshness::Verified,
+                        scope: CaptureScope::Window,
+                        display: DisplayInfo {
+                            id: "d_left".to_owned(),
+                            name: "Left Retina".to_owned(),
+                            origin_x: -400,
+                            origin_y: 100,
+                            logical_width: 200,
+                            logical_height: 100,
+                            physical_width: 400,
+                            physical_height: 200,
+                            scale_factor: 2.0,
+                            is_primary: false,
+                        },
+                        sensitive_rects: Vec::new(),
+                    })
+                })
+            }
+            fn ax_snapshot(
+                &self,
+                _window_id: Option<&str>,
+                _max_depth: u8,
+            ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
+                Box::pin(async { Ok([-300, 150]) })
+            }
+            fn execute_action<'a>(
+                &'a self,
+                action: &'a ComputerAction,
+                _target: &'a TargetContext,
+                _magic: u64,
+            ) -> BoxFuture<'a, Result<crate::ActionExecution, BackendError>> {
+                Box::pin(async move {
+                    Ok(crate::ActionExecution::submitted(format!(
+                        "ok:{}",
+                        action.kind_name()
+                    )))
+                })
+            }
+        }
+
+        let backend = Arc::new(RetinaOffsetBackend {
+            app: AppIdentity::MacOs {
+                bundle_id: "com.apple.Notes".to_owned(),
+                team_id: None,
+                code_signed: true,
+            },
+        });
+        let bus = CuaVisualEventBus::new();
+        let runtime = BatchRuntime::new(
+            backend,
+            PolicyEngine::new(
+                ComputerUseRequirements::default(),
+                ComputerUseConfig::default(),
+            ),
+            DesktopLeaseManager::new(),
+            KillSwitch::new("Ctrl+Shift+Esc"),
+            Arc::new(FixedApproval(
+                ApprovalOutcome::AllowForSession,
+                AtomicUsize::new(0),
+            )),
+            None,
+        )
+        .with_visual_bus(Some(Arc::clone(&bus)));
+
+        // Image is 400x200 mapped to logical rect (-400, 100, 200x100) => scale 2x.
+        // Clicking image pixel [100, 60] projects to logical [-400 + 50, 100 + 30] = [-350, 130].
+        let shot_report = runtime
+            .execute_batch(BatchRequest {
+                title: "shot".to_owned(),
+                thread_id: "th_click_img".to_owned(),
+                run_id: "run_ci".to_owned(),
+                desktop_target: "direct-host".to_owned(),
+                window_id: Some("w_retina".to_owned()),
+                actions: vec![ComputerAction::Screenshot {
+                    window_id: Some("w_retina".to_owned()),
+                }],
+                max_long_edge: 400,
+                max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
+            })
+            .await;
+        assert_eq!(shot_report.failed_actions, 0);
+        let shot_id = shot_report.steps[0]
+            .screenshot_id
+            .clone()
+            .expect("screenshot_id");
+        drop(bus.drain());
+
+        let click_report = runtime
+            .execute_batch(BatchRequest {
+                title: "click image".to_owned(),
+                thread_id: "th_click_img".to_owned(),
+                run_id: "run_ci".to_owned(),
+                desktop_target: "direct-host".to_owned(),
+                window_id: Some("w_retina".to_owned()),
+                actions: vec![ComputerAction::ClickImage {
+                    screenshot_id: Some(shot_id),
+                    coordinate: [100, 60],
+                    button: MouseButton::Left,
+                    clicks: 1,
+                    modifiers: Vec::new(),
+                }],
+                max_long_edge: 400,
+                max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
+            })
+            .await;
+        assert_eq!(click_report.failed_actions, 0);
+        let events = bus.drain();
+        assert!(
+            events.iter().any(|ev| {
+                *ev == CuaVisualEvent::PointerClick {
+                    thread_id: "th_click_img".to_owned(),
+                    x: -350.0,
+                    y: 130.0,
+                    double_click: false,
+                    action_title: Some("点击坐标".to_owned()),
+                }
+            }),
+            "expected ClickImage PointerClick at projected (-350, 130), got {events:?}"
         );
     }
 }

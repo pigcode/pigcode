@@ -11,6 +11,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Maximum number of queued visual events before drop-oldest eviction kicks in.
 pub const MAX_PENDING_VISUAL_EVENTS: usize = 256;
 
+/// Normalizes a logical thread/session identifier for visual telemetry, falling back to
+/// `"default"` when empty or whitespace-only.
+#[must_use]
+pub fn normalize_visual_thread_id(thread_id: &str) -> String {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Transient visual telemetry emitted during Computer Use execution.
