@@ -5362,10 +5362,7 @@ fn render_automation_tool_row(
     let verb = human_automation_tool_verb(short_name, is_running, is_browser);
     let target_pill = clean_automation_summary(tool, short_name);
     let has_output = tool.output.as_deref().is_some_and(|o| !o.trim().is_empty());
-    let is_visual_capture = matches!(
-        short_name,
-        "browser_screenshot" | "computer_screenshot" | "computer_appshot"
-    );
+    let is_browser_screenshot = is_browser && short_name == "browser_screenshot";
     let default_open = show_icon && is_error;
     let block_key = tool_block_key(scope, &tool.id);
     let expanded = state.is_transcript_block_expanded(&block_key, default_open);
@@ -5434,7 +5431,7 @@ fn render_automation_tool_row(
         );
     }
 
-    if is_browser && is_visual_capture && !is_error && !is_running {
+    if is_browser_screenshot && !is_error && !is_running {
         let parsed_out = tool
             .output
             .as_deref()

@@ -18131,12 +18131,37 @@ new file mode 100644
         // Dangling active_tab_id referencing the dropped ComputerUse tab falls back cleanly.
         assert_eq!(layout.active_tab_id.as_deref(), Some("tab:browser:tab-1"));
 
-        // Also verify round-trip through `DesktopUiPrefs` + `apply_ui_prefs`.
+        // Also verify fault-tolerant deserialization: malformed elements, empty/duplicate IDs,
+        // `tab:new:N` sequence advancement, Dark theme applied to restored terminals,
+        // ComputerUse-only layouts, and corrupted `workbenchLayout` preserving unrelated prefs.
+        let noisy_json = serde_json::json!({
+            "tabs": [
+                { "corrupted": 42 },
+                "not-an-object",
+                { "id": "", "kind": "Files", "title": "empty-id" },
+                { "id": "   ", "kind": "Files", "title": "ws-id" },
+                { "id": "tab:cu", "kind": "ComputerUse", "title": "legacy" },
+                { "id": "tab:files", "kind": "Files", "title": "文件（首项）" },
+                { "id": "tab:files", "kind": "Diff", "title": "重复 ID 应被忽略" },
+                { "id": "tab:new:7", "kind": "NewTab", "title": "新标签页" },
+                { "id": "tab:terminal:2", "kind": { "Terminal": 2 }, "title": "终端 2" }
+            ],
+            "activeTabId": "tab:cu"
+        });
+        let noisy: PersistedWorkbenchLayout = serde_json::from_value(noisy_json)
+            .expect("malformed elements and duplicate IDs must be skipped cleanly");
+        let noisy_ids: Vec<&str> = noisy.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(noisy_ids, vec!["tab:files", "tab:new:7", "tab:terminal:2"]);
+        assert_eq!(noisy.tabs[0].kind, WorkbenchTabKind::Files);
+        assert_eq!(noisy.active_tab_id.as_deref(), Some("tab:files"));
+
         let prefs_json = serde_json::json!({
+            "themeMode": "Dark",
             "workbenchLayout": {
                 "tabs": [
                     { "id": "tab:cu", "kind": "ComputerUse", "title": "legacy" },
-                    { "id": "tab:files", "kind": "Files", "title": "文件" }
+                    { "id": "tab:new:7", "kind": "NewTab", "title": "新标签页" },
+                    { "id": "tab:terminal:2", "kind": { "Terminal": 2 }, "title": "终端 2" }
                 ],
                 "activeTabId": "tab:cu"
             }
@@ -18145,9 +18170,192 @@ new file mode 100644
             serde_json::from_value(prefs_json).expect("DesktopUiPrefs with legacy workbenchLayout");
         let mut state = DesktopState::new_live();
         state.apply_ui_prefs(prefs);
-        assert_eq!(state.workbench.tabs.len(), 1);
-        assert_eq!(state.workbench.tabs[0].kind, WorkbenchTabKind::Files);
-        assert_eq!(state.workbench.active_tab_id.as_deref(), Some("tab:files"));
+        assert_eq!(state.workbench.tabs.len(), 2);
+        assert_eq!(state.workbench.active_tab_id.as_deref(), Some("tab:new:7"));
+        assert_eq!(state.workbench.next_new_tab_seq, 8);
+        assert_eq!(state.workbench.next_terminal_seq, 3);
+        assert!(
+            !state
+                .workbench
+                .terminals
+                .get(&2)
+                .expect("restored terminal 2")
+                .light_theme,
+            "restored terminal must inherit Dark theme from DesktopUiPrefs"
+        );
+        state.workbench.open_new_tab();
+        assert_eq!(
+            state.workbench.active_tab_id.as_deref(),
+            Some("tab:new:8"),
+            "subsequent open_new_tab must not collide with restored tab:new:7"
+        );
+
+        // ComputerUse-only layout drops all tabs cleanly without crashing.
+        let cu_only_json = serde_json::json!({
+            "tabs": [
+                { "id": "tab:cu", "kind": "ComputerUse", "title": "legacy" }
+            ],
+            "activeTabId": "tab:cu"
+        });
+        let cu_only: PersistedWorkbenchLayout =
+            serde_json::from_value(cu_only_json).expect("ComputerUse-only layout must deserialize");
+        assert!(cu_only.tabs.is_empty());
+        assert!(cu_only.active_tab_id.is_none());
+        let mut empty_state = DesktopState::new_live();
+        empty_state.workbench.restore_persisted_layout(cu_only);
+        assert!(empty_state.workbench.tabs.is_empty());
+        assert!(empty_state.workbench.active_tab_id.is_none());
+
+        // Corrupted `workbenchLayout` inside `DesktopUiPrefs` must degrade to `None` while
+        // preserving unrelated user settings (theme, onboarding, favorite models).
+        let corrupted_prefs_json = serde_json::json!({
+            "themeMode": "Dark",
+            "onboardingCompleted": true,
+            "favoriteModels": ["claude-sonnet-4"],
+            "workbenchLayout": { "tabs": "not-an-array" }
+        });
+        let corrupted_prefs: DesktopUiPrefs = serde_json::from_value(corrupted_prefs_json)
+            .expect("corrupted workbenchLayout must not fail DesktopUiPrefs deserialization");
+        assert_eq!(corrupted_prefs.theme_mode.as_deref(), Some("Dark"));
+        assert_eq!(corrupted_prefs.onboarding_completed, Some(true));
+        assert_eq!(corrupted_prefs.favorite_models, vec!["claude-sonnet-4"]);
+        assert!(corrupted_prefs.workbench_layout.is_none());
+    }
+
+    #[test]
+    fn slash_computer_live_mode_attaches_skill_from_composer_and_skips_shadowed() {
+        use crate::ui::cua_pip_overlay::CuaPipAction;
+        use pigcode_protocol::{
+            RunId, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
+        };
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1320.0, 860.0),
+            Env::new(true, 2.0),
+        );
+        let active_tid = match &rt.state.home_view {
+            crate::state::HomeView::Thread(tid) => tid.clone(),
+            _ => panic!("expected active thread"),
+        };
+
+        let mk_skill =
+            |id: &str, name: &str, slug: &str, enabled: bool, shadowed_by: Option<&str>| {
+                SkillSummary {
+                    id: id.into(),
+                    name: name.into(),
+                    slug: slug.into(),
+                    description: "test skill".into(),
+                    scope: SkillScope::Global {},
+                    source: SkillSource::ManagedGlobal {},
+                    pack: None,
+                    enabled,
+                    shadowed_by: shadowed_by.map(ToOwned::to_owned),
+                    diagnostic: None,
+                    file_count: 1,
+                    editable: false,
+                }
+            };
+
+        // Simulate live mode before Settings -> Skills is opened: `settings.skills` is empty,
+        // while `composer.available_skills` holds both shadowed and active skills.
+        rt.update(|s, _| {
+            s.settings.skills.clear();
+            s.composer.available_skills = vec![
+                mk_skill(
+                    "shadowed-cu",
+                    "computer-use",
+                    "computer-use",
+                    true,
+                    Some("active-cu"),
+                ),
+                mk_skill("active-cu", "Computer-Use", "computer-use", true, None),
+                mk_skill("disabled-bu", "browser-use", "browser-use", false, None),
+                mk_skill(
+                    "legacy-bu",
+                    "pigcode-browser-use",
+                    "pigcode-browser-use",
+                    true,
+                    None,
+                ),
+            ];
+        });
+
+        rt.update(|s, tx| {
+            let res = s.try_execute_slash_command("/computer 打开计算器", tx);
+            assert!(matches!(res, Some(Some(ref p)) if p.contains("`computer-use`")));
+        });
+        assert_eq!(rt.state.composer.pending_skills.len(), 1);
+        assert_eq!(rt.state.composer.pending_skills[0].id, "active-cu");
+        assert_eq!(rt.state.composer.pending_skills[0].name, "Computer-Use");
+
+        // `/browser` falls back to active legacy `pigcode-browser-use` when new name is disabled.
+        rt.update(|s, tx| {
+            s.composer.pending_skills.clear();
+            let res = s.try_execute_slash_command("/browser 查看文档", tx);
+            assert!(matches!(res, Some(Some(ref p)) if p.contains("`browser-use`")));
+        });
+        assert_eq!(rt.state.composer.pending_skills.len(), 1);
+        assert_eq!(rt.state.composer.pending_skills[0].id, "legacy-bu");
+
+        // Uppercase read-only CUA tools (`MCP__COMPUTER-USE__COMPUTER_WINDOWS`) must hit the
+        // read-only filter and NOT mount a floating preview window.
+        let readonly_upper = ThreadEvent {
+            seq: 1,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_ro".into())),
+            created_at: "2026-12-08T00:00:00Z".into(),
+            payload: ThreadEventPayload::ToolStarted {
+                tool_id: "tc_ro".into(),
+                tool_name: "MCP__COMPUTER-USE__COMPUTER_WINDOWS".into(),
+                summary: None,
+                input: None,
+                parent_tool_use_id: None,
+            },
+        };
+        rt.update(|s, _| s.observe_automation_thread_event(&readonly_upper));
+        assert!(
+            rt.state
+                .cua_pip
+                .visible_windows_for_thread(&active_tid)
+                .is_empty(),
+            "uppercase read-only computer_windows tool must not open a floating CUA card"
+        );
+
+        // CUA FocusTargetApp falls back to `window_preview.label` when `target_app` is placeholder.
+        rt.update(|s, _| {
+            let res = s.cua_pip.upsert_cua_window(
+                &active_tid,
+                Some("run_fb".into()),
+                None,
+                None,
+                Some("win-42"),
+                "桌面控制",
+                "桌面画面已更新".into(),
+                true,
+            );
+            let cache_key = s
+                .cua_pip
+                .window(&active_tid, &res.window_id)
+                .expect("cua window")
+                .preview_cache_key();
+            s.workbench
+                .computer_use_pane
+                .window_previews
+                .entry(cache_key)
+                .or_default()
+                .label = "备忘录".into();
+            s.handle_cua_pip_action(&active_tid, &res.window_id, CuaPipAction::FocusTargetApp);
+        });
+        assert_eq!(
+            rt.state
+                .workbench
+                .computer_use_pane
+                .last_focused_app()
+                .as_deref(),
+            Some("备忘录")
+        );
     }
 
     #[test]
@@ -18283,6 +18491,49 @@ new file mode 100644
                 vec!["index.js"],
             ),
             mk_stdio(
+                "ext:codex:underscore-name",
+                "my_cua_driver",
+                McpServerSource::ExternalCli {
+                    cli: "codex".into(),
+                    path: Some("~/.codex/config.toml".into()),
+                },
+                true,
+                "python3",
+                vec!["server.py"],
+            ),
+            McpServerEntry {
+                id: "ext:http:cua".into(),
+                name: "remote-desktop-mcp".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::Managed {},
+                pack: None,
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:9999/cua-driver/mcp".into(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: Vec::new(),
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: None,
+            },
+            McpServerEntry {
+                id: "ext:sse:cua-underscore".into(),
+                name: "sse-desktop-mcp".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::Managed {},
+                pack: None,
+                transport: McpTransport::Sse {
+                    url: "https://internal.example/cua_driver/sse".into(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: Vec::new(),
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: None,
+            },
+            mk_stdio(
                 "ext:claude:unrelated",
                 "context7",
                 McpServerSource::Managed {},
@@ -18295,8 +18546,8 @@ new file mode 100644
         // When builtin:computer-use is OFF, report zero conflicts.
         assert!(conflicting_external_cua_driver_servers(&servers, false).is_empty());
 
-        // When builtin:computer-use is ON, match enabled external servers by name/id/command/args,
-        // ignoring disabled and `builtin:` servers.
+        // When builtin:computer-use is ON, match enabled external servers by name/id/command/args/url
+        // (supporting both `cua-driver` and `cua_driver`), ignoring disabled and `builtin:` servers.
         let found_ids: Vec<&str> = conflicting_external_cua_driver_servers(&servers, true)
             .into_iter()
             .map(|s| s.id.as_str())
@@ -18308,11 +18559,14 @@ new file mode 100644
                 "ext:claude:by-command",
                 "ext:claude:by-args",
                 "ext:claude:cua-driver-id-only",
+                "ext:codex:underscore-name",
+                "ext:http:cua",
+                "ext:sse:cua-underscore",
             ]
         );
 
-        // End-to-end Settings UI: renders flat-hairline conflict row & clicking "停用外部项"
-        // disables the external MCP in Pigcode and clears the conflict row.
+        // End-to-end Settings UI: 2+ simultaneous conflicting servers sharing the same name render
+        // independent flat-hairline conflict rows and disable buttons that act independently.
         let mut state = DesktopState::default();
         state.toggle_mcp_server("builtin:computer-use", true);
         state.settings.mcp_servers.push(mk_stdio(
@@ -18326,14 +18580,52 @@ new file mode 100644
             "npx",
             vec!["-y", "cua-driver"],
         ));
+        state.settings.mcp_servers.push(mk_stdio(
+            "ext:codex:cua-driver",
+            "cua-driver",
+            McpServerSource::ExternalCli {
+                cli: "codex".into(),
+                path: Some("~/.codex/config.toml".into()),
+            },
+            true,
+            "npx",
+            vec!["-y", "cua_driver"],
+        ));
         state.open_settings(SettingsSection::ComputerUse);
 
-        let mut rt = Runtime::new(state, view, (1320.0, 920.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, view, (1320.0, 960.0), Env::new(true, 2.0));
         rt.frame(0.0);
         assert!(rt.find("settings-cu-open-pane-btn").is_none());
         assert!(rt.find("settings-cu-external-cua-conflict").is_some());
         assert!(rt.find("settings-cu-disable-external-cua").is_some());
+        assert!(rt.find("settings-cu-external-cua-conflict-1").is_some());
+        assert!(rt.find("settings-cu-disable-external-cua-1").is_some());
 
+        // Disabling the second conflict leaves the first enabled and still shown.
+        rt.click("settings-cu-disable-external-cua-1");
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .settings
+                .mcp_servers
+                .iter()
+                .find(|s| s.id == "ext:codex:cua-driver")
+                .is_some_and(|s| !s.enabled),
+            "second disable button must disable only the second external cua-driver MCP"
+        );
+        assert!(
+            rt.state
+                .settings
+                .mcp_servers
+                .iter()
+                .find(|s| s.id == "ext:claude:cua-driver")
+                .is_some_and(|s| s.enabled),
+            "first external cua-driver MCP must remain enabled"
+        );
+        assert!(rt.find("settings-cu-external-cua-conflict").is_some());
+        assert!(rt.find("settings-cu-external-cua-conflict-1").is_none());
+
+        // Disabling the remaining conflict clears all conflict rows.
         rt.click("settings-cu-disable-external-cua");
         rt.frame(0.0);
         assert!(
@@ -18347,6 +18639,53 @@ new file mode 100644
         );
         assert!(rt.find("settings-cu-external-cua-conflict").is_none());
         assert!(rt.find("settings-cu-disable-external-cua").is_none());
+
+        // Remote-host Settings -> ComputerUse view also renders conflict control and disables cleanly.
+        let mut remote_state = DesktopState {
+            live_mode: true,
+            local_host_id: Some(pigcode_protocol::HostId("host_local".into())),
+            ..DesktopState::default()
+        };
+        remote_state.settings.active_host_id = "host_remote".into();
+        remote_state.settings.mcp_servers.push(mk_stdio(
+            "ext:remote:cua-driver",
+            "cua-driver",
+            McpServerSource::ExternalCli {
+                cli: "claude".into(),
+                path: Some("~/.claude.json".into()),
+            },
+            true,
+            "cua-driver",
+            vec![],
+        ));
+        remote_state.open_settings(SettingsSection::ComputerUse);
+        assert!(remote_state.is_configuring_remote_host());
+
+        let mut remote_rt = Runtime::new(remote_state, view, (1320.0, 900.0), Env::new(true, 2.0));
+        remote_rt.frame(0.0);
+        assert!(remote_rt.find("settings-cu-remote-group").is_some());
+        assert!(
+            remote_rt
+                .find("settings-cu-external-cua-conflict")
+                .is_some()
+        );
+        assert!(remote_rt.find("settings-cu-disable-external-cua").is_some());
+        remote_rt.click("settings-cu-disable-external-cua");
+        remote_rt.frame(0.0);
+        assert!(
+            remote_rt
+                .state
+                .settings
+                .mcp_servers
+                .iter()
+                .find(|s| s.id == "ext:remote:cua-driver")
+                .is_some_and(|s| !s.enabled)
+        );
+        assert!(
+            remote_rt
+                .find("settings-cu-external-cua-conflict")
+                .is_none()
+        );
     }
 
     #[test]

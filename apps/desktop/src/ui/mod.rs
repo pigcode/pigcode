@@ -373,20 +373,17 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
         return;
     }
     // Never duplicate status in a floating PiP capsule when the right Workbench already shows the
-    // matching Browser panel (except when tripped for urgent visibility).
-    if !cu_tripped
+    // matching Browser panel (except when CUA emergency stop is active for urgent visibility).
+    if !cu_active
         && state.workbench.open
         && let Some(active) = state.workbench.active_tab()
+        && active.kind == crate::state::WorkbenchTabKind::Browser
     {
-        let wb_covers =
-            bu_active && !cu_active && active.kind == crate::state::WorkbenchTabKind::Browser;
-        if wb_covers {
-            return;
-        }
+        return;
     }
 
     let cursor = t.interactive_cursor();
-    let (dot_color, status_label) = if cu_tripped {
+    let (dot_color, status_label) = if cu_active {
         (t.danger, "桌面控制已急停")
     } else if matches!(
         bp.control_state,
@@ -397,10 +394,8 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
         (t.primary_bg, "Agent 正在操控内置浏览器")
     } else if matches!(bp.control_state, TabControlState::HumanTakenOver { .. }) {
         (t.success, "已由人工接管浏览器")
-    } else if bp.recording {
-        (t.danger, "浏览器录制中")
     } else {
-        (t.success, "桌面控制运行中")
+        (t.danger, "浏览器录制中")
     };
 
     let pill_btn =
@@ -481,17 +476,11 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
             }
             TabControlState::Idle => {}
         }
-    } else if cu_active {
-        capsule = capsule.child(pill_btn(
-            "pip-cu-kill",
-            if cu_tripped {
-                "恢复操控"
-            } else {
-                "紧急停止"
-            },
-            if cu_tripped { t.primary_bg } else { t.danger },
-            |s| s.workbench.computer_use_pane.trip_or_reset_kill_switch(),
-        ));
+    }
+    if cu_active {
+        capsule = capsule.child(pill_btn("pip-cu-kill", "恢复操控", t.primary_bg, |s| {
+            s.workbench.computer_use_pane.trip_or_reset_kill_switch()
+        }));
     }
 
     let wrapper = row()

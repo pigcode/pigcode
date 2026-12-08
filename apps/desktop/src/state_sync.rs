@@ -3202,18 +3202,19 @@ impl DesktopState {
                 }
                 let target_host = self.active_thread_host_id();
                 if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:computer-use") {
-                    self.toggle_mcp_server_on_host(target_host, "builtin:computer-use", true);
+                    self.toggle_mcp_server_on_host(
+                        target_host.clone(),
+                        "builtin:computer-use",
+                        true,
+                    );
                     self.show_toast("已自动启用内置 Computer Use 能力（桌面控制）");
                 }
-                if let Some(skill) = find_enabled_builtin_skill(
-                    &self.settings.skills,
+                if let Some(skill_ref) = self.find_enabled_builtin_skill_on_host(
+                    &target_host,
                     "computer-use",
                     "pigcode-computer-use",
                 ) {
-                    self.composer.push_pending_skill(SkillRef {
-                        id: skill.id.clone(),
-                        name: skill.name.clone(),
-                    });
+                    self.composer.push_pending_skill(skill_ref);
                 }
                 let prompt = format!(
                     "请使用内置 `computer-use` MCP 工具完成以下桌面操作，并在关键步骤遵守安全策略与人工审批：{args}"
@@ -3236,18 +3237,19 @@ impl DesktopState {
                 // tab directly at 45% width + 1280×720 Fit once navigation begins.
                 let target_host = self.active_thread_host_id();
                 if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
-                    self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
+                    self.toggle_mcp_server_on_host(
+                        target_host.clone(),
+                        "builtin:browser-use",
+                        true,
+                    );
                     self.show_toast("已自动启用内置 Browser Use 能力（CEF 浏览器控制）");
                 }
-                if let Some(skill) = find_enabled_builtin_skill(
-                    &self.settings.skills,
+                if let Some(skill_ref) = self.find_enabled_builtin_skill_on_host(
+                    &target_host,
                     "browser-use",
                     "pigcode-browser-use",
                 ) {
-                    self.composer.push_pending_skill(SkillRef {
-                        id: skill.id.clone(),
-                        name: skill.name.clone(),
-                    });
+                    self.composer.push_pending_skill(skill_ref);
                 }
                 let routing_hint = if self.settings.browser_route_agent_to_builtin {
                     "当前已开启「优先使用内置浏览器」，除非用户明确指定使用本机 Chrome，请优先调用 `browser_open` 在内置 CEF 浏览器中执行"
@@ -3269,18 +3271,19 @@ impl DesktopState {
                 }
                 let target_host = self.active_thread_host_id();
                 if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
-                    self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
+                    self.toggle_mcp_server_on_host(
+                        target_host.clone(),
+                        "builtin:browser-use",
+                        true,
+                    );
                     self.show_toast("已自动启用内置 Browser Use 能力（支持附着本机 Chrome 144+）");
                 }
-                if let Some(skill) = find_enabled_builtin_skill(
-                    &self.settings.skills,
+                if let Some(skill_ref) = self.find_enabled_builtin_skill_on_host(
+                    &target_host,
                     "browser-use",
                     "pigcode-browser-use",
                 ) {
-                    self.composer.push_pending_skill(SkillRef {
-                        id: skill.id.clone(),
-                        name: skill.name.clone(),
-                    });
+                    self.composer.push_pending_skill(skill_ref);
                 }
                 let prompt = format!(
                     "请使用内置 `browser-use` MCP 工具中的 `browser_attach_chrome` 连接用户本机已打开远程调试的 Chrome 144+ 标签页完成以下操作：{args}"
@@ -5577,6 +5580,10 @@ impl DesktopState {
         self.pending_restore_thread_id = prefs.last_thread_id;
         if let Some(layout) = prefs.workbench_layout {
             self.workbench.restore_persisted_layout(layout);
+            let light = self.theme_mode != ThemeMode::Dark;
+            for term in self.workbench.terminals.values_mut() {
+                term.set_light_theme(light);
+            }
         }
         for (k, v) in prefs.host_colors {
             let dot = match v.as_str() {
@@ -6720,6 +6727,35 @@ impl DesktopState {
             .is_some_and(|s| s.enabled)
     }
 
+    /// Resolves an active, unshadowed built-in skill for `host_id`, checking the live composer
+    /// skill catalog first (populated before Settings → Skills is opened) and falling back to
+    /// `settings.skills` only when `host_id` matches the host currently loaded into Settings.
+    fn find_enabled_builtin_skill_on_host(
+        &self,
+        host_id: &HostId,
+        primary: &str,
+        legacy: &str,
+    ) -> Option<SkillRef> {
+        if host_id.0 == self.active_composer_host_id()
+            && let Some(skill) =
+                find_enabled_builtin_skill(&self.composer.available_skills, primary, legacy)
+        {
+            return Some(SkillRef {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+            });
+        }
+        if *host_id == self.settings_target_host_id()
+            && let Some(skill) = find_enabled_builtin_skill(&self.settings.skills, primary, legacy)
+        {
+            return Some(SkillRef {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+            });
+        }
+        None
+    }
+
     /// Opens the Workbench `Browser` tab and optionally navigates immediately to `url`.
     pub fn open_workbench_browser(&mut self, url: Option<&str>) {
         self.nav = PrimaryNav::Home;
@@ -6990,9 +7026,11 @@ impl DesktopState {
                 input,
                 ..
             } => {
-                let Some((kind, bare)) = classify_automation_tool(tool_name) else {
+                let Some((kind, bare_raw)) = classify_automation_tool(tool_name) else {
                     return;
                 };
+                let bare_lower = bare_raw.to_ascii_lowercase();
+                let bare = bare_lower.as_str();
                 let run_id = ev.run_id.as_ref().map(|r| r.0.clone());
                 match kind {
                     AutomationPreviewKind::Browser => {
@@ -7162,9 +7200,11 @@ impl DesktopState {
                 output,
                 ..
             } => {
-                let Some((kind, bare)) = classify_automation_tool(tool_name) else {
+                let Some((kind, bare_raw)) = classify_automation_tool(tool_name) else {
                     return;
                 };
+                let bare_lower = bare_raw.to_ascii_lowercase();
+                let bare = bare_lower.as_str();
                 match kind {
                     AutomationPreviewKind::Browser => {
                         let parsed = output
@@ -7527,8 +7567,23 @@ impl DesktopState {
                 if win_snapshot.kind == AutomationPreviewKind::Browser {
                     self.open_browser_from_in_app_pip(&win_snapshot);
                 } else {
-                    let app = win_snapshot.target_app.trim().to_owned();
-                    if !app.is_empty() && app != "桌面控制" && app != "桌面画面" {
+                    let is_placeholder = |s: &str| {
+                        s.is_empty() || s == "桌面控制" || s == "桌面画面" || s == "Agent 桌面画面"
+                    };
+                    let app = {
+                        let primary = win_snapshot.target_app.trim();
+                        if !is_placeholder(primary) {
+                            Some(primary.to_owned())
+                        } else {
+                            self.workbench
+                                .computer_use_pane
+                                .window_preview(&win_snapshot.preview_cache_key())
+                                .map(|wp| wp.label.trim())
+                                .filter(|lbl| !is_placeholder(lbl))
+                                .map(ToOwned::to_owned)
+                        }
+                    };
+                    if let Some(app) = app {
                         self.workbench.computer_use_pane.focus_target_app(&app);
                     } else if let Some(cb) = &self.focus_window_cb {
                         cb();
@@ -14376,14 +14431,15 @@ fn find_enabled_builtin_skill<'a>(
     primary: &str,
     legacy: &str,
 ) -> Option<&'a SkillSummary> {
+    let matches_key = |s: &SkillSummary, key: &str| {
+        s.enabled
+            && s.shadowed_by.is_none()
+            && (s.name.eq_ignore_ascii_case(key) || s.slug.eq_ignore_ascii_case(key))
+    };
     skills
         .iter()
-        .find(|s| s.enabled && (s.name == primary || s.slug == primary))
-        .or_else(|| {
-            skills
-                .iter()
-                .find(|s| s.enabled && (s.name == legacy || s.slug == legacy))
-        })
+        .find(|s| matches_key(s, primary))
+        .or_else(|| skills.iter().find(|s| matches_key(s, legacy)))
 }
 
 pub(crate) fn classify_automation_tool(
@@ -14440,13 +14496,11 @@ pub(crate) fn classify_automation_tool(
             | "browser_close_tab"
     );
     let is_browser_server = lower.starts_with("mcp__browser-use__")
-        || lower.starts_with("mcp__pigcode-browser-use__")
         || lower == "browser-use"
-        || lower == "pigcode-browser-use"
-        || lower.contains("pigcode-browser-use")
         || lower.starts_with("browser-use/")
         || lower.starts_with("browser-use:")
-        || lower.starts_with("browser-use.");
+        || lower.starts_with("browser-use.")
+        || lower.contains("pigcode-browser-use");
     if is_browser_server || is_pigcode_browser {
         return Some((AutomationPreviewKind::Browser, bare));
     }
@@ -14480,13 +14534,11 @@ pub(crate) fn classify_automation_tool(
             | "computer_run"
     );
     let is_computer_server = lower.starts_with("mcp__computer-use__")
-        || lower.starts_with("mcp__pigcode-computer-use__")
         || lower == "computer-use"
-        || lower == "pigcode-computer-use"
-        || lower.contains("pigcode-computer-use")
         || lower.starts_with("computer-use/")
         || lower.starts_with("computer-use:")
-        || lower.starts_with("computer-use.");
+        || lower.starts_with("computer-use.")
+        || lower.contains("pigcode-computer-use");
     if is_computer_server || is_pigcode_computer {
         return Some((AutomationPreviewKind::ComputerUse, bare));
     }

@@ -545,8 +545,9 @@ pub struct PersistedWorkbenchLayout {
     pub active_tab_id: Option<String>,
 }
 
-/// Deserializes a list of persisted [`WorkbenchTab`] entries, silently dropping any removed
-/// legacy tab kind (such as `"ComputerUse"` / `"computer_use"`) or unrecognized variant.
+/// Deserializes a list of persisted [`WorkbenchTab`] entries, silently skipping malformed
+/// entries, empty/duplicate tab IDs, removed legacy tab kinds (such as `"ComputerUse"` /
+/// `"computer_use"`), or unrecognized variants.
 pub fn deserialize_workbench_tabs<'de, D>(deserializer: D) -> Result<Vec<WorkbenchTab>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -564,21 +565,45 @@ where
         preview: bool,
     }
 
-    let raw_tabs = Vec::<RawWorkbenchTab>::deserialize(deserializer)?;
-    let mut tabs = Vec::with_capacity(raw_tabs.len());
-    for raw in raw_tabs {
-        if let Ok(kind) = serde_json::from_value::<WorkbenchTabKind>(raw.kind) {
-            tabs.push(WorkbenchTab {
-                id: raw.id,
-                kind,
-                title: raw.title,
-                badge: raw.badge,
-                closable: raw.closable,
-                preview: raw.preview,
-            });
+    let raw_items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut tabs = Vec::with_capacity(raw_items.len());
+    let mut seen_ids = HashSet::with_capacity(raw_items.len());
+    for item in raw_items {
+        let Ok(raw) = serde_json::from_value::<RawWorkbenchTab>(item) else {
+            continue;
+        };
+        if raw.id.trim().is_empty() {
+            continue;
         }
+        let Ok(kind) = serde_json::from_value::<WorkbenchTabKind>(raw.kind) else {
+            continue;
+        };
+        if !seen_ids.insert(raw.id.clone()) {
+            continue;
+        }
+        tabs.push(WorkbenchTab {
+            id: raw.id,
+            kind,
+            title: raw.title,
+            badge: raw.badge,
+            closable: raw.closable,
+            preview: raw.preview,
+        });
     }
     Ok(tabs)
+}
+
+/// Fault-tolerant deserializer for an optional [`PersistedWorkbenchLayout`] inside
+/// [`crate::host_bridge::DesktopUiPrefs`]: a corrupted `workbenchLayout` value degrades to
+/// `None` instead of failing deserialization of unrelated user preferences.
+pub fn deserialize_optional_workbench_layout<'de, D>(
+    deserializer: D,
+) -> Result<Option<PersistedWorkbenchLayout>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|val| serde_json::from_value::<PersistedWorkbenchLayout>(val).ok()))
 }
 
 impl<'de> Deserialize<'de> for PersistedWorkbenchLayout {
@@ -1135,22 +1160,33 @@ impl WorkbenchState {
     }
 
     pub fn restore_persisted_layout(&mut self, layout: PersistedWorkbenchLayout) {
-        if layout.tabs.is_empty() {
-            return;
-        }
-        for tab in &layout.tabs {
+        let mut seen_ids = HashSet::with_capacity(layout.tabs.len());
+        let mut tabs = Vec::with_capacity(layout.tabs.len());
+        for tab in layout.tabs {
+            if tab.id.trim().is_empty() || !seen_ids.insert(tab.id.clone()) {
+                continue;
+            }
             if let WorkbenchTabKind::Terminal(seq) = tab.kind {
                 self.terminals.entry(seq).or_default();
-                if seq >= self.next_terminal_seq {
-                    self.next_terminal_seq = seq.saturating_add(1);
-                }
+                self.next_terminal_seq = self.next_terminal_seq.max(seq.saturating_add(1));
             }
+            if let Some(seq) = tab
+                .id
+                .strip_prefix("tab:new:")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                self.next_new_tab_seq = self.next_new_tab_seq.max(seq.saturating_add(1));
+            }
+            tabs.push(tab);
+        }
+        if tabs.is_empty() {
+            return;
         }
         self.active_tab_id = layout
             .active_tab_id
-            .filter(|aid| layout.tabs.iter().any(|t| t.id == *aid))
-            .or_else(|| layout.tabs.first().map(|t| t.id.clone()));
-        self.tabs = layout.tabs;
+            .filter(|aid| tabs.iter().any(|t| t.id == *aid))
+            .or_else(|| tabs.first().map(|t| t.id.clone()));
+        self.tabs = tabs;
     }
 
     pub fn active_tab(&self) -> Option<&WorkbenchTab> {

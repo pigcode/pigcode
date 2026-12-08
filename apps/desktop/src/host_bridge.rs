@@ -107,7 +107,11 @@ pub struct DesktopUiPrefs {
     pub auto_check_app_updates: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_ring_instance_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::state::deserialize_optional_workbench_layout"
+    )]
     pub workbench_layout: Option<crate::state::PersistedWorkbenchLayout>,
 }
 

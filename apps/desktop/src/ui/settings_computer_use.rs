@@ -485,7 +485,8 @@ fn build_browser_advanced_group(
 // ============================================================================
 
 fn contains_cua_driver(value: &str) -> bool {
-    value.to_ascii_lowercase().contains("cua-driver")
+    let lower = value.to_ascii_lowercase();
+    lower.contains("cua-driver") || lower.contains("cua_driver")
 }
 
 fn is_enabled_external_cua_driver(server: &McpServerEntry) -> bool {
@@ -525,19 +526,47 @@ pub fn conflicting_external_cua_driver_servers(
         .collect()
 }
 
+fn external_cua_origin_label(server: &McpServerEntry) -> String {
+    match &server.source {
+        McpServerSource::ExternalCli {
+            path: Some(path), ..
+        }
+        | McpServerSource::ProjectFile { path: Some(path) }
+            if !path.trim().is_empty() =>
+        {
+            format!(
+                "{} · {}",
+                crate::composer::mcp_source_badge(&server.source),
+                path.trim()
+            )
+        }
+        _ => {
+            let badge = crate::composer::mcp_source_badge(&server.source);
+            if badge.is_empty() {
+                server.id.clone()
+            } else {
+                badge
+            }
+        }
+    }
+}
+
 fn append_external_cua_conflict_rows(
     mut group: El,
     state: &DesktopState,
     cu_enabled: bool,
     t: &PigcodeTheme,
 ) -> El {
-    for (idx, ext) in
-        conflicting_external_cua_driver_servers(&state.settings.mcp_servers, cu_enabled)
-            .into_iter()
-            .enumerate()
-    {
+    let conflicts =
+        conflicting_external_cua_driver_servers(&state.settings.mcp_servers, cu_enabled);
+    for (idx, ext) in conflicts.iter().copied().enumerate() {
         let ext_id = ext.id.clone();
         let ext_name = ext.name.clone();
+        let duplicate_name = conflicts
+            .iter()
+            .filter(|other| other.name.eq_ignore_ascii_case(&ext.name))
+            .count()
+            > 1;
         let row_key = if idx == 0 {
             "settings-cu-external-cua-conflict".to_owned()
         } else {
@@ -548,13 +577,37 @@ fn append_external_cua_conflict_rows(
         } else {
             format!("settings-cu-disable-external-cua-{idx}")
         };
-        let desc = format!(
-            "外部 MCP「{}」已启用，可能导致 Agent 优先走外部工具而跳过内置虚拟光标与实时预览",
-            ext.name
-        );
+        let (desc, toast_label) = if duplicate_name {
+            let base_origin = external_cua_origin_label(ext);
+            let duplicate_origin = conflicts.iter().any(|other| {
+                other.id != ext.id
+                    && other.name.eq_ignore_ascii_case(&ext.name)
+                    && external_cua_origin_label(other) == base_origin
+            });
+            let origin = if duplicate_origin {
+                format!("{base_origin} · {}", ext.id)
+            } else {
+                base_origin
+            };
+            (
+                format!(
+                    "外部 MCP「{}」（{origin}）已启用，可能导致 Agent 优先走外部工具而跳过内置虚拟光标与实时预览",
+                    ext.name
+                ),
+                format!("已停用外部 MCP「{ext_name}」（{origin}）"),
+            )
+        } else {
+            (
+                format!(
+                    "外部 MCP「{}」已启用，可能导致 Agent 优先走外部工具而跳过内置虚拟光标与实时预览",
+                    ext.name
+                ),
+                format!("已停用外部 MCP「{ext_name}」"),
+            )
+        };
         let disable_btn = pill_secondary_btn(btn_id, "停用外部项", None, false, t, move |s| {
             s.toggle_mcp_server(&ext_id, false);
-            s.show_toast(format!("已停用外部 MCP「{ext_name}」"));
+            s.show_toast(toast_label.clone());
         });
         group = group.child(hairline(t.hairline).w_full()).child(
             settings_flat_row("检测到外部 cua-driver 冲突", desc, disable_btn, t).key(row_key),
