@@ -17960,4 +17960,67 @@ new file mode 100644
             "manual/None run_id preview must stay dismissed after dismiss_window"
         );
     }
+
+    #[test]
+    fn browser_responsive_handles_and_takeover_pill_pin_to_correct_edges() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1440.0, 900.0),
+            Env::new(true, 2.0),
+        );
+        let active_tid = match &rt.state.home_view {
+            crate::state::HomeView::Thread(id) => id.clone(),
+            other => panic!("expected Thread view, got {other:?}"),
+        };
+
+        rt.update(|s, _| {
+            s.open_workbench_browser(Some("http://127.0.0.1:18765/qa_page.html"));
+            s.workbench.browser_pane.connected = true;
+            s.workbench.browser_pane.frame_count = 1;
+            s.workbench.browser_pane.responsive_mode = true;
+            s.workbench.browser_pane.set_responsive_viewport(393, 852);
+            s.workbench.browser_pane.control_state =
+                pigcode_browser_engine::TabControlState::AgentControlled {
+                    thread_id: active_tid.clone(),
+                    run_id: "run_pin_qa".to_owned(),
+                };
+        });
+        rt.frame(0.0);
+        // Second frame picks up `handle_layout` stage bounds into responsive display sizing.
+        rt.frame(0.0);
+
+        let (fx, fy) = rt
+            .find("wb-browser-responsive-frame")
+            .expect("responsive frame");
+        let (rx, ry) = rt
+            .find("wb-browser-resize-right")
+            .expect("right resize handle");
+        let (bx, by) = rt
+            .find("wb-browser-resize-bottom")
+            .expect("bottom resize handle");
+        let (cx, cy) = rt
+            .find("wb-browser-resize-corner")
+            .expect("corner resize handle");
+
+        assert!(
+            rx > fx + 50.0 && (ry - fy).abs() <= 2.0,
+            "right resize handle ({rx}, {ry}) must sit vertically centered along right edge of frame ({fx}, {fy})"
+        );
+        assert!(
+            (bx - fx).abs() <= 2.0 && by > fy + 50.0,
+            "bottom resize handle ({bx}, {by}) must sit horizontally centered along bottom edge of frame ({fx}, {fy})"
+        );
+        assert!(
+            cx > fx + 50.0 && cy > fy + 50.0,
+            "corner resize handle ({cx}, {cy}) must sit at bottom-right corner of frame ({fx}, {fy})"
+        );
+
+        let (vx, vy) = rt.find("wb-browser-viewport-box").expect("viewport box");
+        let (tx, ty) = rt.find("wb-browser-takeover-bar").expect("takeover pill");
+        assert!(
+            (tx - vx).abs() <= 4.0 && ty > vy + 100.0,
+            "takeover pill ({tx}, {ty}) must sit horizontally centered near bottom of viewport ({vx}, {vy})"
+        );
+    }
 }

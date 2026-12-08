@@ -2407,7 +2407,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             // scaled `1280×720` (or custom) viewport card with subtle edge/corner resize handles.
             let right_handle = el()
                 .key("wb-browser-resize-right")
-                .pin(Some(0.0), Some(-8.0), Some(0.0), None)
+                .pin(None, Some(0.0), Some(-8.0), Some(0.0))
                 .w(8.0)
                 .center()
                 .cursor(Cursor::ResizeEw)
@@ -2425,7 +2425,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 .child(el().size(3.0, 28.0).radius(1.5).fill(t.control_border));
             let bottom_handle = el()
                 .key("wb-browser-resize-bottom")
-                .pin(None, Some(0.0), Some(-8.0), Some(0.0))
+                .pin(Some(0.0), None, Some(0.0), Some(-8.0))
                 .h(8.0)
                 .center()
                 .cursor(Cursor::ResizeNs)
@@ -2443,7 +2443,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 .child(el().size(28.0, 3.0).radius(1.5).fill(t.control_border));
             let corner_handle = el()
                 .key("wb-browser-resize-corner")
-                .pin(None, Some(-10.0), Some(-10.0), None)
+                .pin(None, None, Some(-10.0), Some(-10.0))
                 .size(12.0, 12.0)
                 .cursor(Cursor::ResizeNwse)
                 .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
@@ -2650,7 +2650,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
     if let Some(pill) = takeover_pill {
         viewport = viewport.child(
             row()
-                .pin(None, Some(0.0), Some(14.0), Some(0.0))
+                .pin(Some(0.0), None, Some(0.0), Some(14.0))
                 .justify_center()
                 .child(pill),
         );

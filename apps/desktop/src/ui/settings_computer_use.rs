@@ -398,7 +398,7 @@ fn build_browser_advanced_group(
             16.0,
             &state.settings.browser_managed_binary_edit,
             "Chrome 可执行文件",
-            "可执行文件的绝对路径（留空自动发现）",
+            "绝对路径（留空自动发现）",
             t,
             |s| &mut s.settings.browser_managed_binary_edit,
         ))
