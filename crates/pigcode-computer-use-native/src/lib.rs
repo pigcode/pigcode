@@ -22,8 +22,8 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 
 use pigcode_computer_use::{
-    BackendError, DesktopLeaseManager, DisplayInfo, KillSwitch, PasteFormat, PlatformBackend,
-    PolicyEngine, RectI32, RectU32, WindowInfo,
+    BackendError, DesktopLeaseManager, DisplayInfo, KillSwitch, OcclusionProbe, PasteFormat,
+    PlatformBackend, PolicyEngine, RectI32, RectU32, WindowInfo,
 };
 
 #[cfg(target_os = "macos")]
@@ -155,6 +155,172 @@ impl ExcludedWindowRegistry {
             .copied()
             .collect()
     }
+}
+
+/// Front-to-back onscreen window geometry entry used for pure-Rust point occlusion classification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZOrderWindowEntry {
+    pub window_id: u64,
+    pub owner_pid: u32,
+    pub layer: i64,
+    pub alpha: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Classifies whether desktop logical point `(x, y)` is visible on `target_pid` or occluded by
+/// another window, walking `entries` in front-to-back z-order while skipping `excluded` Pigcode
+/// windows, non-standard layers (`layer != 0`), transparent (`alpha <= 0.01`), or zero-sized boxes.
+#[must_use]
+pub fn classify_occlusion_from_z_order(
+    x: f32,
+    y: f32,
+    target_pid: u32,
+    excluded: &ExcludedWindowRegistry,
+    entries: &[ZOrderWindowEntry],
+) -> OcclusionProbe {
+    if !x.is_finite() || !y.is_finite() || target_pid == 0 {
+        return OcclusionProbe::Uncertain;
+    }
+    let px = f64::from(x);
+    let py = f64::from(y);
+    for entry in entries {
+        if entry.window_id != 0 && excluded.contains(entry.window_id) {
+            continue;
+        }
+        if entry.layer != 0 {
+            continue;
+        }
+        if !entry.alpha.is_finite() || entry.alpha <= 0.01 {
+            continue;
+        }
+        if !entry.x.is_finite()
+            || !entry.y.is_finite()
+            || !entry.width.is_finite()
+            || !entry.height.is_finite()
+            || entry.width <= 0.0
+            || entry.height <= 0.0
+        {
+            continue;
+        }
+        if px >= entry.x
+            && px < entry.x + entry.width
+            && py >= entry.y
+            && py < entry.y + entry.height
+        {
+            return if entry.owner_pid == target_pid {
+                OcclusionProbe::Visible
+            } else {
+                OcclusionProbe::Occluded
+            };
+        }
+    }
+    OcclusionProbe::Uncertain
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(crate) struct PollingWindowLiveStream {
+    stopped: Arc<AtomicBool>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+impl pigcode_computer_use::WindowStreamHandle for PollingWindowLiveStream {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+impl Drop for PollingWindowLiveStream {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(crate) fn scale_live_frame_to_max_dim(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    max_dim: u32,
+) -> Option<pigcode_computer_use::LiveFrame> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let cap = max_dim.clamp(128, 1920);
+    let long_edge = width.max(height);
+    if long_edge <= cap {
+        return Some(pigcode_computer_use::LiveFrame {
+            width,
+            height,
+            rgba,
+        });
+    }
+    let scale = f64::from(cap) / f64::from(long_edge);
+    let dst_w = ((f64::from(width) * scale).round() as u32).clamp(1, cap);
+    let dst_h = ((f64::from(height) * scale).round() as u32).clamp(1, cap);
+    let scaled =
+        pigcode_computer_use::imaging::downsample_rgba_exact(&rgba, width, height, dst_w, dst_h)
+            .ok()?;
+    Some(pigcode_computer_use::LiveFrame {
+        width: dst_w,
+        height: dst_h,
+        rgba: scaled,
+    })
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(crate) fn start_polling_window_stream<F>(
+    thread_name: &str,
+    max_dim: u32,
+    fps: u32,
+    on_frame: Arc<dyn Fn(pigcode_computer_use::LiveFrame) + Send + Sync>,
+    capture_fn: F,
+) -> Result<Box<dyn pigcode_computer_use::WindowStreamHandle>, BackendError>
+where
+    F: Fn() -> Result<pigcode_computer_use::backend::RawCaptureFrame, BackendError>
+        + Send
+        + 'static,
+{
+    let fps_clamped = fps.clamp(1, 8);
+    let frame_interval = std::time::Duration::from_millis((1000 / u64::from(fps_clamped)).max(1));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_worker = Arc::clone(&stopped);
+
+    std::thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            let sleep_chunk = std::time::Duration::from_millis(20);
+            while !stopped_worker.load(Ordering::Acquire) {
+                let tick_start = std::time::Instant::now();
+                if let Ok(raw) = capture_fn()
+                    && !stopped_worker.load(Ordering::Acquire)
+                    && let Some(live) =
+                        scale_live_frame_to_max_dim(raw.width, raw.height, raw.rgba, max_dim)
+                {
+                    on_frame(live);
+                }
+                while !stopped_worker.load(Ordering::Acquire) {
+                    let elapsed = tick_start.elapsed();
+                    if elapsed >= frame_interval {
+                        break;
+                    }
+                    let remaining = frame_interval - elapsed;
+                    std::thread::sleep(remaining.min(sleep_chunk));
+                }
+            }
+        })
+        .map_err(|err| BackendError::Execution(format!("无法启动实时预览采集线程: {err}")))?;
+
+    Ok(Box::new(PollingWindowLiveStream { stopped }))
 }
 
 /// OS privacy/automation permission categories surfaced in Pigcode's Desktop Computer Use pane.
@@ -1364,5 +1530,231 @@ mod tests {
         assert!(!reg.contains(42));
         assert!(reg.contains(100));
         assert!(reg.contains(200));
+    }
+
+    #[test]
+    fn classify_occlusion_from_z_order_handles_excluded_layers_alpha_and_hit_order() {
+        let excluded = ExcludedWindowRegistry::new();
+        excluded.add(10); // Pigcode main window / overlay
+
+        let entries = vec![
+            // Excluded Pigcode window sitting directly on top — must be skipped.
+            ZOrderWindowEntry {
+                window_id: 10,
+                owner_pid: 9999,
+                layer: 0,
+                alpha: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 1000.0,
+                height: 1000.0,
+            },
+            // Non-standard overlay layer — must be skipped.
+            ZOrderWindowEntry {
+                window_id: 11,
+                owner_pid: 8888,
+                layer: 25,
+                alpha: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 1000.0,
+                height: 1000.0,
+            },
+            // Nearly invisible window (alpha <= 0.01) — must be skipped.
+            ZOrderWindowEntry {
+                window_id: 12,
+                owner_pid: 7777,
+                layer: 0,
+                alpha: 0.01,
+                x: 0.0,
+                y: 0.0,
+                width: 1000.0,
+                height: 1000.0,
+            },
+            // Zero-sized window — must be skipped.
+            ZOrderWindowEntry {
+                window_id: 13,
+                owner_pid: 6666,
+                layer: 0,
+                alpha: 1.0,
+                x: 100.0,
+                y: 100.0,
+                width: 0.0,
+                height: 200.0,
+            },
+            // Real third-party occluder covering [0..200, 0..200).
+            ZOrderWindowEntry {
+                window_id: 20,
+                owner_pid: 200,
+                layer: 0,
+                alpha: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            // Target window covering [100..500, 100..500).
+            ZOrderWindowEntry {
+                window_id: 30,
+                owner_pid: 100,
+                layer: 0,
+                alpha: 1.0,
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 400.0,
+            },
+        ];
+
+        // Overlapped area hits frontmost other-pid window (200) -> Occluded.
+        assert_eq!(
+            classify_occlusion_from_z_order(150.0, 150.0, 100, &excluded, &entries),
+            OcclusionProbe::Occluded
+        );
+        // Exposed area of target window (100) after skipping excluded/overlay/transparent -> Visible.
+        assert_eq!(
+            classify_occlusion_from_z_order(300.0, 300.0, 100, &excluded, &entries),
+            OcclusionProbe::Visible
+        );
+        // Half-open boundary check: right/bottom edges [x+w, y+h) are outside.
+        assert_eq!(
+            classify_occlusion_from_z_order(200.0, 200.0, 100, &excluded, &entries),
+            OcclusionProbe::Visible
+        );
+        assert_eq!(
+            classify_occlusion_from_z_order(500.0, 500.0, 100, &excluded, &entries),
+            OcclusionProbe::Uncertain
+        );
+        // Point outside all windows -> Uncertain.
+        assert_eq!(
+            classify_occlusion_from_z_order(900.0, 900.0, 100, &excluded, &entries),
+            OcclusionProbe::Uncertain
+        );
+        // Invalid coordinates or target_pid == 0 -> Uncertain.
+        assert_eq!(
+            classify_occlusion_from_z_order(f32::NAN, 300.0, 100, &excluded, &entries),
+            OcclusionProbe::Uncertain
+        );
+        assert_eq!(
+            classify_occlusion_from_z_order(300.0, f32::INFINITY, 100, &excluded, &entries),
+            OcclusionProbe::Uncertain
+        );
+        assert_eq!(
+            classify_occlusion_from_z_order(300.0, 300.0, 0, &excluded, &entries),
+            OcclusionProbe::Uncertain
+        );
+    }
+
+    #[test]
+    fn polling_window_live_stream_delivers_scaled_frames_and_stops_cleanly() {
+        use pigcode_computer_use::backend::RawCaptureFrame;
+        use pigcode_computer_use::{CaptureFreshness, CaptureScope, LiveFrame};
+        use std::sync::atomic::AtomicUsize;
+
+        let frames = Arc::new(AtomicUsize::new(0));
+        let last_dims = Arc::new(std::sync::Mutex::new((0u32, 0u32)));
+        let frames_cb = Arc::clone(&frames);
+        let dims_cb = Arc::clone(&last_dims);
+
+        let handle = start_polling_window_stream(
+            "pigcode-test-poll-stream",
+            200,
+            8,
+            Arc::new(move |frame: LiveFrame| {
+                assert_eq!(frame.rgba.len(), (frame.width * frame.height * 4) as usize);
+                *dims_cb.lock().unwrap() = (frame.width, frame.height);
+                frames_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            || {
+                Ok(RawCaptureFrame {
+                    width: 400,
+                    height: 200,
+                    rgba: vec![255u8; 400 * 200 * 4],
+                    display: DisplayInfo {
+                        id: "d".to_owned(),
+                        name: "d".to_owned(),
+                        origin_x: 0,
+                        origin_y: 0,
+                        logical_width: 400,
+                        logical_height: 200,
+                        physical_width: 400,
+                        physical_height: 200,
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    freshness: CaptureFreshness::Unverified,
+                    scope: CaptureScope::Window,
+                    sensitive_rects: Vec::new(),
+                })
+            },
+        )
+        .expect("start polling stream");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while frames.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(frames.load(Ordering::Relaxed) >= 1);
+        assert_eq!(*last_dims.lock().unwrap(), (200, 100));
+
+        // Stop must be fast, idempotent, and safe to drop.
+        handle.stop();
+        handle.stop();
+        drop(handle);
+    }
+
+    #[test]
+    fn polling_window_live_stream_stop_inside_callback_never_deadlocks() {
+        use pigcode_computer_use::backend::RawCaptureFrame;
+        use pigcode_computer_use::{CaptureFreshness, CaptureScope, LiveFrame, WindowStreamHandle};
+
+        let slot: Arc<std::sync::Mutex<Option<Box<dyn WindowStreamHandle>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let done = Arc::new(AtomicBool::new(false));
+        let slot_cb = Arc::clone(&slot);
+        let done_cb = Arc::clone(&done);
+
+        let handle = start_polling_window_stream(
+            "pigcode-test-self-stop",
+            128,
+            8,
+            Arc::new(move |_frame: LiveFrame| {
+                if let Some(h) = slot_cb.lock().unwrap().take() {
+                    h.stop();
+                    drop(h);
+                    done_cb.store(true, Ordering::Release);
+                }
+            }),
+            || {
+                Ok(RawCaptureFrame {
+                    width: 64,
+                    height: 64,
+                    rgba: vec![0u8; 64 * 64 * 4],
+                    display: DisplayInfo {
+                        id: "d".to_owned(),
+                        name: "d".to_owned(),
+                        origin_x: 0,
+                        origin_y: 0,
+                        logical_width: 64,
+                        logical_height: 64,
+                        physical_width: 64,
+                        physical_height: 64,
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    },
+                    freshness: CaptureFreshness::Unverified,
+                    scope: CaptureScope::Window,
+                    sensitive_rects: Vec::new(),
+                })
+            },
+        )
+        .expect("start self-stop stream");
+        *slot.lock().unwrap() = Some(handle);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.load(Ordering::Acquire));
     }
 }

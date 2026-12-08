@@ -32,7 +32,8 @@ pub mod visual_events;
 
 pub use backend::{
     ActionDelivery, ActionExecution, ActionReceipt, ActionRetry, ActionVerification, BackendError,
-    CaptureFreshness, CaptureScope, PlatformBackend, StubPlatformBackend,
+    CaptureFreshness, CaptureScope, LiveFrame, PlatformBackend, StubPlatformBackend,
+    WindowStreamHandle,
 };
 pub use batch_runtime::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, BatchExecutionReport, BatchRequest,

@@ -30,14 +30,15 @@ use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::{
     ActionDelivery, ActionExecution, ActionVerification, AppIdentity, AxNode, BackendError,
     CaptureFreshness, ComputerAction, DesktopLeaseManager, DisplayInfo, ExecutionTier, KillSwitch,
-    KillSwitchReason, MouseButton, PermissionState, PermissionStatus, PlatformBackend,
-    PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
-    resolve_text_selection_range,
+    KillSwitchReason, LiveFrame, MouseButton, OcclusionProbe, PermissionState, PermissionStatus,
+    PlatformBackend, PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
+    WindowStreamHandle, resolve_text_selection_range,
 };
 
 use crate::{
-    ExcludedWindowRegistry, HardwareKillSwitchGuard, OsPermissionKind, ax_snapshot_prefix,
-    compute_sensitive_rects, input_window, verify_window,
+    ExcludedWindowRegistry, HardwareKillSwitchGuard, OsPermissionKind, ZOrderWindowEntry,
+    ax_snapshot_prefix, classify_occlusion_from_z_order, compute_sensitive_rects, input_window,
+    verify_window,
 };
 
 // ---------------------------------------------------------------------------
@@ -93,6 +94,7 @@ struct CGRect {
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT64_TYPE: c_long = 4;
+const K_CF_NUMBER_FLOAT64_TYPE: c_long = 6;
 const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
 const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
 const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
@@ -415,10 +417,9 @@ fn cf_to_string(cf: CFTypeRef) -> Option<String> {
     }
 }
 
-fn cf_dict_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
-    let k = cf_str(key)?;
-    // SAFETY: `dict` is a valid CFDictionaryRef and `k` is a live CFStringRef.
-    let val = unsafe { CFDictionaryGetValue(dict, k.as_ptr()) };
+fn cf_dict_i64_key(dict: CFDictionaryRef, key: CFStringRef) -> Option<i64> {
+    // SAFETY: `dict` is a valid CFDictionaryRef and `key` is a live CFStringRef.
+    let val = unsafe { CFDictionaryGetValue(dict, key) };
     if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
         return None;
     }
@@ -429,6 +430,23 @@ fn cf_dict_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
     (ok != 0).then_some(out)
 }
 
+fn cf_dict_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
+    let k = cf_str(key)?;
+    cf_dict_i64_key(dict, k.as_ptr())
+}
+
+fn cf_dict_f64_key(dict: CFDictionaryRef, key: CFStringRef) -> Option<f64> {
+    // SAFETY: `dict` is a valid CFDictionaryRef and `key` is a live CFStringRef.
+    let val = unsafe { CFDictionaryGetValue(dict, key) };
+    if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+        return None;
+    }
+    let mut out: f64 = 0.0;
+    // SAFETY: verified CFNumberRef; reads 64-bit IEEE 754 float into aligned stack slot.
+    let ok = unsafe { CFNumberGetValue(val, K_CF_NUMBER_FLOAT64_TYPE, (&raw mut out).cast()) };
+    (ok != 0).then_some(out)
+}
+
 fn cf_dict_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
     let k = cf_str(key)?;
     // SAFETY: `dict` is a valid CFDictionaryRef and `k` is a live CFStringRef.
@@ -436,11 +454,10 @@ fn cf_dict_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
     cf_to_string(val)
 }
 
-fn cf_dict_rect(dict: CFDictionaryRef, key: &str) -> Option<RectI32> {
-    let k = cf_str(key)?;
+fn cf_dict_cg_rect_key(dict: CFDictionaryRef, key: CFStringRef) -> Option<CGRect> {
     // SAFETY: verifies value is CFDictionary before passing to CGRectMakeWithDictionaryRepresentation.
     unsafe {
-        let val = CFDictionaryGetValue(dict, k.as_ptr());
+        let val = CFDictionaryGetValue(dict, key);
         if val.is_null() || CFGetTypeID(val) != CFDictionaryGetTypeID() {
             return None;
         }
@@ -448,13 +465,19 @@ fn cf_dict_rect(dict: CFDictionaryRef, key: &str) -> Option<RectI32> {
         if !CGRectMakeWithDictionaryRepresentation(val, &mut rect) {
             return None;
         }
-        Some(RectI32::new(
-            rect.origin.x.round() as i32,
-            rect.origin.y.round() as i32,
-            rect.size.width.round().max(0.0) as u32,
-            rect.size.height.round().max(0.0) as u32,
-        ))
+        Some(rect)
     }
+}
+
+fn cf_dict_rect(dict: CFDictionaryRef, key: &str) -> Option<RectI32> {
+    let k = cf_str(key)?;
+    let rect = cf_dict_cg_rect_key(dict, k.as_ptr())?;
+    Some(RectI32::new(
+        rect.origin.x.round() as i32,
+        rect.origin.y.round() as i32,
+        rect.size.width.round().max(0.0) as u32,
+        rect.size.height.round().max(0.0) as u32,
+    ))
 }
 
 fn ax_copy_attr(elem: AXUIElementRef, attr: &str) -> Option<CfOwned> {
@@ -1126,6 +1149,21 @@ impl MacOsNativeBackend {
         relative: u32,
         include_overlay_sensitive: bool,
     ) -> Result<Vec<WindowInfo>, BackendError> {
+        self.window_info_with_preview(
+            options,
+            relative,
+            include_overlay_sensitive,
+            !include_overlay_sensitive,
+        )
+    }
+
+    fn window_info_with_preview(
+        &self,
+        options: u32,
+        relative: u32,
+        include_overlay_sensitive: bool,
+        include_ax_preview: bool,
+    ) -> Result<Vec<WindowInfo>, BackendError> {
         // SAFETY: CoreGraphics returns retained CFArrayRef of CFDictionaryRef window entries.
         let Some(arr) = CfOwned::new(unsafe {
             CGWindowListCopyWindowInfo(
@@ -1206,7 +1244,7 @@ impl MacOsNativeBackend {
                 is_main: is_focused,
                 onscreen,
             };
-            if !include_overlay_sensitive && out.len() < 12 && !is_sensitive_excluded {
+            if include_ax_preview && out.len() < 12 && !is_sensitive_excluded {
                 let (subrole, text_preview, is_main) = ax_window_metadata_preview(&info);
                 info.subrole = subrole;
                 info.text_preview = text_preview;
@@ -1215,6 +1253,103 @@ impl MacOsNativeBackend {
             out.push(info);
         }
         Ok(out)
+    }
+
+    fn probe_point_occlusion_sync(&self, x: f32, y: f32, target_pid: u32) -> OcclusionProbe {
+        if !x.is_finite() || !y.is_finite() || target_pid == 0 {
+            return OcclusionProbe::Uncertain;
+        }
+        // SAFETY: CoreGraphics returns a retained CFArrayRef of front-to-back onscreen window dicts.
+        let Some(arr) = CfOwned::new(unsafe {
+            CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            )
+        }) else {
+            return OcclusionProbe::Uncertain;
+        };
+        // SAFETY: verify runtime type ID before calling CFArray APIs.
+        if unsafe { CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() } {
+            return OcclusionProbe::Uncertain;
+        }
+        let (Some(key_number), Some(key_pid), Some(key_layer), Some(key_alpha), Some(key_bounds)) = (
+            cf_str("kCGWindowNumber"),
+            cf_str("kCGWindowOwnerPID"),
+            cf_str("kCGWindowLayer"),
+            cf_str("kCGWindowAlpha"),
+            cf_str("kCGWindowBounds"),
+        ) else {
+            return OcclusionProbe::Uncertain;
+        };
+
+        // SAFETY: `arr` is a verified CFArrayRef; count and type ID queries are pure reads.
+        let count = unsafe { CFArrayGetCount(arr.as_ptr()) };
+        let dict_ty = unsafe { CFDictionaryGetTypeID() };
+        let mut entries = Vec::with_capacity(count.max(0) as usize);
+
+        for i in 0..count {
+            // SAFETY: index is within `[0, count)` of verified CFArrayRef.
+            let dict = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), i) };
+            if dict.is_null() || unsafe { CFGetTypeID(dict) != dict_ty } {
+                continue;
+            }
+            let Some(rect) = cf_dict_cg_rect_key(dict, key_bounds.as_ptr()) else {
+                continue;
+            };
+            let window_id = cf_dict_i64_key(dict, key_number.as_ptr())
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0);
+            let owner_pid = cf_dict_i64_key(dict, key_pid.as_ptr())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let layer = cf_dict_i64_key(dict, key_layer.as_ptr()).unwrap_or(-1);
+            let alpha = cf_dict_f64_key(dict, key_alpha.as_ptr()).unwrap_or(1.0);
+            entries.push(ZOrderWindowEntry {
+                window_id,
+                owner_pid,
+                layer,
+                alpha,
+                x: rect.origin.x,
+                y: rect.origin.y,
+                width: rect.size.width,
+                height: rect.size.height,
+            });
+        }
+
+        classify_occlusion_from_z_order(x, y, target_pid, &self.excluded, &entries)
+    }
+
+    fn start_window_stream_sync(
+        &self,
+        window_id: &str,
+        max_dim: u32,
+        fps: u32,
+        on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync>,
+    ) -> Result<Box<dyn WindowStreamHandle>, BackendError> {
+        // SAFETY: pure preflight boolean query.
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(BackendError::PermissionDenied(
+                "尚未授予 macOS「录屏与系统录音」权限，请在系统设置开启后重试".to_owned(),
+            ));
+        }
+        let cg_window_id = window_id
+            .parse::<u32>()
+            .map_err(|_| BackendError::NotFound("无效的 macOS 窗口 ID".to_owned()))?;
+        let windows =
+            self.window_info_with_preview(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, 0, false, false)?;
+        let win = input_window(windows, Some(window_id), None)?;
+        if !win.onscreen {
+            return Err(BackendError::NotFound(
+                "目标窗口当前未在屏幕上显示".to_owned(),
+            ));
+        }
+        crate::macos_capture::start_window_live_stream(
+            cg_window_id,
+            win.pid,
+            max_dim,
+            fps,
+            on_frame,
+        )
     }
 
     async fn capture_fresh_frame(
@@ -1788,6 +1923,7 @@ impl MacOsNativeBackend {
                 BackendError::ActionNotDelivered(_)
                     | BackendError::PermissionDenied(_)
                     | BackendError::NotConnected { .. }
+                    | BackendError::Unsupported(_)
             ),
         };
         if could_have_changed_ui {
@@ -2276,6 +2412,20 @@ impl PlatformBackend for MacOsNativeBackend {
         synthetic_event_magic: u64,
     ) -> BoxFuture<'a, Result<ActionExecution, BackendError>> {
         Box::pin(async move { self.execute_action_sync(action, target, synthetic_event_magic) })
+    }
+
+    fn start_window_stream(
+        &self,
+        window_id: &str,
+        max_dim: u32,
+        fps: u32,
+        on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync>,
+    ) -> Result<Box<dyn WindowStreamHandle>, BackendError> {
+        self.start_window_stream_sync(window_id, max_dim, fps, on_frame)
+    }
+
+    fn probe_point_occlusion(&self, x: f32, y: f32, target_pid: u32) -> OcclusionProbe {
+        self.probe_point_occlusion_sync(x, y, target_pid)
     }
 }
 
@@ -3127,5 +3277,34 @@ mod tests {
         assert_eq!(with_opts, direct);
         let target = detect_permission_target_macos();
         assert!(!target.display_name.is_empty());
+    }
+
+    #[test]
+    fn macos_probe_point_occlusion_guards_invalid_inputs_and_runs_safely() {
+        let backend = MacOsNativeBackend::new(ExcludedWindowRegistry::new());
+        assert_eq!(
+            backend.probe_point_occlusion(f32::NAN, 100.0, 123),
+            OcclusionProbe::Uncertain
+        );
+        assert_eq!(
+            backend.probe_point_occlusion(100.0, f32::INFINITY, 123),
+            OcclusionProbe::Uncertain
+        );
+        assert_eq!(
+            backend.probe_point_occlusion(100.0, 100.0, 0),
+            OcclusionProbe::Uncertain
+        );
+        // Live CoreGraphics query must never crash even with an arbitrary coordinate/PID.
+        let _probe = backend.probe_point_occlusion(10.0, 10.0, u32::MAX);
+    }
+
+    #[test]
+    fn macos_start_window_stream_rejects_unknown_window_id() {
+        let backend = MacOsNativeBackend::new(ExcludedWindowRegistry::new());
+        let res = backend.start_window_stream("not-a-valid-window-id", 640, 4, Arc::new(|_| {}));
+        assert!(matches!(
+            res,
+            Err(BackendError::NotFound(_) | BackendError::PermissionDenied(_))
+        ));
     }
 }

@@ -23,8 +23,9 @@ use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::geometry::{VirtualDesktopBounds, global_to_windows_sendinput_abs};
 use pigcode_computer_use::{
     ActionExecution, ActionVerification, AppIdentity, AxNode, BackendError, CaptureFreshness,
-    ComputerAction, DisplayInfo, ExecutionTier, MouseButton, PermissionState, PermissionStatus,
-    PlatformBackend, PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
+    ComputerAction, DisplayInfo, ExecutionTier, LiveFrame, MouseButton, OcclusionProbe,
+    PermissionState, PermissionStatus, PlatformBackend, PolicyEngine, RectI32, ScrollDirection,
+    TargetContext, WindowInfo, WindowStreamHandle,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT,
@@ -76,15 +77,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_RESTORE, SetForegroundWindow, ShowWindow, WindowFromPhysicalPoint,
+    EnumWindows, GA_ROOT, GW_HWNDNEXT, GetAncestor, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    WindowFromPhysicalPoint, WindowFromPoint,
 };
 use windows_sys::core::BOOL;
 
 use crate::windows_accessibility::{self as uia, ElementRef};
-use crate::{ExcludedWindowRegistry, compute_sensitive_rects, input_window, verify_window};
+use crate::{
+    ExcludedWindowRegistry, compute_sensitive_rects, input_window, start_polling_window_stream,
+    verify_window,
+};
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const WHEEL_DELTA: i32 = 120;
@@ -1090,6 +1095,113 @@ impl PlatformBackend for WindowsNativeBackend {
                 0,
             ));
         })
+    }
+
+    fn start_window_stream(
+        &self,
+        window_id: &str,
+        max_dim: u32,
+        fps: u32,
+        on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync>,
+    ) -> Result<Box<dyn WindowStreamHandle>, BackendError> {
+        let win = input_window(self.list_windows_sync()?, Some(window_id), None)?;
+        let backend = self.clone();
+        let wid = win.window_id;
+        start_polling_window_stream("pigcode-cu-win-stream", max_dim, fps, on_frame, move || {
+            backend.capture_rgba_sync(Some(&wid))
+        })
+    }
+
+    fn probe_point_occlusion(&self, x: f32, y: f32, target_pid: u32) -> OcclusionProbe {
+        if !x.is_finite() || !y.is_finite() || target_pid == 0 {
+            return OcclusionProbe::Uncertain;
+        }
+        let rx = f64::from(x).round();
+        let ry = f64::from(y).round();
+        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rx)
+            || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&ry)
+        {
+            return OcclusionProbe::Uncertain;
+        }
+        let _dpi = PhysicalDpi::enter();
+        let pt = POINT {
+            x: rx as i32,
+            y: ry as i32,
+        };
+        // SAFETY: Win32 hit-test returning an opaque HWND under `pt` without dereferencing it.
+        let hit = unsafe { WindowFromPoint(pt) };
+        if hit.is_null() {
+            return OcclusionProbe::Uncertain;
+        }
+        // SAFETY: resolves top-level ancestor HWND for non-null `hit`.
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let mut candidate = if root.is_null() { hit } else { root };
+
+        let is_excluded_hwnd = |hwnd: HWND| self.excluded.contains(hwnd as usize as u64);
+        if !is_excluded_hwnd(candidate) && !is_excluded_hwnd(hit) {
+            let mut pid: u32 = 0;
+            // SAFETY: queries owning PID of top-level HWND into stack slot.
+            unsafe {
+                GetWindowThreadProcessId(candidate, &mut pid);
+            }
+            return if pid == 0 {
+                OcclusionProbe::Uncertain
+            } else if pid == target_pid {
+                OcclusionProbe::Visible
+            } else {
+                OcclusionProbe::Occluded
+            };
+        }
+
+        // Point landed on one of Pigcode's own excluded windows/overlays; walk behind it in z-order.
+        for _ in 0..256 {
+            // SAFETY: traverses next sibling top-level HWND in z-order.
+            candidate = unsafe { GetWindow(candidate, GW_HWNDNEXT) };
+            if candidate.is_null() {
+                break;
+            }
+            if is_excluded_hwnd(candidate) {
+                continue;
+            }
+            // SAFETY: read-only visibility and minimized checks on valid sibling HWND.
+            if unsafe { IsWindowVisible(candidate) == 0 || IsIconic(candidate) != 0 } {
+                continue;
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            // SAFETY: queries top-level frame bounds (preferring DWM extended frame bounds).
+            let got_rect = unsafe {
+                DwmGetWindowAttribute(
+                    candidate,
+                    DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                    (&raw mut rect).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                ) == 0
+                    || GetWindowRect(candidate, &mut rect) != 0
+            };
+            if !got_rect || rect.right <= rect.left || rect.bottom <= rect.top {
+                continue;
+            }
+            if pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom {
+                let mut pid: u32 = 0;
+                // SAFETY: queries owning PID of the hit non-excluded top-level HWND.
+                unsafe {
+                    GetWindowThreadProcessId(candidate, &mut pid);
+                }
+                return if pid == 0 {
+                    OcclusionProbe::Uncertain
+                } else if pid == target_pid {
+                    OcclusionProbe::Visible
+                } else {
+                    OcclusionProbe::Occluded
+                };
+            }
+        }
+        OcclusionProbe::Uncertain
     }
 }
 

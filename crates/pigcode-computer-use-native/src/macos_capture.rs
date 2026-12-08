@@ -2,14 +2,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
-use objc2_core_media::CMSampleBuffer;
+use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetDataSize, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
@@ -19,13 +20,21 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
-    SCWindow,
+    SCStreamDelegate, SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus, SCStreamOutput,
+    SCStreamOutputType, SCWindow,
 };
-use pigcode_computer_use::BackendError;
+use pigcode_computer_use::{BackendError, LiveFrame, WindowStreamHandle};
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(3);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+const LIVE_START_TIMEOUT: Duration = Duration::from_secs(3);
+const LIVE_STOP_TIMEOUT: Duration = Duration::from_millis(750);
+const DEFAULT_LIVE_WIDTH_PT: f64 = 1280.0;
+const DEFAULT_LIVE_HEIGHT_PT: f64 = 720.0;
+const MIN_LIVE_DIM: u32 = 128;
+const MAX_LIVE_DIM: u32 = 1920;
+const MIN_LIVE_FPS: u32 = 1;
+const MAX_LIVE_FPS: u32 = 15;
 
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
@@ -94,6 +103,341 @@ impl PigcodeCaptureOutput {
         let allocated = Self::alloc().set_ivars(state);
         // SAFETY: NSObject's designated initializer needs no arguments.
         unsafe { msg_send![super(allocated), init] }
+    }
+}
+
+struct LiveOutputState {
+    stopped: Arc<AtomicBool>,
+    on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync>,
+    external_stop: SyncSender<()>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements. All ivars are thread-safe (`Arc<AtomicBool>`,
+    // `Send + Sync` callback, and `SyncSender<()>`).
+    #[unsafe(super(NSObject))]
+    #[ivars = LiveOutputState]
+    struct PigcodeLiveStreamOutput;
+
+    unsafe impl NSObjectProtocol for PigcodeLiveStreamOutput {}
+
+    unsafe impl SCStreamOutput for PigcodeLiveStreamOutput {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn stream_did_output_sample_buffer_of_type(
+            &self,
+            _stream: &SCStream,
+            sample: &CMSampleBuffer,
+            output_type: SCStreamOutputType,
+        ) {
+            autoreleasepool(|_| {
+                let state = self.ivars();
+                if output_type != SCStreamOutputType::Screen
+                    || state.stopped.load(Ordering::Acquire)
+                    || !is_live_frame_ready(sample)
+                {
+                    return;
+                }
+                // SAFETY: the checked sample belongs to this ScreenCaptureKit screen callback.
+                let Some(buffer) = (unsafe { sample.image_buffer() }) else {
+                    return;
+                };
+                let Ok(pixels) = copy_pixels(&buffer) else {
+                    return;
+                };
+                if state.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                (state.on_frame)(LiveFrame {
+                    width: pixels.width,
+                    height: pixels.height,
+                    rgba: pixels.rgba,
+                });
+            });
+        }
+    }
+
+    unsafe impl SCStreamDelegate for PigcodeLiveStreamOutput {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_did_stop_with_error(&self, _stream: &SCStream, _error: Option<&NSError>) {
+            let state = self.ivars();
+            state.stopped.store(true, Ordering::Release);
+            let _sent = state.external_stop.try_send(()).is_ok();
+        }
+    }
+);
+
+impl PigcodeLiveStreamOutput {
+    fn new(state: LiveOutputState) -> Retained<Self> {
+        let allocated = Self::alloc().set_ivars(state);
+        // SAFETY: NSObject's designated initializer needs no arguments.
+        unsafe { msg_send![super(allocated), init] }
+    }
+}
+
+struct RunningLiveStream {
+    stream: Retained<SCStream>,
+    output: Retained<PigcodeLiveStreamOutput>,
+    _queue: DispatchRetained<DispatchQueue>,
+}
+
+struct MacOsWindowLiveStream {
+    stopped: Arc<AtomicBool>,
+    stop_tx: Mutex<Option<SyncSender<()>>>,
+}
+
+impl WindowStreamHandle for MacOsWindowLiveStream {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(tx) = self
+            .stop_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _sent = tx.try_send(()).is_ok();
+        }
+    }
+}
+
+impl Drop for MacOsWindowLiveStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn compute_live_stream_dimensions(
+    width_points: f64,
+    height_points: f64,
+    scale: f64,
+    max_dim: u32,
+) -> (u32, u32) {
+    let even_cap = (max_dim.clamp(MIN_LIVE_DIM, MAX_LIVE_DIM) & !1).max(2);
+    let (w_pt, h_pt) = if width_points.is_finite()
+        && height_points.is_finite()
+        && width_points >= 1.0
+        && height_points >= 1.0
+    {
+        (width_points, height_points)
+    } else {
+        (DEFAULT_LIVE_WIDTH_PT, DEFAULT_LIVE_HEIGHT_PT)
+    };
+    let safe_scale = if scale.is_finite() && scale >= 1.0 {
+        scale.min(4.0)
+    } else {
+        1.0
+    };
+    let src_w = w_pt * safe_scale;
+    let src_h = h_pt * safe_scale;
+    let long_edge = src_w.max(src_h).max(1.0);
+    let ratio = (f64::from(even_cap) / long_edge).min(1.0);
+    let out_w = ((src_w * ratio).round().clamp(2.0, f64::from(even_cap)) as u32) & !1;
+    let out_h = ((src_h * ratio).round().clamp(2.0, f64::from(even_cap)) as u32) & !1;
+    (out_w.max(2), out_h.max(2))
+}
+
+fn teardown_sc_stream(stream: &SCStream, output: &PigcodeLiveStreamOutput) {
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let stop_handler = RcBlock::new(move |_error: *mut NSError| {
+        let _sent = done_tx.try_send(()).is_ok();
+    });
+    // SAFETY: `stream` and `output` remain retained on this controller thread until after
+    // ScreenCaptureKit's stop completion (or bounded timeout) and output removal finish.
+    unsafe {
+        stream.stopCaptureWithCompletionHandler(Some(&stop_handler));
+    }
+    let _stopped = done_rx.recv_timeout(LIVE_STOP_TIMEOUT).is_ok();
+    let output_proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(output);
+    // SAFETY: detaches the registered screen output before dropping `stream` and `output`.
+    unsafe {
+        let _removed = stream
+            .removeStreamOutput_type_error(output_proto, SCStreamOutputType::Screen)
+            .is_ok();
+    }
+}
+
+pub(super) fn start_window_live_stream(
+    window_id: u32,
+    pid: u32,
+    max_dim: u32,
+    fps: u32,
+    on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync>,
+) -> Result<Box<dyn WindowStreamHandle>, BackendError> {
+    let fps_clamped = fps.clamp(MIN_LIVE_FPS, MAX_LIVE_FPS);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_worker = Arc::clone(&stopped);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), BackendError>>(1);
+    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+    let external_stop = stop_tx.clone();
+
+    std::thread::Builder::new()
+        .name("pigcode-cu-live-stream".to_owned())
+        .spawn(move || {
+            // Drain startup autoreleases (SCShareableContent, SCWindow arrays, etc.) before
+            // parking this controller thread for the stream's lifetime.
+            let setup = autoreleasepool(|_| -> Result<RunningLiveStream, BackendError> {
+                let catalog = catalog()?;
+                // SAFETY: `window` is retained by `catalog.0` while building the filter.
+                let (filter, win_rect) = unsafe {
+                    let window = catalog
+                        .0
+                        .windows()
+                        .into_iter()
+                        .find(|candidate| {
+                            candidate.windowID() == window_id
+                                && candidate
+                                    .owningApplication()
+                                    .is_some_and(|app| app.processID() == pid as i32)
+                        })
+                        .ok_or_else(|| {
+                            BackendError::NotFound("目标窗口已关闭或进程已改变".to_owned())
+                        })?;
+                    let rect = window.frame();
+                    let filter = SCContentFilter::initWithDesktopIndependentWindow(
+                        SCContentFilter::alloc(),
+                        &window,
+                    );
+                    (filter, rect)
+                };
+
+                let output = PigcodeLiveStreamOutput::new(LiveOutputState {
+                    stopped: Arc::clone(&stopped_worker),
+                    on_frame,
+                    external_stop,
+                });
+                let output_proto: &ProtocolObject<dyn SCStreamOutput> =
+                    ProtocolObject::from_ref(&*output);
+                let delegate_proto: &ProtocolObject<dyn SCStreamDelegate> =
+                    ProtocolObject::from_ref(&*output);
+                let queue = DispatchQueue::new("dev.pigcode.computer-use.live-stream", None);
+
+                // SAFETY: `filter`, `config`, `output`, and `queue` are valid retained objects.
+                // macOS 14+ selectors are checked via `respondsToSelector` for macOS 13 safety.
+                let stream = unsafe {
+                    let scale = if filter.respondsToSelector(sel!(pointPixelScale)) {
+                        f64::from(filter.pointPixelScale()).max(1.0)
+                    } else {
+                        2.0
+                    };
+                    let (out_w, out_h) = compute_live_stream_dimensions(
+                        win_rect.size.width,
+                        win_rect.size.height,
+                        scale,
+                        max_dim,
+                    );
+                    let config = SCStreamConfiguration::new();
+                    config.setWidth(out_w as usize);
+                    config.setHeight(out_h as usize);
+                    config.setPixelFormat(kCVPixelFormatType_32BGRA);
+                    config.setShowsCursor(false);
+                    config.setScalesToFit(true);
+                    config.setQueueDepth(3);
+                    config.setMinimumFrameInterval(CMTime::new(1, fps_clamped as i32));
+                    if config.respondsToSelector(sel!(setIgnoreShadowsSingleWindow:)) {
+                        config.setIgnoreShadowsSingleWindow(true);
+                    }
+                    let stream = SCStream::initWithFilter_configuration_delegate(
+                        SCStream::alloc(),
+                        &filter,
+                        &config,
+                        Some(delegate_proto),
+                    );
+                    stream
+                        .addStreamOutput_type_sampleHandlerQueue_error(
+                            output_proto,
+                            SCStreamOutputType::Screen,
+                            Some(&queue),
+                        )
+                        .map_err(|error| capture_error(error.localizedDescription().to_string()))?;
+                    stream
+                };
+
+                let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), BackendError>>(1);
+                let start_handler = RcBlock::new(move |error: *mut NSError| {
+                    // SAFETY: ScreenCaptureKit supplies this error object for the callback's lifetime.
+                    let res = if let Some(error) = unsafe { error.as_ref() } {
+                        Err(capture_error(error.localizedDescription().to_string()))
+                    } else {
+                        Ok(())
+                    };
+                    drop(start_tx.try_send(res));
+                });
+                // SAFETY: `stream`, `output`, and `queue` stay alive on this thread until after
+                // teardown finishes.
+                unsafe {
+                    stream.startCaptureWithCompletionHandler(Some(&start_handler));
+                }
+
+                match start_rx.recv_timeout(LIVE_START_TIMEOUT) {
+                    Ok(Ok(())) => Ok(RunningLiveStream {
+                        stream,
+                        output,
+                        _queue: queue,
+                    }),
+                    Ok(Err(err)) => {
+                        stopped_worker.store(true, Ordering::Release);
+                        // SAFETY: detach output before dropping the failed stream.
+                        unsafe {
+                            let _removed = stream
+                                .removeStreamOutput_type_error(
+                                    output_proto,
+                                    SCStreamOutputType::Screen,
+                                )
+                                .is_ok();
+                        }
+                        Err(err)
+                    }
+                    Err(_) => {
+                        stopped_worker.store(true, Ordering::Release);
+                        teardown_sc_stream(&stream, &output);
+                        Err(capture_error("启动持久化窗口实时预览流超时"))
+                    }
+                }
+            });
+
+            let running = match setup {
+                Ok(running) => {
+                    if ready_tx.try_send(Ok(())).is_err() {
+                        stopped_worker.store(true, Ordering::Release);
+                        autoreleasepool(|_| {
+                            teardown_sc_stream(&running.stream, &running.output);
+                        });
+                        return;
+                    }
+                    running
+                }
+                Err(err) => {
+                    drop(ready_tx.try_send(Err(err)));
+                    return;
+                }
+            };
+
+            // Keep `stream`, `output`, and `_queue` alive until `stop()`, `Drop`, or
+            // `SCStreamDelegate::stream_didStopWithError` signals shutdown.
+            let _signaled = stop_rx.recv().is_ok();
+            stopped_worker.store(true, Ordering::Release);
+            autoreleasepool(|_| {
+                teardown_sc_stream(&running.stream, &running.output);
+                drop(running);
+            });
+        })
+        .map_err(|err| capture_error(format!("无法启动实时预览流线程: {err}")))?;
+
+    let total_timeout = CATALOG_TIMEOUT + LIVE_START_TIMEOUT + Duration::from_secs(1);
+    match ready_rx.recv_timeout(total_timeout) {
+        Ok(Ok(())) => Ok(Box::new(MacOsWindowLiveStream {
+            stopped,
+            stop_tx: Mutex::new(Some(stop_tx)),
+        })),
+        Ok(Err(err)) => {
+            stopped.store(true, Ordering::Release);
+            let _sent = stop_tx.try_send(()).is_ok();
+            Err(err)
+        }
+        Err(_) => {
+            stopped.store(true, Ordering::Release);
+            let _sent = stop_tx.try_send(()).is_ok();
+            Err(capture_error("等待持久化窗口实时预览流就绪超时"))
+        }
     }
 }
 
@@ -291,6 +635,30 @@ fn capture_on_worker(
     result
 }
 
+fn sample_frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+    // SAFETY: the documented sample attachments are a toll-free bridged array of dictionaries.
+    // `SCStreamFrameInfoStatus` holds an NSNumber wrapping `SCFrameStatus`.
+    unsafe {
+        let attachments = sample.sample_attachments_array(false)?;
+        let attachments =
+            &*((&*attachments as *const _) as *const NSArray<NSDictionary<NSString, NSObject>>);
+        let info = attachments.firstObject()?;
+        let status = info
+            .objectForKey(SCStreamFrameInfoStatus)?
+            .downcast::<NSNumber>()
+            .ok()?;
+        Some(SCFrameStatus(status.longLongValue() as isize))
+    }
+}
+
+fn accepts_live_frame(status: SCFrameStatus) -> bool {
+    matches!(status, SCFrameStatus::Complete | SCFrameStatus::Started)
+}
+
+fn is_live_frame_ready(sample: &CMSampleBuffer) -> bool {
+    sample_frame_status(sample).is_some_and(accepts_live_frame)
+}
+
 fn is_fresh_frame(sample: &CMSampleBuffer, after: u64) -> bool {
     // SAFETY: the documented sample attachments are a toll-free bridged array of dictionaries.
     // The keys below have NSNumber values. Check the dynamic value type before using it.
@@ -387,5 +755,62 @@ mod tests {
         assert!(!accepts_frame(SCFrameStatus::Complete, None, 11));
         assert!(!accepts_frame(SCFrameStatus::Idle, Some(12), 11));
         assert!(!accepts_frame(SCFrameStatus::Blank, Some(12), 11));
+    }
+
+    #[test]
+    fn live_stream_accepts_continuous_complete_frames_and_rejects_idle_or_blank() {
+        assert!(accepts_live_frame(SCFrameStatus::Complete));
+        assert!(accepts_live_frame(SCFrameStatus::Started));
+        assert!(!accepts_live_frame(SCFrameStatus::Idle));
+        assert!(!accepts_live_frame(SCFrameStatus::Blank));
+        assert!(!accepts_live_frame(SCFrameStatus::Suspended));
+        assert!(!accepts_live_frame(SCFrameStatus::Stopped));
+    }
+
+    #[test]
+    fn compute_live_stream_dimensions_produces_even_aspect_preserving_clamped_sizes() {
+        assert_eq!(
+            compute_live_stream_dimensions(1440.0, 900.0, 2.0, 1280),
+            (1280, 800)
+        );
+        // Never upscales smaller windows, still rounds to even dimensions.
+        assert_eq!(
+            compute_live_stream_dimensions(500.0, 301.0, 1.0, 1280),
+            (500, 300)
+        );
+        // Clamps max_dim to [128, 1920] and handles zero / non-finite fallback safely.
+        assert_eq!(
+            compute_live_stream_dimensions(4000.0, 2000.0, 2.0, 5000),
+            (1920, 960)
+        );
+        assert_eq!(
+            compute_live_stream_dimensions(4000.0, 2000.0, 2.0, 64),
+            (128, 64)
+        );
+        assert_eq!(
+            compute_live_stream_dimensions(0.0, 0.0, 2.0, 800),
+            (800, 450)
+        );
+        assert_eq!(
+            compute_live_stream_dimensions(f64::NAN, f64::INFINITY, f64::NAN, 501),
+            (500, 280)
+        );
+    }
+
+    #[test]
+    fn macos_live_stream_handle_stop_and_drop_are_idempotent_and_non_blocking() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let handle = MacOsWindowLiveStream {
+            stopped: Arc::clone(&stopped),
+            stop_tx: Mutex::new(Some(tx)),
+        };
+        handle.stop();
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_ok());
+        // Second explicit stop + Drop must be no-op and never block.
+        handle.stop();
+        drop(handle);
+        assert!(rx.try_recv().is_err());
     }
 }

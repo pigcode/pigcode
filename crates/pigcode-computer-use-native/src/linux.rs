@@ -6,15 +6,15 @@
 //! and Wayland XDG Desktop Portal / AT-SPI2 environment diagnostics.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::{
     ActionExecution, ActionVerification, AppIdentity, AxNode, BackendError, CaptureFreshness,
-    CaptureScope, ComputerAction, DisplayInfo, ExecutionTier, MouseButton, PermissionState,
-    PermissionStatus, PlatformBackend, PolicyEngine, RectI32, ScrollDirection, TargetContext,
-    WindowInfo,
+    CaptureScope, ComputerAction, DisplayInfo, ExecutionTier, LiveFrame, MouseButton,
+    OcclusionProbe, PermissionState, PermissionStatus, PlatformBackend, PolicyEngine, RectI32,
+    ScrollDirection, TargetContext, WindowInfo, WindowStreamHandle,
 };
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
@@ -26,7 +26,10 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use crate::linux_accessibility::{self as atspi, ElementRef, X11SnapshotTarget};
-use crate::{ExcludedWindowRegistry, compute_sensitive_rects, input_window, verify_window};
+use crate::{
+    ExcludedWindowRegistry, compute_sensitive_rects, input_window, start_polling_window_stream,
+    verify_window,
+};
 
 /// RAII isolated headless display guard (`Xvfb :<n> -screen 0 WxHx24 -nolisten tcp`).
 /// Enables zero-focus-contention Computer Use on Linux (including pure Wayland hosts).
@@ -85,11 +88,12 @@ impl Drop for HeadlessDisplayGuard {
 }
 
 /// Concrete Linux [`PlatformBackend`].
+#[derive(Clone)]
 pub struct LinuxNativeBackend {
     excluded: ExcludedWindowRegistry,
     display_name: Option<String>,
     headless_display: bool,
-    ax_cache: Mutex<HashMap<String, ElementRef>>,
+    ax_cache: Arc<Mutex<HashMap<String, ElementRef>>>,
 }
 
 impl LinuxNativeBackend {
@@ -105,7 +109,7 @@ impl LinuxNativeBackend {
             excluded,
             display_name,
             headless_display,
-            ax_cache: Mutex::new(HashMap::new()),
+            ax_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1316,6 +1320,34 @@ impl PlatformBackend for LinuxNativeBackend {
                 }
             }
         })
+    }
+
+    fn start_window_stream(
+        &self,
+        window_id: &str,
+        max_dim: u32,
+        fps: u32,
+        on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync>,
+    ) -> Result<Box<dyn WindowStreamHandle>, BackendError> {
+        if window_id.starts_with("atspi:") {
+            return Err(BackendError::Unsupported(
+                "Wayland AT-SPI 窗口不支持持久化实时预览流".to_owned(),
+            ));
+        }
+        let win = input_window(self.list_windows_sync()?, Some(window_id), None)?;
+        let backend = self.clone();
+        let wid = win.window_id;
+        start_polling_window_stream(
+            "pigcode-cu-linux-stream",
+            max_dim,
+            fps,
+            on_frame,
+            move || backend.capture_rgba_sync(Some(&wid)),
+        )
+    }
+
+    fn probe_point_occlusion(&self, _x: f32, _y: f32, _target_pid: u32) -> OcclusionProbe {
+        OcclusionProbe::Visible
     }
 }
 

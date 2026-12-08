@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::Serialize;
 use thiserror::Error;
@@ -194,6 +195,20 @@ pub struct RawCaptureFrame {
     pub sensitive_rects: Vec<RectU32>,
 }
 
+/// Single straight-alpha RGBA8 frame pushed by a persistent live preview window stream.
+#[derive(Debug, Clone)]
+pub struct LiveFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// RAII handle controlling a running background live preview stream. Dropping or calling `stop()`
+/// guarantees native capture resources (e.g. macOS `SCStream`) are torn down without GPU leaks.
+pub trait WindowStreamHandle: Send + Sync {
+    fn stop(&self);
+}
+
 /// Errors produced by an OS Computer Use backend.
 #[derive(Debug, Error)]
 pub enum BackendError {
@@ -203,6 +218,8 @@ pub enum BackendError {
     NotFound(String),
     #[error("platform capability not yet connected on {os}: {detail}")]
     NotConnected { os: &'static str, detail: String },
+    #[error("unsupported backend capability: {0}")]
+    Unsupported(String),
     #[error("desktop input or capture failed: {0}")]
     Execution(String),
     #[error("{0}")]
@@ -221,7 +238,7 @@ impl BackendError {
 
     pub(crate) fn failed_action_receipt(&self) -> ActionReceipt {
         match self {
-            Self::PermissionDenied(_) => ActionReceipt::blocked(),
+            Self::PermissionDenied(_) | Self::Unsupported(_) => ActionReceipt::blocked(),
             Self::ActionNotDelivered(_) | Self::NotConnected { .. } => {
                 ActionReceipt::not_delivered()
             }
@@ -355,6 +372,31 @@ pub trait PlatformBackend: Send + Sync {
     /// Best-effort release of any held OS modifier keys / mouse buttons after an abort or kill-switch.
     fn release_held_inputs(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+
+    /// Starts a persistent background live preview stream for `window_id`, pushing straight-alpha
+    /// RGBA8 frames to `on_frame` scaled within `max_dim` at up to `fps` frames per second.
+    fn start_window_stream(
+        &self,
+        _window_id: &str,
+        _max_dim: u32,
+        _fps: u32,
+        _on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync>,
+    ) -> Result<Box<dyn WindowStreamHandle>, BackendError> {
+        Err(BackendError::Unsupported(
+            "当前后端不支持持久化实时预览流".to_owned(),
+        ))
+    }
+
+    /// Probes whether desktop logical point `(x, y)` is currently visible on `target_pid` or
+    /// occluded by another non-excluded window.
+    fn probe_point_occlusion(
+        &self,
+        _x: f32,
+        _y: f32,
+        _target_pid: u32,
+    ) -> crate::ghost_cursor::OcclusionProbe {
+        crate::ghost_cursor::OcclusionProbe::Visible
     }
 }
 
@@ -512,5 +554,25 @@ impl PlatformBackend for StubPlatformBackend {
                 detail: "OS input injection FFI pending Phase 2 wiring".to_owned(),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ghost_cursor::OcclusionProbe;
+
+    #[test]
+    fn stub_backend_default_stream_is_unsupported_and_occlusion_is_visible() {
+        let backend = StubPlatformBackend;
+        let err = match backend.start_window_stream("1", 640, 4, Arc::new(|_frame| {})) {
+            Ok(_) => panic!("stub backend must reject live stream"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, BackendError::Unsupported(_)));
+        assert_eq!(
+            backend.probe_point_occlusion(100.0, 200.0, 42),
+            OcclusionProbe::Visible
+        );
     }
 }
