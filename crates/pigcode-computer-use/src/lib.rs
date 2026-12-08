@@ -44,7 +44,8 @@ pub use ghost_cursor::{
     CLICK_RIPPLE_DURATION_SECS, CURSOR_DISPLAY_FOOTPRINT_PT, ClickRipple, CursorColorSet,
     DEFAULT_CURSOR_FILL, GhostCursorSession, IDLE_FADE_SECS, MAX_GLIDE_SECS, OcclusionProbe,
     SEED_OFFSET_PT, SESSION_PALETTE, UNCERTAIN_OCCLUSION_GRACE_TICKS, darken_hsl,
-    derive_session_colors, rasterize_cursor_rgba, sanitize_badge_title, session_palette_index,
+    derive_session_colors, rasterize_cursor_rgba, rasterize_cursor_rgba_into, sanitize_badge_title,
+    session_palette_index,
 };
 pub use imaging::{
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE, DEFAULT_MAX_TOOL_RESPONSE_BYTES,

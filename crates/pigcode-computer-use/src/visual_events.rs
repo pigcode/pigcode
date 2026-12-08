@@ -77,8 +77,11 @@ impl CuaVisualEvent {
         }
     }
 
-    fn is_lifecycle(&self) -> bool {
-        matches!(self, Self::TurnEnded { .. } | Self::SessionClosed { .. })
+    fn is_preserved(&self) -> bool {
+        matches!(
+            self,
+            Self::TargetBound { .. } | Self::TurnEnded { .. } | Self::SessionClosed { .. }
+        )
     }
 }
 
@@ -116,29 +119,34 @@ impl CuaVisualEventBus {
     }
 
     /// Registers or replaces the wake callback invoked whenever an event is emitted.
+    ///
+    /// Any previously registered callback is dropped after releasing the internal mutex.
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        let mut guard = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(wake);
+        let prev = {
+            let mut guard = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.replace(wake)
+        };
+        drop(prev);
     }
 
     /// Enqueues a visual event and wakes the registered UI consumer (if any).
     ///
-    /// When the queue reaches [`MAX_PENDING_VISUAL_EVENTS`], the oldest non-lifecycle event is
-    /// evicted first so `TurnEnded` and `SessionClosed` are never dropped ahead of motion events.
-    /// Internal locks are always released before invoking the wake callback.
+    /// When the queue reaches [`MAX_PENDING_VISUAL_EVENTS`], the oldest motion event is evicted
+    /// first so `TargetBound`, `TurnEnded`, and `SessionClosed` are never dropped ahead of motion
+    /// events. Internal locks are always released before invoking the wake callback.
     pub fn emit(&self, event: CuaVisualEvent) {
         {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if queue.len() >= MAX_PENDING_VISUAL_EVENTS {
-                if let Some(evict_idx) = queue.iter().position(|e| !e.is_lifecycle()) {
+                if let Some(evict_idx) = queue.iter().position(|e| !e.is_preserved()) {
                     queue.remove(evict_idx);
                     queue.push_back(event);
-                } else if event.is_lifecycle() {
+                } else if event.is_preserved() {
                     queue.pop_front();
                     queue.push_back(event);
                 }
-                // If the queue is already full exclusively of lifecycle events and the incoming
-                // event is non-lifecycle, drop the incoming motion event to preserve lifecycle state.
+                // If the queue is already full exclusively of preserved events and the incoming
+                // event is a motion event, drop the incoming motion event.
             } else {
                 queue.push_back(event);
             }
@@ -252,10 +260,16 @@ mod tests {
     }
 
     #[test]
-    fn overflow_preserves_turn_ended_and_session_closed_ahead_of_motion_events() {
+    fn overflow_preserves_target_bound_turn_ended_and_session_closed_ahead_of_motion_events() {
         let bus = CuaVisualEventBus::new();
 
-        // Emit lifecycle events early, then flood with > MAX_PENDING_VISUAL_EVENTS motion events.
+        // Emit binding and lifecycle events early, then flood with > MAX_PENDING_VISUAL_EVENTS motion events.
+        bus.emit(CuaVisualEvent::TargetBound {
+            thread_id: "bind-early".into(),
+            pid: Some(777),
+            window_id: Some("win-1".into()),
+            app_name: "Finder".into(),
+        });
         bus.emit(CuaVisualEvent::TurnEnded {
             thread_id: "turn-early".into(),
         });
@@ -276,12 +290,21 @@ mod tests {
         assert_eq!(drained.len(), MAX_PENDING_VISUAL_EVENTS);
         assert_eq!(
             drained[0],
+            CuaVisualEvent::TargetBound {
+                thread_id: "bind-early".into(),
+                pid: Some(777),
+                window_id: Some("win-1".into()),
+                app_name: "Finder".into(),
+            }
+        );
+        assert_eq!(
+            drained[1],
             CuaVisualEvent::TurnEnded {
                 thread_id: "turn-early".into()
             }
         );
         assert_eq!(
-            drained[1],
+            drained[2],
             CuaVisualEvent::SessionClosed {
                 thread_id: "closed-early".into()
             }
@@ -355,6 +378,35 @@ mod tests {
             drained
                 .iter()
                 .all(|ev| matches!(ev, CuaVisualEvent::TurnEnded { .. }))
+        );
+    }
+
+    #[test]
+    fn all_lifecycle_overflow_evicts_oldest_and_keeps_latest_fifo() {
+        let bus = CuaVisualEventBus::new();
+
+        for i in 0..MAX_PENDING_VISUAL_EVENTS {
+            bus.emit(CuaVisualEvent::TurnEnded {
+                thread_id: format!("t-{i}"),
+            });
+        }
+        bus.emit(CuaVisualEvent::SessionClosed {
+            thread_id: "newest".into(),
+        });
+
+        let drained = bus.drain();
+        assert_eq!(drained.len(), MAX_PENDING_VISUAL_EVENTS);
+        assert_eq!(
+            drained[0],
+            CuaVisualEvent::TurnEnded {
+                thread_id: "t-1".into()
+            }
+        );
+        assert_eq!(
+            drained.last(),
+            Some(&CuaVisualEvent::SessionClosed {
+                thread_id: "newest".into()
+            })
         );
     }
 }

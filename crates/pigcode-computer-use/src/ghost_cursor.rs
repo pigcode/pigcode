@@ -224,8 +224,10 @@ fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
 /// `BADGE_MAX_CHARS - 1` scalar characters followed by `'…'`.
 #[must_use]
 pub fn sanitize_badge_title(raw: &str) -> Option<String> {
-    let mut cleaned = String::with_capacity(raw.len());
+    let mut cleaned = String::with_capacity(raw.len().min(BADGE_MAX_CHARS * 4 + 4));
     let mut pending_space = false;
+    let mut char_count = 0usize;
+    let mut truncate_byte_idx = 0usize;
 
     for ch in raw.chars() {
         if ch.is_whitespace() {
@@ -234,24 +236,36 @@ pub fn sanitize_badge_title(raw: &str) -> Option<String> {
             }
         } else if !ch.is_control() {
             if pending_space {
+                if char_count == BADGE_MAX_CHARS {
+                    cleaned.truncate(truncate_byte_idx);
+                    cleaned.push('…');
+                    return Some(cleaned);
+                }
+                if char_count == BADGE_MAX_CHARS - 1 {
+                    truncate_byte_idx = cleaned.len();
+                }
                 cleaned.push(' ');
+                char_count += 1;
                 pending_space = false;
             }
+            if char_count == BADGE_MAX_CHARS {
+                cleaned.truncate(truncate_byte_idx);
+                cleaned.push('…');
+                return Some(cleaned);
+            }
+            if char_count == BADGE_MAX_CHARS - 1 {
+                truncate_byte_idx = cleaned.len();
+            }
             cleaned.push(ch);
+            char_count += 1;
         }
     }
 
     if cleaned.is_empty() {
-        return None;
+        None
+    } else {
+        Some(cleaned)
     }
-
-    if cleaned.chars().count() <= BADGE_MAX_CHARS {
-        return Some(cleaned);
-    }
-
-    let mut truncated: String = cleaned.chars().take(BADGE_MAX_CHARS - 1).collect();
-    truncated.push('…');
-    Some(truncated)
 }
 
 /// Result of probing whether the target window beneath the ghost cursor is visible to the user.
@@ -274,6 +288,9 @@ impl ClickRipple {
     /// Returns normalized animation progress in `0.0..=1.0`.
     #[must_use]
     pub fn progress(&self) -> f32 {
+        if !self.elapsed.is_finite() {
+            return 1.0;
+        }
         (self.elapsed / CLICK_RIPPLE_DURATION_SECS).clamp(0.0, 1.0)
     }
 }
@@ -362,7 +379,11 @@ impl GhostCursorSession {
         if !self.visible {
             return 0.0;
         }
-        (self.idle_alpha * self.occlusion_alpha).clamp(0.0, 1.0)
+        let alpha = self.idle_alpha * self.occlusion_alpha;
+        if !alpha.is_finite() {
+            return 0.0;
+        }
+        alpha.clamp(0.0, 1.0)
     }
 
     /// Returns `true` while visible and active kinematics, click ripples, or idle fade-out require ticking.
@@ -405,9 +426,16 @@ impl GhostCursorSession {
         let (start_x, start_y) = if !self.placed {
             let sx = tx - SEED_OFFSET_PT * SEED_DIAG_FACTOR;
             let sy = ty - SEED_OFFSET_PT * SEED_DIAG_FACTOR;
+            self.placed = true;
+            if !sx.is_finite() || !sy.is_finite() {
+                self.x = tx;
+                self.y = ty;
+                self.heading_rad = BASE_HEADING_RAD;
+                self.phase = MotionPhase::Idle;
+                return;
+            }
             self.x = sx;
             self.y = sy;
-            self.placed = true;
             (sx, sy)
         } else {
             (self.x, self.y)
@@ -416,7 +444,8 @@ impl GhostCursorSession {
         let dx = tx - start_x;
         let dy = ty - start_y;
         let chord = dx.hypot(dy);
-        if chord < MIN_GLIDE_DISTANCE_PT {
+        if !dx.is_finite() || !dy.is_finite() || !chord.is_finite() || chord < MIN_GLIDE_DISTANCE_PT
+        {
             self.x = tx;
             self.y = ty;
             self.heading_rad = BASE_HEADING_RAD;
@@ -424,9 +453,15 @@ impl GhostCursorSession {
             return;
         }
 
-        let glide = GlideState::new((start_x, start_y), (tx, ty), chord);
+        let Some(glide) = GlideState::try_new((start_x, start_y), (tx, ty), chord) else {
+            self.x = tx;
+            self.y = ty;
+            self.heading_rad = BASE_HEADING_RAD;
+            self.phase = MotionPhase::Idle;
+            return;
+        };
         let (tan_x, tan_y) = glide.derivative(0.0);
-        if tan_x * tan_x + tan_y * tan_y > 1e-6 {
+        if tan_x.is_finite() && tan_y.is_finite() && tan_x * tan_x + tan_y * tan_y > 1e-6 {
             self.heading_rad = tan_y.atan2(tan_x);
         }
         self.phase = MotionPhase::Glide(Box::new(glide));
@@ -460,6 +495,7 @@ impl GhostCursorSession {
         self.ripple = None;
         self.pending_ripple = None;
         self.target_pid = None;
+        self.target_app.clear();
         self.badge_title = None;
         self.lease_remaining = 0.0;
         self.uncertain_occlusion_streak = 0;
@@ -513,7 +549,7 @@ impl GhostCursorSession {
 
         if let Some(ripple) = &mut self.ripple {
             ripple.elapsed += dt;
-            if ripple.elapsed >= CLICK_RIPPLE_DURATION_SECS {
+            if !ripple.elapsed.is_finite() || ripple.elapsed >= CLICK_RIPPLE_DURATION_SECS {
                 self.ripple = None;
             }
         }
@@ -541,102 +577,117 @@ impl GhostCursorSession {
     }
 
     fn advance_motion(&mut self, dt: f32) {
-        let mut remaining_dt = dt;
+        let remaining_dt = match self.phase {
+            MotionPhase::Glide(_) => self.advance_glide(dt),
+            MotionPhase::Spring(_) => dt,
+            MotionPhase::Idle => return,
+        };
+        if remaining_dt > 0.0 {
+            self.advance_spring(remaining_dt);
+        }
+    }
 
-        if let MotionPhase::Glide(glide) = &mut self.phase {
-            let sub_dt = remaining_dt / (GLIDE_SUBSTEPS as f32);
-            let mut arrived_substep: Option<usize> = None;
+    fn advance_glide(&mut self, dt: f32) -> f32 {
+        let MotionPhase::Glide(glide) = &mut self.phase else {
+            return 0.0;
+        };
 
-            for step in 0..GLIDE_SUBSTEPS {
-                let u = (glide.arc_traveled / glide.total_len).clamp(0.0, 1.0);
-                let v0 = speed_envelope(u) * glide.time_scale;
-                let s_mid = (glide.arc_traveled + 0.5 * v0 * sub_dt).min(glide.total_len);
-                let u_mid = (s_mid / glide.total_len).clamp(0.0, 1.0);
-                let v_mid = speed_envelope(u_mid) * glide.time_scale;
-                let ds = v_mid * sub_dt;
+        let sub_dt = dt / (GLIDE_SUBSTEPS as f32);
+        let mut arrived = false;
+        let mut remaining_dt = 0.0_f32;
 
-                if glide.arc_traveled + ds >= glide.total_len {
-                    let needed = (glide.total_len - glide.arc_traveled).max(0.0);
-                    let used_dt = if v_mid > 1e-6 {
-                        (needed / v_mid).min(sub_dt)
-                    } else {
-                        0.0
-                    };
-                    glide.arc_traveled = glide.total_len;
-                    let completed_dt = (step as f32) * sub_dt + used_dt;
-                    remaining_dt = (remaining_dt - completed_dt).max(0.0);
-                    arrived_substep = Some(step);
-                    break;
-                }
-                glide.arc_traveled += ds;
-            }
+        for step in 0..GLIDE_SUBSTEPS {
+            let u = (glide.arc_traveled / glide.total_len).clamp(0.0, 1.0);
+            let v0 = speed_envelope(u) * glide.time_scale;
+            let s_mid = (glide.arc_traveled + 0.5 * v0 * sub_dt).min(glide.total_len);
+            let u_mid = (s_mid / glide.total_len).clamp(0.0, 1.0);
+            let v_mid = speed_envelope(u_mid) * glide.time_scale;
+            let ds = v_mid * sub_dt;
 
-            if arrived_substep.is_some() {
-                let target = glide.p3;
-                let (end_dx, end_dy) = glide.derivative(1.0);
-                let end_norm = end_dx.hypot(end_dy);
-                let (ux, uy) = if end_norm > 1e-6 {
-                    (end_dx / end_norm, end_dy / end_norm)
+            if glide.arc_traveled + ds >= glide.total_len {
+                let needed = (glide.total_len - glide.arc_traveled).max(0.0);
+                let used_dt = if v_mid > 1e-6 {
+                    (needed / v_mid).min(sub_dt)
                 } else {
-                    let cdx = glide.p3.0 - glide.p0.0;
-                    let cdy = glide.p3.1 - glide.p0.1;
-                    let cn = cdx.hypot(cdy).max(1e-6);
-                    (cdx / cn, cdy / cn)
+                    0.0
                 };
-
-                self.x = target.0;
-                self.y = target.1;
-                self.heading_rad = BASE_HEADING_RAD;
-
-                let spring = SpringState {
-                    target_x: target.0,
-                    target_y: target.1,
-                    vx: ux * glide.terminal_speed,
-                    vy: uy * glide.terminal_speed,
-                };
-                self.phase = MotionPhase::Spring(spring);
-            } else {
-                let t = glide.t_for_arc_len(glide.arc_traveled);
-                let (px, py) = glide.position(t);
-                let (dx, dy) = glide.derivative(t);
-                self.x = px;
-                self.y = py;
-                if dx * dx + dy * dy > 1e-6 {
-                    self.heading_rad = dy.atan2(dx);
-                }
-                return;
+                glide.arc_traveled = glide.total_len;
+                let completed_dt = (step as f32) * sub_dt + used_dt;
+                remaining_dt = (dt - completed_dt).max(0.0);
+                arrived = true;
+                break;
             }
+            glide.arc_traveled += ds;
         }
 
-        if let MotionPhase::Spring(spring) = &mut self.phase
-            && remaining_dt > 0.0
-        {
-            let sub_dt = remaining_dt / (SPRING_SUBSTEPS as f32);
-            for _ in 0..SPRING_SUBSTEPS {
-                let ex = self.x - spring.target_x;
-                let ey = self.y - spring.target_y;
-                let ax = -SPRING_K * ex - SPRING_C * spring.vx;
-                let ay = -SPRING_K * ey - SPRING_C * spring.vy;
-                spring.vx += ax * sub_dt;
-                spring.vy += ay * sub_dt;
-                self.x += spring.vx * sub_dt;
-                self.y += spring.vy * sub_dt;
-            }
+        if arrived {
+            let target = glide.p3;
+            let (end_dx, end_dy) = glide.derivative(1.0);
+            let end_norm = end_dx.hypot(end_dy);
+            let (ux, uy) = if end_norm > 1e-6 {
+                (end_dx / end_norm, end_dy / end_norm)
+            } else {
+                let cdx = glide.p3.0 - glide.p0.0;
+                let cdy = glide.p3.1 - glide.p0.1;
+                let cn = cdx.hypot(cdy).max(1e-6);
+                (cdx / cn, cdy / cn)
+            };
 
-            let err = (self.x - spring.target_x).hypot(self.y - spring.target_y);
-            let vel = spring.vx.hypot(spring.vy);
-            if err < SPRING_SETTLE_ERR_PT && vel < SPRING_SETTLE_VEL_PT_PER_SEC {
-                self.x = spring.target_x;
-                self.y = spring.target_y;
-                self.heading_rad = BASE_HEADING_RAD;
-                self.phase = MotionPhase::Idle;
+            self.x = target.0;
+            self.y = target.1;
+            self.heading_rad = BASE_HEADING_RAD;
+
+            let spring = SpringState {
+                target_x: target.0,
+                target_y: target.1,
+                vx: ux * glide.terminal_speed,
+                vy: uy * glide.terminal_speed,
+            };
+            self.phase = MotionPhase::Spring(spring);
+            remaining_dt
+        } else {
+            let t = glide.t_for_arc_len(glide.arc_traveled);
+            let (px, py) = glide.position(t);
+            let (dx, dy) = glide.derivative(t);
+            self.x = px;
+            self.y = py;
+            if dx * dx + dy * dy > 1e-6 {
+                self.heading_rad = dy.atan2(dx);
             }
+            0.0
+        }
+    }
+
+    fn advance_spring(&mut self, dt: f32) {
+        let MotionPhase::Spring(spring) = &mut self.phase else {
+            return;
+        };
+
+        let sub_dt = dt / (SPRING_SUBSTEPS as f32);
+        for _ in 0..SPRING_SUBSTEPS {
+            let ex = self.x - spring.target_x;
+            let ey = self.y - spring.target_y;
+            let ax = -SPRING_K * ex - SPRING_C * spring.vx;
+            let ay = -SPRING_K * ey - SPRING_C * spring.vy;
+            spring.vx += ax * sub_dt;
+            spring.vy += ay * sub_dt;
+            self.x += spring.vx * sub_dt;
+            self.y += spring.vy * sub_dt;
+        }
+
+        let err = (self.x - spring.target_x).hypot(self.y - spring.target_y);
+        let vel = spring.vx.hypot(spring.vy);
+        if err < SPRING_SETTLE_ERR_PT && vel < SPRING_SETTLE_VEL_PT_PER_SEC {
+            self.x = spring.target_x;
+            self.y = spring.target_y;
+            self.heading_rad = BASE_HEADING_RAD;
+            self.phase = MotionPhase::Idle;
         }
     }
 }
 
 impl GlideState {
-    fn new(p0: (f32, f32), p3: (f32, f32), chord: f32) -> Self {
+    fn try_new(p0: (f32, f32), p3: (f32, f32), chord: f32) -> Option<Self> {
         let dx = p3.0 - p0.0;
         let dy = p3.1 - p0.1;
         let ux = dx / chord;
@@ -655,6 +706,9 @@ impl GlideState {
             p3.0 - END_HANDLE * dx + arc * nx,
             p3.1 - END_HANDLE * dy + arc * ny,
         );
+        if !p1.0.is_finite() || !p1.1.is_finite() || !p2.0.is_finite() || !p2.1.is_finite() {
+            return None;
+        }
 
         let mut cum_len = [0.0_f32; BEZIER_LUT_SEGMENTS + 1];
         let mut running = 0.0_f32;
@@ -662,7 +716,13 @@ impl GlideState {
         for (i, slot) in cum_len.iter_mut().enumerate().skip(1) {
             let t = (i as f32) / (BEZIER_LUT_SEGMENTS as f32);
             let pt = eval_cubic(p0, p1, p2, p3, t);
+            if !pt.0.is_finite() || !pt.1.is_finite() {
+                return None;
+            }
             running += (pt.0 - prev_pt.0).hypot(pt.1 - prev_pt.1);
+            if !running.is_finite() {
+                return None;
+            }
             *slot = running;
             prev_pt = pt;
         }
@@ -678,11 +738,17 @@ impl GlideState {
                 natural_s += ds / speed_envelope(u_mid);
             }
         }
+        if !natural_s.is_finite() {
+            return None;
+        }
 
         let time_scale = (natural_s / MAX_GLIDE_SECS).max(1.0);
+        if !time_scale.is_finite() {
+            return None;
+        }
         let terminal_speed = SPEED_END_PT_PER_SEC * (chord / 40.0).min(1.0);
 
-        Self {
+        Some(Self {
             p0,
             p1,
             p2,
@@ -692,7 +758,7 @@ impl GlideState {
             arc_traveled: 0.0,
             time_scale,
             terminal_speed,
-        }
+        })
     }
 
     fn position(&self, t: f32) -> (f32, f32) {
@@ -767,9 +833,445 @@ fn speed_envelope(u: f32) -> f32 {
     }
 }
 
-/// Rasterizes the 42pt-scaled ghost cursor silhouette, 8 concentric session-colored glow layers,
-/// crisp white outline, session-colored fill, and optional concentric click ripple into a
-/// straight RGBA8 pixel buffer of size `width * height * 4`.
+/// Precomputed polygon edge for division-free per-pixel signed distance evaluation.
+#[derive(Clone, Copy)]
+struct PolygonEdge {
+    ax: f32,
+    ay: f32,
+    by: f32,
+    ex: f32,
+    ey: f32,
+    inv_denom: f32,
+    dy_inv: f32,
+}
+
+impl PolygonEdge {
+    fn from_segment(a: (f32, f32), b: (f32, f32)) -> Self {
+        let ex = b.0 - a.0;
+        let ey = b.1 - a.1;
+        let denom = ex * ex + ey * ey;
+        Self {
+            ax: a.0,
+            ay: a.1,
+            by: b.1,
+            ex,
+            ey,
+            inv_denom: if denom > 1e-12 { 1.0 / denom } else { 0.0 },
+            dy_inv: if ey != 0.0 { 1.0 / ey } else { 0.0 },
+        }
+    }
+}
+
+struct DartGeometry {
+    edges: [PolygonEdge; 4],
+    stroke_w: f32,
+    max_glow_spread: f32,
+    glow_layers: [(f32, f32); 8],
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+}
+
+impl DartGeometry {
+    fn new(tip_x: f32, tip_y: f32, heading_rad: f32, scale: f32) -> Self {
+        // 4-vertex sleek concave dart in local coordinates with tip strictly at (0, 0) and tail
+        // trailing along +45 deg (opposite BASE_HEADING_RAD = -135 deg).
+        let dart_len = 24.36 * scale;
+        let notch_len = 17.64 * scale;
+        let wing_half = 9.66 * scale;
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        let local_verts = [
+            (0.0_f32, 0.0_f32),
+            (
+                dart_len * diag + wing_half * diag,
+                dart_len * diag - wing_half * diag,
+            ),
+            (notch_len * diag, notch_len * diag),
+            (
+                dart_len * diag - wing_half * diag,
+                dart_len * diag + wing_half * diag,
+            ),
+        ];
+
+        let rot = heading_rad - BASE_HEADING_RAD;
+        let (sin_r, cos_r) = rot.sin_cos();
+        let mut world_verts = [(0.0_f32, 0.0_f32); 4];
+        let mut min_x = tip_x;
+        let mut max_x = tip_x;
+        let mut min_y = tip_y;
+        let mut max_y = tip_y;
+        for (dst, (lx, ly)) in world_verts.iter_mut().zip(local_verts) {
+            let wx = tip_x + lx * cos_r - ly * sin_r;
+            let wy = tip_y + lx * sin_r + ly * cos_r;
+            *dst = (wx, wy);
+            min_x = min_x.min(wx);
+            max_x = max_x.max(wx);
+            min_y = min_y.min(wy);
+            max_y = max_y.max(wy);
+        }
+
+        let edges = [
+            PolygonEdge::from_segment(world_verts[3], world_verts[0]),
+            PolygonEdge::from_segment(world_verts[0], world_verts[1]),
+            PolygonEdge::from_segment(world_verts[1], world_verts[2]),
+            PolygonEdge::from_segment(world_verts[2], world_verts[3]),
+        ];
+
+        let stroke_w = 1.8 * scale;
+        let max_glow_spread = 9.0 * scale;
+        let glow_pad = stroke_w + max_glow_spread + 2.0;
+
+        let mut glow_layers = [(0.0_f32, 0.0_f32); 8];
+        for (idx, layer) in glow_layers.iter_mut().enumerate() {
+            let frac = ((idx as f32) + 1.0) / 8.0;
+            let radius = stroke_w + frac * max_glow_spread;
+            let layer_alpha = 0.085 * (1.0 - frac * 0.85).powi(2);
+            *layer = (radius, layer_alpha);
+        }
+
+        Self {
+            edges,
+            stroke_w,
+            max_glow_spread,
+            glow_layers,
+            min_x: min_x - glow_pad,
+            max_x: max_x + glow_pad,
+            min_y: min_y - glow_pad,
+            max_y: max_y + glow_pad,
+        }
+    }
+
+    fn signed_distance(&self, px: f32, py: f32) -> f32 {
+        let mut min_d2 = f32::INFINITY;
+        let mut inside = false;
+
+        for edge in &self.edges {
+            let wx = px - edge.ax;
+            let wy = py - edge.ay;
+            let t = ((wx * edge.ex + wy * edge.ey) * edge.inv_denom).clamp(0.0, 1.0);
+            let bx = wx - edge.ex * t;
+            let by = wy - edge.ey * t;
+            let d2 = bx * bx + by * by;
+            if d2 < min_d2 {
+                min_d2 = d2;
+            }
+
+            if (edge.by > py) != (edge.ay > py) {
+                let x_intersect = edge.ax + ((py - edge.ay) * edge.dy_inv) * edge.ex;
+                if px < x_intersect {
+                    inside = !inside;
+                }
+            }
+        }
+
+        let dist = min_d2.sqrt();
+        if inside { -dist } else { dist }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RippleRing {
+    tip_x: f32,
+    tip_y: f32,
+    outer_radius: f32,
+    outer_half_w: f32,
+    inner_radius: f32,
+    inner_half_w: f32,
+    fade: f32,
+    max_extent: f32,
+}
+
+impl RippleRing {
+    fn from_progress(tip_x: f32, tip_y: f32, scale: f32, progress: Option<f32>) -> Option<Self> {
+        let p = progress?;
+        if !p.is_finite() || !(0.0..1.0).contains(&p) {
+            return None;
+        }
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let fade = (1.0 - p).powf(1.4);
+        let outer_radius = (4.0 + ease * 24.0) * scale;
+        let outer_half_w = (2.2 - 0.8 * p) * scale;
+        let inner_radius = (2.0 + ease * 15.0) * scale;
+        let inner_half_w = 1.1 * scale;
+        Some(Self {
+            tip_x,
+            tip_y,
+            outer_radius,
+            outer_half_w,
+            inner_radius,
+            inner_half_w,
+            fade,
+            max_extent: outer_radius + outer_half_w + 2.0,
+        })
+    }
+
+    fn alpha_at(&self, px: f32, py: f32) -> f32 {
+        let dx = px - self.tip_x;
+        let dy = py - self.tip_y;
+        let dist_tip = (dx * dx + dy * dy).sqrt();
+
+        let outer_cov = smoothstep(
+            self.outer_half_w + 0.75,
+            self.outer_half_w - 0.75,
+            (dist_tip - self.outer_radius).abs(),
+        );
+        let outer_a = 0.78 * self.fade * outer_cov;
+
+        let inner_cov = smoothstep(
+            self.inner_half_w + 0.75,
+            self.inner_half_w - 0.75,
+            (dist_tip - self.inner_radius).abs(),
+        );
+        let inner_a = 0.42 * self.fade * inner_cov;
+
+        // Combine same-color concentric rings via exact source-over alpha composition.
+        outer_a + inner_a * (1.0 - outer_a)
+    }
+}
+
+struct RasterPalette {
+    fill: [f32; 3],
+    accent_dark: [f32; 3],
+    stroke: [f32; 3],
+    fill_u8: [u8; 3],
+    master_alpha: f32,
+    master_alpha_u8: u8,
+}
+
+impl RasterPalette {
+    fn new(colors: CursorColorSet, master_alpha: f32) -> Self {
+        Self {
+            fill: rgb_to_f32(colors.fill),
+            accent_dark: rgb_to_f32(colors.accent_dark),
+            stroke: rgb_to_f32(colors.stroke),
+            fill_u8: colors.fill,
+            master_alpha,
+            master_alpha_u8: to_u8(master_alpha),
+        }
+    }
+}
+
+fn shade_cursor_pixel(
+    cx: f32,
+    cy: f32,
+    dart: &DartGeometry,
+    ripple: Option<RippleRing>,
+    palette: &RasterPalette,
+) -> Option<[u8; 4]> {
+    let d = dart.signed_distance(cx, cy);
+
+    // Fast path 1: solid dart interior is 100% opaque session fill.
+    if d <= -0.5 {
+        return Some([
+            palette.fill_u8[0],
+            palette.fill_u8[1],
+            palette.fill_u8[2],
+            palette.master_alpha_u8,
+        ]);
+    }
+
+    // Fast path 2: solid white outline interior completely occludes ripple and glow underneath.
+    if d <= dart.stroke_w - 0.5 {
+        let mut acc_r = palette.stroke[0];
+        let mut acc_g = palette.stroke[1];
+        let mut acc_b = palette.stroke[2];
+        let mut acc_a = 1.0_f32;
+        if d < 0.5 {
+            let fill_cov = smoothstep(0.5, -0.5, d);
+            if fill_cov > 1e-5 {
+                blend_over(
+                    &mut acc_r,
+                    &mut acc_g,
+                    &mut acc_b,
+                    &mut acc_a,
+                    palette.fill,
+                    fill_cov,
+                );
+            }
+        }
+        return Some([
+            to_u8(acc_r),
+            to_u8(acc_g),
+            to_u8(acc_b),
+            palette.master_alpha_u8,
+        ]);
+    }
+
+    let mut acc_r = 0.0_f32;
+    let mut acc_g = 0.0_f32;
+    let mut acc_b = 0.0_f32;
+    let mut acc_a = 0.0_f32;
+
+    // 1. Concentric click ripple centered strictly on (tip_x, tip_y) using accent_dark
+    // so pastel session fills remain clearly legible on light backgrounds.
+    if let Some(ring) = ripple {
+        let ripple_a = ring.alpha_at(cx, cy);
+        if ripple_a > 1e-5 {
+            blend_over(
+                &mut acc_r,
+                &mut acc_g,
+                &mut acc_b,
+                &mut acc_a,
+                palette.accent_dark,
+                ripple_a,
+            );
+        }
+    }
+
+    // 2. Collapse the 8 concentric same-color glow layers (outermost to innermost) into a
+    // single scalar alpha with early exit once inner layers cannot reach `d`.
+    if d < dart.stroke_w + dart.max_glow_spread + 0.75 {
+        let mut glow_a = 0.0_f32;
+        for &(radius, layer_alpha) in dart.glow_layers.iter().rev() {
+            if d >= radius + 0.75 {
+                break;
+            }
+            let cov = smoothstep(radius + 0.75, radius - 0.75, d);
+            let a = layer_alpha * cov;
+            if a > 1e-5 {
+                glow_a = a + glow_a * (1.0 - a);
+            }
+        }
+        if glow_a > 1e-5 {
+            blend_over(
+                &mut acc_r,
+                &mut acc_g,
+                &mut acc_b,
+                &mut acc_a,
+                palette.fill,
+                glow_a,
+            );
+        }
+    }
+
+    // 3. Anti-aliased outer edge of the crisp white outline.
+    if d < dart.stroke_w + 0.5 {
+        let stroke_cov = smoothstep(dart.stroke_w + 0.5, dart.stroke_w - 0.5, d);
+        if stroke_cov > 1e-5 {
+            blend_over(
+                &mut acc_r,
+                &mut acc_g,
+                &mut acc_b,
+                &mut acc_a,
+                palette.stroke,
+                stroke_cov,
+            );
+        }
+    }
+
+    // 4. Session-colored fill edge (relevant only if stroke_w < 1.0).
+    if d < 0.5 {
+        let fill_cov = smoothstep(0.5, -0.5, d);
+        if fill_cov > 1e-5 {
+            blend_over(
+                &mut acc_r,
+                &mut acc_g,
+                &mut acc_b,
+                &mut acc_a,
+                palette.fill,
+                fill_cov,
+            );
+        }
+    }
+
+    let final_a = (acc_a * palette.master_alpha).clamp(0.0, 1.0);
+    if acc_a > 1e-6 && final_a > 1e-5 {
+        Some([
+            to_u8(acc_r / acc_a),
+            to_u8(acc_g / acc_a),
+            to_u8(acc_b / acc_a),
+            to_u8(final_a),
+        ])
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation in-place software rasterizer for 60Hz overlay loops.
+///
+/// Clears `dst[..width * height * 4]` and paints the 42pt-scaled ghost cursor silhouette,
+/// 8 concentric session-colored glow layers, crisp white outline, session-colored fill, and
+/// optional concentric `accent_dark` click ripple as straight RGBA8 pixels.
+///
+/// Returns safely without modifying out-of-range bytes if dimensions overflow, `dst` is
+/// undersized, or inputs are non-finite / invisible (`alpha <= 0.004`).
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_cursor_rgba_into(
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    tip_x: f32,
+    tip_y: f32,
+    heading_rad: f32,
+    colors: CursorColorSet,
+    alpha: f32,
+    ripple_progress: Option<f32>,
+) {
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return;
+    };
+    if dst.len() < expected_len {
+        return;
+    }
+
+    dst[..expected_len].fill(0);
+
+    if expected_len == 0
+        || !tip_x.is_finite()
+        || !tip_y.is_finite()
+        || !heading_rad.is_finite()
+        || !alpha.is_finite()
+        || alpha <= MIN_VISIBLE_ALPHA
+    {
+        return;
+    }
+
+    let master_alpha = alpha.clamp(0.0, 1.0);
+    let scale = CURSOR_DISPLAY_FOOTPRINT_PT / 42.0;
+    let dart = DartGeometry::new(tip_x, tip_y, heading_rad, scale);
+    let ripple = RippleRing::from_progress(tip_x, tip_y, scale, ripple_progress);
+
+    let (min_x, max_x, min_y, max_y) = if let Some(ring) = ripple {
+        (
+            dart.min_x.min(tip_x - ring.max_extent),
+            dart.max_x.max(tip_x + ring.max_extent),
+            dart.min_y.min(tip_y - ring.max_extent),
+            dart.max_y.max(tip_y + ring.max_extent),
+        )
+    } else {
+        (dart.min_x, dart.max_x, dart.min_y, dart.max_y)
+    };
+
+    let x0 = min_x.floor().clamp(0.0, width as f32) as u32;
+    let x1 = max_x.ceil().clamp(0.0, width as f32) as u32;
+    let y0 = min_y.floor().clamp(0.0, height as f32) as u32;
+    let y1 = max_y.ceil().clamp(0.0, height as f32) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let palette = RasterPalette::new(colors, master_alpha);
+    let w_usize = width as usize;
+
+    for py in y0..y1 {
+        let cy = (py as f32) + 0.5;
+        let row_offset = (py as usize) * w_usize * 4;
+        for px in x0..x1 {
+            let cx = (px as f32) + 0.5;
+            if let Some(rgba) = shade_cursor_pixel(cx, cy, &dart, ripple, &palette) {
+                let off = row_offset + (px as usize) * 4;
+                dst[off..off + 4].copy_from_slice(&rgba);
+            }
+        }
+    }
+}
+
+/// Allocates and rasterizes the ghost cursor frame into a straight RGBA8 pixel buffer of size
+/// `width * height * 4` (or returns an empty `Vec` on dimension multiplication overflow).
 ///
 /// The pointer tip is anchored strictly at `(tip_x, tip_y)` and rotated by
 /// `heading_rad - BASE_HEADING_RAD`; any active click ripple is centered strictly on `(tip_x, tip_y)`.
@@ -785,198 +1287,24 @@ pub fn rasterize_cursor_rgba(
     alpha: f32,
     ripple_progress: Option<f32>,
 ) -> Vec<u8> {
-    let buf_len = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    let mut out = vec![0u8; buf_len];
-
-    if width == 0
-        || height == 0
-        || !tip_x.is_finite()
-        || !tip_y.is_finite()
-        || !heading_rad.is_finite()
-        || !alpha.is_finite()
-        || alpha <= MIN_VISIBLE_ALPHA
-    {
-        return out;
-    }
-
-    let master_alpha = alpha.clamp(0.0, 1.0);
-    let scale = CURSOR_DISPLAY_FOOTPRINT_PT / 42.0;
-
-    // 4-vertex sleek concave dart in local coordinates with tip strictly at (0, 0) and tail
-    // trailing along +45 deg (opposite BASE_HEADING_RAD = -135 deg).
-    let dart_len = 24.36 * scale;
-    let notch_len = 17.64 * scale;
-    let wing_half = 9.66 * scale;
-    let diag = std::f32::consts::FRAC_1_SQRT_2;
-    let local_verts = [
-        (0.0_f32, 0.0_f32),
-        (
-            dart_len * diag + wing_half * diag,
-            dart_len * diag - wing_half * diag,
-        ),
-        (notch_len * diag, notch_len * diag),
-        (
-            dart_len * diag - wing_half * diag,
-            dart_len * diag + wing_half * diag,
-        ),
-    ];
-
-    let rot = heading_rad - BASE_HEADING_RAD;
-    let (sin_r, cos_r) = rot.sin_cos();
-    let mut world_verts = [(0.0_f32, 0.0_f32); 4];
-    let mut min_x = tip_x;
-    let mut max_x = tip_x;
-    let mut min_y = tip_y;
-    let mut max_y = tip_y;
-    for (dst, (lx, ly)) in world_verts.iter_mut().zip(local_verts) {
-        let wx = tip_x + lx * cos_r - ly * sin_r;
-        let wy = tip_y + lx * sin_r + ly * cos_r;
-        *dst = (wx, wy);
-        min_x = min_x.min(wx);
-        max_x = max_x.max(wx);
-        min_y = min_y.min(wy);
-        max_y = max_y.max(wy);
-    }
-
-    let stroke_w = 1.8 * scale;
-    let max_glow_spread = 9.0 * scale;
-    let glow_pad = stroke_w + max_glow_spread + 2.0;
-    min_x -= glow_pad;
-    max_x += glow_pad;
-    min_y -= glow_pad;
-    max_y += glow_pad;
-
-    let ripple = ripple_progress.and_then(|p| {
-        if p.is_finite() && (0.0..1.0).contains(&p) {
-            let ease = 1.0 - (1.0 - p).powi(3);
-            let fade = (1.0 - p).powf(1.4);
-            let outer_radius = (4.0 + ease * 24.0) * scale;
-            let outer_half_w = (2.2 - 0.8 * p) * scale;
-            let inner_radius = (2.0 + ease * 15.0) * scale;
-            let inner_half_w = 1.1 * scale;
-            let max_r = outer_radius + outer_half_w + 2.0;
-            min_x = min_x.min(tip_x - max_r);
-            max_x = max_x.max(tip_x + max_r);
-            min_y = min_y.min(tip_y - max_r);
-            max_y = max_y.max(tip_y + max_r);
-            Some((outer_radius, outer_half_w, inner_radius, inner_half_w, fade))
-        } else {
-            None
-        }
-    });
-
-    let x0 = min_x.floor().clamp(0.0, width as f32) as u32;
-    let x1 = max_x.ceil().clamp(0.0, width as f32) as u32;
-    let y0 = min_y.floor().clamp(0.0, height as f32) as u32;
-    let y1 = max_y.ceil().clamp(0.0, height as f32) as u32;
-    if x0 >= x1 || y0 >= y1 {
-        return out;
-    }
-
-    let fill_rgb = rgb_to_f32(colors.fill);
-    let accent_dark_rgb = rgb_to_f32(colors.accent_dark);
-    let stroke_rgb = rgb_to_f32(colors.stroke);
-
-    // Precompute the 8 concentric glow layer radii and opacity weights.
-    let mut glow_layers = [(0.0_f32, 0.0_f32); 8];
-    for (idx, layer) in glow_layers.iter_mut().enumerate() {
-        let frac = ((idx as f32) + 1.0) / 8.0;
-        let radius = stroke_w + frac * max_glow_spread;
-        let layer_alpha = 0.085 * (1.0 - frac * 0.85).powi(2);
-        *layer = (radius, layer_alpha);
-    }
-
-    let w_usize = width as usize;
-    for py in y0..y1 {
-        let cy = (py as f32) + 0.5;
-        let row_offset = (py as usize) * w_usize * 4;
-        for px in x0..x1 {
-            let cx = (px as f32) + 0.5;
-            let mut acc_r = 0.0_f32;
-            let mut acc_g = 0.0_f32;
-            let mut acc_b = 0.0_f32;
-            let mut acc_a = 0.0_f32;
-
-            // 1. Concentric click ripple centered strictly on (tip_x, tip_y) using accent_dark
-            // so pastel session fills remain clearly legible on light backgrounds.
-            if let Some((outer_r, outer_hw, inner_r, inner_hw, fade)) = ripple {
-                let dist_tip = (cx - tip_x).hypot(cy - tip_y);
-                let outer_cov =
-                    smoothstep(outer_hw + 0.75, outer_hw - 0.75, (dist_tip - outer_r).abs());
-                let outer_a = 0.78 * fade * outer_cov;
-                if outer_a > 1e-5 {
-                    blend_over(
-                        &mut acc_r,
-                        &mut acc_g,
-                        &mut acc_b,
-                        &mut acc_a,
-                        accent_dark_rgb,
-                        outer_a,
-                    );
-                }
-
-                let inner_cov =
-                    smoothstep(inner_hw + 0.75, inner_hw - 0.75, (dist_tip - inner_r).abs());
-                let inner_a = 0.42 * fade * inner_cov;
-                if inner_a > 1e-5 {
-                    blend_over(
-                        &mut acc_r,
-                        &mut acc_g,
-                        &mut acc_b,
-                        &mut acc_a,
-                        accent_dark_rgb,
-                        inner_a,
-                    );
-                }
-            }
-
-            // 2. Signed distance to rotated pointer dart silhouette.
-            let d = sd_polygon(cx, cy, &world_verts);
-
-            // 3. Eight concentric soft session-colored glow layers (outermost to innermost).
-            if d <= stroke_w + max_glow_spread + 1.0 {
-                for &(radius, layer_alpha) in glow_layers.iter().rev() {
-                    let cov = smoothstep(radius + 0.75, radius - 0.75, d);
-                    let a = layer_alpha * cov;
-                    if a > 1e-5 {
-                        blend_over(&mut acc_r, &mut acc_g, &mut acc_b, &mut acc_a, fill_rgb, a);
-                    }
-                }
-            }
-
-            // 4. Crisp white outline.
-            if d <= stroke_w + 0.75 {
-                let stroke_cov = smoothstep(stroke_w + 0.5, stroke_w - 0.5, d);
-                if stroke_cov > 1e-5 {
-                    blend_over(
-                        &mut acc_r, &mut acc_g, &mut acc_b, &mut acc_a, stroke_rgb, stroke_cov,
-                    );
-                }
-            }
-
-            // 5. Session-colored fill.
-            if d <= 0.75 {
-                let fill_cov = smoothstep(0.5, -0.5, d);
-                if fill_cov > 1e-5 {
-                    blend_over(
-                        &mut acc_r, &mut acc_g, &mut acc_b, &mut acc_a, fill_rgb, fill_cov,
-                    );
-                }
-            }
-
-            let final_a = (acc_a * master_alpha).clamp(0.0, 1.0);
-            if acc_a > 1e-6 && final_a > 1e-5 {
-                let off = row_offset + (px as usize) * 4;
-                out[off] = to_u8(acc_r / acc_a);
-                out[off + 1] = to_u8(acc_g / acc_a);
-                out[off + 2] = to_u8(acc_b / acc_a);
-                out[off + 3] = to_u8(final_a);
-            }
-        }
-    }
-
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; expected_len];
+    rasterize_cursor_rgba_into(
+        &mut out,
+        width,
+        height,
+        tip_x,
+        tip_y,
+        heading_rad,
+        colors,
+        alpha,
+        ripple_progress,
+    );
     out
 }
 
@@ -1011,48 +1339,6 @@ fn blend_over(
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-/// Exact signed distance to a simple 2D polygon (negative inside, positive outside).
-fn sd_polygon(px: f32, py: f32, verts: &[(f32, f32)]) -> f32 {
-    let n = verts.len();
-    let mut min_d2 = f32::INFINITY;
-    let mut inside = false;
-
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = verts[i];
-        let (xj, yj) = verts[j];
-
-        let ex = xi - xj;
-        let ey = yi - yj;
-        let wx = px - xj;
-        let wy = py - yj;
-        let denom = ex * ex + ey * ey;
-        let t = if denom > 1e-12 {
-            ((wx * ex + wy * ey) / denom).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let bx = wx - ex * t;
-        let by = wy - ey * t;
-        let d2 = bx * bx + by * by;
-        if d2 < min_d2 {
-            min_d2 = d2;
-        }
-
-        if (yi > py) != (yj > py) {
-            let x_intersect = xj + (py - yj) * (xi - xj) / (yi - yj);
-            if px < x_intersect {
-                inside = !inside;
-            }
-        }
-
-        j = i;
-    }
-
-    let dist = min_d2.sqrt();
-    if inside { -dist } else { dist }
 }
 
 #[cfg(test)]
@@ -1362,6 +1648,7 @@ mod tests {
         assert!(!session.is_animating());
         assert!(session.ripple.is_none());
         assert!(session.target_pid.is_none());
+        assert!(session.target_app.is_empty());
         assert!(session.badge_title.is_none());
 
         // Ensure pending ripple was also cleared by hide_immediately.
@@ -1393,6 +1680,56 @@ mod tests {
             sanitized.chars().take(27).collect::<String>(),
             long_cjk.chars().take(27).collect::<String>()
         );
+
+        // Exactly 28 chars followed by trailing whitespace stays untruncated.
+        let exact_with_trailing_ws = format!("{exact_28}   \t\n");
+        assert_eq!(
+            sanitize_badge_title(&exact_with_trailing_ws),
+            Some(exact_28.into())
+        );
+
+        // Space right at char 28 followed by another word triggers truncation to 27 + '…'.
+        let space_at_28 = format!("{} next", "a".repeat(27));
+        let truncated_space = sanitize_badge_title(&space_at_28).expect("non-empty badge");
+        assert_eq!(truncated_space.chars().count(), BADGE_MAX_CHARS);
+        assert_eq!(truncated_space, format!("{}…", "a".repeat(27)));
+    }
+
+    #[test]
+    fn move_to_handles_extreme_coordinates_without_nan_or_inf() {
+        let mut session = GhostCursorSession::new("session-8".into(), true, false);
+        // Move to f32::MIN then to f32::MAX (dx/dy/chord overflow to +inf).
+        session.move_to(f32::MIN, f32::MIN, Some("Extreme min"));
+        assert!(session.x.is_finite() && session.y.is_finite());
+        assert!(session.heading_rad.is_finite());
+
+        session.move_to(f32::MAX, f32::MAX, Some("Extreme max"));
+        assert_eq!(session.x, f32::MAX);
+        assert_eq!(session.y, f32::MAX);
+        assert_eq!(session.heading_rad, BASE_HEADING_RAD);
+        assert!(!session.is_animating());
+
+        // Also verify finite chord that overflows Bezier control points falls back cleanly.
+        session.x = -f32::MAX * 0.6;
+        session.y = 0.0;
+        session.move_to(f32::MAX * 0.6, 0.0, None);
+        assert_eq!(session.x, f32::MAX * 0.6);
+        assert_eq!(session.y, 0.0);
+        assert_eq!(session.heading_rad, BASE_HEADING_RAD);
+        assert!(!session.is_animating());
+
+        // Non-finite ClickRipple elapsed and session alpha values are guarded safely.
+        assert_eq!(
+            ClickRipple {
+                x: 0.0,
+                y: 0.0,
+                elapsed: f32::NAN
+            }
+            .progress(),
+            1.0
+        );
+        session.idle_alpha = f32::NAN;
+        assert_eq!(session.effective_alpha(), 0.0);
     }
 
     #[test]
@@ -1506,5 +1843,101 @@ mod tests {
             Some(0.5),
         );
         assert!(hidden.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn rasterizer_into_reuses_buffer_handles_half_alpha_straight_rgba_and_undersized_dst() {
+        let colors = derive_session_colors("session-1", true); // #FFE485
+        let width = 128u32;
+        let height = 128u32;
+        let tip_x = 64.0_f32;
+        let tip_y = 64.0_f32;
+
+        let pixel = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+
+        // Start with a dirty non-zero buffer to confirm rasterize_cursor_rgba_into clears it.
+        let mut reusable = vec![0xAAu8; (width as usize) * (height as usize) * 4];
+        rasterize_cursor_rgba_into(
+            &mut reusable,
+            width,
+            height,
+            tip_x,
+            tip_y,
+            BASE_HEADING_RAD,
+            colors,
+            0.5,
+            Some(0.5),
+        );
+        let allocated = rasterize_cursor_rgba(
+            width,
+            height,
+            tip_x,
+            tip_y,
+            BASE_HEADING_RAD,
+            colors,
+            0.5,
+            Some(0.5),
+        );
+        assert_eq!(reusable, allocated);
+
+        // Straight RGBA at alpha = 0.5 keeps RGB un-premultiplied and halves alpha.
+        assert_eq!(pixel(&reusable, 0, 0), [0, 0, 0, 0]);
+        let body_px = pixel(&reusable, 72, 72);
+        assert_eq!([body_px[0], body_px[1], body_px[2]], colors.fill);
+        assert_eq!(body_px[3], 128);
+
+        let full_alpha_ripple = rasterize_cursor_rgba(
+            width,
+            height,
+            tip_x,
+            tip_y,
+            BASE_HEADING_RAD,
+            colors,
+            1.0,
+            Some(0.5),
+        );
+        let full_ring = pixel(&full_alpha_ripple, 39, 64);
+        let half_ring = pixel(&reusable, 39, 64);
+        assert_eq!(
+            [half_ring[0], half_ring[1], half_ring[2]],
+            colors.accent_dark
+        );
+        assert!(
+            (i32::from(half_ring[3]) * 2 - i32::from(full_ring[3])).abs() <= 2,
+            "expected half-alpha ripple ({half_ring:?}) to be ~half of full-alpha ({full_ring:?})"
+        );
+
+        // Undersized destination buffer returns safely without panicking or mutating bytes.
+        let mut tiny = [0x55u8; 16];
+        rasterize_cursor_rgba_into(
+            &mut tiny,
+            width,
+            height,
+            tip_x,
+            tip_y,
+            BASE_HEADING_RAD,
+            colors,
+            1.0,
+            None,
+        );
+        assert_eq!(tiny, [0x55u8; 16]);
+
+        // Dimension multiplication overflow returns safely (empty Vec for allocating wrapper).
+        assert!(
+            rasterize_cursor_rgba(
+                u32::MAX,
+                u32::MAX,
+                0.0,
+                0.0,
+                BASE_HEADING_RAD,
+                colors,
+                1.0,
+                None
+            )
+            .is_empty()
+        );
     }
 }
