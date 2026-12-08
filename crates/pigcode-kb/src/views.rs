@@ -358,9 +358,11 @@ fn load_view_records(
     {
         sql_params.push(fp.clone());
         let p1 = sql_params.len();
-        sql_params.push(format!("{fp}/%"));
+        sql_params.push(format!("{}/%", crate::index::escape_like(fp)));
         let p2 = sql_params.len();
-        sql.push_str(&format!(" AND (n.folder = ?{p1} OR n.rel_path LIKE ?{p2})"));
+        sql.push_str(&format!(
+            " AND (n.folder = ?{p1} OR n.rel_path LIKE ?{p2} ESCAPE '\\')"
+        ));
     }
 
     for req_tag in &view.source.tags {

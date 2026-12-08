@@ -316,7 +316,7 @@ fn mode_tab(
         .h(24.0)
         .center()
         .radius(5.0)
-        .cursor(Cursor::Pointer)
+        .cursor(t.interactive_cursor)
         .transition(Transition::none())
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(if active {
@@ -357,7 +357,7 @@ fn bench_mode_pill(
         .h(22.0)
         .center()
         .radius(5.0)
-        .cursor(Cursor::Pointer)
+        .cursor(t.interactive_cursor)
         .transition(Transition::none())
         .fill(if active {
             t.surface_elevated
@@ -402,7 +402,7 @@ fn toolbar_btn(
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .child(child);
     if enabled {
-        b = b.cursor(Cursor::Pointer).hover(t.surface_subtle);
+        b = b.cursor(t.interactive_cursor).hover(t.surface_subtle);
     }
     b
 }
@@ -887,7 +887,7 @@ fn wrap_with_task_checkbox(
     }
     if mode != ViewMode::Reading {
         cb = cb
-            .cursor(Cursor::Pointer)
+            .cursor(t.interactive_cursor)
             .preserve_focus_on_press(true)
             .on_press_tx(move |s: &mut KbPocState, tx| {
                 s.toggle_task_checkbox(bid, tx);
@@ -1037,7 +1037,7 @@ fn build_callout_card(
         .py(7.0)
         .gap(6.0)
         .center_y()
-        .cursor(Cursor::Pointer)
+        .cursor(t.interactive_cursor)
         .on_press(move |state: &mut KbPocState| {
             state.toggle_callout_collapse(bid);
         })
@@ -1146,7 +1146,7 @@ fn build_gfm_table_block(
                 .px(6.0)
                 .py(1.5)
                 .radius(4.0)
-                .cursor(Cursor::Pointer)
+                .cursor(t.interactive_cursor)
                 .hover(t.surface_active)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press_tx(move |state: &mut KbPocState, tx| {
@@ -1380,7 +1380,7 @@ fn build_dual_source_and_preview_block(
             .child(preview_card);
         if s.view_mode != ViewMode::Reading {
             clickable = clickable
-                .cursor(Cursor::Pointer)
+                .cursor(t.interactive_cursor)
                 .on_press_tx(move |state: &mut KbPocState, tx| {
                     let end = state.doc.block(bid).map_or(0, |b| b.raw.len());
                     state.activate_block_at(bid, end, tx);

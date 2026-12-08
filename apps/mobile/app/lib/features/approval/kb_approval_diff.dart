@@ -726,7 +726,7 @@ String _defaultOpForTool(String tool) => switch (tool) {
 
 String _defaultSummaryForTool(String tool) => switch (tool) {
   'kb_delete_note' => 'Agent 请求将以下笔记移入回收站（可随时恢复）',
-  'kb_upsert_schema' => 'Agent 请求新建或修改知识库 Schema 定义',
+  'kb_upsert_schema' => 'Agent 请求新建或修改知识库笔记类型定义',
   'kb_rename_note' => 'Agent 请求重命名笔记并同步重构双链引用',
   'kb_propose_batch' => 'Agent 提议对知识库执行以下批量修改',
   _ => 'Agent 请求写入或更新知识库笔记',

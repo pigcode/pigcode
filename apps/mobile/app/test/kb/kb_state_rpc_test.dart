@@ -903,5 +903,162 @@ void main() {
         }
       },
     );
+
+    test(
+      'pending drafts are scoped by hostId on multi-host reconnect and conflict copies preserve properties & noteType',
+      () async {
+        final store = InMemorySecureStore();
+        final localStore = InMemoryKbLocalStore();
+        final hostKeyA = await testHostKeyPair(seedByte: 101);
+        final hostIdA = await hostKeyA.fingerprintHex();
+        final hostKeyB = await testHostKeyPair(seedByte: 102);
+        final hostIdB = await hostKeyB.fingerprintHex();
+        final serverA = FakeKbHostServer(hostId: hostIdA);
+        final serverB = FakeKbHostServer(hostId: hostIdB);
+
+        var activeTargetHost = hostIdA;
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) {
+            final transport = FakeRpcTransport();
+            if (activeTargetHost == hostIdA) {
+              serverA.attach(transport);
+            } else {
+              serverB.attach(transport);
+            }
+            return FakeHostConnectionDriver(
+              transport: transport,
+              connectChannel: TransportChannel.lan,
+            );
+          },
+        );
+
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            kbLocalStoreProvider.overrideWithValue(localStore),
+            kbAutosaveDebounceProvider.overrideWithValue(
+              const Duration(milliseconds: 30),
+            ),
+            clockProvider.overrideWithValue(() => DateTime(2026, 12, 8, 15, 30)),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostIdA,
+              hostName: '主机 A',
+              hostPublicKey: hostKeyA.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-a',
+            );
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostIdB,
+              hostName: '主机 B',
+              hostPublicKey: hostKeyB.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-b',
+            );
+
+        container.read(kbProvider);
+        await container.read(connectionProvider.notifier).connectToHost(hostIdA);
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+
+        final notifier = container.read(kbProvider.notifier);
+        final tab = await notifier.openNote('engineering/架构决策.md');
+        expect(tab, isNotNull);
+
+        // Disconnect Host A -> edit BOTH properties/noteType AND body offline.
+        await container.read(connectionProvider.notifier).disconnect();
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+
+        expect(
+          await notifier.updateTabProperties(
+            tab!.key,
+            propertiesPatch: const <String, Object?>{
+              'status': 'accepted',
+              'owner': 'alice',
+            },
+            noteType: 'adr',
+          ),
+          isFalse,
+        );
+        notifier.editTabContent(tab.key, '# 架构决策\n\n离线编辑正文 + 属性');
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+
+        final queuedDraft = notifier.offlineCache.getDraft(
+          'kb_arch',
+          'engineering/架构决策.md',
+        );
+        expect(queuedDraft, isNotNull);
+        expect(queuedDraft!.hostId, equals(hostIdA));
+        expect(queuedDraft.noteType, equals('adr'));
+        expect(queuedDraft.properties?['status'], equals('accepted'));
+        expect(queuedDraft.properties?['owner'], equals('alice'));
+
+        // Connect to Host B (which ALSO has `kb_arch`): Host A's draft MUST NOT flush to Host B!
+        activeTargetHost = hostIdB;
+        await container.read(connectionProvider.notifier).connectToHost(hostIdB);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        expect(
+          serverB.invokedMethods,
+          isNot(contains(RpcMethods.kbNoteUpdate)),
+        );
+        expect(
+          notifier.offlineCache.getDraft('kb_arch', 'engineering/架构决策.md'),
+          isNotNull,
+        );
+
+        // Advance Host A's note to r2 so reconnect triggers CONFLICT -> conflict copy!
+        final remoteA = serverA.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+        remoteA.revision = 2;
+        remoteA.rawContent = '# 架构决策\n\n主机 A 桌面端远端 r2';
+
+        // Reconnect to Host A -> flushes Host A's draft -> conflict copy preserves properties & noteType!
+        activeTargetHost = hostIdA;
+        await container.read(connectionProvider.notifier).connectToHost(hostIdA);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+
+        const expectedCopyPath = 'engineering/架构决策 (冲突 2026-12-08 15-30).md';
+        final copyOnHostA = serverA.notesByKb['kb_arch']![expectedCopyPath];
+        expect(copyOnHostA, isNotNull);
+        expect(copyOnHostA!.rawContent, contains('离线编辑正文 + 属性'));
+        expect(copyOnHostA.noteType, equals('adr'));
+        expect(copyOnHostA.properties['status'], equals('accepted'));
+        expect(copyOnHostA.properties['owner'], equals('alice'));
+        expect(
+          notifier.offlineCache.getDraft('kb_arch', 'engineering/架构决策.md'),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'uploadAssetBytes catches RPC failures cleanly and surfaces errorMessage without throwing',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+
+        h.server.failAssetUploadMessage = '资源超过大小上限';
+        final notifier = h.container.read(kbProvider.notifier);
+        final res = await notifier.uploadAssetBytes(
+          kbId: 'kb_arch',
+          fileName: 'oversize.png',
+          mimeType: 'image/png',
+          bytes: Uint8List.fromList(<int>[1, 2, 3, 4]),
+        );
+
+        expect(res, isNull);
+        final kbState = h.container.read(kbProvider);
+        expect(kbState.errorMessage, isNotNull);
+        expect(kbState.errorMessage, contains('上传资源失败'));
+        expect(kbState.errorMessage, contains('资源超过大小上限'));
+      },
+    );
   });
 }

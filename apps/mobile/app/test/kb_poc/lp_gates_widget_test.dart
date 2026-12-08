@@ -615,7 +615,8 @@ void main() {
         );
         addTearDown(container.dispose);
 
-        // Default AppShell does NOT show dev button (zero disruption to existing UI).
+        // Default AppShell does NOT show dev button AND long-pressing production
+        // Hosts tab does NOT open KbPocPage (zero hidden PoC trigger in production shell).
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
@@ -630,6 +631,11 @@ void main() {
           find.byKey(const ValueKey<String>('dev-open-kb-poc')),
           findsNothing,
         );
+        await tester.longPress(
+          find.byKey(const ValueKey<String>('nav-hosts-tab')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(KbPocPage), findsNothing);
 
         // Enabling showKbPocDevEntry reveals the dev entry and navigates to KbPocPage.
         await tester.pumpWidget(

@@ -181,7 +181,7 @@ pub fn parse_kb_approval_data(req: &PendingRequestView) -> Option<KbApprovalCard
             "kb_write_note" => "写入或更新知识库笔记".to_owned(),
             "kb_rename_note" => "重命名笔记并重构双链".to_owned(),
             "kb_delete_note" => "将笔记移入回收站".to_owned(),
-            "kb_upsert_schema" => "变更知识库 Schema / 视图定义".to_owned(),
+            "kb_upsert_schema" => "变更知识库笔记类型 / 视图定义".to_owned(),
             _ => "修改知识库".to_owned(),
         });
 

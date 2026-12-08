@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 
 import '../../app/theme.dart';
+import '../../core/formatters.dart';
 import '../../core/image_attachment_picker.dart';
 import '../../state/providers.dart';
 import '../kb_poc/block_layout_registry.dart';
@@ -871,7 +872,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
               _MoreMenuRow(
                 key: const ValueKey<String>('kb-menu-properties'),
                 icon: Icons.tune_rounded,
-                label: tab.hasVisibleProperties ? '文档属性' : '添加属性',
+                label: tab.hasVisibleProperties ? '笔记属性' : '添加属性',
                 trailing: (diagCount > 0 || propCount > 0)
                     ? Row(
                         mainAxisSize: MainAxisSize.min,
@@ -1014,26 +1015,59 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
     );
   }
 
-  Future<void> _uploadAndInsertImage(KbOpenTab tab) async {
-    final picker = ref.read(imageAttachmentPickerProvider);
-    final picked = await picker.pickImages(
-      source: ImageAttachmentPickSource.gallery,
-      maxRemaining: 1,
-    );
-    if (picked.isEmpty || !mounted) {
+  void _showUploadErrorSnackBar(String message) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) {
       return;
     }
-    final image = picked.first;
-    final uploaded = await ref
-        .read(kbProvider.notifier)
-        .uploadAssetBytes(
-          kbId: tab.kbId,
-          fileName: image.fileName,
-          mimeType: image.mimeType ?? 'image/png',
-          bytes: image.bytes,
-        );
-    if (uploaded != null && mounted) {
-      _controller.replaceSelection('\n![[${uploaded.relPath}]]\n');
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 3),
+          margin: const EdgeInsets.fromLTRB(16, 0, 16, 56),
+        ),
+      );
+  }
+
+  Future<void> _uploadAndInsertImage(KbOpenTab tab) async {
+    try {
+      final picker = ref.read(imageAttachmentPickerProvider);
+      final picked = await picker.pickImages(
+        source: ImageAttachmentPickSource.gallery,
+        maxRemaining: 1,
+      );
+      if (picked.isEmpty || !mounted) {
+        return;
+      }
+      final image = picked.first;
+      final uploaded = await ref
+          .read(kbProvider.notifier)
+          .uploadAssetBytes(
+            kbId: tab.kbId,
+            fileName: image.fileName,
+            mimeType: image.mimeType ?? 'image/png',
+            bytes: image.bytes,
+          );
+      if (!mounted) {
+        return;
+      }
+      if (uploaded != null) {
+        _controller.replaceSelection('\n![[${uploaded.relPath}]]\n');
+      } else {
+        final errMsg =
+            ref.read(kbProvider).errorMessage ?? '图片上传失败，请稍后重试。';
+        _showUploadErrorSnackBar(errMsg);
+      }
+    } catch (err) {
+      if (!mounted) {
+        return;
+      }
+      final errMsg = '选择图片失败：${describeError(err)}';
+      ref.read(kbProvider.notifier).reportError(errMsg);
+      _showUploadErrorSnackBar(errMsg);
     }
   }
 

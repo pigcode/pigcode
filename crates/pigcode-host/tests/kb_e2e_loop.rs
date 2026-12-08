@@ -4966,3 +4966,896 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
 
     host.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Test 11 (Pre-Merge Audit P0/P1): Internal Symlink `.git`/`.pigcode-kb`
+// Defense, Mobile Missing-Dir `rootPath` Redaction, `.md` Enforcement,
+// `rename_note(updateLinks: false)`, and Zero-Redundant Title Spec §3.2
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
+    let profile_dir = TempDir::new().expect("profile dir");
+    let workspace_dir = TempDir::new().expect("workspace dir");
+    let mut host = boot_test_host(profile_dir.path()).await;
+
+    let secret_dir_marker = "secret-host-kb-dir-98765";
+    let kb_root = workspace_dir.path().join(secret_dir_marker);
+    let created: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "Audit Security KB".to_owned(),
+            root_path: Some(kb_root.display().to_string()),
+            description: None,
+            global_enabled: Some(true),
+            default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .expect("kb.create");
+    let kb_id = created.kb.id.clone();
+
+    // Seed `.git` inside KB plus internal symlinks pointing to `.git` and `.pigcode-kb`.
+    fs::create_dir_all(kb_root.join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(kb_root.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n")
+        .expect("write .git/config");
+    fs::write(kb_root.join(".env"), "API_KEY=super-secret-env\n").expect("write .env");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(kb_root.join(".git"), kb_root.join("git-link")).expect("symlink .git");
+        symlink(kb_root.join(".pigcode-kb"), kb_root.join("meta-link"))
+            .expect("symlink .pigcode-kb");
+        symlink(kb_root.join(".git/config"), kb_root.join("git-cfg.md"))
+            .expect("symlink .git/config");
+        symlink(
+            kb_root.join(".pigcode-kb/manifest.json"),
+            kb_root.join("meta-man.md"),
+        )
+        .expect("symlink manifest.json");
+
+        // P0 #1: Reading/writing notes via internal symlinks to `.git` or `.pigcode-kb` MUST fail with Forbidden!
+        for bad_read in [
+            "git-cfg.md",
+            "meta-man.md",
+            "git-link/hooks/evil.md",
+            "meta-link/evil.md",
+        ] {
+            let err = desktop_call::<_, KbNoteReadResult>(
+                &host,
+                shared::KB_NOTE_READ,
+                &KbNoteReadParams {
+                    kb_id: kb_id.clone(),
+                    rel_path: Some(bad_read.to_owned()),
+                    note_key: None,
+                    anchor: None,
+                },
+            )
+            .await
+            .expect_err(&format!("symlink read `{bad_read}` MUST be rejected"));
+            assert_eq!(err.code, ErrorCode::Forbidden, "unexpected error for {bad_read}: {err:?}");
+        }
+
+        for bad_create in ["git-link/injected.md", "meta-link/injected.md"] {
+            let err = desktop_call::<_, KbNoteCreateResult>(
+                &host,
+                shared::KB_NOTE_CREATE,
+                &KbNoteCreateParams {
+                    kb_id: kb_id.clone(),
+                    rel_path: bad_create.to_owned(),
+                    title: None,
+                    note_type: None,
+                    body: "pwned".to_owned(),
+                    properties: None,
+                    tags: Vec::new(),
+                    aliases: Vec::new(),
+                    source: None,
+                },
+            )
+            .await
+            .expect_err(&format!("symlink create `{bad_create}` MUST be rejected"));
+            assert_eq!(err.code, ErrorCode::Forbidden);
+        }
+
+        // P0 #1: Asset upload via internal symlinks to `.git` or `.pigcode-kb` MUST fail with Forbidden!
+        let payload = b"#!/bin/sh\necho pwned\n";
+        let payload_b64 = BASE64_STANDARD.encode(payload);
+        let payload_sha = sha256_hex(payload);
+        for (uid, bad_asset) in [
+            ("up-git", "git-link/hooks/post-checkout"),
+            ("up-meta", "meta-link/types/evil.json"),
+        ] {
+            let err = desktop_call::<_, KbAssetUploadChunkResult>(
+                &host,
+                shared::KB_ASSET_UPLOAD_CHUNK,
+                &KbAssetUploadChunkParams {
+                    kb_id: kb_id.clone(),
+                    upload_id: uid.to_owned(),
+                    file_name: bad_asset.to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    total_bytes: payload.len() as u64,
+                    offset: 0,
+                    data_base64: payload_b64.clone(),
+                    sha256: payload_sha.clone(),
+                    is_final: true,
+                },
+            )
+            .await
+            .expect_err(&format!("symlink asset upload `{bad_asset}` MUST be rejected"));
+            assert_eq!(err.code, ErrorCode::Forbidden);
+        }
+        assert!(!kb_root.join(".git/hooks/post-checkout").exists());
+        assert!(!kb_root.join(".pigcode-kb/types/evil.json").exists());
+    }
+
+    // P1 #6: ALL `kb.note.{read,create,update,rename,delete}` MUST enforce `.md` extension!
+    let read_env_err = desktop_call::<_, KbNoteReadResult>(
+        &host,
+        shared::KB_NOTE_READ,
+        &KbNoteReadParams {
+            kb_id: kb_id.clone(),
+            rel_path: Some(".env".to_owned()),
+            note_key: None,
+            anchor: None,
+        },
+    )
+    .await
+    .expect_err("reading .env via kb.note.read MUST fail");
+    assert_eq!(read_env_err.code, ErrorCode::InvalidParams);
+
+    let read_env_key_err = desktop_call::<_, KbNoteReadResult>(
+        &host,
+        shared::KB_NOTE_READ,
+        &KbNoteReadParams {
+            kb_id: kb_id.clone(),
+            rel_path: None,
+            note_key: Some("path:.env".to_owned()),
+            anchor: None,
+        },
+    )
+    .await
+    .expect_err("reading path:.env via noteKey MUST fail");
+    assert_eq!(read_env_key_err.code, ErrorCode::InvalidParams);
+
+    let create_non_md_err = desktop_call::<_, KbNoteCreateResult>(
+        &host,
+        shared::KB_NOTE_CREATE,
+        &KbNoteCreateParams {
+            kb_id: kb_id.clone(),
+            rel_path: "secrets.txt".to_owned(),
+            title: None,
+            note_type: None,
+            body: "nope".to_owned(),
+            properties: None,
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            source: None,
+        },
+    )
+    .await
+    .expect_err("creating non-.md note MUST fail");
+    assert_eq!(create_non_md_err.code, ErrorCode::InvalidParams);
+
+    let update_non_md_err = desktop_call::<_, KbNoteUpdateResult>(
+        &host,
+        shared::KB_NOTE_UPDATE,
+        &KbNoteUpdateParams {
+            kb_id: kb_id.clone(),
+            rel_path: ".env".to_owned(),
+            base_revision: 1,
+            raw_content: None,
+            body: Some("hijack".to_owned()),
+            properties: None,
+            note_type: None,
+            expected_sha256: None,
+            snapshot_reason: None,
+        },
+    )
+    .await
+    .expect_err("updating .env via kb.note.update MUST fail");
+    assert_eq!(update_non_md_err.code, ErrorCode::InvalidParams);
+
+    let delete_non_md_err = desktop_call::<_, KbNoteDeleteResult>(
+        &host,
+        shared::KB_NOTE_DELETE,
+        &KbNoteDeleteParams {
+            kb_id: kb_id.clone(),
+            rel_path: ".env".to_owned(),
+            base_revision: None,
+        },
+    )
+    .await
+    .expect_err("deleting .env via kb.note.delete MUST fail");
+    assert_eq!(delete_non_md_err.code, ErrorCode::InvalidParams);
+
+    // P1 #9 (Spec §3.2): `kb.note.create` with `title: Some(...)` MUST NOT inject YAML `title:`,
+    // and `kb.daily.open` without template MUST NOT inject duplicate `# YYYY-MM-DD`.
+    let clean_note: KbNoteCreateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_CREATE,
+        &KbNoteCreateParams {
+            kb_id: kb_id.clone(),
+            rel_path: "notes/origin.md".to_owned(),
+            title: Some("Redundant Title Must Not Inject".to_owned()),
+            note_type: None,
+            body: "Body without duplicate title.\n".to_owned(),
+            properties: None,
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            source: None,
+        },
+    )
+    .await
+    .expect("create origin.md");
+    assert_eq!(clean_note.note.summary.title, "origin");
+    let raw_origin = fs::read_to_string(kb_root.join("notes/origin.md")).expect("read origin");
+    assert!(
+        !raw_origin.contains("title:"),
+        "Spec §3.2: MUST NOT inject redundant YAML title: {raw_origin}"
+    );
+    assert_eq!(raw_origin, "Body without duplicate title.\n");
+
+    let daily: KbDailyOpenResult = desktop_call(
+        &host,
+        shared::KB_DAILY_OPEN,
+        &KbDailyOpenParams {
+            kb_id: kb_id.clone(),
+            date: Some("2026-12-08".to_owned()),
+            create_if_missing: Some(true),
+        },
+    )
+    .await
+    .expect("kb.daily.open without template");
+    assert!(daily.created);
+    assert_eq!(daily.note.summary.title, "2026-12-08");
+    assert!(!daily.note.raw_content.contains("# 2026-12-08"));
+
+    // P1 #6: `kb.note.rename` rejects non-.md AND respects `updateLinks: Some(false)`!
+    let _: KbNoteCreateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_CREATE,
+        &KbNoteCreateParams {
+            kb_id: kb_id.clone(),
+            rel_path: "notes/ref.md".to_owned(),
+            title: None,
+            note_type: None,
+            body: "Linked to [[origin]].\n".to_owned(),
+            properties: None,
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            source: None,
+        },
+    )
+    .await
+    .expect("create ref.md");
+
+    let rename_bad_ext = desktop_call::<_, KbNoteRenameResult>(
+        &host,
+        shared::KB_NOTE_RENAME,
+        &KbNoteRenameParams {
+            kb_id: kb_id.clone(),
+            from_rel_path: "notes/origin.md".to_owned(),
+            to_rel_path: "notes/origin.txt".to_owned(),
+            base_revision: None,
+            update_links: Some(true),
+        },
+    )
+    .await
+    .expect_err("rename to non-.md MUST fail");
+    assert_eq!(rename_bad_ext.code, ErrorCode::InvalidParams);
+
+    let renamed_no_links: KbNoteRenameResult = desktop_call(
+        &host,
+        shared::KB_NOTE_RENAME,
+        &KbNoteRenameParams {
+            kb_id: kb_id.clone(),
+            from_rel_path: "notes/origin.md".to_owned(),
+            to_rel_path: "notes/moved-no-refactor.md".to_owned(),
+            base_revision: None,
+            update_links: Some(false),
+        },
+    )
+    .await
+    .expect("rename with updateLinks: false");
+    assert_eq!(renamed_no_links.updated_backlinks, 0);
+    assert!(renamed_no_links.affected_paths.is_empty());
+    assert_eq!(
+        fs::read_to_string(kb_root.join("notes/ref.md")).expect("read ref.md"),
+        "Linked to [[origin]].\n",
+        "updateLinks: false MUST leave referencing note untouched"
+    );
+
+    // P1 #9 (Spec §3.2): `kb.distill.preview` + `kb.distill.commit` do NOT inject duplicate `# <title>` or YAML `title:`.
+    let proj_dir = workspace_dir.path().join("proj-distill-spec");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj-distill-spec");
+    let proj: ProjectAddResult = desktop_call(
+        &host,
+        desktop_only::PROJECT_ADD,
+        &ProjectAddParams {
+            root_path: proj_dir.display().to_string(),
+            name: Some("Distill Spec Repo".to_owned()),
+        },
+    )
+    .await
+    .expect("project.add");
+    let thread = host
+        .storage()
+        .expect("storage")
+        .create_thread(NewThread {
+            id: None,
+            project_id: proj.project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Distill Title Spec Check".to_owned(),
+            default_agent_id: "claude".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("create thread");
+    let _ = host
+        .storage()
+        .expect("storage")
+        .append_event(NewThreadEvent::new(
+            thread.id.clone(),
+            None,
+            ThreadEventPayload::MessageUser {
+                text: "Summarize architecture findings".to_owned(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+        ))
+        .await
+        .expect("append user msg");
+
+    let distill_prev: KbDistillPreviewResult = desktop_call(
+        &host,
+        shared::KB_DISTILL_PREVIEW,
+        &KbDistillPreviewParams {
+            kb_id: kb_id.clone(),
+            thread_id: thread.id.clone(),
+            run_id: None,
+            note_type: None,
+            template_slug: None,
+            title: Some("Architecture Summary".to_owned()),
+            instructions: None,
+        },
+    )
+    .await
+    .expect("kb.distill.preview");
+    assert!(
+        !distill_prev.draft.body.starts_with("# Architecture Summary"),
+        "distill preview MUST NOT inject duplicate # H1: {}",
+        distill_prev.draft.body
+    );
+
+    let distill_committed: KbDistillCommitResult = desktop_call(
+        &host,
+        shared::KB_DISTILL_COMMIT,
+        &KbDistillCommitParams {
+            kb_id: kb_id.clone(),
+            rel_path: distill_prev.draft.suggested_rel_path.clone(),
+            title: distill_prev.draft.title.clone(),
+            note_type: distill_prev.draft.note_type.clone(),
+            body: distill_prev.draft.body.clone(),
+            properties: Some(distill_prev.draft.properties.clone()),
+            tags: distill_prev.draft.tags.clone(),
+            source: distill_prev.draft.source.clone(),
+        },
+    )
+    .await
+    .expect("kb.distill.commit");
+    assert!(
+        !distill_committed.note.raw_content.contains("\ntitle:"),
+        "distill commit MUST NOT inject redundant YAML title: {}",
+        distill_committed.note.raw_content
+    );
+
+    // P0 #2: Removing/renaming the KB root directory MUST NOT leak `rootPath` to Mobile!
+    let peer = make_mobile_peer("p0-redact");
+    let _rx = host
+        .mobile_rpc()
+        .expect("mobile_rpc")
+        .connect_channel(peer.clone(), 16)
+        .await;
+
+    let renamed_away = workspace_dir.path().join("renamed-away-kb");
+    fs::rename(&kb_root, &renamed_away).expect("rename KB directory away");
+
+    let tree_err = mobile_call::<_, KbTreeResult>(
+        &host,
+        &peer,
+        shared::KB_TREE,
+        &KbTreeParams {
+            kb_id: kb_id.clone(),
+            folder_prefix: None,
+            include_assets: Some(true),
+        },
+    )
+    .await
+    .expect_err("Mobile kb.tree on missing KB dir MUST fail");
+    assert!(
+        !tree_err.message.contains(secret_dir_marker)
+            && !tree_err.message.contains(&kb_root.display().to_string()),
+        "Mobile kb.tree leaked host rootPath: {}",
+        tree_err.message
+    );
+
+    let read_err = mobile_call::<_, KbNoteReadResult>(
+        &host,
+        &peer,
+        shared::KB_NOTE_READ,
+        &KbNoteReadParams {
+            kb_id: kb_id.clone(),
+            rel_path: Some("notes/ref.md".to_owned()),
+            note_key: None,
+            anchor: None,
+        },
+    )
+    .await
+    .expect_err("Mobile kb.note.read on missing KB dir MUST fail");
+    assert!(
+        !read_err.message.contains(secret_dir_marker)
+            && !read_err.message.contains(&kb_root.display().to_string()),
+        "Mobile kb.note.read leaked host rootPath: {}",
+        read_err.message
+    );
+
+    // Reboot a fresh host against the same profile_dir (uncached engine cold-open path!) and re-verify!
+    host.shutdown().await;
+    let mut host2 = boot_test_host(profile_dir.path()).await;
+    let peer2 = make_mobile_peer("p0-redact-cold");
+    let _rx2 = host2
+        .mobile_rpc()
+        .expect("mobile_rpc")
+        .connect_channel(peer2.clone(), 16)
+        .await;
+
+    let cold_tree_err = mobile_call::<_, KbTreeResult>(
+        &host2,
+        &peer2,
+        shared::KB_TREE,
+        &KbTreeParams {
+            kb_id: kb_id.clone(),
+            folder_prefix: None,
+            include_assets: Some(true),
+        },
+    )
+    .await
+    .expect_err("cold Mobile kb.tree on missing KB dir MUST fail");
+    assert!(
+        !cold_tree_err.message.contains(secret_dir_marker)
+            && !cold_tree_err.message.contains(&kb_root.display().to_string()),
+        "cold Mobile kb.tree leaked host rootPath: {}",
+        cold_tree_err.message
+    );
+
+    host2.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 12 (Pre-Merge Audit P1 #4 & #5): Standalone `kb_upsert_schema` Pre-Write
+// Snapshot + Rollback AND Approval-to-Commit TOCTOU Defense across MCP Write Tools
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn kb_premerge_p1_mcp_schema_snapshot_rollback_and_approval_toctou() {
+    let profile_dir = TempDir::new().expect("profile dir");
+    let workspace_dir = TempDir::new().expect("workspace dir");
+    let mut host = boot_test_host(profile_dir.path()).await;
+    let scheduler = host.scheduler().expect("scheduler").clone();
+    let mut events_rx = scheduler.subscribe_events();
+
+    let proj_dir = workspace_dir.path().join("proj-toctou");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj-toctou");
+    let proj: ProjectAddResult = desktop_call(
+        &host,
+        desktop_only::PROJECT_ADD,
+        &ProjectAddParams {
+            root_path: proj_dir.display().to_string(),
+            name: Some("TOCTOU Repo".to_owned()),
+        },
+    )
+    .await
+    .expect("project.add");
+
+    let thread = host
+        .storage()
+        .expect("storage")
+        .create_thread(NewThread {
+            id: None,
+            project_id: proj.project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "TOCTOU & Schema Snapshot Thread".to_owned(),
+            default_agent_id: "claude".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("create thread");
+
+    let run_id = seed_active_run_for_thread(&host, &thread.id, &proj_dir).await;
+
+    let kb_root = workspace_dir.path().join("kb-toctou");
+    let kb_created: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "TOCTOU KB".to_owned(),
+            root_path: Some(kb_root.display().to_string()),
+            description: None,
+            global_enabled: Some(false),
+            default_agent_policy: Some(KbAgentPolicy::ApprovalWrite),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .expect("kb.create");
+    let kb_id = kb_created.kb.id.clone();
+
+    let _: KbMountProjectResult = desktop_call(
+        &host,
+        desktop_only::KB_MOUNT_PROJECT,
+        &KbMountProjectParams {
+            kb_id: kb_id.clone(),
+            project_id: proj.project.id.clone(),
+            agent_policy_override: Some(KbAgentPolicy::ApprovalWrite),
+        },
+    )
+    .await
+    .expect("kb.mountProject");
+
+    let _: KbNoteCreateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_CREATE,
+        &KbNoteCreateParams {
+            kb_id: kb_id.clone(),
+            rel_path: "doc.md".to_owned(),
+            title: None,
+            note_type: None,
+            body: "Version 1 content.\n".to_owned(),
+            properties: None,
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            source: None,
+        },
+    )
+    .await
+    .expect("seed doc.md");
+
+    let bridge = host.mcp_bridge_handle().expect("mcp_bridge_handle");
+    let (_ctrl, cancel) = CancelSignal::channel();
+    let lease = bridge.issue_session_token(ToolCallContext {
+        host_id: host.host_id(),
+        thread_id: thread.id.clone(),
+        run_id,
+        bot_id: None,
+        initiator_kind: "user".to_owned(),
+        root_run_id: None,
+        handoff_depth: 0,
+        cancel,
+    });
+
+    // -----------------------------------------------------------------------
+    // 1. P1 #4: Standalone `kb_upsert_schema` records pre-write snapshot +
+    //    `batchGroupId` and rolls back cleanly via `kb.history.restore`!
+    // -----------------------------------------------------------------------
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb_id.0.clone();
+    let upsert_v1_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            101,
+            "kb_upsert_schema",
+            json!({
+                "kbId": kb_id_str,
+                "kind": "note_type",
+                "action": "upsert",
+                "noteType": {
+                    "schemaVersion": 1,
+                    "slug": "sprint",
+                    "name": "Sprint v1",
+                    "fields": []
+                }
+            }),
+        )
+        .await
+    });
+    let pending_schema1 = next_pending_approval(&mut events_rx).await;
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending_schema1.id.0,
+            "decision": ApprovalDecision::AllowOnce
+        }),
+    )
+    .await
+    .expect("approve schema v1");
+
+    let v1_json = parse_mcp_ok_json(&upsert_v1_task.await.expect("join schema v1"));
+    let bg_create = v1_json["batchGroupId"]
+        .as_str()
+        .expect("kb_upsert_schema MUST return batchGroupId")
+        .to_owned();
+    assert!(
+        v1_json["snapshotId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("snap_")),
+        "kb_upsert_schema MUST return snapshotId: {v1_json}"
+    );
+    assert!(kb_root.join(".pigcode-kb/types/sprint.json").is_file());
+
+    // Now update `sprint` to v2 via standalone `kb_upsert_schema` and roll back to v1!
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb_id.0.clone();
+    let upsert_v2_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            102,
+            "kb_upsert_schema",
+            json!({
+                "kbId": kb_id_str,
+                "kind": "note_type",
+                "action": "upsert",
+                "noteType": {
+                    "schemaVersion": 1,
+                    "slug": "sprint",
+                    "name": "Sprint v2",
+                    "fields": []
+                }
+            }),
+        )
+        .await
+    });
+    let pending_schema2 = next_pending_approval(&mut events_rx).await;
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending_schema2.id.0,
+            "decision": ApprovalDecision::AllowOnce
+        }),
+    )
+    .await
+    .expect("approve schema v2");
+
+    let v2_json = parse_mcp_ok_json(&upsert_v2_task.await.expect("join schema v2"));
+    let bg_update = v2_json["batchGroupId"]
+        .as_str()
+        .expect("v2 batchGroupId")
+        .to_owned();
+    assert!(
+        fs::read_to_string(kb_root.join(".pigcode-kb/types/sprint.json"))
+            .expect("read sprint v2")
+            .contains("Sprint v2")
+    );
+
+    // 1-click rollback of v2 -> restores v1!
+    let _: KbHistoryRestoreResult = desktop_call(
+        &host,
+        shared::KB_HISTORY_RESTORE,
+        &KbHistoryRestoreParams {
+            kb_id: kb_id.clone(),
+            snapshot_id: None,
+            batch_group_id: Some(bg_update),
+        },
+    )
+    .await
+    .expect("rollback schema v2 -> v1");
+    assert!(
+        fs::read_to_string(kb_root.join(".pigcode-kb/types/sprint.json"))
+            .expect("read restored sprint v1")
+            .contains("Sprint v1")
+    );
+
+    // 1-click rollback of v1 create -> removes `.pigcode-kb/types/sprint.json`!
+    let _: KbHistoryRestoreResult = desktop_call(
+        &host,
+        shared::KB_HISTORY_RESTORE,
+        &KbHistoryRestoreParams {
+            kb_id: kb_id.clone(),
+            snapshot_id: None,
+            batch_group_id: Some(bg_create),
+        },
+    )
+    .await
+    .expect("rollback schema v1 create");
+    assert!(!kb_root.join(".pigcode-kb/types/sprint.json").exists());
+
+    // -----------------------------------------------------------------------
+    // 2. P1 #5A: TOCTOU — Concurrent note edit while approval is pending
+    //    (caller omitted `baseRevision`!) MUST fail with conflict, NOT silently overwrite!
+    // -----------------------------------------------------------------------
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb_id.0.clone();
+    let toctou_edit_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            103,
+            "kb_write_note",
+            json!({
+                "kbId": kb_id_str,
+                "relPath": "doc.md",
+                "body": "Agent stale overwrite.\n"
+            }),
+        )
+        .await
+    });
+    let pending_edit = next_pending_approval(&mut events_rx).await;
+
+    // Human edits `doc.md` to rev 2 while approval card is waiting!
+    let _: KbNoteUpdateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_UPDATE,
+        &KbNoteUpdateParams {
+            kb_id: kb_id.clone(),
+            rel_path: "doc.md".to_owned(),
+            base_revision: 1,
+            raw_content: None,
+            body: Some("Human concurrent rev 2 content.\n".to_owned()),
+            properties: None,
+            note_type: None,
+            expected_sha256: None,
+            snapshot_reason: Some(KbSnapshotReason::Manual),
+        },
+    )
+    .await
+    .expect("concurrent human update to rev 2");
+
+    // Now user approves the stale approval card -> MUST fail with conflict!
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending_edit.id.0,
+            "decision": ApprovalDecision::AllowOnce
+        }),
+    )
+    .await
+    .expect("approve stale write");
+
+    let stale_write_resp = toctou_edit_task.await.expect("join stale write");
+    assert_eq!(
+        stale_write_resp["result"]["isError"],
+        json!(true),
+        "concurrently edited note MUST reject stale approval: {stale_write_resp}"
+    );
+    assert_eq!(
+        fs::read_to_string(kb_root.join("doc.md")).expect("read doc.md"),
+        "Human concurrent rev 2 content.\n",
+        "human rev 2 MUST NOT be silently overwritten"
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. P1 #5B: TOCTOU — Policy switched to `read_only` while approval pending
+    //    MUST reject on commit with ZERO disk write!
+    // -----------------------------------------------------------------------
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb_id.0.clone();
+    let toctou_ro_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            104,
+            "kb_write_note",
+            json!({
+                "kbId": kb_id_str,
+                "relPath": "blocked-after-ro.md",
+                "body": "Should never be written.\n"
+            }),
+        )
+        .await
+    });
+    let pending_ro = next_pending_approval(&mut events_rx).await;
+
+    // Switch project mount policy override to `ReadOnly` while approval is pending!
+    let _: KbMountProjectResult = desktop_call(
+        &host,
+        desktop_only::KB_MOUNT_PROJECT,
+        &KbMountProjectParams {
+            kb_id: kb_id.clone(),
+            project_id: proj.project.id.clone(),
+            agent_policy_override: Some(KbAgentPolicy::ReadOnly),
+        },
+    )
+    .await
+    .expect("switch mount policy to read_only");
+
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending_ro.id.0,
+            "decision": ApprovalDecision::AllowOnce
+        }),
+    )
+    .await
+    .expect("approve after read_only switch");
+
+    let ro_resp = toctou_ro_task.await.expect("join ro task");
+    assert_eq!(
+        ro_resp["result"]["isError"],
+        json!(true),
+        "policy switched to read_only during approval MUST fail closed: {ro_resp}"
+    );
+    assert!(!kb_root.join("blocked-after-ro.md").exists());
+
+    // Restore writable policy and test `kb_propose_batch` & `kb_delete_note` TOCTOU too!
+    let _: KbMountProjectResult = desktop_call(
+        &host,
+        desktop_only::KB_MOUNT_PROJECT,
+        &KbMountProjectParams {
+            kb_id: kb_id.clone(),
+            project_id: proj.project.id.clone(),
+            agent_policy_override: Some(KbAgentPolicy::ApprovalWrite),
+        },
+    )
+    .await
+    .expect("restore approval_write");
+
+    let ep = lease.endpoint().clone();
+    let kb_id_str = kb_id.0.clone();
+    let toctou_del_task = tokio::spawn(async move {
+        mcp_call_tool(
+            &ep,
+            105,
+            "kb_delete_note",
+            json!({
+                "kbId": kb_id_str,
+                "relPath": "doc.md"
+            }),
+        )
+        .await
+    });
+    let pending_del = next_pending_approval(&mut events_rx).await;
+
+    // Concurrent edit to rev 3 while delete approval is pending!
+    let _: KbNoteUpdateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_UPDATE,
+        &KbNoteUpdateParams {
+            kb_id: kb_id.clone(),
+            rel_path: "doc.md".to_owned(),
+            base_revision: 2,
+            raw_content: None,
+            body: Some("Human rev 3 must survive stale delete.\n".to_owned()),
+            properties: None,
+            note_type: None,
+            expected_sha256: None,
+            snapshot_reason: Some(KbSnapshotReason::Manual),
+        },
+    )
+    .await
+    .expect("concurrent human update to rev 3");
+
+    let _: RunRespondApprovalResult = desktop_call(
+        &host,
+        shared::RUN_RESPOND_APPROVAL,
+        &json!({
+            "requestId": pending_del.id.0,
+            "decision": ApprovalDecision::AllowOnce
+        }),
+    )
+    .await
+    .expect("approve stale delete");
+
+    let stale_del_resp = toctou_del_task.await.expect("join stale delete");
+    assert_eq!(stale_del_resp["result"]["isError"], json!(true));
+    assert!(
+        kb_root.join("doc.md").is_file(),
+        "stale delete approval MUST NOT delete concurrently modified note"
+    );
+
+    drop(lease);
+    host.shutdown().await;
+}

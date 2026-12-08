@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use pigcode_kb::{
     BlockKind, CreateNoteRequest, EngineError, KbEngine, MetaStore, SnapshotReason, SnapshotStore,
-    UpdateNoteRequest, YamlFrontmatter, new_note_id, parse_body_blocks, resolve_path_within_root,
-    unified_diff, validate_note_properties, validate_slug,
+    UpdateNoteRequest, YamlFrontmatter, new_note_id, new_snapshot_id, parse_body_blocks,
+    resolve_path_within_root, unified_diff, validate_note_properties, validate_slug,
 };
 use pigcode_protocol::kb::{
     KbDataView, KbId, KbNoteChangeKind, KbNoteSummary, KbNoteType, KbPropertyDiagnostic,
@@ -20,6 +20,7 @@ use pigcode_protocol::kb::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::watcher::sha256_hex;
 use super::convert::{
     data_view_from_wire, diagnostic_to_wire, note_summary_to_wire, note_type_from_wire,
 };
@@ -71,6 +72,9 @@ pub struct KbWriteNoteInput {
     pub tags: Option<Vec<String>>,
     pub aliases: Option<Vec<String>>,
     pub base_revision: Option<u64>,
+    /// When `true`, `execute_write_note_on_engine` rejects if the target note already exists
+    /// (TOCTOU guard pinned when an approval preview saw a `create_note` for an absent path).
+    pub require_absent: bool,
 }
 
 /// Atomic operation inside `kb_propose_batch`.
@@ -96,15 +100,19 @@ pub enum KbBatchOp {
     },
     UpsertType {
         note_type: KbNoteType,
+        expected_prev_sha256: Option<String>,
     },
     DeleteType {
         slug: String,
+        expected_prev_sha256: Option<String>,
     },
     UpsertView {
         view: KbDataView,
+        expected_prev_sha256: Option<String>,
     },
     DeleteView {
         slug: String,
+        expected_prev_sha256: Option<String>,
     },
 }
 
@@ -151,10 +159,10 @@ impl KbBatchOp {
                 rel_path.clone()
             }
             Self::RenameNote { from_rel_path, .. } => from_rel_path.clone(),
-            Self::UpsertType { note_type } => format!(".pigcode-kb/types/{}.json", note_type.slug),
-            Self::DeleteType { slug } => format!(".pigcode-kb/types/{slug}.json"),
-            Self::UpsertView { view } => format!(".pigcode-kb/views/{}.json", view.slug),
-            Self::DeleteView { slug } => format!(".pigcode-kb/views/{slug}.json"),
+            Self::UpsertType { note_type, .. } => format!(".pigcode-kb/types/{}.json", note_type.slug),
+            Self::DeleteType { slug, .. } => format!(".pigcode-kb/types/{slug}.json"),
+            Self::UpsertView { view, .. } => format!(".pigcode-kb/views/{}.json", view.slug),
+            Self::DeleteView { slug, .. } => format!(".pigcode-kb/views/{slug}.json"),
         }
     }
 
@@ -189,6 +197,12 @@ pub struct KbDiffPreviewItem {
     pub diff: String,
     #[serde(default)]
     pub diagnostics: Vec<KbPropertyDiagnostic>,
+    /// Internal TOCTOU guard: note revision observed during preview (not serialized to approval UI).
+    #[serde(skip)]
+    pub observed_revision: Option<u64>,
+    /// Internal TOCTOU guard: SHA-256 of existing schema JSON observed during preview (`""` if absent).
+    #[serde(skip)]
+    pub observed_schema_sha256: Option<String>,
 }
 
 /// Per-operation execution outcome returned by `kb_propose_batch`.
@@ -262,7 +276,8 @@ pub struct BatchExecutionOutcome {
     pub side_effects: BatchSideEffects,
 }
 
-/// Persisted schema pre-state backup enabling 1-click rollback of schema ops inside a batch.
+/// Persisted schema pre-state backup enabling 1-click rollback of schema ops inside a batch
+/// or standalone `kb_upsert_schema`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaBackupEntry {
@@ -270,6 +285,14 @@ pub struct SchemaBackupEntry {
     pub slug: String,
     pub rel_path: String,
     pub previous_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -411,17 +434,12 @@ pub fn apply_section_edit(existing_body: &str, section: &SectionEdit) -> String 
     joined
 }
 
-fn build_combined_properties_patch(input: &KbWriteNoteInput, is_create: bool) -> Option<Map<String, Value>> {
+fn build_combined_properties_patch(input: &KbWriteNoteInput, _is_create: bool) -> Option<Map<String, Value>> {
     let mut map: Map<String, Value> = input.properties_patch.clone().unwrap_or_default();
     if let Some(ref nt) = input.note_type {
         map.insert("type".to_owned(), Value::String(nt.clone()));
     }
-    if is_create
-        && let Some(title) = input.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
-        map.entry("title".to_owned())
-            .or_insert_with(|| Value::String(title.to_owned()));
-    }
+    // Filename stem IS the canonical title (Spec §3.2); never inject redundant YAML `title:`.
     if let Some(ref tags) = input.tags {
         map.insert(
             "tags".to_owned(),
@@ -599,7 +617,7 @@ pub fn preview_write_note_on_engine(
         .map_err(|err| KbManagerError::Forbidden(err.to_string()))?;
 
     if abs.is_file() {
-        let (_note_key, _rev, existing_content) =
+        let (_note_key, rev, existing_content) =
             check_base_revision(kb_id, engine, &clean_rel, input.base_revision)?;
         let (next_content, diagnostics) =
             simulate_note_write(engine, Some(&existing_content), input, Some("<new-note-id>"));
@@ -624,6 +642,8 @@ pub fn preview_write_note_on_engine(
             removed_lines,
             diff,
             diagnostics,
+            observed_revision: Some(rev.max(0) as u64),
+            observed_schema_sha256: None,
         })
     } else {
         if let Some(expected) = input.base_revision {
@@ -657,6 +677,8 @@ pub fn preview_write_note_on_engine(
             removed_lines,
             diff,
             diagnostics,
+            observed_revision: None,
+            observed_schema_sha256: None,
         })
     }
 }
@@ -672,7 +694,7 @@ pub fn preview_rename_on_engine(
 ) -> Result<KbDiffPreviewItem, KbManagerError> {
     let from_clean = validate_confined_note_path(engine.kb_root(), from_rel_path)?;
     let to_clean = validate_confined_note_path(engine.kb_root(), to_rel_path)?;
-    let _ = check_base_revision(kb_id, engine, &from_clean, base_revision)?;
+    let (_note_key, rev, _existing) = check_base_revision(kb_id, engine, &from_clean, base_revision)?;
 
     if from_clean != to_clean {
         let to_abs = resolve_path_within_root(engine.kb_root(), &to_clean)
@@ -726,6 +748,8 @@ pub fn preview_rename_on_engine(
         removed_lines: 1,
         diff,
         diagnostics: Vec::new(),
+        observed_revision: Some(rev.max(0) as u64),
+        observed_schema_sha256: None,
     })
 }
 
@@ -738,7 +762,7 @@ pub fn preview_delete_on_engine(
     base_revision: Option<u64>,
 ) -> Result<KbDiffPreviewItem, KbManagerError> {
     let clean_rel = validate_confined_note_path(engine.kb_root(), rel_path)?;
-    let (_note_key, _rev, existing_content) =
+    let (_note_key, rev, existing_content) =
         check_base_revision(kb_id, engine, &clean_rel, base_revision)?;
     let (diff, added_lines, removed_lines) =
         unified_diff(&format!("a/{clean_rel}"), &existing_content, "/dev/null", "", 3);
@@ -756,6 +780,8 @@ pub fn preview_delete_on_engine(
         removed_lines,
         diff,
         diagnostics: Vec::new(),
+        observed_revision: Some(rev.max(0) as u64),
+        observed_schema_sha256: None,
     })
 }
 
@@ -766,7 +792,7 @@ pub fn preview_schema_op_on_engine(
     op: &KbBatchOp,
 ) -> Result<KbDiffPreviewItem, KbManagerError> {
     match op {
-        KbBatchOp::UpsertType { note_type } => {
+        KbBatchOp::UpsertType { note_type, .. } => {
             let core = note_type_from_wire(note_type);
             validate_slug(&core.slug)
                 .map_err(|err| KbManagerError::InvalidParams(err.to_string()))?;
@@ -777,6 +803,11 @@ pub fn preview_schema_op_on_engine(
                 .and_then(|v| v.into_iter().find(|t| t.slug == core.slug))
                 .and_then(|existing| serialize_pretty_json(&existing).ok())
                 .unwrap_or_default();
+            let observed_sha = if old_text.is_empty() {
+                String::new()
+            } else {
+                sha256_hex(old_text.as_bytes())
+            };
             let new_text = serialize_pretty_json(&core)?;
             let old_label = if old_text.is_empty() {
                 "/dev/null".to_owned()
@@ -799,9 +830,11 @@ pub fn preview_schema_op_on_engine(
                 removed_lines,
                 diff,
                 diagnostics: Vec::new(),
+                observed_revision: None,
+                observed_schema_sha256: Some(observed_sha),
             })
         }
-        KbBatchOp::DeleteType { slug } => {
+        KbBatchOp::DeleteType { slug, .. } => {
             validate_slug(slug).map_err(|err| KbManagerError::InvalidParams(err.to_string()))?;
             let rel_path = format!(".pigcode-kb/types/{slug}.json");
             let existing = engine
@@ -811,6 +844,7 @@ pub fn preview_schema_op_on_engine(
                 .find(|t| t.slug == *slug)
                 .ok_or_else(|| KbManagerError::NotFound(format!("note type not found: {slug}")))?;
             let old_text = serialize_pretty_json(&existing)?;
+            let observed_sha = sha256_hex(old_text.as_bytes());
             let (diff, added_lines, removed_lines) =
                 unified_diff(&format!("a/{rel_path}"), &old_text, "/dev/null", "", 3);
             Ok(KbDiffPreviewItem {
@@ -827,9 +861,11 @@ pub fn preview_schema_op_on_engine(
                 removed_lines,
                 diff,
                 diagnostics: Vec::new(),
+                observed_revision: None,
+                observed_schema_sha256: Some(observed_sha),
             })
         }
-        KbBatchOp::UpsertView { view } => {
+        KbBatchOp::UpsertView { view, .. } => {
             let core = data_view_from_wire(view);
             validate_slug(&core.slug)
                 .map_err(|err| KbManagerError::InvalidParams(err.to_string()))?;
@@ -840,6 +876,11 @@ pub fn preview_schema_op_on_engine(
                 .and_then(|v| v.into_iter().find(|item| item.slug == core.slug))
                 .and_then(|existing| serialize_pretty_json(&existing).ok())
                 .unwrap_or_default();
+            let observed_sha = if old_text.is_empty() {
+                String::new()
+            } else {
+                sha256_hex(old_text.as_bytes())
+            };
             let new_text = serialize_pretty_json(&core)?;
             let old_label = if old_text.is_empty() {
                 "/dev/null".to_owned()
@@ -862,9 +903,11 @@ pub fn preview_schema_op_on_engine(
                 removed_lines,
                 diff,
                 diagnostics: Vec::new(),
+                observed_revision: None,
+                observed_schema_sha256: Some(observed_sha),
             })
         }
-        KbBatchOp::DeleteView { slug } => {
+        KbBatchOp::DeleteView { slug, .. } => {
             validate_slug(slug).map_err(|err| KbManagerError::InvalidParams(err.to_string()))?;
             let rel_path = format!(".pigcode-kb/views/{slug}.json");
             let existing = engine
@@ -874,6 +917,7 @@ pub fn preview_schema_op_on_engine(
                 .find(|v| v.slug == *slug)
                 .ok_or_else(|| KbManagerError::NotFound(format!("data view not found: {slug}")))?;
             let old_text = serialize_pretty_json(&existing)?;
+            let observed_sha = sha256_hex(old_text.as_bytes());
             let (diff, added_lines, removed_lines) =
                 unified_diff(&format!("a/{rel_path}"), &old_text, "/dev/null", "", 3);
             Ok(KbDiffPreviewItem {
@@ -890,6 +934,8 @@ pub fn preview_schema_op_on_engine(
                 removed_lines,
                 diff,
                 diagnostics: Vec::new(),
+                observed_revision: None,
+                observed_schema_sha256: Some(observed_sha),
             })
         }
         _ => Err(KbManagerError::InvalidParams(
@@ -948,11 +994,13 @@ pub fn preview_batch_ops_on_engine(
                     removed_lines,
                     diff,
                     diagnostics,
+                    observed_revision: None,
+                    observed_schema_sha256: None,
                 }
             }
             KbBatchOp::UpdateNote(input) => {
                 let clean_rel = validate_confined_note_path(engine.kb_root(), &input.rel_path)?;
-                let (_note_key, _rev, existing_content) =
+                let (_note_key, rev, existing_content) =
                     check_base_revision(kb_id, engine, &clean_rel, input.base_revision)?;
                 let (next_content, diagnostics) = simulate_note_write(
                     engine,
@@ -981,6 +1029,8 @@ pub fn preview_batch_ops_on_engine(
                     removed_lines,
                     diff,
                     diagnostics,
+                    observed_revision: Some(rev.max(0) as u64),
+                    observed_schema_sha256: None,
                 }
             }
             KbBatchOp::PatchProperties {
@@ -990,7 +1040,7 @@ pub fn preview_batch_ops_on_engine(
                 base_revision,
             } => {
                 let clean_rel = validate_confined_note_path(engine.kb_root(), rel_path)?;
-                let (_note_key, _rev, existing_content) =
+                let (_note_key, rev, existing_content) =
                     check_base_revision(kb_id, engine, &clean_rel, *base_revision)?;
                 let synth = KbWriteNoteInput {
                     rel_path: clean_rel.clone(),
@@ -1026,6 +1076,8 @@ pub fn preview_batch_ops_on_engine(
                     removed_lines,
                     diff,
                     diagnostics,
+                    observed_revision: Some(rev.max(0) as u64),
+                    observed_schema_sha256: None,
                 }
             }
             KbBatchOp::RenameNote {
@@ -1073,6 +1125,14 @@ pub fn execute_write_note_on_engine(
         .map_err(|err| KbManagerError::Forbidden(err.to_string()))?;
 
     if abs.is_file() {
+        if input.require_absent {
+            return Err(KbManagerError::Conflict {
+                message: format!(
+                    "optimistic concurrency conflict on `{clean_rel}`: note was created concurrently while waiting for approval"
+                ),
+                detail: None,
+            });
+        }
         let (prev_note_key, current_rev, existing_content) =
             check_base_revision(kb_id, engine, &clean_rel, input.base_revision)?;
         let (next_content, _) = simulate_note_write(engine, Some(&existing_content), input, None);
@@ -1477,14 +1537,14 @@ fn execute_single_batch_op(
             from_rel_path,
             to_rel_path,
             base_revision,
-            ..
+            update_links,
         } => {
             let from_clean = validate_confined_note_path(engine.kb_root(), from_rel_path)?;
             let to_clean = validate_confined_note_path(engine.kb_root(), to_rel_path)?;
             let _ = check_base_revision(kb_id, engine, &from_clean, *base_revision)?;
 
             let rename_res = engine
-                .rename_note(&from_clean, &to_clean, actor)
+                .rename_note(&from_clean, &to_clean, Some(*update_links), actor)
                 .map_err(|err| map_simple_engine_err(kb_id, err))?;
 
             let primary_snap_id = engine
@@ -1625,16 +1685,21 @@ fn execute_single_batch_op(
                 diagnostics: Vec::new(),
             })
         }
-        KbBatchOp::UpsertType { note_type } => {
+        KbBatchOp::UpsertType {
+            note_type,
+            expected_prev_sha256,
+        } => {
             let core = note_type_from_wire(note_type);
             validate_slug(&core.slug)
                 .map_err(|err| KbManagerError::InvalidParams(err.to_string()))?;
             let rel_path = format!(".pigcode-kb/types/{}.json", core.slug);
-            record_schema_backup(
+            let snapshot_id = record_schema_backup(
                 engine,
                 "note_type",
                 &core.slug,
                 &rel_path,
+                expected_prev_sha256.as_deref(),
+                actor,
                 manifest,
                 schema_backup_keys,
             )?;
@@ -1660,20 +1725,25 @@ fn execute_single_batch_op(
                 status: "applied".to_owned(),
                 note: None,
                 revision: None,
-                snapshot_id: None,
+                snapshot_id,
                 trash_id: None,
                 updated_backlinks: None,
                 diagnostics: Vec::new(),
             })
         }
-        KbBatchOp::DeleteType { slug } => {
+        KbBatchOp::DeleteType {
+            slug,
+            expected_prev_sha256,
+        } => {
             validate_slug(slug).map_err(|err| KbManagerError::InvalidParams(err.to_string()))?;
             let rel_path = format!(".pigcode-kb/types/{slug}.json");
-            record_schema_backup(
+            let snapshot_id = record_schema_backup(
                 engine,
                 "note_type",
                 slug,
                 &rel_path,
+                expected_prev_sha256.as_deref(),
+                actor,
                 manifest,
                 schema_backup_keys,
             )?;
@@ -1699,22 +1769,27 @@ fn execute_single_batch_op(
                 status: "applied".to_owned(),
                 note: None,
                 revision: None,
-                snapshot_id: None,
+                snapshot_id,
                 trash_id: None,
                 updated_backlinks: None,
                 diagnostics: Vec::new(),
             })
         }
-        KbBatchOp::UpsertView { view } => {
+        KbBatchOp::UpsertView {
+            view,
+            expected_prev_sha256,
+        } => {
             let core = data_view_from_wire(view);
             validate_slug(&core.slug)
                 .map_err(|err| KbManagerError::InvalidParams(err.to_string()))?;
             let rel_path = format!(".pigcode-kb/views/{}.json", core.slug);
-            record_schema_backup(
+            let snapshot_id = record_schema_backup(
                 engine,
                 "data_view",
                 &core.slug,
                 &rel_path,
+                expected_prev_sha256.as_deref(),
+                actor,
                 manifest,
                 schema_backup_keys,
             )?;
@@ -1740,20 +1815,25 @@ fn execute_single_batch_op(
                 status: "applied".to_owned(),
                 note: None,
                 revision: None,
-                snapshot_id: None,
+                snapshot_id,
                 trash_id: None,
                 updated_backlinks: None,
                 diagnostics: Vec::new(),
             })
         }
-        KbBatchOp::DeleteView { slug } => {
+        KbBatchOp::DeleteView {
+            slug,
+            expected_prev_sha256,
+        } => {
             validate_slug(slug).map_err(|err| KbManagerError::InvalidParams(err.to_string()))?;
             let rel_path = format!(".pigcode-kb/views/{slug}.json");
-            record_schema_backup(
+            let snapshot_id = record_schema_backup(
                 engine,
                 "data_view",
                 slug,
                 &rel_path,
+                expected_prev_sha256.as_deref(),
+                actor,
                 manifest,
                 schema_backup_keys,
             )?;
@@ -1779,7 +1859,7 @@ fn execute_single_batch_op(
                 status: "applied".to_owned(),
                 note: None,
                 revision: None,
-                snapshot_id: None,
+                snapshot_id,
                 trash_id: None,
                 updated_backlinks: None,
                 diagnostics: Vec::new(),
@@ -2119,17 +2199,17 @@ fn save_batch_manifest(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_schema_backup(
     engine: &KbEngine,
     kind: &str,
     slug: &str,
     rel_path: &str,
+    expected_prev_sha256: Option<&str>,
+    actor: &str,
     manifest: &mut BatchRollbackManifest,
     seen: &mut HashSet<(String, String)>,
-) -> Result<(), KbManagerError> {
-    if !seen.insert((kind.to_owned(), slug.to_owned())) {
-        return Ok(());
-    }
+) -> Result<Option<String>, KbManagerError> {
     let existing_content = match kind {
         "note_type" => MetaStore::read_type(engine.kb_root(), slug)
             .map_err(|err| KbManagerError::Internal(err.to_string()))?
@@ -2141,13 +2221,40 @@ fn record_schema_backup(
             .transpose()?,
         _ => None,
     };
+    if let Some(expected_sha) = expected_prev_sha256 {
+        let actual_sha = existing_content
+            .as_deref()
+            .map(|s| sha256_hex(s.as_bytes()))
+            .unwrap_or_default();
+        if actual_sha != expected_sha {
+            return Err(KbManagerError::Conflict {
+                message: format!(
+                    "optimistic concurrency conflict on schema `{rel_path}`: definition changed concurrently while waiting for approval"
+                ),
+                detail: None,
+            });
+        }
+    }
+    if !seen.insert((kind.to_owned(), slug.to_owned())) {
+        return Ok(manifest
+            .schema_backups
+            .iter()
+            .find(|e| e.kind == kind && e.slug == slug)
+            .and_then(|e| e.snapshot_id.clone()));
+    }
+    let snapshot_id = new_snapshot_id();
     manifest.schema_backups.push(SchemaBackupEntry {
         kind: kind.to_owned(),
         slug: slug.to_owned(),
         rel_path: rel_path.to_owned(),
         previous_content: existing_content,
+        snapshot_id: Some(snapshot_id.clone()),
+        reason: Some("agent_write".to_owned()),
+        actor: Some(actor.to_owned()),
+        created_at: Some(Utc::now().to_rfc3339()),
     });
-    save_batch_manifest(engine.data_dir(), manifest)
+    save_batch_manifest(engine.data_dir(), manifest)?;
+    Ok(Some(snapshot_id))
 }
 
 fn note_summary_from_detail(engine: &KbEngine, detail: &pigcode_kb::NoteDetail) -> KbNoteSummary {

@@ -83,6 +83,7 @@ final class KbCachedNote {
 /// Mobile saves the draft verbatim as `原名 (冲突 YYYY-MM-DD HH-mm).md`.
 final class KbPendingDraft {
   const KbPendingDraft({
+    this.hostId,
     required this.kbId,
     required this.relPath,
     required this.baseRevision,
@@ -97,7 +98,12 @@ final class KbPendingDraft {
 
   factory KbPendingDraft.fromJson(Map<String, Object?> json) {
     final propsRaw = json['properties'];
+    final hostIdRaw = json['hostId'];
+    final hostId = hostIdRaw is String && hostIdRaw.isNotEmpty
+        ? hostIdRaw
+        : null;
     return KbPendingDraft(
+      hostId: hostId,
       kbId: json['kbId'] as String? ?? '',
       relPath: json['relPath'] as String? ?? '',
       baseRevision: (json['baseRevision'] as num?)?.toInt() ?? 0,
@@ -113,6 +119,8 @@ final class KbPendingDraft {
     );
   }
 
+  /// Host identifier that owns this draft (`null` only for legacy cached JSON).
+  final HostId? hostId;
   final KbId kbId;
   final String relPath;
   final int baseRevision;
@@ -127,6 +135,7 @@ final class KbPendingDraft {
   String get key => '$kbId::$relPath';
 
   KbPendingDraft copyWith({
+    HostId? hostId,
     int? baseRevision,
     String? baseSha256,
     String? rawContent,
@@ -138,6 +147,7 @@ final class KbPendingDraft {
     bool clearLastError = false,
   }) {
     return KbPendingDraft(
+      hostId: hostId ?? this.hostId,
       kbId: kbId,
       relPath: relPath,
       baseRevision: baseRevision ?? this.baseRevision,
@@ -152,6 +162,7 @@ final class KbPendingDraft {
   }
 
   Map<String, Object?> toJson() => <String, Object?>{
+    if (hostId != null && hostId!.isNotEmpty) 'hostId': hostId,
     'kbId': kbId,
     'relPath': relPath,
     'baseRevision': baseRevision,
@@ -213,6 +224,7 @@ final class KbOfflineCache {
       LinkedHashMap<String, KbPendingDraft>();
 
   bool _hydrated = false;
+  Future<void>? _hydrateFuture;
 
   bool get isHydrated => _hydrated;
   int get cachedNoteCount => _recentNotes.length;
@@ -223,79 +235,92 @@ final class KbOfflineCache {
 
   static String noteKeyFor(KbId kbId, String relPath) => '$kbId::$relPath';
 
-  Future<void> hydrate() async {
+  Future<void> hydrate() {
     if (_hydrated) {
-      return;
+      return Future<void>.value();
     }
-    _hydrated = true;
+    final inFlight = _hydrateFuture;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final future = _hydrateImpl();
+    _hydrateFuture = future;
+    return future;
+  }
 
-    final rawCache = await store.readJsonString(_cacheKey);
-    if (rawCache != null && rawCache.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(rawCache);
-        if (decoded is Map<String, Object?>) {
-          final notesList = decoded['recentNotes'];
-          if (notesList is List<Object?>) {
-            for (final item in notesList) {
+  Future<void> _hydrateImpl() async {
+    try {
+      final rawCache = await store.readJsonString(_cacheKey);
+      if (rawCache != null && rawCache.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawCache);
+          if (decoded is Map<String, Object?>) {
+            final notesList = decoded['recentNotes'];
+            if (notesList is List<Object?>) {
+              for (final item in notesList) {
+                if (item is Map<String, Object?>) {
+                  final entry = KbCachedNote.fromJson(item);
+                  if (entry.kbId.isNotEmpty && entry.relPath.isNotEmpty) {
+                    _recentNotes[noteKeyFor(entry.kbId, entry.relPath)] = entry;
+                  }
+                }
+              }
+            }
+            final kbsMap = decoded['kbsByHost'];
+            if (kbsMap is Map<String, Object?>) {
+              for (final e in kbsMap.entries) {
+                if (e.value is List<Object?>) {
+                  final list = <KbSummary>[];
+                  for (final kbItem in e.value! as List<Object?>) {
+                    if (kbItem is Map<String, Object?>) {
+                      list.add(KbSummary.fromJson(kbItem));
+                    }
+                  }
+                  _cachedKbsByHost[e.key] = list;
+                }
+              }
+            }
+            final treesMap = decoded['treesByKb'];
+            if (treesMap is Map<String, Object?>) {
+              for (final e in treesMap.entries) {
+                if (e.value is List<Object?>) {
+                  final list = <KbTreeNode>[];
+                  for (final nodeItem in e.value! as List<Object?>) {
+                    if (nodeItem is Map<String, Object?>) {
+                      list.add(KbTreeNode.fromJson(nodeItem));
+                    }
+                  }
+                  _cachedTreesByKb[e.key] = list;
+                }
+              }
+            }
+          }
+        } catch (_) {
+          _recentNotes.clear();
+        }
+      }
+
+      final rawDrafts = await store.readJsonString(_draftsKey);
+      if (rawDrafts != null && rawDrafts.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawDrafts);
+          if (decoded is List<Object?>) {
+            for (final item in decoded) {
               if (item is Map<String, Object?>) {
-                final entry = KbCachedNote.fromJson(item);
-                if (entry.kbId.isNotEmpty && entry.relPath.isNotEmpty) {
-                  _recentNotes[noteKeyFor(entry.kbId, entry.relPath)] = entry;
+                final draft = KbPendingDraft.fromJson(item);
+                if (draft.kbId.isNotEmpty && draft.relPath.isNotEmpty) {
+                  _pendingDrafts[draft.key] = draft;
                 }
               }
             }
           }
-          final kbsMap = decoded['kbsByHost'];
-          if (kbsMap is Map<String, Object?>) {
-            for (final e in kbsMap.entries) {
-              if (e.value is List<Object?>) {
-                final list = <KbSummary>[];
-                for (final kbItem in e.value! as List<Object?>) {
-                  if (kbItem is Map<String, Object?>) {
-                    list.add(KbSummary.fromJson(kbItem));
-                  }
-                }
-                _cachedKbsByHost[e.key] = list;
-              }
-            }
-          }
-          final treesMap = decoded['treesByKb'];
-          if (treesMap is Map<String, Object?>) {
-            for (final e in treesMap.entries) {
-              if (e.value is List<Object?>) {
-                final list = <KbTreeNode>[];
-                for (final nodeItem in e.value! as List<Object?>) {
-                  if (nodeItem is Map<String, Object?>) {
-                    list.add(KbTreeNode.fromJson(nodeItem));
-                  }
-                }
-                _cachedTreesByKb[e.key] = list;
-              }
-            }
-          }
+        } catch (_) {
+          _pendingDrafts.clear();
         }
-      } catch (_) {
-        _recentNotes.clear();
       }
-    }
-
-    final rawDrafts = await store.readJsonString(_draftsKey);
-    if (rawDrafts != null && rawDrafts.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(rawDrafts);
-        if (decoded is List<Object?>) {
-          for (final item in decoded) {
-            if (item is Map<String, Object?>) {
-              final draft = KbPendingDraft.fromJson(item);
-              if (draft.kbId.isNotEmpty && draft.relPath.isNotEmpty) {
-                _pendingDrafts[draft.key] = draft;
-              }
-            }
-          }
-        }
-      } catch (_) {
-        _pendingDrafts.clear();
-      }
+      _hydrated = true;
+    } finally {
+      _hydrateFuture = null;
     }
   }
 
@@ -391,6 +416,12 @@ final class KbOfflineCache {
   }
 
   Future<void> clearAll() async {
+    final inFlight = _hydrateFuture;
+    if (inFlight != null) {
+      try {
+        await inFlight;
+      } catch (_) {}
+    }
     _recentNotes.clear();
     _cachedKbsByHost.clear();
     _cachedTreesByKb.clear();

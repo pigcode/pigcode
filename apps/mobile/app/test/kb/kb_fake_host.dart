@@ -98,6 +98,7 @@ final class FakeKbHostServer {
   Map<String, Object?>? lastNoteCreateParams;
   Map<String, Object?>? lastNoteUpdateParams;
   bool emitOwnEchoOnUpdate = false;
+  String? failAssetUploadMessage;
 
   final List<KbSummary> kbs = <KbSummary>[];
   final Map<KbId, Map<String, FakeKbNoteRecord>> notesByKb =
@@ -1193,6 +1194,14 @@ tags:
       case RpcMethods.kbAssetUploadChunk:
         final p = KbAssetUploadChunkParams.fromJson(params);
         uploadChunks.add(p);
+        if (failAssetUploadMessage != null) {
+          t.respondFailure(
+            req.id,
+            code: ErrorCode.invalidParams,
+            message: failAssetUploadMessage!,
+          );
+          return;
+        }
         final chunkBytes = p.dataBase64.isEmpty
             ? Uint8List(0)
             : base64Decode(p.dataBase64);

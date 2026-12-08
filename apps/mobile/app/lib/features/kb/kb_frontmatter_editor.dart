@@ -200,7 +200,7 @@ class KbFrontmatterSheet extends ConsumerWidget {
               child: Row(
                 children: <Widget>[
                   Text(
-                    '文档属性',
+                    '笔记属性',
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w600,

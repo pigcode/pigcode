@@ -827,7 +827,7 @@ class _KbTableBlockWidget extends StatelessWidget {
                       vertical: 2,
                     ),
                     child: Text(
-                      showSource ? '表格视图' : '源码',
+                      showSource ? '表格' : '源码',
                       style: TextStyle(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w500,

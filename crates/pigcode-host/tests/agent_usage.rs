@@ -133,6 +133,7 @@ impl UsageFixture {
             Arc::clone(&transport),
             settings_store,
             master_key,
+            None,
         );
         deps.effective_path = Some(joined_path.clone());
         deps.instance_auth = InstanceAuthManager::with_scan_roots(

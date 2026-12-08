@@ -632,7 +632,7 @@ fn rename_auto_refactor_collision_disambiguation_and_atomic_batch_rollback() {
 
     // Rename `adr/old-name.md` -> `adr/design.md` (COLLIDES with `notes/design.md`!)
     let rename = engine
-        .rename_note("adr/old-name.md", "adr/design.md", "user_desktop")
+        .rename_note("adr/old-name.md", "adr/design.md", None, "user_desktop")
         .unwrap();
     assert_eq!(rename.old_rel_path, "adr/old-name.md");
     assert_eq!(rename.new_rel_path, "adr/design.md");
@@ -684,7 +684,7 @@ fn rename_auto_refactor_collision_disambiguation_and_atomic_batch_rollback() {
         })
         .unwrap();
     let plain_rename = engine
-        .rename_note("plain-a.md", "plain-b.md", "user_desktop")
+        .rename_note("plain-a.md", "plain-b.md", None, "user_desktop")
         .unwrap();
     assert!(kb_dir.path().join("plain-b.md").is_file());
     engine
@@ -1083,15 +1083,15 @@ fn security_regression_trash_id_traversal_and_reserved_internal_dirs() {
         })
         .unwrap();
     assert!(matches!(
-        engine.rename_note(&live.rel_path, ".pigcode-kb/manifest.json", "user_mobile"),
+        engine.rename_note(&live.rel_path, ".pigcode-kb/manifest.json", None, "user_mobile"),
         Err(EngineError::PathTraversal { .. })
     ));
     assert!(matches!(
-        engine.rename_note(&live.rel_path, ".git/hooks/post-checkout", "user_mobile"),
+        engine.rename_note(&live.rel_path, ".git/hooks/post-checkout", None, "user_mobile"),
         Err(EngineError::PathTraversal { .. })
     ));
     assert!(matches!(
-        engine.rename_note(".git/config", "leaked.md", "user_mobile"),
+        engine.rename_note(".git/config", "leaked.md", None, "user_mobile"),
         Err(EngineError::PathTraversal { .. })
     ));
 
@@ -1206,7 +1206,7 @@ source:
     // Renaming updates canonical `notes.title` to the new filename stem while preserving legacy YAML `title:`!
     let renamed_rel = "adr/ADR-0001 知识库极简规范.md";
     engine
-        .rename_note(legacy_rel, renamed_rel, "user_desktop")
+        .rename_note(legacy_rel, renamed_rel, None, "user_desktop")
         .unwrap();
     let renamed_note = engine.read_note(renamed_rel).unwrap();
     assert_eq!(renamed_note.title, "ADR-0001 知识库极简规范");
@@ -1331,4 +1331,183 @@ fn sample_adr_schema() -> NoteTypeSchema {
             },
         ],
     }
+}
+
+#[test]
+fn premerge_p0_p1_security_sql_like_rename_and_daily_title_regressions() {
+    let kb_dir = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
+    let mut engine = KbEngine::init_new(
+        kb_dir.path(),
+        data_dir.path(),
+        &KbManifest::default_with_name("Audit KB", ""),
+    )
+    .unwrap();
+
+    // 1. P0: Internal symlinks pointing to `.git` or `.pigcode-kb` MUST be rejected!
+    fs::create_dir_all(kb_dir.path().join(".git/hooks")).unwrap();
+    fs::write(kb_dir.path().join(".git/config"), "[core]\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            kb_dir.path().join(".git"),
+            kb_dir.path().join("sneaky-git"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            kb_dir.path().join(".pigcode-kb"),
+            kb_dir.path().join("sneaky-meta"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            kb_dir.path().join(".git/config"),
+            kb_dir.path().join("git-config.md"),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            resolve_path_within_root(kb_dir.path(), "sneaky-git/config"),
+            Err(EngineError::PathTraversal { .. })
+        ));
+        assert!(matches!(
+            resolve_path_within_root(kb_dir.path(), "sneaky-git/hooks/pre-commit"),
+            Err(EngineError::PathTraversal { .. })
+        ));
+        assert!(matches!(
+            resolve_path_within_root(kb_dir.path(), "sneaky-meta/manifest.json"),
+            Err(EngineError::PathTraversal { .. })
+        ));
+        assert!(matches!(
+            resolve_path_within_root(kb_dir.path(), "git-config.md"),
+            Err(EngineError::PathTraversal { .. })
+        ));
+        assert!(matches!(
+            engine.read_note("git-config.md"),
+            Err(EngineError::PathTraversal { .. })
+        ));
+    }
+
+    // 2. P0: Missing KB root error MUST NOT expose host absolute path.
+    let missing_root = kb_dir.path().join("does-not-exist-secret-segment");
+    let open_err = KbEngine::open(&missing_root, data_dir.path(), "Missing")
+        .err()
+        .expect("opening missing root must fail");
+    let err_msg = open_err.to_string();
+    assert!(
+        !err_msg.contains("does-not-exist-secret-segment")
+            && !err_msg.contains(&missing_root.display().to_string()),
+        "EngineError::NotFound leaked absolute path: {err_msg}"
+    );
+
+    // 3. P1: SQL LIKE folder prefix escaping (`2026_q1` MUST NOT match `2026Xq1`!).
+    engine
+        .create_note(CreateNoteRequest {
+            rel_path: "2026_q1/sub/target.md".into(),
+            content: "Quarterly plan marker ALPHA_LIKE_TOKEN.\n".into(),
+            note_type: None,
+            properties: None,
+            actor: "user_desktop".into(),
+        })
+        .unwrap();
+    engine
+        .create_note(CreateNoteRequest {
+            rel_path: "2026Xq1/sub/decoy.md".into(),
+            content: "Decoy plan marker ALPHA_LIKE_TOKEN.\n".into(),
+            note_type: None,
+            properties: None,
+            actor: "user_desktop".into(),
+        })
+        .unwrap();
+    engine
+        .create_note(CreateNoteRequest {
+            rel_path: "100%done/sub/pct.md".into(),
+            content: "Percent marker ALPHA_LIKE_TOKEN.\n".into(),
+            note_type: None,
+            properties: None,
+            actor: "user_desktop".into(),
+        })
+        .unwrap();
+    engine
+        .create_note(CreateNoteRequest {
+            rel_path: "100XYZdone/sub/pct_decoy.md".into(),
+            content: "Percent decoy marker ALPHA_LIKE_TOKEN.\n".into(),
+            note_type: None,
+            properties: None,
+            actor: "user_desktop".into(),
+        })
+        .unwrap();
+
+    let listed = engine.index().list_notes(Some("2026_q1")).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].rel_path, "2026_q1/sub/target.md");
+
+    let searched = engine
+        .search(&SearchQuery {
+            text: "ALPHA_LIKE_TOKEN".into(),
+            folder_prefix: Some("2026_q1".into()),
+            expand_graph_hops: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(searched.len(), 1);
+    assert_eq!(searched[0].rel_path, "2026_q1/sub/target.md");
+
+    let pct_view = engine
+        .query_ad_hoc_view(
+            &DataViewDef {
+                schema_version: 1,
+                slug: "pct-check".into(),
+                name: "Pct Check".into(),
+                layout: ViewLayout::Table,
+                source: ViewSource {
+                    note_types: vec![],
+                    folder_prefix: Some("100%done".into()),
+                    tags: vec![],
+                },
+                filter: None,
+                sort: vec![],
+                group_by: None,
+                columns: vec!["$title".into()],
+            },
+            &ViewQueryOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(pct_view.rows.len(), 1);
+    assert_eq!(pct_view.rows[0].rel_path, "100%done/sub/pct.md");
+
+    // 4. P1: `rename_note` with `update_links = Some(false)` MUST NOT rewrite backlinks.
+    engine
+        .create_note(CreateNoteRequest {
+            rel_path: "notes/origin.md".into(),
+            content: "Origin body.\n".into(),
+            note_type: None,
+            properties: None,
+            actor: "user_desktop".into(),
+        })
+        .unwrap();
+    engine
+        .create_note(CreateNoteRequest {
+            rel_path: "notes/ref.md".into(),
+            content: "Refers to [[origin]].\n".into(),
+            note_type: None,
+            properties: None,
+            actor: "user_desktop".into(),
+        })
+        .unwrap();
+    let res_no_update = engine
+        .rename_note("notes/origin.md", "notes/moved.md", Some(false), "user_desktop")
+        .unwrap();
+    assert_eq!(res_no_update.updated_link_count, 0);
+    assert!(res_no_update.updated_files.is_empty());
+    let ref_body = fs::read_to_string(kb_dir.path().join("notes/ref.md")).unwrap();
+    assert_eq!(ref_body, "Refers to [[origin]].\n");
+
+    // 5. P1 Spec §3.2: Daily note fallback without template does NOT inject duplicate `# YYYY-MM-DD`.
+    let daily = engine
+        .open_daily_note(NaiveDate::from_ymd_opt(2026, 12, 8), None, "user_desktop")
+        .unwrap();
+    assert!(daily.created);
+    assert_eq!(daily.note.title, "2026-12-08");
+    assert_eq!(daily.note.body, "");
+    assert!(!daily.note.content.contains("# 2026-12-08"));
 }

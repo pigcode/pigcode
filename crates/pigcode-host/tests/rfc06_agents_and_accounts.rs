@@ -245,6 +245,7 @@ impl Rfc06Fixture {
             Arc::clone(&transport),
             settings_store.clone(),
             master_key.clone(),
+            None,
         );
         // Isolate PATH strictly to our temp `bin_dir` so host-machine CLIs never leak into tests.
         let isolated_path = OsString::from(bin_dir.as_os_str());
@@ -1893,6 +1894,7 @@ exit 0
         Arc::clone(&transport),
         settings_store.clone(),
         master_key.clone(),
+        None,
     );
     deps.effective_path = Some(isolated_path.clone());
     let instance_auth = InstanceAuthManager::with_scan_roots(

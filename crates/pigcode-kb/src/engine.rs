@@ -156,10 +156,9 @@ impl KbEngine {
     ) -> Result<Self, EngineError> {
         let kb_root = kb_root.as_ref().to_path_buf();
         if !kb_root.is_dir() {
-            return Err(EngineError::NotFound(format!(
-                "knowledge base root directory does not exist: {}",
-                kb_root.display()
-            )));
+            return Err(EngineError::NotFound(
+                "knowledge base root directory does not exist".to_string(),
+            ));
         }
         let data_dir = data_dir.as_ref().to_path_buf();
         let index = KbIndex::open(&data_dir)?;
@@ -621,22 +620,25 @@ impl KbEngine {
         self.read_note(&rel_path)
     }
 
-    /// Renames or moves a note, automatically updating backlinks/relative links and disambiguating
-    /// collisions under a single rollbackable `batch_group_id`.
+    /// Renames or moves a note, automatically updating backlinks/relative links (unless overridden
+    /// via `update_links = Some(false)`) and disambiguating collisions under a single rollbackable
+    /// `batch_group_id`.
     pub fn rename_note(
         &mut self,
         old_rel_path: &str,
         new_rel_path: &str,
+        update_links: Option<bool>,
         actor: &str,
     ) -> Result<RenameResult, EngineError> {
         let manifest = self.manifest()?;
+        let effective_update_links = update_links.unwrap_or(manifest.links.auto_update_on_rename);
         rename_note_with_refactor(
             &self.kb_root,
             &mut self.index,
             &self.snapshots,
             old_rel_path,
             new_rel_path,
-            manifest.links.auto_update_on_rename,
+            effective_update_links,
             if actor.is_empty() { "user_desktop" } else { actor },
         )
     }
@@ -1133,7 +1135,8 @@ impl KbEngine {
         {
             render_template(&tpl.content, &vars)
         } else {
-            format!("# {}\n\n", target_date.format("%Y-%m-%d"))
+            // Filename stem IS the inline title (Spec §3.2); do not inject a duplicate `# YYYY-MM-DD`.
+            String::new()
         };
 
         let note = self.create_note(CreateNoteRequest {

@@ -140,12 +140,11 @@ fn build_pane_tab_bar(
     let is_focused_pane = state.kb.active_pane == pane_idx;
     let active_tab = state.kb.pane_active_tab(pane_idx);
     let ty_strip = TextStyle::new(12.5, 420.0).family(Family::Sans).lh(18.0);
-    let ty_strip_active = TextStyle::new(12.5, 520.0).family(Family::Sans).lh(18.0);
 
     let mut tabs_row = row()
         .key(format!("kb-tab-strip-{pane_idx}"))
         .role("tablist")
-        .label(format!("分屏 {} 文档路径与标签栏", pane_idx + 1))
+        .label(format!("分屏 {} 笔记路径与标签栏", pane_idx + 1))
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -185,6 +184,7 @@ fn build_pane_tab_bar(
                 .key(format!("kb-crumb-p{pane_idx}-{tid}"))
                 .role("tab")
                 .label(format!("当前笔记 {stem}"))
+                .cursor(cursor)
                 .h_full()
                 .px(4.0)
                 .gap(5.0)
@@ -302,7 +302,7 @@ fn build_pane_tab_bar(
                 }))
                 .child(
                     text(stem.clone())
-                        .font(if active { ty_strip_active } else { ty_strip })
+                        .font(ty_strip)
                         .color(if active {
                             t.text_primary
                         } else {
@@ -1156,7 +1156,7 @@ fn build_inline_title_header(
 
     let inp = text_input(&tab.inline_title_edit, kb_t.ty_inline_title)
         .key(title_key)
-        .label("文档标题")
+        .label("笔记标题")
         .placeholder("未命名", t.text_muted)
         .single_line()
         .w_full()
@@ -1407,9 +1407,9 @@ fn build_frontmatter_property_bar(
                             "展开笔记属性栏".to_owned()
                         })
                         .help(if diag_count > 0 {
-                            "展开文档属性（有校验提示）"
+                            "展开笔记属性（有校验提示）"
                         } else {
-                            "展开文档属性"
+                            "展开笔记属性"
                         })
                         .cursor(cursor)
                         .h(24.0)

@@ -108,6 +108,7 @@ impl DesktopRpcDeps {
         transport: Arc<TransportService>,
         settings_store: SettingsStore,
         master_key: MasterKey,
+        kb_manager: Option<KnowledgeBaseManager>,
     ) -> Self {
         let checkpoints = scheduler.checkpoints().clone();
         let git_cli = checkpoints.cli().clone();
@@ -139,11 +140,13 @@ impl DesktopRpcDeps {
         );
         let secret_store = AgentSecretStore::in_profile_dir(&host_config.profile_dir, master_key);
         let terminals = RemoteTerminalManager::new(effective_path.clone());
-        let kb_manager = KnowledgeBaseManager::start(
-            host_config.profile_dir.clone(),
-            storage.clone(),
-            transport.host_id(),
-        );
+        let kb_manager = kb_manager.unwrap_or_else(|| {
+            KnowledgeBaseManager::start(
+                host_config.profile_dir.clone(),
+                storage.clone(),
+                transport.host_id(),
+            )
+        });
         Self {
             storage,
             scheduler,

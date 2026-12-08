@@ -91,6 +91,7 @@ final class KbAssetLruCache {
   int _totalBytes = 0;
   int _memTotalBytes = 0;
   bool _hydrated = false;
+  Future<void>? _hydrateFuture;
 
   int get totalBytes => _totalBytes;
   int get entryCount => _entries.length;
@@ -103,51 +104,63 @@ final class KbAssetLruCache {
   static String _blobName(String sha256) => '${sha256.toLowerCase()}.bin';
 
   /// Hydrates the persisted LRU index from [KbLocalStore].
-  Future<void> hydrate() async {
+  Future<void> hydrate() {
     if (_hydrated) {
-      return;
+      return Future<void>.value();
     }
-    _hydrated = true;
-    final raw = await store.readJsonString(_indexKey);
-    if (raw == null || raw.isEmpty) {
-      return;
+    final inFlight = _hydrateFuture;
+    if (inFlight != null) {
+      return inFlight;
     }
+    final future = _hydrateImpl();
+    _hydrateFuture = future;
+    return future;
+  }
+
+  Future<void> _hydrateImpl() async {
     try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, Object?>) {
-        return;
-      }
-      _entries.clear();
-      _pathToSha.clear();
-      _totalBytes = 0;
+      final raw = await store.readJsonString(_indexKey);
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, Object?>) {
+            _entries.clear();
+            _pathToSha.clear();
+            _totalBytes = 0;
 
-      final entriesRaw = decoded['entries'];
-      if (entriesRaw is List<Object?>) {
-        for (final item in entriesRaw) {
-          if (item is Map<String, Object?>) {
-            final meta = KbCachedAssetMeta.fromJson(item);
-            if (meta.sha256.isNotEmpty && meta.byteSize >= 0) {
-              _entries[meta.sha256] = meta;
-              _totalBytes += meta.byteSize;
+            final entriesRaw = decoded['entries'];
+            if (entriesRaw is List<Object?>) {
+              for (final item in entriesRaw) {
+                if (item is Map<String, Object?>) {
+                  final meta = KbCachedAssetMeta.fromJson(item);
+                  if (meta.sha256.isNotEmpty && meta.byteSize >= 0) {
+                    _entries[meta.sha256] = meta;
+                    _totalBytes += meta.byteSize;
+                  }
+                }
+              }
             }
-          }
-        }
-      }
 
-      final pathsRaw = decoded['pathToSha'];
-      if (pathsRaw is Map<String, Object?>) {
-        for (final entry in pathsRaw.entries) {
-          final sha = entry.value;
-          if (sha is String && _entries.containsKey(sha.toLowerCase())) {
-            _pathToSha[entry.key] = sha.toLowerCase();
+            final pathsRaw = decoded['pathToSha'];
+            if (pathsRaw is Map<String, Object?>) {
+              for (final entry in pathsRaw.entries) {
+                final sha = entry.value;
+                if (sha is String && _entries.containsKey(sha.toLowerCase())) {
+                  _pathToSha[entry.key] = sha.toLowerCase();
+                }
+              }
+            }
+            await _evictIfNeeded();
           }
+        } catch (_) {
+          _entries.clear();
+          _pathToSha.clear();
+          _totalBytes = 0;
         }
       }
-      await _evictIfNeeded();
-    } catch (_) {
-      _entries.clear();
-      _pathToSha.clear();
-      _totalBytes = 0;
+      _hydrated = true;
+    } finally {
+      _hydrateFuture = null;
     }
   }
 
@@ -272,6 +285,12 @@ final class KbAssetLruCache {
 
   /// Clears all cached asset blobs and metadata.
   Future<void> clear() async {
+    final inFlight = _hydrateFuture;
+    if (inFlight != null) {
+      try {
+        await inFlight;
+      } catch (_) {}
+    }
     _entries.clear();
     _memBytes.clear();
     _pathToSha.clear();

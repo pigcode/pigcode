@@ -961,5 +961,132 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'editor image insert catches picker & RPC failures gracefully without uncaught async exceptions and uses Glossary labels',
+      (tester) async {
+        final store = InMemorySecureStore();
+        final localStore = InMemoryKbLocalStore();
+        final hostKey = await testHostKeyPair(seedByte: 109);
+        final hostId = await hostKey.fingerprintHex();
+        final server = FakeKbHostServer(hostId: hostId);
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) {
+            final transport = FakeRpcTransport();
+            server.attach(transport);
+            return FakeHostConnectionDriver(
+              transport: transport,
+              connectChannel: TransportChannel.lan,
+            );
+          },
+        );
+        final picker = _ScriptedErrorImagePicker();
+
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            imageAttachmentPickerProvider.overrideWithValue(picker),
+            kbLocalStoreProvider.overrideWithValue(localStore),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-upload-err',
+            );
+        container.read(kbProvider);
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+        await container.read(kbProvider.notifier).refreshKbs();
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const KbWorkspacePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Open note -> verify Glossary labels (`笔记属性`, not `文档属性`).
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-tree-note-engineering/架构决策.md')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-more-menu')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('笔记属性'), findsOneWidget);
+        expect(find.text('文档属性'), findsNothing);
+
+        // 1. Picker throws exception -> caught gracefully, zero uncaught exception, SnackBar shown.
+        picker.throwError = StateError('相册权限被拒绝');
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-menu-insert-image')),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          find.descendant(
+            of: find.byType(SnackBar),
+            matching: find.textContaining('选择图片失败'),
+          ),
+          findsOneWidget,
+        );
+        expect(container.read(kbProvider).errorMessage, contains('选择图片失败'));
+
+        // 2. Picker succeeds, host uploadChunk fails -> caught gracefully, SnackBar shown.
+        picker.throwError = null;
+        server.failAssetUploadMessage = '主机磁盘空间不足';
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-editor-more-menu')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-menu-insert-image')),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          find.descendant(
+            of: find.byType(SnackBar),
+            matching: find.textContaining('上传资源失败'),
+          ),
+          findsOneWidget,
+        );
+        expect(container.read(kbProvider).errorMessage, contains('主机磁盘空间不足'));
+      },
+    );
   });
+}
+
+final class _ScriptedErrorImagePicker implements ImageAttachmentPicker {
+  Object? throwError;
+
+  @override
+  Future<List<PickedImageAttachment>> pickImages({
+    required ImageAttachmentPickSource source,
+    required int maxRemaining,
+  }) async {
+    if (throwError != null) {
+      throw throwError!;
+    }
+    return <PickedImageAttachment>[
+      PickedImageAttachment(
+        bytes: validTestPngBytes,
+        fileName: 'err-case.png',
+        mimeType: 'image/png',
+      ),
+    ];
+  }
 }

@@ -4,7 +4,7 @@
 //! settings, and `⌘O` Quick Switcher.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
@@ -1041,6 +1041,11 @@ pub enum KbSplitterId {
     RightInspector,
 }
 
+/// Maximum number of decoded image/asset entries kept in memory in `KbWorkspaceState::asset_cache`.
+pub const KB_ASSET_CACHE_MAX_ENTRIES: usize = 64;
+/// Maximum cumulative byte footprint (64 MiB) kept in `KbWorkspaceState::asset_cache`.
+pub const KB_ASSET_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Root state for the entire Desktop Knowledge Base (`PrimaryNav::KnowledgeBase`) workspace.
 pub struct KbWorkspaceState {
     /// All known Knowledge Bases across local + connected remote hosts.
@@ -1099,8 +1104,10 @@ pub struct KbWorkspaceState {
     // `⌘O` Quick Switcher
     pub quick_switcher: KbQuickSwitcherState,
 
-    // Local in-memory asset & embed caches
+    // Local in-memory asset & embed caches (bounded LRU/FIFO by entry count and total bytes)
     pub asset_cache: HashMap<(KbId, String), KbCachedAsset>,
+    pub asset_cache_order: VecDeque<(KbId, String)>,
+    pub asset_cache_bytes: u64,
     pub loading_assets: HashSet<(KbId, String)>,
     pub failed_assets: HashMap<(KbId, String), String>,
     pub embed_previews: HashMap<(KbId, String), KbEmbedPreview>,
@@ -1160,6 +1167,8 @@ impl Default for KbWorkspaceState {
             approval_ui: KbApprovalUiState::default(),
             quick_switcher: KbQuickSwitcherState::default(),
             asset_cache: HashMap::new(),
+            asset_cache_order: VecDeque::new(),
+            asset_cache_bytes: 0,
             loading_assets: HashSet::new(),
             failed_assets: HashMap::new(),
             embed_previews: HashMap::new(),
@@ -1231,6 +1240,44 @@ impl KbWorkspaceState {
             }
         }
         None
+    }
+
+    /// Inserts or refreshes a cached asset entry, evicting oldest entries once
+    /// `KB_ASSET_CACHE_MAX_ENTRIES` or `KB_ASSET_CACHE_MAX_BYTES` is exceeded.
+    pub fn insert_cached_asset(&mut self, key: (KbId, String), entry: KbCachedAsset) {
+        if let Some(prev) = self.asset_cache.remove(&key) {
+            self.asset_cache_bytes = self.asset_cache_bytes.saturating_sub(prev.byte_size);
+            self.asset_cache_order.retain(|k| k != &key);
+        }
+        self.asset_cache_bytes = self.asset_cache_bytes.saturating_add(entry.byte_size);
+        self.asset_cache.insert(key.clone(), entry);
+        self.asset_cache_order.push_back(key);
+
+        while self.asset_cache.len() > KB_ASSET_CACHE_MAX_ENTRIES
+            || (self.asset_cache_bytes > KB_ASSET_CACHE_MAX_BYTES && self.asset_cache.len() > 1)
+        {
+            let Some(oldest) = self.asset_cache_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.asset_cache.remove(&oldest) {
+                self.asset_cache_bytes = self.asset_cache_bytes.saturating_sub(removed.byte_size);
+            }
+        }
+    }
+
+    /// Drops all cached assets belonging to an unregistered Knowledge Base.
+    pub fn evict_cached_assets_for_kb(&mut self, kb_id: &KbId) {
+        self.asset_cache.retain(|(kid, _), entry| {
+            if kid == kb_id {
+                self.asset_cache_bytes = self.asset_cache_bytes.saturating_sub(entry.byte_size);
+                false
+            } else {
+                true
+            }
+        });
+        self.asset_cache_order.retain(|(kid, _)| kid != kb_id);
+        self.loading_assets.retain(|(kid, _)| kid != kb_id);
+        self.failed_assets.retain(|(kid, _), _| kid != kb_id);
     }
 
     /// Clears all showcase/stale state when attaching a real live `HostBridge`.

@@ -1543,7 +1543,6 @@ impl DesktopState {
         let stem = strip_md_ext(&tb.rel_path);
         let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M");
         let copy_rel_path = format!("{stem} (冲突 {stamp}).md");
-        let copy_title = format!("{} (冲突 {stamp})", tb.title);
         let local_body = conflict.local_body;
         tb.apply_saved_detail(conflict.detail.remote_note, true);
         tb.save_in_flight_seq = None;
@@ -1554,7 +1553,7 @@ impl DesktopState {
             params: KbNoteCreateParams {
                 kb_id,
                 rel_path: copy_rel_path,
-                title: Some(copy_title),
+                title: None,
                 note_type: None,
                 body: local_body,
                 properties: None,
@@ -3608,6 +3607,7 @@ impl DesktopState {
             } => {
                 self.kb.kbs.retain(|k| k.id != kb_id);
                 self.kb.caches.remove(&kb_id);
+                self.kb.evict_cached_assets_for_kb(&kb_id);
                 let host_kbs: Vec<KbSummary> = self
                     .kb
                     .kbs
@@ -4221,7 +4221,7 @@ impl DesktopState {
                     && let Some(raw_bytes) = bytes
                 {
                     let img = self.attachment_image_cache.load(raw_bytes.to_vec());
-                    self.kb.asset_cache.insert(
+                    self.kb.insert_cached_asset(
                         key,
                         KbCachedAsset {
                             sha256: asset.sha256,
@@ -4255,6 +4255,7 @@ impl DesktopState {
                 if *kind == KbChangeKind::Unregistered {
                     self.kb.kbs.retain(|k| &k.id != kb_id);
                     self.kb.caches.remove(kb_id);
+                    self.kb.evict_cached_assets_for_kb(kb_id);
                 } else if let Some(summary) = kb {
                     if let Some(slot) = self.kb.kbs.iter_mut().find(|k| k.id == summary.id) {
                         *slot = summary.clone();
@@ -4519,7 +4520,7 @@ tags:
   - 架构/知识库
   - 渲染引擎
 ---
-Pigcode 知识库以本地可读 Markdown 目录为唯一事实源，采用 **Rust + Rune GPU** 原生行内 Live Preview 渲染引擎。正文远离多余的工具栏噪音，文件名即是唯一的文档标题，支持 *斜体*、==关键高亮==、行内代码 `El::conceal` 以及无闪烁双链跳转。
+Pigcode 知识库以本地可读 Markdown 目录为唯一事实源，采用 **Rust + Rune GPU** 原生行内 Live Preview 渲染引擎。正文远离多余的工具栏噪音，文件名即是唯一的笔记标题，支持 *斜体*、==关键高亮==、行内代码 `El::conceal` 以及无闪烁双链跳转。
 
 ## 核心架构原则
 
@@ -4964,7 +4965,7 @@ tags:
             ("n4", "Noise E2E 盲转传输", Some("guide"), Some("guides"), &["安全"], false),
             ("n5", "Agent MCP 权限审批", Some("adr"), Some("adr"), &["Agent"], false),
             ("n6", "批量变更集 Diff 规范", Some("adr"), Some("adr"), &["Agent"], false),
-            ("n7", "YAML 强类型 Schema", Some("guide"), Some("guides"), &["数据结构"], false),
+            ("n7", "YAML 强类型笔记类型", Some("guide"), Some("guides"), &["数据结构"], false),
             ("n8", "声明式三态数据视图", Some("guide"), Some("guides"), &["数据结构"], false),
             ("n9", "力导向关系图谱设计", Some("adr"), Some("adr"), &["渲染引擎"], false),
             ("n10", "版本快照 zstd 压缩", Some("guide"), Some("guides"), &["存储"], false),

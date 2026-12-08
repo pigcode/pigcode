@@ -779,6 +779,7 @@ async fn build_test_host_fixture() -> TestHostFixture {
         Arc::clone(&transport),
         settings_store.clone(),
         master_key,
+        None,
     );
     let dispatcher = DesktopRpcDispatcher::new(deps);
 
@@ -2979,6 +2980,7 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
         Arc::clone(&transport),
         settings_store,
         master_key,
+        None,
     ));
     assert!(late_handler.inner.set(dispatcher.clone()).is_ok());
 

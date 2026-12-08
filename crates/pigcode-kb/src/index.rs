@@ -624,11 +624,11 @@ impl KbIndex {
             if clean.is_empty() {
                 return self.list_notes(None);
             }
-            let like_pat = format!("{clean}/%");
+            let like_pat = format!("{}/%", escape_like(&clean));
             let mut stmt = self.conn.prepare(
                 "SELECT note_key, note_id, rel_path, folder, title, note_type, revision,
                         content_sha256, byte_size, word_count, has_frontmatter, created_at, updated_at
-                 FROM notes WHERE folder = ?1 OR rel_path LIKE ?2
+                 FROM notes WHERE folder = ?1 OR rel_path LIKE ?2 ESCAPE '\\'
                  ORDER BY rel_path ASC",
             )?;
             let rows = stmt.query_map(params![clean, like_pat], row_to_note_summary)?;
@@ -858,9 +858,11 @@ impl KbIndex {
         {
             sql_params.push(fp.clone());
             let p1 = sql_params.len();
-            sql_params.push(format!("{fp}/%"));
+            sql_params.push(format!("{}/%", escape_like(fp)));
             let p2 = sql_params.len();
-            sql.push_str(&format!(" AND (n.folder = ?{p1} OR n.rel_path LIKE ?{p2})"));
+            sql.push_str(&format!(
+                " AND (n.folder = ?{p1} OR n.rel_path LIKE ?{p2} ESCAPE '\\')"
+            ));
         }
         for tag in &query.tags {
             let clean_tag = tag.trim().trim_start_matches('#').to_string();
@@ -2336,7 +2338,7 @@ fn build_context_snippet(body: &str, title: &str, terms_lower: &[String]) -> Str
     out
 }
 
-fn escape_like(s: &str) -> String {
+pub(crate) fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")

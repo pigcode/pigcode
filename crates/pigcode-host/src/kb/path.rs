@@ -111,8 +111,22 @@ pub fn normalize_kb_rel_path(raw: &str) -> Result<String, KbPathError> {
     Ok(segments.join("/"))
 }
 
+fn resolved_targets_reserved_internal_dir(canonical_root: &Path, resolved: &Path) -> bool {
+    let Ok(rel) = resolved.strip_prefix(canonical_root) else {
+        return true;
+    };
+    rel.components().any(|comp| match comp {
+        Component::Normal(seg) => {
+            let s = seg.to_string_lossy();
+            s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".pigcode-kb")
+        }
+        _ => false,
+    })
+}
+
 /// Resolves `rel_path` inside `kb_root`, rejecting any traversal or symlink (at any ancestor or
-/// at the target leaf itself, including dangling symlinks) that points outside `kb_root`.
+/// at the target leaf itself, including dangling symlinks) that points outside `kb_root` or into
+/// reserved internal directories (`.git`, `.pigcode-kb`).
 ///
 /// The target file itself need not exist yet (suitable for creates and uploads).
 pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, PathBuf), KbPathError> {
@@ -131,13 +145,16 @@ pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, 
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    // Reject dangling symlinks and any symlink escaping canonical_root.
+                    // Reject dangling symlinks, symlinks escaping canonical_root, and internal
+                    // symlinks targeting reserved `.git` / `.pigcode-kb` directories.
                     let resolved = fs::canonicalize(&current).map_err(|_| {
                         KbPathError::EscapesRoot {
                             path: normalized.clone(),
                         }
                     })?;
-                    if !resolved.starts_with(&canonical_root) {
+                    if !resolved.starts_with(&canonical_root)
+                        || resolved_targets_reserved_internal_dir(&canonical_root, &resolved)
+                    {
                         return Err(KbPathError::EscapesRoot {
                             path: normalized.clone(),
                         });
@@ -148,7 +165,9 @@ pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, 
                         path: normalized.clone(),
                         source,
                     })?;
-                    if !resolved.starts_with(&canonical_root) {
+                    if !resolved.starts_with(&canonical_root)
+                        || resolved_targets_reserved_internal_dir(&canonical_root, &resolved)
+                    {
                         return Err(KbPathError::EscapesRoot {
                             path: normalized.clone(),
                         });
@@ -170,7 +189,9 @@ pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, 
         }
     }
 
-    if !current.starts_with(&canonical_root) {
+    if !current.starts_with(&canonical_root)
+        || resolved_targets_reserved_internal_dir(&canonical_root, &current)
+    {
         return Err(KbPathError::EscapesRoot {
             path: normalized,
         });
@@ -180,7 +201,7 @@ pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, 
 }
 
 /// Resolves an existing path strictly inside `kb_root`, rejecting missing files, traversal, or
-/// symlinks escaping `kb_root`.
+/// symlinks escaping `kb_root` or targeting reserved internal directories (`.git`, `.pigcode-kb`).
 pub fn resolve_confined_existing_path(
     kb_root: &Path,
     rel_path: &str,
@@ -191,7 +212,9 @@ pub fn resolve_confined_existing_path(
         path: normalized.clone(),
         source,
     })?;
-    if !canonical_target.starts_with(&canonical_root) {
+    if !canonical_target.starts_with(&canonical_root)
+        || resolved_targets_reserved_internal_dir(&canonical_root, &canonical_target)
+    {
         return Err(KbPathError::EscapesRoot {
             path: normalized,
         });
@@ -268,5 +291,49 @@ mod tests {
         let inner_link = kb_dir.path().join("alias.md");
         symlink(&inner, &inner_link).expect("inner symlink");
         assert!(resolve_confined_existing_path(kb_dir.path(), "alias.md").is_ok());
+
+        // P0: Internal symlinks pointing to `.git` or `.pigcode-kb` MUST be strictly rejected!
+        fs::create_dir_all(kb_dir.path().join(".git/hooks")).expect("mkdir .git/hooks");
+        fs::write(kb_dir.path().join(".git/config"), "[core]\n").expect("write .git/config");
+        fs::create_dir_all(kb_dir.path().join(".pigcode-kb")).expect("mkdir .pigcode-kb");
+        fs::write(kb_dir.path().join(".pigcode-kb/manifest.json"), "{}\n").expect("write manifest");
+
+        symlink(kb_dir.path().join(".git"), kb_dir.path().join("git-dir-link"))
+            .expect("symlink .git");
+        symlink(
+            kb_dir.path().join(".pigcode-kb"),
+            kb_dir.path().join("meta-dir-link"),
+        )
+        .expect("symlink .pigcode-kb");
+        symlink(
+            kb_dir.path().join(".git/config"),
+            kb_dir.path().join("sneaky.md"),
+        )
+        .expect("symlink .git/config");
+
+        assert!(matches!(
+            resolve_confined_path(kb_dir.path(), "git-dir-link/config"),
+            Err(KbPathError::EscapesRoot { .. })
+        ));
+        assert!(matches!(
+            resolve_confined_path(kb_dir.path(), "git-dir-link/hooks/post-checkout"),
+            Err(KbPathError::EscapesRoot { .. })
+        ));
+        assert!(matches!(
+            resolve_confined_path(kb_dir.path(), "meta-dir-link/manifest.json"),
+            Err(KbPathError::EscapesRoot { .. })
+        ));
+        assert!(matches!(
+            resolve_confined_path(kb_dir.path(), "meta-dir-link/types/evil.json"),
+            Err(KbPathError::EscapesRoot { .. })
+        ));
+        assert!(matches!(
+            resolve_confined_path(kb_dir.path(), "sneaky.md"),
+            Err(KbPathError::EscapesRoot { .. })
+        ));
+        assert!(matches!(
+            resolve_confined_existing_path(kb_dir.path(), "sneaky.md"),
+            Err(KbPathError::EscapesRoot { .. })
+        ));
     }
 }

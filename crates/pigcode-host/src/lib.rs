@@ -738,10 +738,10 @@ impl HostRuntime {
             Arc::clone(&transport),
             settings_store.clone(),
             master_key.clone(),
+            Some(kb_manager.clone()),
         );
         desktop_deps.acp_registry = acp_registry.clone();
         desktop_deps.disable_ambient_cli_discovery = options.disable_ambient_cli_discovery;
-        desktop_deps.kb_manager = kb_manager.clone();
         if let Some(instance_roots) = options.instance_scan_roots_override {
             desktop_deps.instance_auth = InstanceAuthManager::with_scan_roots(
                 &config.profile_dir,

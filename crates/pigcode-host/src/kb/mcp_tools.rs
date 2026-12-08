@@ -24,9 +24,8 @@ use pigcode_protocol::domain::{ApprovalPayload, ThreadId};
 use pigcode_protocol::kb::{
     KB_DEFAULT_SEARCH_LIMIT, KB_DEFAULT_VIEW_PAGE_SIZE, KbAgentPolicy, KbDataView, KbFilterExpr,
     KbGraphLocalParams, KbId, KbLinksBacklinksParams, KbLinksOutlinksParams, KbNoteDeleteParams,
-    KbNoteReadParams, KbNoteRenameParams, KbNoteType, KbSearchQuery, KbTypeDeleteParams,
-    KbTypeListParams, KbTypeUpsertParams, KbViewDeleteParams, KbViewQueryParams,
-    KbViewUpsertParams,
+    KbNoteReadParams, KbNoteRenameParams, KbNoteType, KbSearchQuery, KbTypeListParams,
+    KbViewQueryParams,
 };
 use serde_json::{Map, Value, json};
 
@@ -326,6 +325,7 @@ fn parse_write_note_input(arguments: &Value) -> Result<KbWriteNoteInput, McpBrid
         tags,
         aliases,
         base_revision,
+        require_absent: false,
     })
 }
 
@@ -422,11 +422,17 @@ fn parse_batch_op(raw: &Value, idx: usize) -> Result<KbBatchOp, McpBridgeError> 
                         message: format!("ops[{idx}] invalid noteType schema: {err}"),
                     }
                 })?;
-            Ok(KbBatchOp::UpsertType { note_type })
+            Ok(KbBatchOp::UpsertType {
+                note_type,
+                expected_prev_sha256: None,
+            })
         }
         "delete_type" => {
             let slug = required_str_alias(raw, &["slug"], "slug")?;
-            Ok(KbBatchOp::DeleteType { slug })
+            Ok(KbBatchOp::DeleteType {
+                slug,
+                expected_prev_sha256: None,
+            })
         }
         "upsert_view" => {
             let view_val = raw
@@ -441,11 +447,17 @@ fn parse_batch_op(raw: &Value, idx: usize) -> Result<KbBatchOp, McpBridgeError> 
                     message: format!("ops[{idx}] invalid view definition: {err}"),
                 }
             })?;
-            Ok(KbBatchOp::UpsertView { view })
+            Ok(KbBatchOp::UpsertView {
+                view,
+                expected_prev_sha256: None,
+            })
         }
         "delete_view" => {
             let slug = required_str_alias(raw, &["slug"], "slug")?;
-            Ok(KbBatchOp::DeleteView { slug })
+            Ok(KbBatchOp::DeleteView {
+                slug,
+                expected_prev_sha256: None,
+            })
         }
         other => Err(McpBridgeError::InvalidParams {
             message: format!(
@@ -468,6 +480,24 @@ fn require_writable_kb<'a>(
         )));
     }
     Ok(visible)
+}
+
+/// Re-verifies `VisibleKBs(run)` and `effective_policy != ReadOnly` AFTER human approval returns
+/// and immediately BEFORE mutating disk (closes the approval-window TOCTOU gap).
+async fn recheck_writable_kb_after_approval(
+    manager: &KnowledgeBaseManager,
+    ctx: &ToolCallContext,
+    kb_id: &KbId,
+    tool_name: &str,
+) -> Result<(), Result<McpToolOutput, McpBridgeError>> {
+    let visible_now = manager
+        .require_kb_visible_for_thread(Some(&ctx.thread_id), kb_id)
+        .await
+        .map_err(map_manager_err_to_mcp)?;
+    if let Err(denied_out) = require_writable_kb(&visible_now, tool_name) {
+        return Err(Ok(denied_out));
+    }
+    Ok(())
 }
 
 fn policy_wire_str(policy: KbAgentPolicy) -> &'static str {
@@ -1150,7 +1180,7 @@ impl KbWriteNoteTool {
             return Ok(denied_out);
         }
 
-        let input = parse_write_note_input(&arguments)?;
+        let mut input = parse_write_note_input(&arguments)?;
         if input.content.is_none()
             && input.body.is_none()
             && input.section.is_none()
@@ -1172,6 +1202,8 @@ impl KbWriteNoteTool {
             Ok(p) => p,
             Err(err) => return map_manager_err_to_mcp(err),
         };
+        let preview_op = preview.op.clone();
+        let observed_revision = preview.observed_revision;
 
         if visible.effective_policy == KbAgentPolicy::ApprovalWrite {
             let summary = optional_str_alias(&arguments, &["summary"]).unwrap_or_else(|| {
@@ -1192,6 +1224,25 @@ impl KbWriteNoteTool {
             );
             if let Err(err_out) = request_kb_approval(&self.approvals, ctx, payload).await {
                 return Ok(err_out);
+            }
+            // Post-approval TOCTOU check: re-verify KB visibility & policy, and pin the previewed
+            // revision (or absence for creates) when caller omitted `baseRevision`.
+            if let Err(res) = recheck_writable_kb_after_approval(
+                &self.manager,
+                ctx,
+                &kb_id,
+                BUILTIN_TOOL_KB_WRITE_NOTE,
+            )
+            .await
+            {
+                return res;
+            }
+            if input.base_revision.is_none() {
+                if preview_op == "create_note" {
+                    input.require_absent = true;
+                } else {
+                    input.base_revision = observed_revision;
+                }
             }
         }
 
@@ -1344,6 +1395,16 @@ impl KbProposeBatchTool {
             visible.effective_policy == KbAgentPolicy::ApprovalWrite || is_high_risk;
 
         let mut excluded_indices: HashSet<usize> = HashSet::new();
+        let preview_guards: Vec<(String, Option<u64>, Option<String>)> = previews
+            .iter()
+            .map(|p| {
+                (
+                    p.rel_path.clone(),
+                    p.observed_revision,
+                    p.observed_schema_sha256.clone(),
+                )
+            })
+            .collect();
         if requires_approval {
             let summary = optional_str_alias(&arguments, &["summary"]).unwrap_or_else(|| {
                 format!(
@@ -1367,6 +1428,69 @@ impl KbProposeBatchTool {
                 Err(err_out) => return Ok(err_out),
             };
             excluded_indices = extract_excluded_indices(&resolution, ops.len());
+
+            // Post-approval TOCTOU check: re-verify KB visibility & policy, and pin previewed
+            // revisions/schema hashes on the FIRST non-excluded op touching each path.
+            if excluded_indices.len() < ops.len() {
+                if let Err(res) = recheck_writable_kb_after_approval(
+                    &self.manager,
+                    ctx,
+                    &kb_id,
+                    BUILTIN_TOOL_KB_PROPOSE_BATCH,
+                )
+                .await
+                {
+                    return res;
+                }
+                let mut seen_paths: HashSet<String> = HashSet::new();
+                for (idx, op) in ops.iter_mut().enumerate() {
+                    if excluded_indices.contains(&idx) {
+                        continue;
+                    }
+                    let Some((rel_path, obs_rev, obs_sha)) = preview_guards.get(idx) else {
+                        continue;
+                    };
+                    let first_touch = seen_paths.insert(rel_path.clone());
+                    if !first_touch {
+                        continue;
+                    }
+                    match op {
+                        KbBatchOp::UpdateNote(input) => {
+                            if input.base_revision.is_none() {
+                                input.base_revision = *obs_rev;
+                            }
+                        }
+                        KbBatchOp::PatchProperties { base_revision, .. }
+                        | KbBatchOp::RenameNote { base_revision, .. }
+                        | KbBatchOp::DeleteNote { base_revision, .. } => {
+                            if base_revision.is_none() {
+                                *base_revision = *obs_rev;
+                            }
+                        }
+                        KbBatchOp::UpsertType {
+                            expected_prev_sha256,
+                            ..
+                        }
+                        | KbBatchOp::DeleteType {
+                            expected_prev_sha256,
+                            ..
+                        }
+                        | KbBatchOp::UpsertView {
+                            expected_prev_sha256,
+                            ..
+                        }
+                        | KbBatchOp::DeleteView {
+                            expected_prev_sha256,
+                            ..
+                        } => {
+                            if expected_prev_sha256.is_none() {
+                                *expected_prev_sha256 = obs_sha.clone();
+                            }
+                        }
+                        KbBatchOp::CreateNote(_) => {}
+                    }
+                }
+            }
         }
 
         let excluded_count = excluded_indices.len();
@@ -1545,6 +1669,8 @@ impl KbRenameNoteTool {
         let is_high_risk = preview.affected_backlinks > KB_AUTO_WRITE_MAX_RENAME_BACKLINKS as u64;
         let requires_approval =
             visible.effective_policy == KbAgentPolicy::ApprovalWrite || is_high_risk;
+        let observed_revision = preview.observed_revision;
+        let mut effective_base_revision = base_revision;
 
         if requires_approval {
             let summary = optional_str_alias(&arguments, &["summary"]).unwrap_or_else(|| {
@@ -1573,6 +1699,19 @@ impl KbRenameNoteTool {
             if let Err(err_out) = request_kb_approval(&self.approvals, ctx, payload).await {
                 return Ok(err_out);
             }
+            if let Err(res) = recheck_writable_kb_after_approval(
+                &self.manager,
+                ctx,
+                &kb_id,
+                BUILTIN_TOOL_KB_RENAME_NOTE,
+            )
+            .await
+            {
+                return res;
+            }
+            if effective_base_revision.is_none() {
+                effective_base_revision = observed_revision;
+            }
         }
 
         let actor = agent_actor(ctx);
@@ -1583,7 +1722,7 @@ impl KbRenameNoteTool {
                     kb_id: kb_id.clone(),
                     from_rel_path,
                     to_rel_path,
-                    base_revision,
+                    base_revision: effective_base_revision,
                     update_links: Some(update_links),
                 },
                 &actor,
@@ -1685,6 +1824,7 @@ impl KbDeleteNoteTool {
         };
 
         // HIGH-RISK FLOOR: ALWAYS requires human approval EVEN when effective policy == `auto_write`!
+        let observed_revision = preview.observed_revision;
         let summary = optional_str_alias(&arguments, &["summary"]).unwrap_or_else(|| {
             format!(
                 "Move note `{}` to trash in {} (soft-delete with pre-delete snapshot)",
@@ -1703,6 +1843,17 @@ impl KbDeleteNoteTool {
         if let Err(err_out) = request_kb_approval(&self.approvals, ctx, payload).await {
             return Ok(err_out);
         }
+        if let Err(res) = recheck_writable_kb_after_approval(
+            &self.manager,
+            ctx,
+            &kb_id,
+            BUILTIN_TOOL_KB_DELETE_NOTE,
+        )
+        .await
+        {
+            return res;
+        }
+        let effective_base_revision = base_revision.or(observed_revision);
 
         let actor = agent_actor(ctx);
         match self
@@ -1711,7 +1862,7 @@ impl KbDeleteNoteTool {
                 KbNoteDeleteParams {
                     kb_id: kb_id.clone(),
                     rel_path,
-                    base_revision,
+                    base_revision: effective_base_revision,
                 },
                 &actor,
             )
@@ -1801,7 +1952,7 @@ impl KbUpsertSchemaTool {
             .unwrap_or_else(|| "upsert".to_owned())
             .to_ascii_lowercase();
 
-        let schema_op = match (raw_kind.to_ascii_lowercase().as_str(), action.as_str()) {
+        let mut schema_op = match (raw_kind.to_ascii_lowercase().as_str(), action.as_str()) {
             ("note_type" | "notetype" | "type", "upsert" | "create" | "update") => {
                 let raw = arguments
                     .get("noteType")
@@ -1816,11 +1967,17 @@ impl KbUpsertSchemaTool {
                             message: format!("invalid noteType schema: {err}"),
                         }
                     })?;
-                KbBatchOp::UpsertType { note_type }
+                KbBatchOp::UpsertType {
+                    note_type,
+                    expected_prev_sha256: None,
+                }
             }
             ("note_type" | "notetype" | "type", "delete") => {
                 let slug = required_str_alias(&arguments, &["slug"], "slug")?;
-                KbBatchOp::DeleteType { slug }
+                KbBatchOp::DeleteType {
+                    slug,
+                    expected_prev_sha256: None,
+                }
             }
             ("data_view" | "dataview" | "view", "upsert" | "create" | "update") => {
                 let raw = arguments
@@ -1836,11 +1993,17 @@ impl KbUpsertSchemaTool {
                         message: format!("invalid view definition: {err}"),
                     }
                 })?;
-                KbBatchOp::UpsertView { view }
+                KbBatchOp::UpsertView {
+                    view,
+                    expected_prev_sha256: None,
+                }
             }
             ("data_view" | "dataview" | "view", "delete") => {
                 let slug = required_str_alias(&arguments, &["slug"], "slug")?;
-                KbBatchOp::DeleteView { slug }
+                KbBatchOp::DeleteView {
+                    slug,
+                    expected_prev_sha256: None,
+                }
             }
             _ => {
                 return Err(McpBridgeError::InvalidParams {
@@ -1859,6 +2022,7 @@ impl KbUpsertSchemaTool {
             Ok(p) => p,
             Err(err) => return map_manager_err_to_mcp(err),
         };
+        let observed_schema_sha256 = preview.observed_schema_sha256.clone();
 
         // HIGH-RISK FLOOR: ALWAYS requires human approval EVEN when effective policy == `auto_write`!
         let mut high_risk_reasons = vec!["schema_change"];
@@ -1885,79 +2049,97 @@ impl KbUpsertSchemaTool {
             return Ok(err_out);
         }
 
+        // Post-approval TOCTOU check: re-verify KB visibility & writable policy, and pin the
+        // previewed pre-state SHA-256 so concurrent schema modifications fail with Conflict.
+        if let Err(res) = recheck_writable_kb_after_approval(
+            &self.manager,
+            ctx,
+            &kb_id,
+            BUILTIN_TOOL_KB_UPSERT_SCHEMA,
+        )
+        .await
+        {
+            return res;
+        }
+        match &mut schema_op {
+            KbBatchOp::UpsertType {
+                expected_prev_sha256,
+                ..
+            }
+            | KbBatchOp::DeleteType {
+                expected_prev_sha256,
+                ..
+            }
+            | KbBatchOp::UpsertView {
+                expected_prev_sha256,
+                ..
+            }
+            | KbBatchOp::DeleteView {
+                expected_prev_sha256,
+                ..
+            } => {
+                *expected_prev_sha256 = observed_schema_sha256;
+            }
+            _ => unreachable!("schema_op constructed strictly from schema variants"),
+        }
+
+        // Spec Invariant #6: execute through the atomic batch engine so a pre-write `AgentWrite`
+        // schema backup + `batchGroupId` snapshot is ALWAYS recorded BEFORE mutating disk.
+        let actor = agent_actor(ctx);
+        let outcome = match self
+            .manager
+            .execute_agent_batch(&kb_id, vec![schema_op.clone()], HashSet::new(), &actor)
+            .await
+        {
+            Ok(o) => o,
+            Err(err) => return map_manager_err_to_mcp(err),
+        };
+        let snapshot_id = outcome
+            .results
+            .first()
+            .and_then(|r| r.snapshot_id.clone());
+
         match schema_op {
-            KbBatchOp::UpsertType { note_type } => match self
-                .manager
-                .upsert_type(KbTypeUpsertParams {
-                    kb_id: kb_id.clone(),
-                    note_type,
-                })
-                .await
-            {
-                Ok(res) => serialize_tool_ok(&json!({
-                    "kbId": kb_id,
-                    "kind": "note_type",
-                    "action": "upsert",
-                    "slug": res.note_type.slug,
-                    "relPath": rel_path_out,
-                    "noteType": res.note_type,
-                })),
-                Err(err) => map_manager_err_to_mcp(err),
-            },
-            KbBatchOp::DeleteType { slug } => match self
-                .manager
-                .delete_type(KbTypeDeleteParams {
-                    kb_id: kb_id.clone(),
-                    slug,
-                })
-                .await
-            {
-                Ok(res) => serialize_tool_ok(&json!({
-                    "kbId": kb_id,
-                    "kind": "note_type",
-                    "action": "delete",
-                    "slug": res.slug,
-                    "relPath": rel_path_out,
-                    "deleted": res.deleted,
-                })),
-                Err(err) => map_manager_err_to_mcp(err),
-            },
-            KbBatchOp::UpsertView { view } => match self
-                .manager
-                .upsert_view(KbViewUpsertParams {
-                    kb_id: kb_id.clone(),
-                    view,
-                })
-                .await
-            {
-                Ok(res) => serialize_tool_ok(&json!({
-                    "kbId": kb_id,
-                    "kind": "data_view",
-                    "action": "upsert",
-                    "slug": res.view.slug,
-                    "relPath": rel_path_out,
-                    "view": res.view,
-                })),
-                Err(err) => map_manager_err_to_mcp(err),
-            },
-            KbBatchOp::DeleteView { slug } => match self
-                .manager
-                .delete_view(KbViewDeleteParams {
-                    kb_id: kb_id.clone(),
-                    slug,
-                })
-                .await
-            {
-                Ok(res) => serialize_tool_ok(&json!({
-                    "kbId": kb_id,
-                    "kind": "data_view",
-                    "action": "delete",
-                    "slug": res.slug,
-                    "relPath": rel_path_out,
-                    "deleted": res.deleted,
-                })),
-                Err(err) => map_manager_err_to_mcp(err),
-            },
+            KbBatchOp::UpsertType { note_type, .. } => serialize_tool_ok(&json!({
+                "kbId": kb_id,
+                "kind": "note_type",
+                "action": "upsert",
+                "slug": note_type.slug,
+                "relPath": rel_path_out,
+                "noteType": note_type,
+                "batchGroupId": outcome.batch_group_id,
+                "snapshotId": snapshot_id,
+            })),
+            KbBatchOp::DeleteType { slug, .. } => serialize_tool_ok(&json!({
+                "kbId": kb_id,
+                "kind": "note_type",
+                "action": "delete",
+                "slug": slug,
+                "relPath": rel_path_out,
+                "deleted": true,
+                "batchGroupId": outcome.batch_group_id,
+                "snapshotId": snapshot_id,
+            })),
+            KbBatchOp::UpsertView { view, .. } => serialize_tool_ok(&json!({
+                "kbId": kb_id,
+                "kind": "data_view",
+                "action": "upsert",
+                "slug": view.slug,
+                "relPath": rel_path_out,
+                "view": view,
+                "batchGroupId": outcome.batch_group_id,
+                "snapshotId": snapshot_id,
+            })),
+            KbBatchOp::DeleteView { slug, .. } => serialize_tool_ok(&json!({
+                "kbId": kb_id,
+                "kind": "data_view",
+                "action": "delete",
+                "slug": slug,
+                "relPath": rel_path_out,
+                "deleted": true,
+                "batchGroupId": outcome.batch_group_id,
+                "snapshotId": snapshot_id,
+            })),
             _ => unreachable!("schema_op constructed strictly from schema variants"),
         }
     }

@@ -2655,3 +2655,175 @@ fn kb_slice7_import_external_live_host_roundtrip() {
         "opening imported KB must hydrate file tree from live host"
     );
 }
+
+#[test]
+fn kb_premerge_review_standards_and_edge_case_regressions() {
+    use crate::host_bridge::BridgeEvent;
+    use crate::state::ProjectUiItem;
+    use crate::ui::kb::approval_card::parse_kb_approval_data;
+    use crate::ui::kb::state::{
+        KB_ASSET_CACHE_MAX_BYTES, KB_ASSET_CACHE_MAX_ENTRIES, KbCachedAsset, KbManageModal,
+    };
+    use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbProjectMount};
+    use pigcode_protocol::{
+        ApprovalPayload, HostId, PendingRequestKind, PendingRequestView, ProjectId, RequestId,
+        RunId, ThreadId,
+    };
+
+    // 1. Multiple mounted same-host projects in Settings -> Agent MUST emit distinct Rune keys.
+    let mut state = DesktopState {
+        theme_mode: ThemeMode::Light,
+        ..DesktopState::default()
+    };
+    state.load_kb_workspace_scene_fixture(true);
+    state.kb.settings_tab = KbSettingsTab::Agent;
+    let host_id = state
+        .kb
+        .active_host_id
+        .clone()
+        .unwrap_or_else(|| HostId("host_local".into()));
+    state.projects = vec![
+        ProjectUiItem {
+            id: "proj_alpha".into(),
+            host_id: host_id.0.clone(),
+            name: "Alpha".into(),
+            root_path: Some("/tmp/alpha".into()),
+            is_git: true,
+            default_branch: Some("main".into()),
+        },
+        ProjectUiItem {
+            id: "proj_beta".into(),
+            host_id: host_id.0.clone(),
+            name: "Beta".into(),
+            root_path: Some("/tmp/beta".into()),
+            is_git: true,
+            default_branch: Some("main".into()),
+        },
+    ];
+    if let Some(active_id) = state.kb.active_kb_id.clone()
+        && let Some(kb) = state.kb.kbs.iter_mut().find(|k| k.id == active_id)
+    {
+        kb.mounted_projects = vec![
+            KbProjectMount {
+                project_id: ProjectId("proj_alpha".into()),
+                agent_policy_override: Some(KbAgentPolicy::ReadOnly),
+                mounted_at: "2026-12-08T00:00:00Z".into(),
+            },
+            KbProjectMount {
+                project_id: ProjectId("proj_beta".into()),
+                agent_policy_override: Some(KbAgentPolicy::ApprovalWrite),
+                mounted_at: "2026-12-08T00:00:00Z".into(),
+            },
+        ];
+    }
+    let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(rt.find("kb-mount-policy-proj_alpha").is_some());
+    assert!(rt.find("kb-mount-policy-proj_beta").is_some());
+
+    // 2. Global Esc must NOT close ImportExternal while `importing == true`, and unrelated
+    //    `BridgeEvent::Error` must NOT abort `importing`; `KbImportFailed` cleanly recovers.
+    rt.update(|s, tx| {
+        s.kb.settings_open = false;
+        s.kb_open_import_modal();
+        s.kb.import_modal.importing = true;
+        let esc = rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(crate::ui::handle_global_shortcut(s, &esc, tx));
+        assert!(
+            matches!(s.kb.manage_modal, Some(KbManageModal::ImportExternal)),
+            "global Esc must not dismiss ImportExternal while importing"
+        );
+        s.apply_bridge_event(BridgeEvent::Error("无关远端主机超时".into()));
+        assert!(
+            s.kb.import_modal.importing && s.kb.import_modal.error.is_none(),
+            "unrelated BridgeEvent::Error must not interrupt in-flight import"
+        );
+        s.apply_bridge_event(BridgeEvent::KbImportFailed {
+            error: "导入外部知识库失败: 目录不存在".into(),
+        });
+        assert!(!s.kb.import_modal.importing);
+        assert!(s.kb.import_modal.error.is_some());
+        assert!(crate::ui::handle_global_shortcut(s, &esc, tx));
+        assert!(
+            s.kb.manage_modal.is_none(),
+            "global Esc must close ImportExternal once importing is false"
+        );
+    });
+
+    // 3. `asset_cache` enforces both max-entries (64) and max-bytes (64 MiB) + per-KB eviction.
+    let kb1 = KbId("kb_cap_1".into());
+    let kb2 = KbId("kb_cap_2".into());
+    rt.update(|s, _| {
+        for i in 0..(KB_ASSET_CACHE_MAX_ENTRIES + 12) {
+            s.kb.insert_cached_asset(
+                (kb1.clone(), format!("assets/img_{i}.png")),
+                KbCachedAsset {
+                    sha256: format!("sha_{i}"),
+                    byte_size: 1024,
+                    image: None,
+                },
+            );
+        }
+        assert_eq!(s.kb.asset_cache.len(), KB_ASSET_CACHE_MAX_ENTRIES);
+        assert!(!s.kb.asset_cache.contains_key(&(kb1.clone(), "assets/img_0.png".into())));
+
+        // Inserting large 40 MiB assets evicts older ones to stay under 64 MiB.
+        s.kb.insert_cached_asset(
+            (kb2.clone(), "assets/huge_1.png".into()),
+            KbCachedAsset {
+                sha256: "h1".into(),
+                byte_size: 40 * 1024 * 1024,
+                image: None,
+            },
+        );
+        s.kb.insert_cached_asset(
+            (kb2.clone(), "assets/huge_2.png".into()),
+            KbCachedAsset {
+                sha256: "h2".into(),
+                byte_size: 40 * 1024 * 1024,
+                image: None,
+            },
+        );
+        assert!(
+            s.kb.asset_cache_bytes <= KB_ASSET_CACHE_MAX_BYTES || s.kb.asset_cache.len() == 1,
+            "byte cap must evict stale assets"
+        );
+        s.kb.evict_cached_assets_for_kb(&kb2);
+        assert!(!s.kb.asset_cache.keys().any(|(kid, _)| kid == &kb2));
+    });
+
+    // 4. Glossary compliance: `kb_upsert_schema` approval card uses `笔记类型` (no `Schema`),
+    //    and center workspace labels use `笔记` (no `文档`).
+    let schema_approval = PendingRequestView {
+        id: RequestId("req_schema_gloss".into()),
+        thread_id: ThreadId("th_1".into()),
+        run_id: RunId("run_1".into()),
+        kind: PendingRequestKind::Approval,
+        approval: Some(ApprovalPayload {
+            tool_name: "kb_upsert_schema".into(),
+            summary: None,
+            command: None,
+            input: Some(serde_json::json!({"kbId": "kb_1", "op": "upsert_type", "slug": "adr"})),
+            risk_level: None,
+            allows_session_grant: false,
+        }),
+        questions: None,
+        created_at: "2026-12-08T10:00:00Z".into(),
+    };
+    let parsed = parse_kb_approval_data(&schema_approval).expect("kb approval card");
+    assert!(
+        parsed.summary.contains("笔记类型") && !parsed.summary.contains("Schema"),
+        "approval summary must use 笔记类型 instead of Schema: {}",
+        parsed.summary
+    );
+
+    rt.frame(0.0);
+    let ax = serde_json::to_string(&rt.accessibility_json()).expect("ax json");
+    assert!(
+        !ax.contains("文档标题") && !ax.contains("文档属性") && !ax.contains("文档路径"),
+        "KB workspace a11y labels must use 笔记 instead of 文档"
+    );
+}

@@ -2147,14 +2147,43 @@ final class KbNotifier extends Notifier<KbState> {
     Map<String, Object?>? propertiesPatch,
     String? noteTypePatch,
   }) async {
+    await offlineCache.hydrate();
+    final existingDraft = offlineCache.getDraft(tab.kbId, tab.relPath);
+    HostId? draftHostId;
+    for (final kb in state.kbs) {
+      if (kb.id == tab.kbId && kb.hostId.isNotEmpty) {
+        draftHostId = kb.hostId;
+        break;
+      }
+    }
+    draftHostId ??=
+        existingDraft?.hostId ??
+        state.hostId ??
+        ref.read(connectionProvider).activeHostId;
+
+    Map<String, Object?>? mergedProps;
+    if (existingDraft?.properties != null || propertiesPatch != null) {
+      mergedProps = <String, Object?>{
+        ...?existingDraft?.properties,
+        ...?propertiesPatch,
+      };
+    }
+    final mergedNoteType =
+        (mergedProps != null &&
+            mergedProps.containsKey('type') &&
+            mergedProps['type'] == null)
+        ? null
+        : (noteTypePatch ?? existingDraft?.noteType);
+
     final draft = KbPendingDraft(
+      hostId: draftHostId,
       kbId: tab.kbId,
       relPath: tab.relPath,
       baseRevision: tab.baseRevision,
       baseSha256: tab.note.contentSha256,
       rawContent: tab.workingRawContent,
-      properties: propertiesPatch,
-      noteType: noteTypePatch,
+      properties: mergedProps,
+      noteType: mergedNoteType,
       queuedAtIso: ref.read(clockProvider)().toUtc().toIso8601String(),
     );
     await offlineCache.enqueueDraft(draft);
@@ -2287,6 +2316,8 @@ final class KbNotifier extends Notifier<KbState> {
       kbId: tab.kbId,
       originalRelPath: tab.relPath,
       rawContent: tab.workingRawContent,
+      properties: tab.workingProperties.isEmpty ? null : tab.workingProperties,
+      noteType: tab.workingNoteType,
     );
     if (created == null || _disposed) {
       return null;
@@ -2320,6 +2351,8 @@ final class KbNotifier extends Notifier<KbState> {
     if (drafts.isEmpty) {
       return;
     }
+    final currentHostId =
+        state.hostId ?? ref.read(connectionProvider).activeHostId;
     _flushingDrafts = true;
     var needsTreeRefresh = false;
 
@@ -2327,6 +2360,13 @@ final class KbNotifier extends Notifier<KbState> {
       for (final draft in drafts) {
         if (_disposed || _activeClient == null) {
           break;
+        }
+        // Only flush drafts belonging to the currently connected host
+        // (legacy drafts without hostId remain eligible for backward compatibility).
+        if (draft.hostId != null &&
+            draft.hostId!.isNotEmpty &&
+            draft.hostId != currentHostId) {
+          continue;
         }
         final draftKey = KbOfflineCache.noteKeyFor(draft.kbId, draft.relPath);
         _inFlightOwnWrites.add(draftKey);
@@ -2378,6 +2418,8 @@ final class KbNotifier extends Notifier<KbState> {
               kbId: draft.kbId,
               originalRelPath: draft.relPath,
               rawContent: copyContent,
+              properties: draft.properties,
+              noteType: draft.noteType,
             );
             if (createdCopy != null) {
               await offlineCache.removeDraft(draft.kbId, draft.relPath);
@@ -2463,6 +2505,8 @@ final class KbNotifier extends Notifier<KbState> {
     required KbId kbId,
     required String originalRelPath,
     required String rawContent,
+    Map<String, Object?>? properties,
+    String? noteType,
   }) async {
     final now = ref.read(clockProvider)();
     for (var attempt = 1; attempt <= 20; attempt++) {
@@ -2477,6 +2521,8 @@ final class KbNotifier extends Notifier<KbState> {
             kbId: kbId,
             relPath: copyPath,
             body: rawContent,
+            properties: properties,
+            noteType: noteType,
           ),
         );
         await offlineCache.cacheNote(kbId, created.note);
@@ -2509,6 +2555,20 @@ final class KbNotifier extends Notifier<KbState> {
 
   void clearStatusMessage() {
     state = state.copyWith(clearStatusMessage: true);
+  }
+
+  void reportError(String message) {
+    if (_disposed) {
+      return;
+    }
+    state = state.copyWith(errorMessage: message);
+  }
+
+  void clearErrorMessage() {
+    if (_disposed) {
+      return;
+    }
+    state = state.copyWith(clearErrorMessage: true);
   }
 
   /// Reloads an open tab from Host when a remote update arrived while dirty.
@@ -4021,7 +4081,9 @@ final class KbNotifier extends Notifier<KbState> {
   }) async {
     final client = _activeClient;
     if (client == null) {
-      state = state.copyWith(errorMessage: '请先连接主机后再上传图片资源。');
+      if (!_disposed) {
+        state = state.copyWith(errorMessage: '请先连接主机后再上传图片资源。');
+      }
       return null;
     }
     final sha256 = kbSha256Hex(bytes);
@@ -4030,67 +4092,78 @@ final class KbNotifier extends Notifier<KbState> {
     final totalBytes = bytes.length;
     const chunkCap = KbConstants.assetMaxChunkBytes;
 
-    KbAssetSummary? uploaded;
-    if (totalBytes == 0) {
-      final res = await client.uploadAssetChunk(
-        KbAssetUploadChunkParams(
-          kbId: kbId,
-          uploadId: uploadId,
-          fileName: fileName,
-          mimeType: mimeType,
-          offset: 0,
-          totalBytes: 0,
-          isFinal: true,
-          sha256: sha256,
-          dataBase64: '',
-        ),
-      );
-      uploaded = res.asset;
-    } else {
-      var offset = 0;
-      while (offset < totalBytes) {
-        final end = (offset + chunkCap) > totalBytes
-            ? totalBytes
-            : (offset + chunkCap);
-        final slice = Uint8List.sublistView(bytes, offset, end);
-        final isFinal = end == totalBytes;
+    try {
+      KbAssetSummary? uploaded;
+      if (totalBytes == 0) {
         final res = await client.uploadAssetChunk(
           KbAssetUploadChunkParams(
             kbId: kbId,
             uploadId: uploadId,
             fileName: fileName,
             mimeType: mimeType,
-            offset: offset,
-            totalBytes: totalBytes,
-            isFinal: isFinal,
+            offset: 0,
+            totalBytes: 0,
+            isFinal: true,
             sha256: sha256,
-            dataBase64: base64Encode(slice),
+            dataBase64: '',
           ),
         );
-        if (isFinal) {
-          uploaded = res.asset;
+        uploaded = res.asset;
+      } else {
+        var offset = 0;
+        while (offset < totalBytes) {
+          final end = (offset + chunkCap) > totalBytes
+              ? totalBytes
+              : (offset + chunkCap);
+          final slice = Uint8List.sublistView(bytes, offset, end);
+          final isFinal = end == totalBytes;
+          final res = await client.uploadAssetChunk(
+            KbAssetUploadChunkParams(
+              kbId: kbId,
+              uploadId: uploadId,
+              fileName: fileName,
+              mimeType: mimeType,
+              offset: offset,
+              totalBytes: totalBytes,
+              isFinal: isFinal,
+              sha256: sha256,
+              dataBase64: base64Encode(slice),
+            ),
+          );
+          if (isFinal) {
+            uploaded = res.asset;
+          }
+          offset = end;
         }
-        offset = end;
       }
-    }
 
-    if (uploaded != null) {
-      await assetCache.put(
-        kbId: kbId,
-        relPath: uploaded.relPath,
-        sha256: uploaded.sha256.isNotEmpty ? uploaded.sha256 : sha256,
-        mimeType: uploaded.mimeType,
-        bytes: bytes,
-      );
+      if (uploaded != null) {
+        await assetCache.put(
+          kbId: kbId,
+          relPath: uploaded.relPath,
+          sha256: uploaded.sha256.isNotEmpty ? uploaded.sha256 : sha256,
+          mimeType: uploaded.mimeType,
+          bytes: bytes,
+        );
+        if (!_disposed) {
+          state = state.copyWith(
+            assetCacheBytes: assetCache.totalBytes,
+            statusMessage: '已上传资源：${uploaded.relPath}',
+            clearErrorMessage: true,
+          );
+        }
+        unawaited(refreshTree(kbId: kbId));
+      }
+      return uploaded;
+    } catch (err) {
+      await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(
-          assetCacheBytes: assetCache.totalBytes,
-          statusMessage: '已上传资源：${uploaded.relPath}',
+          errorMessage: '上传资源失败：${describeError(err)}',
         );
       }
-      unawaited(refreshTree(kbId: kbId));
+      return null;
     }
-    return uploaded;
   }
 
   // ---------------------------------------------------------------------------

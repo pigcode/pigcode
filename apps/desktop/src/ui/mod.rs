@@ -1081,7 +1081,13 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             return true;
         }
         if state.kb.manage_modal.is_some() {
-            state.kb.manage_modal = None;
+            let import_busy = matches!(
+                state.kb.manage_modal,
+                Some(crate::ui::kb::state::KbManageModal::ImportExternal)
+            ) && state.kb.import_modal.importing;
+            if !import_busy {
+                state.kb.manage_modal = None;
+            }
             return true;
         }
         if state.kb.inline_rename.is_some() {

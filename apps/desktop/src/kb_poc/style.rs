@@ -1,7 +1,7 @@
 //! Monochrome graphite visual tokens & typography scale for the Desktop Live Preview PoC,
 //! derived directly from `PigcodeTheme` (RFC 04).
 
-use rune::{Color, Family, TextStyle};
+use rune::{Color, Cursor, Family, TextStyle};
 
 use crate::ui::theme::{PigcodeTheme, hex_rgb, hex_rgba};
 
@@ -9,6 +9,7 @@ use crate::ui::theme::{PigcodeTheme, hex_rgb, hex_rgba};
 #[derive(Debug, Clone)]
 pub struct KbTheme {
     pub dark: bool,
+    pub interactive_cursor: Cursor,
     pub page_bg: Color,
     pub surface_subtle: Color,
     pub surface_active: Color,
@@ -124,6 +125,7 @@ impl KbTheme {
 
         Self {
             dark,
+            interactive_cursor: t.interactive_cursor(),
             page_bg: t.content_bg,
             surface_subtle: t.field_bg,
             surface_active: t.surface_active,

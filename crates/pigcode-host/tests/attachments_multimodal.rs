@@ -731,6 +731,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         Arc::clone(&transport),
         settings_store,
         master_key,
+        None,
     );
     let desktop = DesktopRpcDispatcher::new(desktop_deps);
 

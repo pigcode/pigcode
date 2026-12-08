@@ -8,9 +8,7 @@
 //! Strictly adheres to Pigcode RFC 04 monochrome graphite aesthetics (0.5px hairlines,
 //! neutral active pills, soft ambient shadow only on floating overlays, zero nameless a11y controls).
 
-use rune::{
-    Anim, Color, Cursor, El, Transition, Tx, col, el, hairline, icon, row, text,
-};
+use rune::{Anim, Color, El, Transition, Tx, col, el, hairline, icon, row, text};
 
 use crate::kb_poc::catalog::{KbNoteSummary, KbPopupItem, lookup_note};
 use crate::kb_poc::style::KbTheme;
@@ -27,18 +25,18 @@ pub fn build_frontmatter_strip<S: 'static>(
 ) -> El {
     let pairs = parse_simple_yaml_pairs(yaml);
     let summary_text = if pairs.is_empty() {
-        "文档属性（YAML Frontmatter）".to_owned()
+        "笔记属性（YAML Frontmatter）".to_owned()
     } else {
-        format!("文档属性 · {} 项", pairs.len())
+        format!("笔记属性 · {} 项", pairs.len())
     };
 
     let header = row()
         .key("kb-frontmatter-toggle")
         .role("button")
         .label(if expanded {
-            "折叠文档属性"
+            "折叠笔记属性"
         } else {
-            "展开文档属性"
+            "展开笔记属性"
         })
         .w_full()
         .h(30.0)
@@ -46,7 +44,7 @@ pub fn build_frontmatter_strip<S: 'static>(
         .gap(6.0)
         .center_y()
         .radius(6.0)
-        .cursor(Cursor::Pointer)
+        .cursor(t.interactive_cursor)
         .hover(t.surface_subtle)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .transition(Transition::none())
@@ -80,7 +78,7 @@ pub fn build_frontmatter_strip<S: 'static>(
     let mut card = col()
         .key("kb-frontmatter-strip")
         .role("region")
-        .label("文档前置属性")
+        .label("笔记前置属性")
         .w_full()
         .mb(12.0)
         .radius(8.0)
@@ -255,7 +253,7 @@ pub fn build_note_embed_preview<S: 'static>(
                         .px(6.0)
                         .py(2.0)
                         .radius(4.0)
-                        .cursor(Cursor::Pointer)
+                        .cursor(t.interactive_cursor)
                         .hover(t.surface_active)
                         .hover_motion(Anim::INSTANT, Anim::INSTANT)
                         .on_press_tx(on_open)
@@ -435,7 +433,7 @@ pub fn build_completion_popup<S: 'static>(
         for (idx, item) in items[win_start..win_end].iter().enumerate().map(|(o, it)| (win_start + o, it)) {
             let selected = idx == active_idx;
             let pick_cb = on_pick.clone();
-            let row_el = row()
+            let mut row_el = row()
                 .key(format!("kb-popup-item-{idx}"))
                 .role("option")
                 .label(format!("{} {}", item.title, item.subtitle))
@@ -445,13 +443,12 @@ pub fn build_completion_popup<S: 'static>(
                 .gap(8.0)
                 .center_y()
                 .radius(5.0)
-                .cursor(Cursor::Pointer)
+                .cursor(t.interactive_cursor)
                 .fill(if selected {
                     t.surface_active
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover(t.surface_subtle)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| pick_cb(s, idx, tx))
                 .child(
@@ -485,6 +482,9 @@ pub fn build_completion_popup<S: 'static>(
                                 .single_line(),
                         ),
                 );
+            if !selected {
+                row_el = row_el.hover(t.surface_subtle);
+            }
             list = list.child(row_el);
         }
     }

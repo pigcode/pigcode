@@ -846,7 +846,7 @@ fn wrap_with_task_checkbox(
         .cursor(if view_mode == ViewMode::Reading {
             Cursor::Default
         } else {
-            Cursor::Pointer
+            t.interactive_cursor
         })
         .transition(Transition::none());
 
@@ -1004,7 +1004,7 @@ fn build_callout_card(
         .py(8.0)
         .gap(7.0)
         .center_y()
-        .cursor(Cursor::Pointer)
+        .cursor(t.interactive_cursor)
         .on_press(move |s: &mut DesktopState| {
             if let Some(tb) = s.kb.tab_by_id_mut(&tid_fold) {
                 if !tb.editor.collapsed_callouts.remove(&bid) {
@@ -1132,7 +1132,7 @@ fn build_gfm_table_block(
                 .px(7.0)
                 .py(2.0)
                 .radius(4.0)
-                .cursor(Cursor::Pointer)
+                .cursor(t.interactive_cursor)
                 .hover(t.surface_active)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press_tx(move |s: &mut DesktopState, tx| {
@@ -1438,7 +1438,7 @@ fn build_live_image_embed(
                     .py(3.0)
                     .radius(5.0)
                     .border(0.5, t.control_border)
-                    .cursor(Cursor::Pointer)
+                    .cursor(t.interactive_cursor)
                     .hover(t.surface_active)
                     .on_press(move |s: &mut DesktopState| {
                         s.kb_request_asset_load(&kb_req, &rel_req);
@@ -1539,7 +1539,7 @@ fn build_live_note_embed(
                         .px(6.0)
                         .py(2.0)
                         .radius(4.0)
-                        .cursor(Cursor::Pointer)
+                        .cursor(t.interactive_cursor)
                         .hover(t.surface_active)
                         .hover_motion(Anim::INSTANT, Anim::INSTANT)
                         .on_press(move |s: &mut DesktopState| {
@@ -1594,7 +1594,7 @@ fn build_dual_source_and_preview_block(
     }
     if !is_active && tab.editor.view_mode != ViewMode::Reading {
         card_wrap = card_wrap
-            .cursor(Cursor::Pointer)
+            .cursor(t.interactive_cursor)
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_editor_activate_block_at(pane_idx, &tab_id, bid, 0, tx);
             });

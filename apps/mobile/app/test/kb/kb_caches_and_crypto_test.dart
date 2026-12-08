@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -483,5 +484,172 @@ title: 架构文档
         equals(2),
       );
     });
+
+    test(
+      'KbOfflineCache and KbAssetLruCache share a single hydration Future without clobbering disk data under concurrency',
+      () async {
+        final backing = InMemoryKbLocalStore();
+
+        KbNoteDetail makeDetail(String relPath, String text) => KbNoteDetail(
+          body: text,
+          contentSha256: kbSha256Utf8(text),
+          properties: const <String, Object?>{},
+          rawContent: text,
+          summary: KbNoteSummary(
+            backlinkCount: 0,
+            byteSize: text.length,
+            createdAt: '2026-12-08T10:00:00Z',
+            folder: '',
+            hasFrontmatter: false,
+            noteKey: 'path:$relPath',
+            outlinkCount: 0,
+            relPath: relPath,
+            revision: 1,
+            title: relPath,
+            updatedAt: '2026-12-08T10:00:00Z',
+            wordCount: 2,
+          ),
+        );
+
+        // Pre-seed disk store before simulating a cold start with concurrent calls.
+        final seedOffline = KbOfflineCache(store: backing);
+        await seedOffline.cacheNote('kb_1', makeDetail('disk_note.md', 'from disk'));
+        await seedOffline.enqueueDraft(
+          const KbPendingDraft(
+            hostId: 'host_alpha',
+            kbId: 'kb_1',
+            relPath: 'disk_draft.md',
+            baseRevision: 1,
+            rawContent: 'draft from disk',
+            queuedAtIso: '2026-12-08T10:00:00Z',
+          ),
+        );
+
+        final diskAssetBytes = Uint8List.fromList(<int>[10, 20, 30, 40]);
+        final diskAssetSha = kbSha256Hex(diskAssetBytes);
+        final seedAssets = KbAssetLruCache(store: backing, maxBytes: 1024 * 1024);
+        await seedAssets.put(
+          kbId: 'kb_1',
+          relPath: 'assets/disk.png',
+          sha256: diskAssetSha,
+          mimeType: 'image/png',
+          bytes: diskAssetBytes,
+        );
+
+        // Gate store reads behind a Completer so concurrent calls overlap mid-hydration.
+        final gate = Completer<void>();
+        final gatedStore = _GatedKbLocalStore(inner: backing, readGate: gate);
+
+        final coldOffline = KbOfflineCache(store: gatedStore);
+        final f1 = coldOffline.cacheNote('kb_1', makeDetail('new_note.md', 'concurrent write'));
+        final f2 = coldOffline.enqueueDraft(
+          const KbPendingDraft(
+            hostId: 'host_alpha',
+            kbId: 'kb_1',
+            relPath: 'new_draft.md',
+            baseRevision: 2,
+            rawContent: 'concurrent draft',
+            queuedAtIso: '2026-12-08T10:05:00Z',
+          ),
+        );
+
+        final coldAssets = KbAssetLruCache(store: gatedStore, maxBytes: 1024 * 1024);
+        final newAssetBytes = Uint8List.fromList(<int>[50, 60, 70, 80]);
+        final newAssetSha = kbSha256Hex(newAssetBytes);
+        final f3 = coldAssets.put(
+          kbId: 'kb_1',
+          relPath: 'assets/new.png',
+          sha256: newAssetSha,
+          mimeType: 'image/png',
+          bytes: newAssetBytes,
+        );
+        final f4 = coldAssets.getBySha256(diskAssetSha);
+
+        // Release disk reads and await all concurrent callers.
+        gate.complete();
+        await Future.wait<Object?>(<Future<Object?>>[f1, f2, f3, f4]);
+
+        // Only 1 read per persisted key happened (shared _hydrateFuture).
+        expect(gatedStore.readCounts['kb_offline_cache_v1'], equals(1));
+        expect(gatedStore.readCounts['kb_pending_drafts_v1'], equals(1));
+        expect(gatedStore.readCounts['kb_asset_lru_index_v1'], equals(1));
+
+        // Pre-existing disk records AND concurrent new writes both survived intact!
+        expect(coldOffline.readCachedNote('kb_1', 'disk_note.md'), isNotNull);
+        expect(coldOffline.readCachedNote('kb_1', 'new_note.md'), isNotNull);
+        expect(coldOffline.getDraft('kb_1', 'disk_draft.md')?.hostId, equals('host_alpha'));
+        expect(coldOffline.getDraft('kb_1', 'new_draft.md')?.hostId, equals('host_alpha'));
+        expect(await f4, equals(diskAssetBytes));
+        expect(await coldAssets.getBySha256(newAssetSha), equals(newAssetBytes));
+      },
+    );
+
+    test(
+      'KbPendingDraft round-trips hostId and remains backward-compatible with legacy JSON lacking hostId',
+      () {
+        const scoped = KbPendingDraft(
+          hostId: 'host_123',
+          kbId: 'kb_arch',
+          relPath: 'notes/a.md',
+          baseRevision: 4,
+          rawContent: '# A',
+          properties: <String, Object?>{'status': 'accepted'},
+          noteType: 'adr',
+          queuedAtIso: '2026-12-08T11:00:00Z',
+        );
+        final roundTrip = KbPendingDraft.fromJson(scoped.toJson());
+        expect(roundTrip.hostId, equals('host_123'));
+        expect(roundTrip.properties, equals(<String, Object?>{'status': 'accepted'}));
+        expect(roundTrip.noteType, equals('adr'));
+
+        final legacy = KbPendingDraft.fromJson(const <String, Object?>{
+          'kbId': 'kb_arch',
+          'relPath': 'notes/legacy.md',
+          'baseRevision': 2,
+          'rawContent': '# Legacy',
+          'queuedAtIso': '2026-12-07T11:00:00Z',
+        });
+        expect(legacy.hostId, isNull);
+        expect(legacy.kbId, equals('kb_arch'));
+        expect(legacy.relPath, equals('notes/legacy.md'));
+      },
+    );
   });
+}
+
+final class _GatedKbLocalStore implements KbLocalStore {
+  _GatedKbLocalStore({required this.inner, required this.readGate});
+
+  final KbLocalStore inner;
+  final Completer<void> readGate;
+  final Map<String, int> readCounts = <String, int>{};
+
+  @override
+  Future<String?> readJsonString(String key) async {
+    readCounts[key] = (readCounts[key] ?? 0) + 1;
+    await readGate.future;
+    return inner.readJsonString(key);
+  }
+
+  @override
+  Future<void> writeJsonString(String key, String value) =>
+      inner.writeJsonString(key, value);
+
+  @override
+  Future<void> deleteKey(String key) => inner.deleteKey(key);
+
+  @override
+  Future<Uint8List?> readBinary(String bucket, String name) =>
+      inner.readBinary(bucket, name);
+
+  @override
+  Future<void> writeBinary(String bucket, String name, Uint8List bytes) =>
+      inner.writeBinary(bucket, name, bytes);
+
+  @override
+  Future<void> deleteBinary(String bucket, String name) =>
+      inner.deleteBinary(bucket, name);
+
+  @override
+  Future<void> clearBucket(String bucket) => inner.clearBucket(bucket);
 }

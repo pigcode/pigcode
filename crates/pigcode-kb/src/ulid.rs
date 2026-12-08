@@ -226,8 +226,22 @@ pub fn folder_of_rel_path(rel_path: &str) -> String {
     }
 }
 
+fn path_targets_reserved_internal_dir(canon_root: &Path, resolved: &Path) -> bool {
+    let Ok(rel) = resolved.strip_prefix(canon_root) else {
+        return true;
+    };
+    rel.components().any(|comp| match comp {
+        Component::Normal(seg) => {
+            let s = seg.to_string_lossy();
+            s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".pigcode-kb")
+        }
+        _ => false,
+    })
+}
+
 /// Resolves `rel_path` safely inside `kb_root`, rejecting any `..` traversal or symlink that
-/// points outside the canonical `kb_root` directory (works for both existing and new files).
+/// points outside the canonical `kb_root` directory or into reserved internal directories
+/// (`.git`, `.pigcode-kb`) (works for both existing and new files).
 pub fn resolve_path_within_root(kb_root: &Path, rel_path: &str) -> Result<PathBuf, EngineError> {
     let clean = normalize_rel_path(rel_path)?;
     let canon_root = std::fs::canonicalize(kb_root)?;
@@ -243,15 +257,20 @@ pub fn resolve_path_within_root(kb_root: &Path, rel_path: &str) -> Result<PathBu
                             path: clean.clone(),
                         }
                     })?;
-                    if !target.starts_with(&canon_root) {
+                    if !target.starts_with(&canon_root)
+                        || path_targets_reserved_internal_dir(&canon_root, &target)
+                    {
                         return Err(EngineError::PathTraversal { path: clean });
                     }
                     cursor = target;
                 } else {
                     let resolved = std::fs::canonicalize(&cursor)?;
-                    if !resolved.starts_with(&canon_root) {
+                    if !resolved.starts_with(&canon_root)
+                        || path_targets_reserved_internal_dir(&canon_root, &resolved)
+                    {
                         return Err(EngineError::PathTraversal { path: clean });
                     }
+                    cursor = resolved;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -260,6 +279,11 @@ pub fn resolve_path_within_root(kb_root: &Path, rel_path: &str) -> Result<PathBu
             }
             Err(err) => return Err(EngineError::Io(err)),
         }
+    }
+
+    if !cursor.starts_with(&canon_root) || path_targets_reserved_internal_dir(&canon_root, &cursor)
+    {
+        return Err(EngineError::PathTraversal { path: clean });
     }
 
     Ok(cursor)

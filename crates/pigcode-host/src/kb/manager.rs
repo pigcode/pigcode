@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use chrono::NaiveDate;
@@ -154,11 +154,37 @@ impl KbManagerError {
             Self::KbNotFound(id) => {
                 RpcError::new(ErrorCode::NotFound, format!("knowledge base not found: {id}"))
             }
-            Self::NotFound(msg) => RpcError::new(ErrorCode::NotFound, msg.clone()),
-            Self::InvalidParams(msg) => RpcError::new(ErrorCode::InvalidParams, msg.clone()),
-            Self::Forbidden(msg) => RpcError::new(ErrorCode::Forbidden, msg.clone()),
+            Self::NotFound(msg) => {
+                let text = if role == DeviceRole::Mobile {
+                    redact_mobile_error_message(msg, "requested knowledge base resource not found")
+                } else {
+                    msg.clone()
+                };
+                RpcError::new(ErrorCode::NotFound, text)
+            }
+            Self::InvalidParams(msg) => {
+                let text = if role == DeviceRole::Mobile {
+                    redact_mobile_error_message(msg, "invalid knowledge base request parameters")
+                } else {
+                    msg.clone()
+                };
+                RpcError::new(ErrorCode::InvalidParams, text)
+            }
+            Self::Forbidden(msg) => {
+                let text = if role == DeviceRole::Mobile {
+                    redact_mobile_error_message(msg, "operation forbidden")
+                } else {
+                    msg.clone()
+                };
+                RpcError::new(ErrorCode::Forbidden, text)
+            }
             Self::Conflict { message, detail } => {
-                let mut rpc = RpcError::new(ErrorCode::Conflict, message.clone());
+                let text = if role == DeviceRole::Mobile {
+                    redact_mobile_error_message(message, "conflict updating knowledge base resource")
+                } else {
+                    message.clone()
+                };
+                let mut rpc = RpcError::new(ErrorCode::Conflict, text);
                 if let Some(d) = detail
                     && let Ok(val) = serde_json::to_value(d)
                 {
@@ -319,7 +345,7 @@ struct ManagerInner {
     storage: StorageHandle,
     host_id: HostId,
     engines: RwLock<HashMap<String, Arc<ManagedKb>>>,
-    assets: KbAssetStore,
+    assets: Arc<KbAssetStore>,
     watcher: Option<KbFsWatcher>,
     events_tx: broadcast::Sender<HostEvent>,
     shutdown_tx: watch::Sender<bool>,
@@ -378,7 +404,7 @@ impl KnowledgeBaseManager {
             storage,
             host_id,
             engines: RwLock::new(HashMap::new()),
-            assets: KbAssetStore::new(),
+            assets: Arc::new(KbAssetStore::new()),
             watcher,
             events_tx,
             shutdown_tx,
@@ -388,8 +414,8 @@ impl KnowledgeBaseManager {
         let manager = Self { inner };
 
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let mgr_bg = manager.clone();
-            let handle = rt.spawn(run_watcher_batch_consumer(mgr_bg, batch_rx, shutdown_rx));
+            let weak_inner = Arc::downgrade(&manager.inner);
+            let handle = rt.spawn(run_watcher_batch_consumer(weak_inner, batch_rx, shutdown_rx));
             *manager
                 .inner
                 .watcher_task
@@ -522,13 +548,36 @@ impl KnowledgeBaseManager {
                 .engines
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = guard.get(&record.id) {
+            if let Some(existing) = guard.get(&record.id)
+                && existing.root_path.is_dir()
+            {
                 return Ok(Arc::clone(existing));
+            }
+        }
+        // Evict stale cached engine if the underlying root directory disappeared on disk.
+        {
+            let mut guard = self
+                .inner
+                .engines
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&record.id)
+                && !existing.root_path.is_dir()
+            {
+                guard.remove(&record.id);
+                if let Some(ref watcher) = self.inner.watcher {
+                    watcher.unwatch_kb(&record.id);
+                }
             }
         }
 
         let kb_id = KbId(record.id.clone());
         let root_path = PathBuf::from(&record.root_path);
+        if !root_path.is_dir() {
+            return Err(KbManagerError::NotFound(
+                "knowledge base directory is currently unavailable on host".to_owned(),
+            ));
+        }
         let data_dir = self.kb_data_dir(&kb_id);
         let fallback_name = record.name.clone();
 
@@ -1449,16 +1498,29 @@ impl KnowledgeBaseManager {
             params.note_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         ) {
             (Some(rel), _) => {
-                // Host-side confinement & reserved metadata check before entering engine.
+                // Host-side confinement, reserved metadata, and `.md` extension check before entering engine.
                 let (clean, _) = resolve_confined_path(&managed.root_path, rel)?;
                 if is_reserved_internal_rel_path(&clean) {
                     return Err(KbManagerError::Forbidden(format!(
                         "cannot read reserved metadata file `{clean}`"
                     )));
                 }
+                require_markdown_note_rel_path(&clean)?;
                 clean
             }
-            (None, Some(key)) => key.to_owned(),
+            (None, Some(key)) => {
+                if !key.starts_with("nt_") {
+                    let rel_candidate = key.strip_prefix("path:").unwrap_or(key);
+                    let (clean, _) = resolve_confined_path(&managed.root_path, rel_candidate)?;
+                    if is_reserved_internal_rel_path(&clean) {
+                        return Err(KbManagerError::Forbidden(format!(
+                            "cannot read reserved metadata file `{clean}`"
+                        )));
+                    }
+                    require_markdown_note_rel_path(&clean)?;
+                }
+                key.to_owned()
+            }
             (None, None) => {
                 return Err(KbManagerError::InvalidParams(
                     "either relPath or noteKey is required".to_owned(),
@@ -1507,17 +1569,15 @@ impl KnowledgeBaseManager {
                 "cannot create note inside reserved metadata directory `{clean_rel}`"
             )));
         }
+        require_markdown_note_rel_path(&clean_rel)?;
 
+        // Filename stem IS the canonical title (Spec §3.2); never inject redundant YAML `title:`.
+        let _ignored_title = params.title;
         let mut props_map: Map<String, Value> = params
             .properties
             .unwrap_or_default()
             .into_iter()
             .collect();
-        if let Some(title) = params.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            props_map
-                .entry("title".to_owned())
-                .or_insert_with(|| Value::String(title.to_owned()));
-        }
         if !params.tags.is_empty() {
             props_map.insert(
                 "tags".to_owned(),
@@ -1586,6 +1646,7 @@ impl KnowledgeBaseManager {
                 "cannot update reserved metadata file `{clean_rel}`"
             )));
         }
+        require_markdown_note_rel_path(&clean_rel)?;
 
         let mut props_patch: Option<Map<String, Value>> = params
             .properties
@@ -1706,11 +1767,14 @@ impl KnowledgeBaseManager {
                 "cannot rename files inside reserved metadata directories".to_owned(),
             ));
         }
+        require_markdown_note_rel_path(&from_rel)?;
+        require_markdown_note_rel_path(&to_rel)?;
 
         let kb_id = params.kb_id.clone();
         let kb_id_bg = kb_id.clone();
         let actor_owned = actor.to_owned();
         let base_rev = params.base_revision;
+        let update_links = params.update_links;
         let engine_arc = Arc::clone(&managed.engine);
 
         let (wire_note, rename_res, refactored_shas) = tokio::task::spawn_blocking(move || {
@@ -1742,7 +1806,7 @@ impl KnowledgeBaseManager {
             }
 
             let rename_res = guard
-                .rename_note(&from_rel, &to_rel, &actor_owned)
+                .rename_note(&from_rel, &to_rel, update_links, &actor_owned)
                 .map_err(|err| map_engine_error(&kb_id_bg, Some(&mut guard), err))?;
             let moved_detail = guard
                 .read_note(&rename_res.new_rel_path)
@@ -1815,6 +1879,7 @@ impl KnowledgeBaseManager {
                 "cannot delete reserved metadata file `{clean_rel}`"
             )));
         }
+        require_markdown_note_rel_path(&clean_rel)?;
 
         let base_rev = params
             .base_revision
@@ -2892,46 +2957,54 @@ impl KnowledgeBaseManager {
     ) -> Result<KbAssetUploadChunkResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
         let engine_arc = Arc::clone(&managed.engine);
+        let assets_store = Arc::clone(&self.inner.assets);
         let kb_id = params.kb_id.clone();
+        let kb_id_str = kb_id.0.clone();
+        let kb_root = managed.root_path.clone();
+        let kb_data_dir = managed.data_dir.clone();
 
-        let assets_dir = tokio::task::spawn_blocking(move || {
-            let guard = engine_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard
-                .manifest()
-                .map(|m| m.assets.dir)
-                .unwrap_or_else(|_| "assets".to_owned())
+        // Execute manifest read, sync upload mutex, base64 decode, SHA-256 verification, atomic
+        // disk commit, and incremental asset reindexing off the Tokio worker threads.
+        let result = tokio::task::spawn_blocking(move || -> Result<KbAssetUploadChunkResult, KbManagerError> {
+            let assets_dir = {
+                let guard = engine_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .manifest()
+                    .map(|m| m.assets.dir)
+                    .unwrap_or_else(|_| "assets".to_owned())
+            };
+
+            let res = assets_store.upload_chunk(AssetUploadChunkInput {
+                kb_id: kb_id_str,
+                kb_root,
+                kb_data_dir,
+                assets_dir,
+                upload_id: params.upload_id,
+                file_name: params.file_name,
+                mime_type: params.mime_type,
+                total_bytes: params.total_bytes,
+                offset: params.offset,
+                data_base64: params.data_base64,
+                sha256: params.sha256,
+                is_final: params.is_final,
+            })?;
+
+            if let Some(ref asset) = res.asset {
+                let mut guard = engine_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _reindexed = guard.reindex_file(&asset.rel_path);
+            }
+
+            Ok(res)
         })
         .await
-        .unwrap_or_else(|_| "assets".to_owned());
-
-        let result = self.inner.assets.upload_chunk(AssetUploadChunkInput {
-            kb_id: kb_id.0.clone(),
-            kb_root: managed.root_path.clone(),
-            kb_data_dir: managed.data_dir.clone(),
-            assets_dir,
-            upload_id: params.upload_id,
-            file_name: params.file_name,
-            mime_type: params.mime_type,
-            total_bytes: params.total_bytes,
-            offset: params.offset,
-            data_base64: params.data_base64,
-            sha256: params.sha256,
-            is_final: params.is_final,
-        })?;
+        .map_err(|err| KbManagerError::Internal(format!("asset upload join error: {err}")))??;
 
         if let Some(ref asset) = result.asset {
             self.suppress_write_sha(&kb_id, &asset.rel_path, &asset.sha256);
-            let engine_arc2 = Arc::clone(&managed.engine);
-            let rel_for_idx = asset.rel_path.clone();
-            let _joined = tokio::task::spawn_blocking(move || {
-                let mut guard = engine_arc2
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _reindexed = guard.reindex_file(&rel_for_idx);
-            })
-            .await;
         }
 
         Ok(result)
@@ -3038,7 +3111,7 @@ impl KnowledgeBaseManager {
                 KbNoteCreateParams {
                     kb_id: params.kb_id,
                     rel_path: params.rel_path,
-                    title: Some(params.title),
+                    title: None,
                     note_type: params.note_type,
                     body: params.body,
                     properties: params.properties,
@@ -3500,7 +3573,7 @@ impl KnowledgeBaseManager {
 }
 
 async fn run_watcher_batch_consumer(
-    manager: KnowledgeBaseManager,
+    weak_inner: Weak<ManagerInner>,
     mut batch_rx: mpsc::UnboundedReceiver<KbFsBatch>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -3519,10 +3592,62 @@ async fn run_watcher_batch_consumer(
                 let Some(batch) = maybe_batch else {
                     break;
                 };
-                manager.handle_fs_batch(batch).await;
+                let Some(inner) = weak_inner.upgrade() else {
+                    break;
+                };
+                KnowledgeBaseManager { inner }.handle_fs_batch(batch).await;
             }
         }
     }
+}
+
+/// Validates that a confined relative note path ends with `.md` (case-insensitively).
+fn require_markdown_note_rel_path(clean_rel: &str) -> Result<(), KbManagerError> {
+    if !clean_rel.to_ascii_lowercase().ends_with(".md") || clean_rel.len() <= 3 {
+        return Err(KbManagerError::InvalidParams(format!(
+            "note relPath `{clean_rel}` must end with `.md`"
+        )));
+    }
+    Ok(())
+}
+
+/// Ensures Mobile JSON-RPC error messages NEVER leak host absolute filesystem paths (POSIX `/...`
+/// or Windows `C:\...` / `C:/...`). Safe relative-path messages are preserved intact.
+fn redact_mobile_error_message(msg: &str, fallback: &str) -> String {
+    if contains_host_absolute_path(msg) {
+        fallback.to_owned()
+    } else {
+        msg.to_owned()
+    }
+}
+
+fn contains_host_absolute_path(msg: &str) -> bool {
+    if msg.starts_with('/') {
+        return true;
+    }
+    // Check common path-introducer boundaries (` /`, `:/`, `` `/ ``, `'/`, `"/`, `(/`).
+    for pat in [" /", ":/", "`/", "'/", "\"/", "(/"] {
+        if let Some(idx) = msg.find(pat) {
+            let after = &msg[idx + pat.len()..];
+            // Ignore URL schemes (`http://`, `https://`) where `/` is immediately followed by `/`.
+            if !after.starts_with('/') {
+                return true;
+            }
+        }
+    }
+    // Check Windows drive prefix (`C:\` or `C:/`) at token start (excluding URL schemes like `https://`).
+    let bytes = msg.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        let at_token_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_token_start
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || (bytes[i + 2] == b'/' && bytes.get(i + 3) != Some(&b'/')))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Serializes a `.pigcode-kb/*.json` meta file to the exact UTF-8 byte sequence written by
@@ -3705,4 +3830,74 @@ fn run_single_kb_search(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::StorageHandle;
+    use tempfile::TempDir;
+
+    #[test]
+    fn mobile_error_redaction_strips_host_paths_but_preserves_safe_messages() {
+        assert_eq!(
+            redact_mobile_error_message("note not found: docs/adr.md", "fallback"),
+            "note not found: docs/adr.md"
+        );
+        assert_eq!(
+            redact_mobile_error_message("see https://example.com/a/b", "fallback"),
+            "see https://example.com/a/b"
+        );
+        assert_eq!(
+            redact_mobile_error_message(
+                "knowledge base root does not exist: /Users/alice/secret-vault",
+                "fallback"
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            redact_mobile_error_message(
+                "cannot inspect `/private/var/folders/xx/kb`",
+                "fallback"
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            redact_mobile_error_message("failed opening C:\\Users\\alice\\kb", "fallback"),
+            "fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_drop_breaks_watcher_cycle_and_stops_consumer_task() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = StorageHandle::open(dir.path().join("pigcode.db")).expect("open storage");
+
+        let mgr = KnowledgeBaseManager::start(
+            dir.path().to_path_buf(),
+            storage.clone(),
+            HostId("host-drop-test".to_owned()),
+        );
+        // `run_watcher_batch_consumer` holds ONLY a `Weak<ManagerInner>`, so strong count MUST be 1!
+        assert_eq!(Arc::strong_count(&mgr.inner), 1);
+
+        let task_handle = mgr
+            .inner
+            .watcher_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("watcher consumer task spawned");
+
+        // Dropping the last `KnowledgeBaseManager` MUST trigger `ManagerInner::drop`, send
+        // `shutdown_tx(true)`, drop `KbFsWatcher`, and cleanly finish `run_watcher_batch_consumer`.
+        drop(mgr);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), task_handle)
+            .await
+            .expect("watcher consumer task must terminate promptly on manager drop")
+            .expect("watcher consumer task join ok");
+
+        storage.shutdown().await.expect("shutdown storage");
+    }
 }

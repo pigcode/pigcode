@@ -847,21 +847,21 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                   ),
                   _LayoutIconButton(
                     key: const ValueKey<String>('kb-view-layout-table'),
-                    tooltip: '表格视图',
+                    tooltip: '表格',
                     icon: Icons.table_rows_outlined,
                     selected: _view.layout == KbViewLayout.table,
                     onTap: () => _switchLayout(KbViewLayout.table, kbState),
                   ),
                   _LayoutIconButton(
                     key: const ValueKey<String>('kb-view-layout-card'),
-                    tooltip: '卡片视图',
+                    tooltip: '卡片',
                     icon: Icons.grid_view_outlined,
                     selected: _view.layout == KbViewLayout.card,
                     onTap: () => _switchLayout(KbViewLayout.card, kbState),
                   ),
                   _LayoutIconButton(
                     key: const ValueKey<String>('kb-view-layout-board'),
-                    tooltip: '看板视图',
+                    tooltip: '看板',
                     icon: Icons.view_kanban_outlined,
                     selected: _view.layout == KbViewLayout.board,
                     onTap: () => _switchLayout(KbViewLayout.board, kbState),
@@ -1822,7 +1822,7 @@ class _KbNoteTypesSheet extends ConsumerWidget {
               child: Row(
                 children: <Widget>[
                   Text(
-                    '笔记类型 Schema',
+                    '笔记类型',
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w600,

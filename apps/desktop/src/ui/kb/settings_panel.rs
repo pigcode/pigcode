@@ -415,7 +415,7 @@ fn build_agent_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
             if let Some(m) = mount {
                 let eff_policy = m.agent_policy_override.unwrap_or(kb.default_agent_policy);
                 controls = controls.child(build_inline_choice_pill(
-                    "kb-mount-policy",
+                    format!("kb-mount-policy-{}", proj.id),
                     &[
                         ("只读", KbAgentPolicy::ReadOnly),
                         ("审批", KbAgentPolicy::ApprovalWrite),

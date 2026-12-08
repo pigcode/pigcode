@@ -576,7 +576,7 @@ class _AppShellState extends ConsumerState<AppShell> {
         botsBadgeCount: botsBadgeCount,
         showHostAlertDot: hasRevokedHost,
         showKbTab: _kbTabEnabled,
-        onOpenKbPocDev: kDebugMode
+        onOpenKbPocDev: kDebugMode && widget.showKbPocDevEntry
             ? () => unawaited(
                 Navigator.of(context).push<void>(AppShell.buildKbPocRoute()),
               )
@@ -677,7 +677,6 @@ class _HairlineBottomBar extends StatelessWidget {
                   selected: selectedIndex == AppShell.hostsTab,
                   showAlertDot: showHostAlertDot,
                   onTap: () => onSelect(AppShell.hostsTab),
-                  onLongPress: onOpenKbPocDev,
                 ),
               ),
               if (showKbPocDevButton && onOpenKbPocDev != null)
@@ -707,7 +706,6 @@ class _BottomBarDestination extends StatelessWidget {
     required this.selectedIcon,
     required this.selected,
     required this.onTap,
-    this.onLongPress,
     this.badgeCount = 0,
     this.badgeColor,
     this.badgeFg,
@@ -719,7 +717,6 @@ class _BottomBarDestination extends StatelessWidget {
   final IconData selectedIcon;
   final bool selected;
   final VoidCallback onTap;
-  final VoidCallback? onLongPress;
   final int badgeCount;
   final Color? badgeColor;
   final Color? badgeFg;
@@ -735,7 +732,6 @@ class _BottomBarDestination extends StatelessWidget {
       button: true,
       child: InkWell(
         onTap: onTap,
-        onLongPress: onLongPress,
         splashColor: Colors.transparent,
         highlightColor: c.hover,
         child: Column(

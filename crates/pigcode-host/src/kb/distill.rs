@@ -70,7 +70,7 @@ pub async fn build_distill_preview(
         .unwrap_or("inbox");
     let suggested_rel_path = format!("{folder}/{date_prefix}-{slug}.md");
 
-    let body = format_distill_body(&title, params.instructions.as_deref(), &filtered);
+    let body = format_distill_body(params.instructions.as_deref(), &filtered);
 
     let effective_run_id: Option<RunId> = params.run_id.clone().or(thread.last_run_id);
     let source = KbNoteSource {
@@ -94,17 +94,13 @@ pub async fn build_distill_preview(
 }
 
 fn format_distill_body(
-    title: &str,
     instructions: Option<&str>,
     items: &[&ThreadItem],
 ) -> String {
     let mut out = String::new();
-    out.push_str("# ");
-    out.push_str(title);
-    out.push('\n');
 
     if let Some(instr) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str("\n> [!note] Focus\n> ");
+        out.push_str("> [!note] Focus\n> ");
         out.push_str(&instr.replace('\n', "\n> "));
         out.push('\n');
     }
@@ -131,7 +127,10 @@ fn format_distill_body(
     }
 
     if !prompts.is_empty() {
-        out.push_str("\n## Context\n\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("## Context\n\n");
         for prompt in prompts {
             out.push_str("- ");
             out.push_str(&prompt.replace('\n', "\n  "));
@@ -140,7 +139,10 @@ fn format_distill_body(
     }
 
     if !takeaways.is_empty() {
-        out.push_str("\n## Key Findings\n\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("## Key Findings\n\n");
         for takeaway in takeaways {
             out.push_str(&takeaway);
             out.push_str("\n\n");
@@ -148,6 +150,9 @@ fn format_distill_body(
     }
 
     if !touched_files.is_empty() {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
         out.push_str("## Referenced Changes\n\n");
         for file in touched_files {
             out.push_str("- `");
