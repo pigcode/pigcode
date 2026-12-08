@@ -40,9 +40,11 @@ pub use batch_runtime::{
 };
 pub use geometry::{CaptureTransform, DisplayInfo, RectI32, RectU32, VirtualDesktopBounds};
 pub use ghost_cursor::{
-    BADGE_MAX_CHARS, BADGE_MAX_WIDTH_PT, BADGE_OFFSET_Y_PT, ClickRipple, CursorColorSet,
-    DEFAULT_CURSOR_FILL, GhostCursorSession, OcclusionProbe, SESSION_PALETTE,
-    derive_session_colors, rasterize_cursor_rgba, sanitize_badge_title,
+    ACTIVITY_LEASE_SECS, BADGE_MAX_CHARS, BADGE_MAX_WIDTH_PT, BADGE_OFFSET_Y_PT, BASE_HEADING_RAD,
+    CLICK_RIPPLE_DURATION_SECS, CURSOR_DISPLAY_FOOTPRINT_PT, ClickRipple, CursorColorSet,
+    DEFAULT_CURSOR_FILL, GhostCursorSession, IDLE_FADE_SECS, MAX_GLIDE_SECS, OcclusionProbe,
+    SEED_OFFSET_PT, SESSION_PALETTE, UNCERTAIN_OCCLUSION_GRACE_TICKS, darken_hsl,
+    derive_session_colors, rasterize_cursor_rgba, sanitize_badge_title, session_palette_index,
 };
 pub use imaging::{
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE, DEFAULT_MAX_TOOL_RESPONSE_BYTES,
@@ -62,4 +64,4 @@ pub use types::{
     PermissionStatus, ReturnStateMode, ScrollDirection, TargetContext, TextSelectionType,
     WindowInfo, compute_ax_diff, resolve_text_selection_range,
 };
-pub use visual_events::{CuaVisualEvent, CuaVisualEventBus};
+pub use visual_events::{CuaVisualEvent, CuaVisualEventBus, MAX_PENDING_VISUAL_EVENTS};

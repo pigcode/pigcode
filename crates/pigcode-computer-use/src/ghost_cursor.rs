@@ -110,13 +110,13 @@ pub fn derive_session_colors(session_key: &str, multi_session_palette: bool) -> 
 /// Maps a non-empty session key to an index in [`SESSION_PALETTE`].
 ///
 /// Precedence:
-/// 1. Trailing numeric segment after `-`, `_`, or `.`: `(n.saturating_sub(1)) % 11`.
+/// 1. Bare numeric key or trailing numeric segment after `-`, `_`, or `.`: `(n.saturating_sub(1)) % 11`.
 /// 2. Single ASCII letter: `(lower - b'a') % 11`.
 /// 3. 32-bit FNV-1a hash `% 11`.
 #[must_use]
 pub fn session_palette_index(key: &str) -> usize {
     let key = key.trim();
-    if let Some((_, suffix)) = key.rsplit_once(['-', '_', '.'])
+    if let Some(suffix) = key.rsplit(['-', '_', '.']).next()
         && !suffix.is_empty()
         && suffix.bytes().all(|b| b.is_ascii_digit())
         && let Ok(n) = suffix.parse::<u128>()
@@ -365,12 +365,15 @@ impl GhostCursorSession {
         (self.idle_alpha * self.occlusion_alpha).clamp(0.0, 1.0)
     }
 
-    /// Returns `true` while active kinematics, click ripples, or idle fade-out require ticking.
+    /// Returns `true` while visible and active kinematics, click ripples, or idle fade-out require ticking.
     #[must_use]
     pub fn is_animating(&self) -> bool {
+        if !self.visible {
+            return false;
+        }
         !matches!(self.phase, MotionPhase::Idle)
             || self.ripple.is_some()
-            || (self.visible && self.lease_remaining <= 0.0 && self.idle_alpha > MIN_VISIBLE_ALPHA)
+            || (self.lease_remaining <= 0.0 && self.idle_alpha > MIN_VISIBLE_ALPHA)
     }
 
     /// Moves the ghost cursor toward `(tx, ty)`, refreshing visibility and activity lease.
@@ -393,6 +396,7 @@ impl GhostCursorSession {
         if self.reduce_motion {
             self.x = tx;
             self.y = ty;
+            self.heading_rad = BASE_HEADING_RAD;
             self.placed = true;
             self.phase = MotionPhase::Idle;
             return;
@@ -415,6 +419,7 @@ impl GhostCursorSession {
         if chord < MIN_GLIDE_DISTANCE_PT {
             self.x = tx;
             self.y = ty;
+            self.heading_rad = BASE_HEADING_RAD;
             self.phase = MotionPhase::Idle;
             return;
         }
@@ -451,6 +456,7 @@ impl GhostCursorSession {
         self.visible = false;
         self.idle_alpha = 0.0;
         self.occlusion_alpha = 1.0;
+        self.heading_rad = BASE_HEADING_RAD;
         self.ripple = None;
         self.pending_ripple = None;
         self.target_pid = None;
@@ -491,6 +497,9 @@ impl GhostCursorSession {
 
     /// Advances kinematics, click ripple progress, and lease/idle fade-out by `dt_secs`.
     pub fn tick(&mut self, dt_secs: f32) {
+        if !self.visible {
+            return;
+        }
         let dt = if dt_secs.is_finite() {
             dt_secs.clamp(0.0, MAX_TICK_DT_SECS)
         } else {
@@ -509,25 +518,25 @@ impl GhostCursorSession {
             }
         }
 
-        if self.visible {
-            if self.lease_remaining > 0.0 {
-                if dt <= self.lease_remaining {
-                    self.lease_remaining -= dt;
-                } else {
-                    let overflow = dt - self.lease_remaining;
-                    self.lease_remaining = 0.0;
-                    self.idle_alpha = (self.idle_alpha - overflow / IDLE_FADE_SECS).max(0.0);
-                }
+        if self.lease_remaining > 0.0 {
+            if dt <= self.lease_remaining {
+                self.lease_remaining -= dt;
             } else {
-                self.idle_alpha = (self.idle_alpha - dt / IDLE_FADE_SECS).max(0.0);
+                let overflow = dt - self.lease_remaining;
+                self.lease_remaining = 0.0;
+                self.idle_alpha = (self.idle_alpha - overflow / IDLE_FADE_SECS).max(0.0);
             }
+        } else {
+            self.idle_alpha = (self.idle_alpha - dt / IDLE_FADE_SECS).max(0.0);
+        }
 
-            if self.lease_remaining <= 0.0 && self.idle_alpha <= MIN_VISIBLE_ALPHA {
-                self.idle_alpha = 0.0;
-                self.visible = false;
-                self.ripple = None;
-                self.pending_ripple = None;
-            }
+        if self.lease_remaining <= 0.0 && self.idle_alpha <= MIN_VISIBLE_ALPHA {
+            self.idle_alpha = 0.0;
+            self.visible = false;
+            self.heading_rad = BASE_HEADING_RAD;
+            self.phase = MotionPhase::Idle;
+            self.ripple = None;
+            self.pending_ripple = None;
         }
     }
 
@@ -577,7 +586,7 @@ impl GhostCursorSession {
 
                 self.x = target.0;
                 self.y = target.1;
-                self.heading_rad = uy.atan2(ux);
+                self.heading_rad = BASE_HEADING_RAD;
 
                 let spring = SpringState {
                     target_x: target.0,
@@ -619,6 +628,7 @@ impl GhostCursorSession {
             if err < SPRING_SETTLE_ERR_PT && vel < SPRING_SETTLE_VEL_PT_PER_SEC {
                 self.x = spring.target_x;
                 self.y = spring.target_y;
+                self.heading_rad = BASE_HEADING_RAD;
                 self.phase = MotionPhase::Idle;
             }
         }
@@ -866,6 +876,7 @@ pub fn rasterize_cursor_rgba(
     }
 
     let fill_rgb = rgb_to_f32(colors.fill);
+    let accent_dark_rgb = rgb_to_f32(colors.accent_dark);
     let stroke_rgb = rgb_to_f32(colors.stroke);
 
     // Precompute the 8 concentric glow layer radii and opacity weights.
@@ -888,7 +899,8 @@ pub fn rasterize_cursor_rgba(
             let mut acc_b = 0.0_f32;
             let mut acc_a = 0.0_f32;
 
-            // 1. Concentric click ripple centered strictly on (tip_x, tip_y).
+            // 1. Concentric click ripple centered strictly on (tip_x, tip_y) using accent_dark
+            // so pastel session fills remain clearly legible on light backgrounds.
             if let Some((outer_r, outer_hw, inner_r, inner_hw, fade)) = ripple {
                 let dist_tip = (cx - tip_x).hypot(cy - tip_y);
                 let outer_cov =
@@ -896,16 +908,26 @@ pub fn rasterize_cursor_rgba(
                 let outer_a = 0.78 * fade * outer_cov;
                 if outer_a > 1e-5 {
                     blend_over(
-                        &mut acc_r, &mut acc_g, &mut acc_b, &mut acc_a, fill_rgb, outer_a,
+                        &mut acc_r,
+                        &mut acc_g,
+                        &mut acc_b,
+                        &mut acc_a,
+                        accent_dark_rgb,
+                        outer_a,
                     );
                 }
 
                 let inner_cov =
                     smoothstep(inner_hw + 0.75, inner_hw - 0.75, (dist_tip - inner_r).abs());
-                let inner_a = 0.45 * fade * inner_cov;
+                let inner_a = 0.42 * fade * inner_cov;
                 if inner_a > 1e-5 {
                     blend_over(
-                        &mut acc_r, &mut acc_g, &mut acc_b, &mut acc_a, stroke_rgb, inner_a,
+                        &mut acc_r,
+                        &mut acc_g,
+                        &mut acc_b,
+                        &mut acc_a,
+                        accent_dark_rgb,
+                        inner_a,
                     );
                 }
             }
@@ -1054,7 +1076,11 @@ mod tests {
             [0xFF, 0xFF, 0xFF]
         );
 
-        // Trailing numeric segment after '-', '_', '.'
+        // Bare numeric keys and trailing numeric segment after '-', '_', '.'
+        assert_eq!(session_palette_index("1"), 0);
+        assert_eq!(session_palette_index("2"), 1);
+        assert_eq!(session_palette_index("11"), 10);
+        assert_eq!(session_palette_index("0"), 0);
         assert_eq!(session_palette_index("session-1"), 0);
         assert_eq!(session_palette_index("worker_2"), 1);
         assert_eq!(session_palette_index("agent.11"), 10);
@@ -1142,6 +1168,80 @@ mod tests {
         );
         assert!((session.x - 2560.0).abs() < 1e-2);
         assert!((session.y - 1440.0).abs() < 1e-2);
+        assert_eq!(session.heading_rad, BASE_HEADING_RAD);
+    }
+
+    #[test]
+    fn heading_resets_to_base_on_settle_reduce_motion_short_move_and_hide() {
+        // 1. Glide tilts heading along path tangent in flight, then resets to BASE_HEADING_RAD on settle.
+        let mut session = GhostCursorSession::new("session-1".into(), true, false);
+        session.move_to(100.0, 100.0, None);
+        session.tick(0.016);
+        assert_ne!(
+            session.heading_rad, BASE_HEADING_RAD,
+            "heading should follow Bezier tangent while gliding"
+        );
+        for _ in 0..120 {
+            if !session.is_animating() {
+                break;
+            }
+            session.tick(1.0 / 60.0);
+        }
+        assert!(!session.is_animating());
+        assert_eq!(session.heading_rad, BASE_HEADING_RAD);
+
+        // 2. Sub-threshold short move resets a non-default heading to BASE_HEADING_RAD.
+        session.heading_rad = 0.25;
+        session.move_to(100.1, 100.1, None);
+        assert_eq!(session.heading_rad, BASE_HEADING_RAD);
+        assert!(!session.is_animating());
+
+        // 3. hide_immediately resets mid-glide heading back to BASE_HEADING_RAD.
+        session.move_to(800.0, 100.0, None);
+        session.tick(0.016);
+        assert_ne!(session.heading_rad, BASE_HEADING_RAD);
+        session.hide_immediately();
+        assert_eq!(session.heading_rad, BASE_HEADING_RAD);
+        assert!(!session.is_animating());
+
+        // 4. reduce_motion instant move always rests at BASE_HEADING_RAD.
+        let mut reduced = GhostCursorSession::new("session-2".into(), true, true);
+        reduced.heading_rad = 0.75;
+        reduced.move_to(500.0, 300.0, None);
+        assert_eq!(reduced.heading_rad, BASE_HEADING_RAD);
+        assert!(!reduced.is_animating());
+    }
+
+    #[test]
+    fn hidden_cursor_does_not_animate_and_lease_expiry_clears_motion_phase() {
+        let mut session = GhostCursorSession::new("session-7".into(), true, false);
+        session.move_to(600.0, 400.0, Some("Glide"));
+        session.tick(0.016);
+        assert!(session.is_animating());
+
+        // Guard: once hidden (visible = false), is_animating() is false and tick() is a no-op.
+        let frozen_pos = (session.x, session.y);
+        let frozen_lease = session.lease_remaining;
+        session.visible = false;
+        assert!(!session.is_animating());
+        session.tick(0.05);
+        assert_eq!((session.x, session.y), frozen_pos);
+        assert_eq!(session.lease_remaining, frozen_lease);
+
+        // Lease expiry mid-glide must hide the cursor and clear active motion phase & heading.
+        session.visible = true;
+        session.lease_remaining = 0.0;
+        session.idle_alpha = 0.01;
+        session.tick(0.05);
+        assert!(!session.visible);
+        assert_eq!(session.idle_alpha, 0.0);
+        assert_eq!(session.heading_rad, BASE_HEADING_RAD);
+        assert!(!session.is_animating());
+        // Making visible again without a new move should remain Idle (phase was cleared).
+        session.visible = true;
+        session.lease_remaining = ACTIVITY_LEASE_SECS;
+        session.idle_alpha = 1.0;
+        assert!(!session.is_animating());
     }
 
     #[test]
@@ -1357,14 +1457,17 @@ mod tests {
         assert_eq!([left_body[0], left_body[1], left_body[2]], colors.fill);
         assert_eq!(pixel(&rotated_right, 78, 64), [0, 0, 0, 0]);
 
-        // With click ripple at progress = 0.5, the ring expands to r = 25pt symmetrically around tip.
+        // With click ripple at progress = 0.5, the ring expands to r = 25pt symmetrically around tip
+        // and uses colors.accent_dark (not pastel colors.fill) for visibility on light backgrounds.
+        let pastel_colors = derive_session_colors("session-1", true); // #FFE485 Pineapple Soda
+        assert_ne!(pastel_colors.accent_dark, pastel_colors.fill);
         let with_ripple = rasterize_cursor_rgba(
             width,
             height,
             tip_x,
             tip_y,
             BASE_HEADING_RAD,
-            colors,
+            pastel_colors,
             1.0,
             Some(0.5),
         );
@@ -1378,7 +1481,18 @@ mod tests {
             ring_top[3] > 20,
             "expected visible ripple pixel at top ring edge, got {ring_top:?}"
         );
-        assert_eq!([ring_left[0], ring_left[1], ring_left[2]], colors.fill);
+        assert_eq!(
+            [ring_left[0], ring_left[1], ring_left[2]],
+            pastel_colors.accent_dark
+        );
+        assert_ne!(
+            [ring_left[0], ring_left[1], ring_left[2]],
+            pastel_colors.fill
+        );
+        assert_eq!(
+            [ring_top[0], ring_top[1], ring_top[2]],
+            pastel_colors.accent_dark
+        );
 
         // Zero alpha produces an empty transparent frame.
         let hidden = rasterize_cursor_rgba(
