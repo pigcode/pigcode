@@ -256,6 +256,7 @@ impl LocalChromeTabs {
             stop: stop_signal.clone(),
         })));
         let origin = approved_url.origin();
+        let ks_check = kill_switch.clone();
         let tab = Arc::new(LocalChromeTab {
             target_id: target_id.clone(),
             source,
@@ -267,6 +268,7 @@ impl LocalChromeTabs {
                 Arc::clone(&policy),
                 Arc::clone(approval) as Arc<dyn BrowserApprovalGate>,
             )
+            .with_kill_switch_check(Arc::new(move || ks_check.is_tripped()))
             .for_local_chrome(approved_url, live.title),
             cdp,
             stop: stop.clone(),
@@ -446,7 +448,7 @@ impl LocalChromeTab {
         }
     }
 
-    pub(super) fn diagnostics(&self) -> Result<DiagnosticsDelta, String> {
+    pub(super) async fn diagnostics(&self) -> Result<DiagnosticsDelta, String> {
         let paused = self
             .awaiting_human
             .try_lock()
@@ -454,10 +456,11 @@ impl LocalChromeTab {
         if *paused || self.stop.is_cancelled() {
             return Err("所选 Chrome 标签页当前不可观察".to_owned());
         }
+        self.runner.enforce_live_document_not_denied().await?;
         Ok(self.cdp.drain_diagnostics_delta())
     }
 
-    pub(super) fn console_messages(
+    pub(super) async fn console_messages(
         &self,
         only_errors: bool,
         pattern: Option<&str>,
@@ -471,12 +474,13 @@ impl LocalChromeTab {
         if *paused || self.stop.is_cancelled() {
             return Err("所选 Chrome 标签页当前不可观察".to_owned());
         }
+        self.runner.enforce_live_document_not_denied().await?;
         Ok(self
             .runner
             .query_console_messages(only_errors, pattern, limit, clear))
     }
 
-    pub(super) fn network_requests(
+    pub(super) async fn network_requests(
         &self,
         only_errors: bool,
         url_pattern: Option<&str>,
@@ -490,6 +494,7 @@ impl LocalChromeTab {
         if *paused || self.stop.is_cancelled() {
             return Err("所选 Chrome 标签页当前不可观察".to_owned());
         }
+        self.runner.enforce_live_document_not_denied().await?;
         Ok(self
             .runner
             .query_network_requests(only_errors, url_pattern, limit, clear))
@@ -497,8 +502,10 @@ impl LocalChromeTab {
 
     pub(super) async fn find_elements(
         &self,
+        tab_id: &str,
         query: &str,
         max_results: usize,
+        approval: &dyn BrowserApprovalGate,
     ) -> Result<Vec<PrunedAxNode>, String> {
         let paused = self
             .awaiting_human
@@ -508,60 +515,24 @@ impl LocalChromeTab {
             return Err("所选 Chrome 标签页当前不可观察".to_owned());
         }
         self.runner
+            .enforce_live_document_policy(
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                "browser_find",
+                approval,
+            )
+            .await?;
+        self.runner
             .find_elements(query, max_results, &self.owner.thread.0, &self.owner.run.0)
             .await
     }
 
-    pub(super) async fn extract_page_text(&self, max_chars: usize) -> Result<Value, String> {
-        let paused = self
-            .awaiting_human
-            .try_lock()
-            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
-        if *paused || self.stop.is_cancelled() {
-            return Err("所选 Chrome 标签页当前不可观察".to_owned());
-        }
-        self.runner.extract_page_text(max_chars).await
-    }
-
-    pub(super) async fn query_elements(&self, query: BrowserElementQuery) -> Result<Value, String> {
-        let paused = self
-            .awaiting_human
-            .try_lock()
-            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
-        if *paused || self.stop.is_cancelled() {
-            return Err("所选 Chrome 标签页当前不可观察".to_owned());
-        }
-        self.runner.query_elements(query).await
-    }
-
-    pub(super) async fn element_info_at(&self, x: f64, y: f64) -> Result<Value, String> {
-        let paused = self
-            .awaiting_human
-            .try_lock()
-            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
-        if *paused || self.stop.is_cancelled() {
-            return Err("所选 Chrome 标签页当前不可观察".to_owned());
-        }
-        self.runner.element_info_at(x, y).await
-    }
-
-    pub(super) fn list_downloads(&self) -> Result<Vec<DownloadEntry>, String> {
-        let paused = self
-            .awaiting_human
-            .try_lock()
-            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
-        if *paused || self.stop.is_cancelled() {
-            return Err("所选 Chrome 标签页当前不可观察".to_owned());
-        }
-        Ok(self.runner.list_downloads())
-    }
-
-    pub(super) async fn download_media(
+    pub(super) async fn extract_page_text(
         &self,
-        ref_id: Option<&str>,
-        url: Option<&str>,
-        save_to: &str,
-        workspace_root: &std::path::Path,
+        tab_id: &str,
+        max_chars: usize,
+        approval: &dyn BrowserApprovalGate,
     ) -> Result<Value, String> {
         let paused = self
             .awaiting_human
@@ -570,6 +541,106 @@ impl LocalChromeTab {
         if *paused || self.stop.is_cancelled() {
             return Err("所选 Chrome 标签页当前不可观察".to_owned());
         }
+        self.runner
+            .enforce_live_document_policy(
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                "browser_get_text",
+                approval,
+            )
+            .await?;
+        self.runner.extract_page_text(max_chars).await
+    }
+
+    pub(super) async fn query_elements(
+        &self,
+        tab_id: &str,
+        query: BrowserElementQuery,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<Value, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner
+            .enforce_live_document_policy(
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                "browser_query",
+                approval,
+            )
+            .await?;
+        self.runner.query_elements(query).await
+    }
+
+    pub(super) async fn element_info_at(
+        &self,
+        tab_id: &str,
+        x: f64,
+        y: f64,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<Value, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner
+            .enforce_live_document_policy(
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                "browser_element_info",
+                approval,
+            )
+            .await?;
+        self.runner.element_info_at(x, y).await
+    }
+
+    pub(super) async fn list_downloads(&self) -> Result<Vec<DownloadEntry>, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner.enforce_live_document_not_denied().await?;
+        Ok(self.runner.list_downloads())
+    }
+
+    pub(super) async fn download_media(
+        &self,
+        tab_id: &str,
+        ref_id: Option<&str>,
+        url: Option<&str>,
+        save_to: &str,
+        workspace_root: &std::path::Path,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<Value, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner
+            .enforce_live_document_policy(
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                "browser_download_media",
+                approval,
+            )
+            .await?;
         self.runner
             .download_media(
                 ref_id,
@@ -610,7 +681,12 @@ impl LocalChromeTab {
             .await
     }
 
-    pub(super) async fn insert_text_isolated(&self, text: &str) -> Result<(), String> {
+    pub(super) async fn insert_text_isolated(
+        &self,
+        tab_id: &str,
+        text: &str,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<(), String> {
         let paused = self
             .awaiting_human
             .try_lock()
@@ -618,10 +694,23 @@ impl LocalChromeTab {
         if *paused || self.stop.is_cancelled() {
             return Err("所选 Chrome 标签页当前不可观察".to_owned());
         }
+        self.runner
+            .enforce_live_document_policy(
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                "browser_clipboard_paste",
+                approval,
+            )
+            .await?;
         self.runner.insert_text_isolated(text).await
     }
 
-    pub(super) async fn capture_png_bytes(&self) -> Result<Vec<u8>, String> {
+    pub(super) async fn capture_png_bytes(
+        &self,
+        tab_id: &str,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<Vec<u8>, String> {
         let paused = self
             .awaiting_human
             .try_lock()
@@ -629,14 +718,25 @@ impl LocalChromeTab {
         if *paused || self.stop.is_cancelled() {
             return Err("所选 Chrome 标签页当前不可观察".to_owned());
         }
+        self.runner
+            .enforce_live_document_policy(
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                "browser_recording",
+                approval,
+            )
+            .await?;
         self.runner.capture_png_bytes().await
     }
 
     pub(super) async fn encode_recording_to_file(
         &self,
+        tab_id: &str,
         session: &mut ActiveRecording,
         output_path: &Path,
         workspace_root: &Path,
+        approval: &dyn BrowserApprovalGate,
     ) -> Result<(PathBuf, RecordingFormat, usize), String> {
         let paused = self
             .awaiting_human
@@ -645,9 +745,17 @@ impl LocalChromeTab {
         if *paused || self.stop.is_cancelled() {
             return Err("所选 Chrome 标签页当前不可录屏".to_owned());
         }
-        if let Ok(png) = self.runner.capture_png_bytes().await {
-            session.push_frame(png, 250, None, false);
-        }
+        self.runner
+            .enforce_live_document_policy(
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                "browser_recording",
+                approval,
+            )
+            .await?;
+        let png = self.runner.capture_png_bytes().await?;
+        session.push_frame(png, 250, None, false);
         encode_recording_to_file(&self.runner, session, output_path, workspace_root).await
     }
 

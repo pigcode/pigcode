@@ -49,6 +49,7 @@ pub enum ToolFamily {
     WebFetch,
     Shell,
     Browser,
+    ComputerUse,
     Mcp,
     Skill,
     Subagent,
@@ -74,6 +75,7 @@ pub enum SummaryCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SummaryIconKind {
     Browser,
+    ComputerUse,
     Change,
     Run,
     Explore,
@@ -306,6 +308,9 @@ pub enum WorkEntry {
 pub struct SummaryCounts {
     pub explore: usize,
     pub run: usize,
+    pub browser: usize,
+    pub computer_use: usize,
+    pub computer_use_app: Option<String>,
     pub files: Vec<String>,
     pub unresolved: usize,
 }
@@ -314,8 +319,21 @@ impl SummaryCounts {
     /// Total counted tool actions (excluding reasoning items).
     #[must_use]
     pub fn total_actions(&self) -> usize {
-        self.explore + self.run + self.files.len() + self.unresolved
+        self.explore
+            + self.run
+            + self.browser
+            + self.computer_use
+            + self.files.len()
+            + self.unresolved
     }
+}
+
+/// Inline screenshot attachment reference extracted from a Browser Use or Computer Use tool output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolScreenshotAttachment {
+    pub attachment_id: String,
+    pub image_size: Option<[u32; 2]>,
+    pub label: Option<String>,
 }
 
 /// Single tool invocation merged from `ToolStarted` + live `DeltaKind::Tool` + `ToolCompleted`.
@@ -1628,6 +1646,19 @@ fn tool_change_file_path(tool: &TurnToolCall) -> Option<String> {
         .and_then(normalize_file_path)
 }
 
+/// Strips `mcp__<server>__` transport prefixes so UI renderers display clean tool names.
+#[must_use]
+pub fn strip_mcp_tool_prefix(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some(rest) = trimmed.strip_prefix("mcp__")
+        && let Some((_, tool)) = rest.split_once("__")
+        && !tool.is_empty()
+    {
+        return tool;
+    }
+    trimmed
+}
+
 /// Classifies a tool name into its semantic [`ToolFamily`], matching `pigcode-electron`'s
 /// `tool-identity.ts`.
 #[must_use]
@@ -1636,14 +1667,24 @@ pub fn classify_tool_family(name: &str) -> ToolFamily {
     if lower.is_empty() {
         return ToolFamily::Unknown;
     }
-    if lower.starts_with("mcp__") {
-        return ToolFamily::Mcp;
-    }
-    if lower.starts_with("browser_")
-        || lower.starts_with("browser.")
-        || lower.starts_with("playwright")
+    // Classify built-in Browser Use and Computer Use MCP tools BEFORE the generic `mcp__`
+    // fallback so they receive first-class icons, labels, and transcript cards.
+    let short = strip_mcp_tool_prefix(&lower);
+    if lower.starts_with("mcp__pigcode-browser-use__")
+        || short.starts_with("browser_")
+        || short.starts_with("browser.")
+        || short.starts_with("playwright")
     {
         return ToolFamily::Browser;
+    }
+    if lower.starts_with("mcp__pigcode-computer-use__")
+        || short.starts_with("computer_")
+        || short.starts_with("computer.")
+    {
+        return ToolFamily::ComputerUse;
+    }
+    if lower.starts_with("mcp__") {
+        return ToolFamily::Mcp;
     }
 
     match lower.as_str() {
@@ -1719,6 +1760,7 @@ pub fn summary_category(tool: &TurnToolCall) -> Option<SummaryCategory> {
         }
         ToolFamily::Shell
         | ToolFamily::Browser
+        | ToolFamily::ComputerUse
         | ToolFamily::Mcp
         | ToolFamily::Skill
         | ToolFamily::TaskOutput
@@ -1812,9 +1854,97 @@ pub fn group_summaries(work: &[TurnWorkItem]) -> Vec<WorkEntry> {
     entries
 }
 
+pub fn parse_leading_json(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    serde_json::Deserializer::from_str(trimmed)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .and_then(Result::ok)
+}
+
+/// Extracts persistent Host screenshot attachment IDs from a Browser Use or Computer Use
+/// [`TurnToolCall::output`] payload so desktop UIs can render inline clickable thumbnails.
+#[must_use]
+pub fn extract_tool_screenshot_attachments(tool: &TurnToolCall) -> Vec<ToolScreenshotAttachment> {
+    let Some(val) = tool.output.as_deref().and_then(parse_leading_json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push_from = |obj: &serde_json::Value, fallback_label: Option<String>| {
+        let Some(att_id) = obj
+            .get("attachmentId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if out
+            .iter()
+            .any(|existing: &ToolScreenshotAttachment| existing.attachment_id == att_id)
+        {
+            return;
+        }
+        let image_size = obj
+            .get("imageSize")
+            .and_then(serde_json::Value::as_array)
+            .filter(|arr| arr.len() == 2)
+            .and_then(|arr| Some([arr[0].as_u64()? as u32, arr[1].as_u64()? as u32]));
+        let label = obj
+            .get("text")
+            .or_else(|| obj.get("summary"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(fallback_label);
+        out.push(ToolScreenshotAttachment {
+            attachment_id: att_id.to_owned(),
+            image_size,
+            label,
+        });
+    };
+
+    let top_label = val
+        .get("postState")
+        .and_then(|ps| ps.get("frontmostApp"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| val.get("title").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    push_from(&val, top_label.clone());
+    if let Some(steps) = val.get("steps").and_then(serde_json::Value::as_array) {
+        for step in steps {
+            push_from(step, top_label.clone());
+        }
+    }
+    out
+}
+
+fn extract_cu_app_name_from_tool(tool: &TurnToolCall) -> Option<String> {
+    let val = tool.output.as_deref().and_then(parse_leading_json)?;
+    val.get("postState")
+        .and_then(|ps| ps.get("frontmostApp"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            val.get("window")
+                .and_then(|w| w.get("appName"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| val.get("appName").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Computes action statistics for a [`WorkEntry::SummaryGroup`].
 ///
-/// `Reasoning` items do NOT increment `explore`, `run`, `files`, or `unresolved`.
+/// `Reasoning` items do NOT increment `explore`, `run`, `browser`, `computer_use`, `files`, or `unresolved`.
 #[must_use]
 pub fn summary_counts(items: &[TurnWorkItem]) -> SummaryCounts {
     let mut counts = SummaryCounts::default();
@@ -1824,6 +1954,20 @@ pub fn summary_counts(items: &[TurnWorkItem]) -> SummaryCounts {
         };
         if is_empty_streaming_shell(tool) {
             continue;
+        }
+        match classify_tool_family(&tool.name) {
+            ToolFamily::Browser => {
+                counts.browser += 1;
+                continue;
+            }
+            ToolFamily::ComputerUse => {
+                counts.computer_use += 1;
+                if let Some(app) = extract_cu_app_name_from_tool(tool) {
+                    counts.computer_use_app = Some(app);
+                }
+                continue;
+            }
+            _ => {}
         }
         match summary_category(tool) {
             Some(SummaryCategory::Explore) => counts.explore += 1,
@@ -1844,7 +1988,7 @@ pub fn summary_counts(items: &[TurnWorkItem]) -> SummaryCounts {
 }
 
 /// Selects the highest-priority representative icon for a [`WorkEntry::SummaryGroup`]:
-/// `Browser > Change > Run > Explore > Reasoning`.
+/// `Browser > ComputerUse > Change > Run > Explore > Reasoning`.
 #[must_use]
 pub fn summary_icon_kind(items: &[TurnWorkItem]) -> SummaryIconKind {
     let mut best: Option<(u8, SummaryIconKind)> = None;
@@ -1855,13 +1999,16 @@ pub fn summary_icon_kind(items: &[TurnWorkItem]) -> SummaryIconKind {
         if is_empty_streaming_shell(tool) {
             continue;
         }
-        let candidate = if classify_tool_family(&tool.name) == ToolFamily::Browser {
+        let family = classify_tool_family(&tool.name);
+        let candidate = if family == ToolFamily::Browser {
             Some((0u8, SummaryIconKind::Browser))
+        } else if family == ToolFamily::ComputerUse {
+            Some((1u8, SummaryIconKind::ComputerUse))
         } else {
             match summary_category(tool) {
-                Some(SummaryCategory::Change) => Some((1u8, SummaryIconKind::Change)),
-                Some(SummaryCategory::Run) => Some((2u8, SummaryIconKind::Run)),
-                Some(SummaryCategory::Explore) => Some((3u8, SummaryIconKind::Explore)),
+                Some(SummaryCategory::Change) => Some((2u8, SummaryIconKind::Change)),
+                Some(SummaryCategory::Run) => Some((3u8, SummaryIconKind::Run)),
+                Some(SummaryCategory::Explore) => Some((4u8, SummaryIconKind::Explore)),
                 None => None,
             }
         };

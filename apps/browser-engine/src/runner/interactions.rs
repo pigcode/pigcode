@@ -25,9 +25,13 @@ const CONTROL_INFO: &str = r#"function(customButton = false) {
 const SELECT_OPTION: &str = r#"function(value) {
     if (!this.isConnected || !(this instanceof HTMLSelectElement) || this.matches(':disabled') || this.multiple)
         return '请选择启用的原生单选下拉框';
+    if ((typeof this.checkVisibility === 'function' && !this.checkVisibility({visibilityProperty: true})) || this.closest('[inert],[aria-disabled="true"]'))
+        return '控件当前不可见或处于禁用状态';
     const options = Array.from(this.options);
+    const trimmed = String(value).trim();
     let candidates = options.filter(o => o.value === value);
     if (!candidates.length) candidates = options.filter(o => o.label === value);
+    if (!candidates.length) candidates = options.filter(o => (o.label || '').trim() === trimmed || (o.text || '').trim() === trimmed || (o.value || '').trim() === trimmed);
     if (candidates.length !== 1 || candidates[0].matches(':disabled')) return '未找到唯一且可用的选项';
     if (this.selectedIndex === candidates[0].index) return true;
     this.selectedIndex = candidates[0].index;
@@ -38,6 +42,8 @@ const SELECT_OPTION: &str = r#"function(value) {
 
 const FILL_CONTROL: &str = r#"function(text) {
     if (!this.isConnected || this.matches(':disabled')) return '控件处于不可用状态';
+    if ((typeof this.checkVisibility === 'function' && !this.checkVisibility({visibilityProperty: true})) || this.closest('[inert],[aria-disabled="true"]'))
+        return '控件当前不可见或处于禁用状态';
     if (this instanceof HTMLInputElement && (this.type === 'checkbox' || this.type === 'radio')) {
         const want = ['true','1','yes','on','checked'].includes(String(text).trim().toLowerCase());
         if (this.checked === want) return true;
@@ -180,7 +186,32 @@ impl BrowserRunner {
             return Err(format!("表单参数超过 {limit} 个字符"));
         }
         let target = self.resolve_ref(reference, req).await?;
-        self.pointer_target(reference, req).await?;
+        // `fill` and `select` execute directly on the resolved DOM control via CDP rather than
+        // dispatching a mouse click, so sticky headers or decorative overlays over the center
+        // pixel must not block them. Best-effort scroll + highlight still keeps the preview clear.
+        drop(
+            self.cdp
+                .call(
+                    "DOM.scrollIntoViewIfNeeded",
+                    json!({ "backendNodeId": target.id }),
+                )
+                .await,
+        );
+        if let Ok(bm) = self
+            .cdp
+            .call("DOM.getBoxModel", json!({ "backendNodeId": target.id }))
+            .await
+            && let Some(rect) = super::extract_quad_rect(&bm)
+        {
+            self.emit_highlight(
+                Some(rect),
+                Some(if select {
+                    format!("Select {reference}")
+                } else {
+                    format!("Fill {reference}")
+                }),
+            );
+        }
         let result = self
             .node_call(
                 target.id,
@@ -208,23 +239,31 @@ impl BrowserRunner {
         duration: Option<u64>,
         timeout: u64,
     ) -> Result<String, String> {
-        const MAX_MS: u64 = 15_000;
+        const MAX_MS: u64 = 30_000;
         let condition_count = usize::from(text.is_some())
             + usize::from(selector.is_some())
             + usize::from(url_pattern.is_some())
             + usize::from(load_state.is_some());
         if let Some(ms) = duration {
             if ms > MAX_MS || condition_count > 0 {
-                return Err("定时等待范围为 0–15000 毫秒，须单独使用".into());
+                return Err("定时等待范围为 0–30000 毫秒，须单独使用".into());
             }
             let doc = self.document().await?;
-            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let mut remaining = ms;
+            while remaining > 0 {
+                if self.is_kill_switch_tripped() {
+                    return Err("全局急停已激活，已中止等待".into());
+                }
+                let slice = remaining.min(100);
+                tokio::time::sleep(Duration::from_millis(slice)).await;
+                remaining -= slice;
+            }
             self.require_document(&doc).await?;
             return Ok("等待完成".into());
         }
         if condition_count != 1 || !(1..=MAX_MS).contains(&timeout) {
             return Err(
-                "请指定一个等待条件（text / selector / url_pattern / load_state）及 1–15000 毫秒的 timeout_ms"
+                "请指定一个等待条件（text / selector / url_pattern / load_state）及 1–30000 毫秒的 timeout_ms"
                     .into(),
             );
         }
@@ -236,6 +275,9 @@ impl BrowserRunner {
             }
             let check = async {
                 loop {
+                    if self.is_kill_switch_tripped() {
+                        return Err("全局急停已激活，已中止等待".to_owned());
+                    }
                     let doc = self.document().await?;
                     if url_matches_pattern(&doc.url, trimmed) {
                         return Ok(format!("URL 已匹配 `{trimmed}`（{}）", doc.url));
@@ -256,13 +298,15 @@ impl BrowserRunner {
             };
             let check = async {
                 loop {
-                    let ctx_id = self.isolated_world_context_id("pigcode-wait").await;
-                    let params = match ctx_id {
-                        Some(id) => {
-                            json!({ "expression": expr, "contextId": id, "returnByValue": true })
-                        }
-                        None => json!({ "expression": expr, "returnByValue": true }),
+                    if self.is_kill_switch_tripped() {
+                        return Err("全局急停已激活，已中止等待".to_owned());
+                    }
+                    let Some(id) = self.isolated_world_context_id("pigcode-wait").await else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     };
+                    let params =
+                        json!({ "expression": expr, "contextId": id, "returnByValue": true });
                     let res = self
                         .cdp
                         .call("Runtime.evaluate", params)
@@ -305,14 +349,15 @@ impl BrowserRunner {
         let check = async {
             let doc = self.document().await?;
             loop {
+                if self.is_kill_switch_tripped() {
+                    return Err("全局急停已激活，已中止等待".to_owned());
+                }
                 self.require_document(&doc).await?;
-                let ctx_id = self.isolated_world_context_id("pigcode-wait").await;
-                let params = match ctx_id {
-                    Some(id) => {
-                        json!({"expression":expression,"contextId":id,"returnByValue":true})
-                    }
-                    None => json!({"expression":expression,"returnByValue":true}),
+                let Some(id) = self.isolated_world_context_id("pigcode-wait").await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
                 };
+                let params = json!({"expression":expression,"contextId":id,"returnByValue":true});
                 let res = self
                     .cdp
                     .call("Runtime.evaluate", params)
@@ -338,13 +383,16 @@ impl BrowserRunner {
         url_pattern: Option<&str>,
         timeout: u64,
     ) -> Result<String, String> {
-        const MAX_MS: u64 = 15_000;
+        const MAX_MS: u64 = 30_000;
         let ms = timeout.clamp(100, MAX_MS);
         let initial_rev = self.cdp.navigation_revision();
         let initial_doc = self.document().await?;
         let until = Instant::now() + Duration::from_millis(ms);
         let check = async {
             loop {
+                if self.is_kill_switch_tripped() {
+                    return Err("全局急停已激活，已中止等待导航".to_owned());
+                }
                 let doc = self.document().await?;
                 let navigated = self.cdp.navigation_revision() != initial_rev
                     || doc.loader_id != initial_doc.loader_id
@@ -438,7 +486,7 @@ impl BrowserRunner {
             return Ok(self
                 .cdp
                 .dialog()
-                .and_then(|d| sensitive_reason(&d.message, &d.url, true, true, false)));
+                .and_then(|d| sensitive_reason(&d.message, &d.url, true, true, false, false)));
         }
         if !entering && !activating && !matches!(action, BrowserAction::Select { .. }) {
             return Ok(None);
@@ -455,7 +503,7 @@ impl BrowserRunner {
             | BrowserAction::Select { ref_id, .. } => Some(ref_id.as_str()),
             _ => None,
         };
-        let (info, doc, observed) = if let Some(r) = reference {
+        let (info, doc, observed, frame_is_loopback) = if let Some(r) = reference {
             let target = self.resolve_ref(r, req).await?;
             if target.source != crate::BrowserNodeSource::Ax
                 && matches!(
@@ -469,6 +517,16 @@ impl BrowserRunner {
             }
             let id = target.checkbox.unwrap_or(target.id);
             let doc = target.document;
+            let frame_is_loopback = match target.frame_id.as_deref() {
+                Some(fid) if fid != doc.frame_id => {
+                    // Fail closed if a child iframe's URL cannot be verified as loopback.
+                    self.frame_url_by_id(fid)
+                        .await
+                        .as_deref()
+                        .is_some_and(is_loopback_url)
+                }
+                _ => true,
+            };
             let (name, password) = self
                 .last_snapshot
                 .lock()
@@ -491,7 +549,7 @@ impl BrowserRunner {
                 )
                 .await?
                 .unwrap_or(Value::Null);
-            (data, doc, name)
+            (data, doc, name, frame_is_loopback)
         } else {
             let doc = self.document().await?;
             let point = match action {
@@ -516,35 +574,8 @@ impl BrowserRunner {
                 } if r.trim().is_empty() => Value::Null,
                 _ => return Err("无效的浏览器输入目标".into()),
             };
-            let inspect = r#"function(point,info) {
-                let root=document, x=point?.[0], y=point?.[1], previous=null;
-                for(let depth=0;depth<16;depth++) {
-                    const el=point?root.elementFromPoint(x,y):root.activeElement;
-                    if(!el||el===previous) return previous?info.call(previous):{unavailable:true};
-                    previous=el;
-                    if(el.localName==='iframe'||el.localName==='frame'){
-                        if(!el.contentDocument) return {unavailable:true};
-                        const box=el.getBoundingClientRect();x-=box.left+el.clientLeft;y-=box.top+el.clientTop;root=el.contentDocument;
-                    }else if(el.shadowRoot){root=el.shadowRoot;}else{return info.call(el);}
-                }
-                return {unavailable:true};
-            }"#;
-            let expr = format!("({inspect})({point}, {CONTROL_INFO})");
-            let ctx_id = self.isolated_world_context_id("pigcode-control-info").await;
-            let eval_params = match ctx_id {
-                Some(id) => json!({"expression":expr,"contextId":id,"returnByValue":true}),
-                None => json!({"expression":expr,"returnByValue":true}),
-            };
-            let data = self
-                .cdp
-                .call("Runtime.evaluate", eval_params)
-                .await
-                .map_err(|e| e.to_string())?;
-            if data.get("exceptionDetails").is_some() {
-                return Err("无法读取目标控件状态，请重新观察".into());
-            }
-            self.require_document(&doc).await?;
-            (data["result"]["value"].clone(), doc, String::new())
+            let val = self.inspect_point_control_info(&doc, point).await?;
+            (val, doc, String::new(), true)
         };
         if !info.is_object() || info["unavailable"] == true {
             return Err("无法核实输入目标的控件状态，请改用当前快照中的引用或人工接管".into());
@@ -555,14 +586,94 @@ impl BrowserRunner {
             info["label"].as_str().unwrap_or_default()
         );
         let page = format!("{} {}", doc.url, self.current_title.lock().await.as_str());
+        let both_loopback = is_loopback_url(&doc.url) && frame_is_loopback;
         Ok(sensitive_reason(
             &label,
             &page,
             entering,
             activating,
             info["password"] == true || info["otp"] == true,
+            both_loopback,
         ))
     }
+
+    pub(super) async fn inspect_point_control_info(
+        &self,
+        doc: &DocumentVersion,
+        point: Value,
+    ) -> Result<Value, String> {
+        let inspect = r#"function(point,info) {
+            let root=document, x=point?.[0], y=point?.[1], previous=null;
+            for(let depth=0;depth<16;depth++) {
+                const el=point?root.elementFromPoint(x,y):root.activeElement;
+                if(!el||el===previous) return previous?info.call(previous):{unavailable:true};
+                previous=el;
+                if(el.localName==='iframe'||el.localName==='frame'){
+                    if(!el.contentDocument) return {unavailable:true};
+                    const box=el.getBoundingClientRect();x-=box.left+el.clientLeft;y-=box.top+el.clientTop;root=el.contentDocument;
+                }else if(el.shadowRoot){root=el.shadowRoot;}else{return info.call(el);}
+            }
+            return {unavailable:true};
+        }"#;
+        let expr = format!("({inspect})({point}, {CONTROL_INFO})");
+        let ctx_id = self
+            .isolated_world_context_id("pigcode-control-info")
+            .await
+            .ok_or_else(|| "无法创建控件安全检查隔离上下文，拒绝在页面主世界执行".to_owned())?;
+        let data = self
+            .cdp
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":expr,"contextId":ctx_id,"returnByValue":true}),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if data.get("exceptionDetails").is_some() {
+            return Err("无法读取目标控件状态，请重新观察".into());
+        }
+        self.require_document(doc).await?;
+        Ok(data["result"]["value"].clone())
+    }
+
+    pub(super) async fn verify_force_click_topmost_safe(
+        &self,
+        doc: &DocumentVersion,
+        point: (f64, f64),
+    ) -> Result<(), String> {
+        let info = self
+            .inspect_point_control_info(doc, json!([point.0, point.1]))
+            .await?;
+        if !info.is_object() || info["unavailable"] == true {
+            return Err("强制点击目标被跨源 iframe 或不可核实控件覆盖，拒绝投递鼠标事件".into());
+        }
+        let label = info["label"].as_str().unwrap_or_default();
+        let page = format!("{} {}", doc.url, self.current_title.lock().await.as_str());
+        if let Some(reason) = sensitive_reason(
+            label,
+            &page,
+            false,
+            true,
+            info["password"] == true || info["otp"] == true,
+            false,
+        ) {
+            return Err(format!(
+                "强制点击位置顶层元素受保护（{reason}），已拒绝投递"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]"
+        })
 }
 
 fn sensitive_reason(
@@ -571,42 +682,58 @@ fn sensitive_reason(
     entering: bool,
     activating: bool,
     credential: bool,
+    relax_page_captcha_heuristic: bool,
 ) -> Option<&'static str> {
+    if credential {
+        return Some("此处需要输入身份凭据");
+    }
     let label = label.to_lowercase();
     let page = page.to_lowercase();
-    if [
-        "captcha",
-        "turnstile",
-        "verify you are human",
-        "人机验证",
-        "滑动验证",
-        "图形验证码",
-    ]
-    .iter()
-    .any(|s| page.contains(s) || label.contains(s))
-    {
+    let captcha_hit = if relax_page_captcha_heuristic {
+        [
+            "turnstile",
+            "verify you are human",
+            "人机验证",
+            "滑动验证",
+            "图形验证码",
+            "captcha",
+        ]
+        .iter()
+        .any(|s| label.contains(s))
+    } else {
+        [
+            "turnstile",
+            "verify you are human",
+            "人机验证",
+            "滑动验证",
+            "图形验证码",
+        ]
+        .iter()
+        .any(|s| page.contains(s) || label.contains(s))
+            || label.contains("captcha")
+            || page.contains("recaptcha")
+            || page.contains("hcaptcha")
+    };
+    if captcha_hit {
         Some("此处需要人工验证")
-    } else if credential
-        || entering
-            && [
-                "one-time code",
-                "verification code",
-                "two-factor",
-                "one-time password",
-                "authenticator",
-                "password",
-                "密码",
-                "口令",
-                "验证码",
-                "动态口令",
-                "两步验证",
-            ]
-            .iter()
-            .any(|s| label.contains(s))
-        || entering
-            && label
+    } else if entering
+        && ([
+            "one-time code",
+            "verification code",
+            "two-factor",
+            "one-time password",
+            "authenticator",
+            "password",
+            "密码",
+            "验证码",
+            "动态口令",
+            "两步验证",
+        ]
+        .iter()
+        .any(|s| label.contains(s))
+            || label
                 .split(|c: char| !c.is_alphanumeric())
-                .any(|word| matches!(word, "otp" | "2fa"))
+                .any(|word| matches!(word, "otp" | "2fa")))
     {
         Some("此处需要输入身份凭据")
     } else if activating
@@ -671,12 +798,22 @@ mod tests {
     use super::*;
     #[test]
     fn human_gates_match_credential_and_payment_operations() {
-        assert!(sensitive_reason("Pay now", "", false, true, false).is_some());
-        assert!(sensitive_reason("Read about payments", "", false, true, false).is_none());
-        assert!(sensitive_reason("Pay now", "", false, false, false).is_none());
-        assert!(sensitive_reason("", "", true, false, true).is_some());
-        assert!(sensitive_reason("验证码", "", true, false, false).is_some());
-        assert!(sensitive_reason("Continue", "Verify you are human", false, true, false).is_some());
+        assert!(sensitive_reason("Pay now", "", false, true, false, false).is_some());
+        assert!(sensitive_reason("Read about payments", "", false, true, false, false).is_none());
+        assert!(sensitive_reason("Pay now", "", false, false, false, false).is_none());
+        assert!(sensitive_reason("", "", true, false, true, false).is_some());
+        assert!(sensitive_reason("验证码", "", true, false, false, false).is_some());
+        assert!(
+            sensitive_reason(
+                "Continue",
+                "Verify you are human",
+                false,
+                true,
+                false,
+                false
+            )
+            .is_some()
+        );
     }
 
     #[test]

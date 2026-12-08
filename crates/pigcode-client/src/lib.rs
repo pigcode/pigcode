@@ -51,10 +51,11 @@ pub use remote::{
 };
 pub use timeline::{
     ProjectedTurn, RUN_STALLED_NOTICE_KEY, SummaryCategory, SummaryCounts, SummaryIconKind,
-    ThreadTimeline, TimelineItem, ToolFamily, ToolStatus, ToolTraceItem, TurnAnswer,
-    TurnCheckpoint, TurnFileChange, TurnNotice, TurnQuestionItem, TurnStatus, TurnSubagentCall,
-    TurnToolCall, TurnWorkItem, WorkEntry, active_summary_item, classify_tool_family,
-    group_summaries, is_empty_streaming_shell, is_hidden_tool, joins_summary, summary_category,
+    ThreadTimeline, TimelineItem, ToolFamily, ToolScreenshotAttachment, ToolStatus, ToolTraceItem,
+    TurnAnswer, TurnCheckpoint, TurnFileChange, TurnNotice, TurnQuestionItem, TurnStatus,
+    TurnSubagentCall, TurnToolCall, TurnWorkItem, WorkEntry, active_summary_item,
+    classify_tool_family, extract_tool_screenshot_attachments, group_summaries,
+    is_empty_streaming_shell, is_hidden_tool, joins_summary, parse_leading_json, summary_category,
     summary_counts, summary_icon_kind, turn_elapsed_secs,
 };
 

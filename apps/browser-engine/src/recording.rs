@@ -402,11 +402,13 @@ pub async fn record_scripted_demo(
     approval: &dyn BrowserApprovalGate,
 ) -> Result<Value, String> {
     validate_workspace_write_path(output_path, workspace_root)?;
+    runner
+        .enforce_live_document_policy(thread_id, run_id, tab_id, "browser_recording", approval)
+        .await?;
     let mut rec = ActiveRecording::new(tab_id, format, fps, show_cursor, max_width);
     let base_delay = (1000u32 / u32::from(rec.fps)).max(80);
-    if let Ok(png) = runner.capture_png_bytes().await {
-        rec.push_frame(png, base_delay, None, false);
-    }
+    let initial_png = runner.capture_png_bytes().await?;
+    rec.push_frame(initial_png, base_delay, None, false);
     let check_report = |report: crate::runner::BrowserBatchReport| -> Result<(), String> {
         if report.awaiting_human {
             return Err("录屏步骤触发人工接管，已立即中止脚本录屏".to_owned());
@@ -424,10 +426,21 @@ pub async fn record_scripted_demo(
         Ok(())
     };
     for step in steps.iter().take(60) {
+        if runner.is_kill_switch_tripped() {
+            return Err("全局急停已激活，已中止脚本录屏".to_owned());
+        }
         let (cursor, clicked, delay_ms) = match step {
             RecordingScriptStep::Wait { ms } => {
                 let d = (*ms).clamp(50, 5_000);
-                tokio::time::sleep(std::time::Duration::from_millis(d)).await;
+                let mut remaining = d;
+                while remaining > 0 {
+                    if runner.is_kill_switch_tripped() {
+                        return Err("全局急停已激活，已中止脚本录屏".to_owned());
+                    }
+                    let slice = remaining.min(100);
+                    tokio::time::sleep(std::time::Duration::from_millis(slice)).await;
+                    remaining -= slice;
+                }
                 (rec.last_cursor, false, d as u32)
             }
             RecordingScriptStep::Move { x, y, duration_ms } => {
@@ -435,12 +448,23 @@ pub async fn record_scripted_demo(
                 let sub_steps = 3usize;
                 let per_step = ((*duration_ms).clamp(90, 1500) / sub_steps as u64).max(40);
                 for i in 1..=sub_steps {
+                    if runner.is_kill_switch_tripped() {
+                        return Err("全局急停已激活，已中止脚本录屏".to_owned());
+                    }
                     let t = i as f64 / sub_steps as f64;
                     let cx = start[0] + (*x - start[0]) * t;
                     let cy = start[1] + (*y - start[1]) * t;
-                    if let Ok(png) = runner.capture_png_bytes().await {
-                        rec.push_frame(png, per_step as u32, Some([cx, cy]), false);
-                    }
+                    runner
+                        .enforce_live_document_policy(
+                            thread_id,
+                            run_id,
+                            tab_id,
+                            "browser_recording",
+                            approval,
+                        )
+                        .await?;
+                    let png = runner.capture_png_bytes().await?;
+                    rec.push_frame(png, per_step as u32, Some([cx, cy]), false);
                     tokio::time::sleep(std::time::Duration::from_millis(per_step)).await;
                 }
                 (Some([*x, *y]), false, base_delay)
@@ -458,6 +482,7 @@ pub async fn record_scripted_demo(
                             actions: vec![BrowserAction::Click {
                                 ref_id: ref_id.clone(),
                                 coordinate: coord,
+                                force: false,
                                 pointer: Default::default(),
                             }],
                         },
@@ -506,6 +531,8 @@ pub async fn record_scripted_demo(
                                 coordinate: rec.last_cursor,
                                 delta_x: Some(*delta_x),
                                 delta_y: Some(*delta_y),
+                                direction: None,
+                                amount: None,
                             }],
                         },
                         approval,
@@ -564,10 +591,18 @@ pub async fn record_scripted_demo(
                 (rec.last_cursor, false, base_delay)
             }
         };
-        if let Ok(png) = runner.capture_png_bytes().await {
-            rec.push_frame(png, delay_ms, cursor, clicked);
-        }
+        runner
+            .enforce_live_document_policy(thread_id, run_id, tab_id, "browser_recording", approval)
+            .await?;
+        let png = runner.capture_png_bytes().await?;
+        rec.push_frame(png, delay_ms, cursor, clicked);
     }
+    if runner.is_kill_switch_tripped() {
+        return Err("全局急停已激活，已中止脚本录屏".to_owned());
+    }
+    runner
+        .enforce_live_document_policy(thread_id, run_id, tab_id, "browser_recording", approval)
+        .await?;
     let (saved_path, actual_format, bytes) =
         encode_recording_to_file(runner, &rec, output_path, workspace_root).await?;
     Ok(json!({

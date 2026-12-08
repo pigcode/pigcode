@@ -52,7 +52,8 @@ pub use recording::{
 pub use runner::{
     BrowserAction, BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
     BrowserBatchReport, BrowserBatchRequest, BrowserElementQuery, BrowserRunner, BrowserStepResult,
-    BrowserStopReason, LoadState, SelectorState, validate_workspace_write_path,
+    BrowserStopReason, KillSwitchCheck, LoadState, SelectorState, normalize_browser_url,
+    validate_workspace_write_path,
 };
 pub use server::{BrowserEngineServerHandle, start_browser_engine_server};
 pub use transport::{

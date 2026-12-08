@@ -515,6 +515,70 @@ pub(super) async fn snapshot(
     Ok((nodes, refs))
 }
 
+pub(super) async fn resolve_node(id: &str, reference: &ElementRef) -> Result<AxNode, BackendError> {
+    let conn = &reference.connection;
+    let proxy = reference
+        .object
+        .as_accessible_proxy(conn)
+        .await
+        .map_err(atspi_error)?;
+    let role = proxy.get_role().await.map_err(atspi_error)?;
+    let state = proxy.get_state().await.map_err(atspi_error)?;
+    if state.contains(State::Defunct) || role != reference.role {
+        return Err(BackendError::NotFound(
+            "AT-SPI 元素已变更，请重新观察".to_owned(),
+        ));
+    }
+    let name = proxy.name().await.unwrap_or_default();
+    let password = role == Role::PasswordText;
+    let interfaces = proxy.get_interfaces().await.map_err(atspi_error)?;
+    let supports_press = interfaces.contains(Interface::Action);
+    let supports_set_value = !password
+        && interfaces.contains(Interface::EditableText)
+        && state.contains(State::Editable);
+    let mut actions = Vec::new();
+    if supports_press
+        && let Ok(dest) = object_name(&reference.object)
+        && let Ok(action_proxy) = ActionProxy::builder(conn)
+            .destination(dest)
+            .and_then(|b| b.path(reference.object.path()))
+            .map(|b| b.cache_properties(CacheProperties::No))
+        && let Ok(action_proxy) = action_proxy.build().await
+        && let Ok(list) = action_proxy.get_actions().await
+    {
+        for idx in 0..list.len().min(12) as i32 {
+            if let Ok(aname) = action_proxy.get_name(idx).await
+                && !aname.is_empty()
+            {
+                actions.push(aname);
+            }
+        }
+    }
+    Ok(AxNode {
+        id: id.to_owned(),
+        role: role.to_string(),
+        name: (!name.is_empty()).then_some(name),
+        value: if password || interfaces.contains(Interface::Text) {
+            read_value(conn, &reference.object, password).await
+        } else {
+            None
+        },
+        bounds: if interfaces.contains(Interface::Component) {
+            bounds(conn, &reference.object).await
+        } else {
+            None
+        },
+        enabled: state.contains(State::Enabled) && state.contains(State::Sensitive),
+        focused: state.contains(State::Focused),
+        checked: checked_state(role, state),
+        expanded: expanded_state(state),
+        is_password: password,
+        supports_press,
+        supports_set_value,
+        actions,
+    })
+}
+
 fn match_x11_window(windows: &[AccessibleWindow], target: &X11SnapshotTarget) -> Option<usize> {
     let mut title_matches = windows
         .iter()

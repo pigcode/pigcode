@@ -348,25 +348,28 @@ impl WindowInput<'_> {
         click_state: i64,
         flags: u64,
     ) -> Result<CfOwned, BackendError> {
-        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            NSEventType(kind as usize),
-            NSPoint { x: point.x, y: point.y },
-            NSEventModifierFlags::empty(),
-            0.0,
-            self.number as isize,
-            None,
-            number,
-            click_state as isize,
-            1.0,
-        ).and_then(|event| event.CGEvent())
+        let owned = objc2::rc::autoreleasepool(|_| {
+            let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                NSEventType(kind as usize),
+                NSPoint { x: point.x, y: point.y },
+                NSEventModifierFlags::empty(),
+                0.0,
+                self.number as isize,
+                None,
+                number,
+                click_state as isize,
+                1.0,
+            )
+            .and_then(|event| event.CGEvent())
             .ok_or_else(|| BackendError::Execution("无法构造窗口鼠标事件".into()))?;
-        let raw = Retained::as_ptr(&event).cast_mut().cast();
-        // SAFETY: the retained CGEvent is live and the extra reference is owned by CfOwned.
-        let owned = CfOwned(unsafe {
-            CGEventSetIntegerValueField(raw, K_CG_MOUSE_EVENT_BUTTON_NUMBER, i64::from(button));
-            CGEventSetIntegerValueField(raw, K_CG_MOUSE_EVENT_SUBTYPE, NX_MOUSE_TOUCH_SUBTYPE);
-            CFRetain(raw.cast_const())
-        });
+            let raw = Retained::as_ptr(&event).cast_mut().cast();
+            // SAFETY: the retained CGEvent is live and the extra reference is owned by CfOwned.
+            Ok::<CfOwned, BackendError>(CfOwned(unsafe {
+                CGEventSetIntegerValueField(raw, K_CG_MOUSE_EVENT_BUTTON_NUMBER, i64::from(button));
+                CGEventSetIntegerValueField(raw, K_CG_MOUSE_EVENT_SUBTYPE, NX_MOUSE_TOUCH_SUBTYPE);
+                CFRetain(raw.cast_const())
+            }))
+        })?;
         self.configure_pointer(&owned, point, flags)?;
         Ok(owned)
     }

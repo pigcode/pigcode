@@ -397,7 +397,7 @@ fn standalone_buttons_and_desktop_switches_are_rejected_before_window_lookup() {
     ] {
         assert!(matches!(
             require_input_window(&action, Some("7")),
-            Err(BackendError::ActionNotDelivered(_))
+            Err(BackendError::ActionNotDelivered(_) | BackendError::PermissionDenied(_))
         ));
     }
 }

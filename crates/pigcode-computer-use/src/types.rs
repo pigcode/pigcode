@@ -19,9 +19,10 @@ pub enum ExecutionTier {
 }
 
 /// Mouse button for pointer actions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
+    #[default]
     Left,
     Right,
     Middle,
@@ -118,17 +119,23 @@ pub fn resolve_text_selection_range(
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ComputerAction {
     Screenshot {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "windowId", skip_serializing_if = "Option::is_none")]
         window_id: Option<String>,
     },
     DisplayScreenshot {
+        #[serde(alias = "displayId")]
         display_id: String,
     },
     /// Click a pixel in the encoded image returned by a scoped screenshot.
     ClickImage {
-        #[serde(alias = "screenshotId")]
-        screenshot_id: String,
+        #[serde(
+            default,
+            alias = "screenshotId",
+            skip_serializing_if = "Option::is_none"
+        )]
+        screenshot_id: Option<String>,
         coordinate: [u32; 2],
+        #[serde(default)]
         button: MouseButton,
         #[serde(default = "default_click_count")]
         clicks: u8,
@@ -141,30 +148,35 @@ pub enum ComputerAction {
     },
     ListWindows,
     AxSnapshot {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "windowId", skip_serializing_if = "Option::is_none")]
         window_id: Option<String>,
-        #[serde(default = "default_ax_max_depth")]
+        #[serde(default = "default_ax_max_depth", alias = "maxDepth")]
         max_depth: u8,
         #[serde(default, alias = "disableDiffing")]
         disable_diffing: bool,
     },
     /// Cursor-free semantic press via OS Accessibility (`AXPress` / `InvokePattern` / AT-SPI `DoAction`).
     AxPress {
+        #[serde(alias = "elementId")]
         element_id: String,
     },
     /// Invokes any OS-advertised semantic Accessibility action (e.g. `AXShowMenu`, `AXIncrement`, `Expand`).
     AxPerformAction {
+        #[serde(alias = "elementId")]
         element_id: String,
-        #[serde(alias = "axAction")]
+        #[serde(alias = "axAction", alias = "actionName")]
         ax_action: String,
     },
     /// Cursor-free semantic text write via OS Accessibility (`AXSetValue` / `ValuePattern::SetValue`).
     AxSetValue {
+        #[serde(alias = "elementId")]
         element_id: String,
+        #[serde(alias = "text")]
         value: String,
     },
     /// Selects a disambiguated text span or positions the caret inside an editable Accessibility control.
     AxSelectText {
+        #[serde(alias = "elementId")]
         element_id: String,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,10 +187,12 @@ pub enum ComputerAction {
         selection_type: TextSelectionType,
     },
     AxSetChecked {
+        #[serde(alias = "elementId")]
         element_id: String,
         checked: bool,
     },
     AxSetExpanded {
+        #[serde(alias = "elementId")]
         element_id: String,
         expanded: bool,
     },
@@ -195,6 +209,7 @@ pub enum ComputerAction {
         coordinate: [i32; 2],
     },
     Click {
+        #[serde(default)]
         button: MouseButton,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         coordinate: Option<[i32; 2]>,
@@ -204,9 +219,11 @@ pub enum ComputerAction {
         modifiers: Vec<String>,
     },
     MouseDown {
+        #[serde(default)]
         button: MouseButton,
     },
     MouseUp {
+        #[serde(default)]
         button: MouseButton,
     },
     Drag {
@@ -216,7 +233,13 @@ pub enum ComputerAction {
         modifiers: Vec<String>,
     },
     Scroll {
+        #[serde(alias = "scrollDirection", alias = "scroll_direction")]
         direction: ScrollDirection,
+        #[serde(
+            default = "default_scroll_amount",
+            alias = "scrollAmount",
+            alias = "scroll_amount"
+        )]
         amount: i32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         coordinate: Option<[i32; 2]>,
@@ -224,22 +247,27 @@ pub enum ComputerAction {
         modifiers: Vec<String>,
     },
     Type {
+        #[serde(alias = "value")]
         text: String,
     },
     /// Pastes plain text, Markdown, or HTML into the target window while saving and restoring the user's clipboard.
     Paste {
+        #[serde(alias = "value")]
         text: String,
         #[serde(default)]
         format: PasteFormat,
     },
     Key {
         /// Key or chord (e.g. `"Return"`, `"ctrl+s"`, `"cmd+shift+p"`).
+        #[serde(alias = "key", alias = "text")]
         combo: String,
         #[serde(default = "default_key_repeat")]
         repeat: u8,
     },
     HoldKey {
+        #[serde(alias = "key", alias = "text")]
         combo: String,
+        #[serde(alias = "durationMs", alias = "ms")]
         duration_ms: u64,
     },
     /// Launches or activates a desktop application by name, macOS bundle ID, or Windows AUMID.
@@ -251,6 +279,7 @@ pub enum ComputerAction {
         app: String,
     },
     Wait {
+        #[serde(alias = "durationMs", alias = "ms")]
         duration_ms: u64,
     },
 }
@@ -261,6 +290,10 @@ const fn default_ax_max_depth() -> u8 {
 
 const fn default_click_count() -> u8 {
     1
+}
+
+const fn default_scroll_amount() -> i32 {
+    3
 }
 
 const fn default_key_repeat() -> u8 {

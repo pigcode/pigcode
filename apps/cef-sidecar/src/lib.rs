@@ -671,8 +671,8 @@ fn create_tab(
         .collect();
     let shared = Arc::new(Mutex::new(TabShared {
         tab_id: tab_id.clone(),
-        width_pt: width.clamp(320, 1920) as f32,
-        height_pt: height.clamp(200, 1280) as f32,
+        width_pt: width.clamp(320, 3840) as f32,
+        height_pt: height.clamp(200, 2160) as f32,
         scale: scale_factor.clamp(1.0, 3.0),
         url: url.clone(),
         title: url.clone(),
@@ -929,8 +929,8 @@ fn handle_command(
             if preserve_if_exists && let Some(existing) = tabs.get(&tab_id) {
                 {
                     let mut s = existing.shared.lock().unwrap_or_else(|p| p.into_inner());
-                    s.width_pt = width.clamp(320, 1920) as f32;
-                    s.height_pt = height.clamp(200, 1280) as f32;
+                    s.width_pt = width.clamp(320, 3840) as f32;
+                    s.height_pt = height.clamp(200, 2160) as f32;
                     s.scale = scale_factor.clamp(1.0, 3.0);
                     s.emit_nav(sink);
                 }
@@ -1066,8 +1066,8 @@ fn handle_command(
             if let Some(tab) = tabs.get(&tab_id) {
                 {
                     let mut s = tab.shared.lock().unwrap_or_else(|p| p.into_inner());
-                    s.width_pt = width.clamp(320, 1920) as f32;
-                    s.height_pt = height.clamp(200, 1280) as f32;
+                    s.width_pt = width.clamp(320, 3840) as f32;
+                    s.height_pt = height.clamp(200, 2160) as f32;
                     s.scale = scale_factor.clamp(1.0, 3.0);
                 }
                 tab.host.notify_screen_info_changed();
@@ -1140,10 +1140,16 @@ fn handle_command(
         }
         BrowserCommand::SetControlState { tab_id, state } => {
             if let Some(tab) = tabs.get_mut(&tab_id) {
+                // Only explicit `ReturnToAgent` may exit active human takeover; never allow
+                // `SetControlState` to downgrade `HumanTakenOver` into `AwaitingHumanTakeover` or `Idle`.
+                if matches!(tab.control_state, TabControlState::HumanTakenOver { .. })
+                    && !matches!(state, TabControlState::HumanTakenOver { .. })
+                {
+                    return;
+                }
                 if matches!(
                     tab.control_state,
-                    TabControlState::HumanTakenOver { .. }
-                        | TabControlState::AwaitingHumanTakeover { .. }
+                    TabControlState::AwaitingHumanTakeover { .. }
                 ) && !matches!(
                     state,
                     TabControlState::HumanTakenOver { .. }

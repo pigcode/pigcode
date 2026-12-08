@@ -67,6 +67,12 @@ impl ActionReceipt {
         Self::new(ActionDelivery::NotDelivered, ActionRetry::Safe)
     }
 
+    /// Action was refused by policy, approval denial, kill-switch, or invalid parameters before
+    /// delivery and MUST NOT be retried blindly (`retryHint: "never"`).
+    pub(crate) const fn blocked() -> Self {
+        Self::new(ActionDelivery::NotDelivered, ActionRetry::NotNeeded)
+    }
+
     /// True when the input may have already reached the target application (callers must observe
     /// before retrying non-idempotent actions).
     #[must_use]
@@ -79,7 +85,7 @@ impl ActionReceipt {
         )
     }
 
-    /// Machine-readable retry guidance matching ZCode's `retry: "retry" | "reobserve" | "never"`.
+    /// Machine-readable retry guidance (`"retry" | "reobserve" | "never"`).
     #[must_use]
     pub const fn retry_hint(&self) -> &'static str {
         match self.retry {
@@ -89,7 +95,7 @@ impl ActionReceipt {
         }
     }
 
-    const fn new(delivery: ActionDelivery, retry: ActionRetry) -> Self {
+    pub(crate) const fn new(delivery: ActionDelivery, retry: ActionRetry) -> Self {
         Self {
             delivery,
             retry,
@@ -208,19 +214,20 @@ impl BackendError {
     #[must_use]
     pub fn before_delivery(self) -> Self {
         match self {
-            Self::ActionNotDelivered(_) => self,
+            Self::ActionNotDelivered(_) | Self::PermissionDenied(_) => self,
             _ => Self::ActionNotDelivered(self.to_string()),
         }
     }
 
     pub(crate) fn failed_action_receipt(&self) -> ActionReceipt {
-        if matches!(
-            self,
-            Self::ActionNotDelivered(_) | Self::NotConnected { .. }
-        ) {
-            ActionReceipt::not_delivered()
-        } else {
-            ActionReceipt::new(ActionDelivery::DeliveryUncertain, ActionRetry::ObserveFirst)
+        match self {
+            Self::PermissionDenied(_) => ActionReceipt::blocked(),
+            Self::ActionNotDelivered(_) | Self::NotConnected { .. } => {
+                ActionReceipt::not_delivered()
+            }
+            Self::NotFound(_) | Self::Execution(_) => {
+                ActionReceipt::new(ActionDelivery::DeliveryUncertain, ActionRetry::ObserveFirst)
+            }
         }
     }
 }
@@ -283,6 +290,56 @@ pub trait PlatformBackend: Send + Sync {
         window_id: Option<&str>,
         max_depth: u8,
     ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>>;
+
+    /// Reads password-field bounding boxes in desktop logical coordinates for screenshot redaction
+    /// WITHOUT disturbing the backend's AX element-ref cache.
+    fn ax_password_rects(
+        &self,
+        window_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<Vec<crate::geometry::RectI32>, BackendError>> {
+        let wid = window_id.map(str::to_owned);
+        Box::pin(async move {
+            let nodes = self.ax_snapshot(wid.as_deref(), 6).await?;
+            Ok(nodes
+                .into_iter()
+                .filter(|n| n.is_password)
+                .filter_map(|n| n.bounds)
+                .collect())
+        })
+    }
+
+    /// Resolves previously returned AX element IDs directly against cached native handles when
+    /// supported, returning fresh live attributes without minting incompatible snapshot prefixes.
+    fn resolve_ax_elements<'a>(
+        &'a self,
+        window_id: Option<&'a str>,
+        element_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<AxNode>, BackendError>> {
+        Box::pin(async move {
+            let nodes = self.ax_snapshot(window_id, 12).await?;
+            let id_set: std::collections::HashSet<&str> =
+                element_ids.iter().map(String::as_str).collect();
+            Ok(nodes
+                .into_iter()
+                .filter(|n| id_set.contains(n.id.as_str()))
+                .collect())
+        })
+    }
+
+    /// Returns true if the backend still holds a live native handle for `element_id`.
+    /// Used by `BatchRuntime` to avoid returning an empty AX diff after backend cache eviction.
+    fn ax_element_cache_contains(&self, _element_id: &str) -> bool {
+        true
+    }
+
+    /// Best-effort identity resolution for an installed-but-not-running application query
+    /// (e.g., `"Calculator"` -> `com.apple.calculator` on macOS) used by `computer_request_access`.
+    fn resolve_app_identity<'a>(
+        &'a self,
+        _app_query: &'a str,
+    ) -> BoxFuture<'a, Option<crate::policy::AppIdentity>> {
+        Box::pin(async { None })
+    }
 
     /// Returns current global logical cursor coordinates `[x, y]`.
     fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>>;

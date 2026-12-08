@@ -89,8 +89,8 @@ impl TabRuntime {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let w = width.clamp(320, 1920);
-        let h = height.clamp(200, 1280);
+        let w = width.clamp(320, 3840);
+        let h = height.clamp(200, 2160);
         Self {
             state: TabState {
                 owner_thread: None,
@@ -572,8 +572,8 @@ async fn handle_command(state: &Arc<ServerState>, cmd: BrowserCommand) {
                 let attached = {
                     let mut tabs = state.tabs.lock().await;
                     if let Some(existing) = tabs.get_mut(&tab_id) {
-                        existing.width = width.clamp(320, 1920);
-                        existing.height = height.clamp(200, 1280);
+                        existing.width = width.clamp(320, 3840);
+                        existing.height = height.clamp(200, 2160);
                         existing.scale_factor = scale_factor.clamp(1.0, 3.0);
                         existing.state.visible = visible;
                         let nav_evt = BrowserEvent::NavigationStateChanged {
@@ -635,8 +635,8 @@ async fn handle_command(state: &Arc<ServerState>, cmd: BrowserCommand) {
             let frame_evt = {
                 let mut tabs = state.tabs.lock().await;
                 if let Some(tab) = tabs.get_mut(&tab_id) {
-                    tab.width = width.clamp(320, 1920);
-                    tab.height = height.clamp(200, 1280);
+                    tab.width = width.clamp(320, 3840);
+                    tab.height = height.clamp(200, 2160);
                     tab.scale_factor = scale_factor.clamp(1.0, 3.0);
                     render_and_publish_frame(tab, &state.frame_dir)
                 } else {

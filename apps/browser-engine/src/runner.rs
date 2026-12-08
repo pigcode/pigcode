@@ -134,7 +134,7 @@ pub enum BrowserAction {
         url: String,
     },
     Snapshot {
-        #[serde(default = "default_ax_budget")]
+        #[serde(default = "default_ax_budget", alias = "maxBytes")]
         max_bytes: usize,
         #[serde(default, alias = "interactiveOnly")]
         interactive_only: bool,
@@ -147,37 +147,59 @@ pub enum BrowserAction {
     GoForward,
     Reload,
     Screenshot {
-        #[serde(default)]
+        #[serde(default, alias = "fullPage")]
         full_page: bool,
         /// Optional viewport crop `[x, y, width, height]` in CSS pixels.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clip: Option<[f64; 4]>,
         /// Optional snapshot element ref to crop the screenshot around.
-        #[serde(default, alias = "refId", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "refId",
+            alias = "ref",
+            skip_serializing_if = "Option::is_none"
+        )]
         ref_id: Option<String>,
     },
     Click {
         /// Opaque ARIA reference from the latest `Snapshot`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "refId",
+            alias = "ref",
+            skip_serializing_if = "Option::is_none"
+        )]
         ref_id: Option<String>,
         /// Fallback viewport coordinates for Canvas/WebGL controls without ARIA nodes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         coordinate: Option<[f64; 2]>,
+        #[serde(default)]
+        force: bool,
         #[serde(flatten)]
         pointer: BrowserClickOptions,
     },
     #[serde(alias = "dblclick")]
     DoubleClick {
+        #[serde(alias = "refId", alias = "ref")]
         ref_id: String,
+        #[serde(default)]
+        force: bool,
         #[serde(flatten)]
         pointer: BrowserClickOptions,
     },
     #[serde(alias = "tripleclick")]
     TripleClick {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "refId",
+            alias = "ref",
+            skip_serializing_if = "Option::is_none"
+        )]
         ref_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         coordinate: Option<[f64; 2]>,
+        #[serde(default)]
+        force: bool,
         #[serde(flatten)]
         pointer: BrowserClickOptions,
     },
@@ -187,14 +209,21 @@ pub enum BrowserAction {
         end: [f64; 2],
     },
     Hover {
+        #[serde(alias = "refId", alias = "ref")]
         ref_id: String,
+        #[serde(default)]
+        force: bool,
     },
     Select {
+        #[serde(alias = "refId", alias = "ref")]
         ref_id: String,
+        #[serde(alias = "text", alias = "label", alias = "option")]
         value: String,
     },
     Fill {
+        #[serde(alias = "refId", alias = "ref")]
         ref_id: String,
+        #[serde(alias = "value")]
         text: String,
     },
     Wait {
@@ -212,7 +241,7 @@ pub enum BrowserAction {
         url_pattern: Option<String>,
         #[serde(default, alias = "loadState", skip_serializing_if = "Option::is_none")]
         load_state: Option<LoadState>,
-        #[serde(default, alias = "ms")]
+        #[serde(default, alias = "ms", alias = "durationMs")]
         duration_ms: Option<u64>,
         #[serde(default = "default_wait_timeout", alias = "timeoutMs")]
         timeout_ms: u64,
@@ -237,13 +266,21 @@ pub enum BrowserAction {
         prompt_text: Option<String>,
     },
     Type {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "refId",
+            alias = "ref",
+            skip_serializing_if = "Option::is_none"
+        )]
         ref_id: Option<String>,
+        #[serde(alias = "value")]
         text: String,
-        #[serde(default)]
+        #[serde(default, alias = "pressEnter")]
         press_enter: bool,
     },
+    #[serde(alias = "key")]
     PressKey {
+        #[serde(alias = "press", alias = "combo")]
         key: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         modifiers: Vec<BrowserModifier>,
@@ -262,16 +299,31 @@ pub enum BrowserAction {
         delta_x: Option<f64>,
         #[serde(default, alias = "deltaY", skip_serializing_if = "Option::is_none")]
         delta_y: Option<f64>,
+        /// Ergonomic alternative to `delta_x`/`delta_y`: `"up" | "down" | "left" | "right"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<String>,
+        /// Optional scroll step multiplier when using `direction` (default `3`, ~120px/step).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        amount: Option<f64>,
     },
     ScrollTo {
+        #[serde(alias = "refId", alias = "ref")]
         ref_id: String,
     },
     UploadFile {
+        #[serde(alias = "refId", alias = "ref")]
         ref_id: String,
         paths: Vec<String>,
     },
     Eval {
+        #[serde(alias = "code", alias = "script")]
         expression: String,
+    },
+    /// Safe read-only page text extraction inside `browser_run` (matches standalone `browser_get_text`).
+    #[serde(alias = "get_page_text")]
+    GetText {
+        #[serde(default = "default_page_text_chars", alias = "maxChars")]
+        max_chars: usize,
     },
     RequestHuman {
         reason: String,
@@ -284,6 +336,10 @@ const fn default_wait_timeout() -> u64 {
 
 const fn default_ax_budget() -> usize {
     DEFAULT_MAX_AX_BYTES
+}
+
+const fn default_page_text_chars() -> usize {
+    16_000
 }
 
 impl BrowserAction {
@@ -313,6 +369,7 @@ impl BrowserAction {
             Self::ScrollTo { .. } => "browser_scroll_to",
             Self::UploadFile { .. } => "browser_upload_file",
             Self::Eval { .. } => "browser_eval",
+            Self::GetText { .. } => "browser_get_text",
             Self::RequestHuman { .. } => "browser_request_human",
         }
     }
@@ -449,12 +506,15 @@ struct ObservedPage {
     label_controls: BTreeMap<i64, i64>,
 }
 
+pub type KillSwitchCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Drives one tab through [`CdpSession`] with ref resolution and policy enforcement.
 pub struct BrowserRunner {
     cdp: Arc<CdpSession>,
     policy: Arc<RwLock<SitePolicy>>,
     approval_gate: Arc<dyn BrowserApprovalGate>,
     highlight_sink: Option<TargetHighlightSink>,
+    kill_switch_check: Option<KillSwitchCheck>,
     last_snapshot: Mutex<Option<ObservedPage>>,
     approved_confirmation_origins: Mutex<HashSet<String>>,
     batch: Mutex<()>,
@@ -486,6 +546,7 @@ impl BrowserRunner {
             policy,
             approval_gate,
             highlight_sink: None,
+            kill_switch_check: None,
             last_snapshot: Mutex::new(None),
             approved_confirmation_origins: Mutex::new(HashSet::new()),
             batch: Mutex::new(()),
@@ -493,6 +554,93 @@ impl BrowserRunner {
             current_title: Arc::new(Mutex::new(String::new())),
             local_chrome_origin: None,
         }
+    }
+
+    /// Attaches a kill-switch probe checked before every action in `run_batch_with_approval`.
+    #[must_use]
+    pub fn with_kill_switch_check(mut self, check: KillSwitchCheck) -> Self {
+        self.kill_switch_check = Some(check);
+        self
+    }
+
+    #[must_use]
+    pub fn is_kill_switch_tripped(&self) -> bool {
+        self.kill_switch_check.as_ref().is_some_and(|cb| cb())
+    }
+
+    /// Enforces `SitePolicy` (including `RequireConfirmation` approval) against the currently
+    /// loaded document before running standalone observation or mutation helpers.
+    pub async fn enforce_live_document_policy(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        tab_id: &str,
+        action_kind: &str,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<(), String> {
+        let doc = self.document().await?;
+        let req = BrowserBatchRequest {
+            tab_id: tab_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            run_id: run_id.to_owned(),
+            actions: Vec::new(),
+            stop_on_navigation: false,
+            workspace_root: None,
+        };
+        self.enforce_document_site_policy_with_approval(&doc.url, &req, approval, action_kind)
+            .await
+    }
+
+    /// Enforces hard `SitePolicy::Deny` on the currently loaded document (for read-only diagnostics).
+    pub async fn enforce_live_document_not_denied(&self) -> Result<(), String> {
+        let doc = self.document().await?;
+        self.enforce_document_site_policy(&doc.url)
+    }
+
+    /// Returns `Ok(())` only if the currently loaded document is permitted without prompting
+    /// (`Allow`, or `RequireConfirmation` whose origin was already approved in this session).
+    pub async fn enforce_live_document_permitted_without_prompt(&self) -> Result<(), String> {
+        let doc = self.document().await?;
+        if doc.url.is_empty() || doc.url.eq_ignore_ascii_case("about:blank") {
+            return Ok(());
+        }
+        match self
+            .policy_snapshot()
+            .evaluate_url(&doc.url)
+            .map_err(|e| e.to_string())?
+        {
+            SiteAccessDecision::Deny { reason } => Err(reason),
+            SiteAccessDecision::Allow => Ok(()),
+            SiteAccessDecision::RequireConfirmation { reason } => {
+                if let Some(orig) = origin_label(&doc.url)
+                    && self
+                        .approved_confirmation_origins
+                        .lock()
+                        .await
+                        .contains(&orig)
+                {
+                    Ok(())
+                } else {
+                    Err(reason)
+                }
+            }
+        }
+    }
+
+    pub(super) async fn frame_url_by_id(&self, frame_id: &str) -> Option<String> {
+        fn find_url(node: &Value, target: &str) -> Option<String> {
+            if node["frame"]["id"].as_str() == Some(target) {
+                return node["frame"]["url"].as_str().map(ToOwned::to_owned);
+            }
+            for child in node["childFrames"].as_array().into_iter().flatten() {
+                if let Some(found) = find_url(child, target) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let tree = self.cdp.call("Page.getFrameTree", json!({})).await.ok()?;
+        find_url(&tree["frameTree"], frame_id)
     }
 
     #[must_use]
@@ -1243,8 +1391,39 @@ impl BrowserRunner {
         }
         walk_children(&tree["frameTree"], &mut child_frames);
 
+        let main_url = tree["frameTree"]["frame"]
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let main_origin = origin_label(main_url);
+        let policy = self.policy_snapshot();
+        let approved = self.approved_confirmation_origins.lock().await.clone();
+
         let mut out = Vec::with_capacity(child_frames.len());
         for (frame_id, frame_url) in child_frames {
+            if !frame_url.is_empty()
+                && !frame_url.eq_ignore_ascii_case("about:blank")
+                && !frame_url.eq_ignore_ascii_case("about:srcdoc")
+            {
+                if let Some(ref origin) = self.local_chrome_origin
+                    && Self::require_chrome_origin(origin, &frame_url).is_err()
+                {
+                    continue;
+                }
+                match policy.evaluate_url(&frame_url) {
+                    Ok(SiteAccessDecision::Allow) => {}
+                    Ok(SiteAccessDecision::RequireConfirmation { .. }) => {
+                        let frame_orig = origin_label(&frame_url);
+                        let permitted = frame_orig.as_ref().is_some_and(|orig| {
+                            approved.contains(orig) || main_origin.as_ref() == Some(orig)
+                        });
+                        if !permitted {
+                            continue;
+                        }
+                    }
+                    Ok(SiteAccessDecision::Deny { .. }) | Err(_) => continue,
+                }
+            }
             if let Ok(raw_ax_tree) = self
                 .cdp
                 .call(
@@ -1315,7 +1494,7 @@ impl BrowserRunner {
             .map(str::to_ascii_lowercase)
             .filter(|s| !s.is_empty())
             .collect();
-        let matches: Vec<PrunedAxNode> = full
+        let mut matches: Vec<PrunedAxNode> = full
             .nodes
             .iter()
             .filter(|n| {
@@ -1333,18 +1512,68 @@ impl BrowserRunner {
             .take(max_results.clamp(1, 50))
             .cloned()
             .collect();
-        *self.last_snapshot.lock().await = Some(ObservedPage {
-            run_id: run_id.to_owned(),
-            thread_id: thread_id.to_owned(),
-            document,
-            snapshot: full,
-            label_controls,
-        });
+        // Preserve any prior same-document `browser_snapshot` refs instead of wiping them when
+        // `browser_find` runs: match by `(backend_dom_node_id, frame_id)` and refresh node
+        // metadata (including `is_password` and labels) while preserving existing `ref_id`s.
+        const MAX_MERGED_SNAPSHOT_NODES: usize = 2000;
+        let mut last = self.last_snapshot.lock().await;
+        if let Some(prev) = last.as_mut()
+            && prev.thread_id == thread_id
+            && prev.document == document
+        {
+            for (k, v) in label_controls {
+                prev.label_controls.insert(k, v);
+            }
+            let mut indexed_matches = Vec::with_capacity(matches.len());
+            for mut node in matches {
+                if let Some(dom_id) = node.backend_dom_node_id
+                    && let Some(existing) = prev.snapshot.nodes.iter_mut().find(|n| {
+                        n.backend_dom_node_id == Some(dom_id)
+                            && n.frame_id.as_deref() == node.frame_id.as_deref()
+                    })
+                {
+                    let kept_ref = existing.ref_id.clone();
+                    node.ref_id = kept_ref.clone();
+                    *existing = node.clone();
+                    existing.ref_id = kept_ref;
+                    indexed_matches.push(node);
+                } else if prev.snapshot.nodes.len() < MAX_MERGED_SNAPSHOT_NODES {
+                    let mut candidate = node.ref_id.clone();
+                    let mut seq = 1u32;
+                    while prev.snapshot.nodes.iter().any(|n| n.ref_id == candidate) {
+                        candidate = if seq == 1 {
+                            format!("f_{}", node.ref_id)
+                        } else {
+                            format!("f{seq}_{}", node.ref_id)
+                        };
+                        seq += 1;
+                    }
+                    node.ref_id = candidate;
+                    if let Some(dom_id) = node.backend_dom_node_id {
+                        prev.snapshot
+                            .ref_to_dom_node
+                            .insert(node.ref_id.clone(), dom_id);
+                    }
+                    prev.snapshot.nodes.push(node.clone());
+                    indexed_matches.push(node);
+                }
+            }
+            matches = indexed_matches;
+        } else {
+            *last = Some(ObservedPage {
+                run_id: run_id.to_owned(),
+                thread_id: thread_id.to_owned(),
+                document,
+                snapshot: full,
+                label_controls,
+            });
+        }
         Ok(matches)
     }
 
     /// Extracts clean readable text from `<article>` / `<main>` / `document.body` inside an isolated
-    /// execution world (safe on both built-in CEF and `local_chrome`, aligned with `cc-haha` `get_page_text`).
+    /// execution world, truncating inside JS before CDP/IPC transfer so huge pages never blow the
+    /// 16 MiB IPC frame limit.
     pub async fn extract_page_text(&self, max_chars: usize) -> Result<Value, String> {
         let _guard = self.batch.lock().await;
         if self.cdp.dialog_open() {
@@ -1354,6 +1583,10 @@ impl BrowserRunner {
             .call("Page.enable", json!({}))
             .await
             .map_err(|e| e.to_string())?;
+        self.extract_page_text_inner(max_chars).await
+    }
+
+    async fn extract_page_text_inner(&self, max_chars: usize) -> Result<Value, String> {
         let doc = self.document().await?;
         let world = self
             .cdp
@@ -1366,28 +1599,37 @@ impl BrowserRunner {
         let ctx_id = world["executionContextId"]
             .as_i64()
             .ok_or("缺少页面文本提取隔离上下文")?;
-        const EXTRACT_JS: &str = r#"(() => {
-            const root = document.querySelector('article, [role="main"], main') || document.body;
-            const text = (root ? root.innerText : '') || '';
-            return { title: document.title || '', url: location.href || '', text };
-        })()"#;
+        let cap = max_chars.clamp(256, 100_000);
+        let extract_js = format!(
+            r#"(() => {{
+                const root = document.querySelector('article, [role="main"], main') || document.body;
+                const full = (root ? root.innerText : '') || '';
+                const cap = {cap};
+                const truncated = full.length > cap;
+                const text = truncated ? full.slice(0, cap) : full;
+                return {{ title: document.title || '', url: location.href || '', text, truncated }};
+            }})()"#
+        );
         let eval = self
             .cdp
             .call(
                 "Runtime.evaluate",
                 json!({
-                    "expression": EXTRACT_JS,
+                    "expression": extract_js,
                     "contextId": ctx_id,
                     "returnByValue": true,
                 }),
             )
             .await
             .map_err(|e| e.to_string())?;
+        if eval.get("exceptionDetails").is_some() {
+            return Err("提取页面文本失败，请重新观察页面".to_owned());
+        }
         self.require_document(&doc).await?;
         let val = &eval["result"]["value"];
         let raw_text = val["text"].as_str().unwrap_or("");
-        let cap = max_chars.clamp(256, 100_000);
-        let truncated = raw_text.chars().count() > cap;
+        let truncated =
+            val["truncated"].as_bool().unwrap_or(false) || raw_text.chars().count() > cap;
         let text: String = raw_text.chars().take(cap).collect();
         Ok(json!({
             "url": val["url"].as_str().unwrap_or(&doc.url),
@@ -1425,6 +1667,21 @@ impl BrowserRunner {
         let mut cumulative_screenshot_b64: usize = 0;
 
         for (index, action) in req.actions.iter().enumerate() {
+            if self.is_kill_switch_tripped() {
+                completed = false;
+                steps.push(BrowserStepResult {
+                    index,
+                    action_kind: action.kind_name().to_owned(),
+                    ok: false,
+                    summary: "全局急停已激活，已终止后续浏览器操作".to_owned(),
+                    snapshot: None,
+                    screenshot_base64: None,
+                    screenshot_mime_type: None,
+                    diagnostics_delta: self.cdp.drain_diagnostics_delta(),
+                    awaiting_human: false,
+                });
+                break;
+            }
             let next = async {
                 if track_navigation {
                     if let Some(start) = &baseline {
@@ -1548,7 +1805,8 @@ impl BrowserRunner {
                 return Err("本机 Chrome 标签页只支持 Browser Use 内置动作".to_owned());
             }
             if let BrowserAction::Navigate { url } = action {
-                Self::require_chrome_origin(origin, url)?;
+                let normalized = normalize_browser_url(url);
+                Self::require_chrome_origin(origin, &normalized)?;
             }
         }
         // Always enforce live SitePolicy (including post-redirect RequireConfirmation/Deny) on
@@ -1594,6 +1852,8 @@ impl BrowserRunner {
 
         let summary = match action {
             BrowserAction::Navigate { url } => {
+                let normalized_url = normalize_browser_url(url);
+                let url = normalized_url.as_str();
                 match self
                     .policy_snapshot()
                     .evaluate_url(url)
@@ -1626,13 +1886,15 @@ impl BrowserRunner {
                     }
                     SiteAccessDecision::Allow => {}
                 }
+                let prev_doc = self.document().await.ok();
                 *self.last_snapshot.lock().await = None;
                 self.cdp
                     .call("Page.navigate", json!({ "url": url }))
                     .await
                     .map_err(|e| e.to_string())?;
-                *self.current_url.lock().await = url.clone();
-                self.wait_for_navigation_settled(url).await;
+                *self.current_url.lock().await = url.to_owned();
+                self.wait_for_navigation_settled(url, prev_doc.as_ref())
+                    .await;
                 format!("navigated to {url}")
             }
             BrowserAction::Snapshot {
@@ -1740,6 +2002,7 @@ impl BrowserRunner {
                     }
                     SiteAccessDecision::Allow => {}
                 }
+                let prev_doc = self.document().await.ok();
                 *self.last_snapshot.lock().await = None;
                 self.cdp
                     .call(
@@ -1748,6 +2011,8 @@ impl BrowserRunner {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
+                self.wait_for_navigation_settled(entry_url, prev_doc.as_ref())
+                    .await;
                 if want_back {
                     "已后退一页".into()
                 } else {
@@ -1755,11 +2020,18 @@ impl BrowserRunner {
                 }
             }
             BrowserAction::Reload => {
+                let prev_doc = self.document().await.ok();
+                let current = prev_doc
+                    .as_ref()
+                    .map(|d| d.url.clone())
+                    .unwrap_or_else(|| "about:blank".to_owned());
                 *self.last_snapshot.lock().await = None;
                 self.cdp
                     .call("Page.reload", json!({}))
                     .await
                     .map_err(|e| e.to_string())?;
+                self.wait_for_navigation_settled(&current, prev_doc.as_ref())
+                    .await;
                 "已重新加载当前页面".into()
             }
             BrowserAction::Screenshot {
@@ -1789,15 +2061,11 @@ impl BrowserRunner {
                         .map_err(|e| e.to_string())?;
                     let r = extract_quad_rect(&bm)
                         .ok_or_else(|| format!("元素 {reference} 没有可见边界，无法局部截图"))?;
-                    let (fx, fy) = self
-                        .frame_viewport_offset(
-                            target.frame_id.as_deref(),
-                            &target.document.frame_id,
-                        )
-                        .await;
+                    // Chromium's `DOM.getBoxModel` already returns coordinates in root-frame CSS
+                    // viewport space for same-process iframes (`kTraverseDocumentBoundaries`).
                     Some([
-                        f64::from(r[0]) + fx,
-                        f64::from(r[1]) + fy,
+                        f64::from(r[0]),
+                        f64::from(r[1]),
                         f64::from(r[2]),
                         f64::from(r[3]),
                     ])
@@ -1860,10 +2128,12 @@ impl BrowserRunner {
             BrowserAction::Click {
                 ref_id,
                 coordinate,
+                force,
                 pointer,
             } => {
                 let point = if let Some(reference) = ref_id {
-                    self.pointer_target(reference, req).await?
+                    self.pointer_target_with_options(reference, req, *force)
+                        .await?
                 } else if let Some([x, y]) = coordinate {
                     if !x.is_finite() || !y.is_finite() {
                         return Err("无效的浏览器坐标".into());
@@ -1884,12 +2154,20 @@ impl BrowserRunner {
                 self.mouse_click(point, 1, pointer).await?;
                 format!("clicked ({:.1}, {:.1})", point.0, point.1)
             }
-            BrowserAction::DoubleClick { ref_id, pointer } => {
-                let point = self.pointer_target(ref_id, req).await?;
+            BrowserAction::DoubleClick {
+                ref_id,
+                force,
+                pointer,
+            } => {
+                let point = self
+                    .pointer_target_with_options(ref_id, req, *force)
+                    .await?;
                 self.mouse_click(point, 1, pointer).await?;
                 if !self.cdp.dialog_open() {
-                    let again = self.pointer_target(ref_id, req).await?;
-                    if again != point {
+                    let again = self
+                        .pointer_target_with_options(ref_id, req, *force)
+                        .await?;
+                    if (again.0 - point.0).abs() > 3.0 || (again.1 - point.1).abs() > 3.0 {
                         return Err("双击期间目标移动，请重新观察".into());
                     }
                     self.mouse_click(again, 2, pointer).await?;
@@ -1899,10 +2177,12 @@ impl BrowserRunner {
             BrowserAction::TripleClick {
                 ref_id,
                 coordinate,
+                force,
                 pointer,
             } => {
                 let point = if let Some(reference) = ref_id {
-                    self.pointer_target(reference, req).await?
+                    self.pointer_target_with_options(reference, req, *force)
+                        .await?
                 } else if let Some([x, y]) = coordinate {
                     if !x.is_finite() || !y.is_finite() {
                         return Err("无效的浏览器坐标".into());
@@ -1970,8 +2250,10 @@ impl BrowserRunner {
                     start[0], start[1], end[0], end[1]
                 )
             }
-            BrowserAction::Hover { ref_id } => {
-                let (x, y) = self.pointer_target(ref_id, req).await?;
+            BrowserAction::Hover { ref_id, force } => {
+                let (x, y) = self
+                    .pointer_target_with_options(ref_id, req, *force)
+                    .await?;
                 self.cdp
                     .call(
                         "Input.dispatchMouseEvent",
@@ -2075,20 +2357,14 @@ impl BrowserRunner {
                     let ResolvedRef {
                         id: dom_id,
                         document,
-                        frame_id,
                         ..
                     } = self.resolve_ref(ref_str, req).await?;
                     if let Ok(bm) = self
                         .cdp
                         .call("DOM.getBoxModel", json!({ "backendNodeId": dom_id }))
                         .await
-                        && let Some(mut rect) = extract_quad_rect(&bm)
+                        && let Some(rect) = extract_quad_rect(&bm)
                     {
-                        let (fx, fy) = self
-                            .frame_viewport_offset(frame_id.as_deref(), &document.frame_id)
-                            .await;
-                        rect[0] = (rect[0] + fx as f32).max(0.0);
-                        rect[1] = (rect[1] + fy as f32).max(0.0);
                         self.emit_highlight(Some(rect), Some(format!("Type {ref_str}")));
                     }
                     self.require_document(&document).await?;
@@ -2119,11 +2395,34 @@ impl BrowserRunner {
                 coordinate,
                 delta_x,
                 delta_y,
+                direction,
+                amount,
             } => {
-                if delta_x.is_none() && delta_y.is_none() {
-                    return Err("滚动需要 delta_x 或 delta_y".into());
-                }
-                let (dx, dy) = (delta_x.unwrap_or_default(), delta_y.unwrap_or_default());
+                let explicit_deltas = delta_x.unwrap_or(0.0).abs() > f64::EPSILON
+                    || delta_y.unwrap_or(0.0).abs() > f64::EPSILON
+                    || (direction.is_none() && (delta_x.is_some() || delta_y.is_some()));
+                let (dx, dy) = if explicit_deltas {
+                    (delta_x.unwrap_or_default(), delta_y.unwrap_or_default())
+                } else if let Some(dir) = direction.as_deref() {
+                    let raw_amount = amount.unwrap_or(3.0);
+                    if !raw_amount.is_finite() || raw_amount <= 0.0 {
+                        return Err("滚动倍率 amount 必须为正数".into());
+                    }
+                    let px = raw_amount.clamp(0.5, 50.0) * 120.0;
+                    match dir.trim().to_ascii_lowercase().as_str() {
+                        "up" => (0.0, -px),
+                        "down" => (0.0, px),
+                        "left" => (-px, 0.0),
+                        "right" => (px, 0.0),
+                        other => {
+                            return Err(format!(
+                                "不支持的滚动方向 `{other}`，请使用 up/down/left/right 或 delta_x/delta_y"
+                            ));
+                        }
+                    }
+                } else {
+                    return Err("滚动需要 delta_x/delta_y 或 direction".into());
+                };
                 if !dx.is_finite() || !dy.is_finite() {
                     return Err("滚动距离必须为有限数值".into());
                 }
@@ -2264,6 +2563,10 @@ impl BrowserRunner {
                 }
                 serde_json::to_string(&res).unwrap_or_else(|_| "evaluated".to_owned())
             }
+            BrowserAction::GetText { max_chars } => {
+                let payload = self.extract_page_text_inner(*max_chars).await?;
+                serde_json::to_string(&payload).unwrap_or_default()
+            }
             BrowserAction::RequestHuman { reason } => {
                 awaiting_human = true;
                 format!("已暂停并请求人工接管：{reason}")
@@ -2293,19 +2596,51 @@ impl BrowserRunner {
         }
     }
 
-    async fn wait_for_navigation_settled(&self, target_url: &str) {
+    async fn wait_for_navigation_settled(
+        &self,
+        target_url: &str,
+        prev_doc: Option<&DocumentVersion>,
+    ) {
         let want_non_blank = !target_url.eq_ignore_ascii_case("about:blank");
-        for _ in 0..60 {
-            let expr = "JSON.stringify({ready: document.readyState, href: location.href, title: document.title})";
-            let isolated_ctx = self.isolated_world_context_id("pigcode-nav-wait").await;
-            let eval_params = match isolated_ctx {
-                Some(ctx_id) => {
-                    json!({ "expression": expr, "contextId": ctx_id, "returnByValue": true })
-                }
-                None => json!({ "expression": expr, "returnByValue": true }),
-            };
-            let Ok(eval) = self.cdp.call("Runtime.evaluate", eval_params).await else {
+        let prev_epoch = prev_doc.map(|d| d.epoch);
+        let prev_loader = prev_doc.map(|d| d.loader_id.as_str());
+        for iter in 0..60 {
+            if self.cdp.dialog_open() || self.is_kill_switch_tripped() {
                 break;
+            }
+            // Wait while a main-frame navigation is still pending, or during the first ~300ms
+            // while the renderer has not yet swapped loader/epoch so we do not immediately exit on
+            // the outgoing document's stale `readyState === "complete"`.
+            let still_previous_doc = if iter < 6
+                && let (Some(pe), Some(pl)) = (prev_epoch, prev_loader)
+                && let Ok(live) = self.document().await
+            {
+                live.epoch == pe && live.loader_id == pl
+            } else {
+                false
+            };
+            if self.cdp.main_frame_navigation_pending() || still_previous_doc {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            let expr = "JSON.stringify({ready: document.readyState, href: location.href, title: document.title})";
+            let Some(ctx_id) = self.isolated_world_context_id("pigcode-nav-wait").await else {
+                if iter < 20 {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+                break;
+            };
+            let eval_params =
+                json!({ "expression": expr, "contextId": ctx_id, "returnByValue": true });
+            let eval = match self.cdp.call("Runtime.evaluate", eval_params).await {
+                Ok(v) => v,
+                Err(_) if iter < 40 => {
+                    // Execution context is transiently destroyed mid-navigation; retry cleanly.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(_) => break,
             };
             let Some(raw_str) = eval
                 .get("result")
@@ -2321,10 +2656,11 @@ impl BrowserRunner {
                 if let Some(title) = state.get("title").and_then(Value::as_str) {
                     *self.current_title.lock().await = title.to_owned();
                 }
-                if !href.is_empty() && href != "about:blank" {
+                if !href.is_empty() && !href.eq_ignore_ascii_case("about:blank") {
                     *self.current_url.lock().await = href.to_owned();
                 }
-                let non_blank_ok = !want_non_blank || (!href.is_empty() && href != "about:blank");
+                let non_blank_ok = !want_non_blank
+                    || (!href.is_empty() && !href.eq_ignore_ascii_case("about:blank"));
                 if non_blank_ok && matches!(ready, "complete" | "interactive") {
                     break;
                 }
@@ -2541,96 +2877,114 @@ impl BrowserRunner {
         Ok(target)
     }
 
-    async fn frame_viewport_offset(
-        &self,
-        frame_id: Option<&str>,
-        main_frame_id: &str,
-    ) -> (f64, f64) {
-        let Some(target_fid) = frame_id.filter(|fid| !fid.is_empty() && *fid != main_frame_id)
-        else {
-            return (0.0, 0.0);
-        };
-        let Ok(tree) = self.cdp.call("Page.getFrameTree", json!({})).await else {
-            return (0.0, 0.0);
-        };
-        fn build_parent_map(
-            node: &Value,
-            parent_id: Option<&str>,
-            out: &mut BTreeMap<String, String>,
-        ) {
-            let cur_id = node["frame"]["id"].as_str();
-            if let (Some(cid), Some(pid)) = (cur_id, parent_id) {
-                out.insert(cid.to_owned(), pid.to_owned());
-            }
-            if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
-                for child in children {
-                    build_parent_map(child, cur_id, out);
-                }
-            }
-        }
-        let mut parents = BTreeMap::new();
-        build_parent_map(&tree["frameTree"], None, &mut parents);
-
-        let mut ox = 0.0f64;
-        let mut oy = 0.0f64;
-        let mut cur = target_fid.to_owned();
-        for _ in 0..16 {
-            if cur == main_frame_id {
-                break;
-            }
-            if let Ok(owner) = self
-                .cdp
-                .call("DOM.getFrameOwner", json!({ "frameId": cur }))
-                .await
-                && let Some(owner_node) = owner["backendNodeId"].as_i64()
-                && let Ok(bm) = self
-                    .cdp
-                    .call("DOM.getBoxModel", json!({ "backendNodeId": owner_node }))
-                    .await
-                && let Some(rect) = extract_quad_rect(&bm)
-            {
-                ox += f64::from(rect[0]);
-                oy += f64::from(rect[1]);
-            }
-            let Some(next) = parents.get(&cur).cloned() else {
-                break;
-            };
-            cur = next;
-        }
-        (ox, oy)
-    }
-
     async fn pointer_target(
         &self,
         r: &str,
         req: &BrowserBatchRequest,
     ) -> Result<(f64, f64), String> {
+        self.pointer_target_with_options(r, req, false).await
+    }
+
+    async fn pointer_target_with_options(
+        &self,
+        r: &str,
+        req: &BrowserBatchRequest,
+        force: bool,
+    ) -> Result<(f64, f64), String> {
         let target = self.resolve_ref(r, req).await?;
         let dom_id = target.id;
-        self.cdp
-            .call(
-                "DOM.scrollIntoViewIfNeeded",
-                json!({"backendNodeId":dom_id}),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let box_model = self
-            .cdp
-            .call("DOM.getBoxModel", json!({"backendNodeId":dom_id}))
-            .await
-            .map_err(|e| e.to_string())?;
-        let (fx, fy) = self
-            .frame_viewport_offset(target.frame_id.as_deref(), &target.document.frame_id)
-            .await;
-        if let Some(mut rect) = extract_quad_rect(&box_model) {
-            rect[0] = (rect[0] + fx as f32).max(0.0);
-            rect[1] = (rect[1] + fy as f32).max(0.0);
-            self.emit_highlight(Some(rect), Some(r.to_owned()));
+        // Try default scrollIntoViewIfNeeded first; if obscured (e.g. sticky header/footer) or
+        // momentarily settling, retry with center & end scroll alignments before failing.
+        let mut last_err = None;
+        for attempt in 0..3u8 {
+            if attempt == 0 {
+                self.cdp
+                    .call(
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({"backendNodeId":dom_id}),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let block = if attempt == 1 { "center" } else { "end" };
+                let target_frame = target
+                    .frame_id
+                    .as_deref()
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or(target.document.frame_id.as_str());
+                if let Ok(world) = self
+                    .cdp
+                    .call(
+                        "Page.createIsolatedWorld",
+                        json!({ "frameId": target_frame, "worldName": "pigcode-scroll" }),
+                    )
+                    .await
+                    && let Some(ctx_id) = world["executionContextId"].as_i64()
+                    && let Ok(resolved) = self
+                        .cdp
+                        .call(
+                            "DOM.resolveNode",
+                            json!({
+                                "backendNodeId": dom_id,
+                                "executionContextId": ctx_id,
+                                "objectGroup": "pigcode-scroll",
+                            }),
+                        )
+                        .await
+                    && let Some(obj_id) = resolved["object"]["objectId"].as_str()
+                {
+                    let scroll_fn = format!(
+                        "function() {{ try {{ this.scrollIntoView({{ block: '{block}', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}} }}"
+                    );
+                    drop(
+                        self.cdp
+                            .call(
+                                "Runtime.callFunctionOn",
+                                json!({
+                                    "objectId": obj_id,
+                                    "functionDeclaration": scroll_fn,
+                                    "returnByValue": true,
+                                }),
+                            )
+                            .await,
+                    );
+                    if !self.cdp.dialog_open() {
+                        drop(
+                            self.cdp
+                                .call("Runtime.releaseObject", json!({ "objectId": obj_id }))
+                                .await,
+                        );
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            let box_model = self
+                .cdp
+                .call("DOM.getBoxModel", json!({"backendNodeId":dom_id}))
+                .await
+                .map_err(|e| e.to_string())?;
+            // Chromium's `DOM.getBoxModel` already projects same-process iframe quads into root
+            // viewport CSS coordinates (`LocalToAbsoluteQuad(kTraverseDocumentBoundaries)`), so we
+            // must not add the parent `<iframe>` owner offset a second time.
+            if let Some(rect) = extract_quad_rect(&box_model) {
+                self.emit_highlight(Some(rect), Some(r.to_owned()));
+            }
+            let (cx, cy) =
+                extract_quad_center(&box_model).ok_or_else(|| format!("元素 {r} 没有可见边界"))?;
+            match self.checked_click_point(r, &target, (cx, cy), force).await {
+                Ok(pt) => return Ok(pt),
+                Err(err)
+                    if !force
+                        && attempt < 2
+                        && (err.contains("被其他元素遮挡")
+                            || err.contains("点击点不在可见视口内")) =>
+                {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let (cx, cy) =
-            extract_quad_center(&box_model).ok_or_else(|| format!("元素 {r} 没有可见边界"))?;
-        self.checked_click_point(r, &target, (cx + fx, cy + fy))
-            .await
+        Err(last_err.unwrap_or_else(|| format!("无法定位元素引用 `{r}`")))
     }
 
     async fn checked_click_point(
@@ -2638,6 +2992,7 @@ impl BrowserRunner {
         reference: &str,
         target: &ResolvedRef,
         (x, y): (f64, f64),
+        force: bool,
     ) -> Result<(f64, f64), String> {
         let unavailable = |detail| {
             format!(
@@ -2671,31 +3026,36 @@ impl BrowserRunner {
         {
             return Err(unavailable("点击点不在可见视口内".to_owned()));
         }
-        let hit = self
-            .cdp
-            .call(
-                "DOM.getNodeForLocation",
-                json!({ "x": hit_x as i32, "y": hit_y as i32 }),
-            )
-            .await
-            .map_err(|error| unavailable(error.to_string()))?;
-        let hit_id = hit["backendNodeId"]
-            .as_i64()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| unavailable("该位置没有可验证的 DOM 节点".to_owned()))?;
-        if hit_id != target.id || target.source != BrowserNodeSource::Ax {
-            let hit_frame = hit["frameId"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| unavailable("CDP 未返回命中节点所属的框架".to_owned()))?;
-            if !self
-                .valid_pointer_hit(target, hit_id, hit_frame)
+        if force {
+            self.verify_force_click_topmost_safe(&target.document, point)
+                .await?;
+        } else {
+            let hit = self
+                .cdp
+                .call(
+                    "DOM.getNodeForLocation",
+                    json!({ "x": hit_x as i32, "y": hit_y as i32 }),
+                )
                 .await
-                .map_err(unavailable)?
-            {
-                return Err(format!(
-                    "元素引用 `{reference}` 的点击点被其他元素遮挡或控件已变化，未投递鼠标事件，请重新观察"
-                ));
+                .map_err(|error| unavailable(error.to_string()))?;
+            let hit_id = hit["backendNodeId"]
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| unavailable("该位置没有可验证的 DOM 节点".to_owned()))?;
+            if hit_id != target.id || target.source != BrowserNodeSource::Ax {
+                let hit_frame = hit["frameId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| unavailable("CDP 未返回命中节点所属的框架".to_owned()))?;
+                if !self
+                    .valid_pointer_hit(target, hit_id, hit_frame)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    return Err(format!(
+                        "元素引用 `{reference}` 的点击点被其他元素遮挡或控件已变化，未投递鼠标事件，请重新观察（如确认需强制点击可传 force: true）"
+                    ));
+                }
             }
         }
         self.require_document(&target.document).await?;
@@ -2755,6 +3115,59 @@ impl BrowserRunner {
         );
         result
     }
+}
+
+fn has_explicit_url_scheme(raw: &str) -> bool {
+    let prefix = raw.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((scheme, after_colon)) = prefix.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+    {
+        return false;
+    }
+    if raw[scheme.len()..].starts_with("://") {
+        return true;
+    }
+    // Distinguish `localhost:3000` / `example.com:8080/path` / `app.local:5173` (host:port)
+    // from scheme-only URLs like `about:blank`, `javascript:alert(1)`, `data:text/html,...`.
+    if !after_colon.is_empty()
+        && after_colon.parse::<u16>().is_ok()
+        && (scheme.eq_ignore_ascii_case("localhost") || scheme.contains('.'))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn normalize_browser_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_explicit_url_scheme(trimmed) {
+        return trimmed.to_owned();
+    }
+    let host_part = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
+    let host_only = if host_part.starts_with('[') {
+        host_part
+            .find(']')
+            .map_or(host_part, |end| &host_part[..=end])
+    } else {
+        host_part.split(':').next().unwrap_or(host_part)
+    };
+    let scheme = if host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "127.0.0.1"
+        || host_only == "[::1]"
+        || host_only.ends_with(".local")
+    {
+        "http://"
+    } else {
+        "https://"
+    };
+    format!("{scheme}{trimmed}")
 }
 
 fn extract_quad_rect(box_model: &Value) -> Option<[f32; 4]> {
@@ -3089,6 +3502,7 @@ mod tests {
                     pointer: Default::default(),
                     ref_id: Some(reference),
                     coordinate: None,
+                    force: false,
                 },
                 BrowserAction::RequestHuman {
                     reason: "请完成 2FA 验证".to_owned(),
@@ -3118,6 +3532,7 @@ mod tests {
         let double = BrowserAction::DoubleClick {
             pointer: Default::default(),
             ref_id: reference.clone(),
+            force: false,
         };
         let report = runner.run_batch(fixture_batch(vec![double.clone()])).await;
         assert!(report.completed);
@@ -3127,6 +3542,7 @@ mod tests {
             double,
             BrowserAction::Hover {
                 ref_id: reference.clone(),
+                force: false,
             },
             BrowserAction::Select {
                 ref_id: reference.clone(),
@@ -3142,6 +3558,7 @@ mod tests {
             pointer: Default::default(),
             ref_id: Some(reference),
             coordinate: None,
+            force: false,
         };
         let held = runner
             .run_batch(fixture_batch(vec![click.clone(), click]))
@@ -3364,6 +3781,7 @@ mod tests {
                 pointer: Default::default(),
                 ref_id: Some(reference),
                 coordinate: None,
+                force: false,
             }])
         };
         let first = fixture_ref(&runner).await;
@@ -3388,5 +3806,38 @@ mod tests {
 
         assert!(runner.run_batch(click(current)).await.completed);
         assert_eq!(transport.clicks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn normalize_browser_url_handles_host_port_without_scheme() {
+        assert_eq!(
+            normalize_browser_url("localhost:3000"),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            normalize_browser_url("127.0.0.1:8080/api"),
+            "http://127.0.0.1:8080/api"
+        );
+        assert_eq!(
+            normalize_browser_url("app.local:5173/dashboard"),
+            "http://app.local:5173/dashboard"
+        );
+        assert_eq!(
+            normalize_browser_url("[::1]:8080/health"),
+            "http://[::1]:8080/health"
+        );
+        assert_eq!(
+            normalize_browser_url("example.com:8443/app"),
+            "https://example.com:8443/app"
+        );
+        assert_eq!(normalize_browser_url("about:blank"), "about:blank");
+        assert_eq!(
+            normalize_browser_url("javascript:alert(1)"),
+            "javascript:alert(1)"
+        );
+        assert_eq!(
+            normalize_browser_url("file:///tmp/demo.html"),
+            "file:///tmp/demo.html"
+        );
     }
 }

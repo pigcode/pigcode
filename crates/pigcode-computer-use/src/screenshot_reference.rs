@@ -51,66 +51,77 @@ impl FrameContext {
         if self.displays != current.displays {
             return false;
         }
-        fn rects_overlap(a: crate::RectI32, b: crate::RectI32) -> bool {
-            let a_r = i64::from(a.x) + i64::from(a.width);
-            let a_b = i64::from(a.y) + i64::from(a.height);
-            let b_r = i64::from(b.x) + i64::from(b.width);
-            let b_b = i64::from(b.y) + i64::from(b.height);
-            i64::from(a.x) < b_r
-                && a_r > i64::from(b.x)
-                && i64::from(a.y) < b_b
-                && a_b > i64::from(b.y)
-        }
-        fn collect_occluders<'a>(
-            list: &'a [WindowInfo],
-            target: &WindowInfo,
-        ) -> Vec<&'a WindowInfo> {
-            list.iter()
-                .take_while(|w| w.window_id != target.window_id)
-                .filter(|w| w.onscreen && !w.is_minimized && rects_overlap(w.bounds, target.bounds))
-                .collect()
-        }
         match (&self.window, &current.window) {
             (Some(a), Some(b)) => {
-                if !(a.same_window(b)
+                // Window-scoped captures remain valid as long as the target window itself has not
+                // closed, minimized, changed process identity, or moved/resized. Unrelated
+                // background/foreground windows moving (such as the host app or notifications)
+                // should not invalidate a window-scoped capture; click-time target verification
+                // independently verifies the target window at dispatch.
+                a.same_window(b)
                     && a.onscreen == b.onscreen
                     && a.is_minimized == b.is_minimized
-                    && a.bounds == b.bounds)
-                {
-                    return false;
-                }
-                // Guard window-scoped ClickImage against new/moved overlay windows occluding `a`.
-                let before = collect_occluders(&self.visible, a);
-                let after = collect_occluders(&current.visible, b);
-                before.len() == after.len()
-                    && before.iter().zip(after.iter()).all(|(x, y)| {
-                        x.same_window(y) && x.onscreen == y.onscreen && x.bounds == y.bounds
-                    })
+                    && a.bounds == b.bounds
             }
             (None, None) => {
-                let mut before = self
-                    .visible
-                    .iter()
-                    .filter(|w| w.onscreen && !w.is_minimized);
-                let mut after = current
-                    .visible
-                    .iter()
-                    .filter(|w| w.onscreen && !w.is_minimized);
-                loop {
-                    match (before.next(), after.next()) {
-                        (None, None) => return true,
-                        (Some(a), Some(b))
-                            if a.same_window(b)
-                                && a.onscreen == b.onscreen
-                                && a.bounds == b.bounds =>
-                        {
-                            continue;
-                        }
-                        _ => return false,
-                    }
-                }
+                // Display-scoped captures remain valid as long as display geometry matches;
+                // click-time target_at(point) verification enforces that the clicked window itself
+                // still matches its identity and bounds at the target coordinate.
+                true
             }
             _ => false,
+        }
+    }
+
+    /// Strict capture-time / zoom layout comparison: for display-scoped frames, ensures visible
+    /// top-level window identities and bounds did not shift during capture or before cropping.
+    pub fn matches_for_capture(&self, current: &Self) -> bool {
+        if !self.matches(current) {
+            return false;
+        }
+        if self.window.is_none() && current.window.is_none() {
+            let before_visible: Vec<_> = self
+                .visible
+                .iter()
+                .filter(|w| w.onscreen && !w.is_minimized)
+                .collect();
+            let after_visible: Vec<_> = current
+                .visible
+                .iter()
+                .filter(|w| w.onscreen && !w.is_minimized)
+                .collect();
+            return before_visible.len() == after_visible.len()
+                && before_visible
+                    .iter()
+                    .zip(&after_visible)
+                    .all(|(a, b)| a.same_window(b) && a.bounds == b.bounds);
+        }
+        true
+    }
+
+    /// Verifies that no sensitive/different window newly appeared above `target` covering `point`.
+    pub fn point_unoccluded_for(&self, current: &Self, point: [i32; 2]) -> bool {
+        let Some(target) = &current.window else {
+            return match (self.target_at(point), current.target_at(point)) {
+                (Some(a), Some(b)) => a.same_window(b) && a.bounds == b.bounds,
+                (None, None) => true,
+                _ => false,
+            };
+        };
+        let mut before_top = self
+            .visible
+            .iter()
+            .take_while(|w| w.window_id != target.window_id)
+            .filter(|w| w.onscreen && !w.is_minimized && w.bounds.contains(point[0], point[1]));
+        let mut after_top = current
+            .visible
+            .iter()
+            .take_while(|w| w.window_id != target.window_id)
+            .filter(|w| w.onscreen && !w.is_minimized && w.bounds.contains(point[0], point[1]));
+        match (before_top.next(), after_top.next()) {
+            (None, None) | (Some(_), None) => true,
+            (Some(a), Some(b)) => a.same_window(b) && a.bounds == b.bounds,
+            (None, Some(_)) => false,
         }
     }
 }
@@ -228,6 +239,32 @@ impl FrameReferences {
             .iter()
             .rev()
             .find(|r| r.thread == request.thread_id && r.source == source && !r.is_zoom)
+            .cloned()
+    }
+
+    pub fn latest_for_thread(
+        &self,
+        request: &BatchRequest,
+        window_id: Option<&str>,
+    ) -> Option<FrameReference> {
+        if let Some(wid) = window_id {
+            return self
+                .0
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.thread == request.thread_id
+                        && r.context
+                            .window
+                            .as_ref()
+                            .is_some_and(|w| w.window_id == wid)
+                })
+                .cloned();
+        }
+        self.0
+            .iter()
+            .rev()
+            .find(|r| r.thread == request.thread_id)
             .cloned()
     }
 }

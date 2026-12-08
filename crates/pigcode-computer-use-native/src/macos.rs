@@ -714,6 +714,31 @@ fn ax_belongs_to_window(element: AXUIElementRef, window: AXUIElementRef) -> bool
     false
 }
 
+type AxUiElementGetWindow = unsafe extern "C" fn(AXUIElementRef, *mut CGWindowID) -> i32;
+
+fn ax_element_window_id(element: AXUIElementRef) -> Option<CGWindowID> {
+    static GET_WINDOW: OnceLock<Option<AxUiElementGetWindow>> = OnceLock::new();
+    let func = (*GET_WINDOW.get_or_init(|| {
+        // ApplicationServices exports `_AXUIElementGetWindow` to map an AX window element directly
+        // to its exact `CGWindowID`. Probe dynamically so systems without it cleanly fall back to
+        // bounds + title matching.
+        // SAFETY: -2 is Darwin's RTLD_DEFAULT; symbol name and ABI are fixed.
+        let address = unsafe { dlsym(-2_isize as *mut c_void, c"_AXUIElementGetWindow".as_ptr()) };
+        if address.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut c_void, AxUiElementGetWindow>(address) })
+        }
+    }))?;
+    let mut wid: CGWindowID = 0;
+    // SAFETY: `element` is a verified AXUIElementRef and `wid` is a valid out-pointer.
+    if unsafe { func(element, &mut wid) } == K_AX_ERROR_SUCCESS && wid != 0 {
+        Some(wid)
+    } else {
+        None
+    }
+}
+
 fn ax_window_for(window: &WindowInfo) -> Result<CfOwned, BackendError> {
     if !ax_is_trusted() {
         return Err(BackendError::PermissionDenied(
@@ -729,18 +754,31 @@ fn ax_window_for(window: &WindowInfo) -> Result<CfOwned, BackendError> {
         return Err(not_found());
     }
     let ax_elem_ty = unsafe { AXUIElementGetTypeID() };
+    let target_cg_wid = window.window_id.parse::<CGWindowID>().ok();
     let mut candidates = Vec::new();
     for index in 0..unsafe { CFArrayGetCount(list.as_ptr()) } {
         let element = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), index) };
-        if !element.is_null()
-            && unsafe { CFGetTypeID(element) == ax_elem_ty }
-            && ax_attr_bounds(element).is_some_and(|bounds| {
-                bounds.x.abs_diff(window.bounds.x) <= 2
-                    && bounds.y.abs_diff(window.bounds.y) <= 2
-                    && bounds.width.abs_diff(window.bounds.width) <= 2
-                    && bounds.height.abs_diff(window.bounds.height) <= 2
-            })
+        if element.is_null() || unsafe { CFGetTypeID(element) != ax_elem_ty } {
+            continue;
+        }
+        // Prefer exact CGWindowID match via `_AXUIElementGetWindow` when available; if the SPI
+        // reports a different CGWindowID, skip this element rather than falling back to bounds.
+        if let Some(expected_wid) = target_cg_wid
+            && let Some(actual_wid) = ax_element_window_id(element)
         {
+            if actual_wid == expected_wid
+                && let Some(owned) = CfOwned::new(unsafe { CFRetain(element) })
+            {
+                return Ok(owned);
+            }
+            continue;
+        }
+        if ax_attr_bounds(element).is_some_and(|bounds| {
+            bounds.x.abs_diff(window.bounds.x) <= 2
+                && bounds.y.abs_diff(window.bounds.y) <= 2
+                && bounds.width.abs_diff(window.bounds.width) <= 2
+                && bounds.height.abs_diff(window.bounds.height) <= 2
+        }) {
             let title_matches =
                 ax_attr_string(element, "AXTitle").as_deref() == Some(&window.title);
             if let Some(owned) = CfOwned::new(unsafe { CFRetain(element) }) {
@@ -849,23 +887,51 @@ fn launch_background_app(path: &str) -> Result<String, BackendError> {
 }
 
 fn running_app(query: &str) -> Option<Retained<NSRunningApplication>> {
+    let trimmed = query.trim();
+    let query_stem = trimmed
+        .strip_suffix(".app")
+        .or_else(|| trimmed.strip_suffix(".APP"))
+        .unwrap_or(trimmed);
+    // Also resolve English / LaunchServices names (e.g. "Calculator" on Chinese macOS where
+    // localizedName is "计算器") to their canonical bundle ID so `focus_app` works in any locale.
+    let resolved_bundle_id =
+        resolve_launch_app(trimmed)
+            .ok()
+            .and_then(|(_, identity)| match identity {
+                AppIdentity::MacOs { bundle_id, .. } => Some(bundle_id),
+                _ => None,
+            });
     objc2::rc::autoreleasepool(|_| {
         NSWorkspace::sharedWorkspace()
             .runningApplications()
             .iter()
             .find(|app| {
-                app.bundleIdentifier()
-                    .is_some_and(|id| id.to_string().eq_ignore_ascii_case(query))
-                    || app
-                        .localizedName()
-                        .is_some_and(|name| name.to_string().eq_ignore_ascii_case(query))
+                if app.isTerminated() || app.processIdentifier() <= 0 {
+                    return false;
+                }
+                app.bundleIdentifier().is_some_and(|id| {
+                    let id_str = id.to_string();
+                    id_str.eq_ignore_ascii_case(trimmed)
+                        || resolved_bundle_id
+                            .as_deref()
+                            .is_some_and(|bid| id_str.eq_ignore_ascii_case(bid))
+                }) || app.localizedName().is_some_and(|name| {
+                    let name_str = name.to_string();
+                    name_str.eq_ignore_ascii_case(trimmed)
+                        || name_str.eq_ignore_ascii_case(query_stem)
+                }) || app.bundleURL().and_then(|u| u.path()).is_some_and(|path| {
+                    std::path::Path::new(&path.to_string())
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case(query_stem))
+                })
             })
     })
 }
 
 #[path = "macos_foreground.rs"]
 mod foreground;
-use foreground::{ForegroundGuard, ProcessInstance, background_target_required};
+use foreground::{ForegroundGuard, ProcessInstance};
 
 #[path = "macos_window_input.rs"]
 mod window_input;
@@ -880,7 +946,9 @@ use input_tests::capture_pid as CGEventPostToPid;
 /// Concrete macOS [`PlatformBackend`].
 pub struct MacOsNativeBackend {
     excluded: ExcludedWindowRegistry,
-    ax_cache: Mutex<std::collections::VecDeque<MacAxSnapshot>>,
+    /// Per-window bounded LRU cache (`window_id -> (last_access_tick, latest up to 3 snapshots)`, max 16 windows).
+    ax_cache: Mutex<HashMap<String, (u64, std::collections::VecDeque<MacAxSnapshot>)>>,
+    ax_cache_clock: std::sync::atomic::AtomicU64,
     directed_cursor: Mutex<Option<(ProcessInstance, WindowInfo, [i32; 2])>>,
 }
 
@@ -924,26 +992,53 @@ impl MacOsNativeBackend {
         set_system_ax_timeout_once();
         Self {
             excluded,
-            ax_cache: Mutex::new(std::collections::VecDeque::new()),
+            ax_cache: Mutex::new(HashMap::new()),
+            ax_cache_clock: std::sync::atomic::AtomicU64::new(1),
             directed_cursor: Mutex::new(None),
         }
     }
 
     fn focus_app(app: &str, target: &TargetContext) -> Result<ActionExecution, BackendError> {
         let app = validate_app_query(app).map_err(BackendError::before_delivery)?;
-        let pid = running_app(app).map(|app| app.processIdentifier());
+        let running = running_app(app).ok_or_else(|| {
+            BackendError::NotFound(format!("目标应用 `{app}` 尚未运行")).before_delivery()
+        })?;
+        let pid = running.processIdentifier();
         if !target
             .window
             .as_ref()
-            .is_some_and(|w| Some(w.pid as i32) == pid && !w.is_sensitive_excluded)
-            || frontmost_pid() != pid
+            .is_some_and(|w| w.pid as i32 == pid && !w.is_sensitive_excluded)
         {
-            return Err(focus_change_denied());
+            return Err(
+                BackendError::PermissionDenied("无法核实目标应用窗口权限".into()).before_delivery(),
+            );
         }
-        Ok(ActionExecution::unchanged(
-            format!("{app} 已在前台"),
-            Some(ActionVerification::ForegroundApplication),
-        ))
+        if frontmost_pid() == Some(pid) {
+            return Ok(ActionExecution::unchanged(
+                format!("{app} 已在前台"),
+                Some(ActionVerification::ForegroundApplication),
+            ));
+        }
+        #[allow(deprecated)]
+        let options = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+        let activated = objc2::rc::autoreleasepool(|_| running.activateWithOptions(options));
+        if !activated {
+            return Err(BackendError::Execution(format!(
+                "无法将 `{app}` 切换至前台"
+            )));
+        }
+        for _ in 0..12 {
+            if frontmost_pid() == Some(pid) {
+                return Ok(ActionExecution::verified(
+                    format!("已将 {app} 切换至前台"),
+                    ActionVerification::ForegroundApplication,
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(ActionExecution::submitted(format!(
+            "已请求将 {app} 切换至前台"
+        )))
     }
 
     fn list_displays_sync(&self) -> Result<Vec<DisplayInfo>, BackendError> {
@@ -1286,44 +1381,144 @@ impl MacOsNativeBackend {
             &mut elements,
         );
         {
+            let tick = self
+                .ax_cache_clock
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut cache = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.push_front(MacAxSnapshot {
+            if cache.len() >= 16
+                && !cache.contains_key(&window.window_id)
+                && let Some(evict_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&evict_key);
+            }
+            let (entry_tick, entry) = cache
+                .entry(window.window_id.clone())
+                .or_insert_with(|| (tick, std::collections::VecDeque::new()));
+            *entry_tick = tick;
+            entry.push_front(MacAxSnapshot {
                 window,
                 root,
                 elements,
             });
-            while cache.len() > 4 {
-                cache.pop_back();
+            while entry.len() > 3 {
+                entry.pop_back();
             }
         }
         Ok(nodes)
     }
 
+    fn ax_password_rects_sync(
+        &self,
+        window_id: Option<&str>,
+    ) -> Result<Vec<RectI32>, BackendError> {
+        let window = match window_id {
+            Some(id) => self.target_window(id)?,
+            None => input_window(self.list_windows_sync()?, None, None)?,
+        };
+        let root = ax_window_for(&window)?;
+        let mut rects = Vec::new();
+        let mut visited = 0usize;
+        let mut total_visited = 0usize;
+        collect_ax_password_rects(
+            root.as_ptr(),
+            0,
+            12,
+            &mut visited,
+            &mut total_visited,
+            &mut rects,
+        );
+        Ok(rects)
+    }
+
+    fn resolve_ax_elements_sync(
+        &self,
+        window_id: Option<&str>,
+        element_ids: &[String],
+    ) -> Result<Vec<AxNode>, BackendError> {
+        let capped = &element_ids[..element_ids.len().min(256)];
+        let mut out = Vec::with_capacity(capped.len());
+        for id in capped {
+            let resolved = self.with_ax_element(id, false, |window, element| {
+                if window_id.is_some_and(|wid| wid != window.window_id) {
+                    return Err(BackendError::NotFound("元素不属于指定窗口".into()));
+                }
+                Ok(ax_node_from_element(id, element.handle.as_ptr()))
+            });
+            match resolved {
+                Ok(node) => out.push(node),
+                Err(err @ BackendError::PermissionDenied(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        Ok(out)
+    }
+
+    fn ax_cache_has_element(&self, id: &str) -> bool {
+        let guard = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .values()
+            .flat_map(|(_, dq)| dq.iter())
+            .any(|snap| snap.elements.contains_key(id))
+    }
+
     fn with_ax_element<T>(
         &self,
         id: &str,
+        check_name: bool,
         operation: impl FnOnce(&WindowInfo, &MacAxElement) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        let guard = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
-        let (snapshot, element) = guard
-            .iter()
-            .find_map(|snapshot| snapshot.elements.get(id).map(|element| (snapshot, element)))
-            .ok_or_else(|| {
+        // Clone metadata & retain CF handles under the lock, then release the mutex before
+        // running blocking AX/WindowServer IPC or sleeps.
+        let (snap_window, snap_root, cloned_elem) = {
+            let tick = self
+                .ax_cache_clock
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut guard = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let mut found = None;
+            for (entry_tick, dq) in guard.values_mut() {
+                if let Some((snap, elem)) =
+                    dq.iter().find_map(|s| s.elements.get(id).map(|e| (s, e)))
+                {
+                    *entry_tick = tick;
+                    // SAFETY: both `snap.root` and `elem.handle` are live retained CF objects.
+                    let root_copy = CfOwned::new(unsafe { CFRetain(snap.root.as_ptr()) });
+                    let elem_copy = CfOwned::new(unsafe { CFRetain(elem.handle.as_ptr()) });
+                    if let (Some(root_owned), Some(elem_owned)) = (root_copy, elem_copy) {
+                        found = Some((
+                            snap.window.clone(),
+                            root_owned,
+                            MacAxElement {
+                                handle: elem_owned,
+                                role: elem.role.clone(),
+                                name: elem.name.clone(),
+                            },
+                        ));
+                    }
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
                 BackendError::NotFound("元素引用已过期，请重新获取无障碍快照".to_owned())
-            })?;
-        let window = self.target_window(&snapshot.window.window_id)?;
-        verify_window(Some(&snapshot.window), &window)?;
+            })?
+        };
+        let window = self.target_window(&snap_window.window_id)?;
+        verify_window(Some(&snap_window), &window)?;
         let root = ax_window_for(&window)?;
-        if !ax_equal(root.as_ptr(), snapshot.root.as_ptr())
-            || !ax_belongs_to_window(element.handle.as_ptr(), root.as_ptr())
-            || ax_attr_string(element.handle.as_ptr(), "AXRole").as_deref() != Some(&element.role)
-            || ax_name(element.handle.as_ptr()) != element.name
+        let name_mismatch = check_name && ax_name(cloned_elem.handle.as_ptr()) != cloned_elem.name;
+        if !ax_equal(root.as_ptr(), snap_root.as_ptr())
+            || !ax_belongs_to_window(cloned_elem.handle.as_ptr(), root.as_ptr())
+            || ax_attr_string(cloned_elem.handle.as_ptr(), "AXRole").as_deref()
+                != Some(&cloned_elem.role)
+            || name_mismatch
         {
             return Err(BackendError::NotFound(
                 "无障碍元素已变更，请重新获取快照".to_owned(),
             ));
         }
-        operation(&window, element)
+        operation(&window, &cloned_elem)
     }
 
     fn inspect_action_sync(
@@ -1333,12 +1528,9 @@ impl MacOsNativeBackend {
     ) -> Result<TargetContext, BackendError> {
         require_input_window(action, window_id)?;
         if let Some(element_id) = action.element_id() {
-            return self.with_ax_element(element_id, |window, element| {
+            return self.with_ax_element(element_id, true, |window, element| {
                 if window_id.is_some_and(|id| id != window.window_id) {
                     return Err(BackendError::NotFound("元素不属于指定窗口".into()));
-                }
-                if window.is_focused {
-                    return Err(background_target_required());
                 }
                 Ok(TargetContext {
                     window: Some(window.clone()),
@@ -1365,15 +1557,14 @@ impl MacOsNativeBackend {
             let app = running_app(validate_app_query(app)?)
                 .ok_or_else(|| BackendError::NotFound("目标应用尚未运行".into()))?;
             let pid = app.processIdentifier();
-            if frontmost_pid() != Some(pid) {
-                return Err(focus_change_denied());
-            }
             let window = match window_id {
                 Some(id) => self.target_window(id)?,
                 None => self.wait_for_app_window(pid as u32)?,
             };
             if window.pid != pid as u32 || window.is_sensitive_excluded {
-                return Err(focus_change_denied());
+                return Err(BackendError::PermissionDenied(
+                    "目标窗口属于隐私排除或安全硬阻断目标，无法聚焦".into(),
+                ));
             }
             return Ok(TargetContext {
                 window: Some(window),
@@ -1382,9 +1573,6 @@ impl MacOsNativeBackend {
         }
         let id = window_id.ok_or_else(missing_input_window)?;
         let live = self.target_window(id)?;
-        if live.is_focused {
-            return Err(background_target_required());
-        }
         let coordinate = if action.uses_cursor_position() {
             let stored = self
                 .directed_cursor
@@ -1597,7 +1785,9 @@ impl MacOsNativeBackend {
             ),
             Err(error) => !matches!(
                 error,
-                BackendError::ActionNotDelivered(_) | BackendError::NotConnected { .. }
+                BackendError::ActionNotDelivered(_)
+                    | BackendError::PermissionDenied(_)
+                    | BackendError::NotConnected { .. }
             ),
         };
         if could_have_changed_ui {
@@ -1622,7 +1812,7 @@ impl MacOsNativeBackend {
                 element_id,
                 expanded: requested,
             } => {
-                return self.with_ax_element(element_id, |window, elem| {
+                return self.with_ax_element(element_id, true, |window, elem| {
                     verify_window(target.window.as_ref(), window)
                         .map_err(BackendError::before_delivery)?;
                     let handle = elem.handle.as_ptr();
@@ -1752,7 +1942,7 @@ impl MacOsNativeBackend {
                 Ok("已核实窗口几何".into())
             }
             ComputerAction::AxPress { element_id } => {
-                self.with_ax_element(element_id, |window, elem| {
+                self.with_ax_element(element_id, true, |window, elem| {
                     verify_window(target.window.as_ref(), window)
                         .map_err(BackendError::before_delivery)?;
                     let act = cf_str("AXPress").ok_or_else(|| {
@@ -1783,7 +1973,7 @@ impl MacOsNativeBackend {
                 })
             }
             ComputerAction::AxSetValue { element_id, value } => {
-                self.with_ax_element(element_id, |window, elem| {
+                self.with_ax_element(element_id, true, |window, elem| {
                     verify_window(target.window.as_ref(), window)
                         .map_err(BackendError::before_delivery)?;
                     if ax_password_field(elem.handle.as_ptr()) {
@@ -1825,7 +2015,7 @@ impl MacOsNativeBackend {
             ComputerAction::AxPerformAction {
                 element_id,
                 ax_action,
-            } => self.with_ax_element(element_id, |window, elem| {
+            } => self.with_ax_element(element_id, true, |window, elem| {
                 verify_window(target.window.as_ref(), window)
                     .map_err(BackendError::before_delivery)?;
                 let trimmed = ax_action.trim();
@@ -1863,7 +2053,7 @@ impl MacOsNativeBackend {
                 prefix,
                 suffix,
                 selection_type,
-            } => self.with_ax_element(element_id, |window, elem| {
+            } => self.with_ax_element(element_id, true, |window, elem| {
                 verify_window(target.window.as_ref(), window)
                     .map_err(BackendError::before_delivery)?;
                 if ax_password_field(elem.handle.as_ptr()) {
@@ -2045,6 +2235,33 @@ impl PlatformBackend for MacOsNativeBackend {
         Box::pin(async move { self.ax_snapshot_sync(wid.as_deref(), max_depth) })
     }
 
+    fn ax_password_rects(
+        &self,
+        window_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<Vec<RectI32>, BackendError>> {
+        let wid = window_id.map(str::to_owned);
+        Box::pin(async move { self.ax_password_rects_sync(wid.as_deref()) })
+    }
+
+    fn resolve_ax_elements<'a>(
+        &'a self,
+        window_id: Option<&'a str>,
+        element_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<AxNode>, BackendError>> {
+        Box::pin(async move { self.resolve_ax_elements_sync(window_id, element_ids) })
+    }
+
+    fn ax_element_cache_contains(&self, element_id: &str) -> bool {
+        self.ax_cache_has_element(element_id)
+    }
+
+    fn resolve_app_identity<'a>(
+        &'a self,
+        app_query: &'a str,
+    ) -> BoxFuture<'a, Option<AppIdentity>> {
+        Box::pin(async move { resolve_launch_app(app_query).ok().map(|(_, id)| id) })
+    }
+
     fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
         Box::pin(async {
             let pt = current_cursor_point()?;
@@ -2093,10 +2310,13 @@ fn modifier_flags_checked(modifiers: &[String]) -> Result<u64, BackendError> {
     let mut flags = 0u64;
     for m in modifiers {
         match m.trim().to_ascii_lowercase().as_str() {
-            "shift" | "lshift" | "rshift" => flags |= 1 << 17,
-            "ctrl" | "control" | "lctrl" | "rctrl" => flags |= 1 << 18,
-            "alt" | "opt" | "option" | "lalt" | "ralt" => flags |= 1 << 19,
-            "cmd" | "command" | "super" | "meta" | "win" | "windows" => flags |= 1 << 20,
+            "shift" | "lshift" | "rshift" | "shift_l" | "shift_r" => flags |= 1 << 17,
+            "ctrl" | "control" | "lctrl" | "rctrl" | "control_l" | "control_r" | "ctrl_l"
+            | "ctrl_r" => flags |= 1 << 18,
+            "alt" | "opt" | "option" | "lalt" | "ralt" | "alt_l" | "alt_r" | "option_l"
+            | "option_r" => flags |= 1 << 19,
+            "cmd" | "command" | "super" | "meta" | "win" | "windows" | "super_l" | "super_r"
+            | "command_l" | "command_r" | "meta_l" | "meta_r" => flags |= 1 << 20,
             other => {
                 return Err(BackendError::Execution(format!(
                     "unsupported macOS modifier `{other}`"
@@ -2108,15 +2328,8 @@ fn modifier_flags_checked(modifiers: &[String]) -> Result<u64, BackendError> {
 }
 
 fn missing_input_window() -> BackendError {
-    BackendError::NotFound("macOS 后台输入需要从 computer_windows 取得目标 windowId".into())
+    BackendError::NotFound("macOS 窗口输入需要从 computer_windows 取得目标 windowId".into())
         .before_delivery()
-}
-
-fn focus_change_denied() -> BackendError {
-    BackendError::PermissionDenied(
-        "目标应用当前没有前台焦点，请用 windowId 定向操作后台窗口".into(),
-    )
-    .before_delivery()
 }
 
 fn is_window_input(action: &ComputerAction) -> bool {
@@ -2180,105 +2393,247 @@ fn parse_background_key_combo(combo: &str) -> Result<(u16, u64), BackendError> {
 }
 
 fn parse_macos_key_combo(combo: &str) -> Result<(u16, u64), BackendError> {
-    let parts: Vec<&str> = combo
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
+    let trimmed = combo.trim();
+    if trimmed.is_empty() {
         return Err(BackendError::Execution("empty key combo".to_owned()));
     }
-    let mut mods = Vec::new();
-    let key_part = if parts.len() > 1 {
-        for p in &parts[..parts.len() - 1] {
-            mods.push((*p).to_owned());
+    // Preserve a literal `"+"` key (standalone `"+"`, `"cmd++"`, or spaced `"cmd + +"`).
+    let (mods, key_part): (Vec<String>, &str) = if trimmed == "+" {
+        (Vec::new(), "+")
+    } else if let Some(before_last_plus) = trimmed.strip_suffix('+')
+        && let Some(prefix) = before_last_plus.trim_end().strip_suffix('+')
+    {
+        let raw_mods: Vec<&str> = prefix.split('+').map(str::trim).collect();
+        if raw_mods.is_empty() || raw_mods.iter().any(|s| s.is_empty()) {
+            return Err(BackendError::Execution(format!(
+                "invalid key combo `{trimmed}`"
+            )));
         }
-        parts[parts.len() - 1]
+        let mods = raw_mods.into_iter().map(str::to_owned).collect();
+        (mods, "+")
+    } else if trimmed.ends_with('+') || trimmed.starts_with('+') {
+        return Err(BackendError::Execution(format!(
+            "invalid key combo `{trimmed}`"
+        )));
     } else {
-        parts[0]
+        let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|s| s.is_empty()) {
+            return Err(BackendError::Execution(format!(
+                "invalid key combo `{trimmed}`"
+            )));
+        }
+        if parts.len() > 1 {
+            let mods = parts[..parts.len() - 1]
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect();
+            (mods, parts[parts.len() - 1])
+        } else {
+            (Vec::new(), parts[0])
+        }
     };
-    let flags = modifier_flags_checked(&mods)?;
-    let keycode = match key_part.to_ascii_lowercase().as_str() {
-        "return" | "enter" => 36,
-        "tab" => 48,
-        "space" => 49,
-        "backspace" | "delete" => 51,
-        "forwarddelete" | "del" => 117,
-        "escape" | "esc" => 53,
-        "home" => 115,
-        "pageup" | "pgup" => 116,
-        "end" => 119,
-        "pagedown" | "pgdn" => 121,
-        "left" | "arrowleft" => 123,
-        "right" | "arrowright" => 124,
-        "down" | "arrowdown" => 125,
-        "up" | "arrowup" => 126,
-        "f1" => 122,
-        "f2" => 120,
-        "f3" => 99,
-        "f4" => 118,
-        "f5" => 96,
-        "f6" => 97,
-        "f7" => 98,
-        "f8" => 100,
-        "f9" => 101,
-        "f10" => 109,
-        "f11" => 103,
-        "f12" => 111,
-        "a" => 0,
-        "s" => 1,
-        "d" => 2,
-        "f" => 3,
-        "h" => 4,
-        "g" => 5,
-        "z" => 6,
-        "x" => 7,
-        "c" => 8,
-        "v" => 9,
-        "b" => 11,
-        "q" => 12,
-        "w" => 13,
-        "e" => 14,
-        "r" => 15,
-        "y" => 16,
-        "t" => 17,
-        "1" | "!" => 18,
-        "2" | "@" => 19,
-        "3" | "#" => 20,
-        "4" | "$" => 21,
-        "6" | "^" => 22,
-        "5" | "%" => 23,
-        "=" | "+" | "equal" | "plus" => 24,
-        "9" | "(" => 25,
-        "7" | "&" => 26,
-        "-" | "_" | "minus" => 27,
-        "8" | "*" => 28,
-        "0" | ")" => 29,
-        "]" | "}" | "bracketright" => 30,
-        "o" => 31,
-        "u" => 32,
-        "[" | "{" | "bracketleft" => 33,
-        "i" => 34,
-        "p" => 35,
-        "l" => 37,
-        "j" => 38,
-        "'" | "\"" | "quote" => 39,
-        "k" => 40,
-        ";" | ":" | "semicolon" => 41,
-        "\\" | "|" | "backslash" => 42,
-        "," | "<" | "comma" => 43,
-        "/" | "?" | "slash" => 44,
-        "n" => 45,
-        "m" => 46,
-        "." | ">" | "period" => 47,
-        "`" | "~" | "backquote" | "grave" => 50,
+    let mut flags = modifier_flags_checked(&mods)?;
+    let (keycode, needs_shift) = match key_part.to_ascii_lowercase().as_str() {
+        "return" | "enter" => (36, false),
+        "tab" => (48, false),
+        "space" => (49, false),
+        "backspace" | "delete" => (51, false),
+        "forwarddelete" | "del" => (117, false),
+        "escape" | "esc" => (53, false),
+        "home" => (115, false),
+        "pageup" | "pgup" => (116, false),
+        "end" => (119, false),
+        "pagedown" | "pgdn" => (121, false),
+        "left" | "arrowleft" => (123, false),
+        "right" | "arrowright" => (124, false),
+        "down" | "arrowdown" => (125, false),
+        "up" | "arrowup" => (126, false),
+        "f1" => (122, false),
+        "f2" => (120, false),
+        "f3" => (99, false),
+        "f4" => (118, false),
+        "f5" => (96, false),
+        "f6" => (97, false),
+        "f7" => (98, false),
+        "f8" => (100, false),
+        "f9" => (101, false),
+        "f10" => (109, false),
+        "f11" => (103, false),
+        "f12" => (111, false),
+        "a" => (0, false),
+        "s" => (1, false),
+        "d" => (2, false),
+        "f" => (3, false),
+        "h" => (4, false),
+        "g" => (5, false),
+        "z" => (6, false),
+        "x" => (7, false),
+        "c" => (8, false),
+        "v" => (9, false),
+        "b" => (11, false),
+        "q" => (12, false),
+        "w" => (13, false),
+        "e" => (14, false),
+        "r" => (15, false),
+        "y" => (16, false),
+        "t" => (17, false),
+        "1" => (18, false),
+        "!" => (18, true),
+        "2" => (19, false),
+        "@" => (19, true),
+        "3" => (20, false),
+        "#" => (20, true),
+        "4" => (21, false),
+        "$" => (21, true),
+        "6" => (22, false),
+        "^" => (22, true),
+        "5" => (23, false),
+        "%" => (23, true),
+        "=" | "equal" => (24, false),
+        "+" | "plus" => (24, true),
+        "9" => (25, false),
+        "(" => (25, true),
+        "7" => (26, false),
+        "&" => (26, true),
+        "-" | "minus" => (27, false),
+        "_" => (27, true),
+        "8" => (28, false),
+        "*" => (28, true),
+        "0" => (29, false),
+        ")" => (29, true),
+        "]" | "bracketright" => (30, false),
+        "}" => (30, true),
+        "o" => (31, false),
+        "u" => (32, false),
+        "[" | "bracketleft" => (33, false),
+        "{" => (33, true),
+        "i" => (34, false),
+        "p" => (35, false),
+        "l" => (37, false),
+        "j" => (38, false),
+        "'" | "quote" => (39, false),
+        "\"" => (39, true),
+        "k" => (40, false),
+        ";" | "semicolon" => (41, false),
+        ":" => (41, true),
+        "\\" | "backslash" => (42, false),
+        "|" => (42, true),
+        "," | "comma" => (43, false),
+        "<" => (43, true),
+        "/" | "slash" => (44, false),
+        "?" => (44, true),
+        "n" => (45, false),
+        "m" => (46, false),
+        "." | "period" => (47, false),
+        ">" => (47, true),
+        "`" | "backquote" | "grave" => (50, false),
+        "~" => (50, true),
         other => {
             return Err(BackendError::Execution(format!(
                 "unsupported macOS key name `{other}`"
             )));
         }
     };
+    if needs_shift {
+        flags |= 1 << 17; // kCGEventFlagMaskShift
+    }
     Ok((keycode, flags))
+}
+
+fn ax_node_from_element(id: &str, elem: AXUIElementRef) -> AxNode {
+    let role = ax_attr_string(elem, "AXRole").unwrap_or_else(|| "AXUnknown".to_owned());
+    let is_password = ax_password_field(elem);
+    let name = ax_name(elem);
+    let value = if is_password {
+        Some("[REDACTED]".to_owned())
+    } else {
+        ax_attr_string(elem, "AXValue")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect())
+    };
+    let bounds = ax_attr_bounds(elem);
+    let enabled = ax_attr_bool(elem, "AXEnabled");
+    let focused = ax_attr_bool(elem, "AXFocused");
+    let actions = ax_action_names(elem);
+    let supports_press = actions.iter().any(|a| a == "AXPress")
+        || matches!(
+            role.as_str(),
+            "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXLink"
+        );
+    let supports_set_value = !is_password && ax_can_set_value(elem);
+    AxNode {
+        checked: ax_state(elem, &role, false).map(|(_, v)| v),
+        expanded: ax_state(elem, &role, true).map(|(_, v)| v),
+        id: id.to_owned(),
+        role,
+        name,
+        value,
+        bounds,
+        enabled,
+        focused,
+        is_password,
+        supports_press,
+        supports_set_value,
+        actions,
+    }
+}
+
+fn collect_ax_password_rects(
+    elem: AXUIElementRef,
+    depth: u8,
+    max_depth: u8,
+    visited: &mut usize,
+    total_visited: &mut usize,
+    rects: &mut Vec<RectI32>,
+) {
+    const MAX_VISITED: usize = 1000;
+    const MAX_TOTAL_VISITED: usize = 2500;
+    if depth > max_depth
+        || *visited >= MAX_VISITED
+        || *total_visited >= MAX_TOTAL_VISITED
+        || elem.is_null()
+    {
+        return;
+    }
+    *total_visited += 1;
+    let role = ax_attr_string(elem, "AXRole").unwrap_or_default();
+    if !matches!(role.as_str(), "AXGroup" | "AXUnknown" | "AXScrollArea") {
+        *visited += 1;
+    }
+    if ax_password_field(elem)
+        && let Some(bounds) = ax_attr_bounds(elem)
+    {
+        rects.push(bounds);
+    }
+    if depth < max_depth
+        && *visited < MAX_VISITED
+        && *total_visited < MAX_TOTAL_VISITED
+        && let Some(children) = ax_copy_attr(elem, "AXChildren")
+    {
+        // SAFETY: verifies CFArray type ID before iterating child AXUIElementRefs.
+        unsafe {
+            if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                let ax_ty = AXUIElementGetTypeID();
+                let count = CFArrayGetCount(children.as_ptr());
+                for i in 0..count {
+                    if *visited >= MAX_VISITED || *total_visited >= MAX_TOTAL_VISITED {
+                        break;
+                    }
+                    let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                    if !child.is_null() && CFGetTypeID(child) == ax_ty {
+                        collect_ax_password_rects(
+                            child,
+                            depth + 1,
+                            max_depth,
+                            visited,
+                            total_visited,
+                            rects,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn walk_ax_tree(
@@ -2289,7 +2644,7 @@ fn walk_ax_tree(
     nodes: &mut Vec<AxNode>,
     cache: &mut HashMap<String, MacAxElement>,
 ) {
-    const MAX_NODES: usize = 150;
+    const MAX_NODES: usize = 300;
     if depth > max_depth || nodes.len() >= MAX_NODES || elem.is_null() {
         return;
     }

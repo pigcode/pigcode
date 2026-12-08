@@ -78,15 +78,17 @@ pub(super) struct ProcessInstance {
 
 impl ProcessInstance {
     pub(super) fn read(pid: i32) -> Option<Self> {
-        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
-        if app.isTerminated() {
-            return None;
-        }
-        let launch = kernel_process_start_us(pid).or_else(|| {
-            app.launchDate()
-                .map(|d| d.timeIntervalSince1970().to_bits())
-        })?;
-        Some(Self { pid, launch })
+        objc2::rc::autoreleasepool(|_| {
+            let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+            if app.isTerminated() {
+                return None;
+            }
+            let launch = kernel_process_start_us(pid).or_else(|| {
+                app.launchDate()
+                    .map(|d| d.timeIntervalSince1970().to_bits())
+            })?;
+            Some(Self { pid, launch })
+        })
     }
 
     pub(super) fn is_current(self) -> bool {
@@ -135,6 +137,7 @@ enum Finish {
 pub(super) struct ForegroundGuard {
     original: ProcessInstance,
     input_epoch: u64,
+    target_was_foreground: bool,
 }
 
 impl ForegroundGuard {
@@ -147,16 +150,15 @@ impl ForegroundGuard {
         target_pid: Option<i32>,
     ) -> Result<Self, BackendError> {
         let original = sample.frontmost.ok_or_else(|| {
-            BackendError::NotFound("无法确认用户当前的前台应用，已停止后台操作".into())
+            BackendError::NotFound("无法确认用户当前的前台应用，已停止桌面操作".into())
                 .before_delivery()
         })?;
-        if target_pid == Some(original.pid) {
-            return Err(background_target_required());
-        }
+        let target_was_foreground = target_pid == Some(original.pid);
         Ok(Self {
             original,
             // Keep the earliest sample. Input during the observation also vetoes restoration.
             input_epoch: sample.input_before,
+            target_was_foreground,
         })
     }
 
@@ -174,10 +176,16 @@ impl ForegroundGuard {
     }
 
     fn finish_decision(&self, sample: ForegroundSample, target: Option<ProcessInstance>) -> Finish {
-        if sample.frontmost == Some(self.original) {
-            // Typing and pointer activity in a separate app may continue throughout the action.
+        if sample.frontmost == Some(self.original)
+            && (!self.target_was_foreground
+                || (sample.input_before == self.input_epoch
+                    && sample.input_after == self.input_epoch))
+        {
+            // Typing and pointer activity in a separate app may continue throughout a background
+            // action; for an already-foreground target, concurrent physical input yields control.
             Finish::Preserved
-        } else if target.is_some()
+        } else if !self.target_was_foreground
+            && target.is_some()
             && sample.frontmost == target
             && sample.input_before == self.input_epoch
             && sample.input_after == self.input_epoch
@@ -192,11 +200,13 @@ impl ForegroundGuard {
         // Input posting is asynchronous. Give the receiver time to process a possible activation.
         std::thread::sleep(Duration::from_millis(60));
         self.finish_with(target, ForegroundSample::read, |original| {
-            let app = NSRunningApplication::runningApplicationWithProcessIdentifier(original.pid);
-            let activated = original.is_current()
-                && app.is_some_and(|app| {
-                    app.activateWithOptions(NSApplicationActivationOptions::empty())
-                });
+            #[allow(deprecated)]
+            let options = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+            let activated = objc2::rc::autoreleasepool(|_| {
+                let app =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(original.pid);
+                original.is_current() && app.is_some_and(|app| app.activateWithOptions(options))
+            });
             activated
                 && (0..6).any(|_| {
                     if frontmost_pid().and_then(ProcessInstance::read) == Some(original) {
@@ -231,19 +241,12 @@ impl ForegroundGuard {
             Finish::RestoreOriginal => {}
         }
         if restore(self.original) {
-            return Err(BackendError::Execution(
-                "后台目标曾取得前台，已恢复原应用。请核对操作结果后再继续".into(),
-            ));
+            return Ok(());
         }
         Err(BackendError::Execution(
             "后台目标曾取得前台，无法安全恢复原应用。请先核对焦点和操作结果".into(),
         ))
     }
-}
-
-pub(super) fn background_target_required() -> BackendError {
-    BackendError::PermissionDenied("目标应用正在前台使用，请选择后台应用及其窗口".into())
-        .before_delivery()
 }
 
 #[cfg(test)]
@@ -269,8 +272,32 @@ mod tests {
     }
 
     #[test]
-    fn protects_foreground_editor_and_allows_its_concurrent_input() {
-        assert!(ForegroundGuard::from_sample(sample(TARGET, 1, 1), Some(TARGET.pid)).is_err());
+    fn protects_foreground_editor_and_allows_authorized_foreground_target() {
+        // Operating on an already-focused authorized target is permitted while still detecting
+        // unexpected user focus switches away from that target.
+        let fg_guard =
+            ForegroundGuard::from_sample(sample(TARGET, 1, 1), Some(TARGET.pid)).unwrap();
+        assert!(fg_guard.verify_frontmost(Some(TARGET)).is_ok());
+        assert!(fg_guard.verify_frontmost(Some(EDITOR)).is_err());
+        assert!(
+            fg_guard
+                .finish_with(
+                    Some(TARGET),
+                    || sample(TARGET, 1, 1),
+                    |_| panic!("target stayed in front")
+                )
+                .is_ok()
+        );
+        assert!(
+            fg_guard
+                .finish_with(
+                    Some(TARGET),
+                    || sample(EDITOR, 1, 2),
+                    |_| panic!("user switched away")
+                )
+                .is_err()
+        );
+
         let guard = ForegroundGuard::from_sample(sample(EDITOR, 1, 2), Some(TARGET.pid)).unwrap();
         assert!(guard.verify_frontmost(Some(EDITOR)).is_ok());
         assert!(guard.verify_frontmost(Some(TARGET)).is_err());
@@ -299,8 +326,12 @@ mod tests {
                 true
             },
         );
-        assert!(matches!(result, Err(BackendError::Execution(_))));
+        assert!(result.is_ok());
         assert_eq!(count.get(), 1);
+
+        let mut samples = [sample(TARGET, 1, 1), sample(TARGET, 1, 1)].into_iter();
+        let failed_restore = guard.finish_with(Some(TARGET), || samples.next().unwrap(), |_| false);
+        assert!(matches!(failed_restore, Err(BackendError::Execution(_))));
 
         let mut samples = [sample(TARGET, 1, 1), sample(TARGET, 1, 2)].into_iter();
         assert!(

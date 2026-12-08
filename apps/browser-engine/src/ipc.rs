@@ -232,13 +232,16 @@ impl AgentTabGuard {
                 self.ticket = Some(ticket.to_owned());
             }
             AgentControlOp::Dismiss if human && self.ticket.as_deref() == Some(ticket) => {
+                // Only transition back to Idle when the tab was awaiting takeover (the user did
+                // not actively claim `HumanTakenOver`); prevents aborted/timed-out requests from
+                // permanently stranding the tab.
+                if matches!(state, TabControlState::AwaitingHumanTakeover { .. }) {
+                    *state = TabControlState::Idle;
+                }
                 self.ticket = None;
             }
             AgentControlOp::Return if human && self.ticket.as_deref() == Some(ticket) => {
-                *state = TabControlState::AgentControlled {
-                    thread_id: thread.to_owned(),
-                    run_id: run.to_owned(),
-                };
+                *state = TabControlState::Idle;
                 self.ticket = None;
             }
             AgentControlOp::Pause if self.permits(ticket, state) => {
@@ -252,7 +255,11 @@ impl AgentTabGuard {
                 *state = TabControlState::Idle;
                 self.ticket = None;
             }
-            AgentControlOp::Close | AgentControlOp::Diagnostics if self.permits(ticket, state) => {}
+            AgentControlOp::Close
+                if self.permits(ticket, state)
+                    || (matches!(state, TabControlState::Idle) && self.ticket.is_none())
+                    || matches!(state, TabControlState::AwaitingHumanTakeover { .. }) => {}
+            AgentControlOp::Diagnostics if self.permits(ticket, state) => {}
             _ => return Err("标签页控制权已变化，人工接管后需要用户明确交还"),
         }
         self.owner.get_or_insert_with(|| thread.to_owned());
@@ -619,5 +626,24 @@ mod agent_control_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn dismiss_restores_awaiting_takeover_to_idle_without_overriding_active_human() {
+        let mut tab = AgentTabGuard::default();
+        let mut state = TabControlState::Idle;
+        tab.transition(&mut state, AgentControlOp::Ask, "chat-a", "run-a", "q1")
+            .unwrap();
+        assert!(matches!(
+            state,
+            TabControlState::AwaitingHumanTakeover { .. }
+        ));
+        // Aborted/dismissed Ask returns to Idle so subsequent calls do not deadlock.
+        tab.transition(&mut state, AgentControlOp::Dismiss, "chat-a", "run-a", "q1")
+            .unwrap();
+        assert_eq!(state, TabControlState::Idle);
+        tab.transition(&mut state, AgentControlOp::Begin, "chat-a", "run-a", "t2")
+            .unwrap();
+        assert!(tab.permits("t2", &state));
     }
 }

@@ -8,7 +8,7 @@ pub struct OfficialBuiltinSkill {
     pub content: &'static str,
 }
 
-pub const OFFICIAL_SKILLS_SENTINEL: &str = ".official-skills-v1";
+pub const OFFICIAL_SKILLS_SENTINEL: &str = ".official-skills-v2";
 
 pub const OFFICIAL_BUILTIN_SKILLS: &[OfficialBuiltinSkill] = &[
     OfficialBuiltinSkill {
@@ -35,9 +35,10 @@ metadata:
 
 ## 2. 语义观察与精准交互
 1. **先观测再行动**：用 `browser_snapshot(filter="interactive")` 获取精简 ARIA 快照（自动穿透同源/嵌入 `iframe` 并附带 `frameId`），对所有表单/按钮优先使用最新快照的 `refId` 执行 `browser_run`。
-2. **只读断言用 `browser_query`**：检查元素数量、可见性、禁用状态、`data-testid`、文本或属性时，使用 `browser_query`（在隔离世界只读执行，零副作用、无需 `browser_eval` 确认）。
+2. **只读断言用 `browser_query`**：检查元素数量、可见性、禁用状态、`data-testid`、文本或属性时，使用 `browser_query`（在隔离世界只读执行，零副作用、无需在 `browser_run` 中执行 `eval` 确认）。
 3. **精准等待拒绝盲等**：异步渲染或路由跳转后，在 `browser_run` 中使用 `wait(selector=..., selector_state="visible"|"detached")`, `wait(url_pattern=...)`, `wait(load_state="load")` 或 `expect_navigation`，避免无意义的固定睡眠。
-4. **剪贴板与文件操作隔离**：网页文本复制粘贴优先使用 `browser_clipboard`（独立虚拟剪贴板，绝不污染宿主机剪贴板）；文件下载使用 `wait_for_download` + `browser_list_downloads`；媒体抓取使用 `browser_download_media`；上传截图或测试图片使用 `browser_upload_image`。
+4. **动作字段规范**：`browser_run.actions` 每步以 `action` 标识（如 `click`、`fill`、`select`、`type`、`press_key`、`scroll`、`wait`、`dialog`、`get_text`、`eval`），引用字段推荐使用 `ref_id`（同时兼容 `refId`/`ref`）。
+5. **剪贴板与文件操作隔离**：网页文本复制粘贴优先使用 `browser_clipboard`（独立虚拟剪贴板，绝不污染宿主机剪贴板）；文件下载使用 `wait_for_download` + `browser_list_downloads`；媒体抓取使用 `browser_download_media`；上传截图或测试图片使用 `browser_upload_image`。
 
 ## 3. 验收与取证
 1. 每次关键路径完成后，调用 `browser_console_messages(onlyErrors=true)` 与 `browser_network_requests(onlyErrors=true)`，确认零未捕获异常及零意外 4xx/5xx 请求。
@@ -100,16 +101,18 @@ metadata:
 1. 用 `computer_ax_snapshot(windowId=...)` 读取控件树（默认自动增量 diff，仅返回新增/变更节点以节省上下文；需要全量树时传 `disableDiffing=true`）。
 2. 需要查看某控件完整未截断属性与操作系统声明动作列表时，调用 `computer_ax_elements`。
 3. 优先调用语义动作：
-   - 通用点击/展开/菜单：`computer_ax_press` 或 `computer_ax_perform_action(elementId=..., axAction=...)`（如 `AXShowMenu`、`AXConfirm`、`AXIncrement`）。
+   - 通用点击/展开/菜单：`computer_ax_press` 或 `computer_ax_perform_action(elementId=..., action=...)`（如 `AXShowMenu`、`AXConfirm`、`AXIncrement`；也兼容 `axAction`）。
    - 文本写入：`computer_ax_set_value`（带回读校验）。
    - 精准选区/光标定位：`computer_ax_select_text(elementId=..., text=..., prefix=..., suffix=..., selectionType="text"|"cursor_before"|"cursor_after")`。
    - 长文本/富文本输入：`computer_paste(text=..., format="text"|"markdown"|"html", windowId=...)`，自动备份并恢复用户原剪贴板。
+   - 常用单步操作也可直接调用便捷工具 `computer_click`、`computer_type`、`computer_key`、`computer_scroll`。
 
 ## 3. 批处理与安全回执检查
 1. 组合多步操作使用 `computer_run(windowId=..., returnState="compact", actions=[...])`，可在单轮返回执行后的增量 AX 状态 `postState`，减少往返轮次。
 2. **必须核查每步的 `actionSent` 与 `retryHint`**：
-   - `retryHint == "safe_to_retry"`（动作未投递）：可安全重试。
+   - `retryHint == "retry"`（动作未投递且可重试）：修正前置条件后可安全重试。
    - `retryHint == "reobserve"`（已投递但未回读验证，或结果不确定）：**禁止直接重试**，必须先重新截图或获取 AX 快照确认界面状态。
+   - `retryHint == "never"`（已被安全策略硬阻断、用户拒绝、或动作已核实完成）：**禁止重试**，立即向用户说明情况。
 3. 密码管理器、终端、系统安全提示与 Pigcode 自身窗口受硬阻断保护，切勿尝试绕过。
 "#,
     },

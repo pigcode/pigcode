@@ -976,7 +976,7 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         );
     }
 
-    // 6a. Under `PermissionMode::FullAccess` (ZCode yolo parity), non-hard-blocked browser_eval
+    // 6a. Under `PermissionMode::FullAccess`, non-hard-blocked browser_eval
     // and computer_run actions auto-approve immediately without interrupting the user.
     let approvals = runtime.scheduler().expect("scheduler").approvals().clone();
     let mut events = runtime.scheduler().expect("scheduler").subscribe_events();

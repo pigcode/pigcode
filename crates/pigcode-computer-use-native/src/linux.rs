@@ -1200,6 +1200,82 @@ impl PlatformBackend for LinuxNativeBackend {
         })
     }
 
+    fn ax_password_rects(
+        &self,
+        window_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<Vec<RectI32>, BackendError>> {
+        let window_id = window_id.map(str::to_owned);
+        Box::pin(async move {
+            self.check_accessibility_window(window_id.as_deref())?;
+            let x11_window = match window_id.as_deref() {
+                Some(id) if !id.starts_with("atspi:") => {
+                    Some(self.snapshot_target(self.list_windows_sync()?, Some(id))?)
+                }
+                None => {
+                    let windows = self.list_windows_sync().unwrap_or_default();
+                    if self.headless_display || windows.iter().any(|window| window.is_focused) {
+                        Some(self.snapshot_target(windows, None)?)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let (nodes, _refs) = with_atspi_deadline(atspi::snapshot(
+                window_id.as_deref(),
+                x11_window.as_ref(),
+                6,
+            ))
+            .await?;
+            Ok(nodes
+                .into_iter()
+                .filter(|n| n.is_password)
+                .filter_map(|n| n.bounds)
+                .collect())
+        })
+    }
+
+    fn resolve_ax_elements<'a>(
+        &'a self,
+        window_id: Option<&'a str>,
+        element_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<AxNode>, BackendError>> {
+        let window_id = window_id.map(str::to_owned);
+        let ids: Vec<String> = element_ids.iter().take(256).cloned().collect();
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(ids.len());
+            let started = std::time::Instant::now();
+            for id in &ids {
+                if started.elapsed() >= std::time::Duration::from_secs(10) {
+                    break;
+                }
+                let element = match self.element_ref(id, window_id.as_deref()) {
+                    Ok(element) => element,
+                    Err(err @ BackendError::PermissionDenied(_)) => return Err(err),
+                    Err(_) => continue,
+                };
+                match with_atspi_deadline(atspi::resolve_node(id, &element)).await {
+                    Ok(node) => out.push(node),
+                    Err(err @ BackendError::PermissionDenied(_)) => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn ax_element_cache_contains(&self, element_id: &str) -> bool {
+        self.ax_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(element_id)
+    }
+
+    fn resolve_app_identity(&self, app: &str) -> BoxFuture<'_, Option<AppIdentity>> {
+        let query = app.to_owned();
+        Box::pin(async move { resolve_linux_launch_target(&query).ok().map(|(_, id)| id) })
+    }
+
     fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
         Box::pin(async { self.cursor_position_sync() })
     }

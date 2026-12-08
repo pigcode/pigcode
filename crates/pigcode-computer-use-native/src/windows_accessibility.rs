@@ -323,6 +323,88 @@ pub(super) fn snapshot(
     Ok((snapshot.rows, snapshot.refs))
 }
 
+pub(super) fn resolve_node(id: &str, reference: &ElementRef) -> Result<AxNode, BackendError> {
+    let _apartment = Apartment::enter()?;
+    let (walker, root) = open_window(&reference.window)?;
+    let mut element = root;
+    for index in &reference.path {
+        element = unsafe { walker.GetFirstChildElement(&element) }.map_err(uia_error)?;
+        for _ in 0..*index {
+            element = unsafe { walker.GetNextSiblingElement(&element) }.map_err(uia_error)?;
+        }
+    }
+    if unsafe { element.CurrentProcessId() }.map_err(uia_error)? as u32 != reference.window.pid {
+        return Err(BackendError::NotFound("UIA 元素所属进程已变化".to_owned()));
+    }
+    let live_id = identity(&element)?;
+    if live_id.runtime_id != reference.identity.runtime_id
+        || live_id.control_type != reference.identity.control_type
+    {
+        return Err(BackendError::NotFound(
+            "UIA 元素已变更，请重新观察".to_owned(),
+        ));
+    }
+    let value_source = if live_id.password {
+        None
+    } else {
+        value_pattern(&element)
+    };
+    let value = if live_id.password {
+        Some("[REDACTED]".to_owned())
+    } else {
+        value_source
+            .as_ref()
+            .and_then(|pattern| unsafe { pattern.CurrentValue() }.ok())
+            .map(|s| s.to_string().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty())
+    };
+    let bounds = unsafe { element.CurrentBoundingRectangle() }
+        .ok()
+        .map(|bounds| {
+            RectI32::new(
+                bounds.left,
+                bounds.top,
+                bounds.right.saturating_sub(bounds.left).max(0) as u32,
+                bounds.bottom.saturating_sub(bounds.top).max(0) as u32,
+            )
+        });
+    let role = unsafe { element.CurrentLocalizedControlType() }.map_or_else(
+        |_| format!("UIA {}", live_id.control_type.0),
+        |role| role.to_string(),
+    );
+    let supports_press = press_pattern(&element).is_some();
+    let supports_set_value = value_source.as_ref().is_some_and(is_writable)
+        && (!is_native_winforms_control(&element, "EDIT") || legacy_pattern(&element).is_some());
+    let mut actions = Vec::new();
+    if supports_press {
+        actions.push("Invoke".to_owned());
+    }
+    if supports_set_value {
+        actions.push("SetValue".to_owned());
+    }
+    if control_state(&element, false).is_some() {
+        actions.push("Toggle".to_owned());
+    }
+    if control_state(&element, true).is_some() {
+        actions.push("ExpandCollapse".to_owned());
+    }
+    Ok(AxNode {
+        id: id.to_owned(),
+        role,
+        name: (!live_id.name.is_empty()).then_some(live_id.name),
+        value,
+        bounds,
+        checked: control_state(&element, false),
+        expanded: control_state(&element, true),
+        enabled: unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool()),
+        focused: unsafe { element.CurrentHasKeyboardFocus() }.is_ok_and(|v| v.as_bool()),
+        is_password: live_id.password,
+        supports_press,
+        supports_set_value,
+        actions,
+    })
+}
+
 enum PressPattern {
     Invoke(IUIAutomationInvokePattern),
     Toggle(IUIAutomationTogglePattern),

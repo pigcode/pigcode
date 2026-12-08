@@ -961,6 +961,7 @@ impl PlatformBackend for WindowsNativeBackend {
         let backend = self.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
+                let _dpi = PhysicalDpi::enter();
                 let window =
                     input_window(backend.list_windows_sync()?, window_id.as_deref(), None)?;
                 let (nodes, refs) = uia::snapshot(&window, max_depth)?;
@@ -970,6 +971,72 @@ impl PlatformBackend for WindowsNativeBackend {
             .await
             .map_err(|err| BackendError::Execution(format!("UI Automation worker: {err}")))?
         })
+    }
+
+    fn ax_password_rects(
+        &self,
+        window_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<Vec<RectI32>, BackendError>> {
+        let window_id = window_id.map(str::to_owned);
+        let backend = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let _dpi = PhysicalDpi::enter();
+                let window =
+                    input_window(backend.list_windows_sync()?, window_id.as_deref(), None)?;
+                let (nodes, _refs) = uia::snapshot(&window, 6)?;
+                Ok(nodes
+                    .into_iter()
+                    .filter(|n| n.is_password)
+                    .filter_map(|n| n.bounds)
+                    .collect())
+            })
+            .await
+            .map_err(|err| BackendError::Execution(format!("UI Automation worker: {err}")))?
+        })
+    }
+
+    fn resolve_ax_elements<'a>(
+        &'a self,
+        window_id: Option<&'a str>,
+        element_ids: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<AxNode>, BackendError>> {
+        let window_id = window_id.map(str::to_owned);
+        let ids: Vec<String> = element_ids.iter().take(256).cloned().collect();
+        let backend = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let _dpi = PhysicalDpi::enter();
+                let mut out = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    let reference = match backend.action_ref(id, window_id.as_deref()) {
+                        Ok(reference) => reference,
+                        Err(err @ BackendError::PermissionDenied(_)) => return Err(err),
+                        Err(_) => continue,
+                    };
+                    match uia::resolve_node(id, &reference) {
+                        Ok(node) => out.push(node),
+                        Err(err @ BackendError::PermissionDenied(_)) => return Err(err),
+                        Err(_) => {}
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|err| BackendError::Execution(format!("UI Automation worker: {err}")))?
+        })
+    }
+
+    fn ax_element_cache_contains(&self, element_id: &str) -> bool {
+        self.ax_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(element_id)
+    }
+
+    fn resolve_app_identity(&self, app: &str) -> BoxFuture<'_, Option<AppIdentity>> {
+        let query = app.to_owned();
+        Box::pin(async move { resolve_windows_launch_target(&query).ok().map(|(_, id)| id) })
     }
 
     fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {

@@ -1210,6 +1210,8 @@ pub fn is_high_risk_shortcut(combo: &str) -> bool {
     let has = |token: &str| normalized.iter().any(|p| p == token);
     let has_meta = has("cmd")
         || has("command")
+        || has("command_l")
+        || has("command_r")
         || has("super")
         || has("super_l")
         || has("super_r")
@@ -1224,10 +1226,14 @@ pub fn is_high_risk_shortcut(combo: &str) -> bool {
         || has("alt_l")
         || has("alt_r")
         || has("option")
+        || has("option_l")
+        || has("option_r")
         || has("opt")
         || has("lalt")
         || has("ralt");
     let has_ctrl = has("ctrl")
+        || has("ctrl_l")
+        || has("ctrl_r")
         || has("control")
         || has("control_l")
         || has("control_r")

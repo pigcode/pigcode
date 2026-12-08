@@ -426,14 +426,19 @@ fn pruned_ax_node(node: &Value, depth: u8) -> Option<PrunedAxNode> {
         return None;
     }
 
+    let is_editable_input = matches!(
+        role_lower.as_str(),
+        "textbox" | "searchbox" | "combobox" | "password" | "textfield" | "spinbutton"
+    );
     let is_password = role_lower == "password"
         || has_ax_property_bool(node, "password")
         || extract_ax_property_str(node, "inputType")
             .is_some_and(|t| t.eq_ignore_ascii_case("password"))
-        || name.as_deref().is_some_and(|n| {
-            let low = n.to_ascii_lowercase();
-            low.contains("password") || low.contains("密码") || low.contains("口令")
-        });
+        || (is_editable_input
+            && name.as_deref().is_some_and(|n| {
+                let low = n.to_ascii_lowercase();
+                low.contains("password") || low.contains("密码") || low.contains("动态口令")
+            }));
     let disabled = has_ax_property_bool(node, "disabled");
     let checked = extract_ax_property_bool(node, "checked");
 

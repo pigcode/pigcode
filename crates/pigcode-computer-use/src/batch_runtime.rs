@@ -117,6 +117,33 @@ struct StepFailure {
     receipt: ActionReceipt,
 }
 
+impl StepFailure {
+    fn blocked(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            receipt: ActionReceipt::blocked(),
+        }
+    }
+
+    fn reobserve(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            receipt: ActionReceipt::new(
+                crate::ActionDelivery::NotDelivered,
+                crate::ActionRetry::ObserveFirst,
+            ),
+        }
+    }
+
+    fn from_backend_error(err: BackendError) -> Self {
+        let receipt = err.failed_action_receipt();
+        Self {
+            message: err.to_string(),
+            receipt,
+        }
+    }
+}
+
 impl From<String> for StepFailure {
     fn from(message: String) -> Self {
         Self {
@@ -271,6 +298,18 @@ impl BatchRuntime {
         max_depth: u8,
         disable_diffing: bool,
     ) -> Result<AxTreeDiff, BackendError> {
+        self.ax_snapshot_diff_inner(thread_id, window_id, max_depth, disable_diffing, true)
+            .await
+    }
+
+    async fn ax_snapshot_diff_inner(
+        &self,
+        thread_id: &str,
+        window_id: Option<&str>,
+        max_depth: u8,
+        disable_diffing: bool,
+        update_baseline: bool,
+    ) -> Result<AxTreeDiff, BackendError> {
         if self.kill_switch.is_tripped() {
             return Err(BackendError::PermissionDenied(
                 "已触发桌面急停开关，拒绝读取界面语义树".to_owned(),
@@ -305,28 +344,37 @@ impl BatchRuntime {
                 }
                 PolicyDecision::Allow | PolicyDecision::PromptUser { .. } => {}
             }
-        } else if window_id.is_some() {
-            return Err(BackendError::NotFound(
-                "指定的目标窗口不存在或已被排除，无法读取界面语义树".to_owned(),
-            ));
+        } else {
+            return Err(BackendError::NotFound(if window_id.is_some() {
+                "指定的目标窗口不存在或已被排除，无法读取界面语义树".to_owned()
+            } else {
+                "当前没有可读取的前台窗口，无法读取界面语义树".to_owned()
+            }));
         }
-        let current = self.backend.ax_snapshot(window_id, max_depth).await?;
-        let key_wid = target_window
-            .map(|w| w.window_id.as_str())
-            .or(window_id)
-            .unwrap_or("__active__");
+        let resolved_wid = target_window.map(|w| w.window_id.as_str()).or(window_id);
+        let current = self.backend.ax_snapshot(resolved_wid, max_depth).await?;
+        let key_wid = resolved_wid.unwrap_or("__active__");
         let key = (thread_id.to_owned(), key_wid.to_owned());
         let mut cache = self.ax_cache.lock().await;
         if cache.len() >= 64 && !cache.contains_key(&key) {
             cache.clear();
         }
+        // Only diff against a prior snapshot whose element handles are still live in the backend;
+        // if evicted, fall back cleanly to `"full"` so the caller never receives an empty diff
+        // paired with stale IDs.
+        let prev_live = cache.get(&key).filter(|prev| {
+            prev.first()
+                .is_none_or(|n| self.backend.ax_element_cache_contains(&n.id))
+        });
         let diff = compute_ax_diff(
-            cache.get(&key).map(Vec::as_slice),
+            prev_live.map(Vec::as_slice),
             &current,
-            window_id,
+            resolved_wid,
             disable_diffing,
         );
-        cache.insert(key, current);
+        if update_baseline {
+            cache.insert(key, current);
+        }
         Ok(diff)
     }
 
@@ -390,6 +438,7 @@ impl BatchRuntime {
                 0,
                 format!("单批桌面动作数 ({total_actions}) 超过上限 ({MAX_BATCH_ACTIONS})"),
                 Vec::new(),
+                true,
             );
         }
         // A native backend instance acts on one desktop. A caller-supplied label cannot
@@ -403,6 +452,7 @@ impl BatchRuntime {
                     0,
                     err.to_string(),
                     Vec::new(),
+                    false,
                 );
             }
         };
@@ -412,6 +462,8 @@ impl BatchRuntime {
         let mut first_error = None;
         let mut held_buttons: Vec<(crate::types::MouseButton, crate::types::TargetContext)> =
             Vec::new();
+        let mut last_target_window_id: Option<String> = None;
+        let mut any_mutating = false;
 
         for (index, action) in request.actions.iter().enumerate() {
             if gate.is_cancelled() {
@@ -422,6 +474,7 @@ impl BatchRuntime {
                     index,
                     "宿主运行已取消".into(),
                     steps,
+                    true,
                 );
             }
             if self.kill_switch.is_tripped() {
@@ -431,7 +484,14 @@ impl BatchRuntime {
                 );
                 self.release_after_abort(&held_buttons).await;
                 drop(lease);
-                return build_aborted_report(request.title, &request.actions, index, reason, steps);
+                return build_aborted_report(
+                    request.title,
+                    &request.actions,
+                    index,
+                    reason,
+                    steps,
+                    true,
+                );
             }
 
             let step_result = self
@@ -439,17 +499,22 @@ impl BatchRuntime {
                     index,
                     action,
                     &request,
+                    appshot,
                     &mut total_image_bytes,
                     gate,
                     &mut held_buttons,
+                    &mut last_target_window_id,
                 )
                 .await;
 
             match step_result {
                 Ok(outcome) => {
                     steps.push(outcome);
-                    if index + 1 < total_actions && !action.is_read_only() {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    if !action.is_read_only() {
+                        any_mutating = true;
+                        if index + 1 < total_actions {
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        }
                     }
                 }
                 Err(StepFailure {
@@ -466,11 +531,7 @@ impl BatchRuntime {
                         skipped: false,
                         text: err_msg,
                         screenshot: None,
-                        receipt: if action.is_read_only() {
-                            ActionReceipt::observation()
-                        } else {
-                            receipt
-                        },
+                        receipt,
                         capture_freshness: None,
                         capture_scope: None,
                         screenshot_id: None,
@@ -509,21 +570,36 @@ impl BatchRuntime {
                     first_error = Some("已触发桌面急停开关，终止状态读取".to_owned());
                     None
                 } else {
-                    match self
-                        .ax_snapshot_diff(
-                            &request.thread_id,
-                            request.window_id.as_deref(),
-                            10,
-                            matches!(request.return_state, ReturnStateMode::Full),
-                        )
-                        .await
-                    {
-                        Ok(diff) => Some(diff),
-                        Err(BackendError::PermissionDenied(reason)) => {
-                            first_error = Some(reason);
-                            None
+                    if any_mutating {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                    if gate.is_cancelled() {
+                        first_error = Some("宿主运行已取消".to_owned());
+                        None
+                    } else if self.kill_switch.is_tripped() {
+                        first_error = Some("已触发桌面急停开关，终止状态读取".to_owned());
+                        None
+                    } else {
+                        let post_wid = request
+                            .window_id
+                            .as_deref()
+                            .or(last_target_window_id.as_deref());
+                        match self
+                            .ax_snapshot_diff(
+                                &request.thread_id,
+                                post_wid,
+                                10,
+                                matches!(request.return_state, ReturnStateMode::Full),
+                            )
+                            .await
+                        {
+                            Ok(diff) => Some(diff),
+                            Err(BackendError::PermissionDenied(reason)) => {
+                                first_error = Some(reason);
+                                None
+                            }
+                            Err(_) => None,
                         }
-                        Err(_) => None,
                     }
                 }
             } else {
@@ -551,25 +627,27 @@ impl BatchRuntime {
         self.backend.release_held_inputs().await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_single_step(
         &self,
         index: usize,
         action: &ComputerAction,
         request: &BatchRequest,
+        appshot: bool,
         total_image_bytes: &mut usize,
         gate: &dyn ApprovalGate,
         held_buttons: &mut Vec<(crate::types::MouseButton, crate::types::TargetContext)>,
+        last_target_window_id: &mut Option<String>,
     ) -> Result<BatchStepOutcome, StepFailure> {
         let original = action;
         if !self.policy.lock().await.requirements().allow_computer_use {
-            return Err("管理员策略已全局禁用 Computer Use".to_owned().into());
+            return Err(StepFailure::blocked("管理员策略已全局禁用 Computer Use"));
         }
         if gate.is_plan_mode() && !action.is_read_only() {
-            return Err(format!(
+            return Err(StepFailure::blocked(format!(
                 "当前处于计划模式（Plan Mode），禁止执行桌面写入动作 `{}`",
                 action.kind_name()
-            )
-            .into());
+            )));
         }
         let mut window_id = request.window_id.as_deref();
         let mut resolved = None;
@@ -581,15 +659,16 @@ impl BatchRuntime {
             modifiers,
         } = action
         {
-            let frame = self
-                .frames
-                .lock()
-                .await
-                .get(screenshot_id, request)
-                .ok_or_else(|| "截图引用已过期或不属于本次运行，请重新截图".to_owned())?;
+            let frames = self.frames.lock().await;
+            let frame = match screenshot_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(id) => frames.get(id, request),
+                None => frames.latest_for_thread(request, window_id),
+            }
+            .ok_or_else(|| StepFailure::reobserve("截图引用已过期或不属于本次运行，请重新截图"))?;
+            drop(frames);
             let point = frame
                 .point(*coordinate)
-                .ok_or_else(|| "像素坐标超出了返回图像的边界".to_owned())?;
+                .ok_or_else(|| StepFailure::blocked("像素坐标超出了返回图像的边界"))?;
             resolved = Some(ComputerAction::Click {
                 button: *button,
                 coordinate: Some(point),
@@ -606,7 +685,7 @@ impl BatchRuntime {
             ComputerAction::MoveWindow { .. } | ComputerAction::ResizeWindow { .. }
         ) && window_id.is_none()
         {
-            return Err("移动或缩放窗口需要显式 windowId".to_owned().into());
+            return Err(StepFailure::blocked("移动或缩放窗口需要显式 windowId"));
         }
         if let ComputerAction::ResizeWindow { width, height } = action
             && (*width == 0
@@ -614,12 +693,12 @@ impl BatchRuntime {
                 || *width > u32::from(u16::MAX)
                 || *height > u32::from(u16::MAX))
         {
-            return Err("窗口宽高须在 1–65535 之间".to_owned().into());
+            return Err(StepFailure::blocked("窗口宽高须在 1–65535 之间"));
         }
         if let Some(frame) = &binding {
             if let Some(window) = &frame.context.window {
                 if window_id.is_some_and(|id| id != window.window_id) {
-                    return Err("截图与目标窗口不匹配".to_owned().into());
+                    return Err(StepFailure::blocked("截图与目标窗口不匹配"));
                 }
                 window_id = Some(&window.window_id);
             } else if window_id.is_none()
@@ -628,12 +707,13 @@ impl BatchRuntime {
             {
                 window_id = Some(&hit_win.window_id);
             }
-            self.validate_frame(frame).await?;
+            self.validate_frame(frame, action.target_coordinate())
+                .await?;
         }
         if let ComputerAction::HoldKey { duration_ms, .. } = action
             && *duration_ms > 10_000
         {
-            return Err("HoldKey 持续时间不能超过 10000ms".to_owned().into());
+            return Err(StepFailure::blocked("HoldKey 持续时间不能超过 10000ms"));
         }
         // 0. Enforce hard-block rules on explicit OpenApp / FocusApp target names BEFORE dispatch.
         if let ComputerAction::OpenApp { app } | ComputerAction::FocusApp { app } = action
@@ -648,7 +728,7 @@ impl BatchRuntime {
                 None,
                 false,
             );
-            return Err(reason.into());
+            return Err(StepFailure::blocked(reason));
         }
 
         // 1. Live anti-race target inspection for mutating actions, plus fail-closed read-only window checks.
@@ -701,7 +781,7 @@ impl BatchRuntime {
             self.backend
                 .inspect_target(action, window_id)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|err| StepFailure::from_backend_error(err.before_delivery()))?
         };
 
         if target_ctx
@@ -719,9 +799,13 @@ impl BatchRuntime {
                 None,
                 target_ctx.is_password_field,
             );
-            return Err("目标窗口属于隐私排除或安全硬阻断目标，拒绝操作"
-                .to_owned()
-                .into());
+            return Err(StepFailure::blocked(
+                "目标窗口属于隐私排除或安全硬阻断目标，拒绝操作",
+            ));
+        }
+
+        if let Some(w) = &target_ctx.window {
+            *last_target_window_id = Some(w.window_id.clone());
         }
 
         if let Some(reference) = &binding {
@@ -734,7 +818,9 @@ impl BatchRuntime {
                     before.same_window(live) && before.bounds == live.bounds
                 })
             {
-                return Err("截图所示的点击目标已变化，请重新截图".to_owned().into());
+                return Err(StepFailure::reobserve(
+                    "截图所示的点击目标已变化，请重新截图",
+                ));
             }
         }
 
@@ -784,7 +870,7 @@ impl BatchRuntime {
                     None,
                     target_ctx.is_password_field,
                 );
-                return Err(reason.into());
+                return Err(StepFailure::blocked(reason));
             }
             PolicyDecision::PromptUser { can_persist } => {
                 let app_key = target_identity.as_ref().map(AppIdentity::canonical_key);
@@ -804,7 +890,11 @@ impl BatchRuntime {
                     summary: format!("允许操控「{app_label}」执行 `{}`", action.kind_name()),
                     can_persist_app_grant: can_persist,
                 };
-                match gate.request_approval(prompt).await? {
+                match gate
+                    .request_approval(prompt)
+                    .await
+                    .map_err(StepFailure::blocked)?
+                {
                     ApprovalOutcome::Deny => {
                         self.record_audit(
                             request,
@@ -815,7 +905,7 @@ impl BatchRuntime {
                             None,
                             target_ctx.is_password_field,
                         );
-                        return Err("用户拒绝了该应用的控制请求".to_owned().into());
+                        return Err(StepFailure::blocked("用户拒绝了该应用的控制请求"));
                     }
                     ApprovalOutcome::AllowForSession => {
                         if can_persist
@@ -823,7 +913,7 @@ impl BatchRuntime {
                             && id.can_persist_session_grant()
                         {
                             if gate.is_cancelled() {
-                                return Err("宿主运行已取消".to_owned().into());
+                                return Err(StepFailure::blocked("宿主运行已取消"));
                             }
                             pending_session_grant = Some(id.clone());
                         }
@@ -846,7 +936,12 @@ impl BatchRuntime {
                 }),
                 can_persist_app_grant: false,
             };
-            if gate.request_approval(prompt).await? == ApprovalOutcome::Deny {
+            if gate
+                .request_approval(prompt)
+                .await
+                .map_err(StepFailure::blocked)?
+                == ApprovalOutcome::Deny
+            {
                 self.record_audit(
                     request,
                     action,
@@ -856,7 +951,7 @@ impl BatchRuntime {
                     None,
                     target_ctx.is_password_field,
                 );
-                return Err("用户拒绝了高危桌面操作".to_owned().into());
+                return Err(StepFailure::blocked("用户拒绝了高危桌面操作"));
             }
         }
 
@@ -865,7 +960,7 @@ impl BatchRuntime {
                 .backend
                 .inspect_target(action, window_id)
                 .await
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| StepFailure::from_backend_error(err.before_delivery()))?;
             if !target_ctx.same_target(&live) {
                 self.record_audit(
                     request,
@@ -876,13 +971,14 @@ impl BatchRuntime {
                     None,
                     target_ctx.is_password_field,
                 );
-                return Err("等待确认期间目标已变化，请重新观察后再操作"
-                    .to_owned()
-                    .into());
+                return Err(StepFailure::reobserve(
+                    "等待确认期间目标已变化，请重新观察后再操作",
+                ));
             }
         }
         if waited_for_approval && let Some(frame) = &binding {
-            self.validate_frame(frame).await?;
+            self.validate_frame(frame, action.target_coordinate())
+                .await?;
         }
         if !action.is_read_only() && self.kill_switch.is_tripped() {
             self.record_audit(
@@ -894,27 +990,27 @@ impl BatchRuntime {
                 None,
                 target_ctx.is_password_field,
             );
-            return Err("发送动作前已触发桌面急停".to_owned().into());
+            return Err(StepFailure::blocked("发送动作前已触发桌面急停"));
         }
 
         // Post-approval policy re-evaluation: ensure hot-reloaded deny/disable rules or plan-mode
         // switches that occurred while awaiting user confirmation are strictly enforced.
         if waited_for_approval {
             if gate.is_plan_mode() && !action.is_read_only() {
-                return Err("等待确认期间已切换至计划模式，取消执行桌面写入动作"
-                    .to_owned()
-                    .into());
+                return Err(StepFailure::blocked(
+                    "等待确认期间已切换至计划模式，取消执行桌面写入动作",
+                ));
             }
             let policy = self.policy.lock().await;
             if !policy.requirements().allow_computer_use {
-                return Err("等待确认期间管理员策略已禁用 Computer Use"
-                    .to_owned()
-                    .into());
+                return Err(StepFailure::blocked(
+                    "等待确认期间管理员策略已禁用 Computer Use",
+                ));
             }
             if let Some(id) = &target_identity {
                 match policy.evaluate_app_for_thread(&request.thread_id, id) {
                     PolicyDecision::HardBlocked { reason } | PolicyDecision::Denied { reason } => {
-                        return Err(reason.into());
+                        return Err(StepFailure::blocked(reason));
                     }
                     PolicyDecision::Allow | PolicyDecision::PromptUser { .. } => {}
                 }
@@ -927,7 +1023,7 @@ impl BatchRuntime {
         // Persist session app grant ONLY after L3 approval, anti-race target checks, policy re-eval, and kill-switch pass.
         if let Some(id) = pending_session_grant {
             if gate.is_cancelled() {
-                return Err("宿主运行已取消".to_owned().into());
+                return Err(StepFailure::blocked("宿主运行已取消"));
             }
             self.policy
                 .lock()
@@ -937,7 +1033,7 @@ impl BatchRuntime {
 
         // 3. Execute action against OS backend.
         if gate.is_cancelled() {
-            return Err("宿主运行已取消".to_owned().into());
+            return Err(StepFailure::blocked("宿主运行已取消"));
         }
         let mut screenshot_out: Option<EncodedScreenshot> = None;
         let mut capture_freshness = None;
@@ -950,10 +1046,10 @@ impl BatchRuntime {
                 let mut remaining = capped;
                 while remaining > 0 {
                     if gate.is_cancelled() {
-                        return Err("宿主运行已取消".to_owned().into());
+                        return Err(StepFailure::blocked("宿主运行已取消"));
                     }
                     if self.kill_switch.is_tripped() {
-                        return Err("等待期间已触发桌面急停".to_owned().into());
+                        return Err(StepFailure::blocked("等待期间已触发桌面急停"));
                     }
                     let slice = remaining.min(50);
                     tokio::time::sleep(Duration::from_millis(slice)).await;
@@ -988,15 +1084,19 @@ impl BatchRuntime {
                 disable_diffing,
             } => {
                 let effective_wid = window_id.as_deref().or(request.window_id.as_deref());
+                // `computer_appshot` runs an auxiliary AX capture for preview metadata; do not
+                // pollute the thread's incremental diff baseline so a subsequent `computer_ax_snapshot`
+                // still returns a full actionable tree.
                 let diff = self
-                    .ax_snapshot_diff(
+                    .ax_snapshot_diff_inner(
                         &request.thread_id,
                         effective_wid,
                         *max_depth,
                         *disable_diffing,
+                        !appshot,
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|err| StepFailure::from_backend_error(err.before_delivery()))?;
                 serde_json::to_string(&diff).map_err(|e| e.to_string())?
             }
             ComputerAction::CursorPosition => {
@@ -1018,7 +1118,7 @@ impl BatchRuntime {
                 };
                 if matches!(action, ComputerAction::DisplayScreenshot { .. }) && window_id.is_some()
                 {
-                    return Err("显示器截图不能同时指定窗口".to_owned().into());
+                    return Err(StepFailure::blocked("显示器截图不能同时指定窗口"));
                 }
                 let consent = self.backend.screenshot_consent(window_id);
                 if let Some(summary) = consent {
@@ -1031,19 +1131,24 @@ impl BatchRuntime {
                         summary: summary.to_owned(),
                         can_persist_app_grant: false,
                     };
-                    if gate.request_approval(prompt).await? == ApprovalOutcome::Deny {
-                        return Err("用户拒绝了 Wayland 截图请求".to_owned().into());
+                    if gate
+                        .request_approval(prompt)
+                        .await
+                        .map_err(StepFailure::blocked)?
+                        == ApprovalOutcome::Deny
+                    {
+                        return Err(StepFailure::blocked("用户拒绝了 Wayland 截图请求"));
                     }
                     if gate.is_cancelled() {
-                        return Err("宿主运行已取消".to_owned().into());
+                        return Err(StepFailure::blocked("宿主运行已取消"));
                     }
                     if self.kill_switch.is_tripped() {
-                        return Err("申请截图前已触发桌面急停".to_owned().into());
+                        return Err(StepFailure::blocked("申请截图前已触发桌面急停"));
                     }
                     if !self.policy.lock().await.requirements().allow_computer_use {
-                        return Err("等待确认期间管理员策略已禁用 Computer Use"
-                            .to_owned()
-                            .into());
+                        return Err(StepFailure::blocked(
+                            "等待确认期间管理员策略已禁用 Computer Use",
+                        ));
                     }
                 }
                 let before = if consent.is_none() {
@@ -1079,7 +1184,7 @@ impl BatchRuntime {
                     }
                     _ => self.backend.capture_screenshot(window_id).await,
                 }
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| StepFailure::from_backend_error(err.before_delivery()))?;
                 // Always redact HardBlocked / Denied / sensitive windows on display captures (fail-closed
                 // if window listing fails), and additionally redact ungranted windows when isolation is enabled.
                 if window_id.is_none() && raw.scope != CaptureScope::PortalSelection {
@@ -1139,9 +1244,9 @@ impl BatchRuntime {
                         }
                     }
                 }
-                // Best-effort AX password-field visual redaction for the targeted/focused window.
+                // Best-effort AX password-field visual redaction WITHOUT disturbing the AX element cache.
                 if raw.scope != CaptureScope::PortalSelection
-                    && let Ok(ax_nodes) = self.backend.ax_snapshot(window_id, 6).await
+                    && let Ok(password_rects) = self.backend.ax_password_rects(window_id).await
                 {
                     let sx = if raw.display.logical_width > 0 {
                         f64::from(raw.width) / f64::from(raw.display.logical_width)
@@ -1153,13 +1258,7 @@ impl BatchRuntime {
                     } else {
                         1.0
                     };
-                    for node in ax_nodes {
-                        if !node.is_password {
-                            continue;
-                        }
-                        let Some(bounds) = node.bounds else {
-                            continue;
-                        };
+                    for bounds in password_rects {
                         let left = i64::from(bounds.x) - i64::from(raw.display.origin_x);
                         let top = i64::from(bounds.y) - i64::from(raw.display.origin_y);
                         let right = left + i64::from(bounds.width);
@@ -1186,8 +1285,13 @@ impl BatchRuntime {
                     && raw.scope != CaptureScope::PortalSelection
                 {
                     let after = FrameContext::observe(&*self.backend, window_id).await;
-                    if !after.as_ref().is_some_and(|after| before.matches(after)) {
-                        return Err("截图期间窗口或显示布局已变化，请重新截图".to_owned().into());
+                    if !after
+                        .as_ref()
+                        .is_some_and(|after| before.matches_for_capture(after))
+                    {
+                        return Err(StepFailure::reobserve(
+                            "截图期间窗口或显示布局已变化，请重新截图",
+                        ));
                     }
                     Some(before)
                 } else {
@@ -1206,8 +1310,11 @@ impl BatchRuntime {
                 }
                 let region = if let ComputerAction::Zoom { region } = action {
                     if let Some(prior) = self.frames.lock().await.latest(request, &raw.display.id) {
-                        if !context.as_ref().is_some_and(|c| prior.context.matches(c)) {
-                            return Err("截图布局已变化，请重新截图".to_owned().into());
+                        if !context
+                            .as_ref()
+                            .is_some_and(|c| prior.context.matches_for_capture(c))
+                        {
+                            return Err(StepFailure::reobserve("截图布局已变化，请重新截图"));
                         }
                         prior.crop(*region)
                     } else {
@@ -1337,16 +1444,22 @@ impl BatchRuntime {
         })
     }
 
-    async fn validate_frame(&self, frame: &FrameReference) -> Result<(), String> {
+    async fn validate_frame(
+        &self,
+        frame: &FrameReference,
+        point: Option<[i32; 2]>,
+    ) -> Result<(), StepFailure> {
         let window = frame.context.window.as_ref().map(|w| w.window_id.as_str());
         let live = FrameContext::observe(&*self.backend, window).await;
-        if live
-            .as_ref()
-            .is_some_and(|context| frame.context.matches(context))
-        {
+        if live.as_ref().is_some_and(|context| {
+            frame.context.matches(context)
+                && point.is_none_or(|pt| frame.context.point_unoccluded_for(context, pt))
+        }) {
             Ok(())
         } else {
-            Err("截图对应的进程、窗口或显示布局已变化，请重新截图".to_owned())
+            Err(StepFailure::reobserve(
+                "截图对应的进程、窗口或显示布局已变化，请重新截图",
+            ))
         }
     }
 
@@ -1396,6 +1509,7 @@ fn build_aborted_report(
     fail_index: usize,
     reason: String,
     mut steps: Vec<BatchStepOutcome>,
+    blocked: bool,
 ) -> BatchExecutionReport {
     const MAX_BACKFILL_STEPS: usize = 50;
     let first_line = reason.lines().next().unwrap_or(&reason).to_owned();
@@ -1417,6 +1531,8 @@ fn build_aborted_report(
             screenshot: None,
             receipt: if is_trigger && action.is_read_only() {
                 ActionReceipt::observation()
+            } else if is_trigger && blocked {
+                ActionReceipt::blocked()
             } else {
                 ActionReceipt::not_delivered()
             },
