@@ -64,7 +64,7 @@ use pigcode_protocol::kb::{
     KbFilterExpr, KbFilterOp, KbGraphGlobalParams, KbGraphLocalParams, KbGraphResult,
     KbHistoryDiffParams, KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult,
     KbHistoryRestoreParams, KbHistoryRestoreResult, KbImportExternalParams,
-    KbImportSourceKind, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksOutlinksParams,
+    KbImportExternalResult, KbImportSourceKind, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksOutlinksParams,
     KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams, KbMountProjectResult,
     KbNoteChangeKind, KbNoteChangedParams, KbNoteCreateParams, KbNoteCreateResult,
     KbNoteDeleteParams, KbNoteDeleteResult, KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams,
@@ -377,21 +377,23 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     .expect("kb.configure");
     assert_eq!(configured.kb.trash_retention_days, 45);
 
-    let import_err = desktop_call::<_, Value>(
+    // Verify Slice 7 `kb.importExternal` rejects overlapping source/target cleanly (full 2,200-note
+    // zero-mutation + perf suite runs in `kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression`).
+    let import_overlap_err = desktop_call::<_, Value>(
         &host,
         desktop_only::KB_IMPORT_EXTERNAL,
         &KbImportExternalParams {
             source_path: legacy_dir.display().to_string(),
             source_kind: KbImportSourceKind::MarkdownFolder,
             target_name: "Imported".to_owned(),
-            target_root_path: None,
+            target_root_path: Some(legacy_dir.join("nested-target").display().to_string()),
             global_enabled: None,
             default_agent_policy: None,
         },
     )
     .await
-    .expect_err("importExternal is Slice 7");
-    assert_eq!(import_err.code, ErrorCode::MethodNotFound);
+    .expect_err("overlapping targetRootPath inside sourcePath MUST be rejected");
+    assert_eq!(import_overlap_err.code, ErrorCode::InvalidParams);
 
     // 3. Upsert NoteType (`adr`) and Declarative DataView (`adr-board`).
     let adr_type = KbNoteType {
@@ -4389,6 +4391,578 @@ async fn kb_slice6_concise_run_manifest_injection_zero_body_leak_and_scope_isola
     // Thread B had zero visible KBs -> prompt MUST remain completely untouched!
     assert_eq!(prompts[1], raw_prompt_b);
     assert!(!prompts[1].contains("<knowledge_bases>"));
+
+    host.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 10 (Slice 7): One-Way External Import (2,200 Notes + 100 Assets),
+// Bit-Exact Source Zero-Mutation Proof, Safety Guards & Performance Gates
+// ---------------------------------------------------------------------------
+
+fn snapshot_dir_sha256_tree(root: &Path) -> BTreeMap<String, String> {
+    fn walk(root: &Path, cur: &Path, out: &mut BTreeMap<String, String>) {
+        let mut entries: Vec<_> = fs::read_dir(cur)
+            .expect("read_dir")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p).expect("symlink_metadata");
+            let rel = p
+                .strip_prefix(root)
+                .expect("strip_prefix")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&p)
+                    .expect("read_link")
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, format!("symlink:{target}"));
+            } else if meta.is_dir() {
+                out.insert(rel, "dir".to_owned());
+                walk(root, &p, out);
+            } else if meta.is_file() {
+                let bytes = fs::read(&p).expect("read file bytes");
+                out.insert(rel, sha256_hex(&bytes));
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[tokio::test]
+async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression() {
+    let profile_dir = TempDir::new().expect("profile dir");
+    let workspace_dir = TempDir::new().expect("workspace dir");
+    let mut host = boot_test_host(profile_dir.path()).await;
+
+    // 1. Construct a realistic external Obsidian Vault:
+    //    - 2,200 `.md` notes across nested directories (CJK + English, frontmatter + plain,
+    //      nested tags, relative `.md` links, `[[wikilinks]]`, ghost links, Obsidian sized embeds)
+    //    - 100 binary assets under `attachments/`
+    //    - `.obsidian/app.json`, `.trash/`, `.canvas`, `.base`, `.DS_Store`, and a symlink escape!
+    let src_vault = workspace_dir.path().join("external-obsidian-vault");
+    let outside_secret = workspace_dir.path().join("outside-secret-never-import.md");
+    fs::write(&outside_secret, "# Top Secret Outside Vault\nDO NOT IMPORT\n")
+        .expect("write outside secret");
+
+    fs::create_dir_all(src_vault.join(".obsidian")).expect("mkdir .obsidian");
+    fs::create_dir_all(src_vault.join(".trash")).expect("mkdir .trash");
+    fs::create_dir_all(src_vault.join("attachments")).expect("mkdir attachments");
+    fs::create_dir_all(src_vault.join("adr")).expect("mkdir adr");
+    fs::create_dir_all(src_vault.join("projects/alpha")).expect("mkdir projects/alpha");
+    fs::create_dir_all(src_vault.join("projects/beta")).expect("mkdir projects/beta");
+    fs::create_dir_all(src_vault.join("notes/cjk")).expect("mkdir notes/cjk");
+    fs::create_dir_all(src_vault.join("specs/sub")).expect("mkdir specs/sub");
+
+    fs::write(
+        src_vault.join(".obsidian/app.json"),
+        r#"{"attachmentFolderPath": "attachments"}"#,
+    )
+    .expect("write app.json");
+    fs::write(src_vault.join(".trash/discarded.md"), "# Discarded\n")
+        .expect("write trash");
+    fs::write(src_vault.join("architecture.canvas"), r#"{"nodes":[],"edges":[]}"#)
+        .expect("write canvas");
+    fs::write(src_vault.join("tracker.base"), "filters: []\n").expect("write base");
+    fs::write(src_vault.join(".DS_Store"), b"mac-junk").expect("write .DS_Store");
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_secret, src_vault.join("escape-link.md"))
+        .expect("create escape symlink");
+
+    // Create 100 binary assets (including one filename with spaces to exercise percent-decoding).
+    for i in 1..=100u32 {
+        let file_name = if i == 2 {
+            "pic 002.png".to_owned()
+        } else {
+            format!("asset-{i:03}.png")
+        };
+        let mut payload = b"\x89PNG\r\n\x1a\n".to_vec();
+        payload.extend_from_slice(format!("PIGCODE-ASSET-PAYLOAD-{i:03}").as_bytes());
+        fs::write(src_vault.join("attachments").join(file_name), payload)
+            .expect("write asset");
+    }
+
+    // Create 2,200 realistic Markdown notes.
+    let plain_verbatim_content =
+        "# Plain Verbatim Note\n\nThis plain note has zero frontmatter and only [[ADR-0001]].\n";
+
+    for idx in 1..=2200u32 {
+        if idx == 1 {
+            let content = concat!(
+                "---\n",
+                "type: adr\n",
+                "status: accepted\n",
+                "priority: 1\n",
+                "tags:\n",
+                "  - engineering/kb\n",
+                "  - architecture/core\n",
+                "---\n",
+                "## 核心设计\n",
+                "这是 Pigcode 知识库的量子检索索引架构基础文档。\n",
+                "相关规范见 [[Spec 0005]] 与 [[Ghost Future RFC]]。\n",
+            );
+            fs::write(src_vault.join("adr/ADR-0001.md"), content).expect("write ADR-0001");
+        } else if idx == 2 {
+            fs::write(src_vault.join("notes/cjk/PlainVerbatim.md"), plain_verbatim_content)
+                .expect("write plain verbatim");
+        } else if idx == 5 {
+            let content = concat!(
+                "---\n",
+                "type: adr\n",
+                "status: accepted\n",
+                "priority: 2\n",
+                "tags:\n",
+                "  - engineering/kb\n",
+                "---\n",
+                "## 核心设计\n",
+                "HyperGraphBenchmarkToken 性能基准规格。\n",
+                "参考 [架构总览](../../adr/ADR-0001.md#核心设计)。\n",
+                "嵌入图：![[asset-001.png|400x200]]\n",
+                "编码资源：![架构示意图](../../attachments/pic%20002.png)\n",
+                "```markdown\n",
+                "[CodeBlockLink](../../adr/ADR-0001.md)\n",
+                "```\n",
+            );
+            fs::write(src_vault.join("specs/sub/Spec 0005.md"), content)
+                .expect("write Spec 0005");
+        } else if idx <= 400 {
+            let status = if idx % 3 == 0 {
+                "accepted"
+            } else if idx % 3 == 1 {
+                "proposed"
+            } else {
+                "draft"
+            };
+            let priority = (idx % 5) + 1;
+            let extra_link = if idx % 10 == 0 {
+                "参见 [主架构](./ADR-0001.md) 和 ![[asset-003.png|320]]。\n"
+            } else {
+                "参见 [[ADR-0001]]。\n"
+            };
+            let content = format!(
+                "---\ntype: adr\nstatus: {status}\npriority: {priority}\ntags:\n  - engineering/adr\n---\n\
+                 第 {idx} 号架构决策记录，讨论端侧索引与双链同步策略。#研发/决策\n{extra_link}"
+            );
+            fs::write(src_vault.join(format!("adr/ADR-{idx:04}.md")), content)
+                .expect("write adr note");
+        } else {
+            let (folder, rel_to_adr1) = match idx % 4 {
+                0 => ("projects/alpha", "../../adr/ADR-0001.md"),
+                1 => ("projects/beta", "../../adr/ADR-0001.md"),
+                2 => ("notes/cjk", "../../adr/ADR-0001.md"),
+                _ => ("specs/sub", "../../adr/ADR-0001.md"),
+            };
+            let prev = idx - 1;
+            let body = if idx % 25 == 0 {
+                format!(
+                    "笔记 {idx}：梳理模块依赖与同步延迟。\n\
+                     相对链接：[回到ADR]({rel_to_adr1}) 与 [[Note-{prev:04}]]。\n\
+                     #知识库/导入测试\n"
+                )
+            } else if idx % 100 == 0 {
+                format!(
+                    "笔记 {idx}：包含幽灵链接 [[Unwritten Topic {idx}]] 与 [[ADR-0001]]。\n"
+                )
+            } else {
+                format!(
+                    "笔记 {idx}：记录日常研发思考、缓存失效和增量索引边界条件。\n\
+                     关联 [[ADR-0001]]。\n"
+                )
+            };
+            fs::write(
+                src_vault.join(format!("{folder}/Note-{idx:04}.md")),
+                body,
+            )
+            .expect("write regular note");
+        }
+    }
+
+    // 2. Snapshot EVERY path + SHA-256 hash of the source vault BEFORE import.
+    let source_snapshot_before = snapshot_dir_sha256_tree(&src_vault);
+
+    // 3. Execute one-way import via Desktop RPC `kb.importExternal` and measure full duration.
+    let target_kb_dir = workspace_dir.path().join("imported-pigcode-kb");
+    let import_started = std::time::Instant::now();
+    let imported: KbImportExternalResult = desktop_call(
+        &host,
+        desktop_only::KB_IMPORT_EXTERNAL,
+        &KbImportExternalParams {
+            source_path: src_vault.display().to_string(),
+            source_kind: KbImportSourceKind::ObsidianVault,
+            target_name: "Large Obsidian Vault".to_owned(),
+            target_root_path: Some(target_kb_dir.display().to_string()),
+            global_enabled: Some(true),
+            default_agent_policy: None,
+        },
+    )
+    .await
+    .expect("kb.importExternal 2200 notes");
+    let import_elapsed = import_started.elapsed();
+
+    // 4. Assert 100% bit-exact zero mutation of source directory!
+    let source_snapshot_after = snapshot_dir_sha256_tree(&src_vault);
+    assert_eq!(
+        source_snapshot_before, source_snapshot_after,
+        "source vault directory MUST remain 100% bit-exact untouched after import"
+    );
+
+    // 5. Verify import report counts, warnings, zero-intrusion, and link normalization.
+    let report = &imported.report;
+    assert_eq!(report.notes_imported, 2200);
+    assert_eq!(report.assets_imported, 100);
+    assert!(
+        report.links_rewritten > 100,
+        "expected >100 rewritten links/embeds, got {}",
+        report.links_rewritten
+    );
+    assert_eq!(report.kb.note_count, 2200);
+    assert_eq!(report.kb.default_agent_policy, KbAgentPolicy::ReadOnly);
+    assert!(report.kb.global_enabled);
+
+    let warnings_text = report.warnings.join("\n");
+    assert!(warnings_text.contains(".obsidian/"), "{warnings_text}");
+    assert!(warnings_text.contains(".trash/"), "{warnings_text}");
+    assert!(warnings_text.contains(".canvas"), "{warnings_text}");
+    assert!(warnings_text.contains(".base"), "{warnings_text}");
+    #[cfg(unix)]
+    assert!(warnings_text.contains("符号链接"), "{warnings_text}");
+
+    // Symlink escape target MUST NOT exist in target KB.
+    assert!(!target_kb_dir.join("escape-link.md").exists());
+    assert!(!target_kb_dir.join(".obsidian").exists());
+    assert!(!target_kb_dir.join("architecture.canvas").exists());
+
+    // Plain untouched note MUST be copied verbatim without YAML frontmatter/title injection.
+    let copied_plain = fs::read_to_string(target_kb_dir.join("notes/cjk/PlainVerbatim.md"))
+        .expect("read copied plain note");
+    assert_eq!(copied_plain, plain_verbatim_content);
+
+    // Spec 0005 relative link, sized embed, and encoded asset MUST be normalized while code fence stays untouched.
+    let copied_spec = fs::read_to_string(target_kb_dir.join("specs/sub/Spec 0005.md"))
+        .expect("read copied spec");
+    assert!(copied_spec.contains("[[ADR-0001#核心设计|架构总览]]"), "{copied_spec}");
+    assert!(copied_spec.contains("![[attachments/asset-001.png]]"), "{copied_spec}");
+    assert!(copied_spec.contains("![[attachments/pic 002.png|架构示意图]]"), "{copied_spec}");
+    assert!(
+        copied_spec.contains("[CodeBlockLink](../../adr/ADR-0001.md)"),
+        "fenced code block MUST NOT be rewritten: {copied_spec}"
+    );
+
+    let kb_id = report.kb.id.clone();
+
+    // 6. Performance Regression Gate A: Single-note incremental update + reindex (< 50 ms).
+    let read_spec: KbNoteReadResult = desktop_call(
+        &host,
+        shared::KB_NOTE_READ,
+        &KbNoteReadParams {
+            kb_id: kb_id.clone(),
+            rel_path: Some("specs/sub/Spec 0005.md".to_owned()),
+            note_key: None,
+            anchor: None,
+        },
+    )
+    .await
+    .expect("read Spec 0005");
+    let updated_body = format!(
+        "{}\n增量更新回归校验段落：HyperGraphBenchmarkToken IncrementalOk。\n",
+        read_spec.note.body
+    );
+
+    let inc_started = std::time::Instant::now();
+    let updated: KbNoteUpdateResult = desktop_call(
+        &host,
+        shared::KB_NOTE_UPDATE,
+        &KbNoteUpdateParams {
+            kb_id: kb_id.clone(),
+            rel_path: "specs/sub/Spec 0005.md".to_owned(),
+            base_revision: read_spec.note.summary.revision,
+            raw_content: None,
+            body: Some(updated_body),
+            properties: None,
+            note_type: None,
+            expected_sha256: None,
+            snapshot_reason: Some(KbSnapshotReason::Periodic),
+        },
+    )
+    .await
+    .expect("incremental update Spec 0005");
+    let inc_elapsed = inc_started.elapsed();
+    assert_eq!(
+        updated.note.summary.revision,
+        read_spec.note.summary.revision + 1
+    );
+
+    // 7. Performance Regression Gate B: 2,200-note FTS5 search (< 50 ms).
+    let search_cjk_started = std::time::Instant::now();
+    let search_cjk: KbSearchResult = desktop_call(
+        &host,
+        shared::KB_SEARCH,
+        &KbSearchParams {
+            kb_id: Some(kb_id.clone()),
+            kb_ids: Vec::new(),
+            query: KbSearchQuery {
+                text: Some("量子检索索引架构".to_owned()),
+                note_types: Vec::new(),
+                tags: Vec::new(),
+                folder_prefix: None,
+                filter: None,
+                near_note_key: None,
+                limit: Some(20),
+                cursor: None,
+            },
+        },
+    )
+    .await
+    .expect("CJK FTS5 search on 2200 notes");
+    let search_cjk_elapsed = search_cjk_started.elapsed();
+    assert!(
+        search_cjk
+            .hits
+            .iter()
+            .any(|h| h.note.rel_path == "adr/ADR-0001.md"),
+        "expected ADR-0001 hit in CJK search"
+    );
+
+    let search_en_started = std::time::Instant::now();
+    let search_en: KbSearchResult = desktop_call(
+        &host,
+        shared::KB_SEARCH,
+        &KbSearchParams {
+            kb_id: Some(kb_id.clone()),
+            kb_ids: Vec::new(),
+            query: KbSearchQuery {
+                text: Some("HyperGraphBenchmarkToken".to_owned()),
+                note_types: Vec::new(),
+                tags: Vec::new(),
+                folder_prefix: None,
+                filter: None,
+                near_note_key: None,
+                limit: Some(20),
+                cursor: None,
+            },
+        },
+    )
+    .await
+    .expect("English FTS5 search on 2200 notes");
+    let search_en_elapsed = search_en_started.elapsed();
+    assert!(
+        search_en
+            .hits
+            .iter()
+            .any(|h| h.note.rel_path == "specs/sub/Spec 0005.md"),
+        "expected Spec 0005 hit in English search"
+    );
+
+    // 8. Performance Regression Gate C: 2,200-note Data View filter + sort (< 50 ms).
+    let adhoc_view = KbDataView {
+        schema_version: KB_SCHEMA_VERSION,
+        slug: "perf-adr-accepted".to_owned(),
+        name: "Accepted ADRs".to_owned(),
+        layout: KbViewLayout::Table,
+        source: KbViewSource {
+            note_types: vec!["adr".to_owned()],
+            folder_prefix: None,
+            tags: Vec::new(),
+        },
+        filter: Some(KbFilterExpr::Condition {
+            field: "status".to_owned(),
+            cmp: KbFilterOp::Eq,
+            value: Some(json!("accepted")),
+        }),
+        sort: vec![
+            KbSortRule {
+                field: "priority".to_owned(),
+                dir: KbSortDirection::Asc,
+            },
+            KbSortRule {
+                field: "$title".to_owned(),
+                dir: KbSortDirection::Asc,
+            },
+        ],
+        group_by: None,
+        columns: vec![
+            "$title".to_owned(),
+            "status".to_owned(),
+            "priority".to_owned(),
+            "$backlink_count".to_owned(),
+        ],
+    };
+
+    let view_started = std::time::Instant::now();
+    let view_res: KbViewQueryResult = desktop_call(
+        &host,
+        shared::KB_VIEW_QUERY,
+        &KbViewQueryParams {
+            kb_id: kb_id.clone(),
+            slug: None,
+            inline_view: Some(adhoc_view),
+            limit: Some(50),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("Data View filter+sort on 2200 notes");
+    let view_elapsed = view_started.elapsed();
+    assert!(view_res.total_count > 100);
+    assert_eq!(view_res.rows.len(), 50);
+    assert_eq!(view_res.rows[0].note.rel_path, "adr/ADR-0001.md");
+
+    // 9. Performance Regression Gate D: Global Graph build on 2,200 notes.
+    let graph_started = std::time::Instant::now();
+    let graph_res: KbGraphResult = desktop_call(
+        &host,
+        shared::KB_GRAPH_GLOBAL,
+        &KbGraphGlobalParams {
+            kb_id: kb_id.clone(),
+            include_ghosts: Some(true),
+            note_types: Vec::new(),
+            tags: Vec::new(),
+            folder_prefix: None,
+            max_nodes: Some(5000),
+        },
+    )
+    .await
+    .expect("global graph on 2200 notes");
+    let graph_elapsed = graph_started.elapsed();
+    assert!(graph_res.nodes.len() >= 2200);
+    assert!(graph_res.edges.len() >= 2000);
+
+    eprintln!(
+        "[Slice7 2200-Note Perf] full_import+index={:.2}ms | incremental_update={:.2}ms | fts5_cjk={:.2}ms | fts5_en={:.2}ms | dataview_filter_sort={:.2}ms | global_graph={:.2}ms (nodes={}, edges={})",
+        import_elapsed.as_secs_f64() * 1000.0,
+        inc_elapsed.as_secs_f64() * 1000.0,
+        search_cjk_elapsed.as_secs_f64() * 1000.0,
+        search_en_elapsed.as_secs_f64() * 1000.0,
+        view_elapsed.as_secs_f64() * 1000.0,
+        graph_elapsed.as_secs_f64() * 1000.0,
+        graph_res.nodes.len(),
+        graph_res.edges.len(),
+    );
+
+    assert!(
+        inc_elapsed < Duration::from_millis(50),
+        "single-note incremental update+reindex exceeded 50ms gate: {:?}",
+        inc_elapsed
+    );
+    assert!(
+        search_cjk_elapsed < Duration::from_millis(50),
+        "2200-note CJK FTS5 search exceeded 50ms gate: {:?}",
+        search_cjk_elapsed
+    );
+    assert!(
+        search_en_elapsed < Duration::from_millis(50),
+        "2200-note English FTS5 search exceeded 50ms gate: {:?}",
+        search_en_elapsed
+    );
+    assert!(
+        view_elapsed < Duration::from_millis(50),
+        "2200-note Data View filter+sort exceeded 50ms gate: {:?}",
+        view_elapsed
+    );
+
+    // 10. Safety checks: non-empty target rejection, managed default path, non-UTF-8 graceful skip,
+    //     Mobile FORBIDDEN, and PRAGMA user_version == 1 invariant.
+    let occupied_err = desktop_call::<_, Value>(
+        &host,
+        desktop_only::KB_IMPORT_EXTERNAL,
+        &KbImportExternalParams {
+            source_path: src_vault.display().to_string(),
+            source_kind: KbImportSourceKind::ObsidianVault,
+            target_name: "Overwrite Attempt".to_owned(),
+            target_root_path: Some(target_kb_dir.display().to_string()),
+            global_enabled: None,
+            default_agent_policy: None,
+        },
+    )
+    .await
+    .expect_err("non-empty/registered target dir MUST be rejected");
+    assert_eq!(occupied_err.code, ErrorCode::Conflict);
+
+    // MarkdownFolder import using default managed directory (`target_root_path: None`) + non-UTF-8 file.
+    let plain_src = workspace_dir.path().join("plain-md-folder");
+    fs::create_dir_all(&plain_src).expect("mkdir plain_src");
+    fs::write(plain_src.join("Welcome.md"), "# Welcome\nHello.\n").expect("write Welcome");
+    fs::write(plain_src.join("corrupt.md"), [0xFF, 0xFE, 0x80]).expect("write corrupt utf8");
+    let plain_snap_before = snapshot_dir_sha256_tree(&plain_src);
+
+    let plain_import: KbImportExternalResult = desktop_call(
+        &host,
+        desktop_only::KB_IMPORT_EXTERNAL,
+        &KbImportExternalParams {
+            source_path: plain_src.display().to_string(),
+            source_kind: KbImportSourceKind::MarkdownFolder,
+            target_name: "Managed Folder Import".to_owned(),
+            target_root_path: None,
+            global_enabled: Some(false),
+            default_agent_policy: Some(KbAgentPolicy::ApprovalWrite),
+        },
+    )
+    .await
+    .expect("default managed target import");
+    assert_eq!(plain_snap_before, snapshot_dir_sha256_tree(&plain_src));
+    assert_eq!(plain_import.report.notes_imported, 1);
+    assert!(
+        plain_import
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("非 UTF-8"))
+    );
+    assert_eq!(
+        plain_import.report.kb.default_agent_policy,
+        KbAgentPolicy::ApprovalWrite
+    );
+    let managed_root = plain_import
+        .report
+        .kb
+        .root_path
+        .as_deref()
+        .expect("desktop root_path");
+    assert!(
+        managed_root.contains("knowledge-bases/managed-folder-import"),
+        "expected managed target under <profileDir>/knowledge-bases/<slug>, got {managed_root}"
+    );
+
+    // Verify Mobile calling `kb.importExternal` is still strictly FORBIDDEN.
+    let peer = make_mobile_peer("slice7-import");
+    let _rx = host
+        .mobile_rpc()
+        .expect("mobile_rpc")
+        .connect_channel(peer.clone(), 16)
+        .await;
+    let mob_err = mobile_call::<_, Value>(
+        &host,
+        &peer,
+        desktop_only::KB_IMPORT_EXTERNAL,
+        &KbImportExternalParams {
+            source_path: plain_src.display().to_string(),
+            source_kind: KbImportSourceKind::MarkdownFolder,
+            target_name: "Mobile Attempt".to_owned(),
+            target_root_path: None,
+            global_enabled: None,
+            default_agent_policy: None,
+        },
+    )
+    .await
+    .expect_err("Mobile MUST NOT invoke kb.importExternal");
+    assert_eq!(mob_err.code, ErrorCode::Forbidden);
+
+    // Verify pigcode.db schema version invariant remains 1.
+    let db_conn = rusqlite::Connection::open(profile_dir.path().join("pigcode.db"))
+        .expect("open pigcode.db");
+    let user_ver: i64 = db_conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("query user_version");
+    assert_eq!(user_ver, i64::from(CURRENT_SCHEMA_VERSION));
+    assert_eq!(CURRENT_SCHEMA_VERSION, 1);
 
     host.shutdown().await;
 }

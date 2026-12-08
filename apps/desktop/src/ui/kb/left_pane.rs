@@ -184,6 +184,16 @@ fn build_left_header_row(
                 },
             ))
             .child(switcher_action_row(
+                "kb-menu-import",
+                "导入外部知识库…",
+                &crate::ui::kb::ICON_IMPORT,
+                t,
+                |s| {
+                    s.kb.left_more_menu_open = false;
+                    s.kb_open_import_modal();
+                },
+            ))
+            .child(switcher_action_row(
                 "kb-menu-refresh",
                 "刷新索引",
                 &icons::REFRESH,
@@ -354,6 +364,13 @@ fn build_left_header_row(
                 &icons::FOLDER_PLUS,
                 t,
                 |s| s.kb_open_register_modal(),
+            ))
+            .child(switcher_action_row(
+                "kb-switch-import",
+                "导入外部知识库…",
+                &crate::ui::kb::ICON_IMPORT,
+                t,
+                |s| s.kb_open_import_modal(),
             ))
             .child(switcher_action_row(
                 "kb-switch-settings",

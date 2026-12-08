@@ -37,6 +37,7 @@ pub enum PaletteAction {
     KbDailyNote,
     KbNewNote,
     KbQuickSwitcher,
+    KbImportExternal,
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +279,13 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                     &icons::SEARCH,
                     PaletteAction::KbQuickSwitcher,
                 ),
+                (
+                    "导入外部知识库（Obsidian / Markdown）",
+                    "单向只读复制外部 Obsidian 笔记库或 Markdown 文件夹，源目录不被修改",
+                    "",
+                    &crate::ui::kb::ICON_IMPORT,
+                    PaletteAction::KbImportExternal,
+                ),
             ];
             for (title, sub, sc, glyph, action) in kb_commands {
                 if q.is_empty()
@@ -385,6 +393,10 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
         }
         PaletteAction::KbQuickSwitcher => {
             state.kb_open_quick_switcher(tx);
+        }
+        PaletteAction::KbImportExternal => {
+            state.open_kb_workspace();
+            state.kb_open_import_modal();
         }
     }
 }

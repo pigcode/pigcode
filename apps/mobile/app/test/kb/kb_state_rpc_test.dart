@@ -749,5 +749,159 @@ void main() {
         expect(savedTab.baseRevision, equals(3));
       },
     );
+
+    test(
+      'Slice 7: desktop kb.importExternal triggers kb.changed -> Mobile auto-refreshes kb.list with rootPath=null, switches to imported KB, and forbids kb.importExternal',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+
+        // 1. Default feature flag is ON in Slice 7.
+        expect(h.container.read(kbFeatureEnabledProvider), isTrue);
+
+        // 2. Mobile RPC security guard strictly rejects `kb.importExternal` and
+        //    every desktop_only RPC method while allowing mobile-shared `kb.*`.
+        expect(
+          DesktopOnlyRpcMethods.all,
+          contains(DesktopOnlyRpcMethods.kbImportExternal),
+        );
+        expect(
+          RpcMethods.mobileAllowed,
+          isNot(contains(DesktopOnlyRpcMethods.kbImportExternal)),
+        );
+        for (final forbidden in DesktopOnlyRpcMethods.all) {
+          expect(
+            () => PigcodeKbRpcClient.assertMobileMethodAllowed(forbidden),
+            throwsStateError,
+            reason: 'Mobile client must reject desktop_only method $forbidden',
+          );
+        }
+        expect(
+          () => PigcodeKbRpcClient.assertMobileMethodAllowed(RpcMethods.kbList),
+          returnsNormally,
+        );
+
+        final notifier = h.container.read(kbProvider.notifier);
+        expect(h.container.read(kbProvider).kbs, hasLength(2));
+        final kbListCallsBefore = h.server.invokedMethods
+            .where((m) => m == RpcMethods.kbList)
+            .length;
+
+        // 3. Simulate Desktop running `kb.importExternal` on Host: Host registers
+        //    a new KB with notes and broadcasts `kb.changed` (`registered`).
+        final importedObsidian = KbSummary(
+          createdAt: '2026-12-08T09:00:00Z',
+          defaultAgentPolicy: KbAgentPolicy.approvalWrite,
+          description: 'Obsidian 导入库',
+          globalEnabled: true,
+          hasMetaLayer: true,
+          hostId: h.hostId,
+          id: 'kb_imported_obsidian',
+          name: 'Obsidian 工程库',
+          noteCount: 2,
+          rootPath: '/Users/secret/ObsidianVault',
+          trashRetentionDays: 30,
+          updatedAt: '2026-12-08T09:00:00Z',
+        );
+        h.server.kbs.add(importedObsidian);
+        h.server.notesByKb['kb_imported_obsidian'] = <String, FakeKbNoteRecord>{
+          'welcome.md': FakeKbNoteRecord(
+            kbId: 'kb_imported_obsidian',
+            relPath: 'welcome.md',
+            title: '欢迎使用',
+            rawContent: '# 欢迎使用\n\n已从 Obsidian Vault 导入。',
+          ),
+          'projects/roadmap.md': FakeKbNoteRecord(
+            kbId: 'kb_imported_obsidian',
+            relPath: 'projects/roadmap.md',
+            title: '路线图',
+            rawContent: '# 路线图\n\n- [x] 导入验证\n',
+          ),
+        };
+
+        h.latestTransport().deliverNotification(
+          RpcNotifications.kbChanged,
+          KbChangedParams(
+            kbId: 'kb_imported_obsidian',
+            kind: KbChangeKind.registered,
+            kb: importedObsidian,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        // Mobile automatically calls `kb.list`, discovers the imported KB, and redacts `rootPath`.
+        final kbListCallsAfter = h.server.invokedMethods
+            .where((m) => m == RpcMethods.kbList)
+            .length;
+        expect(kbListCallsAfter, greaterThan(kbListCallsBefore));
+
+        final refreshedState = h.container.read(kbProvider);
+        expect(refreshedState.kbs, hasLength(3));
+        final discovered = refreshedState.kbs.firstWhere(
+          (kb) => kb.id == 'kb_imported_obsidian',
+        );
+        expect(discovered.name, equals('Obsidian 工程库'));
+        expect(discovered.rootPath, isNull);
+        for (final kb in refreshedState.kbs) {
+          expect(kb.rootPath, isNull);
+        }
+
+        // 4. Switch to imported KB and browse & open imported notes immediately.
+        await notifier.selectKb('kb_imported_obsidian');
+        expect(h.container.read(kbProvider).activeKbId, equals('kb_imported_obsidian'));
+        expect(h.server.subscribedKbIds, contains('kb_imported_obsidian'));
+        expect(h.container.read(kbProvider).totalNotes, equals(2));
+
+        final opened = await notifier.openNote('projects/roadmap.md');
+        expect(opened, isNotNull);
+        expect(opened!.workingRawContent, contains('导入验证'));
+
+        // 5. Also verify `KbChangeKind.created` triggers automatic `kb.list` refresh.
+        final importedNotion = KbSummary(
+          createdAt: '2026-12-08T09:10:00Z',
+          defaultAgentPolicy: KbAgentPolicy.readOnly,
+          description: 'Notion 导出导入库',
+          globalEnabled: false,
+          hasMetaLayer: true,
+          hostId: h.hostId,
+          id: 'kb_imported_notion',
+          name: 'Notion 归档库',
+          noteCount: 0,
+          rootPath: '/Users/secret/NotionExport',
+          trashRetentionDays: 30,
+          updatedAt: '2026-12-08T09:10:00Z',
+        );
+        h.server.kbs.add(importedNotion);
+        h.server.notesByKb['kb_imported_notion'] = <String, FakeKbNoteRecord>{};
+        h.latestTransport().deliverNotification(
+          RpcNotifications.kbChanged,
+          KbChangedParams(
+            kbId: 'kb_imported_notion',
+            kind: KbChangeKind.created,
+            kb: importedNotion,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        final afterCreated = h.container.read(kbProvider);
+        expect(afterCreated.kbs, hasLength(4));
+        expect(
+          afterCreated.kbs
+              .firstWhere((kb) => kb.id == 'kb_imported_notion')
+              .rootPath,
+          isNull,
+        );
+
+        // 6. Confirm ZERO desktop_only RPCs (especially `kb.importExternal`) were ever invoked.
+        expect(
+          h.server.invokedMethods,
+          isNot(contains(DesktopOnlyRpcMethods.kbImportExternal)),
+        );
+        for (final method in h.server.invokedMethods) {
+          expect(DesktopOnlyRpcMethods.all, isNot(contains(method)));
+          expect(RpcMethods.mobileAllowed, contains(method));
+        }
+      },
+    );
   });
 }

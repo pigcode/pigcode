@@ -3388,6 +3388,21 @@ fn scene_kb_approval_diff_light(s: &mut DesktopState) {
     s.load_kb_approval_diff_scene_fixture();
 }
 
+fn scene_kb_import_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.load_kb_import_scene_fixture(false);
+}
+
+fn scene_kb_import_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.load_kb_import_scene_fixture(false);
+}
+
+fn scene_kb_import_report_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.load_kb_import_scene_fixture(true);
+}
+
 const BASE_SINGLE_INSTANCE_ID: &str = "dev.pigcode.desktop";
 
 fn desktop_single_instance_id_for_paths(
@@ -4158,6 +4173,9 @@ fn main() {
         ("kb-dataview-board-light", scene_kb_dataview_board_light),
         ("kb-dataview-table-light", scene_kb_dataview_table_light),
         ("kb-approval-diff-light", scene_kb_approval_diff_light),
+        ("kb-import-light", scene_kb_import_light),
+        ("kb-import-dark", scene_kb_import_dark),
+        ("kb-import-report-light", scene_kb_import_report_light),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());

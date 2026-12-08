@@ -19,7 +19,7 @@ use pigcode_protocol::methods::{desktop_only, shared};
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::Value;
 
-use crate::kb::{KnowledgeBaseManager, validate_import_external_stub};
+use crate::kb::KnowledgeBaseManager;
 use crate::rpc::desktop::{
     CallContext, DesktopRpcInner, RpcResult, decode_optional_params, decode_required_params,
     encode_result,
@@ -111,10 +111,10 @@ pub(crate) async fn dispatch_desktop_kb(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            match validate_import_external_stub(&p) {
-                Ok(()) => unreachable!("stub always returns NotImplemented"),
-                Err(err) => Err(err.to_rpc_error(DeviceRole::Desktop)),
-            }
+            kb.import_external(p)
+                .await
+                .map_err(|e| e.to_rpc_error(DeviceRole::Desktop))
+                .and_then(|r| encode_result(&r))
         }
 
         // --- Desktop subscription methods ---

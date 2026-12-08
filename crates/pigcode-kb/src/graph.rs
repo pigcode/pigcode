@@ -277,12 +277,25 @@ pub fn query_global_graph(
         .map(|t| t.trim().trim_start_matches('#').to_string())
         .filter(|t| !t.is_empty());
 
+    let tag_allowed: Option<HashSet<String>> = if let Some(ref tf) = tag_filter {
+        let mut stmt = index
+            .conn()
+            .prepare("SELECT note_key FROM note_tags WHERE tag = ?1")?;
+        let rows = stmt.query_map(params![tf], |r| r.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            set.insert(r?);
+        }
+        Some(set)
+    } else {
+        None
+    };
+
     for n in &notes {
-        if let Some(ref tf) = tag_filter {
-            let tags = index.note_tags(&n.note_key)?;
-            if !tags.iter().any(|t| t == tf) {
-                continue;
-            }
+        if let Some(ref set) = tag_allowed
+            && !set.contains(&n.note_key)
+        {
+            continue;
         }
         allowed.insert(n.note_key.clone());
     }
@@ -364,36 +377,108 @@ fn assemble_graph(
     });
 
     let mut nodes: Vec<GraphNode> = Vec::with_capacity(node_ids.len());
-    for id in node_ids {
-        if let Some(ghost_suffix) = id.strip_prefix("ghost:") {
-            let label = ghost_labels
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| ghost_suffix.to_string());
-            nodes.push(GraphNode {
-                id: id.clone(),
-                label,
-                rel_path: None,
-                note_type: None,
-                folder: None,
-                is_ghost: true,
-                in_degree: in_deg.get(id).copied().unwrap_or(0),
-                out_degree: out_deg.get(id).copied().unwrap_or(0),
-                tags: Vec::new(),
-            });
-        } else if let Some(summary) = index.get_note_summary_by_key(id)? {
-            let tags = index.note_tags(id)?;
-            nodes.push(GraphNode {
-                id: summary.note_key,
-                label: summary.title,
-                rel_path: Some(summary.rel_path),
-                note_type: summary.note_type,
-                folder: Some(summary.folder),
-                is_ghost: false,
-                in_degree: in_deg.get(id).copied().unwrap_or(0),
-                out_degree: out_deg.get(id).copied().unwrap_or(0),
-                tags,
-            });
+    if node_ids.len() > 16 {
+        // Bulk-load note metadata and tags in 2 queries instead of 2*N queries for large graphs.
+        let mut note_meta: HashMap<String, (String, String, String, Option<String>)> =
+            HashMap::new();
+        {
+            let mut stmt = index
+                .conn()
+                .prepare("SELECT note_key, title, rel_path, folder, note_type FROM notes")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for r in rows {
+                let (k, title, rel_path, folder, note_type) = r?;
+                if node_ids.contains(&k) {
+                    note_meta.insert(k, (title, rel_path, folder, note_type));
+                }
+            }
+        }
+        let mut tags_by_note: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = index
+                .conn()
+                .prepare("SELECT note_key, tag FROM note_tags ORDER BY tag ASC")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                let (k, t) = r?;
+                if node_ids.contains(&k) {
+                    tags_by_note.entry(k).or_default().push(t);
+                }
+            }
+        }
+
+        for id in node_ids {
+            if let Some(ghost_suffix) = id.strip_prefix("ghost:") {
+                let label = ghost_labels
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| ghost_suffix.to_string());
+                nodes.push(GraphNode {
+                    id: id.clone(),
+                    label,
+                    rel_path: None,
+                    note_type: None,
+                    folder: None,
+                    is_ghost: true,
+                    in_degree: in_deg.get(id).copied().unwrap_or(0),
+                    out_degree: out_deg.get(id).copied().unwrap_or(0),
+                    tags: Vec::new(),
+                });
+            } else if let Some((title, rel_path, folder, note_type)) = note_meta.remove(id) {
+                let tags = tags_by_note.remove(id).unwrap_or_default();
+                nodes.push(GraphNode {
+                    id: id.clone(),
+                    label: title,
+                    rel_path: Some(rel_path),
+                    note_type,
+                    folder: Some(folder),
+                    is_ghost: false,
+                    in_degree: in_deg.get(id).copied().unwrap_or(0),
+                    out_degree: out_deg.get(id).copied().unwrap_or(0),
+                    tags,
+                });
+            }
+        }
+    } else {
+        for id in node_ids {
+            if let Some(ghost_suffix) = id.strip_prefix("ghost:") {
+                let label = ghost_labels
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| ghost_suffix.to_string());
+                nodes.push(GraphNode {
+                    id: id.clone(),
+                    label,
+                    rel_path: None,
+                    note_type: None,
+                    folder: None,
+                    is_ghost: true,
+                    in_degree: in_deg.get(id).copied().unwrap_or(0),
+                    out_degree: out_deg.get(id).copied().unwrap_or(0),
+                    tags: Vec::new(),
+                });
+            } else if let Some(summary) = index.get_note_summary_by_key(id)? {
+                let tags = index.note_tags(id)?;
+                nodes.push(GraphNode {
+                    id: summary.note_key,
+                    label: summary.title,
+                    rel_path: Some(summary.rel_path),
+                    note_type: summary.note_type,
+                    folder: Some(summary.folder),
+                    is_ghost: false,
+                    in_degree: in_deg.get(id).copied().unwrap_or(0),
+                    out_degree: out_deg.get(id).copied().unwrap_or(0),
+                    tags,
+                });
+            }
         }
     }
 

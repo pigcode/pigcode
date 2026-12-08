@@ -487,6 +487,18 @@ impl KbIndex {
             &schemas,
         )?;
 
+        // Extract lowercase aliases (if any) so newly added/updated aliases resolve matching ghost links.
+        let aliases_lower: Vec<String> = YamlFrontmatter::split_markdown(&raw)
+            .0
+            .map(|fm| {
+                fm.aliases()
+                    .into_iter()
+                    .map(|a| a.trim().to_lowercase())
+                    .filter(|a| !a.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         // Incrementally resolve links originating from this note AND any incoming links that
         // might point to this note (or previously pointed to its old key).
         resolve_incremental_links_in_tx(
@@ -494,6 +506,7 @@ impl KbIndex {
             &new_note_key,
             prev.as_ref().map(|(k, _, _)| k.as_str()),
             rel_path,
+            &aliases_lower,
         )?;
         refresh_schema_diagnostics_in_tx(&tx, &schemas, Some(&new_note_key))?;
         tx.commit()?;
@@ -748,41 +761,59 @@ impl KbIndex {
         let trimmed_q = query.text.trim();
         let terms = split_query_terms(trimmed_q);
 
-        // Step 1: Collect candidate note_keys via lexical index (FTS5 trigram + short-term LIKE).
-        let mut candidate_keys: Option<HashSet<String>> = None;
+        // Step 1: Collect candidate note_keys + FTS text directly from notes_fts (avoids full-scanning
+        // the unindexed `notes_fts.note_key` virtual table column during Step 2!).
+        let mut fts_candidates: Option<HashMap<String, (String, String, String)>> = None;
         if !terms.is_empty() {
-            let mut matched = HashSet::new();
+            let mut matched: HashMap<String, (String, String, String)> = HashMap::new();
             for term in &terms {
-                let mut term_hits = HashSet::new();
                 let char_len = term.chars().count();
                 if char_len >= 3 {
                     let fts_expr = format!("\"{}\"", term.replace('"', "\"\""));
-                    let mut stmt = self
-                        .conn
-                        .prepare("SELECT note_key FROM notes_fts WHERE notes_fts MATCH ?1")?;
-                    let rows = stmt.query_map(params![fts_expr], |r| r.get::<_, String>(0))?;
+                    let mut stmt = self.conn.prepare(
+                        "SELECT note_key, aliases, tags, body FROM notes_fts WHERE notes_fts MATCH ?1",
+                    )?;
+                    let rows = stmt.query_map(params![fts_expr], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
                     for r in rows {
-                        term_hits.insert(r?);
+                        let (k, aliases, tags, body) = r?;
+                        matched.entry(k).or_insert((aliases, tags, body));
                     }
                 } else if char_len > 0 {
                     // 1–2 char Chinese terms (e.g. "双链", "图") or short acronyms ("AI"):
                     // trigram FTS5 cannot match < 3 chars, so match directly against notes_fts columns.
                     let pat = format!("%{}%", escape_like(term));
                     let mut stmt = self.conn.prepare(
-                        "SELECT note_key FROM notes_fts
+                        "SELECT note_key, aliases, tags, body FROM notes_fts
                          WHERE lower(title) LIKE lower(?1) ESCAPE '\\'
                             OR lower(aliases) LIKE lower(?1) ESCAPE '\\'
                             OR lower(tags) LIKE lower(?1) ESCAPE '\\'
                             OR lower(body) LIKE lower(?1) ESCAPE '\\'",
                     )?;
-                    let rows = stmt.query_map(params![pat], |r| r.get::<_, String>(0))?;
+                    let rows = stmt.query_map(params![pat], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
                     for r in rows {
-                        term_hits.insert(r?);
+                        let (k, aliases, tags, body) = r?;
+                        matched.entry(k).or_insert((aliases, tags, body));
                     }
                 }
-                matched.extend(term_hits);
             }
-            candidate_keys = Some(matched);
+            if matched.is_empty() {
+                return Ok(Vec::new());
+            }
+            fts_candidates = Some(matched);
         }
 
         // Step 2: Load candidate rows with structured filters applied.
@@ -791,14 +822,33 @@ impl KbIndex {
             _ => None,
         };
 
-        let mut sql = String::from(
-            "SELECT n.note_key, n.rel_path, n.title, n.note_type, n.updated_at,
-                    f.aliases, f.tags, f.body
-             FROM notes n
-             JOIN notes_fts f ON f.note_key = n.note_key
-             WHERE 1=1",
-        );
         let mut sql_params: Vec<String> = Vec::new();
+        let mut sql = if fts_candidates.is_some() {
+            String::from(
+                "SELECT n.note_key, n.rel_path, n.title, n.note_type, n.updated_at
+                 FROM notes n
+                 WHERE 1=1",
+            )
+        } else {
+            String::from(
+                "SELECT n.note_key, n.rel_path, n.title, n.note_type, n.updated_at,
+                        f.aliases, f.tags, f.body
+                 FROM notes n
+                 JOIN notes_fts f ON f.note_key = n.note_key
+                 WHERE 1=1",
+            )
+        };
+
+        if let Some(ref cands) = fts_candidates
+            && cands.len() <= 500
+        {
+            let mut placeholders = Vec::with_capacity(cands.len());
+            for k in cands.keys() {
+                sql_params.push(k.clone());
+                placeholders.push(format!("?{}", sql_params.len()));
+            }
+            sql.push_str(&format!(" AND n.note_key IN ({})", placeholders.join(",")));
+        }
         if let Some(nt) = &query.note_type {
             sql_params.push(nt.clone());
             sql.push_str(&format!(" AND n.note_type = ?{}", sql_params.len()));
@@ -832,20 +882,6 @@ impl KbIndex {
             ));
         }
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })?;
-
         let q_lower = trimmed_q.to_lowercase();
         let primary_tokens: Vec<String> = trimmed_q
             .split_whitespace()
@@ -855,44 +891,87 @@ impl KbIndex {
         let expanded_tokens: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
 
         let mut hits: Vec<SearchHit> = Vec::new();
-        for row in rows {
-            let (note_key, rel_path, title, note_type, updated_at, aliases, tags_str, body) = row?;
-            if let Some(ref cands) = candidate_keys
-                && !cands.contains(&note_key)
-            {
-                continue;
-            }
-
-            let score = if trimmed_q.is_empty() {
-                1.0
-            } else {
-                score_candidate(
+        if let Some(ref cands) = fts_candidates {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (note_key, rel_path, title, note_type, updated_at) = row?;
+                let Some((aliases, tags_str, body)) = cands.get(&note_key) else {
+                    continue;
+                };
+                let score = score_candidate(
                     &q_lower,
                     &primary_tokens,
                     &expanded_tokens,
                     &title,
-                    &aliases,
-                    &tags_str,
-                    &body,
-                )
-            };
-            if !trimmed_q.is_empty() && score <= 0.0 {
-                continue;
+                    aliases,
+                    tags_str,
+                    body,
+                );
+                if score <= 0.0 {
+                    continue;
+                }
+                let snippet = build_context_snippet(body, &title, &expanded_tokens);
+                let tags = if tags_str.is_empty() {
+                    Vec::new()
+                } else {
+                    tags_str.split(' ').map(str::to_string).collect()
+                };
+                hits.push(SearchHit {
+                    note_key,
+                    rel_path,
+                    title,
+                    note_type,
+                    score,
+                    snippet,
+                    tags,
+                    matched_via_graph: false,
+                    updated_at,
+                });
             }
-
-            let snippet = build_context_snippet(&body, &title, &expanded_tokens);
-            let tags = self.note_tags(&note_key)?;
-            hits.push(SearchHit {
-                note_key,
-                rel_path,
-                title,
-                note_type,
-                score,
-                snippet,
-                tags,
-                matched_via_graph: false,
-                updated_at,
-            });
+        } else {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?;
+            for row in rows {
+                let (note_key, rel_path, title, note_type, updated_at, _aliases, tags_str, body) =
+                    row?;
+                let snippet = build_context_snippet(&body, &title, &expanded_tokens);
+                let tags = if tags_str.is_empty() {
+                    Vec::new()
+                } else {
+                    tags_str.split(' ').map(str::to_string).collect()
+                };
+                hits.push(SearchHit {
+                    note_key,
+                    rel_path,
+                    title,
+                    note_type,
+                    score: 1.0,
+                    snippet,
+                    tags,
+                    matched_via_graph: false,
+                    updated_at,
+                });
+            }
         }
 
         // Step 3: Optional 1–2 hop graph neighborhood expansion from top lexical hits.
@@ -910,47 +989,50 @@ impl KbIndex {
                 .take(5)
                 .map(|h| (h.note_key.clone(), h.score))
                 .collect();
-            let mut visited = existing.clone();
+            let mut visited = existing;
             let mut frontier = seeds;
+            let max_graph_hits = limit.min(25);
+            let mut graph_added = 0usize;
 
             for hop in 1..=hops {
+                if graph_added >= max_graph_hits {
+                    break;
+                }
                 let decay = if hop == 1 { 0.35 } else { 0.15 };
                 let mut next_frontier = Vec::new();
                 for (src_key, src_score) in &frontier {
-                    let neighbors = self.direct_neighbor_keys(src_key)?;
-                    for nb_key in neighbors {
-                        if !visited.insert(nb_key.clone()) {
+                    if graph_added >= max_graph_hits {
+                        break;
+                    }
+                    let remaining = max_graph_hits - graph_added;
+                    let neighbors = self.filtered_neighbor_summaries(
+                        src_key,
+                        query.note_type.as_deref(),
+                        &query.tags,
+                        remaining.saturating_add(5),
+                    )?;
+                    for nb in neighbors {
+                        if graph_added >= max_graph_hits {
+                            break;
+                        }
+                        if !visited.insert(nb.note_key.clone()) {
                             continue;
                         }
-                        if let Some(summary) = self.get_note_summary_by_key(&nb_key)? {
-                            if let Some(nt) = &query.note_type
-                                && summary.note_type.as_deref() != Some(nt.as_str())
-                            {
-                                continue;
-                            }
-                            let nb_tags = self.note_tags(&nb_key)?;
-                            if !query.tags.is_empty()
-                                && !query
-                                    .tags
-                                    .iter()
-                                    .all(|t| nb_tags.iter().any(|nt| nt == t.trim_start_matches('#')))
-                            {
-                                continue;
-                            }
-                            let nb_score = (src_score * decay).max(0.5);
-                            hits.push(SearchHit {
-                                note_key: summary.note_key.clone(),
-                                rel_path: summary.rel_path.clone(),
-                                title: summary.title.clone(),
-                                note_type: summary.note_type.clone(),
-                                score: nb_score,
-                                snippet: format!("Connected ({hop}-hop) to matching note"),
-                                tags: nb_tags,
-                                matched_via_graph: true,
-                                updated_at: summary.updated_at.clone(),
-                            });
-                            next_frontier.push((nb_key, nb_score));
-                        }
+                        let nb_tags = self.note_tags(&nb.note_key)?;
+                        let nb_score = (src_score * decay).max(0.5);
+                        hits.push(SearchHit {
+                            note_key: nb.note_key.clone(),
+                            rel_path: nb.rel_path,
+                            title: nb.title,
+                            note_type: nb.note_type,
+                            score: nb_score,
+                            snippet: format!("Connected ({hop}-hop) to matching note"),
+                            tags: nb_tags,
+                            matched_via_graph: true,
+                            updated_at: nb.updated_at,
+                        });
+                        graph_added += 1;
+                        next_frontier.push((nb.note_key, nb_score));
                     }
                 }
                 frontier = next_frontier;
@@ -967,13 +1049,52 @@ impl KbIndex {
         Ok(hits)
     }
 
-    fn direct_neighbor_keys(&self, note_key: &str) -> Result<Vec<String>, EngineError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT target_note_key FROM links WHERE source_note_key = ?1 AND target_note_key IS NOT NULL
-             UNION
-             SELECT source_note_key FROM links WHERE target_note_key = ?1",
-        )?;
-        let rows = stmt.query_map(params![note_key], |row| row.get::<_, String>(0))?;
+    fn filtered_neighbor_summaries(
+        &self,
+        note_key: &str,
+        note_type: Option<&str>,
+        required_tags: &[String],
+        row_limit: usize,
+    ) -> Result<Vec<NeighborSummaryRow>, EngineError> {
+        let mut sql = String::from(
+            "SELECT n.note_key, n.rel_path, n.title, n.note_type, n.updated_at
+             FROM notes n
+             WHERE n.note_key IN (
+                 SELECT target_note_key FROM links WHERE source_note_key = ?1 AND target_note_key IS NOT NULL
+                 UNION
+                 SELECT source_note_key FROM links WHERE target_note_key = ?1
+             )",
+        );
+        let mut q_params: Vec<String> = vec![note_key.to_string()];
+        if let Some(nt) = note_type {
+            q_params.push(nt.to_string());
+            sql.push_str(&format!(" AND n.note_type = ?{}", q_params.len()));
+        }
+        for tag in required_tags {
+            let clean = tag.trim().trim_start_matches('#');
+            if !clean.is_empty() {
+                q_params.push(clean.to_string());
+                sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM note_tags t WHERE t.note_key = n.note_key AND t.tag = ?{})",
+                    q_params.len()
+                ));
+            }
+        }
+        sql.push_str(&format!(
+            " ORDER BY n.updated_at DESC, n.rel_path ASC LIMIT {}",
+            row_limit.max(1)
+        ));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(q_params.iter()), |row| {
+            Ok(NeighborSummaryRow {
+                note_key: row.get(0)?,
+                rel_path: row.get(1)?,
+                title: row.get(2)?,
+                note_type: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1002,6 +1123,14 @@ impl KbIndex {
         }
         Ok(map)
     }
+}
+
+struct NeighborSummaryRow {
+    note_key: String,
+    rel_path: String,
+    title: String,
+    note_type: Option<String>,
+    updated_at: String,
 }
 
 struct NoteFingerprint {
@@ -1606,6 +1735,7 @@ impl LinkLookup {
                 .push(note_key.clone());
 
             if let Some(fm_str) = fm_json
+                && fm_str.contains("\"aliases\"")
                 && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&fm_str)
                 && let Some(Value::Array(aliases)) = map.get("aliases")
             {
@@ -1747,29 +1877,64 @@ fn resolve_incremental_links_in_tx(
     note_key: &str,
     old_note_key: Option<&str>,
     rel_path: &str,
+    aliases_lower: &[String],
 ) -> Result<(), EngineError> {
-    let lookup = LinkLookup::load(tx)?;
     let stem_lower = stem_of_rel_path(rel_path).to_lowercase();
     let no_ext_lower = strip_md_ext(rel_path).to_lowercase();
+    let key_lower = note_key.to_lowercase();
+    let path_key_no_ext_lower = format!("path:{no_ext_lower}");
+
+    // Collect every normalized_key value that could resolve to this note (index-backed via idx_links_norm).
+    let mut norm_keys: Vec<String> = Vec::with_capacity(4 + aliases_lower.len());
+    norm_keys.push(stem_lower);
+    if !norm_keys.contains(&no_ext_lower) {
+        norm_keys.push(no_ext_lower);
+    }
+    if !norm_keys.contains(&key_lower) {
+        norm_keys.push(key_lower);
+    }
+    if !norm_keys.contains(&path_key_no_ext_lower) {
+        norm_keys.push(path_key_no_ext_lower);
+    }
+    for alias in aliases_lower {
+        if !norm_keys.contains(alias) {
+            norm_keys.push(alias.clone());
+        }
+    }
 
     // Only re-resolve:
     // 1. Outgoing links of this note,
     // 2. Incoming links currently pointing to `note_key` or `old_note_key`,
-    // 3. Unresolved links (`target_note_key IS NULL`) or stem-matching links that might now resolve/disambiguate.
+    // 3. Any links (including ghost links) whose `normalized_key` matches this note's stem/path/id/aliases.
+    let mut sql = String::from(
+        "SELECT id, source_note_key, raw_target, kind FROM links
+         WHERE source_note_key = ?1
+            OR target_note_key = ?1",
+    );
+    let mut q_params: Vec<String> = vec![note_key.to_string()];
+    if let Some(old_k) = old_note_key
+        && old_k != note_key
+    {
+        q_params.push(old_k.to_string());
+        sql.push_str(&format!(" OR target_note_key = ?{}", q_params.len()));
+    }
+    if !norm_keys.is_empty() {
+        let mut placeholders = Vec::with_capacity(norm_keys.len());
+        for nk in norm_keys {
+            q_params.push(nk);
+            placeholders.push(format!("?{}", q_params.len()));
+        }
+        sql.push_str(&format!(
+            " OR normalized_key IN ({})",
+            placeholders.join(",")
+        ));
+    }
+
     let rows: Vec<(i64, String, String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, source_note_key, raw_target, kind FROM links
-             WHERE source_note_key = ?1
-                OR target_note_key = ?1
-                OR (?2 IS NOT NULL AND target_note_key = ?2)
-                OR target_note_key IS NULL
-                OR normalized_key = ?3
-                OR normalized_key = ?4",
-        )?;
-        let mapped = stmt.query_map(
-            params![note_key, old_note_key, stem_lower, no_ext_lower],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+        let mut stmt = tx.prepare(&sql)?;
+        let mapped = stmt.query_map(rusqlite::params_from_iter(q_params.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
         let mut v = Vec::new();
         for item in mapped {
             v.push(item?);
@@ -1777,6 +1942,11 @@ fn resolve_incremental_links_in_tx(
         v
     };
 
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let lookup = LinkLookup::load(tx)?;
     let mut update_stmt =
         tx.prepare("UPDATE links SET target_note_key = ?1 WHERE id = ?2")?;
     for (id, src_key, raw_target, kind) in rows {
@@ -1791,7 +1961,18 @@ fn refresh_schema_diagnostics_in_tx(
     schemas: &HashMap<String, NoteTypeSchema>,
     only_note_key: Option<&str>,
 ) -> Result<(), EngineError> {
-    let lookup = LinkLookup::load(tx)?;
+    if schemas.is_empty() {
+        if let Some(k) = only_note_key {
+            tx.execute(
+                "UPDATE notes SET diagnostics_json = '[]' WHERE note_key = ?1",
+                params![k],
+            )?;
+        } else {
+            tx.execute("UPDATE notes SET diagnostics_json = '[]'", [])?;
+        }
+        return Ok(());
+    }
+
     let notes_to_check: Vec<(String, Option<String>, Option<String>)> = match only_note_key {
         Some(k) => {
             let row = tx
@@ -1815,6 +1996,17 @@ fn refresh_schema_diagnostics_in_tx(
         }
     };
 
+    let needs_lookup = notes_to_check.iter().any(|(_, nt, _)| {
+        nt.as_deref()
+            .and_then(|slug| schemas.get(slug))
+            .is_some_and(|s| s.fields.iter().any(|f| f.kind == FieldKind::Relation))
+    });
+    let lookup = if needs_lookup {
+        Some(LinkLookup::load(tx)?)
+    } else {
+        None
+    };
+
     let mut upd =
         tx.prepare("UPDATE notes SET diagnostics_json = ?1 WHERE note_key = ?2")?;
     for (note_key, note_type, fm_json) in notes_to_check {
@@ -1835,7 +2027,9 @@ fn refresh_schema_diagnostics_in_tx(
                     _ => None,
                 });
             let diags = validate_note_properties(fm.as_ref(), schema, |target| {
-                lookup.exists_relation(target)
+                lookup
+                    .as_ref()
+                    .is_some_and(|l| l.exists_relation(target))
             });
             Some(serde_json::to_string(&diags)?)
         } else {

@@ -42,9 +42,7 @@ pub use batch::{
 };
 pub use bookmarks::{KbBookmarksError, load_bookmarks, save_bookmarks};
 pub use distill::{build_distill_preview, slugify_note_name};
-pub use manager::{
-    KbManagerError, KnowledgeBaseManager, VisibleKbEntry, validate_import_external_stub,
-};
+pub use manager::{KbManagerError, KnowledgeBaseManager, VisibleKbEntry};
 pub use mcp_tools::{
     KbDeleteNoteTool, KbGraphNeighborsTool, KbListTool, KbProposeBatchTool, KbQueryViewTool,
     KbReadNoteTool, KbRenameNoteTool, KbSearchTool, KbUpsertSchemaTool, KbWriteNoteTool,

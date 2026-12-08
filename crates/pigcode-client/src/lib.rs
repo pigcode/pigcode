@@ -416,6 +416,13 @@ pub trait KbRpcExt: HostRpcCaller {
         self.call_kb_typed(desktop_only::KB_REINDEX, params)
     }
 
+    fn kb_import_external<'a>(
+        &'a self,
+        params: &'a kb::KbImportExternalParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbImportExternalResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_IMPORT_EXTERNAL, params)
+    }
+
     fn kb_tree<'a>(
         &'a self,
         params: &'a kb::KbTreeParams,

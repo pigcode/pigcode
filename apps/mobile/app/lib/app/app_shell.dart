@@ -24,7 +24,7 @@ class AppShell extends ConsumerStatefulWidget {
     this.initialTab = threadsTab,
     this.enableKb = const bool.fromEnvironment(
       'PIGCODE_ENABLE_KB',
-      defaultValue: false,
+      defaultValue: true,
     ),
     this.launchKbDirectly = const bool.fromEnvironment(
       'PIGCODE_KB_INITIAL',

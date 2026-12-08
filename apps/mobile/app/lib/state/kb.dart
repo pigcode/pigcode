@@ -150,7 +150,7 @@ final class PigcodeKbRpcClient implements KbRpcClient {
   @override
   Stream<KbNotificationEvent> get notifications => _events.stream;
 
-  void _assertMobileAllowed(String method) {
+  static void assertMobileMethodAllowed(String method) {
     if (_desktopOnlySet.contains(method) ||
         !_mobileAllowedSet.contains(method)) {
       throw StateError(
@@ -158,6 +158,8 @@ final class PigcodeKbRpcClient implements KbRpcClient {
       );
     }
   }
+
+  void _assertMobileAllowed(String method) => assertMobileMethodAllowed(method);
 
   Future<T> _invoke<T>(
     String method, {

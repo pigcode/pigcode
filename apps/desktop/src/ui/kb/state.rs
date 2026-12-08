@@ -17,7 +17,8 @@ use pigcode_protocol::{HostId, RunId, ThreadId};
 use pigcode_protocol::kb::{
     KbAgentPolicy, KbAnchor, KbAssetStrategy, KbBacklinkItem, KbBookmarkItem, KbConflictDetail,
     KbDataView, KbDistillDraft, KbFieldKind, KbGraphResult, KbHistoryDiffResult, KbId,
-    KbNoteDetail, KbNoteSummary, KbNoteType, KbOutlinkItem, KbPropertyDiagnostic, KbSearchHit,
+    KbImportReport, KbImportSourceKind, KbNoteDetail, KbNoteSummary, KbNoteType, KbOutlinkItem,
+    KbPropertyDiagnostic, KbSearchHit,
     KbSnapshotSummary, KbSummary, KbTemplateSummary, KbTrashItem, KbTreeNode, KbViewLayout,
     KbViewQueryResult,
 };
@@ -137,6 +138,7 @@ pub enum KbSplitMode {
 pub enum KbManageModal {
     CreateKb,
     RegisterFolder,
+    ImportExternal,
     UnregisterConfirm { kb_id: KbId, kb_name: String },
     NewFolder { parent_prefix: String },
     CreateView,
@@ -330,6 +332,42 @@ pub struct KbDistillModalState {
     pub draft: Option<KbDistillDraft>,
     pub kb_picker_open: bool,
     pub type_picker_open: bool,
+}
+
+/// UI state for the Slice 7 one-way 「导入外部知识库」 modal (`kb.importExternal`).
+#[derive(Debug, Clone)]
+pub struct KbImportModalState {
+    pub target_host_id: Option<HostId>,
+    pub source_kind: KbImportSourceKind,
+    pub source_path: TextEdit,
+    pub target_name: TextEdit,
+    /// Tracks whether the user explicitly customized `target_name` (when `false`, changing
+    /// `source_path` automatically derives the leaf folder name).
+    pub target_name_dirty: bool,
+    pub target_root_path: TextEdit,
+    pub default_agent_policy: KbAgentPolicy,
+    pub importing: bool,
+    pub error: Option<String>,
+    pub report: Option<KbImportReport>,
+    pub imported_host_id: Option<HostId>,
+}
+
+impl Default for KbImportModalState {
+    fn default() -> Self {
+        Self {
+            target_host_id: None,
+            source_kind: KbImportSourceKind::ObsidianVault,
+            source_path: TextEdit::default(),
+            target_name: TextEdit::default(),
+            target_name_dirty: false,
+            target_root_path: TextEdit::default(),
+            default_agent_policy: KbAgentPolicy::ReadOnly,
+            importing: false,
+            error: None,
+            report: None,
+            imported_host_id: None,
+        }
+    }
 }
 
 /// UI selection state for the Slice 6 Batch KB Diff Approval Card (per-item exclude checkboxes & diff folding).
@@ -1052,6 +1090,7 @@ pub struct KbWorkspaceState {
     pub view_create_draft: KbViewCreateDraft,
     pub type_editor_draft: KbTypeEditorDraft,
     pub template_apply_draft: KbTemplateApplyDraft,
+    pub import_modal: KbImportModalState,
 
     // Slice 6: Thread -> KB Distill modal & Batch KB Diff Approval state
     pub distill: KbDistillModalState,
@@ -1116,6 +1155,7 @@ impl Default for KbWorkspaceState {
             view_create_draft: KbViewCreateDraft::default(),
             type_editor_draft: KbTypeEditorDraft::default(),
             template_apply_draft: KbTemplateApplyDraft::default(),
+            import_modal: KbImportModalState::default(),
             distill: KbDistillModalState::default(),
             approval_ui: KbApprovalUiState::default(),
             quick_switcher: KbQuickSwitcherState::default(),

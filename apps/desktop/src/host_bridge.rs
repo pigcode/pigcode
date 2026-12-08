@@ -28,7 +28,8 @@ use pigcode_protocol::kb::{
     KbDistillPreviewParams, KbDistillPreviewResult, KbGraphGlobalParams, KbGraphLocalParams,
     KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult,
     KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult,
-    KbId, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksOutlinksParams,
+    KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport, KbLinksBacklinksParams,
+    KbLinksBacklinksResult, KbLinksOutlinksParams,
     KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams, KbMountProjectResult,
     KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail,
     KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
@@ -182,6 +183,8 @@ pub struct DesktopUiPrefs {
 pub enum KbFolderPickPurpose {
     RegisterExisting,
     CreateLocation,
+    ImportSource,
+    ImportTarget,
 }
 
 /// Purpose tag distinguishing callers of `kb.search` so results route to the right UI panel.
@@ -900,6 +903,10 @@ pub enum BridgeCommand {
     KbRegister {
         host_id: HostId,
         params: KbRegisterParams,
+    },
+    KbImportExternal {
+        host_id: HostId,
+        params: KbImportExternalParams,
     },
     KbUnregister {
         host_id: HostId,
@@ -1709,6 +1716,13 @@ pub enum BridgeEvent {
         kb: KbSummary,
         toast: String,
         select_kb: bool,
+    },
+    KbImportCompleted {
+        host_id: HostId,
+        report: KbImportReport,
+    },
+    KbImportFailed {
+        error: String,
     },
     KbUnregistered {
         host_id: HostId,
@@ -4825,6 +4839,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             let prompt = match purpose {
                 KbFolderPickPurpose::RegisterExisting => "选择已有本地目录挂载为知识库（零侵入）",
                 KbFolderPickPurpose::CreateLocation => "选择新建知识库的存放目录",
+                KbFolderPickPurpose::ImportSource => {
+                    "选择要单向导入的外部目录（Obsidian 笔记库或 Markdown 文件夹）"
+                }
+                KbFolderPickPurpose::ImportTarget => "选择导入后知识库的存放目录（可选）",
             };
             drop(tokio::task::spawn_blocking(move || {
                 if let Some(path) = pick_native_folder_with_prompt(prompt) {
@@ -4879,6 +4897,24 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 Err(err) => ctx
                     .emitter
                     .send(BridgeEvent::Error(format!("挂载目录失败: {err}"))),
+            }
+        }
+        BridgeCommand::KbImportExternal { host_id, params } => {
+            match dispatch_typed::<_, KbImportExternalResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_IMPORT_EXTERNAL,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbImportCompleted {
+                    host_id,
+                    report: res.report,
+                }),
+                Err(err) => ctx.emitter.send(BridgeEvent::KbImportFailed {
+                    error: format!("导入外部知识库失败: {err}"),
+                }),
             }
         }
         BridgeCommand::KbUnregister { host_id, params } => {

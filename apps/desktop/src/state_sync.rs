@@ -3051,6 +3051,8 @@ impl DesktopState {
             BridgeEvent::KbListLoaded { .. }
             | BridgeEvent::KbFolderPicked { .. }
             | BridgeEvent::KbMutated { .. }
+            | BridgeEvent::KbImportCompleted { .. }
+            | BridgeEvent::KbImportFailed { .. }
             | BridgeEvent::KbUnregistered { .. }
             | BridgeEvent::KbReindexed { .. }
             | BridgeEvent::KbTreeLoaded { .. }

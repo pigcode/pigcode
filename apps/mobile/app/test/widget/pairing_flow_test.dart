@@ -467,6 +467,7 @@ void main() {
         );
 
         // Now trigger connect -> receives device.revoked -> renders alert banner on AppShell.
+        // Default 3-tab AppShell layout: 0=会话, 1=知识库, 2=主机.
         await container.read(connectionProvider.notifier).connectToHost(hostId);
         await tester.pumpWidget(
           UncontrolledProviderScope(

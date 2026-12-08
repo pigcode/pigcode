@@ -83,9 +83,10 @@ final Provider<Duration> reconnectBaseDelayProvider = Provider<Duration>(
 );
 
 /// Whether the Knowledge Base workspace & Thread ↔ KB integration points are
-/// enabled in this build (override to `true` in KB widget tests).
+/// enabled in this build (enabled by default since Slice 7; override via
+/// `--dart-define=PIGCODE_ENABLE_KB=false` or provider override in tests).
 final Provider<bool> kbFeatureEnabledProvider = Provider<bool>(
   (ref) =>
-      const bool.fromEnvironment('PIGCODE_ENABLE_KB', defaultValue: false) ||
+      const bool.fromEnvironment('PIGCODE_ENABLE_KB', defaultValue: true) ||
       const bool.fromEnvironment('PIGCODE_KB_INITIAL', defaultValue: false),
 );

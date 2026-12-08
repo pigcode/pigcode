@@ -18,6 +18,7 @@ void main() {
       ({
         ProviderContainer container,
         FakeKbHostServer server,
+        FakeRpcTransport Function() latestTransport,
         String hostId,
       })
     >
@@ -27,13 +28,14 @@ void main() {
       final hostKey = await testHostKeyPair(seedByte: 97);
       final hostId = await hostKey.fingerprintHex();
       final server = FakeKbHostServer(hostId: hostId);
+      late FakeRpcTransport currentTransport;
 
       final factory = FakeHostConnectionDriverFactory(
         driverBuilder: (_) {
-          final transport = FakeRpcTransport();
-          server.attach(transport);
+          currentTransport = FakeRpcTransport();
+          server.attach(currentTransport);
           return FakeHostConnectionDriver(
-            transport: transport,
+            transport: currentTransport,
             connectChannel: TransportChannel.lan,
           );
         },
@@ -79,16 +81,22 @@ void main() {
       await container.read(connectionProvider.notifier).connectToHost(hostId);
       await container.read(kbProvider.notifier).refreshKbs();
 
-      return (container: container, server: server, hostId: hostId);
+      return (
+        container: container,
+        server: server,
+        latestTransport: () => currentTransport,
+        hostId: hostId,
+      );
     }
 
     testWidgets(
-      'AppShell hides KB tab by default, shows 「知识库」 tab when enableKb=true, and launches directly when launchKbDirectly=true',
+      'AppShell shows 「知识库」 tab by default, hides it when enableKb=false, and launches directly when launchKbDirectly=true',
       (tester) async {
         final h = await createWidgetHarness();
         addTearDown(h.container.dispose);
 
-        // 1. Default AppShell keeps existing 2-tab layout untouched.
+        // 1. Default AppShell exposes the 3-tab layout (会话 / 知识库 / 主机).
+        expect(h.container.read(kbFeatureEnabledProvider), isTrue);
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: h.container,
@@ -99,27 +107,29 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsNothing);
         expect(find.byKey(const ValueKey<String>('nav-threads-tab')), findsOneWidget);
-        expect(find.byKey(const ValueKey<String>('nav-hosts-tab')), findsOneWidget);
-
-        // 2. enableKb=true reveals the 「知识库」 tab cleanly.
-        await tester.pumpWidget(
-          UncontrolledProviderScope(
-            container: h.container,
-            child: MaterialApp(
-              theme: PigcodeTheme.light(),
-              home: const AppShell(autoBootstrap: false, enableKb: true),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsOneWidget);
+        expect(find.byKey(const ValueKey<String>('nav-hosts-tab')), findsOneWidget);
 
         await tester.tap(find.byKey(const ValueKey<String>('nav-kb-tab')));
         await tester.pumpAndSettle();
         expect(find.byType(KbWorkspacePage), findsOneWidget);
         expect(find.text('工程架构知识库'), findsOneWidget);
+
+        // 2. Explicit enableKb=false override hides the 「知识库」 tab cleanly.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const AppShell(autoBootstrap: false, enableKb: false),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsNothing);
+        expect(find.byKey(const ValueKey<String>('nav-threads-tab')), findsOneWidget);
+        expect(find.byKey(const ValueKey<String>('nav-hosts-tab')), findsOneWidget);
 
         // 3. launchKbDirectly=true opens straight into the Knowledge Base workspace.
         await tester.pumpWidget(
@@ -871,6 +881,84 @@ void main() {
               .properties['reviewed_at'],
           equals('not-a-date'),
         );
+      },
+    );
+
+    testWidgets(
+      'Slice 7: host kb.changed after Desktop kb.importExternal surfaces imported KB in switcher with redacted rootPath',
+      (tester) async {
+        final h = await createWidgetHarness();
+        addTearDown(h.container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const KbWorkspacePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Simulate Desktop finishing `kb.importExternal` and Host emitting `kb.changed`.
+        final importedSummary = KbSummary(
+          createdAt: '2026-12-08T10:00:00Z',
+          defaultAgentPolicy: KbAgentPolicy.approvalWrite,
+          description: '从 Obsidian Vault 导入的知识库',
+          globalEnabled: true,
+          hasMetaLayer: true,
+          hostId: h.hostId,
+          id: 'kb_imported_obsidian',
+          name: '导入的 Obsidian 知识库',
+          noteCount: 1,
+          rootPath: '/Users/secret/ObsidianVault-DoNotExpose',
+          trashRetentionDays: 30,
+          updatedAt: '2026-12-08T10:00:00Z',
+        );
+        h.server.kbs.add(importedSummary);
+        h.server.notesByKb['kb_imported_obsidian'] = <String, FakeKbNoteRecord>{
+          'imported/迁移指南.md': FakeKbNoteRecord(
+            kbId: 'kb_imported_obsidian',
+            relPath: 'imported/迁移指南.md',
+            title: '迁移指南',
+            rawContent: '# 迁移指南\n\n从外部 Vault 导入成功。',
+          ),
+        };
+        h.latestTransport().deliverNotification(
+          RpcNotifications.kbChanged,
+          KbChangedParams(
+            kbId: 'kb_imported_obsidian',
+            kind: KbChangeKind.registered,
+            kb: importedSummary,
+          ).toJson(),
+        );
+        await tester.pumpAndSettle();
+
+        // Open KB Switcher -> imported KB appears and NEVER leaks host rootPath!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('kb-switcher-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('导入的 Obsidian 知识库'), findsOneWidget);
+        expect(find.textContaining('/Users/secret'), findsNothing);
+        expect(find.textContaining('ObsidianVault-DoNotExpose'), findsNothing);
+
+        // Switch to the imported KB and verify its imported file tree renders.
+        await tester.tap(find.text('导入的 Obsidian 知识库'));
+        await tester.pumpAndSettle();
+        expect(find.text('导入的 Obsidian 知识库'), findsOneWidget);
+        expect(find.text('imported'), findsOneWidget);
+        expect(find.text('迁移指南'), findsOneWidget);
+
+        // Mobile MUST NEVER invoke `kb.importExternal` or any desktop_only method.
+        expect(
+          h.server.invokedMethods,
+          isNot(contains(DesktopOnlyRpcMethods.kbImportExternal)),
+        );
+        for (final method in h.server.invokedMethods) {
+          expect(DesktopOnlyRpcMethods.all, isNot(contains(method)));
+        }
       },
     );
   });

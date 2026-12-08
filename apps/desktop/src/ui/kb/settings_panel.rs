@@ -196,7 +196,25 @@ fn build_general_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
         tab_col = tab_col.child(active_group);
     }
 
-    tab_col
+    let import_group = col()
+        .key("kb-settings-group-import")
+        .w_full()
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(kb_clean_row(
+            "外部迁移",
+            Some("单向只读复制 Obsidian 笔记库或 Markdown 文件夹，源目录不会被修改"),
+            pill_secondary_btn(
+                "kb-settings-import-btn",
+                "导入外部目录…",
+                Some(&crate::ui::kb::ICON_IMPORT),
+                false,
+                t,
+                |s| s.kb_open_import_modal(),
+            ),
+            t,
+        ));
+
+    tab_col.child(import_group)
 }
 
 fn build_kb_list_group(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -706,17 +724,25 @@ pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut
             Color::BLACK.alpha(0.22)
         })
         .on_press(|s: &mut DesktopState| {
-            s.kb.manage_modal = None;
+            let import_busy = matches!(s.kb.manage_modal, Some(KbManageModal::ImportExternal))
+                && s.kb.import_modal.importing;
+            if !import_busy {
+                s.kb.manage_modal = None;
+            }
         })
         .a11y_hidden();
 
     let card_w = match &modal {
         KbManageModal::ManageTypes => 560.0,
+        KbManageModal::ImportExternal => 520.0,
         _ => 500.0,
     };
     let card_body = match modal {
         KbManageModal::CreateKb => build_create_kb_modal_body(state, t),
         KbManageModal::RegisterFolder => build_register_kb_modal_body(state, t),
+        KbManageModal::ImportExternal => {
+            crate::ui::kb::import_modal::build_import_kb_modal_body(state, t)
+        }
         KbManageModal::UnregisterConfirm { kb_name, .. } => {
             build_unregister_modal_body(state, &kb_name, t)
         }
@@ -738,6 +764,7 @@ pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         .padding(22.0)
         .gap(16.0)
         .radius(14.0)
+        .clip_rounded(14.0)
         .fill(t.elevated_bg)
         .border(0.5, t.hairline)
         .box_shadow(t.overlay_shadow_ambient)

@@ -13,7 +13,8 @@ use pigcode_protocol::kb::{
     KbCreateParams, KbDailyNotesConfig, KbDailyOpenParams, KbDataView, KbDiagnosticKind,
     KbDistillCommitParams, KbDistillPreviewParams, KbFieldDef, KbFieldKind, KbFilterExpr,
     KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
-    KbGraphResult, KbHistoryRestoreParams, KbId, KbInboxConfig, KbLinkKind, KbLinksConfig,
+    KbGraphResult, KbHistoryRestoreParams, KbId, KbImportExternalParams, KbImportReport,
+    KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksConfig,
     KbManifest, KbMountProjectParams, KbNoteChangeKind, KbNoteCreateParams, KbNoteDeleteParams,
     KbNoteDetail, KbNoteRenameParams, KbNoteRestoreParams, KbNoteSource, KbNoteSummary,
     KbNoteType, KbNoteUpdateParams, KbPropertyDiagnostic, KbRegisterParams, KbReindexParams,
@@ -37,20 +38,22 @@ use crate::ui::kb::editor::{block_row_key, extract_anchors_from_doc, strip_md_ex
 use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera};
 use crate::ui::kb::state::{
     KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbConflictState, KbDataViewTabState,
-    KbDistillModalState, KbEmbedPreview, KbGraphCanvasState, KbInlineRename, KbInspectorTab,
+    KbDistillModalState, KbEmbedPreview, KbGraphCanvasState, KbImportModalState, KbInlineRename,
+    KbInspectorTab,
     KbManageModal, KbSettingsTab, KbSplitMode, KbTabKind, KbTabState, KbTemplateApplyDraft,
     KbTypeEditorDraft, KbTypeFieldDraft, KbViewCreateDraft, filename_stem_from_rel_path,
 };
 
 impl DesktopState {
-    /// Returns `true` when the Knowledge Base workspace feature flag is enabled (via persisted
-    /// lab toggle in Settings -> 通用, `PIGCODE_ENABLE_KB=1` env var, or `--scene kb-workspace*`).
+    /// Returns `true` when the Knowledge Base workspace entry is visible in the primary rail
+    /// (enabled by default as of Slice 7; persisted in Settings -> 通用, optionally overridden by
+    /// `PIGCODE_ENABLE_KB`).
     #[must_use]
     pub fn kb_feature_enabled(&self) -> bool {
-        self.settings.kb_enabled || self.kb_env_forced
+        self.kb_env_override.unwrap_or(self.settings.kb_enabled)
     }
 
-    /// Toggles the persisted Knowledge Base lab flag from Settings -> 通用.
+    /// Toggles the persisted Knowledge Base sidebar visibility switch from Settings -> 通用.
     pub fn set_kb_feature_enabled(&mut self, enabled: bool) {
         self.settings.kb_enabled = enabled;
         self.persist_ui_prefs();
@@ -264,6 +267,118 @@ impl DesktopState {
         self.kb.draft.create_policy = KbAgentPolicy::ReadOnly;
         self.kb.kb_switcher_open = false;
         self.kb.manage_modal = Some(KbManageModal::RegisterFolder);
+    }
+
+    pub fn kb_open_import_modal(&mut self) {
+        let host_id = self
+            .kb
+            .active_host_id
+            .clone()
+            .or_else(|| self.local_host_id.clone());
+        self.kb.import_modal = KbImportModalState {
+            target_host_id: host_id,
+            ..KbImportModalState::default()
+        };
+        self.kb.kb_switcher_open = false;
+        self.kb.left_more_menu_open = false;
+        self.kb.manage_modal = Some(KbManageModal::ImportExternal);
+    }
+
+    pub fn kb_close_import_modal(&mut self) {
+        if matches!(self.kb.manage_modal, Some(KbManageModal::ImportExternal)) {
+            self.kb.manage_modal = None;
+        }
+        self.kb.import_modal.importing = false;
+    }
+
+    pub fn kb_import_on_source_path_changed(&mut self) {
+        self.kb.import_modal.error = None;
+        if self.kb.import_modal.target_name_dirty {
+            return;
+        }
+        let raw = self
+            .kb
+            .import_modal
+            .source_path
+            .text
+            .trim()
+            .trim_end_matches(['/', '\\']);
+        if let Some(leaf) = Path::new(raw).file_name().and_then(|s| s.to_str())
+            && !leaf.trim().is_empty()
+        {
+            self.kb.import_modal.target_name.replace_text(leaf.to_owned());
+        }
+    }
+
+    pub fn kb_submit_import_external(&mut self) {
+        if self.kb.import_modal.importing {
+            return;
+        }
+        let source_path = self.kb.import_modal.source_path.text.trim().to_owned();
+        if source_path.is_empty() {
+            self.kb.import_modal.error = Some("请选择或输入要导入的源目录路径".into());
+            return;
+        }
+        let mut target_name = self.kb.import_modal.target_name.text.trim().to_owned();
+        if target_name.is_empty() {
+            let trimmed = source_path.trim_end_matches(['/', '\\']);
+            if let Some(leaf) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
+                target_name = leaf.trim().to_owned();
+                if !target_name.is_empty() {
+                    self.kb
+                        .import_modal
+                        .target_name
+                        .replace_text(target_name.clone());
+                }
+            }
+        }
+        if target_name.is_empty() {
+            self.kb.import_modal.error = Some("请输入导入后的知识库名称".into());
+            return;
+        }
+        let target_root_path = {
+            let p = self.kb.import_modal.target_root_path.text.trim().to_owned();
+            (!p.is_empty()).then_some(p)
+        };
+        let host_id = self
+            .kb
+            .import_modal
+            .target_host_id
+            .clone()
+            .or_else(|| self.kb.active_host_id.clone())
+            .or_else(|| self.local_host_id.clone())
+            .unwrap_or_else(|| HostId("host_local".into()));
+
+        let params = KbImportExternalParams {
+            source_path,
+            source_kind: self.kb.import_modal.source_kind,
+            target_name,
+            target_root_path,
+            global_enabled: Some(false),
+            default_agent_policy: Some(self.kb.import_modal.default_agent_policy),
+        };
+        self.kb.import_modal.importing = true;
+        self.kb.import_modal.error = None;
+        self.kb.import_modal.report = None;
+        self.send_bridge(BridgeCommand::KbImportExternal { host_id, params });
+    }
+
+    pub fn kb_open_imported_kb(&mut self) {
+        let kb_id = self
+            .kb
+            .import_modal
+            .report
+            .as_ref()
+            .map(|r| r.kb.id.clone());
+        self.kb.manage_modal = None;
+        self.kb.settings_open = false;
+        self.kb.import_modal.importing = false;
+        if self.kb_feature_enabled() {
+            self.nav = PrimaryNav::KnowledgeBase;
+        }
+        if let Some(id) = kb_id {
+            self.kb_select_active(id);
+        }
     }
 
     pub fn kb_open_unregister_modal(&mut self, kb_id: KbId) {
@@ -3410,13 +3525,52 @@ impl DesktopState {
                 None
             }
             BridgeEvent::KbFolderPicked { purpose, path } => {
-                self.kb.draft.create_path.replace_text(path.clone());
-                if purpose == KbFolderPickPurpose::RegisterExisting
-                    && self.kb.draft.create_name.text.trim().is_empty()
-                    && let Some(leaf) = Path::new(&path).file_name().and_then(|s| s.to_str())
-                {
-                    self.kb.draft.create_name.replace_text(leaf.to_owned());
+                match purpose {
+                    KbFolderPickPurpose::ImportSource => {
+                        self.kb.import_modal.source_path.replace_text(path);
+                        self.kb_import_on_source_path_changed();
+                    }
+                    KbFolderPickPurpose::ImportTarget => {
+                        self.kb.import_modal.target_root_path.replace_text(path);
+                        self.kb.import_modal.error = None;
+                    }
+                    KbFolderPickPurpose::CreateLocation | KbFolderPickPurpose::RegisterExisting => {
+                        self.kb.draft.create_path.replace_text(path.clone());
+                        if purpose == KbFolderPickPurpose::RegisterExisting
+                            && self.kb.draft.create_name.text.trim().is_empty()
+                            && let Some(leaf) = Path::new(&path).file_name().and_then(|s| s.to_str())
+                        {
+                            self.kb.draft.create_name.replace_text(leaf.to_owned());
+                        }
+                    }
                 }
+                None
+            }
+            BridgeEvent::KbImportCompleted { host_id, report } => {
+                let kb = report.kb.clone();
+                if let Some(slot) = self.kb.kbs.iter_mut().find(|k| k.id == kb.id) {
+                    *slot = kb.clone();
+                } else {
+                    self.kb.kbs.push(kb.clone());
+                }
+                let host_kbs: Vec<KbSummary> = self
+                    .kb
+                    .kbs
+                    .iter()
+                    .filter(|k| k.host_id == host_id)
+                    .cloned()
+                    .collect();
+                self.store.set_host_kbs(&host_id, host_kbs);
+                self.kb.import_modal.importing = false;
+                self.kb.import_modal.error = None;
+                self.kb.import_modal.imported_host_id = Some(host_id);
+                self.kb.import_modal.report = Some(report);
+                self.kb_rebuild_composer_kb_mentions();
+                None
+            }
+            BridgeEvent::KbImportFailed { error } => {
+                self.kb.import_modal.importing = false;
+                self.kb.import_modal.error = Some(error);
                 None
             }
             BridgeEvent::KbMutated {
@@ -5265,6 +5419,60 @@ tags:
                 .collect::<Vec<_>>()
                 .join("\n");
             self.kb_open_distill_modal(tid, Some(rid), long_body);
+        }
+    }
+
+    /// Populates a deterministic showcase 「导入外部知识库」 modal scene (Form or Completion Report)
+    /// for headless Light/Dark GPU `--snap` inspection.
+    pub fn load_kb_import_scene_fixture(&mut self, report_mode: bool) {
+        let report_mode = report_mode
+            || std::env::var("PIGCODE_KB_IMPORT_REPORT").as_deref() == Ok("1");
+        self.load_kb_workspace_scene_fixture(false);
+        self.kb_open_import_modal();
+        self.kb.import_modal.source_kind = KbImportSourceKind::ObsidianVault;
+        self.kb
+            .import_modal
+            .source_path
+            .replace_text("/Users/demo/Documents/Obsidian-Arch-Vault");
+        self.kb
+            .import_modal
+            .target_name
+            .replace_text("Obsidian 架构迁移库");
+        self.kb.import_modal.target_name_dirty = true;
+        self.kb.import_modal.default_agent_policy = KbAgentPolicy::ReadOnly;
+        if report_mode {
+            let host_id = self
+                .kb
+                .active_host_id
+                .clone()
+                .unwrap_or_else(|| HostId("host_local".into()));
+            let imported_kb = KbSummary {
+                id: KbId("kb_01IMPORT000000000000001".into()),
+                host_id: host_id.clone(),
+                name: "Obsidian 架构迁移库".into(),
+                root_path: Some("/Users/demo/.pigcode/kbs/obsidian-arch-vault".into()),
+                description: String::new(),
+                global_enabled: false,
+                default_agent_policy: KbAgentPolicy::ReadOnly,
+                trash_retention_days: KB_DEFAULT_TRASH_RETENTION_DAYS,
+                has_meta_layer: true,
+                note_count: 128,
+                mounted_projects: Vec::new(),
+                created_at: "2026-12-08T13:20:00Z".into(),
+                updated_at: "2026-12-08T13:20:00Z".into(),
+            };
+            self.kb.import_modal.imported_host_id = Some(host_id);
+            self.kb.import_modal.report = Some(KbImportReport {
+                kb: imported_kb,
+                notes_imported: 128,
+                assets_imported: 24,
+                links_rewritten: 37,
+                warnings: vec![
+                    "已跳过 Obsidian 私有配置目录 .obsidian/（仅只读解析附件路径配置）".into(),
+                    "已跳过暂不支持的私有白板文件：architecture/overview.canvas".into(),
+                    "已跳过符号链接以防目录逃逸：external/linked-docs".into(),
+                ],
+            });
         }
     }
 }

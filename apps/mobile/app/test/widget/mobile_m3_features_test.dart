@@ -551,6 +551,11 @@ void main() {
                 req.id,
                 const PushUnregisterResult(unregistered: true).toJson(),
               );
+            case RpcMethods.kbList:
+              t.respondSuccess(
+                req.id,
+                const KbListResult(kbs: <KbSummary>[]).toJson(),
+              );
             case RpcMethods.botList:
               t.respondSuccess(
                 req.id,
@@ -950,6 +955,11 @@ void main() {
                 t.respondSuccess(
                   req.id,
                   const ThreadUnsubscribeResult(unsubscribed: true).toJson(),
+                );
+              case RpcMethods.kbList:
+                t.respondSuccess(
+                  req.id,
+                  const KbListResult(kbs: <KbSummary>[]).toJson(),
                 );
               case RpcMethods.botList:
                 t.respondSuccess(

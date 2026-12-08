@@ -3986,32 +3986,37 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                         .color(t.text_secondary),
                 ),
             t,
-        ));
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(
+            el().key("general-kb-nav-row").w_full().child(settings_flat_row(
+                "左侧栏显示知识库",
+                match state.kb_env_override {
+                    Some(true) => {
+                        "在左侧主导航栏展示一级「知识库」工作区（当前由环境变量 PIGCODE_ENABLE_KB 开启）"
+                    }
+                    Some(false) => {
+                        "当前由环境变量 PIGCODE_ENABLE_KB 关闭，移除环境变量后恢复此开关设置"
+                    }
+                    None => {
+                        "在左侧主导航栏展示一级「知识库」工作区，管理本地/远程结构化 Markdown 笔记与双链"
+                    }
+                },
+                Switch::new(state.kb_feature_enabled())
+                    .flat()
+                    .label("左侧栏显示知识库")
+                    .hide_label()
+                    .on_toggle(|s: &mut DesktopState| {
+                        let next = !s.settings.kb_enabled;
+                        s.set_kb_feature_enabled(next);
+                    })
+                    .build(&t.kit),
+                t,
+            )),
+        );
     let behavior_group = settings_group_section("会话与工作台", None, behavior_body, t);
 
     let defaults_group = build_general_agent_defaults_group(state, t, layer);
-    let labs_group = col()
-        .key("general-labs-group")
-        .w_full()
-        .child(settings_group_header("实验室", None, t))
-        .child(settings_flat_row(
-            "知识库空间（实验功能）",
-            if state.kb_env_forced {
-                "已在左侧导航栏启用一级「知识库」工作区（当前由环境变量 PIGCODE_ENABLE_KB 强制开启）"
-            } else {
-                "在左侧主导航栏启用一级「知识库」工作区，管理本地/远程结构化 Markdown 笔记与双链"
-            },
-            Switch::new(state.kb_feature_enabled())
-                .flat()
-                .label("启用知识库空间实验功能")
-                .hide_label()
-                .on_toggle(|s: &mut DesktopState| {
-                    let next = !s.settings.kb_enabled;
-                    s.set_kb_feature_enabled(next);
-                })
-                .build(&t.kit),
-            t,
-        ));
     let about_group = build_general_about_and_update_group(state, t);
 
     col()
@@ -4025,7 +4030,6 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         ))
         .child(behavior_group)
         .child(defaults_group)
-        .child(labs_group)
         .child(about_group)
 }
 

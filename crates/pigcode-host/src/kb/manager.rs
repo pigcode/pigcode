@@ -11,9 +11,10 @@ use std::time::Instant;
 
 use chrono::NaiveDate;
 use pigcode_kb::{
-    CreateNoteRequest, DataViewDef, EngineError, KbEngine, KbManifest as CoreManifest,
-    SearchQuery as CoreSearchQuery, SnapshotStore, TemplateVars, UpdateNoteRequest,
-    ViewQueryOptions, YamlFrontmatter, render_template,
+    CreateNoteRequest, DataViewDef, EngineError, ImportExternalRequest, ImportSourceKind, KbEngine,
+    KbManifest as CoreManifest, SearchQuery as CoreSearchQuery, SnapshotStore, TemplateVars,
+    UpdateNoteRequest, ViewQueryOptions, YamlFrontmatter, import_external_vault, new_kb_id,
+    render_template,
 };
 use pigcode_protocol::domain::{DeviceRole, HostEvent, HostId, ProjectId, ThreadId};
 use pigcode_protocol::kb::{
@@ -25,7 +26,8 @@ use pigcode_protocol::kb::{
     KbDistillCommitParams, KbDistillCommitResult, KbDistillPreviewParams, KbDistillPreviewResult,
     KbGraphGlobalParams, KbGraphLocalParams, KbGraphResult, KbHistoryDiffParams,
     KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams,
-    KbHistoryRestoreResult, KbId, KbLinksBacklinksParams, KbLinksBacklinksResult,
+    KbHistoryRestoreResult, KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport,
+    KbImportSourceKind, KbLinksBacklinksParams, KbLinksBacklinksResult,
     KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams,
     KbMountProjectResult, KbNoteChangeKind, KbNoteCreateParams, KbNoteCreateResult,
     KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams, KbNoteReadResult,
@@ -774,6 +776,188 @@ impl KnowledgeBaseManager {
         });
 
         Ok(KbCreateResult { kb: summary })
+    }
+
+    /// `kb.importExternal` — one-way read-only import from an external Obsidian Vault or plain
+    /// Markdown directory into a new Pigcode Knowledge Base, performing link/asset normalization,
+    /// single-transaction full indexing, registration in `pigcode.db`, and delayed watcher start.
+    pub async fn import_external(
+        &self,
+        params: KbImportExternalParams,
+    ) -> Result<KbImportExternalResult, KbManagerError> {
+        let source_raw = params.source_path.trim();
+        if source_raw.is_empty() {
+            return Err(KbManagerError::InvalidParams(
+                "sourcePath must not be empty".to_owned(),
+            ));
+        }
+        let target_name = params.target_name.trim().to_owned();
+        if target_name.is_empty() {
+            return Err(KbManagerError::InvalidParams(
+                "targetName must not be empty".to_owned(),
+            ));
+        }
+
+        let target_dir = match params
+            .target_root_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => PathBuf::from(explicit),
+            None => {
+                let slug = slugify_note_name(&target_name);
+                self.inner.profile_dir.join("knowledge-bases").join(slug)
+            }
+        };
+
+        // Pre-check whether target path is already registered in pigcode.db before touching disk.
+        let precheck_root = normalize_git_path(&canonicalize_or_normalize(&target_dir));
+        if self
+            .inner
+            .storage
+            .get_knowledge_base_by_root_path(precheck_root.clone())
+            .await?
+            .is_some()
+        {
+            return Err(KbManagerError::Conflict {
+                message: format!("knowledge base already registered at `{precheck_root}`"),
+                detail: None,
+            });
+        }
+
+        let kb_id = KbId(new_kb_id());
+        let data_dir = self.kb_data_dir(&kb_id);
+        let source_root = PathBuf::from(source_raw);
+        let source_kind = match params.source_kind {
+            KbImportSourceKind::ObsidianVault => ImportSourceKind::ObsidianVault,
+            KbImportSourceKind::MarkdownFolder => ImportSourceKind::MarkdownFolder,
+        };
+        let existed_before = target_dir.exists();
+
+        let target_for_blocking = target_dir.clone();
+        let data_for_blocking = data_dir.clone();
+        let name_for_blocking = target_name.clone();
+
+        let import_res = tokio::task::spawn_blocking(move || {
+            let outcome = import_external_vault(&ImportExternalRequest {
+                source_root,
+                source_kind,
+                target_root: target_for_blocking.clone(),
+                target_name: name_for_blocking.clone(),
+                description: String::new(),
+            })?;
+
+            // Open engine and index the entire imported vault in a single SQLite transaction
+            // BEFORE attaching the filesystem watcher (avoids watcher event storm).
+            let mut engine = KbEngine::open(&target_for_blocking, &data_for_blocking, name_for_blocking)?;
+            let _ = engine.reindex_all(false)?;
+            let canonical_target = canonicalize_or_normalize(&target_for_blocking);
+            Ok::<_, EngineError>((outcome, engine, canonical_target))
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB import join error: {err}")))?;
+
+        let (outcome, engine, canonical_target) = match import_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _cleanup_data = fs::remove_dir_all(&data_dir);
+                if !existed_before {
+                    let _cleanup_target = fs::remove_dir_all(&target_dir);
+                }
+                return Err(map_engine_error(&kb_id, None, err));
+            }
+        };
+
+        let normalized_root = normalize_git_path(&canonical_target);
+        if self
+            .inner
+            .storage
+            .get_knowledge_base_by_root_path(normalized_root.clone())
+            .await?
+            .is_some()
+        {
+            drop(engine);
+            let _cleanup_data = fs::remove_dir_all(&data_dir);
+            if !existed_before {
+                let _cleanup_target = fs::remove_dir_all(&target_dir);
+            }
+            return Err(KbManagerError::Conflict {
+                message: format!("knowledge base already registered at `{normalized_root}`"),
+                detail: None,
+            });
+        }
+
+        let record = match self
+            .inner
+            .storage
+            .create_knowledge_base(NewKnowledgeBase {
+                id: Some(kb_id.0.clone()),
+                name: target_name,
+                root_path: normalized_root,
+                description: outcome.manifest.description.clone(),
+                global_enabled: params.global_enabled.unwrap_or(false),
+                default_agent_policy: params
+                    .default_agent_policy
+                    .unwrap_or(KbAgentPolicy::ReadOnly)
+                    .into(),
+                trash_retention_days: Some(KB_DEFAULT_TRASH_RETENTION_DAYS),
+                created_at: None,
+            })
+            .await
+        {
+            Ok(rec) => rec,
+            Err(err) => {
+                drop(engine);
+                let _cleanup_data = fs::remove_dir_all(&data_dir);
+                if !existed_before {
+                    let _cleanup_target = fs::remove_dir_all(&target_dir);
+                }
+                return Err(KbManagerError::Storage(err));
+            }
+        };
+
+        let manifest_bytes = serialize_meta_json(&outcome.manifest);
+        let ignore_globs = outcome.manifest.ignore_globs.clone();
+
+        let managed = Arc::new(ManagedKb {
+            root_path: PathBuf::from(&record.root_path),
+            data_dir: self.kb_data_dir(&kb_id),
+            engine: Arc::new(Mutex::new(engine)),
+        });
+
+        self.inner
+            .engines
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(record.id.clone(), Arc::clone(&managed));
+
+        // Suppress manifest write echo and ONLY NOW attach filesystem watcher after full import+index.
+        self.suppress_write_bytes(&kb_id, ".pigcode-kb/manifest.json", &manifest_bytes);
+        if let Some(ref watcher) = self.inner.watcher
+            && let Err(err) = watcher.watch_kb(&record.id, &managed.root_path, ignore_globs)
+        {
+            warn!(kb_id = %record.id, error = %err, "failed watching newly imported KB");
+        }
+
+        let summary = self.build_summary(&record).await?;
+        self.emit_event(HostEvent::KbChanged {
+            kb_id,
+            kind: KbChangeKind::Created,
+            kb: Some(summary.clone()),
+            indexed_notes: Some(summary.note_count),
+            total_notes: Some(summary.note_count),
+        });
+
+        Ok(KbImportExternalResult {
+            report: KbImportReport {
+                kb: summary,
+                notes_imported: outcome.notes_imported,
+                assets_imported: outcome.assets_imported,
+                links_rewritten: outcome.links_rewritten,
+                warnings: outcome.warnings,
+            },
+        })
     }
 
     /// `kb.register` — registers an existing local directory with **strict zero-intrusion**:
@@ -3521,24 +3705,4 @@ fn run_single_kb_search(
     }
 
     Ok(out)
-}
-
-/// Validates and returns an honest Slice 7 notice for `kb.importExternal` (Desktop-only; Mobile is
-/// rejected with `FORBIDDEN` before reaching this helper).
-pub fn validate_import_external_stub(
-    params: &pigcode_protocol::kb::KbImportExternalParams,
-) -> Result<(), KbManagerError> {
-    if params.source_path.trim().is_empty() {
-        return Err(KbManagerError::InvalidParams(
-            "sourcePath must not be empty".to_owned(),
-        ));
-    }
-    if params.target_name.trim().is_empty() {
-        return Err(KbManagerError::InvalidParams(
-            "targetName must not be empty".to_owned(),
-        ));
-    }
-    Err(KbManagerError::NotImplemented(
-        "kb.importExternal one-way migration wizard is scheduled for Slice 7".to_owned(),
-    ))
 }

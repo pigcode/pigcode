@@ -91,6 +91,7 @@ struct NoteViewRecord {
     backlink_count: usize,
     outlink_count: usize,
     properties: Map<String, Value>,
+    raw_fm_json: Option<String>,
 }
 
 impl NoteViewRecord {
@@ -149,7 +150,19 @@ pub fn execute_data_view(
     let now = options.now_override.unwrap_or_else(Utc::now);
     let limit = if options.limit == 0 { 200 } else { options.limit };
 
-    let records = load_view_records(index, view)?;
+    let needs_tags_for_eval = view_uses_field(view, "$tags");
+    let needs_backlinks_for_eval = view_uses_field(view, "$backlink_count");
+    let needs_outlinks_for_eval = view_uses_field(view, "$outlink_count");
+    let needs_props_for_eval = view_uses_frontmatter_property(view);
+
+    let records = load_view_records(
+        index,
+        view,
+        needs_tags_for_eval,
+        needs_backlinks_for_eval,
+        needs_outlinks_for_eval,
+        needs_props_for_eval,
+    )?;
 
     // Apply declarative AST filter.
     let mut matched: Vec<NoteViewRecord> = records
@@ -173,6 +186,26 @@ pub fn execute_data_view(
     }
 
     let total_count = matched.len();
+    let hydrate_all = view.group_by.is_some();
+    let page_end = (options.offset + limit).min(total_count);
+    let hydrate_range = if hydrate_all {
+        0..total_count
+    } else {
+        options.offset.min(total_count)..page_end
+    };
+
+    // Hydrate tags / link counts / frontmatter properties ONLY for rows that will be returned.
+    if !hydrate_range.is_empty() {
+        hydrate_view_records(
+            index,
+            &mut matched[hydrate_range],
+            !needs_tags_for_eval,
+            !needs_backlinks_for_eval,
+            !needs_outlinks_for_eval,
+            !needs_props_for_eval,
+        )?;
+    }
+
     let paged_slice: Vec<&NoteViewRecord> = matched
         .iter()
         .skip(options.offset)
@@ -204,13 +237,63 @@ pub fn execute_data_view(
     })
 }
 
+fn view_uses_field(view: &DataViewDef, target: &str) -> bool {
+    if view.group_by.as_deref() == Some(target) {
+        return true;
+    }
+    if view.sort.iter().any(|r| r.field == target) {
+        return true;
+    }
+    view.filter
+        .as_ref()
+        .is_some_and(|expr| filter_uses_field(expr, target))
+}
+
+fn filter_uses_field(expr: &FilterExpr, target: &str) -> bool {
+    match expr {
+        FilterExpr::Group(g) => g.conditions.iter().any(|c| filter_uses_field(c, target)),
+        FilterExpr::Not(n) => filter_uses_field(&n.condition, target),
+        FilterExpr::Condition(c) => c.field == target,
+    }
+}
+
+fn view_uses_frontmatter_property(view: &DataViewDef) -> bool {
+    if view
+        .group_by
+        .as_deref()
+        .is_some_and(|f| !f.starts_with('$'))
+    {
+        return true;
+    }
+    if view.sort.iter().any(|r| !r.field.starts_with('$')) {
+        return true;
+    }
+    view.filter
+        .as_ref()
+        .is_some_and(filter_uses_frontmatter_property)
+}
+
+fn filter_uses_frontmatter_property(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Group(g) => g
+            .conditions
+            .iter()
+            .any(filter_uses_frontmatter_property),
+        FilterExpr::Not(n) => filter_uses_frontmatter_property(&n.condition),
+        FilterExpr::Condition(c) => !c.field.starts_with('$'),
+    }
+}
+
 fn load_view_records(
     index: &KbIndex,
     view: &DataViewDef,
+    load_tags: bool,
+    load_backlinks: bool,
+    load_outlinks: bool,
+    load_properties: bool,
 ) -> Result<Vec<NoteViewRecord>, EngineError> {
-    // Load backlink and outlink counts in two fast aggregate queries.
     let mut backlink_counts: HashMap<String, usize> = HashMap::new();
-    {
+    if load_backlinks {
         let mut stmt = index.conn().prepare(
             "SELECT target_note_key, COUNT(*) FROM links WHERE target_note_key IS NOT NULL GROUP BY target_note_key",
         )?;
@@ -220,8 +303,9 @@ fn load_view_records(
             backlink_counts.insert(k, c.max(0) as usize);
         }
     }
+
     let mut outlink_counts: HashMap<String, usize> = HashMap::new();
-    {
+    if load_outlinks {
         let mut stmt = index
             .conn()
             .prepare("SELECT source_note_key, COUNT(*) FROM links GROUP BY source_note_key")?;
@@ -232,9 +316,8 @@ fn load_view_records(
         }
     }
 
-    // Load note tags in one query.
     let mut tags_by_note: HashMap<String, Vec<String>> = HashMap::new();
-    {
+    if load_tags {
         let mut stmt = index
             .conn()
             .prepare("SELECT note_key, tag FROM note_tags ORDER BY tag ASC")?;
@@ -250,12 +333,49 @@ fn load_view_records(
         _ => None,
     };
 
-    let mut stmt = index.conn().prepare(
-        "SELECT note_key, rel_path, folder, title, note_type, word_count,
-                frontmatter_json, created_at, updated_at
-         FROM notes",
-    )?;
-    let rows = stmt.query_map([], |r| {
+    let mut sql = String::from(
+        "SELECT n.note_key, n.rel_path, n.folder, n.title, n.note_type, n.word_count,
+                n.frontmatter_json, n.created_at, n.updated_at
+         FROM notes n
+         WHERE 1=1",
+    );
+    let mut sql_params: Vec<String> = Vec::new();
+
+    if !view.source.note_types.is_empty() {
+        let mut placeholders = Vec::with_capacity(view.source.note_types.len());
+        for nt in &view.source.note_types {
+            sql_params.push(nt.clone());
+            placeholders.push(format!("?{}", sql_params.len()));
+        }
+        sql.push_str(&format!(
+            " AND n.note_type IN ({})",
+            placeholders.join(",")
+        ));
+    }
+
+    if let Some(ref fp) = folder_filter
+        && !fp.is_empty()
+    {
+        sql_params.push(fp.clone());
+        let p1 = sql_params.len();
+        sql_params.push(format!("{fp}/%"));
+        let p2 = sql_params.len();
+        sql.push_str(&format!(" AND (n.folder = ?{p1} OR n.rel_path LIKE ?{p2})"));
+    }
+
+    for req_tag in &view.source.tags {
+        let clean = req_tag.trim().trim_start_matches('#');
+        if !clean.is_empty() {
+            sql_params.push(clean.to_string());
+            let p = sql_params.len();
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM note_tags t WHERE t.note_key = n.note_key AND t.tag = ?{p})"
+            ));
+        }
+    }
+
+    let mut stmt = index.conn().prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(sql_params.iter()), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -283,49 +403,28 @@ fn load_view_records(
             updated_at,
         ) = r?;
 
-        // Source filter: noteTypes
-        if !view.source.note_types.is_empty() {
-            let matches_type = note_type
-                .as_deref()
-                .is_some_and(|nt| view.source.note_types.iter().any(|allowed| allowed == nt));
-            if !matches_type {
-                continue;
-            }
-        }
+        let tags = if load_tags {
+            tags_by_note.remove(&note_key).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
-        // Source filter: folderPrefix
-        if let Some(ref fp) = folder_filter
-            && !fp.is_empty()
-            && folder != *fp
-            && !rel_path.starts_with(&format!("{fp}/"))
-        {
-            continue;
-        }
+        let properties = if load_properties {
+            parse_fm_json_map(fm_json.as_deref())
+        } else {
+            Map::new()
+        };
 
-        let tags = tags_by_note.remove(&note_key).unwrap_or_default();
-
-        // Source filter: tags (AND semantics across required source tags)
-        if !view.source.tags.is_empty() {
-            let all_match = view.source.tags.iter().all(|req| {
-                let clean = req.trim().trim_start_matches('#');
-                tags.iter().any(|t| t == clean)
-            });
-            if !all_match {
-                continue;
-            }
-        }
-
-        let properties = fm_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .and_then(|v| match v {
-                Value::Object(m) => Some(m),
-                _ => None,
-            })
-            .unwrap_or_default();
-
-        let backlink_count = backlink_counts.get(&note_key).copied().unwrap_or(0);
-        let outlink_count = outlink_counts.get(&note_key).copied().unwrap_or(0);
+        let backlink_count = if load_backlinks {
+            backlink_counts.get(&note_key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let outlink_count = if load_outlinks {
+            outlink_counts.get(&note_key).copied().unwrap_or(0)
+        } else {
+            0
+        };
 
         records.push(NoteViewRecord {
             note_key,
@@ -340,10 +439,108 @@ fn load_view_records(
             backlink_count,
             outlink_count,
             properties,
+            raw_fm_json: if load_properties { None } else { fm_json },
         });
     }
 
     Ok(records)
+}
+
+fn hydrate_view_records(
+    index: &KbIndex,
+    slice: &mut [NoteViewRecord],
+    need_tags: bool,
+    need_backlinks: bool,
+    need_outlinks: bool,
+    need_props: bool,
+) -> Result<(), EngineError> {
+    if need_props {
+        for rec in slice.iter_mut() {
+            if let Some(raw) = rec.raw_fm_json.take() {
+                rec.properties = parse_fm_json_map(Some(&raw));
+            }
+        }
+    }
+
+    if !need_tags && !need_backlinks && !need_outlinks {
+        return Ok(());
+    }
+
+    // Batch-query tags and link counts for the hydrated slice in chunks of 400 keys.
+    let mut tags_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut bl_map: HashMap<String, usize> = HashMap::new();
+    let mut ol_map: HashMap<String, usize> = HashMap::new();
+
+    for chunk in slice.chunks(400) {
+        let keys: Vec<&str> = chunk.iter().map(|r| r.note_key.as_str()).collect();
+        let placeholders = (1..=keys.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        if need_tags {
+            let sql = format!(
+                "SELECT note_key, tag FROM note_tags WHERE note_key IN ({placeholders}) ORDER BY tag ASC"
+            );
+            let mut stmt = index.conn().prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(keys.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (k, t) = r?;
+                tags_map.entry(k).or_default().push(t);
+            }
+        }
+        if need_backlinks {
+            let sql = format!(
+                "SELECT target_note_key, COUNT(*) FROM links WHERE target_note_key IN ({placeholders}) GROUP BY target_note_key"
+            );
+            let mut stmt = index.conn().prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(keys.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (k, c) = r?;
+                bl_map.insert(k, c.max(0) as usize);
+            }
+        }
+        if need_outlinks {
+            let sql = format!(
+                "SELECT source_note_key, COUNT(*) FROM links WHERE source_note_key IN ({placeholders}) GROUP BY source_note_key"
+            );
+            let mut stmt = index.conn().prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(keys.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (k, c) = r?;
+                ol_map.insert(k, c.max(0) as usize);
+            }
+        }
+    }
+
+    for rec in slice.iter_mut() {
+        if need_tags {
+            rec.tags = tags_map.remove(&rec.note_key).unwrap_or_default();
+        }
+        if need_backlinks {
+            rec.backlink_count = bl_map.get(&rec.note_key).copied().unwrap_or(0);
+        }
+        if need_outlinks {
+            rec.outlink_count = ol_map.get(&rec.note_key).copied().unwrap_or(0);
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_fm_json_map(raw: Option<&str>) -> Map<String, Value> {
+    raw.and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 fn eval_filter(rec: &NoteViewRecord, expr: &FilterExpr, now: DateTime<Utc>) -> bool {

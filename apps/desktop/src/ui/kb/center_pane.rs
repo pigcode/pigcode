@@ -1883,6 +1883,14 @@ fn build_empty_pane_welcome(state: &DesktopState, pane_idx: usize, t: &PigcodeTh
                 false,
                 t,
                 |s| s.kb_open_register_modal(),
+            ))
+            .child(pill_secondary_btn(
+                "kb-empty-import-kb",
+                "导入外部知识库…",
+                Some(&crate::ui::kb::ICON_IMPORT),
+                false,
+                t,
+                |s| s.kb_open_import_modal(),
             ));
     }
 

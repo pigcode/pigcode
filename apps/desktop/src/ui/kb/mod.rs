@@ -16,6 +16,7 @@ pub mod data_view;
 pub mod distill_modal;
 pub mod editor;
 pub mod graph_view;
+pub mod import_modal;
 pub mod inspector;
 pub mod left_pane;
 pub mod quick_switcher;
@@ -114,6 +115,13 @@ pub static ICON_TABLE: Icon = Icon {
     name: "pigcode-kb-table",
     view: 24.0,
     body: r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 9.5H20.5M9.5 9.5V19.5" fill="none" stroke="currentColor" stroke-width="1.55"/>"#,
+};
+
+/// One-way external import icon (arrow entering tray)
+pub static ICON_IMPORT: Icon = Icon {
+    name: "pigcode-kb-import",
+    view: 24.0,
+    body: r#"<path d="M12 3.5V14.5M8.2 10.7L12 14.5L15.8 10.7" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 14.5V18.2C4.5 19.2 5.3 20 6.3 20H17.7C18.7 20 19.5 19.2 19.5 18.2V14.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 // ---------------------------------------------------------------------------

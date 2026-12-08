@@ -27,6 +27,7 @@ pub mod engine;
 pub mod error;
 pub mod fixtures;
 pub mod graph;
+pub mod importer;
 pub mod index;
 pub mod meta;
 pub mod model;
@@ -71,6 +72,10 @@ pub use error::{ConflictDetail, EngineError};
 pub use graph::{
     BacklinkItem, GraphEdge, GraphNode, GraphResult, OutlinkItem, query_backlinks,
     query_global_graph, query_local_graph, query_outlinks,
+};
+pub use importer::{
+    ImportExternalOutcome, ImportExternalRequest, ImportSourceKind, MAX_IMPORT_ASSET_BYTES,
+    import_external_vault,
 };
 pub use index::{
     AssetRecord, DeterministicSearchProvider, KbIndex, NoteAnchor, NoteSummary, ReindexReport,

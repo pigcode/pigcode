@@ -103,7 +103,9 @@ fn collect_nameless_controls(node: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 #[test]
-fn kb_feature_flag_defaults_off_and_toggles_cleanly_in_settings() {
+fn kb_feature_defaults_on_and_respects_explicit_opt_out_in_settings() {
+    use crate::host_bridge::DesktopUiPrefs;
+
     let mut rt = Runtime::new(
         DesktopState::default(),
         view,
@@ -112,32 +114,85 @@ fn kb_feature_flag_defaults_off_and_toggles_cleanly_in_settings() {
     );
     rt.frame(0.0);
 
-    // Default config hides `PrimaryNav::KnowledgeBase` from primary rail & ⌘K palette.
+    // Slice 7 GA: `PrimaryNav::KnowledgeBase` is enabled by default in rail & ⌘K palette.
+    assert!(rt.state.kb_feature_enabled());
+    assert!(
+        rt.find("rail-nav-kb").is_some(),
+        "KB nav entry must be visible under default GA config"
+    );
+    let palette_default = crate::ui::command_palette::filtered_entries(&rt.state);
+    assert!(
+        palette_default.iter().any(|e| e.title == "打开知识库"),
+        "KB open command should appear in ⌘K by default"
+    );
+    assert!(
+        palette_default
+            .iter()
+            .any(|e| e.title == "导入外部知识库（Obsidian / Markdown）"),
+        "KB import command should appear in ⌘K by default"
+    );
+
+    // Settings -> 通用 renders a clean first-class switch without any 「实验室 / 实验功能」 wording.
+    rt.update(|s, _| {
+        s.open_settings(SettingsSection::General);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("general-kb-nav-row").is_some());
+    assert!(rt.find("general-labs-group").is_none());
+    let ax_general = serde_json::to_string(&rt.accessibility_json()).expect("general ax");
+    assert!(
+        ax_general.contains("左侧栏显示知识库"),
+        "General settings must render 左侧栏显示知识库 switch"
+    );
+    assert!(
+        !ax_general.contains("实验室") && !ax_general.contains("实验功能"),
+        "General settings must no longer display experimental/labs labels for KB"
+    );
+
+    // Legacy user prefs with `kb_enabled: None` preserve default ON.
+    rt.update(|s, _| {
+        s.apply_ui_prefs(DesktopUiPrefs::default());
+    });
+    assert!(
+        rt.state.kb_feature_enabled(),
+        "legacy prefs omitting kb_enabled must default to enabled"
+    );
+
+    // Explicit opt-out (`kb_enabled: Some(false)` or Settings toggle OFF) hides rail & ⌘K entries.
+    rt.update(|s, _| {
+        s.apply_ui_prefs(DesktopUiPrefs {
+            kb_enabled: Some(false),
+            ..DesktopUiPrefs::default()
+        });
+    });
+    rt.frame(0.0);
     assert!(!rt.state.kb_feature_enabled());
     assert!(
         rt.find("rail-nav-kb").is_none(),
-        "KB nav entry must stay hidden under default config"
+        "explicit kb_enabled=false must hide rail entry"
     );
-    let palette_before = crate::ui::command_palette::filtered_entries(&rt.state);
+    let palette_off = crate::ui::command_palette::filtered_entries(&rt.state);
     assert!(
-        !palette_before.iter().any(|e| e.title.contains("知识库")),
-        "KB commands must stay hidden in ⌘K when flag is OFF"
+        !palette_off.iter().any(|e| e.title.contains("知识库")),
+        "KB commands must stay hidden in ⌘K when user explicitly turns it OFF"
     );
 
-    // Enabling in Settings -> 通用 reveals rail entry & ⌘K commands immediately.
+    // Env override `PIGCODE_ENABLE_KB` still takes precedence over persisted setting.
     rt.update(|s, _| {
-        s.open_settings(SettingsSection::General);
+        s.kb_env_override = Some(true);
+    });
+    rt.frame(0.0);
+    assert!(rt.state.kb_feature_enabled());
+    assert!(rt.find("rail-nav-kb").is_some());
+
+    // Toggling back on via Settings restores visibility when env override is absent.
+    rt.update(|s, _| {
+        s.kb_env_override = None;
         s.set_kb_feature_enabled(true);
     });
     rt.frame(0.0);
     assert!(rt.state.kb_feature_enabled());
     assert!(rt.find("rail-nav-kb").is_some());
-    assert!(rt.find("general-labs-group").is_some());
-    let palette_after = crate::ui::command_palette::filtered_entries(&rt.state);
-    assert!(
-        palette_after.iter().any(|e| e.title == "打开知识库"),
-        "KB commands should appear in ⌘K when enabled"
-    );
 }
 
 #[test]
@@ -1636,10 +1691,10 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
     let kb_dir = tempfile::tempdir().expect("temp kb dir");
     let kb_path = kb_dir.path().join("s6-kb");
 
-    // 1. Feature-flag OFF discipline: Composer has ZERO KB mention candidates!
+    // 1. Explicit opt-out discipline: Composer has ZERO KB mention candidates when disabled!
     rt.update(|s, _| {
         s.settings.kb_enabled = false;
-        s.kb_env_forced = false;
+        s.kb_env_override = None;
         s.kb_rebuild_composer_kb_mentions();
     });
     assert!(rt.state.composer.available_kb_mentions.is_empty());
@@ -2367,5 +2422,236 @@ fn kb_slice56_cua_overflow_and_copy_regressions() {
     assert!(
         ax_hist.contains("Agent · 9a40bb1f") && !ax_hist.contains("8093694b6de9"),
         "long agent:run_<uuid> actor must be shortened cleanly in History inspector"
+    );
+}
+
+#[test]
+fn kb_slice7_import_external_wizard_ui_a11y_and_entry_points() {
+    use pigcode_protocol::kb::{KbAgentPolicy, KbImportSourceKind};
+
+    // 1. Verify all 3 entry points exist: left switcher menu, KB settings General bottom row, and ⌘K palette.
+    let mut state = DesktopState {
+        theme_mode: ThemeMode::Light,
+        ..DesktopState::default()
+    };
+    state.load_kb_workspace_scene_fixture(false);
+    state.kb.kb_switcher_open = true;
+    let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(
+        rt.find("kb-switch-import").is_some(),
+        "left header KB switcher must expose 导入外部知识库…"
+    );
+
+    rt.update(|s, _| {
+        s.kb.kb_switcher_open = false;
+        s.kb.settings_open = true;
+        s.kb.settings_tab = KbSettingsTab::General;
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("kb-settings-import-btn").is_some(),
+        "KB Settings -> 常规 bottom row must expose 导入外部目录…"
+    );
+
+    // 2. Open modal & verify defaults (ObsidianVault + ReadOnly) + auto-fill leaf dir name + dirty lock.
+    rt.update(|s, _| {
+        s.kb_open_import_modal();
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.kb.import_modal.source_kind,
+        KbImportSourceKind::ObsidianVault
+    );
+    assert_eq!(
+        rt.state.kb.import_modal.default_agent_policy,
+        KbAgentPolicy::ReadOnly
+    );
+    assert!(rt.find("kb-import-form-body").is_some());
+    assert!(rt.find("kb-import-source-path").is_some());
+    assert!(rt.find("kb-import-target-name").is_some());
+    assert!(rt.find("kb-import-target-root").is_some());
+
+    // Empty submit produces inline error without sticking `importing = true`.
+    rt.update(|s, _| {
+        s.kb_submit_import_external();
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.kb.import_modal.importing);
+    assert!(rt.state.kb.import_modal.error.is_some());
+    assert!(rt.find("kb-import-error").is_some());
+
+    // Typing source_path derives leaf folder name until user manually edits target_name.
+    rt.update(|s, _| {
+        s.kb.import_modal
+            .source_path
+            .replace_text("/tmp/demo/My-Obsidian-Vault/");
+        s.kb_import_on_source_path_changed();
+    });
+    assert_eq!(rt.state.kb.import_modal.target_name.text, "My-Obsidian-Vault");
+    rt.update(|s, _| {
+        s.kb.import_modal.target_name.replace_text("自定义库名");
+        s.kb.import_modal.target_name_dirty = true;
+        s.kb.import_modal
+            .source_path
+            .replace_text("/tmp/demo/Other-Vault");
+        s.kb_import_on_source_path_changed();
+    });
+    assert_eq!(
+        rt.state.kb.import_modal.target_name.text, "自定义库名",
+        "manual target_name edit must not be overwritten when source_path changes"
+    );
+
+    // 3. Light + Dark Form & Completion Report scenes render with ZERO nameless a11y controls.
+    for (dark, report_mode) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = DesktopState {
+            theme_mode: if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            ..DesktopState::default()
+        };
+        s.load_kb_import_scene_fixture(report_mode);
+        let mut rt_s = Runtime::new(s, view, (1360.0, 860.0), Env::new(true, 2.0));
+        rt_s.frame(0.0);
+        if report_mode {
+            assert!(rt_s.find("kb-import-report-body").is_some());
+            assert!(rt_s.find("kb-import-stat-notes").is_some());
+            assert!(rt_s.find("kb-import-stat-assets").is_some());
+            assert!(rt_s.find("kb-import-stat-links").is_some());
+            assert!(rt_s.find("kb-import-warnings-list").is_some());
+            assert!(rt_s.find("kb-import-report-open").is_some());
+        } else {
+            assert!(rt_s.find("kb-import-form-body").is_some());
+            assert!(rt_s.find("kb-import-submit").is_some());
+        }
+        let mut nameless = Vec::new();
+        collect_nameless_controls(&rt_s.accessibility_json(), &mut nameless);
+        assert!(
+            nameless.is_empty(),
+            "Import modal (dark={dark}, report={report_mode}) had nameless controls: {nameless:?}"
+        );
+    }
+}
+
+#[test]
+fn kb_slice7_import_external_live_host_roundtrip() {
+    use pigcode_protocol::kb::{KbAgentPolicy, KbImportSourceKind};
+
+    let (_profile_dir, mut rt) = start_live_kb_runtime();
+
+    // Prepare a real read-only external Obsidian vault on disk with notes, relative links, asset, .obsidian, .canvas.
+    let src_dir = tempfile::tempdir().expect("temp source vault");
+    let dst_parent = tempfile::tempdir().expect("temp target parent");
+    let dst_path = dst_parent.path().join("imported-obsidian-kb");
+
+    std::fs::create_dir_all(src_dir.path().join(".obsidian")).expect("mkdir .obsidian");
+    std::fs::create_dir_all(src_dir.path().join("adr")).expect("mkdir adr");
+    std::fs::create_dir_all(src_dir.path().join("guides")).expect("mkdir guides");
+    std::fs::create_dir_all(src_dir.path().join("assets")).expect("mkdir assets");
+
+    let app_json_bytes = br#"{"attachmentFolderPath":"assets"}"#;
+    let design_md_bytes = "# 架构设计\n\n核心同步模块说明。\n".as_bytes();
+    let intro_md_bytes = "# 入门指南\n\n参见 [架构设计](../adr/design.md) 与图片 ![[diagram.png]]。\n".as_bytes();
+    let canvas_bytes = br#"{"nodes":[],"edges":[]}"#;
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52,
+    ];
+
+    std::fs::write(src_dir.path().join(".obsidian/app.json"), app_json_bytes).expect("app.json");
+    std::fs::write(src_dir.path().join("adr/design.md"), design_md_bytes).expect("design.md");
+    std::fs::write(src_dir.path().join("guides/intro.md"), intro_md_bytes).expect("intro.md");
+    std::fs::write(src_dir.path().join("overview.canvas"), canvas_bytes).expect("canvas");
+    std::fs::write(src_dir.path().join("assets/diagram.png"), png_bytes).expect("diagram.png");
+
+    // 1. Trigger import with an invalid non-existent path -> inline error, NOT stuck in importing state.
+    rt.update(|s, _| {
+        s.open_kb_workspace();
+        s.kb_open_import_modal();
+        s.kb.import_modal
+            .source_path
+            .replace_text("/nonexistent/pigcode-import-missing-dir");
+        s.kb.import_modal.target_name.replace_text("不存在目录");
+        s.kb_submit_import_external();
+    });
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(10), |s| {
+            !s.kb.import_modal.importing && s.kb.import_modal.error.is_some()
+        }),
+        "invalid source_path must clear importing flag and show inline error"
+    );
+
+    // 2. Submit real one-way import via live Host `kb.importExternal` RPC.
+    rt.update(|s, _| {
+        s.kb.import_modal.source_kind = KbImportSourceKind::ObsidianVault;
+        s.kb.import_modal
+            .source_path
+            .replace_text(src_dir.path().to_string_lossy().into_owned());
+        s.kb.import_modal.target_name.replace_text("实测外部迁移库");
+        s.kb.import_modal.target_name_dirty = true;
+        s.kb.import_modal
+            .target_root_path
+            .replace_text(dst_path.to_string_lossy().into_owned());
+        s.kb.import_modal.default_agent_policy = KbAgentPolicy::ReadOnly;
+        s.kb_submit_import_external();
+    });
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(15), |s| {
+            !s.kb.import_modal.importing && s.kb.import_modal.report.is_some()
+        }),
+        "live host kb.importExternal must complete and populate report; error={:?}",
+        rt.state.kb.import_modal.error
+    );
+
+    let report = rt
+        .state
+        .kb
+        .import_modal
+        .report
+        .clone()
+        .expect("import report");
+    assert_eq!(report.kb.name, "实测外部迁移库");
+    assert_eq!(report.kb.default_agent_policy, KbAgentPolicy::ReadOnly);
+    assert_eq!(report.notes_imported, 2);
+    assert_eq!(report.assets_imported, 1);
+    assert!(
+        report.links_rewritten >= 1,
+        "relative markdown link must be rewritten: {report:?}"
+    );
+    assert!(
+        !report.warnings.is_empty(),
+        "skipped .obsidian/.canvas should produce report warnings"
+    );
+
+    // Verify source folder remained 100% read-only (zero `.pigcode-kb/`, identical bytes).
+    assert!(
+        !src_dir.path().join(".pigcode-kb").exists(),
+        "source vault MUST NOT be modified during one-way import"
+    );
+    assert_eq!(
+        std::fs::read(src_dir.path().join("guides/intro.md")).expect("read src intro"),
+        intro_md_bytes
+    );
+    assert_eq!(
+        std::fs::read(src_dir.path().join("adr/design.md")).expect("read src design"),
+        design_md_bytes
+    );
+
+    // 3. Click 「打开知识库」 -> modal closes, imported KB selected, tree hydrates with imported notes!
+    rt.update(|s, _| {
+        s.kb_open_imported_kb();
+    });
+    rt.frame(0.0);
+    assert!(rt.state.kb.manage_modal.is_none());
+    assert_eq!(rt.state.kb.active_kb_id.as_ref(), Some(&report.kb.id));
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(10), |s| {
+            s.kb.caches
+                .get(&report.kb.id)
+                .is_some_and(|c| !c.tree.is_empty())
+        }),
+        "opening imported KB must hydrate file tree from live host"
     );
 }
