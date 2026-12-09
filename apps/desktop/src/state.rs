@@ -5475,6 +5475,8 @@ pub struct DesktopState {
         Arc<Mutex<VecDeque<Result<pigcode_browser_engine::ChromeImportReport, String>>>>,
     /// Active file-tree right-click context menu (`(rel_path, [x, y])`).
     pub file_tree_context_menu: Option<(String, [f32; 2])>,
+    /// Lazy loopback HTTP preview server for workspace `.html` files opened in the built-in browser.
+    pub local_html_preview: Option<crate::local_html_preview::LocalHtmlPreviewServer>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -5973,6 +5975,7 @@ impl Default for DesktopState {
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_chrome_import_results: Arc::new(Mutex::new(VecDeque::new())),
             file_tree_context_menu: None,
+            local_html_preview: None,
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -6233,6 +6236,7 @@ impl DesktopState {
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_chrome_import_results: Arc::new(Mutex::new(VecDeque::new())),
             file_tree_context_menu: None,
+            local_html_preview: None,
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,

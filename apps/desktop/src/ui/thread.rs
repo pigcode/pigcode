@@ -5110,7 +5110,8 @@ fn build_composer_cua_entry_btn(
     if !state.settings.show_cua_composer_entry {
         return None;
     }
-    if !state.is_builtin_mcp_enabled("builtin:computer-use") {
+    let target_host = state.active_thread_host_id();
+    if !state.is_builtin_mcp_enabled_on_host(&target_host, "builtin:computer-use") {
         return None;
     }
 

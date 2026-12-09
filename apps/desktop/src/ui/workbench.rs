@@ -547,7 +547,11 @@ pub(crate) fn normalize_browser_url(raw: &str) -> String {
     if s.is_empty() {
         return "https://www.baidu.com".to_owned();
     }
-    if s.starts_with("http://") || s.starts_with("https://") || s == "about:blank" {
+    if s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("file://")
+        || s == "about:blank"
+    {
         return s.to_owned();
     }
     let lower = s.to_ascii_lowercase();

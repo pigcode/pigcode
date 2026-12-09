@@ -8653,14 +8653,43 @@ impl DesktopState {
         }
     }
 
-    /// Opens a workspace-relative `.html`/`.htm` file in the built-in browser via `file://` URL.
+    /// Opens a workspace-relative `.html`/`.htm` file in the built-in browser via Pigcode's
+    /// token-gated loopback workspace preview server so relative assets and CEF `SitePolicy`
+    /// both work seamlessly.
     pub fn open_local_html_in_builtin_browser(&mut self, rel_path: &str) {
-        let joined = self.workbench.files.root.join(rel_path);
-        let abs = std::fs::canonicalize(&joined).unwrap_or(joined);
-        if let Ok(file_url) = url::Url::from_file_path(&abs) {
-            self.open_workbench_browser(Some(file_url.as_str()));
-        } else {
-            self.workbench.files.select_file(rel_path);
+        let root = self.workbench.files.root.clone();
+        if self.local_html_preview.is_none() {
+            match crate::local_html_preview::LocalHtmlPreviewServer::start(&root) {
+                Ok(server) => self.local_html_preview = Some(server),
+                Err(err) => {
+                    self.show_toast(err);
+                    self.workbench.files.select_file(rel_path);
+                    return;
+                }
+            }
+        }
+        let preview_url = match self
+            .local_html_preview
+            .as_ref()
+            .expect("local html preview server initialized")
+            .url_for_workspace_file(&root, rel_path)
+        {
+            Ok(url) => url,
+            Err(err) => {
+                self.show_toast(err);
+                self.workbench.files.select_file(rel_path);
+                return;
+            }
+        };
+        self.open_workbench_browser(Some(&preview_url));
+        let short_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        if let Some(tab) = self
+            .workbench
+            .tabs
+            .iter_mut()
+            .find(|t| t.kind == WorkbenchTabKind::Browser)
+        {
+            tab.title = short_name.to_owned();
         }
     }
 

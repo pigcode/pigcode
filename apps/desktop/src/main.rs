@@ -17,6 +17,7 @@ mod browser_pane;
 mod composer;
 mod computer_use_pane;
 mod host_bridge;
+mod local_html_preview;
 mod state;
 mod state_sync;
 mod terminal_view;
@@ -17971,9 +17972,30 @@ new file mode 100644
             rt.frame(0.0);
             assert_eq!(rt.state.nav, PrimaryNav::Settings);
             assert_eq!(rt.state.settings.section, SettingsSection::ComputerUse);
+
+            // Live cold-start regression guard: even when `settings.mcp_servers` is empty
+            // (Settings has not been opened yet), `composer.available_mcps` must surface the
+            // composer CUA entry button immediately.
+            rt.update(|s, _| {
+                s.nav = PrimaryNav::Home;
+                let cu_entry = s
+                    .settings
+                    .mcp_servers
+                    .iter()
+                    .find(|m| m.id == "builtin:computer-use")
+                    .cloned()
+                    .expect("sample builtin:computer-use entry");
+                s.settings.mcp_servers.clear();
+                s.composer.available_mcps = vec![cu_entry];
+            });
+            rt.frame(0.0);
+            assert!(
+                rt.find("composer-cua-entry-btn").is_some(),
+                "composer CUA button must render on live cold start via composer.available_mcps"
+            );
         }
 
-        // 2. HTML file click opens built-in browser when `browser_html_click_opens_browser` is on.
+        // 2. HTML file click opens built-in browser via loopback preview server when enabled.
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::write(tmp.path().join("demo.html"), "<!doctype html><h1>Hi</h1>").unwrap();
         rt.update(|s, _| {
@@ -17995,8 +18017,13 @@ new file mode 100644
             "clicking .html with html-click-opens-browser enabled must open built-in browser tab"
         );
         assert!(
-            rt.state.workbench.browser_pane.url.starts_with("file://"),
-            "built-in browser URL should target the local file:// URI, got {}",
+            rt.state
+                .workbench
+                .browser_pane
+                .url
+                .starts_with("http://127.0.0.1:")
+                && rt.state.workbench.browser_pane.url.ends_with("/demo.html"),
+            "built-in browser URL should target the loopback workspace HTML preview server, got {}",
             rt.state.workbench.browser_pane.url
         );
     }
