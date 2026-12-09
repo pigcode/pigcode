@@ -199,6 +199,7 @@ impl AgentAdapter for CodexAdapter {
         request: CreateSessionRequest,
     ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
         Box::pin(async move {
+            let host_session_id = request.host_session_id.clone();
             let session_id = format!("codex_{}", Uuid::new_v4().simple());
             let (session, native_thread_id) = CodexSession::create(
                 session_id.clone(),
@@ -209,10 +210,28 @@ impl AgentAdapter for CodexAdapter {
             )
             .await?;
 
-            self.sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(session_id.clone(), session);
+            let superseded: Vec<Arc<CodexSession>> = {
+                let mut guard = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let old_keys: Vec<String> = guard
+                    .iter()
+                    .filter(|(_, s)| s.host_session_id == host_session_id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let mut removed = Vec::with_capacity(old_keys.len());
+                for k in old_keys {
+                    if let Some(old) = guard.remove(&k) {
+                        removed.push(old);
+                    }
+                }
+                guard.insert(session_id.clone(), session);
+                removed
+            };
+            for old in superseded {
+                old.dispose().await;
+            }
 
             Ok(AdapterSessionHandle {
                 session_id,

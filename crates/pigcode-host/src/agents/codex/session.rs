@@ -649,7 +649,7 @@ impl CodexSession {
                         native_session_id: Some(thread_id.clone()),
                         final_text: normalizer.fallback_final_text(),
                         stop_reason: Some("completed".to_owned()),
-                        dispose_after_turn: false,
+                        dispose_after_turn: true,
                         usage: normalizer.final_usage(),
                     }),
                     CodexTurnStatus::Interrupted => Err(AgentError::Interrupted {
@@ -719,6 +719,8 @@ impl CodexSession {
                             let active_turn_ref = Arc::clone(&self.active_turn);
                             let interactions = Arc::clone(&request.interactions);
                             let cancel = request.cancel.clone();
+                            let enforce_hooks = request.policy.enforce_host_approval_hooks;
+                            let plan_mode = request.policy.plan_mode;
                             pending_requests.spawn(async move {
                                 handle_codex_server_request(
                                     &proc_ref,
@@ -726,6 +728,8 @@ impl CodexSession {
                                     &id,
                                     &method,
                                     &params,
+                                    enforce_hooks,
+                                    plan_mode,
                                     interactions,
                                     cancel,
                                 )
@@ -965,7 +969,7 @@ impl CodexSession {
                             } else {
                                 "compact_skipped".to_owned()
                             }),
-                            dispose_after_turn: false,
+                            dispose_after_turn: true,
                             // Never let the summarization call's raw spend overwrite post-compaction usage.
                             usage: None,
                         })
@@ -1036,6 +1040,8 @@ impl CodexSession {
                             let active_turn_ref = Arc::clone(&self.active_turn);
                             let interactions = Arc::clone(&request.interactions);
                             let cancel = request.cancel.clone();
+                            let enforce_hooks = request.policy.enforce_host_approval_hooks;
+                            let plan_mode = request.policy.plan_mode;
                             pending_requests.spawn(async move {
                                 handle_codex_server_request(
                                     &proc_ref,
@@ -1043,6 +1049,8 @@ impl CodexSession {
                                     &id,
                                     &method,
                                     &params,
+                                    enforce_hooks,
+                                    plan_mode,
                                     interactions,
                                     cancel,
                                 )
@@ -1155,49 +1163,81 @@ async fn open_codex_thread(
     Ok((thread_id, effective_model))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_codex_server_request(
     process: &CodexProcess,
     active_turn: &Arc<Mutex<Option<ActiveCodexTurn>>>,
     id: &Value,
     method: &str,
     params: &Value,
+    enforce_host_approval_hooks: bool,
+    plan_mode: bool,
     interactions: Arc<dyn crate::agents::adapter::AgentInteractionHandler>,
     cancel: crate::agents::adapter::CancelSignal,
 ) {
     let parsed = parse_server_request(id, method, params);
     let mut deny_feedback: Option<String> = None;
+    let downgrade_session_grant = |mut res: ApprovalResolution| {
+        if (enforce_host_approval_hooks || plan_mode)
+            && res.decision == pigcode_protocol::ApprovalDecision::AllowForSession
+        {
+            res.decision = pigcode_protocol::ApprovalDecision::AllowOnce;
+        }
+        res
+    };
     let reply = match parsed {
-        InboundCodexServerRequest::CommandApproval { legacy_v1, request }
-        | InboundCodexServerRequest::FileChangeApproval { legacy_v1, request } => {
-            let resolution = tokio::select! {
+        InboundCodexServerRequest::CommandApproval {
+            legacy_v1,
+            mut request,
+        }
+        | InboundCodexServerRequest::FileChangeApproval {
+            legacy_v1,
+            mut request,
+        } => {
+            if enforce_host_approval_hooks || plan_mode {
+                request.payload.allows_session_grant = false;
+            }
+            if plan_mode {
+                request.forbid_auto_approve = true;
+            }
+            let resolution = downgrade_session_grant(tokio::select! {
                 _ = cancel.cancelled() => ApprovalResolution::denied("run interrupted"),
                 res = interactions.request_approval(request) => {
                     res.unwrap_or_else(|e| ApprovalResolution::denied(e.to_string()))
                 }
-            };
+            });
             deny_feedback = extract_user_deny_feedback(&resolution);
             build_rpc_response(id, build_approval_result_payload(legacy_v1, &resolution))
         }
-        InboundCodexServerRequest::FileReadApproval { request } => {
-            let resolution = tokio::select! {
+        InboundCodexServerRequest::FileReadApproval { mut request } => {
+            if enforce_host_approval_hooks || plan_mode {
+                request.payload.allows_session_grant = false;
+            }
+            if plan_mode {
+                request.forbid_auto_approve = true;
+            }
+            let resolution = downgrade_session_grant(tokio::select! {
                 _ = cancel.cancelled() => ApprovalResolution::denied("run interrupted"),
                 res = interactions.request_approval(request) => {
                     res.unwrap_or_else(|e| ApprovalResolution::denied(e.to_string()))
                 }
-            };
+            });
             deny_feedback = extract_user_deny_feedback(&resolution);
             build_rpc_response(id, build_approval_result_payload(false, &resolution))
         }
         InboundCodexServerRequest::PermissionsApproval {
             requested_permissions,
-            request,
+            mut request,
         } => {
-            let resolution = tokio::select! {
+            if enforce_host_approval_hooks || plan_mode {
+                request.payload.allows_session_grant = false;
+            }
+            let resolution = downgrade_session_grant(tokio::select! {
                 _ = cancel.cancelled() => ApprovalResolution::denied("run interrupted"),
                 res = interactions.request_approval(request) => {
                     res.unwrap_or_else(|e| ApprovalResolution::denied(e.to_string()))
                 }
-            };
+            });
             deny_feedback = extract_user_deny_feedback(&resolution);
             build_rpc_response(
                 id,

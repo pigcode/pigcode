@@ -415,10 +415,10 @@ impl Drop for RoleRpcInner {
 /// Unified [`ReadySessionHandler`] enforcing strict role-based JSON-RPC 2.0 routing:
 ///
 /// - [`DeviceRole::Mobile`] connections are routed exclusively to [`MobileRpcDispatcher`]
-///   (restricted 16-method allowlist, `rootPath` redaction, 50ms `thread.delta` coalescing,
-///   unconditional `FORBIDDEN` rejection of all 21 Desktop-only methods).
+///   (restricted shared-method allowlist, `rootPath`/host-path redaction, 50ms `thread.delta`
+///   coalescing, unconditional `FORBIDDEN` rejection of all Desktop-only methods).
 /// - [`DeviceRole::Desktop`] connections are routed exclusively to [`DesktopRpcDispatcher`]
-///   (all 37 canonical methods, unredacted `rootPath`, unthrottled event streams).
+///   (all canonical shared and Desktop-only methods, unredacted `rootPath`, unthrottled event streams).
 ///
 /// Also bridges Desktop-originated [`HostEvent`]s (`ProjectChanged`, manual `CheckpointCreated`,
 /// and non-scheduler `ThreadChanged`) into [`MobileRpcDispatcher`] without duplicating events
@@ -829,7 +829,7 @@ async fn run_desktop_to_mobile_event_bridge(
                     }
                     mobile.publish_event(event);
                 }
-                // `ProjectChanged` and other `CapabilitiesChanged` events are emitted solely by
+                // `ProjectChanged` and other `CapabilitiesChanged` events are emitted by
                 // Desktop management paths (never RunScheduler). `MobileRpcDispatcher` strips
                 // `rootPath` before delivering to mobile connections.
                 HostEvent::ProjectChanged { .. } | HostEvent::CapabilitiesChanged { .. } => {
@@ -861,13 +861,24 @@ async fn run_desktop_to_mobile_event_bridge(
                         mobile.publish_event(event);
                     }
                 }
-                // Strictly scheduler-originated streams already consumed by MobileRpcDispatcher.
+                // Strictly scheduler-bus-originated streams already consumed directly by
+                // MobileRpcDispatcher (`BotService` emits onto `scheduler.event_sender()`).
                 HostEvent::ThreadEvent { .. }
                 | HostEvent::ThreadDelta { .. }
                 | HostEvent::ThreadContextUsageUpdated { .. }
                 | HostEvent::ThreadRewound { .. }
                 | HostEvent::RequestPending { .. }
-                | HostEvent::RequestResolved { .. } => {}
+                | HostEvent::RequestResolved { .. }
+                | HostEvent::BotChanged { .. }
+                | HostEvent::BotTaskChanged { .. }
+                | HostEvent::BotItemChanged { .. }
+                | HostEvent::BotRoutineRunChanged { .. }
+                | HostEvent::BotEstopChanged { .. }
+                | HostEvent::BotLearningChanged { .. }
+                | HostEvent::BotConnectorChanged { .. }
+                | HostEvent::BotConnectorPairingChanged { .. }
+                | HostEvent::BotChannelChanged { .. }
+                | HostEvent::BotChannelMessageAppended { .. } => {}
             },
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 warn!(

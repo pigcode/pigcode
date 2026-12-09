@@ -240,29 +240,155 @@ pub fn is_mode_switch_tool_call(tool_call: &AcpPermissionToolCall) -> bool {
     false
 }
 
-/// Handles an inbound ACP `session/request_permission` request and produces the JSON-RPC `result`
-/// object (`{ "outcome": { "outcome": "selected", "optionId": ... } | { "outcome": "cancelled" } }`).
-pub async fn handle_permission_request(
+fn is_tightening_only_mode_switch(
+    tool_call: &AcpPermissionToolCall,
+    policy: &ExecutionPolicySnapshot,
+) -> bool {
+    let mentions_enter_plan = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.contains("enterplanmode") || lower.contains("enter_plan_mode")
+    };
+    if mentions_enter_plan(&tool_call.tool_name)
+        || tool_call.kind.as_deref().is_some_and(mentions_enter_plan)
+        || tool_call.title.as_deref().is_some_and(mentions_enter_plan)
+    {
+        return true;
+    }
+    if let Some(ref input) = tool_call.raw_input {
+        if input
+            .get("toolName")
+            .and_then(Value::as_str)
+            .is_some_and(mentions_enter_plan)
+        {
+            return true;
+        }
+        for key in ["mode", "modeId", "mode_id", "targetMode", "target_mode"] {
+            if let Some(raw_mode) = input.get(key).and_then(Value::as_str) {
+                let lower = raw_mode.trim().to_ascii_lowercase();
+                if (lower == "plan" || lower.contains("plan_mode") || lower.contains("plan-mode"))
+                    && !lower.contains("exit")
+                {
+                    return true;
+                }
+                if !policy.plan_mode
+                    && matches!(
+                        lower.as_str(),
+                        "default" | "ask" | "approval-required" | "approval_required"
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Authorized privilege-escalation / Plan-Mode-exit scope granted by one user-approved ACP
+/// `switch_mode` permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovedModeSwitchPermit {
+    /// Maximum `PermissionMode` authorized by the approved `switch_mode` request (`None` only for
+    /// opaque `switch_mode` calls that did not declare an explicit target mode).
+    pub max_permission_mode: Option<PermissionMode>,
+    /// Whether this permit authorizes exiting Plan Mode.
+    pub allow_exit_plan: bool,
+}
+
+fn parse_requested_mode_switch_target(tool_call: &AcpPermissionToolCall) -> Option<PermissionMode> {
+    let input = tool_call.raw_input.as_ref()?;
+    for key in ["mode", "modeId", "mode_id", "targetMode", "target_mode"] {
+        let Some(raw_mode) = input.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let lower = raw_mode.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "default" | "ask" | "approval-required" | "approval_required" => {
+                return Some(PermissionMode::ApprovalRequired);
+            }
+            "acceptedits" | "accept_edits" | "auto-accept-edits" | "auto_accept_edits"
+            | "autoedit" | "auto_edit" => {
+                return Some(PermissionMode::AutoAcceptEdits);
+            }
+            "auto" => {
+                return Some(PermissionMode::Auto);
+            }
+            "bypasspermissions"
+            | "bypass_permissions"
+            | "full-access"
+            | "full_access"
+            | "yolo"
+            | "dangerously-skip-permissions"
+            | "dontask"
+            | "dont_ask" => {
+                return Some(PermissionMode::FullAccess);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn compute_mode_switch_permit(
+    tool_call: &AcpPermissionToolCall,
+    policy: &ExecutionPolicySnapshot,
+) -> Option<ApprovedModeSwitchPermit> {
+    if is_tightening_only_mode_switch(tool_call, policy) {
+        return None;
+    }
+    let explicit_target = parse_requested_mode_switch_target(tool_call);
+    let mentions_exit_plan = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.contains("exitplan") || lower.contains("exit_plan") || lower.contains("exit-plan")
+    };
+    let is_exit_plan = mentions_exit_plan(&tool_call.tool_name)
+        || tool_call.kind.as_deref().is_some_and(mentions_exit_plan)
+        || tool_call.title.as_deref().is_some_and(mentions_exit_plan);
+    let max_permission_mode = if let Some(target) = explicit_target {
+        Some(target)
+    } else if is_exit_plan {
+        // Generic `ExitPlanMode` without an explicit mode target exits Plan Mode to the active
+        // mode without silently authorizing a jump to `FullAccess`.
+        Some(policy.permission_mode)
+    } else {
+        None
+    };
+    Some(ApprovedModeSwitchPermit {
+        max_permission_mode,
+        allow_exit_plan: true,
+    })
+}
+
+/// Handles an inbound ACP `session/request_permission` request and also reports the authorized
+/// [`ApprovedModeSwitchPermit`] (if any) when the user explicitly approved a widening or
+/// Plan-Mode-exiting `switch_mode` transition and a real allow option was selected (never on
+/// `cancelled_outcome()` or tightening transitions).
+pub async fn handle_permission_request_with_meta(
     agent_request_id: String,
     params: &Value,
     policy: &ExecutionPolicySnapshot,
     grants: &Arc<Mutex<AcpSessionGrants>>,
     interactions: &Arc<dyn AgentInteractionHandler>,
-) -> Value {
+) -> (Value, Option<ApprovedModeSwitchPermit>) {
     let parsed = parse_permission_request(params);
 
     // 1. `interaction_` prefix -> ALWAYS route to single-select question card, never auto-approve.
     if is_interaction_question(&parsed) {
-        return handle_interaction_question(agent_request_id, &parsed, interactions).await;
+        return (
+            handle_interaction_question(agent_request_id, &parsed, interactions).await,
+            None,
+        );
     }
 
     let is_mode_switch = is_mode_switch_tool_call(&parsed.tool_call);
 
     // 2. Strict RFC 02 §5.3 invariant: `planMode` and `switch_mode` are NEVER auto-approved,
     //    even under `full-access`, `auto-accept-edits`, or prior session grants.
+    //    P0-3: Runs with `enforce_host_approval_hooks` (Bots) MUST also skip local ACP
+    //    auto-approval so every tool call is evaluated by Host `ApprovalBridge` -> `RunApprovalPolicy`.
     let forbid_auto_approve = policy.plan_mode || is_mode_switch;
 
-    if !forbid_auto_approve {
+    if !forbid_auto_approve && !policy.enforce_host_approval_hooks {
         if let Some(option_id) =
             try_auto_approve_option(&parsed.tool_call, &parsed.options, policy, grants)
         {
@@ -272,14 +398,15 @@ pub async fn handle_permission_request(
                 permission_mode = ?policy.permission_mode,
                 "auto-approved ACP permission request"
             );
-            return selected_outcome(option_id);
+            return (selected_outcome(option_id), None);
         }
     } else {
         debug!(
             tool_name = %parsed.tool_call.tool_name,
             plan_mode = policy.plan_mode,
             is_mode_switch,
-            "requiring explicit user approval for planMode / switch_mode ACP permission request"
+            enforce_host_approval_hooks = policy.enforce_host_approval_hooks,
+            "routing ACP permission request through Host ApprovalBridge"
         );
     }
 
@@ -292,12 +419,16 @@ pub async fn handle_permission_request(
             command: parsed.tool_call.command.clone(),
             input: parsed.tool_call.raw_input.clone(),
             risk_level: Some(classify_risk_level(&parsed.tool_call, is_mode_switch).to_owned()),
-            allows_session_grant: !forbid_auto_approve && has_allow_option(&parsed.options),
+            allows_session_grant: !forbid_auto_approve
+                && !policy.enforce_host_approval_hooks
+                && has_allow_option(&parsed.options),
         },
         permission_suggestions: None,
-        // Passing `true` whenever `plan_mode` or `is_mode_switch` also prevents any downstream
-        // auto-approval in `ApprovalBridge`.
-        is_mode_switch: forbid_auto_approve,
+        is_mode_switch,
+        // Passing `forbid_auto_approve` whenever `plan_mode` or `is_mode_switch` prevents any
+        // downstream auto-approval in `ApprovalBridge` while keeping `is_mode_switch` strictly
+        // accurate for mode-switch policy checks.
+        forbid_auto_approve,
     };
 
     let resolution = match interactions.request_approval(approval_req).await {
@@ -308,29 +439,72 @@ pub async fn handle_permission_request(
                 error = %err,
                 "ACP approval callback failed; returning cancelled outcome"
             );
-            return cancelled_outcome();
+            return (cancelled_outcome(), None);
         }
     };
 
-    match resolution.decision {
-        ApprovalDecision::AllowOnce => select_allow_once_option(&parsed.options)
-            .map(selected_outcome)
-            .unwrap_or_else(cancelled_outcome),
-        ApprovalDecision::AllowForSession => {
-            if !forbid_auto_approve {
-                let mut guard = grants
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.record_grant(&parsed.tool_call);
+    let (outcome, selected_allow) = match resolution.decision {
+        ApprovalDecision::AllowOnce => {
+            let opt = if policy.enforce_host_approval_hooks || forbid_auto_approve {
+                // P1-3 / Round 4: Never fall back to `allow_always` when Host approval hooks must
+                // inspect every subsequent tool call OR during Plan Mode / mode switches.
+                select_allow_once_strict(&parsed.options)
+            } else {
+                select_allow_once_option(&parsed.options)
+            };
+            match opt {
+                Some(option_id) => (selected_outcome(option_id), true),
+                None => (cancelled_outcome(), false),
             }
-            select_allow_always_option(&parsed.options)
-                .map(selected_outcome)
-                .unwrap_or_else(cancelled_outcome)
         }
-        ApprovalDecision::Deny => select_reject_option(&parsed.options)
-            .map(selected_outcome)
-            .unwrap_or_else(cancelled_outcome),
-    }
+        ApprovalDecision::AllowForSession => {
+            if policy.enforce_host_approval_hooks || forbid_auto_approve {
+                // P0-3/P1-3 / Round 4: Never issue `allow_always` or record a local ACP session
+                // grant when Host approval hooks are active OR during Plan Mode / mode switches.
+                match select_allow_once_strict(&parsed.options) {
+                    Some(option_id) => (selected_outcome(option_id), true),
+                    None => (cancelled_outcome(), false),
+                }
+            } else {
+                {
+                    let mut guard = grants
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.record_grant(&parsed.tool_call);
+                }
+                match select_allow_always_option(&parsed.options) {
+                    Some(option_id) => (selected_outcome(option_id), true),
+                    None => (cancelled_outcome(), false),
+                }
+            }
+        }
+        ApprovalDecision::Deny => (
+            select_reject_option(&parsed.options)
+                .map(selected_outcome)
+                .unwrap_or_else(cancelled_outcome),
+            false,
+        ),
+    };
+    // R10-P2-2: Only mint a mode-switch permit when an actual allow option was selected (never
+    // when `cancelled_outcome()` was sent due to missing `allow_once`).
+    let mode_switch_permit = if is_mode_switch && selected_allow {
+        compute_mode_switch_permit(&parsed.tool_call, policy)
+    } else {
+        None
+    };
+    (outcome, mode_switch_permit)
+}
+
+pub async fn handle_permission_request(
+    agent_request_id: String,
+    params: &Value,
+    policy: &ExecutionPolicySnapshot,
+    grants: &Arc<Mutex<AcpSessionGrants>>,
+    interactions: &Arc<dyn AgentInteractionHandler>,
+) -> Value {
+    handle_permission_request_with_meta(agent_request_id, params, policy, grants, interactions)
+        .await
+        .0
 }
 
 /// Result of compiling ACP `mcpServers` entries along with any servers skipped due to unsupported
@@ -759,6 +933,13 @@ fn has_allow_option(options: &[AcpPermissionOption]) -> bool {
     select_allow_once_option(options).is_some()
 }
 
+fn select_allow_once_strict(options: &[AcpPermissionOption]) -> Option<&str> {
+    options
+        .iter()
+        .find(|opt| opt.kind.eq_ignore_ascii_case("allow_once"))
+        .map(|opt| opt.option_id.as_str())
+}
+
 fn select_allow_once_option(options: &[AcpPermissionOption]) -> Option<&str> {
     options
         .iter()
@@ -897,5 +1078,124 @@ fn classify_risk_level(tool_call: &AcpPermissionToolCall, is_mode_switch: bool) 
         "edit" | "move" | "fetch" => "medium",
         "execute" | "delete" => "high",
         _ => "medium",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::adapter::{
+        AgentError, ApprovalResolution, BoxFuture, QuestionRequest, QuestionResolution,
+    };
+    use pigcode_protocol::PermissionMode;
+
+    struct RecordingInteractions {
+        decision: ApprovalDecision,
+        captured: Mutex<Vec<ApprovalRequest>>,
+    }
+
+    impl AgentInteractionHandler for RecordingInteractions {
+        fn request_approval<'a>(
+            &'a self,
+            request: ApprovalRequest,
+        ) -> BoxFuture<'a, Result<ApprovalResolution, AgentError>> {
+            self.captured
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(request);
+            let decision = self.decision;
+            Box::pin(async move {
+                Ok(ApprovalResolution {
+                    decision,
+                    reason: None,
+                    updated_permissions: None,
+                    updated_input: None,
+                    auto_approved: false,
+                })
+            })
+        }
+
+        fn request_question<'a>(
+            &'a self,
+            _request: QuestionRequest,
+        ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>> {
+            Box::pin(async { Ok(QuestionResolution::cancelled("unused")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn round2_enforce_host_hooks_never_falls_back_to_allow_always_and_separates_plan_mode() {
+        let grants = Arc::new(Mutex::new(AcpSessionGrants::default()));
+
+        // 1. When ACP only advertises `allow_always` (no `allow_once`) and Host hooks are enforced,
+        //    BOTH AllowOnce and AllowForSession must fail closed to `cancelled`!
+        let only_always_params = json!({
+            "toolCall": {
+                "toolCallId": "tc-1",
+                "title": "Run shell",
+                "kind": "execute",
+                "rawInput": { "command": "echo hi" }
+            },
+            "options": [
+                { "optionId": "opt-always", "name": "Always Allow", "kind": "allow_always" },
+                { "optionId": "opt-reject", "name": "Reject", "kind": "reject_once" }
+            ]
+        });
+        let policy_hooks = ExecutionPolicySnapshot {
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            model_id: None,
+            effort: None,
+            enforce_host_approval_hooks: true,
+        };
+        for decision in [
+            ApprovalDecision::AllowOnce,
+            ApprovalDecision::AllowForSession,
+        ] {
+            let interactions: Arc<dyn AgentInteractionHandler> = Arc::new(RecordingInteractions {
+                decision,
+                captured: Mutex::new(Vec::new()),
+            });
+            let out = handle_permission_request(
+                "req-1".to_owned(),
+                &only_always_params,
+                &policy_hooks,
+                &grants,
+                &interactions,
+            )
+            .await;
+            assert_eq!(
+                out.pointer("/outcome/outcome").and_then(Value::as_str),
+                Some("cancelled"),
+                "enforce_host_approval_hooks must NEVER select allow_always when allow_once is absent"
+            );
+        }
+
+        // 2. Under `plan_mode = true`, normal tool call sets `forbid_auto_approve = true` while
+        //    keeping `is_mode_switch = false` (distinct from real `switch_mode`).
+        let recorder = Arc::new(RecordingInteractions {
+            decision: ApprovalDecision::Deny,
+            captured: Mutex::new(Vec::new()),
+        });
+        let interactions: Arc<dyn AgentInteractionHandler> = recorder.clone();
+        let plan_policy = ExecutionPolicySnapshot {
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: true,
+            model_id: None,
+            effort: None,
+            enforce_host_approval_hooks: true,
+        };
+        let _ = handle_permission_request(
+            "req-plan".to_owned(),
+            &only_always_params,
+            &plan_policy,
+            &grants,
+            &interactions,
+        )
+        .await;
+        let captured = recorder.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].forbid_auto_approve);
+        assert!(!captured[0].is_mode_switch);
     }
 }

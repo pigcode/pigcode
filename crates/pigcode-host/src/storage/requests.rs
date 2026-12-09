@@ -281,6 +281,23 @@ pub(crate) fn count_pending_requests_conn(conn: &Connection) -> Result<u32, Stor
     })
 }
 
+pub(crate) fn count_pending_requests_excluding_bot_channels_conn(
+    conn: &Connection,
+) -> Result<u32, StorageError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM pending_requests pr
+         LEFT JOIN threads t ON t.id = pr.thread_id
+         WHERE pr.status = 'pending'
+           AND COALESCE(t.thread_kind, 'user') != 'bot-channel'",
+        [],
+        |row| row.get(0),
+    )?;
+    u32::try_from(count).map_err(|_| {
+        StorageError::DataCorruption(format!("invalid mobile pending_requests count: {count}"))
+    })
+}
+
 pub(crate) fn resolve_pending_request_in_tx(
     tx: &Transaction<'_>,
     id: &RequestId,
@@ -428,6 +445,13 @@ impl StorageHandle {
     /// Counts all currently `pending` approval and question requests (for `host.status`).
     pub async fn count_pending_requests(&self) -> Result<u32, StorageError> {
         self.run(|conn| count_pending_requests_conn(conn)).await
+    }
+
+    /// Counts currently `pending` approval and question requests visible to Mobile peers,
+    /// excluding Desktop-only `bot-channel` threads.
+    pub async fn count_pending_requests_excluding_bot_channels(&self) -> Result<u32, StorageError> {
+        self.run(|conn| count_pending_requests_excluding_bot_channels_conn(conn))
+            .await
     }
 
     /// Atomically resolves a pending request, distinguishing `Applied`, `AlreadyHandled`, and `Expired`.

@@ -12,6 +12,20 @@ use crate::transport::AuthenticatedPeer;
 
 use super::{MobileRpcDispatcher, parse_required_params, rpc_err, rpc_ok};
 
+fn map_mobile_terminal_error(id: String, err: crate::terminal::RemoteTerminalError) -> RpcMessage {
+    match err {
+        crate::terminal::RemoteTerminalError::Internal(_) => {
+            rpc_err(id, ErrorCode::InternalError, "internal terminal error")
+        }
+        other => {
+            let mut rpc_error = other.to_rpc_error();
+            rpc_error.message =
+                pigcode_protocol::domain::sanitize_host_paths_for_mobile(&rpc_error.message);
+            RpcMessage::Failure(RpcFailure::new(id, rpc_error))
+        }
+    }
+}
+
 /// Handles `terminal.open`, opening a sandboxed PTY strictly under `(projectId, worktreeId)`.
 pub(crate) async fn handle_terminal_open(
     dispatcher: &MobileRpcDispatcher,
@@ -23,6 +37,10 @@ pub(crate) async fn handle_terminal_open(
         Ok(p) => p,
         Err(err_msg) => return err_msg,
     };
+    if let Some(err) = super::reject_if_bot_home_project(dispatcher, &id, &parsed.project_id).await
+    {
+        return err;
+    }
 
     let Some(sink) = dispatcher.terminal_sink_for_connection(peer.connection_id) else {
         return rpc_err(
@@ -68,7 +86,7 @@ pub(crate) async fn handle_terminal_open(
             }
             rpc_ok(id, &result)
         }
-        Err(err) => RpcMessage::Failure(RpcFailure::new(id, err.to_rpc_error())),
+        Err(err) => map_mobile_terminal_error(id, err),
     }
 }
 
@@ -94,12 +112,8 @@ pub(crate) async fn handle_terminal_write(
 
     match outcome {
         Ok(Ok(())) => rpc_ok(id, &TerminalWriteResult { accepted: true }),
-        Ok(Err(err)) => RpcMessage::Failure(RpcFailure::new(id, err.to_rpc_error())),
-        Err(err) => rpc_err(
-            id,
-            ErrorCode::InternalError,
-            format!("terminal write task failed: {err}"),
-        ),
+        Ok(Err(err)) => map_mobile_terminal_error(id, err),
+        Err(_) => rpc_err(id, ErrorCode::InternalError, "internal terminal error"),
     }
 }
 
@@ -123,7 +137,7 @@ pub(crate) async fn handle_terminal_resize(
         parsed.rows,
     ) {
         Ok((cols, rows)) => rpc_ok(id, &TerminalResizeResult { cols, rows }),
-        Err(err) => RpcMessage::Failure(RpcFailure::new(id, err.to_rpc_error())),
+        Err(err) => map_mobile_terminal_error(id, err),
     }
 }
 
@@ -145,6 +159,6 @@ pub(crate) async fn handle_terminal_close(
         &parsed.session_id,
     ) {
         Ok(closed) => rpc_ok(id, &TerminalCloseResult { closed }),
-        Err(err) => RpcMessage::Failure(RpcFailure::new(id, err.to_rpc_error())),
+        Err(err) => map_mobile_terminal_error(id, err),
     }
 }

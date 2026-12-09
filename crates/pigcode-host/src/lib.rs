@@ -2,6 +2,7 @@
 
 pub mod admin_socket;
 pub mod agents;
+pub mod bots;
 pub mod capabilities;
 pub mod computer_use;
 pub mod config;
@@ -43,6 +44,10 @@ use crate::agents::{
     AgentAdapter, AgentRegistry, DEFAULT_TERMINATE_GRACE, McpBridge, McpBridgeEndpoint,
     McpBridgeError, McpBridgeHandle, ProcessTreeError, ProcessTreeRegistry, RunScheduler,
     SchedulerConfig, SweepReport, sweep_orphaned_processes_with_grace,
+};
+use crate::bots::{
+    BotRoutineScheduler, BotService, BotWebhookServer, RoutineSchedulerConfig,
+    migrate_legacy_desktop_schedules, register_builtin_bot_tools, unregister_builtin_bot_tools,
 };
 use crate::capabilities::{
     AcpRegistryManager, AgentUsageConfig, AgentUsageManager, AgentVersionEndpoints,
@@ -305,6 +310,9 @@ struct RunningHost {
     desktop_activity: push::DesktopActivityTracker,
     role_dispatcher: Arc<RoleRpcDispatcher>,
     transport: Arc<TransportService>,
+    routine_scheduler: BotRoutineScheduler,
+    webhook_server: Option<BotWebhookServer>,
+    bot_service: BotService,
     scheduler: RunScheduler,
     acp_adapter: Arc<AcpAdapter>,
     mcp_manager: McpManager,
@@ -441,6 +449,7 @@ impl HostRuntime {
             info!(
                 orphaned_requests = db_recovery.orphaned_requests.len(),
                 interrupted_runs = db_recovery.interrupted_runs.len(),
+                interrupted_routine_runs = db_recovery.interrupted_routine_runs.len(),
                 affected_threads = db_recovery.affected_threads.len(),
                 orphaned_sessions = db_recovery.orphaned_sessions.len(),
                 "Stage-1 DB crash recovery completed"
@@ -618,6 +627,38 @@ impl HostRuntime {
             }
         };
 
+        // Step 9b: Initialize BotService, register the 10 built-in Bot MCP tools, and run
+        // idempotent legacy `schedules.json` migration (`BotRoutineScheduler` starts last, after
+        // `push_task` and `AdminSocketServer` are live).
+        let bot_service = BotService::new(
+            host_id.clone(),
+            config.profile_dir.clone(),
+            storage.clone(),
+            scheduler.clone(),
+            mcp_bridge.handle(),
+            git_cli.clone(),
+        );
+        bot_service.set_master_key(master_key.clone());
+        register_builtin_bot_tools(&mcp_bridge.handle(), bot_service.clone());
+        match migrate_legacy_desktop_schedules(&config.profile_dir, &bot_service).await {
+            Ok(report) if report.imported > 0 => {
+                info!(
+                    imported = report.imported,
+                    skipped = report.skipped,
+                    bot_id = ?report.bot_id.as_ref().map(|b| b.0.as_str()),
+                    "migrated legacy desktop schedules.json into Bot routines"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    profile_dir = %config.profile_dir.display(),
+                    error = %err,
+                    "best-effort legacy schedules.json migration failed during host startup"
+                );
+            }
+        }
+
         // Step 10: Start TransportService (Relay v1 + LAN WS) and attach RoleRpcDispatcher.
         let role_dispatcher = Arc::new(RoleRpcDispatcher::new_deferred());
         let lan_cfg = match options.lan_config_override {
@@ -644,6 +685,8 @@ impl HostRuntime {
             Ok(service) => Arc::new(service),
             Err(err) => {
                 scheduler.shutdown().await;
+                acp_adapter.dispose_all().await;
+                unregister_builtin_bot_tools(&mcp_bridge.handle());
                 mcp_bridge.shutdown().await;
                 if let Err(shut_err) = storage.shutdown().await {
                     debug!(error = %shut_err, "storage shutdown failed after TransportService start error");
@@ -676,9 +719,13 @@ impl HostRuntime {
                 version_endpoints,
             );
         }
+        let desktop_activity = push::DesktopActivityTracker::new();
+
         let instance_auth_for_sync = desktop_deps.instance_auth.clone();
         let shared_terminals = desktop_deps.terminals.clone();
         let desktop_rpc = DesktopRpcDispatcher::new(desktop_deps);
+        desktop_rpc.set_bot_service(Some(bot_service.clone()));
+        desktop_rpc.set_desktop_activity(Some(desktop_activity.clone()));
 
         let instance_sync = InstanceSyncConfig {
             settings_store: settings_store.clone(),
@@ -706,25 +753,10 @@ impl HostRuntime {
             mobile_cfg,
         );
         mobile_rpc.set_transport(Some(Arc::clone(&transport)));
+        mobile_rpc.set_bot_service(Some(bot_service.clone()));
 
-        if let Err(err) = role_dispatcher.attach(
-            desktop_rpc,
-            mobile_rpc.clone(),
-            Some(&scheduler),
-            Some(instance_sync),
-        ) {
-            transport.shutdown(None).await;
-            role_dispatcher.shutdown().await;
-            scheduler.shutdown().await;
-            mcp_bridge.shutdown().await;
-            if let Err(shut_err) = storage.shutdown().await {
-                debug!(error = %shut_err, "storage shutdown failed after RoleRpcDispatcher attach error");
-            }
-            return Err(HostRuntimeError::RoleRpc(err));
-        }
-
-        let desktop_activity = push::DesktopActivityTracker::new();
         let (push_shutdown_tx, push_shutdown_rx) = tokio::sync::watch::channel(false);
+        let quiet_bot_service = bot_service.clone();
         let push_task = push::spawn_offline_apns_dispatcher_with_options(
             Arc::clone(&transport),
             storage.clone(),
@@ -732,6 +764,9 @@ impl HostRuntime {
             push_shutdown_rx,
             push::OfflinePushOptions {
                 desktop_activity: Some(desktop_activity.clone()),
+                quiet_run_checker: Some(Arc::new(move |run_id| {
+                    quiet_bot_service.is_run_quiet(run_id)
+                })),
                 ..push::OfflinePushOptions::default()
             },
         );
@@ -743,7 +778,7 @@ impl HostRuntime {
                 storage.clone(),
                 config.runtime.clone(),
             ),
-            mobile_rpc,
+            mobile_rpc: mobile_rpc.clone(),
         });
         let admin_server = match AdminSocketServer::bind_endpoint(admin_endpoint, admin_handler)
             .await
@@ -752,10 +787,13 @@ impl HostRuntime {
             Err(err) => {
                 let _prev = push_shutdown_tx.send_replace(true);
                 let _joined = push_task.await;
+                mobile_rpc.shutdown().await;
+                desktop_rpc.shutdown();
                 transport.shutdown(None).await;
                 role_dispatcher.shutdown().await;
                 scheduler.shutdown().await;
                 acp_adapter.dispose_all().await;
+                unregister_builtin_bot_tools(&mcp_bridge.handle());
                 mcp_bridge.shutdown().await;
                 if let Err(shut_err) = storage.shutdown().await {
                     debug!(error = %shut_err, "storage shutdown failed after AdminSocketServer bind error");
@@ -763,6 +801,57 @@ impl HostRuntime {
                 return Err(HostRuntimeError::AdminSocket(err));
             }
         };
+
+        // Step 12: Start background Bot Routine scheduler and wire it into both RPC dispatchers
+        // BEFORE attaching `role_dispatcher`, so zero incoming RPCs can ever observe
+        // `routine_scheduler == None` on boot.
+        let routine_scheduler =
+            BotRoutineScheduler::start(bot_service.clone(), RoutineSchedulerConfig::default());
+        desktop_rpc.set_routine_scheduler(Some(routine_scheduler.clone()));
+        mobile_rpc.set_routine_scheduler(Some(routine_scheduler.clone()));
+
+        let webhook_port: u16 = std::env::var("PIGCODE_BOT_WEBHOOK_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        let webhook_server = match BotWebhookServer::start(bot_service.clone(), webhook_port).await
+        {
+            Ok(server) => {
+                bot_service.set_webhook_base_url(Some(server.base_url()));
+                Some(server)
+            }
+            Err(err) => {
+                warn!(%err, "failed to bind Bot inbound webhook HTTP server");
+                None
+            }
+        };
+
+        if let Err(err) = role_dispatcher.attach(
+            desktop_rpc.clone(),
+            mobile_rpc.clone(),
+            Some(&scheduler),
+            Some(instance_sync),
+        ) {
+            if let Some(ws) = webhook_server {
+                ws.shutdown().await;
+            }
+            routine_scheduler.shutdown().await;
+            admin_server.shutdown().await;
+            let _prev = push_shutdown_tx.send_replace(true);
+            let _joined = push_task.await;
+            mobile_rpc.shutdown().await;
+            desktop_rpc.shutdown();
+            transport.shutdown(None).await;
+            role_dispatcher.shutdown().await;
+            scheduler.shutdown().await;
+            acp_adapter.dispose_all().await;
+            unregister_builtin_bot_tools(&mcp_bridge.handle());
+            mcp_bridge.shutdown().await;
+            if let Err(shut_err) = storage.shutdown().await {
+                debug!(error = %shut_err, "storage shutdown failed after RoleRpcDispatcher attach error");
+            }
+            return Err(HostRuntimeError::RoleRpc(err));
+        }
 
         let recovery_report = StartupRecoveryReport {
             recovered_settings_backup,
@@ -787,6 +876,9 @@ impl HostRuntime {
                 desktop_activity,
                 role_dispatcher,
                 transport,
+                routine_scheduler,
+                webhook_server,
+                bot_service,
                 scheduler,
                 acp_adapter,
                 mcp_manager,
@@ -886,6 +978,26 @@ impl HostRuntime {
     #[must_use]
     pub fn scheduler(&self) -> Option<&RunScheduler> {
         self.running.as_ref().map(|r| &r.scheduler)
+    }
+
+    /// Returns the live [`BotService`] when running.
+    #[must_use]
+    pub fn bot_service(&self) -> Option<&BotService> {
+        self.running.as_ref().map(|r| &r.bot_service)
+    }
+
+    /// Returns the live [`BotRoutineScheduler`] when running.
+    #[must_use]
+    pub fn routine_scheduler(&self) -> Option<&BotRoutineScheduler> {
+        self.running.as_ref().map(|r| &r.routine_scheduler)
+    }
+
+    /// Returns the live Bot inbound webhook server base URL (e.g. `http://127.0.0.1:<port>`).
+    #[must_use]
+    pub fn bot_webhook_base_url(&self) -> Option<String> {
+        self.running
+            .as_ref()
+            .and_then(|r| r.webhook_server.as_ref().map(BotWebhookServer::base_url))
     }
 
     /// Returns the live [`TransportService`] when running.
@@ -1059,12 +1171,22 @@ impl HostRuntime {
         running.transport.shutdown(Some(reason)).await;
         running.role_dispatcher.shutdown().await;
 
-        // Step 2: Reject all pending approvals and terminate active Agent runs & process trees.
+        // Step 2: Stop outbound & MCP channel connector drivers, inbound webhook HTTP listener,
+        // background Bot Routine scheduling, reject all pending approvals, and terminate active
+        // Agent runs & process trees.
+        running.bot_service.shutdown_connectors().await;
+        if let Some(ws) = running.webhook_server {
+            ws.shutdown().await;
+        }
+        running.routine_scheduler.shutdown().await;
         running.scheduler.shutdown().await;
         running.acp_adapter.dispose_all().await;
 
-        // Step 3: Stop browser sidecar, shared local MCP bridge, and local admin socket server.
+        // Step 3: Stop browser sidecar, unregister built-in Bot MCP tools to break
+        // `McpBridge <-> BotService` Arc references, then stop shared local MCP bridge and local
+        // admin socket server.
         running.computer_use.shutdown().await;
+        unregister_builtin_bot_tools(&running.mcp_bridge.handle());
         running.mcp_bridge.shutdown().await;
         running.admin_server.shutdown().await;
 
@@ -1144,5 +1266,121 @@ mod tests {
         assert_eq!(summary.protocol_version, PROTOCOL_VERSION);
         assert!(summary.is_local);
         assert!(!host.is_running());
+        assert!(host.bot_service().is_none());
+        assert!(host.routine_scheduler().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_runtime_wires_bot_service_mcp_tools_legacy_migration_and_routine_scheduler() {
+        let dir = tempfile::tempdir().expect("host runtime tempdir");
+        let schedules_path = dir
+            .path()
+            .join(crate::bots::routine_scheduler::LEGACY_SCHEDULES_FILE_NAME);
+        std::fs::write(
+            &schedules_path,
+            serde_json::json!([
+                {
+                    "id": "legacy-1",
+                    "name": "Boot Migrated Routine",
+                    "projectId": "",
+                    "prompt": "Check system status",
+                    "intervalMins": 60,
+                    "scheduleLabel": "每小时",
+                    "enabled": false
+                }
+            ])
+            .to_string(),
+        )
+        .expect("write legacy schedules.json");
+
+        let mut cfg = HostConfig::resolve(Some(dir.path())).expect("resolve HostConfig");
+        cfg.lan_port = None;
+        let mut opts = HostStartOptions::new(cfg);
+        opts.lan_config_override = Some(None);
+
+        let mut runtime = HostRuntime::start_with_options(opts)
+            .await
+            .expect("start HostRuntime");
+
+        let bot_service = runtime.bot_service().expect("bot_service wired");
+        assert!(runtime.routine_scheduler().is_some());
+
+        // Legacy schedules.json should have been migrated automatically on startup.
+        let marker_path = dir
+            .path()
+            .join(crate::bots::routine_scheduler::LEGACY_SCHEDULES_MIGRATED_FILE_NAME);
+        assert!(marker_path.exists());
+        let bots = bot_service.list_bots(false).await.expect("list bots");
+        assert_eq!(bots.bots.len(), 1);
+        assert_eq!(bots.bots[0].slug, "scheduled-assistant");
+        let routines = bot_service
+            .list_routines(&bots.bots[0].id, 10)
+            .await
+            .expect("list routines");
+        assert_eq!(routines.routines.len(), 1);
+        assert_eq!(routines.routines[0].name, "Boot Migrated Routine");
+
+        // All 10 built-in Bot MCP tools must be registered on the shared McpBridge, while the
+        // unauthenticated BaseMcp endpoint rejects requests with HTTP 401.
+        let mcp_handle = runtime.mcp_bridge_handle().expect("mcp bridge handle");
+        let (_cancel_ctrl, cancel_sig) = crate::agents::adapter::CancelSignal::channel();
+        let lease = mcp_handle.issue_session_token(crate::agents::mcp_bridge::ToolCallContext {
+            host_id: runtime.host_id(),
+            thread_id: pigcode_protocol::ThreadId("th_runtime_check".to_owned()),
+            run_id: pigcode_protocol::RunId("run_runtime_check".to_owned()),
+            bot_id: Some(bots.bots[0].id.0.clone()),
+            initiator_kind: "person".to_owned(),
+            root_run_id: None,
+            handoff_depth: 0,
+            permission_mode: None,
+            plan_mode: false,
+            workspace_path: None,
+            cancel: cancel_sig,
+            activity_heartbeat: None,
+        });
+        let endpoint = lease.endpoint();
+        let url = url::Url::parse(&endpoint.url).expect("parse mcp url");
+        let host = url.host_str().expect("host");
+        let port = url.port().expect("port");
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            url.path(),
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect((host, port))
+            .await
+            .expect("connect mcp");
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes())
+            .await
+            .expect("write tools/list");
+        let mut resp = Vec::new();
+        let _n = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp)
+            .await
+            .expect("read tools/list");
+        let text = String::from_utf8_lossy(&resp);
+        let (_, json_part) = text.split_once("\r\n\r\n").expect("split http");
+        let parsed: serde_json::Value = serde_json::from_str(json_part).expect("parse tools/list");
+        let tool_names: Vec<&str> = parsed["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for expected in crate::bots::BUILTIN_BOT_TOOL_NAMES {
+            assert!(
+                tool_names.contains(expected),
+                "missing built-in bot MCP tool `{expected}` in {tool_names:?}"
+            );
+        }
+
+        runtime.shutdown().await;
+        assert!(!runtime.is_running());
     }
 }

@@ -169,6 +169,32 @@ pub fn configure_isolated_command(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// Immediately sends `SIGKILL` to an isolated Unix process group (`pgid`), refusing to signal
+/// PID/PGID `<= 1`, the current host process, or the host's own process group. No-op on non-Unix.
+pub fn kill_process_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 || pgid == std::process::id() {
+            return;
+        }
+        let Ok(raw) = i32::try_from(pgid) else {
+            return;
+        };
+        let Some(rustix_pgid) = rustix::process::Pid::from_raw(raw) else {
+            return;
+        };
+        if rustix_pgid.is_init() || current_host_pgid() == Some(rustix_pgid) {
+            return;
+        }
+        let _signaled =
+            rustix::process::kill_process_group(rustix_pgid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
 /// Configures a `std::process::Command` so the spawned child runs in its own isolated
 /// POSIX process group (`CommandExt::process_group(0)` — 100% safe, zero `unsafe`).
 pub fn configure_isolated_std_command(cmd: &mut std::process::Command) {

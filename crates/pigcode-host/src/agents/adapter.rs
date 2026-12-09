@@ -99,6 +99,14 @@ pub struct ExecutionPolicySnapshot {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// When `true` (used by Bot runs with a Host [`crate::agents::approval::RunApprovalPolicy`]),
+    /// adapters MUST NOT engage blind CLI/ACP bypass modes (`bypassPermissions`,
+    /// `--allow-dangerously-skip-permissions`, Codex `approvalPolicy = "never"`, or ACP
+    /// local `try_auto_approve_option`). Every tool call routes through Host `ApprovalBridge`
+    /// where `RunApprovalPolicy` enforces `excluded_folders` & external action gates and still
+    /// auto-allows policy-permitted operations seamlessly.
+    #[serde(default)]
+    pub enforce_host_approval_hooks: bool,
 }
 
 impl ExecutionPolicySnapshot {
@@ -110,6 +118,7 @@ impl ExecutionPolicySnapshot {
             plan_mode,
             model_id: None,
             effort: None,
+            enforce_host_approval_hooks: false,
         }
     }
 
@@ -325,6 +334,14 @@ impl CancelController {
     pub fn is_cancelled(&self) -> bool {
         *self.tx.borrow()
     }
+
+    /// Subscribes a new [`CancelSignal`] receiver linked to this controller.
+    #[must_use]
+    pub fn signal(&self) -> CancelSignal {
+        CancelSignal {
+            rx: self.tx.subscribe(),
+        }
+    }
 }
 
 /// Interactive tool approval request raised by an [`AgentAdapter`] mid-turn.
@@ -340,10 +357,15 @@ pub struct ApprovalRequest {
     /// (e.g. Claude `permission_suggestions` -> `updatedPermissions`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_suggestions: Option<Value>,
-    /// `true` for plan/permission mode transitions (e.g. `ExitPlanMode` / ACP `switch_mode`),
-    /// which MUST NEVER be auto-approved.
+    /// `true` for plan/permission mode transitions (e.g. `ExitPlanMode` / ACP `switch_mode` /
+    /// Codex `item/permissions/requestApproval`), which MUST NEVER be auto-approved and are denied
+    /// in unattended Bot runs.
     #[serde(default)]
     pub is_mode_switch: bool,
+    /// `true` when the active session forbids automatic approval of this tool call (e.g. ACP
+    /// `plan_mode` active) without implying the tool itself is a permission mode transition.
+    #[serde(default)]
+    pub forbid_auto_approve: bool,
 }
 
 /// Resolution returned to an [`AgentAdapter`] after an approval callback settles.

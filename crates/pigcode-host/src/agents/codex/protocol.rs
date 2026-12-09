@@ -230,6 +230,42 @@ pub const fn map_permission_policy(mode: PermissionMode) -> CodexPolicyMapping {
     }
 }
 
+/// Maps [`ExecutionPolicySnapshot`] onto `codex app-server` v2 fields, ensuring runs with
+/// `enforce_host_approval_hooks` (e.g. Bots) always invoke Host approval callbacks rather than
+/// auto-approving writes or commands inside the CLI process.
+#[must_use]
+pub const fn map_permission_policy_for_snapshot(
+    policy: &ExecutionPolicySnapshot,
+) -> CodexPolicyMapping {
+    if policy.enforce_host_approval_hooks {
+        let read_only =
+            policy.plan_mode || matches!(policy.permission_mode, PermissionMode::ApprovalRequired);
+        return CodexPolicyMapping {
+            approval_policy: "untrusted",
+            sandbox: if read_only {
+                "read-only"
+            } else {
+                "workspace-write"
+            },
+            approvals_reviewer: "user",
+            turn_sandbox_policy_type: if read_only {
+                "readOnly"
+            } else {
+                "workspaceWrite"
+            },
+        };
+    }
+    if policy.plan_mode {
+        return CodexPolicyMapping {
+            approval_policy: "untrusted",
+            sandbox: "read-only",
+            approvals_reviewer: "user",
+            turn_sandbox_policy_type: "readOnly",
+        };
+    }
+    map_permission_policy(policy.permission_mode)
+}
+
 /// Builds the `config` override object passed over stdio in `thread/start` and `thread/resume`
 /// so Pigcode's compiled MCP servers (including secret env/headers) never appear in OS argv.
 #[must_use]
@@ -319,7 +355,7 @@ pub fn build_thread_open_params(
     thread_id: Option<&str>,
     mcp_config: Option<Value>,
 ) -> Value {
-    let mapped = map_permission_policy(policy.permission_mode);
+    let mapped = map_permission_policy_for_snapshot(policy);
     let mut obj = Map::new();
     if let Some(tid) = thread_id {
         obj.insert("threadId".to_owned(), json!(tid));
@@ -407,7 +443,7 @@ pub fn build_turn_start_params(
 ) -> Value {
     let inputs = build_turn_input_items(prompt, attachments);
 
-    let mapped = map_permission_policy(policy.permission_mode);
+    let mapped = map_permission_policy_for_snapshot(policy);
     let mut obj = Map::new();
     obj.insert("threadId".to_owned(), json!(thread_id));
     obj.insert("input".to_owned(), Value::Array(inputs));
@@ -547,10 +583,47 @@ pub enum InboundCodexServerRequest {
     },
 }
 
+/// Strips ephemeral Codex JSON-RPC envelope/correlation fields (`turnId`, `itemId`, `callId`,
+/// `approvalId`, `threadId`, `conversationId`, `reason`) before storing `ApprovalPayload.input`
+/// so resumed one-time approval fingerprints match across retries while non-Codex tools keep
+/// functional `item_id`/`thread_id`/`conversation_id`/`reason` arguments intact.
+fn strip_codex_envelope_fields(params: &Value) -> Value {
+    let mut cloned = params.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        let keys_to_remove: Vec<String> = obj
+            .keys()
+            .filter(|k| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "turnid"
+                        | "turn_id"
+                        | "itemid"
+                        | "item_id"
+                        | "callid"
+                        | "call_id"
+                        | "approvalid"
+                        | "approval_id"
+                        | "threadid"
+                        | "thread_id"
+                        | "conversationid"
+                        | "conversation_id"
+                        | "reason"
+                )
+            })
+            .cloned()
+            .collect();
+        for key in keys_to_remove {
+            obj.remove(&key);
+        }
+    }
+    cloned
+}
+
 /// Parses a `codex app-server` server-initiated request into a Pigcode approval or question.
 #[must_use]
 pub fn parse_server_request(id: &Value, method: &str, params: &Value) -> InboundCodexServerRequest {
     let agent_request_id = Some(rpc_id_key(id));
+    let sanitized_input = || Some(strip_codex_envelope_fields(params));
     match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
             let legacy_v1 = method == "execCommandApproval";
@@ -582,12 +655,13 @@ pub fn parse_server_request(id: &Value, method: &str, params: &Value) -> Inbound
                         tool_name: "Bash".to_owned(),
                         summary,
                         command: cmd,
-                        input: Some(params.clone()),
+                        input: sanitized_input(),
                         risk_level: Some("medium".to_owned()),
                         allows_session_grant: true,
                     },
                     permission_suggestions: params.get("proposedExecpolicyAmendment").cloned(),
                     is_mode_switch: false,
+                    forbid_auto_approve: false,
                 },
             }
         }
@@ -615,12 +689,13 @@ pub fn parse_server_request(id: &Value, method: &str, params: &Value) -> Inbound
                         tool_name: "Edit".to_owned(),
                         summary,
                         command: None,
-                        input: Some(params.clone()),
+                        input: sanitized_input(),
                         risk_level: Some("medium".to_owned()),
                         allows_session_grant: true,
                     },
                     permission_suggestions: None,
                     is_mode_switch: false,
+                    forbid_auto_approve: false,
                 },
             }
         }
@@ -640,12 +715,13 @@ pub fn parse_server_request(id: &Value, method: &str, params: &Value) -> Inbound
                         tool_name: "Read".to_owned(),
                         summary,
                         command: None,
-                        input: Some(params.clone()),
+                        input: sanitized_input(),
                         risk_level: Some("low".to_owned()),
                         allows_session_grant: true,
                     },
                     permission_suggestions: None,
                     is_mode_switch: false,
+                    forbid_auto_approve: false,
                 },
             }
         }
@@ -669,12 +745,13 @@ pub fn parse_server_request(id: &Value, method: &str, params: &Value) -> Inbound
                         tool_name: "Permissions".to_owned(),
                         summary: Some(reason),
                         command: None,
-                        input: Some(params.clone()),
+                        input: sanitized_input(),
                         risk_level: Some("high".to_owned()),
                         allows_session_grant: true,
                     },
                     permission_suggestions: None,
-                    is_mode_switch: false,
+                    is_mode_switch: true,
+                    forbid_auto_approve: true,
                 },
             }
         }

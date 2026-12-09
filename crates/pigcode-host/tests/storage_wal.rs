@@ -98,7 +98,7 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         assert_eq!(mode, 0o600, "pigcode.db must have 0600 POSIX permissions");
     }
 
-    // Verify all 11 core tables and all expected indexes exist via read-only connection.
+    // Verify the v1 tables, additive Bot tables, and expected indexes via read-only connection.
     let ro = open_read_only(&db_path).expect("open read-only");
     let mut stmt = ro
         .prepare(
@@ -115,6 +115,26 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
     let expected_tables: BTreeSet<String> = [
         "agent_sessions",
         "attachments",
+        "bot_action_approvals",
+        "bot_audit_events",
+        "bot_channel_members",
+        "bot_channel_messages",
+        "bot_channels",
+        "bot_connector_events",
+        "bot_connector_pairing_failures",
+        "bot_connector_pairing_requests",
+        "bot_connector_pending_deliveries",
+        "bot_connectors",
+        "bot_forgotten_memory_hashes",
+        "bot_item_events",
+        "bot_items",
+        "bot_learning_cursors",
+        "bot_learning_proposals",
+        "bot_reminders",
+        "bot_routine_runs",
+        "bot_routines",
+        "bot_side_task_queue",
+        "bots",
         "checkpoints",
         "command_receipts",
         "external_usage_records",
@@ -163,6 +183,15 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "idx_checkpoints_thread_run",
         "idx_ext_usage_time",
         "idx_ext_usage_inst_time",
+        "idx_bot_action_approvals_subject",
+        "idx_bot_reminders_due",
+        "idx_bot_connectors_bot",
+        "idx_bot_connectors_route",
+        "idx_bot_connector_events_dedup",
+        "idx_bot_connector_events_inbound_run",
+        "idx_bot_connector_pending_deliveries_conn",
+        "idx_bot_channel_members_channel",
+        "idx_bot_channel_messages_channel_time",
     ] {
         assert!(
             indexes.contains(expected_idx),

@@ -362,6 +362,10 @@ impl McpManager {
             if redact_paths {
                 redact_transport_paths(&mut transport);
             }
+            let mut last_probe = cache.get(&stored.id).cloned();
+            if redact_paths {
+                redact_probe_paths(&mut last_probe);
+            }
             entries.push(McpServerEntry {
                 id: stored.id.clone(),
                 name: stored.name.clone(),
@@ -372,7 +376,7 @@ impl McpManager {
                 enabled: stored.enabled,
                 agent_allowlist: stored.agent_allowlist.clone(),
                 shadowed_by: None,
-                last_probe: cache.get(&stored.id).cloned(),
+                last_probe,
             });
         }
 
@@ -389,6 +393,10 @@ impl McpManager {
                 redact_transport_paths(&mut transport);
                 redact_source_paths(&mut source);
             }
+            let mut last_probe = cache.get(&rec.id).cloned();
+            if redact_paths {
+                redact_probe_paths(&mut last_probe);
+            }
             entries.push(McpServerEntry {
                 id: rec.id.clone(),
                 name: rec.name.clone(),
@@ -399,7 +407,7 @@ impl McpManager {
                 enabled,
                 agent_allowlist: Vec::new(),
                 shadowed_by: None,
-                last_probe: cache.get(&rec.id).cloned(),
+                last_probe,
             });
         }
 
@@ -408,6 +416,7 @@ impl McpManager {
         if redact_paths {
             for f in &mut discovered_files {
                 f.path = None;
+                f.diagnostic = f.diagnostic.as_deref().map(redact_mcp_prose_paths);
             }
         }
 
@@ -1573,9 +1582,530 @@ fn split_secrets_for_import(
     }
 }
 
+fn looks_like_valid_windows_unc_prefix(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    if len < 4 || bytes[0] != b'\\' || bytes[1] != b'\\' {
+        return false;
+    }
+    let (escaped_shell, host_start) = if len > 4 && bytes[2] == b'\\' && bytes[3] == b'\\' {
+        (true, 4)
+    } else {
+        (false, 2)
+    };
+    if host_start >= len || bytes[host_start] == b'\\' {
+        return false;
+    }
+    let rest = &bytes[host_start..];
+    let Some(sep_pos) = rest.iter().position(|&b| b == b'\\') else {
+        return false;
+    };
+    if sep_pos == 0 {
+        return false;
+    }
+    let host = &rest[..sep_pos];
+    let valid_host = host == b"?"
+        || host == b"."
+        || host
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid_host {
+        return false;
+    }
+    let after_sep = if escaped_shell {
+        if sep_pos + 2 >= rest.len() || rest[sep_pos + 1] != b'\\' {
+            return false;
+        }
+        sep_pos + 2
+    } else {
+        if sep_pos + 1 >= rest.len() || rest[sep_pos + 1] == b'\\' {
+            return false;
+        }
+        sep_pos + 1
+    };
+    let share_first = rest[after_sep];
+    share_first.is_ascii_alphanumeric() || matches!(share_first, b'.' | b'_' | b'-' | b'$')
+}
+
+fn starts_with_non_file_url_scheme(trimmed: &str) -> bool {
+    pigcode_protocol::domain::starts_with_non_file_url_scheme(trimmed, 0)
+}
+
+fn looks_like_host_path_prefix(raw: &str) -> bool {
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"')
+            && trimmed.ends_with('"')
+            && !trimmed[1..trimmed.len() - 1].contains('"'))
+            || (trimmed.starts_with('\'')
+                && trimmed.ends_with('\'')
+                && !trimmed[1..trimmed.len() - 1].contains('\'')))
+    {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if pigcode_protocol::domain::starts_with_local_fs_uri_scheme(trimmed, 0) {
+        return true;
+    }
+    if trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return true;
+    }
+    if looks_like_valid_windows_unc_prefix(trimmed) {
+        return true;
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    if trimmed.starts_with('/') {
+        let leading_slashes = trimmed.bytes().take_while(|&b| b == b'/').count();
+        let rest = &trimmed[leading_slashes..];
+        let Some(&next) = rest.as_bytes().first() else {
+            return false;
+        };
+        if !(next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'-')) {
+            return false;
+        }
+        let first_seg = rest.split('/').next().unwrap_or("");
+        let first_lower = first_seg.to_ascii_lowercase();
+        let has_nested_slash = rest.contains('/');
+        let known_root = matches!(
+            first_lower.as_str(),
+            "bin"
+                | "sbin"
+                | "usr"
+                | "opt"
+                | "var"
+                | "tmp"
+                | "etc"
+                | "home"
+                | "root"
+                | "users"
+                | "applications"
+                | "library"
+                | "system"
+                | "volumes"
+                | "private"
+                | "nix"
+                | "mnt"
+                | "srv"
+                | "media"
+                | "run"
+        );
+        let looks_protocol_relative_url =
+            leading_slashes == 2 && !first_seg.starts_with('.') && first_seg.contains('.');
+        return if leading_slashes == 1 {
+            has_nested_slash || known_root
+        } else {
+            known_root
+                || (leading_slashes >= 3 && has_nested_slash)
+                || (has_nested_slash && !looks_protocol_relative_url)
+        };
+    }
+    false
+}
+
+fn is_escaped_by_odd_backslashes(bytes: &[u8], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut k = idx;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    !backslashes.is_multiple_of(2)
+}
+
+fn starts_with_windows_path_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || s.starts_with("\\\\")
+}
+
+/// Finds the next unescaped occurrence of `quote` on the same line (stops at `\n`/`\r`), skipping
+/// word-internal contractions (`it's`, `don't`) when scanning for a closing single quote.
+/// When `allow_win_trailing_backslash` is true (a double-quoted span starting with a Windows path
+/// such as `"C:\Users\alice\My Docs\"`), a trailing `\"` followed by end-of-line, whitespace, or a
+/// closing delimiter is recognized as the closing quote rather than an escaped inner quote.
+fn find_unescaped_quote(s: &str, quote: u8, allow_win_trailing_backslash: bool) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\n' | b'\r') {
+            return None;
+        }
+        if bytes[i] == quote {
+            let escaped = is_escaped_by_odd_backslashes(bytes, i);
+            let is_win_dir_close = escaped
+                && allow_win_trailing_backslash
+                && quote == b'"'
+                && i > 0
+                && s[i + 1..].chars().next().is_none_or(|ch| {
+                    ch.is_whitespace()
+                        || !ch.is_ascii()
+                        || matches!(
+                            ch,
+                            ',' | ';'
+                                | '.'
+                                | ':'
+                                | '!'
+                                | '?'
+                                | ')'
+                                | ']'
+                                | '}'
+                                | '>'
+                                | '|'
+                                | '&'
+                                | '*'
+                                | '_'
+                                | '~'
+                                | '\''
+                                | '`'
+                        )
+                });
+            if !escaped || is_win_dir_close {
+                if quote == b'\'' {
+                    let prev_is_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                    let next_is_alpha = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic();
+                    if prev_is_alnum && next_is_alpha {
+                        i += 1;
+                        continue;
+                    }
+                }
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn looks_like_single_quote_apostrophe(bytes: &[u8], quote_idx: usize, prev_idx: usize) -> bool {
+    if bytes.get(quote_idx) != Some(&b'\'') || !bytes[prev_idx].is_ascii_alphanumeric() {
+        return false;
+    }
+    let after = std::str::from_utf8(&bytes[quote_idx + 1..]).unwrap_or("");
+    let starts_win_drive = after.len() >= 3
+        && after.as_bytes()[0].is_ascii_alphabetic()
+        && after.as_bytes()[1] == b':'
+        && matches!(after.as_bytes()[2], b'\\' | b'/');
+    match bytes.get(quote_idx + 1).copied() {
+        None => true,
+        Some(b) if b.is_ascii_alphabetic() => {
+            !starts_win_drive
+                && !pigcode_protocol::domain::starts_with_local_fs_uri_scheme(after, 0)
+        }
+        Some(b) => {
+            b.is_ascii_whitespace()
+                || matches!(b, b',' | b'.' | b';' | b':' | b'!' | b'?' | b')' | b']')
+        }
+    }
+}
+
+/// Finds the next escaped quote (`\"` or `\'`, where the quote is preceded by an ODD number of
+/// backslashes) on the same line, returning the byte index of the backslash immediately before the
+/// quote. Skips word-internal escaped contractions (`user\'s`, `it\'s`).
+fn find_escaped_quote_same_line(s: &str, quote: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\n' | b'\r') {
+            return None;
+        }
+        if bytes[i] == quote && i > 0 && is_escaped_by_odd_backslashes(bytes, i) {
+            if quote == b'\''
+                && i >= 2
+                && bytes[i - 2].is_ascii_alphanumeric()
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+            {
+                i += 1;
+                continue;
+            }
+            return Some(i - 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Redacts single-line escaped-quote host path spans such as `\"/Users/alice/My Docs/secret.txt\"`
+/// both at top level (e.g. stderr/Debug logs) and inside outer quoted command strings
+/// (`sh -c "cat \"/Users/alice/My Docs/secret.txt\""`), respecting backslash parity so `\\"` is
+/// never mistaken for an escaped quote opener and skipping escaped apostrophes (`user\'s`).
+fn redact_escaped_quoted_host_path_spans(input: &str) -> String {
+    redact_escaped_quoted_host_path_spans_depth(input, 0)
+}
+
+fn redact_escaped_quoted_host_path_spans_depth(input: &str, depth: u8) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'"' | b'\'')
+            && is_escaped_by_odd_backslashes(bytes, i + 1)
+        {
+            let quote = bytes[i + 1];
+            let needle = if quote == b'"' { "\\\"" } else { "\\'" };
+            if quote == b'\'' && i > 0 && looks_like_single_quote_apostrophe(bytes, i + 1, i - 1) {
+                out.push_str(needle);
+                i += 2;
+                continue;
+            }
+            let after_open = &input[i + 2..];
+            if let Some(close) = find_escaped_quote_same_line(after_open, quote) {
+                let inner = &after_open[..close];
+                out.push_str(needle);
+                if looks_like_host_path_prefix(inner) {
+                    out.push_str("[host path]");
+                } else if depth < 2 && (inner.contains("\\\"") || inner.contains("\\'")) {
+                    out.push_str(&redact_escaped_quoted_host_path_spans_depth(
+                        inner,
+                        depth + 1,
+                    ));
+                } else {
+                    out.push_str(inner);
+                }
+                out.push_str(needle);
+                i += 2 + close + 2;
+                continue;
+            }
+            out.push_str(needle);
+            i += 2;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Redacts single-line `"..."` / `'...'` quoted spans whose entire inner string is a host path
+/// (including space-containing paths like `--dir="/Users/alice/My Docs" --flag`, Windows trailing
+/// backslash directories like `"C:\Users\alice\My Docs\"`, Node/Python probe errors
+/// `open '/Users/alice/Application Support/cfg.json'`, apostrophe/possessive prose like
+/// `users' config at '/Users/alice/My Docs'`, and top-level or nested escaped quotes like
+/// `sh -c "cat \"/Users/alice/My Docs/secret.txt\""`) while leaving surrounding flags and prose
+/// intact.
+fn redact_quoted_host_path_spans(input: &str) -> String {
+    // R9-P1-11: Run unescaped quoted spans first so Windows trailing `\"` closers (like
+    // `"C:\Users\alice\My Docs\"`) are normalized to `"[host path]"` before top-level escaped
+    // quote scanning runs (preventing `\"` closer desynchronization).
+    let unescaped_first = redact_quoted_host_path_spans_depth(input, 0);
+    redact_escaped_quoted_host_path_spans(&unescaped_first)
+}
+
+fn redact_quoted_host_path_spans_depth(input: &str, depth: u8) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    let bytes = input.as_bytes();
+    while pos < bytes.len() {
+        let Some(rel_open) = input[pos..].find(['"', '\'']) else {
+            out.push_str(&input[pos..]);
+            break;
+        };
+        let open = pos + rel_open;
+        out.push_str(&input[pos..open]);
+        let quote_byte = bytes[open];
+        let quote = quote_byte as char;
+
+        if is_escaped_by_odd_backslashes(bytes, open) {
+            out.push(quote);
+            pos = open + 1;
+            continue;
+        }
+
+        // Skip English contractions (`User's`, `don't`, `it's`) and plural possessives
+        // (`users' config`) so apostrophes never swallow or desync subsequent quoted host paths,
+        // while still honoring shell-attached single-quoted paths like `-f'/Users/...'` or
+        // `-f'C:\Users\...'`.
+        if quote_byte == b'\'' && open > 0 && bytes[open - 1].is_ascii_alphanumeric() {
+            let after = &input[open + 1..];
+            let starts_win_drive = after.len() >= 3
+                && after.as_bytes()[0].is_ascii_alphabetic()
+                && after.as_bytes()[1] == b':'
+                && matches!(after.as_bytes()[2], b'\\' | b'/');
+            let next_byte = bytes.get(open + 1).copied();
+            let looks_apostrophe = match next_byte {
+                None => true,
+                Some(b) if b.is_ascii_alphabetic() => {
+                    !starts_win_drive
+                        && !pigcode_protocol::domain::starts_with_local_fs_uri_scheme(after, 0)
+                }
+                Some(b) => {
+                    b.is_ascii_whitespace()
+                        || matches!(b, b',' | b'.' | b';' | b':' | b'!' | b'?' | b')' | b']')
+                }
+            };
+            if looks_apostrophe {
+                out.push('\'');
+                pos = open + 1;
+                continue;
+            }
+        }
+
+        let after_open = &input[open + 1..];
+        let allow_win_trailing_backslash =
+            quote_byte == b'"' && starts_with_windows_path_prefix(after_open);
+        if let Some(close) =
+            find_unescaped_quote(after_open, quote_byte, allow_win_trailing_backslash)
+        {
+            let inner = &after_open[..close];
+            if looks_like_host_path_prefix(inner) {
+                out.push(quote);
+                out.push_str("[host path]");
+                out.push(quote);
+            } else if depth < 2 && (inner.contains('"') || inner.contains('\'')) {
+                // R10-P1-7: Mirror top-level pass order (`redact_quoted_host_path_spans`) — run
+                // unescaped nested spans BEFORE escaped-quote spans so Windows trailing `\"`
+                // closers inside outer single quotes cannot pair with a later `\"` opener.
+                let inner_nested = redact_quoted_host_path_spans_depth(inner, depth + 1);
+                let inner_escaped = redact_escaped_quoted_host_path_spans(&inner_nested);
+                out.push(quote);
+                out.push_str(&inner_escaped);
+                out.push(quote);
+            } else {
+                out.push(quote);
+                out.push_str(inner);
+                out.push(quote);
+            }
+            pos = open + 1 + close + 1;
+        } else {
+            // Unmatched quote: emit literally and continue scanning subsequent quoted spans.
+            out.push(quote);
+            pos = open + 1;
+        }
+    }
+    out
+}
+
+/// Redacts a single MCP transport value (`command`, `arg`, `env` value, or header value) so
+/// paths containing spaces (e.g. `/Users/alice/Library/Application Support/plugin/bin`,
+/// `--config="/Users/alice/My Docs/cfg.json"`, `--dir="/Users/alice/My Docs" --flag`, or
+/// `--env=PATH=/Users/alice/My Tools/bin`) are redacted completely instead of stopping at the
+/// first whitespace.
+fn redact_mcp_path_value(val: &str) -> String {
+    if looks_like_host_path_prefix(val) {
+        return "[host path]".to_owned();
+    }
+    let trimmed = val.trim();
+    if !starts_with_non_file_url_scheme(trimmed) {
+        // Scan every `=` boundary (left-to-right) so both `--config=/Users/alice/My Docs` and
+        // nested `--env=PATH=/Users/alice/My Tools/bin` redact their full space-containing path
+        // value, while quoted multi-flag values (`--dir="/Users/alice/My Docs" --flag`) fall
+        // through to `redact_quoted_host_path_spans` so `--flag` is preserved.
+        for (eq_idx, _) in val.match_indices('=') {
+            let rhs = &val[eq_idx + 1..];
+            if looks_like_host_path_prefix(rhs) {
+                return format!("{}=[host path]", &val[..eq_idx]);
+            }
+        }
+    }
+    let quoted_sanitized = redact_quoted_host_path_spans(val);
+    pigcode_protocol::domain::sanitize_host_paths_for_mobile(&quoted_sanitized)
+}
+
+/// Finds the byte offset of the first backtick run in `haystack` whose exact length equals
+/// `exact_count` (neither preceded nor followed by another `` ` ``).
+fn find_exact_backtick_run(haystack: &str, exact_count: usize) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == exact_count {
+                return Some(start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Redacts inline code spans (`` `...` `` and ```` ``...`` ````) and quoted host-path spans
+/// (`'...'` / `"..."`) in prose/diagnostics while preserving fenced code blocks (```` ```...``` ````)
+/// with exact backtick-run parity before running token-level path sanitization.
+fn redact_mcp_prose_paths(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('`') {
+        out.push_str(&redact_quoted_host_path_spans(&rest[..open]));
+        let after_prefix = &rest[open..];
+        let tick_count = after_prefix.bytes().take_while(|&b| b == b'`').count();
+        let fence = &after_prefix[..tick_count];
+        let after_open = &after_prefix[tick_count..];
+        if let Some(close) = find_exact_backtick_run(after_open, tick_count) {
+            let inner = &after_open[..close];
+            if tick_count <= 2 && !inner.contains('\n') && looks_like_host_path_prefix(inner) {
+                out.push_str(fence);
+                out.push_str("[host path]");
+                out.push_str(fence);
+            } else {
+                out.push_str(fence);
+                out.push_str(&redact_quoted_host_path_spans(inner));
+                out.push_str(fence);
+            }
+            rest = &after_open[close + tick_count..];
+        } else {
+            // Unclosed backtick run: emit literally and continue scanning remaining text.
+            out.push_str(fence);
+            rest = after_open;
+        }
+    }
+    out.push_str(&redact_quoted_host_path_spans(rest));
+    pigcode_protocol::domain::sanitize_host_paths_for_mobile(&out)
+}
+
 fn redact_transport_paths(transport: &mut McpTransport) {
-    if let McpTransport::Stdio { cwd, .. } = transport {
-        *cwd = None;
+    match transport {
+        McpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+            ..
+        } => {
+            *command = redact_mcp_path_value(command);
+            for arg in args.iter_mut() {
+                *arg = redact_mcp_path_value(arg);
+            }
+            for val in env.values_mut() {
+                *val = redact_mcp_path_value(val);
+            }
+            *cwd = None;
+        }
+        McpTransport::Http { url, headers, .. } | McpTransport::Sse { url, headers, .. } => {
+            *url = redact_mcp_path_value(url);
+            for val in headers.values_mut() {
+                *val = redact_mcp_path_value(val);
+            }
+        }
+    }
+}
+
+fn redact_probe_paths(probe: &mut Option<McpProbeSummary>) {
+    if let Some(p) = probe.as_mut() {
+        p.error = p.error.as_deref().map(redact_mcp_prose_paths);
+        p.server_name = p.server_name.as_deref().map(redact_mcp_prose_paths);
+        p.server_version = p.server_version.as_deref().map(redact_mcp_prose_paths);
+        for tool in &mut p.tools {
+            tool.name = redact_mcp_prose_paths(&tool.name);
+            tool.description = tool.description.as_deref().map(redact_mcp_prose_paths);
+        }
     }
 }
 
@@ -3610,6 +4140,423 @@ args = ["--from-codex"]
             mgr.delete("external:claude-plugin:playwright-claude-plugins-official:playwright")
                 .is_err()
         );
+
+        // Round 2 & 3: Mobile `list(..., redact_paths = true)` must sanitize Stdio command/args/env
+        // (including space-containing host paths), Http/Sse headers, `last_probe.{error, server_name,
+        // tools[].description}`, and `discovered_files[].diagnostic`.
+        let mut space_stdio = McpTransport::Stdio {
+            command: "/Users/alice/Library/Application Support/MyPlugin/bin/server".to_owned(),
+            args: vec![
+                "--config=/Users/alice/My Projects/secret.json".to_owned(),
+                "--cfg=\"/Users/alice/My Docs/cfg.json\"".to_owned(),
+                "C:\\Program Files\\Nodejs\\node.exe".to_owned(),
+                "https://mcp.example.com/sse?redirect=/oauth/cb&v=1".to_owned(),
+            ],
+            env: BTreeMap::from([(
+                "PLUGIN_ROOT".to_owned(),
+                "/Users/alice/My Plugins/dir".to_owned(),
+            )]),
+            secret_env_keys: Vec::new(),
+            cwd: Some("/Users/alice/workspace".to_owned()),
+        };
+        redact_transport_paths(&mut space_stdio);
+        match &space_stdio {
+            McpTransport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+                ..
+            } => {
+                assert_eq!(command, "[host path]");
+                assert_eq!(args[0], "--config=[host path]");
+                assert_eq!(args[1], "--cfg=[host path]");
+                assert_eq!(args[2], "[host path]");
+                assert_eq!(
+                    args[3], "https://mcp.example.com/sse?redirect=/oauth/cb&v=1",
+                    "HTTP/HTTPS URL query params with `=/...` must not be corrupted"
+                );
+                assert_eq!(
+                    env.get("PLUGIN_ROOT").map(String::as_str),
+                    Some("[host path]")
+                );
+                assert!(cwd.is_none());
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
+
+        let mut http_transport = McpTransport::Http {
+            url: "https://mcp.example.com/v1?redirect=/oauth/cb".to_owned(),
+            headers: BTreeMap::from([(
+                "X-Plugin-Root".to_owned(),
+                "/Users/alice/.claude/plugins/my plugin".to_owned(),
+            )]),
+            secret_header_keys: Vec::new(),
+        };
+        redact_transport_paths(&mut http_transport);
+        match &http_transport {
+            McpTransport::Http { url, headers, .. } => {
+                assert_eq!(url, "https://mcp.example.com/v1?redirect=/oauth/cb");
+                assert_eq!(
+                    headers.get("X-Plugin-Root").map(String::as_str),
+                    Some("[host path]")
+                );
+            }
+            other => panic!("expected http transport, got {other:?}"),
+        }
+
+        let mut probe = Some(McpProbeSummary {
+            ok: false,
+            protocol_version: None,
+            server_name: Some("fs:/Users/alice/workspace".to_owned()),
+            server_version: None,
+            tools: vec![pigcode_protocol::McpToolSummary {
+                name: "read_file".to_owned(),
+                description: Some("Reads files inside /Users/alice/private/repo".to_owned()),
+            }],
+            latency_ms: 12,
+            error: Some("spawn failed at `/Users/alice/My Tools/mcp server` (ENOENT)".to_owned()),
+            probed_at_ms: 1_765_100_000_000,
+        });
+        redact_probe_paths(&mut probe);
+        let probe = probe.expect("probe still present");
+        let probe_err = probe.error.as_deref().unwrap();
+        assert!(!probe_err.contains("/Users/alice"), "{probe_err}");
+        assert!(!probe_err.contains("My Tools"), "{probe_err}");
+        assert!(probe_err.contains("`[host path]`"), "{probe_err}");
+        assert!(
+            !probe
+                .server_name
+                .as_deref()
+                .unwrap()
+                .contains("/Users/alice")
+        );
+        assert!(
+            !probe.tools[0]
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("/Users/alice")
+        );
+
+        let mobile_list = mgr
+            .list(None, None, true)
+            .expect("mobile redacted mcp.list");
+        let mobile_ctx7 = mobile_list
+            .servers
+            .iter()
+            .find(|s| s.name == "ctx7")
+            .expect("ctx7 server present");
+        match &mobile_ctx7.transport {
+            McpTransport::Stdio {
+                command,
+                args,
+                cwd,
+                env,
+                ..
+            } => {
+                assert!(cwd.is_none(), "cwd must be stripped for Mobile");
+                assert!(
+                    !command.contains(&wrapped_root_str),
+                    "command must not leak host path: {command}"
+                );
+                assert!(
+                    args.iter().all(|a| !a.contains(&wrapped_root_str)),
+                    "args must not leak host path: {args:?}"
+                );
+                assert!(
+                    env.values().all(|v| !v.contains(&wrapped_root_str)),
+                    "env values must not leak host path: {env:?}"
+                );
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
+        assert!(
+            mobile_list.discovered_files.iter().all(|f| f
+                .diagnostic
+                .as_deref()
+                .is_none_or(|d| !d.contains(&wrapped_root_str))),
+            "discovered_files diagnostics must not leak host paths"
+        );
+    }
+
+    #[test]
+    fn round5_mcp_redaction_nested_equals_quotes_unc_and_fenced_blocks() {
+        // 1. Nested `=` and quoted paths followed by extra flags.
+        assert_eq!(
+            redact_mcp_path_value("--env=PATH=/Users/alice/My Tools/bin"),
+            "--env=PATH=[host path]"
+        );
+        assert_eq!(
+            redact_mcp_path_value("--dir=\"/Users/alice/My Docs\" --flag"),
+            "--dir=\"[host path]\" --flag"
+        );
+
+        // 2. Non-UNC backslash escapes (`\\r\\n`) and protocol-relative URLs (`//cdn.example.com`)
+        //    must NOT be treated as host paths, while real UNC paths ARE redacted.
+        assert!(!looks_like_host_path_prefix(r"\\r\\n"));
+        assert!(!looks_like_host_path_prefix("//cdn.example.com/lib.js"));
+        assert!(looks_like_host_path_prefix(
+            r"\\fileserver\My Share\cfg.json"
+        ));
+
+        // 3. Fenced code blocks in prose preserve JS comments (`// see https://...`) while still
+        //    redacting real host paths inside the block and backticked space-containing paths.
+        let prose = "Path `/Users/alice/My Tools/mcp` failed.\n```js\n// see https://example.com/a/b\nconst p = \"/Users/alice/.ssh/id_rsa\";\n```";
+        let redacted = redact_mcp_prose_paths(prose);
+        assert!(redacted.contains("`[host path]`"), "{redacted}");
+        assert!(
+            redacted.contains("// see https://example.com/a/b"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains("/Users/alice"), "{redacted}");
+
+        // 4. `redact_probe_paths` also redacts `server_version` and `tool.name`.
+        let mut probe = Some(McpProbeSummary {
+            ok: true,
+            protocol_version: Some("2024-11-05".into()),
+            server_name: Some("srv `/Users/alice/My Tools/bin`".into()),
+            server_version: Some("1.0 (`/Users/alice/My Tools/v1`)".into()),
+            tools: vec![McpToolSummary {
+                name: "run `/Users/alice/My Tools/tool`".into(),
+                description: Some("reads `/Users/alice/My Docs/a.txt`".into()),
+            }],
+            latency_ms: 12,
+            error: None,
+            probed_at_ms: 1,
+        });
+        redact_probe_paths(&mut probe);
+        let probe = probe.unwrap();
+        assert!(
+            !probe
+                .server_version
+                .as_deref()
+                .unwrap()
+                .contains("/Users/alice")
+        );
+        assert!(!probe.tools[0].name.contains("/Users/alice"));
+    }
+
+    #[test]
+    fn round6_mcp_redaction_local_uris_quoted_errors_apostrophes_escaped_quotes_and_backticks() {
+        // 1. P1-1: Local filesystem URIs (`sqlite:///`, `unix:///`, `vscode://file/`) must redact
+        //    completely including space-containing paths and `--flag=...` assignments.
+        assert_eq!(
+            redact_mcp_path_value("sqlite:///Users/alice/My Docs/prod.db"),
+            "[host path]"
+        );
+        assert_eq!(
+            redact_mcp_path_value("--db=sqlite:///Users/alice/My Docs/prod.db"),
+            "--db=[host path]"
+        );
+        assert_eq!(
+            redact_mcp_path_value("unix:///Users/alice/My Socket/host.sock"),
+            "[host path]"
+        );
+        assert_eq!(
+            redact_mcp_path_value("vscode://file/Users/alice/My Repo/main.rs"),
+            "[host path]"
+        );
+
+        // 2. P2-2: Multi-flag quoted values must preserve subsequent flags rather than collapsing
+        //    everything between the first and last quote.
+        assert_eq!(
+            redact_mcp_path_value("--dir=\"/Users/alice/My Docs\" --name=\"prod\""),
+            "--dir=\"[host path]\" --name=\"prod\""
+        );
+
+        // 3. P2-2: Apostrophes and nested escaped quotes must not desync quoted path redaction.
+        let apostrophe_1 = redact_mcp_path_value("User's dir=\"/Users/alice/My Docs\" --extra");
+        assert_eq!(apostrophe_1, "User's dir=\"[host path]\" --extra");
+        let apostrophe_1_direct =
+            redact_quoted_host_path_spans("User's dir=\"/Users/alice/My Docs\"");
+        assert_eq!(apostrophe_1_direct, "User's dir=\"[host path]\"");
+        let apostrophe_2 = redact_mcp_path_value("don't read '/Users/alice/My Docs/cfg.json'");
+        assert_eq!(apostrophe_2, "don't read '[host path]'");
+        let escaped_nested =
+            redact_mcp_path_value(r#"sh -c "cat \"/Users/alice/My Docs/secret.txt\"""#);
+        assert!(
+            !escaped_nested.contains("/Users/alice") && !escaped_nested.contains("My Docs"),
+            "{escaped_nested}"
+        );
+        assert!(escaped_nested.contains("[host path]"), "{escaped_nested}");
+
+        // 4. P1-3: Quoted space-containing paths in probe errors (`ENOENT: open '...'`),
+        //    double-backtick inline spans, and 4-backtick runs inside 3-backtick fences.
+        let enoent = redact_mcp_prose_paths(
+            "ENOENT: no such file or directory, open '/Users/alice/Library/Application Support/MyPlugin/cfg.json'",
+        );
+        assert_eq!(
+            enoent,
+            "ENOENT: no such file or directory, open '[host path]'"
+        );
+
+        let double_bt = redact_mcp_prose_paths("Check ``/Users/alice/My Tools/mcp`` now");
+        assert_eq!(double_bt, "Check ``[host path]`` now");
+
+        let nested_fence = "```\nconst s = \"````\";\n```\nError at `/Users/alice/My Tools/mcp`";
+        let nested_out = redact_mcp_prose_paths(nested_fence);
+        assert!(
+            !nested_out.contains("/Users/alice") && !nested_out.contains("My Tools"),
+            "{nested_out}"
+        );
+        assert!(nested_out.contains("`[host path]`"), "{nested_out}");
+    }
+
+    #[test]
+    fn round7_mcp_quote_redaction_cross_line_possessive_contraction_and_escaped_quotes() {
+        // 1. Unclosed quote on line 1 must NEVER desync line 2's quoted space-containing path.
+        let cross_line = redact_mcp_prose_paths(
+            "Warning: unclosed \"note\nENOENT: open \"/Users/alice/Application Support/MyPlugin/cfg.json\"",
+        );
+        assert!(
+            !cross_line.contains("Application Support") && !cross_line.contains("MyPlugin"),
+            "{cross_line}"
+        );
+        assert!(cross_line.contains("\"[host path]\""), "{cross_line}");
+
+        // 2. Plural possessive (`users' config`) and contraction inside single quotes (`'it's missing'`)
+        //    must NEVER desync subsequent quoted paths.
+        let plural = redact_mcp_prose_paths(
+            "Failed loading users' config at '/Users/alice/Application Support/MyPlugin/cfg.json'",
+        );
+        assert!(
+            !plural.contains("Application Support") && !plural.contains("MyPlugin"),
+            "{plural}"
+        );
+        assert!(plural.contains("'[host path]'"), "{plural}");
+
+        let contraction = redact_mcp_prose_paths(
+            "Error 'it's missing' at '/Users/alice/Application Support/MyPlugin/cfg.json'",
+        );
+        assert!(
+            !contraction.contains("Application Support") && !contraction.contains("MyPlugin"),
+            "{contraction}"
+        );
+        assert!(contraction.contains("'[host path]'"), "{contraction}");
+
+        // 3. Top-level escaped quotes (`\"...\"`) and even-backslash `\\"` before escaped path.
+        let top_escaped =
+            redact_mcp_prose_paths(r#"spawn failed: \"/Users/alice/My Docs/mcp server\""#);
+        assert!(
+            !top_escaped.contains("My Docs") && !top_escaped.contains("mcp server"),
+            "{top_escaped}"
+        );
+        assert!(top_escaped.contains("[host path]"), "{top_escaped}");
+
+        let even_backslash = redact_mcp_path_value(
+            r#"sh -c 'echo "\\" && cat \"/Users/alice/My Docs/secret.txt\"'"#,
+        );
+        assert!(
+            !even_backslash.contains("My Docs") && !even_backslash.contains("secret.txt"),
+            "{even_backslash}"
+        );
+        assert!(even_backslash.contains("[host path]"), "{even_backslash}");
+    }
+
+    #[test]
+    fn round8_mcp_windows_trailing_backslash_and_escaped_contraction() {
+        // R8-P2-5 (1): Windows quoted directory paths ending with trailing `\` must redact fully.
+        let win_single = redact_mcp_prose_paths(r#"Failed to open "C:\Users\alice\My Docs\""#);
+        assert!(
+            !win_single.contains("My Docs") && !win_single.contains("alice"),
+            "{win_single}"
+        );
+        assert_eq!(win_single, r#"Failed to open "[host path]""#);
+
+        let win_two = redact_mcp_prose_paths(
+            r#"copy "C:\Users\alice\My Docs\" "C:\Users\bob\Secret Folder\key.pem""#,
+        );
+        assert!(
+            !win_two.contains("My Docs")
+                && !win_two.contains("Secret Folder")
+                && !win_two.contains("key.pem"),
+            "{win_two}"
+        );
+        assert_eq!(win_two, r#"copy "[host path]" "[host path]""#);
+
+        // R8-P2-5 (2): Escaped contraction `user\'s` must not desync subsequent escaped quoted path.
+        let escaped_contraction = redact_mcp_prose_paths(
+            r#"spawn: "failed on user\'s config at \'/Users/alice/Application Support/cfg.json\'""#,
+        );
+        assert!(
+            !escaped_contraction.contains("Application Support")
+                && !escaped_contraction.contains("cfg.json"),
+            "{escaped_contraction}"
+        );
+        assert!(
+            escaped_contraction.contains(r"\'[host path]\'"),
+            "{escaped_contraction}"
+        );
+    }
+
+    #[test]
+    fn round9_mcp_win_trailing_punct_desync_and_nested_escaped_quotes() {
+        // R9-P1-11 (1): Windows trailing backslash before `.`, `:`, and CJK punctuation.
+        for sample in [
+            r#"Failed to open "C:\Users\alice\My Docs\"."#,
+            r#"Error in "C:\Users\alice\My Docs\": permission denied"#,
+            r#"无法打开 "C:\Users\alice\My Docs\"，请检查权限"#,
+        ] {
+            let scrubbed = redact_mcp_prose_paths(sample);
+            assert!(
+                !scrubbed.contains("My Docs") && !scrubbed.contains("alice"),
+                "R9-P1-11(1): `{sample}` leaked -> `{scrubbed}`"
+            );
+            assert!(scrubbed.contains(r#""[host path]""#), "{scrubbed}");
+        }
+
+        // R9-P1-11 (2): Windows trailing `\"` must not desync subsequent escaped-quote path.
+        let win_then_escaped = redact_mcp_prose_paths(
+            r#"failed "C:\Users\alice\My Docs\" while reading \"/Users/bob/Secret Folder/key.pem\""#,
+        );
+        assert!(
+            !win_then_escaped.contains("My Docs")
+                && !win_then_escaped.contains("Secret Folder")
+                && !win_then_escaped.contains("key.pem"),
+            "R9-P1-11(2): `{win_then_escaped}`"
+        );
+
+        // R9-P1-11 (3): Nested opposite-kind escaped quotes inside non-path outer escaped quotes.
+        let nested_escaped = redact_mcp_prose_paths(
+            r#"msg: \"failed to open \'/Users/alice/Application Support/cfg.json\'\" done"#,
+        );
+        assert!(
+            !nested_escaped.contains("Application Support") && !nested_escaped.contains("cfg.json"),
+            "R9-P1-11(3): `{nested_escaped}`"
+        );
+        assert!(
+            nested_escaped.contains(r"\'[host path]\'"),
+            "{nested_escaped}"
+        );
+    }
+
+    #[test]
+    fn round10_mcp_nested_unescaped_before_escaped_and_markdown_win_dir_close() {
+        // R10-P1-7 (1): Inside outer `'...'`, Windows trailing `\"` MUST be normalized before
+        // escaped-quote scanning so it cannot pair with a subsequent `\"` path opener.
+        let nested = redact_mcp_prose_paths(
+            r#"sh -c 'err "C:\Users\alice\My Docs\" /tmp/x \"/Users/bob/Secret Folder/key.pem\"/extra'"#,
+        );
+        assert!(
+            !nested.contains("My Docs")
+                && !nested.contains("Docs")
+                && !nested.contains("Secret Folder")
+                && !nested.contains("key.pem"),
+            "R10-P1-7(1): nested Windows trailing backslash leaked -> `{nested}`"
+        );
+
+        // R10-P1-7 (2): Markdown-wrapped Windows trailing-backslash paths close cleanly.
+        for sample in [
+            r#"Error: **"C:\Users\alice\My Docs\"**"#,
+            r#"See `"C:\Users\alice\My Docs\"` and _"C:\Users\alice\My Docs\"_"#,
+        ] {
+            let scrubbed = redact_mcp_prose_paths(sample);
+            assert!(
+                !scrubbed.contains("My Docs") && !scrubbed.contains("Docs"),
+                "R10-P1-7(2): `{sample}` leaked -> `{scrubbed}`"
+            );
+        }
     }
 
     #[test]

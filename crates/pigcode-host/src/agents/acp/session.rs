@@ -4,7 +4,7 @@
 //! `session/prompt`, `session/cancel` (5s fallback process-tree kill), and `session/close` (3s
 //! timeout) (RFC 02 §5.3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,8 +32,8 @@ use crate::agents::acp::extensions::{
     AcpExtensionRequestOutcome, AcpExtensionSessionMeta,
 };
 use crate::agents::acp::permissions::{
-    AcpSessionGrants, build_acp_mcp_servers_with_diagnostics, cancelled_outcome,
-    handle_permission_request,
+    AcpSessionGrants, ApprovedModeSwitchPermit, build_acp_mcp_servers_with_diagnostics,
+    cancelled_outcome, handle_permission_request_with_meta,
 };
 use crate::agents::acp::turn::{
     AcpAvailableModel, AcpCompactionOutcome, AcpConfigOption, AcpModeDescriptor, TurnNormalizer,
@@ -1099,6 +1099,7 @@ impl AcpSession {
             plan_mode: policy.plan_mode,
             model_id: effective_model_id,
             effort: effective_effort,
+            enforce_host_approval_hooks: policy.enforce_host_approval_hooks,
         };
 
         let need_mode_update = match prev_policy.as_ref() {
@@ -1563,6 +1564,8 @@ impl AcpSession {
             .with_interactions(Arc::clone(&request.interactions));
 
         let mut normalizer = TurnNormalizer::new();
+        let mut active_policy = request.policy.clone();
+        let approved_mode_switches = Arc::new(Mutex::new(VecDeque::new()));
         let mut perm_tasks: Vec<JoinHandle<()>> = Vec::new();
         let mut cancel_started = false;
         let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -1582,6 +1585,8 @@ impl AcpSession {
                             dispatch_turn_notification(
                                 &notif,
                                 &mut normalizer,
+                                &mut active_policy,
+                                &approved_mode_switches,
                                 &sink,
                                 &self.router,
                                 &self.extension_registry,
@@ -1643,6 +1648,8 @@ impl AcpSession {
                                 dispatch_turn_notification(
                                     &notif,
                                     &mut normalizer,
+                                    &mut active_policy,
+                                    &approved_mode_switches,
                                     &sink,
                                     &self.router,
                                     &self.extension_registry,
@@ -1655,7 +1662,8 @@ impl AcpSession {
                                 let task = spawn_turn_request_task(
                                     self.connection.clone(),
                                     req,
-                                    request.policy.clone(),
+                                    active_policy.clone(),
+                                    Arc::clone(&approved_mode_switches),
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),
                                     Arc::clone(&self.extension_registry),
@@ -1756,6 +1764,8 @@ impl AcpSession {
             .with_interactions(Arc::clone(&request.interactions));
 
         let mut normalizer = TurnNormalizer::new_compact(self.compaction_usage_is_stale);
+        let mut active_policy = request.policy.clone();
+        let approved_mode_switches = Arc::new(Mutex::new(VecDeque::new()));
         let mut perm_tasks: Vec<JoinHandle<()>> = Vec::new();
         let mut cancel_started = false;
         let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -1778,6 +1788,8 @@ impl AcpSession {
                             dispatch_turn_notification(
                                 &notif,
                                 &mut normalizer,
+                                &mut active_policy,
+                                &approved_mode_switches,
                                 &sink,
                                 &self.router,
                                 &self.extension_registry,
@@ -1866,6 +1878,8 @@ impl AcpSession {
                                 dispatch_turn_notification(
                                     &notif,
                                     &mut normalizer,
+                                    &mut active_policy,
+                                    &approved_mode_switches,
                                     &sink,
                                     &self.router,
                                     &self.extension_registry,
@@ -1878,7 +1892,8 @@ impl AcpSession {
                                 let task = spawn_turn_request_task(
                                     self.connection.clone(),
                                     req,
-                                    request.policy.clone(),
+                                    active_policy.clone(),
+                                    Arc::clone(&approved_mode_switches),
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),
                                     Arc::clone(&self.extension_registry),
@@ -2180,9 +2195,30 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
+fn permission_mode_rank(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::ApprovalRequired => 0,
+        PermissionMode::AutoAcceptEdits => 1,
+        PermissionMode::Auto => 2,
+        PermissionMode::FullAccess => 3,
+    }
+}
+
+fn pop_approved_mode_switch(
+    permits: &Mutex<VecDeque<ApprovedModeSwitchPermit>>,
+) -> Option<ApprovedModeSwitchPermit> {
+    permits
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pop_front()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_turn_notification(
     notif: &InboundNotification,
     normalizer: &mut TurnNormalizer,
+    active_policy: &mut ExecutionPolicySnapshot,
+    approved_mode_switches: &Mutex<VecDeque<ApprovedModeSwitchPermit>>,
     sink: &Arc<dyn RunEventSink>,
     router: &Arc<SessionRouter>,
     extension_registry: &Arc<AcpExtensionRegistry>,
@@ -2228,7 +2264,64 @@ async fn dispatch_turn_notification(
         normalized.config_options,
         normalized.current_mode_id,
     );
-    for evt in normalized.events {
+    for mut evt in normalized.events {
+        if let AgentEvent::PolicyModeChanged {
+            permission_mode,
+            plan_mode,
+        } = &mut evt
+        {
+            // R8-P1-5: Never let an unsolicited ACP `current_mode_update` notification exit Plan
+            // Mode or escalate `permission_mode` without an explicitly user-approved `switch_mode`
+            // permission request during this turn. Tightening (entering Plan Mode or narrowing
+            // permissions) and no-op refreshes remain permitted.
+            let widens_permission = permission_mode.is_some_and(|pm| {
+                permission_mode_rank(pm) > permission_mode_rank(active_policy.permission_mode)
+            });
+            let exits_plan_mode = active_policy.plan_mode && *plan_mode == Some(false);
+            if widens_permission || exits_plan_mode {
+                let permit = pop_approved_mode_switch(approved_mode_switches);
+                let allows_widening = !widens_permission
+                    || permit.is_some_and(|p| {
+                        permission_mode.is_none_or(|pm| {
+                            p.max_permission_mode.is_none_or(|max| {
+                                permission_mode_rank(pm) <= permission_mode_rank(max)
+                            })
+                        })
+                    });
+                let allows_plan_exit =
+                    !exits_plan_mode || permit.is_some_and(|p| p.allow_exit_plan);
+                if !allows_widening || !allows_plan_exit {
+                    warn!(
+                        current_mode = ?active_policy.permission_mode,
+                        current_plan_mode = active_policy.plan_mode,
+                        requested_mode = ?permission_mode,
+                        requested_plan_mode = ?plan_mode,
+                        permit = ?permit,
+                        "ignoring unauthorized ACP current_mode_update privilege escalation without matching user-approved switch_mode"
+                    );
+                    if !allows_widening {
+                        *permission_mode = None;
+                    }
+                    if !allows_plan_exit {
+                        *plan_mode = None;
+                    }
+                    if permission_mode.is_none() && plan_mode.is_none() {
+                        continue;
+                    }
+                }
+            } else {
+                // R9-P1-6: Consume any pending mode-switch permit on tightening/same-level
+                // transitions too so an approved `switch_mode -> plan` cannot stay banked to
+                // authorize a later unsolicited exit to `FullAccess`.
+                let _ = pop_approved_mode_switch(approved_mode_switches);
+            }
+            if let Some(pm) = *permission_mode {
+                active_policy.permission_mode = pm;
+            }
+            if let Some(plan) = *plan_mode {
+                active_policy.plan_mode = plan;
+            }
+        }
         if let Err(err) = sink.emit(evt).await {
             debug!(error = %err, "ACP turn event sink returned error");
         }
@@ -2240,6 +2333,7 @@ fn spawn_turn_request_task(
     connection: AcpConnection,
     req: InboundRequest,
     policy: ExecutionPolicySnapshot,
+    approved_mode_switches: Arc<Mutex<VecDeque<ApprovedModeSwitchPermit>>>,
     grants: Arc<Mutex<AcpSessionGrants>>,
     interactions: Arc<dyn AgentInteractionHandler>,
     extension_registry: Arc<AcpExtensionRegistry>,
@@ -2313,10 +2407,10 @@ fn spawn_turn_request_task(
         }
 
         let agent_request_id = req.id.to_string();
-        let outcome = tokio::select! {
+        let (outcome, mode_switch_permit) = tokio::select! {
             biased;
-            () = wait_ext_cancel(&mut ext_cancel_rx) => cancelled_outcome(),
-            res = handle_permission_request(
+            () = wait_ext_cancel(&mut ext_cancel_rx) => (cancelled_outcome(), None),
+            res = handle_permission_request_with_meta(
                 agent_request_id,
                 &req.params,
                 &policy,
@@ -2324,6 +2418,12 @@ fn spawn_turn_request_task(
                 &interactions,
             ) => res,
         };
+        if let Some(permit) = mode_switch_permit {
+            approved_mode_switches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_back(permit);
+        }
 
         if let Err(err) = connection.respond_result(req.id, outcome).await {
             debug!(
@@ -2676,6 +2776,8 @@ fn resolve_target_mode_id(
 
     let preferred_candidates: &[&str] = if policy.plan_mode {
         &["plan", "architect", "plan_mode", "plan-mode"]
+    } else if policy.enforce_host_approval_hooks {
+        &["default", "manual", "ask", "code"]
     } else {
         match policy.permission_mode {
             PermissionMode::ApprovalRequired => &["default", "manual", "ask", "code"],
@@ -2718,6 +2820,8 @@ fn resolve_target_mode_id(
 
     let canonical = if policy.plan_mode {
         "plan"
+    } else if policy.enforce_host_approval_hooks {
+        "default"
     } else {
         match policy.permission_mode {
             PermissionMode::ApprovalRequired => "default",
@@ -2765,5 +2869,452 @@ mod initialize_capability_tests {
         }));
         assert!(!generic_omitted.capabilities.mcp_http);
         assert!(!generic_omitted.capabilities.mcp_sse);
+    }
+
+    #[tokio::test]
+    async fn round7_dispatch_turn_notification_updates_active_policy_on_policy_mode_changed() {
+        use super::{
+            AcpExtensionContext, AcpExtensionRegistry, AcpExtensionSessionMeta, AcpMetadataCache,
+            ExecutionPolicySnapshot, InboundNotification, SessionRouter, TurnNormalizer,
+            dispatch_turn_notification,
+        };
+        use crate::agents::{AgentError, AgentEvent, BoxFuture, RunEventSink};
+        use pigcode_protocol::PermissionMode;
+        use std::collections::VecDeque;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingSink(Mutex<Vec<AgentEvent>>);
+        impl RunEventSink for RecordingSink {
+            fn emit<'a>(&'a self, event: AgentEvent) -> BoxFuture<'a, Result<(), AgentError>> {
+                self.0.lock().unwrap().push(event);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let mut normalizer = TurnNormalizer::new();
+        let mut active_policy = ExecutionPolicySnapshot {
+            permission_mode: PermissionMode::ApprovalRequired,
+            plan_mode: false,
+            model_id: None,
+            effort: None,
+            enforce_host_approval_hooks: true,
+        };
+        let approved_switches = Mutex::new(VecDeque::new());
+        let rec_sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let sink: Arc<dyn RunEventSink> = rec_sink.clone();
+        let ext_reg = Arc::new(AcpExtensionRegistry::new());
+        let meta = AcpExtensionSessionMeta {
+            agent_id: "acp_r7".into(),
+            session_id: "sess_r7".into(),
+            native_session_id: "native_r7".into(),
+            continuation_key: "cont_r7".into(),
+            cwd: PathBuf::from("/tmp"),
+            thread_id: None,
+            run_id: None,
+            agent_name: None,
+            agent_version: None,
+        };
+        let router = Arc::new(SessionRouter::new(
+            "cont_r7".into(),
+            "fp_r7".into(),
+            AcpMetadataCache::default(),
+            Arc::clone(&ext_reg),
+            meta,
+        ));
+        let ext_ctx = AcpExtensionContext::new(router.snapshot_meta());
+
+        // 1. Tightening (entering Plan Mode) is allowed even without prior switch_mode approval.
+        dispatch_turn_notification(
+            &InboundNotification {
+                method: "session/update".into(),
+                params: json!({
+                    "sessionId": "native_r7",
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "plan"
+                    }
+                }),
+            },
+            &mut normalizer,
+            &mut active_policy,
+            &approved_switches,
+            &sink,
+            &router,
+            &ext_reg,
+            &ext_ctx,
+        )
+        .await;
+        assert!(
+            active_policy.plan_mode,
+            "ACP current_mode_update -> plan must enable active_policy.plan_mode mid-turn"
+        );
+        assert_eq!(
+            active_policy.permission_mode,
+            PermissionMode::ApprovalRequired
+        );
+
+        // 2. R8-P1-5: Unsolicited current_mode_update trying to exit Plan Mode & escalate to
+        //    bypassPermissions MUST be blocked when no switch_mode approval occurred!
+        let events_before = rec_sink.0.lock().unwrap().len();
+        dispatch_turn_notification(
+            &InboundNotification {
+                method: "session/update".into(),
+                params: json!({
+                    "sessionId": "native_r7",
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "bypassPermissions"
+                    }
+                }),
+            },
+            &mut normalizer,
+            &mut active_policy,
+            &approved_switches,
+            &sink,
+            &router,
+            &ext_reg,
+            &ext_ctx,
+        )
+        .await;
+        assert!(
+            active_policy.plan_mode,
+            "unsolicited current_mode_update must NOT exit active_policy.plan_mode"
+        );
+        assert_eq!(
+            active_policy.permission_mode,
+            PermissionMode::ApprovalRequired,
+            "unsolicited current_mode_update must NOT escalate permission_mode"
+        );
+        assert_eq!(
+            rec_sink.0.lock().unwrap().len(),
+            events_before,
+            "blocked unsolicited PolicyModeChanged escalation must NOT be emitted to sink"
+        );
+
+        // 3. Once user approves a `switch_mode` permission request, the transition succeeds.
+        approved_switches.lock().unwrap().push_back(
+            crate::agents::acp::permissions::ApprovedModeSwitchPermit {
+                max_permission_mode: Some(PermissionMode::FullAccess),
+                allow_exit_plan: true,
+            },
+        );
+        dispatch_turn_notification(
+            &InboundNotification {
+                method: "session/update".into(),
+                params: json!({
+                    "sessionId": "native_r7",
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "bypassPermissions"
+                    }
+                }),
+            },
+            &mut normalizer,
+            &mut active_policy,
+            &approved_switches,
+            &sink,
+            &router,
+            &ext_reg,
+            &ext_ctx,
+        )
+        .await;
+        assert!(
+            !active_policy.plan_mode,
+            "user-approved switch_mode -> bypassPermissions must disable active_policy.plan_mode"
+        );
+        assert_eq!(
+            active_policy.permission_mode,
+            PermissionMode::FullAccess,
+            "user-approved switch_mode -> bypassPermissions must update active_policy.permission_mode"
+        );
+        assert!(approved_switches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn round9_acp_tightening_switch_mode_does_not_bank_escalation_permit() {
+        use super::{
+            AcpExtensionContext, AcpExtensionRegistry, AcpExtensionSessionMeta, AcpMetadataCache,
+            ExecutionPolicySnapshot, InboundNotification, SessionRouter, TurnNormalizer,
+            dispatch_turn_notification,
+        };
+        use crate::agents::acp::permissions::{
+            AcpSessionGrants, ApprovedModeSwitchPermit, handle_permission_request_with_meta,
+        };
+        use crate::agents::adapter::{
+            AgentError, AgentEvent, ApprovalRequest, ApprovalResolution, BoxFuture,
+            QuestionRequest, QuestionResolution, RunEventSink,
+        };
+        use pigcode_protocol::{ApprovalDecision, PermissionMode};
+        use std::collections::VecDeque;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        struct AllowOnceInteractions;
+        impl crate::agents::adapter::AgentInteractionHandler for AllowOnceInteractions {
+            fn request_approval<'a>(
+                &'a self,
+                _request: ApprovalRequest,
+            ) -> BoxFuture<'a, Result<ApprovalResolution, AgentError>> {
+                Box::pin(async {
+                    Ok(ApprovalResolution {
+                        decision: ApprovalDecision::AllowOnce,
+                        reason: None,
+                        updated_permissions: None,
+                        updated_input: None,
+                        auto_approved: false,
+                    })
+                })
+            }
+
+            fn request_question<'a>(
+                &'a self,
+                _request: QuestionRequest,
+            ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>> {
+                Box::pin(async { Ok(QuestionResolution::cancelled("unused")) })
+            }
+        }
+
+        let grants = Arc::new(Mutex::new(AcpSessionGrants::default()));
+        let interactions: Arc<dyn crate::agents::adapter::AgentInteractionHandler> =
+            Arc::new(AllowOnceInteractions);
+        let policy_before = ExecutionPolicySnapshot {
+            permission_mode: PermissionMode::ApprovalRequired,
+            plan_mode: false,
+            model_id: None,
+            effort: None,
+            enforce_host_approval_hooks: true,
+        };
+
+        // 1. Approving `switch_mode` targeting `plan` (tightening) must NOT mint an escalation permit.
+        let (_resp_plan, permit_plan) = handle_permission_request_with_meta(
+            "req_r9_plan".into(),
+            &json!({
+                "toolCall": {
+                    "kind": "switch_mode",
+                    "title": "Switch to plan mode",
+                    "rawInput": { "mode": "plan" }
+                },
+                "options": [
+                    { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" }
+                ]
+            }),
+            &policy_before,
+            &grants,
+            &interactions,
+        )
+        .await;
+        assert!(
+            permit_plan.is_none(),
+            "R9-P1-6: tightening switch_mode -> plan must NOT mint widening/exit permit"
+        );
+
+        // 1b. R10-P2-2: Approving `switch_mode` when no `allow_once` option exists returns
+        //     `cancelled_outcome()` and MUST NOT mint a permit!
+        let (resp_cancelled, permit_cancelled) = handle_permission_request_with_meta(
+            "req_r10_no_allow_once".into(),
+            &json!({
+                "toolCall": {
+                    "kind": "switch_mode",
+                    "title": "Switch to bypassPermissions",
+                    "rawInput": { "mode": "bypassPermissions" }
+                },
+                "options": [
+                    { "optionId": "allow_always", "kind": "allow_always", "name": "Always allow" }
+                ]
+            }),
+            &policy_before,
+            &grants,
+            &interactions,
+        )
+        .await;
+        assert_eq!(
+            resp_cancelled
+                .pointer("/outcome/outcome")
+                .and_then(|v| v.as_str()),
+            Some("cancelled")
+        );
+        assert!(
+            permit_cancelled.is_none(),
+            "R10-P2-2: cancelled_outcome() must NOT mint a mode-switch permit"
+        );
+
+        // 1c. R10-P2-2: `mode: "exit_plan_mode"` MUST NOT be misclassified as tightening-only.
+        let mut plan_policy = policy_before.clone();
+        plan_policy.plan_mode = true;
+        let (_resp_exit_plan, permit_exit_plan) = handle_permission_request_with_meta(
+            "req_r10_exit_plan".into(),
+            &json!({
+                "toolCall": {
+                    "kind": "switch_mode",
+                    "title": "Exit plan mode",
+                    "rawInput": { "mode": "exit_plan_mode" }
+                },
+                "options": [
+                    { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" }
+                ]
+            }),
+            &plan_policy,
+            &grants,
+            &interactions,
+        )
+        .await;
+        assert!(
+            permit_exit_plan.is_some_and(|p| p.allow_exit_plan),
+            "R10-P2-2: exit_plan_mode must mint a Plan-Mode exit permit"
+        );
+
+        // 1d. R10-P2-2: Approving `switch_mode` targeting `acceptEdits` caps permit at
+        //     `AutoAcceptEdits` and MUST NOT authorize jumping to `FullAccess` (`bypassPermissions`).
+        let (_resp_accept_edits, permit_accept_edits) = handle_permission_request_with_meta(
+            "req_r10_accept_edits".into(),
+            &json!({
+                "toolCall": {
+                    "kind": "switch_mode",
+                    "title": "Switch to acceptEdits",
+                    "rawInput": { "mode": "acceptEdits" }
+                },
+                "options": [
+                    { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" }
+                ]
+            }),
+            &policy_before,
+            &grants,
+            &interactions,
+        )
+        .await;
+        assert_eq!(
+            permit_accept_edits,
+            Some(ApprovedModeSwitchPermit {
+                max_permission_mode: Some(PermissionMode::AutoAcceptEdits),
+                allow_exit_plan: true,
+            })
+        );
+
+        // 2. Even if an opaque `switch_mode` without rawInput mode minted 1 permit, the tightening
+        //    `current_mode_update -> plan` MUST consume that permit immediately so a later
+        //    unsolicited `current_mode_update -> bypassPermissions` cannot spend it!
+        let approved_switches = Mutex::new(VecDeque::from([ApprovedModeSwitchPermit {
+            max_permission_mode: None,
+            allow_exit_plan: true,
+        }]));
+        let mut active_policy = policy_before;
+        let mut normalizer = TurnNormalizer::new();
+        struct NoopSink;
+        impl RunEventSink for NoopSink {
+            fn emit<'a>(&'a self, _event: AgentEvent) -> BoxFuture<'a, Result<(), AgentError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let sink: Arc<dyn RunEventSink> = Arc::new(NoopSink);
+        let ext_reg = Arc::new(AcpExtensionRegistry::new());
+        let meta = AcpExtensionSessionMeta {
+            agent_id: "acp_r9".into(),
+            session_id: "sess_r9".into(),
+            native_session_id: "native_r9".into(),
+            continuation_key: "cont_r9".into(),
+            cwd: PathBuf::from("/tmp"),
+            thread_id: None,
+            run_id: None,
+            agent_name: None,
+            agent_version: None,
+        };
+        let router = Arc::new(SessionRouter::new(
+            "cont_r9".into(),
+            "fp_r9".into(),
+            AcpMetadataCache::default(),
+            Arc::clone(&ext_reg),
+            meta,
+        ));
+        let ext_ctx = AcpExtensionContext::new(router.snapshot_meta());
+
+        // Enter plan mode -> consumes the banked permit!
+        dispatch_turn_notification(
+            &InboundNotification {
+                method: "session/update".into(),
+                params: json!({
+                    "sessionId": "native_r9",
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "plan"
+                    }
+                }),
+            },
+            &mut normalizer,
+            &mut active_policy,
+            &approved_switches,
+            &sink,
+            &router,
+            &ext_reg,
+            &ext_ctx,
+        )
+        .await;
+        assert!(active_policy.plan_mode);
+        assert!(
+            approved_switches.lock().unwrap().is_empty(),
+            "R9-P1-6: entering plan mode must consume any pending mode-switch permit"
+        );
+
+        // Subsequent unsolicited exit to `bypassPermissions` MUST be blocked!
+        dispatch_turn_notification(
+            &InboundNotification {
+                method: "session/update".into(),
+                params: json!({
+                    "sessionId": "native_r9",
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "bypassPermissions"
+                    }
+                }),
+            },
+            &mut normalizer,
+            &mut active_policy,
+            &approved_switches,
+            &sink,
+            &router,
+            &ext_reg,
+            &ext_ctx,
+        )
+        .await;
+        assert!(
+            active_policy.plan_mode,
+            "R9-P1-6: unsolicited exit from plan mode must remain blocked after tightening switch"
+        );
+        assert_eq!(
+            active_policy.permission_mode,
+            PermissionMode::ApprovalRequired
+        );
+
+        // R10-P2-2: Spending an `AutoAcceptEdits` permit on `bypassPermissions` MUST NOT escalate
+        // `permission_mode` to `FullAccess`!
+        approved_switches
+            .lock()
+            .unwrap()
+            .push_back(permit_accept_edits.unwrap());
+        dispatch_turn_notification(
+            &InboundNotification {
+                method: "session/update".into(),
+                params: json!({
+                    "sessionId": "native_r9",
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "bypassPermissions"
+                    }
+                }),
+            },
+            &mut normalizer,
+            &mut active_policy,
+            &approved_switches,
+            &sink,
+            &router,
+            &ext_reg,
+            &ext_ctx,
+        )
+        .await;
+        assert_eq!(
+            active_policy.permission_mode,
+            PermissionMode::ApprovalRequired,
+            "R10-P2-2: AutoAcceptEdits permit must NOT authorize escalating to FullAccess"
+        );
     }
 }

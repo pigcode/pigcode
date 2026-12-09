@@ -1,24 +1,28 @@
 //! Privacy-preserving offline APNs push dispatcher subscribing to Host events and forwarding
 //! `relay.push` requests exclusively for offline paired Mobile devices.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use pigcode_protocol::domain::{
-    HostEvent, PendingRequestKind, RequestId, ThreadEventPayload, ThreadId,
+    HostEvent, PendingRequestKind, RequestId, RunId, ThreadEventPayload, ThreadId,
 };
-use tokio::sync::{broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, broadcast, watch};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::storage::{PendingRequestStatus, StorageHandle};
+use crate::bots::routine_scheduler::is_no_update_assistant_text;
+use crate::storage::{PendingRequestStatus, StorageHandle, ThreadItemKind};
 use crate::transport::{
     ApnsPushEvent, ApnsPushNotification, ApnsPushRequest, ApnsPushTarget, StoredApnsRegistration,
     TransportService,
 };
+
+mod bot_reminders;
 
 /// Maximum Unicode scalar characters permitted in an APNs push title.
 pub const MAX_APNS_TITLE_CHARS: usize = 128;
@@ -34,15 +38,15 @@ pub const DEFAULT_DESKTOP_ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 /// Desktop was recently active (`30s`).
 pub const DEFAULT_APPROVAL_CASCADE_DELAY: Duration = Duration::from_secs(30);
 
-/// Maximum Unicode scalar characters kept from a thread title inside APNs push text.
-const MAX_APNS_THREAD_TITLE_CHARS: usize = 64;
-
-/// Lightweight lock-free tracker recording recent Desktop UI activity so offline Mobile APNs
-/// pushes are suppressed while the user is actively looking at Desktop (default 30s), while
-/// actionable approvals/questions cascade to Mobile if still unhandled after timeout.
+/// Lightweight per-source tracker recording recent Desktop UI activity so offline Mobile APNs
+/// pushes are suppressed while any Desktop client (local embedded or remote Desktop peer) is
+/// actively looking at the Host, while actionable approvals/questions cascade to Mobile if still
+/// unhandled after timeout.
 #[derive(Debug, Clone)]
 pub struct DesktopActivityTracker {
-    last_active_ms: Arc<AtomicI64>,
+    /// Per-source last active timestamp in UTC epoch milliseconds (`None` = local embedded
+    /// Desktop, `Some(connection_id)` = remote Desktop peer).
+    sources: Arc<StdMutex<HashMap<Option<Uuid>, i64>>>,
     active_window_ms: i64,
 }
 
@@ -64,27 +68,65 @@ impl DesktopActivityTracker {
     pub fn with_active_window(window: Duration) -> Self {
         let window_ms = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
         Self {
-            last_active_ms: Arc::new(AtomicI64::new(0)),
+            sources: Arc::new(StdMutex::new(HashMap::new())),
             active_window_ms: window_ms.max(0),
         }
     }
 
-    /// Records Desktop user/window activity at the current UTC timestamp.
+    /// Records local Desktop user/window activity at the current UTC timestamp.
     pub fn record_activity(&self) {
         self.record_activity_at_ms(Utc::now().timestamp_millis());
     }
 
-    /// Records Desktop activity at an explicit epoch-millisecond timestamp (useful in tests).
+    /// Records local Desktop activity at an explicit epoch-millisecond timestamp (useful in tests).
     pub fn record_activity_at_ms(&self, now_ms: i64) {
-        self.last_active_ms.store(now_ms.max(0), Ordering::Release);
+        self.record_source_activity_at_ms(None, now_ms);
     }
 
-    /// Clears recorded Desktop activity (e.g. when Desktop hides, locks, or disconnects).
+    /// Records Desktop activity for a specific source (`None` = local Desktop, `Some(conn_id)` =
+    /// remote Desktop peer) at `now_ms` UTC epoch milliseconds.
+    pub fn record_source_activity_at_ms(&self, source_id: Option<Uuid>, now_ms: i64) {
+        let mut guard = self
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now_ms <= 0 {
+            let _ = guard.remove(&source_id);
+        } else {
+            guard.insert(source_id, now_ms);
+        }
+    }
+
+    /// Clears recorded activity for the local Desktop source (`None`).
     pub fn clear_activity(&self) {
-        self.last_active_ms.store(0, Ordering::Release);
+        self.clear_source_activity(None);
     }
 
-    /// Returns `true` when Desktop reported activity within [`Self::active_window`].
+    /// Clears recorded activity for a specific Desktop source (`None` = local Desktop,
+    /// `Some(conn_id)` = remote Desktop peer) without disturbing other active Desktop clients.
+    pub fn clear_source_activity(&self, source_id: Option<Uuid>) {
+        let mut guard = self
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.remove(&source_id);
+    }
+
+    /// Returns the most recent activity timestamp (ms) across all tracked Desktop sources.
+    fn latest_active_ms(&self) -> i64 {
+        let guard = self
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .values()
+            .copied()
+            .filter(|&ts| ts > 0)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when any Desktop source reported activity within [`Self::active_window`].
     #[must_use]
     pub fn is_desktop_active(&self) -> bool {
         self.is_desktop_active_at_ms(Utc::now().timestamp_millis())
@@ -93,11 +135,31 @@ impl DesktopActivityTracker {
     /// Deterministic variant of [`Self::is_desktop_active`] evaluated at `now_ms`.
     #[must_use]
     pub fn is_desktop_active_at_ms(&self, now_ms: i64) -> bool {
-        let last = self.last_active_ms.load(Ordering::Acquire);
+        let last = self.latest_active_ms();
         if last <= 0 || self.active_window_ms <= 0 {
             return false;
         }
-        now_ms.saturating_sub(last) <= self.active_window_ms
+        let elapsed = now_ms.saturating_sub(last);
+        elapsed >= 0 && elapsed <= self.active_window_ms
+    }
+
+    /// Returns `true` when any Desktop source reported activity within an explicit `window`
+    /// duration (allowing per-Bot `notify_policy.desktop_suppress_secs` overrides).
+    #[must_use]
+    pub fn is_desktop_active_within(&self, window: Duration) -> bool {
+        self.is_desktop_active_within_at_ms(window, Utc::now().timestamp_millis())
+    }
+
+    /// Deterministic variant of [`Self::is_desktop_active_within`] evaluated at `now_ms`.
+    #[must_use]
+    pub fn is_desktop_active_within_at_ms(&self, window: Duration, now_ms: i64) -> bool {
+        let window_ms = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
+        let last = self.latest_active_ms();
+        if last <= 0 || window_ms <= 0 {
+            return false;
+        }
+        let elapsed = now_ms.saturating_sub(last);
+        elapsed >= 0 && elapsed <= window_ms
     }
 
     /// Returns the remaining suppression duration if Desktop is currently considered active.
@@ -109,7 +171,7 @@ impl DesktopActivityTracker {
     /// Deterministic variant of [`Self::remaining_suppression`] evaluated at `now_ms`.
     #[must_use]
     pub fn remaining_suppression_at_ms(&self, now_ms: i64) -> Option<Duration> {
-        let last = self.last_active_ms.load(Ordering::Acquire);
+        let last = self.latest_active_ms();
         if last <= 0 || self.active_window_ms <= 0 {
             return None;
         }
@@ -128,13 +190,36 @@ impl DesktopActivityTracker {
     }
 }
 
+/// Optional predicate checking whether a Bot run was explicitly marked quiet via `bot_quiet_finish`.
+pub type QuietRunChecker = Arc<dyn Fn(&RunId) -> bool + Send + Sync>;
+
 /// Optional tuning knobs for [`spawn_offline_apns_dispatcher_with_options`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OfflinePushOptions {
     pub desktop_activity: Option<DesktopActivityTracker>,
     /// Delay before an unhandled `ApprovalRequired`/`QuestionRequired` cascades to Mobile APNs
     /// while Desktop was recently active.
     pub approval_cascade_delay: Duration,
+    /// Optional override for Bot `NeedsYou` Mobile cascade delay (defaults to each Bot's
+    /// `notify_policy.mobile_cascade_secs`, typically `60s`; used by tests for fast execution).
+    pub bot_cascade_delay_override: Option<Duration>,
+    /// Optional non-destructive predicate returning `true` when `run_id` was marked quiet via
+    /// `bot_quiet_finish` (evaluated synchronously for all Bot threads including `BotHome`).
+    pub quiet_run_checker: Option<QuietRunChecker>,
+}
+
+impl fmt::Debug for OfflinePushOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfflinePushOptions")
+            .field("desktop_activity", &self.desktop_activity)
+            .field("approval_cascade_delay", &self.approval_cascade_delay)
+            .field(
+                "bot_cascade_delay_override",
+                &self.bot_cascade_delay_override,
+            )
+            .field("quiet_run_checker", &self.quiet_run_checker.is_some())
+            .finish()
+    }
 }
 
 impl Default for OfflinePushOptions {
@@ -142,89 +227,31 @@ impl Default for OfflinePushOptions {
         Self {
             desktop_activity: None,
             approval_cascade_delay: DEFAULT_APPROVAL_CASCADE_DELAY,
+            bot_cascade_delay_override: None,
+            quiet_run_checker: None,
         }
     }
 }
 
-/// Replaces all Unicode control characters (including `\r`, `\n`, `\t`) with spaces and collapses
-/// runs of whitespace into single ASCII spaces so Relay's strict APNs validator always accepts
-/// `title` and `body`.
-fn sanitize_single_line(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Truncates `text` cleanly at a Unicode scalar character boundary to at most `max_chars` chars.
-#[must_use]
-pub fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_owned();
-    }
-    if max_chars <= 1 {
-        return trimmed.chars().take(max_chars).collect();
-    }
-    let mut out: String = trimmed.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
-}
-
-/// Builds a strictly privacy-preserving APNs notification payload containing ONLY event kind,
-/// Host display name, and sanitized single-line thread title — NEVER tool arguments, shell
-/// commands, code, error diagnostics, control characters, or host filesystem paths.
+/// Builds lock-screen copy from the event and keeps routing IDs separate from it.
 #[must_use]
 pub fn build_offline_push_notification(
     event: ApnsPushEvent,
-    host_name: &str,
-    thread_title: Option<&str>,
     host_id: String,
     thread_id: String,
     run_id: Option<String>,
     request_id: Option<String>,
 ) -> ApnsPushNotification {
-    let clean_host = sanitize_single_line(host_name);
-    let safe_host = truncate_chars(
-        if clean_host.is_empty() {
-            "Pigcode 主机"
-        } else {
-            &clean_host
-        },
-        48,
-    );
-    let clean_thread = thread_title
-        .map(sanitize_single_line)
-        .filter(|s| !s.is_empty());
-    let safe_thread = truncate_chars(
-        clean_thread.as_deref().unwrap_or("会话"),
-        MAX_APNS_THREAD_TITLE_CHARS,
-    );
-
-    let (raw_title, raw_body) = match event {
-        ApnsPushEvent::ApprovalRequired => (
-            format!("需要审批 · {safe_host}"),
-            format!("「{safe_thread}」正在等待你的审批确认"),
-        ),
-        ApnsPushEvent::QuestionRequired => (
-            format!("需要回答 · {safe_host}"),
-            format!("「{safe_thread}」有新问题等待你回复"),
-        ),
-        ApnsPushEvent::RunCompleted => (
-            format!("任务已完成 · {safe_host}"),
-            format!("「{safe_thread}」已完成执行"),
-        ),
-        ApnsPushEvent::RunFailed => (
-            format!("任务执行失败 · {safe_host}"),
-            format!("「{safe_thread}」执行未成功，请查看详情"),
-        ),
+    let (title, body) = match event {
+        ApnsPushEvent::ApprovalRequired => ("需要审批", "打开 Pigcode 查看审批详情"),
+        ApnsPushEvent::QuestionRequired => ("需要回答", "打开 Pigcode 查看并回复"),
+        ApnsPushEvent::RunCompleted => ("运行已完成", "打开 Pigcode 查看运行结果"),
+        ApnsPushEvent::RunFailed => ("运行执行失败", "打开 Pigcode 查看运行详情"),
     };
-
     ApnsPushNotification {
         event,
-        title: truncate_chars(&sanitize_single_line(&raw_title), MAX_APNS_TITLE_CHARS),
-        body: truncate_chars(&sanitize_single_line(&raw_body), MAX_APNS_BODY_CHARS),
+        title: title.to_owned(),
+        body: body.to_owned(),
         host_id,
         thread_id,
         run_id,
@@ -240,9 +267,61 @@ fn registration_wants_event(reg: &StoredApnsRegistration, event: ApnsPushEvent) 
     }
 }
 
-async fn dispatch_push_for_event(
-    transport: &Arc<TransportService>,
+async fn sleep_cancellable(delay: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    if delay.is_zero() {
+        return true;
+    }
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    tokio::select! {
+        biased;
+        changed = shutdown_rx.changed() => {
+            !(changed.is_err() || *shutdown_rx.borrow())
+        }
+        () = &mut sleep => !*shutdown_rx.borrow(),
+    }
+}
+
+async fn is_quiet_run_output(
     storage: &StorageHandle,
+    thread_id: &ThreadId,
+    run_id: Option<&RunId>,
+) -> bool {
+    let Some(rid) = run_id else {
+        return false;
+    };
+    let Ok(items) = storage.list_thread_items(thread_id.clone()).await else {
+        return false;
+    };
+    items
+        .into_iter()
+        .rfind(|item| {
+            item.run_id.as_ref() == Some(rid) && item.kind == ThreadItemKind::AssistantMessage
+        })
+        .is_some_and(|item| is_no_update_assistant_text(&item.text))
+}
+
+fn offline_push_targets(
+    transport: &TransportService,
+    push_event: ApnsPushEvent,
+    supported_envs: &[pigcode_protocol::relay::RelayApnsEnvironment],
+) -> Vec<(pigcode_protocol::DeviceId, StoredApnsRegistration)> {
+    transport
+        .device_store()
+        .offline_apns_targets()
+        .into_iter()
+        .filter(|(_, reg)| {
+            registration_wants_event(reg, push_event)
+                && (supported_envs.is_empty() || supported_envs.contains(&reg.environment))
+        })
+        .collect()
+}
+
+async fn dispatch_push_for_event(
+    transport: &TransportService,
     push_event: ApnsPushEvent,
     thread_id: ThreadId,
     run_id: Option<String>,
@@ -252,42 +331,19 @@ async fn dispatch_push_for_event(
     if !apns_enabled {
         return;
     }
-
-    let targets: Vec<StoredApnsRegistration> = transport
-        .device_store()
-        .offline_apns_targets()
-        .into_iter()
-        .map(|(_, reg)| reg)
-        .filter(|reg| {
-            registration_wants_event(reg, push_event)
-                && (supported_envs.is_empty() || supported_envs.contains(&reg.environment))
-        })
-        .collect();
-
+    let targets = offline_push_targets(transport, push_event, &supported_envs);
     if targets.is_empty() {
         return;
     }
-
-    let thread_title = storage
-        .get_thread(thread_id.clone())
-        .await
-        .ok()
-        .flatten()
-        .map(|t| t.title);
-    let host_id = transport.host_id().0;
-    let host_name = transport.host_name();
-
     let notification = build_offline_push_notification(
         push_event,
-        &host_name,
-        thread_title.as_deref(),
-        host_id,
+        transport.host_id().0,
         thread_id.0,
         run_id,
         request_id,
     );
 
-    for reg in targets {
+    for (_, reg) in targets {
         let req = ApnsPushRequest {
             request_id: Uuid::new_v4().to_string(),
             target: ApnsPushTarget {
@@ -333,16 +389,31 @@ pub fn spawn_offline_apns_dispatcher_with_options(
     options: OfflinePushOptions,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut child_tasks: JoinSet<()> = JoinSet::new();
+        let mut request_timers: HashMap<String, AbortHandle> = HashMap::new();
+        let reminders_changed = Arc::new(Notify::new());
+        let _reminder_task = child_tasks.spawn(bot_reminders::run(
+            Arc::clone(&transport),
+            storage.clone(),
+            shutdown_rx.clone(),
+            Arc::clone(&reminders_changed),
+            options.clone(),
+        ));
+
         loop {
             if *shutdown_rx.borrow() {
-                return;
+                break;
             }
             let event = tokio::select! {
                 biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
-                        return;
+                        break;
                     }
+                    continue;
+                }
+                Some(_) = child_tasks.join_next(), if !child_tasks.is_empty() => {
+                    request_timers.retain(|_, handle| !handle.is_finished());
                     continue;
                 }
                 recv = events_rx.recv() => {
@@ -350,12 +421,25 @@ pub fn spawn_offline_apns_dispatcher_with_options(
                         Ok(ev) => ev,
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             debug!(skipped, "offline APNs dispatcher lagged behind host events");
+                            reminders_changed.notify_one();
                             continue;
                         }
-                        Err(broadcast::error::RecvError::Closed) => return,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             };
+
+            if let HostEvent::RequestResolved { request_id, .. } = event {
+                if let Some(handle) = request_timers.remove(&request_id.0) {
+                    handle.abort();
+                }
+                continue;
+            }
+
+            if matches!(event, HostEvent::BotItemChanged { .. }) {
+                reminders_changed.notify_one();
+                continue;
+            }
 
             let dispatch_spec = match event {
                 HostEvent::RequestPending { request } => {
@@ -366,7 +450,7 @@ pub fn spawn_offline_apns_dispatcher_with_options(
                     Some((
                         kind,
                         request.thread_id,
-                        Some(request.run_id.0),
+                        Some(request.run_id),
                         Some(request.id.0),
                     ))
                 }
@@ -374,13 +458,13 @@ pub fn spawn_offline_apns_dispatcher_with_options(
                     ThreadEventPayload::RunCompleted { .. } => Some((
                         ApnsPushEvent::RunCompleted,
                         event.thread_id,
-                        event.run_id.map(|r| r.0),
+                        event.run_id,
                         None,
                     )),
                     ThreadEventPayload::RunFailed { .. } => Some((
                         ApnsPushEvent::RunFailed,
                         event.thread_id,
-                        event.run_id.map(|r| r.0),
+                        event.run_id,
                         None,
                     )),
                     _ => None,
@@ -392,10 +476,108 @@ pub fn spawn_offline_apns_dispatcher_with_options(
                 continue;
             };
 
-            let desktop_active = options
-                .desktop_activity
-                .as_ref()
-                .is_some_and(DesktopActivityTracker::is_desktop_active);
+            // Desktop-only `bot-channel` threads (multi-Bot groups & IM connectors) and threads
+            // deleted concurrently while an event was in flight must never emit offline APNs
+            // notifications to Mobile devices.
+            if !storage
+                .is_mobile_visible_thread(&thread_id)
+                .await
+                .unwrap_or(false)
+            {
+                debug!(
+                    thread_id = %thread_id.0,
+                    "suppressed offline APNs push for desktop-only or deleted thread"
+                );
+                continue;
+            }
+
+            // Enforce per-Bot notification policy & Quiet Run suppression on ALL Bot threads
+            // (including `BotHome`, `BotTask`, and `BotRoutine`).
+            let mut bot_suppress_window: Option<Duration> = None;
+            let mut bot_cascade_window: Option<Duration> = None;
+            if let Ok(Some(bot)) = storage.get_bot_by_thread(&thread_id).await {
+                if bot.archived_at.is_some() {
+                    continue;
+                }
+                match push_event {
+                    ApnsPushEvent::RunCompleted => {
+                        if !bot.notify_policy.task_complete {
+                            debug!(
+                                bot_id = %bot.id.0,
+                                thread_id = %thread_id.0,
+                                "suppressed Bot RunCompleted push per bot.notify_policy.task_complete=false"
+                            );
+                            continue;
+                        }
+                        let marked_quiet = run_id.as_ref().is_some_and(|rid| {
+                            options
+                                .quiet_run_checker
+                                .as_ref()
+                                .is_some_and(|checker| checker(rid))
+                        });
+                        if marked_quiet {
+                            debug!(
+                                bot_id = %bot.id.0,
+                                thread_id = %thread_id.0,
+                                "suppressed RunCompleted push for bot_quiet_finish run"
+                            );
+                            continue;
+                        }
+                        let is_silent_task = storage
+                            .get_bot_task(&thread_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|task| task.silent_unread);
+                        if is_silent_task
+                            || is_quiet_run_output(&storage, &thread_id, run_id.as_ref()).await
+                        {
+                            debug!(
+                                bot_id = %bot.id.0,
+                                thread_id = %thread_id.0,
+                                "suppressed RunCompleted push for quiet Bot thread"
+                            );
+                            continue;
+                        }
+                    }
+                    ApnsPushEvent::RunFailed => {
+                        if !bot.notify_policy.failures {
+                            debug!(
+                                bot_id = %bot.id.0,
+                                thread_id = %thread_id.0,
+                                "suppressed Bot RunFailed push per bot.notify_policy.failures=false"
+                            );
+                            continue;
+                        }
+                    }
+                    ApnsPushEvent::ApprovalRequired | ApnsPushEvent::QuestionRequired => {
+                        if !bot.notify_policy.needs_you {
+                            debug!(
+                                bot_id = %bot.id.0,
+                                thread_id = %thread_id.0,
+                                "suppressed Bot interactive approval push per bot.notify_policy.needs_you=false"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                bot_suppress_window =
+                    Some(Duration::from_secs(bot.notify_policy.desktop_suppress_secs));
+                if options.approval_cascade_delay == DEFAULT_APPROVAL_CASCADE_DELAY {
+                    bot_cascade_window =
+                        Some(Duration::from_secs(bot.notify_policy.mobile_cascade_secs));
+                }
+            }
+
+            let run_id_str = run_id.map(|r| r.0);
+
+            let desktop_active =
+                options.desktop_activity.as_ref().is_some_and(
+                    |tracker| match bot_suppress_window {
+                        Some(window) => tracker.is_desktop_active_within(window),
+                        None => tracker.is_desktop_active(),
+                    },
+                );
 
             if desktop_active {
                 match push_event {
@@ -410,23 +592,19 @@ pub fn spawn_offline_apns_dispatcher_with_options(
                     }
                     // Actionable approval/question: cascade to Mobile if still unhandled after timeout.
                     ApnsPushEvent::ApprovalRequired | ApnsPushEvent::QuestionRequired => {
-                        let cascade_delay = options.approval_cascade_delay;
+                        if let Some(ref req_id_str) = request_id
+                            && let Some(prev) = request_timers.remove(req_id_str)
+                        {
+                            prev.abort();
+                        }
+                        let cascade_delay =
+                            bot_cascade_window.unwrap_or(options.approval_cascade_delay);
                         let cascade_transport = Arc::clone(&transport);
                         let cascade_storage = storage.clone();
                         let mut cascade_shutdown = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            let sleep = tokio::time::sleep(cascade_delay);
-                            tokio::pin!(sleep);
-                            tokio::select! {
-                                biased;
-                                changed = cascade_shutdown.changed() => {
-                                    if changed.is_err() || *cascade_shutdown.borrow() {
-                                        return;
-                                    }
-                                }
-                                () = &mut sleep => {}
-                            }
-                            if *cascade_shutdown.borrow() {
+                        let timer_key = request_id.clone();
+                        let handle = child_tasks.spawn(async move {
+                            if !sleep_cancellable(cascade_delay, &mut cascade_shutdown).await {
                                 return;
                             }
                             if let Some(ref req_id_str) = request_id {
@@ -446,24 +624,33 @@ pub fn spawn_offline_apns_dispatcher_with_options(
                             }
                             dispatch_push_for_event(
                                 &cascade_transport,
-                                &cascade_storage,
                                 push_event,
                                 thread_id,
-                                run_id,
+                                run_id_str,
                                 request_id,
                             )
                             .await;
                         });
+                        if let Some(key) = timer_key {
+                            request_timers.insert(key, handle);
+                        }
                         continue;
                     }
                 }
             }
 
-            dispatch_push_for_event(
-                &transport, &storage, push_event, thread_id, run_id, request_id,
-            )
-            .await;
+            if let Some(ref req_id_str) = request_id
+                && let Some(prev) = request_timers.remove(req_id_str)
+            {
+                prev.abort();
+            }
+
+            dispatch_push_for_event(&transport, push_event, thread_id, run_id_str, request_id)
+                .await;
         }
+
+        child_tasks.abort_all();
+        while child_tasks.join_next().await.is_some() {}
     })
 }
 
@@ -472,45 +659,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_push_notification_sanitizes_control_chars_and_bounds_lengths() {
-        let notif = build_offline_push_notification(
-            ApnsPushEvent::ApprovalRequired,
-            "Studio\tMac\r\nNode\x00One",
-            Some("修复\n构建\r\t失败\x07任务"),
-            "a".repeat(64),
-            "thr-1".to_owned(),
-            Some("run-1".to_owned()),
-            Some("req-1".to_owned()),
-        );
-        assert!(
-            !notif.title.chars().any(char::is_control),
-            "title must never contain control chars: {:?}",
-            notif.title
-        );
-        assert!(
-            !notif.body.chars().any(char::is_control),
-            "body must never contain control chars: {:?}",
-            notif.body
-        );
-        assert!(notif.title.contains("Studio Mac Node One"));
-        assert!(notif.body.contains("修复 构建 失败 任务"));
-        assert!(notif.title.chars().count() <= MAX_APNS_TITLE_CHARS);
-        assert!(notif.body.chars().count() <= MAX_APNS_BODY_CHARS);
-
-        // Control-only host name & thread title fall back cleanly to Chinese defaults.
-        let fallback = build_offline_push_notification(
-            ApnsPushEvent::RunFailed,
-            "\r\n\t\x00",
-            Some("\n\t"),
-            "a".repeat(64),
-            "thr-2".to_owned(),
-            None,
-            None,
-        );
-        assert!(fallback.title.contains("Pigcode 主机"));
-        assert!(fallback.body.contains("「会话」"));
-        assert!(!fallback.title.chars().any(char::is_control));
-        assert!(!fallback.body.chars().any(char::is_control));
+    fn offline_push_copy_is_event_only_and_preserves_routes() {
+        for (event, expected_title) in [
+            (ApnsPushEvent::ApprovalRequired, "需要审批"),
+            (ApnsPushEvent::QuestionRequired, "需要回答"),
+            (ApnsPushEvent::RunCompleted, "运行已完成"),
+            (ApnsPushEvent::RunFailed, "运行执行失败"),
+        ] {
+            let notification = build_offline_push_notification(
+                event,
+                "test-host".to_owned(),
+                "test-thread".to_owned(),
+                Some("test-run".to_owned()),
+                Some("test-request".to_owned()),
+            );
+            assert_eq!(notification.title, expected_title);
+            assert!(notification.title.chars().count() <= MAX_APNS_TITLE_CHARS);
+            assert!(notification.body.starts_with("打开 Pigcode"));
+            assert!(notification.body.chars().count() <= MAX_APNS_BODY_CHARS);
+            assert_eq!(notification.host_id, "test-host");
+            assert_eq!(notification.thread_id, "test-thread");
+            assert_eq!(notification.run_id.as_deref(), Some("test-run"));
+            assert_eq!(notification.request_id.as_deref(), Some("test-request"));
+        }
     }
 
     #[test]
@@ -532,5 +703,1281 @@ mod tests {
 
         tracker.clear_activity();
         assert!(!tracker.is_desktop_active_at_ms(105_000));
+
+        // Custom per-Bot windows via `is_desktop_active_within_at_ms`.
+        tracker.record_activity_at_ms(200_000);
+        assert!(tracker.is_desktop_active_within_at_ms(Duration::from_secs(10), 210_000));
+        assert!(!tracker.is_desktop_active_within_at_ms(Duration::from_secs(10), 210_001));
+        assert!(
+            !tracker.is_desktop_active_within_at_ms(Duration::ZERO, 200_000),
+            "zero suppression window must disable Desktop suppression"
+        );
+    }
+
+    mod bot_push_tests {
+        use super::*;
+
+        use std::sync::Arc;
+
+        use futures_util::{SinkExt, StreamExt};
+        use pigcode_protocol::bots::{
+            BotAvatarConfig, BotItemQuestion, BotItemStatus, BotNotifyPolicy, BotPermissionLevel,
+            BotTaskState, BotThreadKind,
+        };
+        use pigcode_protocol::domain::{
+            DevicePlatform, DeviceRole, HostId, PermissionMode, RunId, ThreadEvent,
+        };
+        use pigcode_protocol::noise::StaticKeypair;
+        use pigcode_protocol::relay::{
+            RELAY_PROTOCOL_VERSION, RelayApnsEnvironment, RelayApnsExtension, RelayControlFrame,
+            RelayExtensions, RelayPushStatus, RelayResultStatus,
+        };
+        use serde_json::Value;
+        use tempfile::tempdir;
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+        use tokio::time::timeout;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        use crate::crypto::MasterKey;
+        use crate::rpc::RoleRpcDispatcher;
+        use crate::settings::SettingsStore;
+        use crate::storage::{BotPatch, NewBotItem, NewBotSideThread, NewBotWithHome};
+        use crate::transport::{
+            DeviceStore, ReadySessionHandler, RelayConnectOptions, TransportConfig,
+        };
+
+        struct MockApnsRelay {
+            url: String,
+            pushes_rx: mpsc::UnboundedReceiver<Value>,
+            shutdown_tx: watch::Sender<bool>,
+        }
+
+        impl MockApnsRelay {
+            async fn start() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mock relay");
+                let addr = listener.local_addr().expect("mock relay addr");
+                let (pushes_tx, pushes_rx) = mpsc::unbounded_channel();
+                let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+                tokio::spawn(async move {
+                    loop {
+                        let stream = tokio::select! {
+                            biased;
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            accepted = listener.accept() => match accepted {
+                                Ok((s, _)) => s,
+                                Err(_) => return,
+                            }
+                        };
+                        let pushes_tx = pushes_tx.clone();
+                        tokio::spawn(async move {
+                            let Ok(mut ws) = accept_async(stream).await else {
+                                return;
+                            };
+                            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                                    continue;
+                                };
+                                match val.get("type").and_then(Value::as_str) {
+                                    Some("relay.host") => {
+                                        let reply = RelayControlFrame::Result {
+                                            version: RELAY_PROTOCOL_VERSION,
+                                            status: RelayResultStatus::Ok,
+                                            heartbeat_seconds: Some(25),
+                                            capabilities: Some(vec![
+                                                "status".to_owned(),
+                                                "apns".to_owned(),
+                                            ]),
+                                            extensions: Some(RelayExtensions {
+                                                apns: Some(RelayApnsExtension {
+                                                    enabled: true,
+                                                    challenge: None,
+                                                    environments: Some(vec![
+                                                        RelayApnsEnvironment::Sandbox,
+                                                        RelayApnsEnvironment::Production,
+                                                    ]),
+                                                }),
+                                            }),
+                                        };
+                                        let _sent = ws
+                                            .send(Message::Text(
+                                                serde_json::to_string(&reply).expect("ser").into(),
+                                            ))
+                                            .await;
+                                    }
+                                    Some("relay.push") => {
+                                        let _sent = pushes_tx.send(val.clone());
+                                        let req_id = val
+                                            .get("requestId")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned);
+                                        let ack = RelayControlFrame::PushResult {
+                                            request_id: req_id,
+                                            status: RelayPushStatus::Accepted,
+                                            message: None,
+                                        };
+                                        let _ack = ws
+                                            .send(Message::Text(
+                                                serde_json::to_string(&ack).expect("ser").into(),
+                                            ))
+                                            .await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+                });
+
+                Self {
+                    url: format!("ws://{addr}/ws/v1/connect"),
+                    pushes_rx,
+                    shutdown_tx,
+                }
+            }
+
+            fn shutdown(&self) {
+                let _prev = self.shutdown_tx.send_replace(true);
+            }
+        }
+
+        struct PushTestHarness {
+            _dir: tempfile::TempDir,
+            relay: MockApnsRelay,
+            transport: Arc<TransportService>,
+            storage: StorageHandle,
+            events_tx: broadcast::Sender<HostEvent>,
+            desktop_activity: DesktopActivityTracker,
+            shutdown_tx: watch::Sender<bool>,
+            task: JoinHandle<()>,
+        }
+
+        impl PushTestHarness {
+            async fn start(bot_cascade_delay: Duration) -> Self {
+                Self::start_with_quiet_checker(bot_cascade_delay, None).await
+            }
+
+            async fn start_with_quiet_checker(
+                bot_cascade_delay: Duration,
+                quiet_run_checker: Option<QuietRunChecker>,
+            ) -> Self {
+                crate::transport::ensure_rustls_ring_provider();
+                let dir = tempdir().expect("push tempdir");
+                let relay = MockApnsRelay::start().await;
+
+                let settings_store = SettingsStore::in_profile_dir(dir.path());
+                let master_key = MasterKey::load_or_create(dir.path()).expect("master key");
+                let bootstrap_store = DeviceStore::load_or_init(
+                    settings_store.clone(),
+                    master_key.clone(),
+                    "Studio Mac".to_owned(),
+                )
+                .expect("bootstrap device store");
+                let _creds = bootstrap_store
+                    .save_relay_credentials(&relay.url, "push-test-secret", true)
+                    .expect("save relay creds");
+                drop(bootstrap_store);
+
+                let cfg = TransportConfig {
+                    default_host_name: "Studio Mac".to_owned(),
+                    runtime_name: "test".to_owned(),
+                    lan: None,
+                    relay_connect_options: RelayConnectOptions {
+                        allow_insecure_loopback: true,
+                        ..RelayConnectOptions::default()
+                    },
+                    ..TransportConfig::default()
+                };
+
+                let handler: Arc<dyn ReadySessionHandler> =
+                    Arc::new(RoleRpcDispatcher::new_deferred());
+                let transport = Arc::new(
+                    TransportService::start(cfg, settings_store, master_key, handler)
+                        .await
+                        .expect("start transport"),
+                );
+
+                for _ in 0..80 {
+                    if transport.negotiated_apns_info().0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(
+                    transport.negotiated_apns_info().0,
+                    "mock relay must negotiate APNs capability"
+                );
+
+                // Pair one offline Mobile device subscribed to all APNs event categories.
+                let mobile_kp = StaticKeypair::generate().expect("mobile kp");
+                let dev = transport
+                    .device_store()
+                    .upsert_paired_device(
+                        mobile_kp.public,
+                        "Offline iPhone".to_owned(),
+                        DeviceRole::Mobile,
+                        DevicePlatform::Ios,
+                        None,
+                    )
+                    .expect("pair mobile");
+                transport
+                    .device_store()
+                    .register_device_apns(
+                        &dev.device_id,
+                        StoredApnsRegistration {
+                            device_token: "c3".repeat(32),
+                            environment: RelayApnsEnvironment::Production,
+                            bundle_id: Some("dev.pigcode.mobile".to_owned()),
+                            notify_approvals: true,
+                            notify_run_completed: true,
+                            notify_run_failed: true,
+                            updated_at: String::new(),
+                        },
+                    )
+                    .expect("register apns");
+
+                let storage = StorageHandle::open(dir.path().join("host.db")).expect("open db");
+                let (events_tx, events_rx) = broadcast::channel(64);
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let desktop_activity = DesktopActivityTracker::new();
+
+                let task = spawn_offline_apns_dispatcher_with_options(
+                    Arc::clone(&transport),
+                    storage.clone(),
+                    events_rx,
+                    shutdown_rx,
+                    OfflinePushOptions {
+                        desktop_activity: Some(desktop_activity.clone()),
+                        approval_cascade_delay: bot_cascade_delay,
+                        bot_cascade_delay_override: Some(bot_cascade_delay),
+                        quiet_run_checker,
+                    },
+                );
+
+                Self {
+                    _dir: dir,
+                    relay,
+                    transport,
+                    storage,
+                    events_tx,
+                    desktop_activity,
+                    shutdown_tx,
+                    task,
+                }
+            }
+
+            async fn shutdown(self) {
+                let _prev = self.shutdown_tx.send_replace(true);
+                let _joined = self.task.await;
+                self.transport.shutdown(None).await;
+                self.relay.shutdown();
+                self.storage.shutdown().await.expect("shutdown storage");
+            }
+        }
+
+        #[tokio::test]
+        async fn bot_needs_you_respects_desktop_suppress_cascade_cancellation_and_offline_dispatch()
+        {
+            let mut h = PushTestHarness::start(Duration::from_millis(120)).await;
+            let host_id = HostId(h.transport.host_id().0);
+
+            let bot = h
+                .storage
+                .create_bot_with_home(NewBotWithHome {
+                    id: None,
+                    slug: "ops-bot".to_owned(),
+                    name: "运维助手".to_owned(),
+                    title: "Ops".to_owned(),
+                    description: String::new(),
+                    home_dir: h
+                        ._dir
+                        .path()
+                        .join("bots/ops-bot")
+                        .to_string_lossy()
+                        .into_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    default_model_id: None,
+                    permission_level: BotPermissionLevel::Workspace,
+                    avatar: BotAvatarConfig::default(),
+                    linked_project_ids: Vec::new(),
+                })
+                .await
+                .expect("create bot");
+
+            // 1. Desktop active + answered BEFORE cascade deadline -> ZERO APNs push!
+            h.desktop_activity.record_activity();
+            let answered_item = h
+                .storage
+                .create_bot_item(NewBotItem {
+                    bot_id: bot.id.clone(),
+                    title: "SECRET_INTERNAL_TOKEN_XYZ".to_owned(),
+                    description: "Should never leak".to_owned(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "bot".to_owned(),
+                    thread_id: bot.home_thread_id.clone(),
+                    question: Some(BotItemQuestion {
+                        prompt: "Deploy /Users/secret/.env?".to_owned(),
+                        options: vec!["Yes".to_owned(), "No".to_owned()],
+                        recommended_index: Some(0),
+                        allow_free_text: true,
+                    }),
+                    wait_reason: None,
+                })
+                .await
+                .expect("create item 1");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: answered_item.clone().into_summary(host_id.clone()),
+            });
+            // Answer within 30ms (well before 120ms cascade deadline).
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _answered = h
+                .storage
+                .answer_bot_item(
+                    &answered_item.id,
+                    Some(answered_item.version),
+                    Some(0),
+                    None,
+                    "owner",
+                )
+                .await
+                .expect("answer item 1");
+
+            assert!(
+                timeout(Duration::from_millis(220), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "answered NeedsYou item must cancel Mobile APNs cascade"
+            );
+
+            // 2. Desktop active + UNANSWERED past cascade deadline -> cascades QuestionRequired!
+            h.desktop_activity.record_activity();
+            let cascaded_item = h
+                .storage
+                .create_bot_item(NewBotItem {
+                    bot_id: bot.id.clone(),
+                    title: "DO_NOT_LEAK_TITLE".to_owned(),
+                    description: String::new(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "routine".to_owned(),
+                    thread_id: bot.home_thread_id.clone(),
+                    question: Some(BotItemQuestion {
+                        prompt: "Delete /Users/secret/prod.db?".to_owned(),
+                        options: vec!["Approve".to_owned(), "Reject".to_owned()],
+                        recommended_index: Some(1),
+                        allow_free_text: false,
+                    }),
+                    wait_reason: None,
+                })
+                .await
+                .expect("create item 2");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: cascaded_item.clone().into_summary(host_id.clone()),
+            });
+
+            let push = timeout(Duration::from_secs(2), h.relay.pushes_rx.recv())
+                .await
+                .expect("cascade push timeout")
+                .expect("relay channel closed");
+            let push_str = push.to_string();
+            assert_eq!(push["notification"]["event"], "question_required");
+            assert_eq!(push["notification"]["requestId"], cascaded_item.id.0);
+            assert_eq!(
+                push["notification"]["threadId"],
+                bot.home_thread_id.as_ref().expect("home tid").0
+            );
+            assert!(
+                !push_str.contains("DO_NOT_LEAK_TITLE") && !push_str.contains("/Users/secret"),
+                "APNs payload MUST NEVER leak question contents or paths: {push_str}"
+            );
+
+            // 3. Desktop inactive -> dispatches QuestionRequired IMMEDIATELY.
+            h.desktop_activity.clear_activity();
+            let immediate_item = h
+                .storage
+                .create_bot_item(NewBotItem {
+                    bot_id: bot.id.clone(),
+                    title: "Urgent check".to_owned(),
+                    description: String::new(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "bot".to_owned(),
+                    thread_id: bot.home_thread_id.clone(),
+                    question: Some(BotItemQuestion {
+                        prompt: "Confirm?".to_owned(),
+                        options: vec!["OK".to_owned()],
+                        recommended_index: Some(0),
+                        allow_free_text: true,
+                    }),
+                    wait_reason: None,
+                })
+                .await
+                .expect("create item 3");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: immediate_item.clone().into_summary(host_id),
+            });
+
+            let immediate_push = timeout(Duration::from_millis(500), h.relay.pushes_rx.recv())
+                .await
+                .expect("immediate push timeout")
+                .expect("relay channel closed");
+            assert_eq!(immediate_push["notification"]["event"], "question_required");
+            assert_eq!(
+                immediate_push["notification"]["requestId"],
+                immediate_item.id.0
+            );
+
+            h.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn quiet_bot_thread_run_completed_is_suppressed_while_loud_enabled_dispatches() {
+            let mut h = PushTestHarness::start(Duration::from_millis(50)).await;
+            h.desktop_activity.clear_activity();
+
+            let bot = h
+                .storage
+                .create_bot_with_home(NewBotWithHome {
+                    id: None,
+                    slug: "quiet-bot".to_owned(),
+                    name: "巡检助手".to_owned(),
+                    title: "Monitor".to_owned(),
+                    description: String::new(),
+                    home_dir: h
+                        ._dir
+                        .path()
+                        .join("bots/quiet-bot")
+                        .to_string_lossy()
+                        .into_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    default_model_id: None,
+                    permission_level: BotPermissionLevel::Workspace,
+                    avatar: BotAvatarConfig::default(),
+                    linked_project_ids: Vec::new(),
+                })
+                .await
+                .expect("create bot");
+
+            let home_pid = bot.home_project_id.clone().expect("home pid");
+
+            // Create two routine threads: one quiet (`silent_unread = true`), one loud (`false`).
+            let quiet_thread = h
+                .storage
+                .create_bot_side_thread(NewBotSideThread {
+                    id: None,
+                    bot_id: bot.id.clone(),
+                    project_id: home_pid.clone(),
+                    parent_thread_id: bot.home_thread_id.clone(),
+                    worktree_id: None,
+                    title: "Quiet Check".to_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    permission_mode: PermissionMode::AutoAcceptEdits,
+                    thread_kind: BotThreadKind::BotRoutine,
+                    task_state: BotTaskState::Idle,
+                    hold_reason: None,
+                    routine_id: None,
+                    silent_unread: true,
+                    created_at: None,
+                })
+                .await
+                .expect("create quiet thread");
+
+            let loud_thread = h
+                .storage
+                .create_bot_side_thread(NewBotSideThread {
+                    id: None,
+                    bot_id: bot.id.clone(),
+                    project_id: home_pid,
+                    parent_thread_id: bot.home_thread_id.clone(),
+                    worktree_id: None,
+                    title: "Loud Report".to_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    permission_mode: PermissionMode::AutoAcceptEdits,
+                    thread_kind: BotThreadKind::BotRoutine,
+                    task_state: BotTaskState::Idle,
+                    hold_reason: None,
+                    routine_id: None,
+                    silent_unread: false,
+                    created_at: None,
+                })
+                .await
+                .expect("create loud thread");
+
+            let make_completed = |tid: ThreadId, run_id: &str| HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq: 1,
+                    thread_id: tid,
+                    run_id: Some(RunId(run_id.to_owned())),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: ThreadEventPayload::RunCompleted {
+                        checkpoint_id: None,
+                    },
+                },
+            };
+
+            // 1. Default `task_complete == false` suppresses even loud Bot thread completions.
+            let _sent = h.events_tx.send(make_completed(
+                loud_thread.thread_id.clone(),
+                "run-suppressed-policy",
+            ));
+            assert!(
+                timeout(Duration::from_millis(180), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "default task_complete=false must suppress Bot RunCompleted"
+            );
+
+            // 2. Enable `task_complete = true` on the Bot.
+            let _updated = h
+                .storage
+                .update_bot(
+                    bot.id.clone(),
+                    BotPatch {
+                        notify_policy: Some(BotNotifyPolicy {
+                            task_complete: true,
+                            ..BotNotifyPolicy::default()
+                        }),
+                        ..BotPatch::default()
+                    },
+                )
+                .await
+                .expect("enable task_complete");
+
+            // Quiet Bot thread (`silent_unread == true`) MUST STILL be suppressed!
+            let _sent = h
+                .events_tx
+                .send(make_completed(quiet_thread.thread_id.clone(), "run-quiet"));
+            assert!(
+                timeout(Duration::from_millis(180), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "quiet Bot thread (silent_unread=true) MUST suppress RunCompleted even with task_complete=true"
+            );
+
+            // Non-quiet Bot thread with `task_complete == true` DOES dispatch RunCompleted!
+            let _sent = h
+                .events_tx
+                .send(make_completed(loud_thread.thread_id.clone(), "run-loud"));
+            let push = timeout(Duration::from_secs(2), h.relay.pushes_rx.recv())
+                .await
+                .expect("loud RunCompleted push timeout")
+                .expect("relay channel closed");
+            assert_eq!(push["notification"]["event"], "run_completed");
+            assert_eq!(push["notification"]["threadId"], loud_thread.thread_id.0);
+            assert_eq!(push["notification"]["runId"], "run-loud");
+
+            h.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bot_quiet_finish_checker_suppresses_run_completed_on_side_thread_and_bot_home() {
+            use crate::agents::{AgentRegistry, McpBridge, RunScheduler, SchedulerConfig};
+            use crate::bots::BotService;
+            use crate::git::{CheckpointEngine, GitCli};
+
+            // Start a real BotService so we test `mark_run_quiet` + `take_run_quiet` + `is_run_quiet`
+            // end-to-end with `OfflinePushOptions::quiet_run_checker`.
+            let svc_dir = tempdir().expect("svc tempdir");
+            let svc_storage =
+                StorageHandle::open(svc_dir.path().join("svc.db")).expect("open svc db");
+            let git_cli = GitCli::new();
+            let checkpoints = CheckpointEngine::new(git_cli.clone());
+            let mcp_bridge =
+                McpBridge::start_with_storage(svc_storage.clone(), HostId("host-quiet".to_owned()))
+                    .await
+                    .expect("start mcp bridge");
+            let scheduler = RunScheduler::new(
+                svc_storage.clone(),
+                checkpoints,
+                AgentRegistry::new(),
+                SchedulerConfig::default(),
+            );
+            let bot_service = BotService::new(
+                HostId("host-quiet".to_owned()),
+                svc_dir.path().to_path_buf(),
+                svc_storage.clone(),
+                scheduler.clone(),
+                mcp_bridge.handle(),
+                git_cli,
+            );
+
+            let svc_for_checker = bot_service.clone();
+            let checker: QuietRunChecker =
+                Arc::new(move |run_id: &RunId| svc_for_checker.is_run_quiet(run_id));
+            let mut h =
+                PushTestHarness::start_with_quiet_checker(Duration::from_millis(50), Some(checker))
+                    .await;
+            h.desktop_activity.clear_activity();
+
+            let bot = h
+                .storage
+                .create_bot_with_home(NewBotWithHome {
+                    id: None,
+                    slug: "quiet-checker-bot".to_owned(),
+                    name: "静默助手".to_owned(),
+                    title: "Quiet".to_owned(),
+                    description: String::new(),
+                    home_dir: h
+                        ._dir
+                        .path()
+                        .join("bots/quiet-checker-bot")
+                        .to_string_lossy()
+                        .into_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    default_model_id: None,
+                    permission_level: BotPermissionLevel::Workspace,
+                    avatar: BotAvatarConfig::default(),
+                    linked_project_ids: Vec::new(),
+                })
+                .await
+                .expect("create bot");
+
+            // Enable `task_complete = true` so pushes WOULD fire unless suppressed by `bot_quiet_finish`.
+            let _updated = h
+                .storage
+                .update_bot(
+                    bot.id.clone(),
+                    BotPatch {
+                        notify_policy: Some(BotNotifyPolicy {
+                            task_complete: true,
+                            ..BotNotifyPolicy::default()
+                        }),
+                        ..BotPatch::default()
+                    },
+                )
+                .await
+                .expect("enable task_complete");
+
+            let home_tid = bot.home_thread_id.clone().expect("home tid");
+            let home_pid = bot.home_project_id.clone().expect("home pid");
+            let side_thread = h
+                .storage
+                .create_bot_side_thread(NewBotSideThread {
+                    id: None,
+                    bot_id: bot.id.clone(),
+                    project_id: home_pid,
+                    parent_thread_id: Some(home_tid.clone()),
+                    worktree_id: None,
+                    title: "Side Task".to_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    permission_mode: PermissionMode::AutoAcceptEdits,
+                    thread_kind: BotThreadKind::BotSideTask,
+                    task_state: BotTaskState::Idle,
+                    hold_reason: None,
+                    routine_id: None,
+                    // Explicitly FALSE in DB to prove `quiet_run_checker` eliminates the race!
+                    silent_unread: false,
+                    created_at: None,
+                })
+                .await
+                .expect("create side thread");
+
+            let make_completed = |tid: ThreadId, run_id: &RunId| HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq: 1,
+                    thread_id: tid,
+                    run_id: Some(run_id.clone()),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: ThreadEventPayload::RunCompleted {
+                        checkpoint_id: None,
+                    },
+                },
+            };
+
+            // 1. Mark side-thread run quiet, then simulate the completion monitor calling
+            // `take_run_quiet` BEFORE `push.rs` observes `RunCompleted`.
+            let side_run = RunId("run-quiet-side".to_owned());
+            bot_service.mark_run_quiet(&side_run, Some("all green".to_owned()));
+            assert_eq!(
+                bot_service.take_run_quiet(&side_run),
+                Some(Some("all green".to_owned()))
+            );
+            assert!(
+                bot_service.is_run_quiet(&side_run),
+                "is_run_quiet must remain true after take_run_quiet to eliminate push.rs race"
+            );
+
+            let _sent = h
+                .events_tx
+                .send(make_completed(side_thread.thread_id.clone(), &side_run));
+            assert!(
+                timeout(Duration::from_millis(180), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "quiet_run_checker MUST suppress RunCompleted on side thread even after take_run_quiet"
+            );
+
+            // 2. Mark BotHome run quiet -> MUST ALSO be suppressed (no BotHome bypass!).
+            let home_run = RunId("run-quiet-home".to_owned());
+            bot_service.mark_run_quiet(&home_run, None);
+            let _sent = h
+                .events_tx
+                .send(make_completed(home_tid.clone(), &home_run));
+            assert!(
+                timeout(Duration::from_millis(180), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "quiet_run_checker MUST suppress RunCompleted on BotHome thread too"
+            );
+
+            // 3. Control: un-marked run on BotHome with `task_complete = true` DOES dispatch.
+            let loud_home_run = RunId("run-loud-home".to_owned());
+            let _sent = h
+                .events_tx
+                .send(make_completed(home_tid.clone(), &loud_home_run));
+            let push = timeout(Duration::from_secs(2), h.relay.pushes_rx.recv())
+                .await
+                .expect("loud BotHome push timeout")
+                .expect("relay closed");
+            assert_eq!(push["notification"]["event"], "run_completed");
+            assert_eq!(push["notification"]["threadId"], home_tid.0);
+            assert_eq!(push["notification"]["runId"], loud_home_run.0);
+
+            h.shutdown().await;
+            scheduler.shutdown().await;
+            mcp_bridge.shutdown().await;
+            svc_storage.shutdown().await.expect("shutdown svc storage");
+        }
+
+        #[tokio::test]
+        async fn snoozed_needs_you_item_wakes_and_dispatches_and_cancels_when_answered() {
+            let mut h = PushTestHarness::start(Duration::from_millis(50)).await;
+            h.desktop_activity.clear_activity();
+            let host_id = HostId(h.transport.host_id().0);
+
+            let bot = h
+                .storage
+                .create_bot_with_home(NewBotWithHome {
+                    id: None,
+                    slug: "snooze-bot".to_owned(),
+                    name: "提醒助手".to_owned(),
+                    title: "Reminder".to_owned(),
+                    description: String::new(),
+                    home_dir: h
+                        ._dir
+                        .path()
+                        .join("bots/snooze-bot")
+                        .to_string_lossy()
+                        .into_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    default_model_id: None,
+                    permission_level: BotPermissionLevel::Workspace,
+                    avatar: BotAvatarConfig::default(),
+                    linked_project_ids: Vec::new(),
+                })
+                .await
+                .expect("create bot");
+
+            // 1. Snoozed item wakes up after ~140ms and dispatches QuestionRequired.
+            let item = h
+                .storage
+                .create_bot_item(NewBotItem {
+                    bot_id: bot.id.clone(),
+                    title: "Snooze wakeup".to_owned(),
+                    description: String::new(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "bot".to_owned(),
+                    thread_id: bot.home_thread_id.clone(),
+                    question: Some(BotItemQuestion {
+                        prompt: "Proceed later?".to_owned(),
+                        options: vec!["Yes".to_owned()],
+                        recommended_index: Some(0),
+                        allow_free_text: false,
+                    }),
+                    wait_reason: None,
+                })
+                .await
+                .expect("create snoozed item");
+            let snooze_until = (Utc::now() + chrono::Duration::milliseconds(140)).to_rfc3339();
+            let snoozed = h
+                .storage
+                .snooze_bot_item(&item.id, snooze_until)
+                .await
+                .expect("snooze item");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: snoozed.into_summary(host_id.clone()),
+            });
+
+            // Should NOT arrive immediately during the snooze window.
+            assert!(
+                timeout(Duration::from_millis(60), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "snoozed item must not push before snoozed_until"
+            );
+
+            // Should arrive shortly after snooze expires!
+            let push = timeout(Duration::from_secs(2), h.relay.pushes_rx.recv())
+                .await
+                .expect("snooze wake-up push timeout")
+                .expect("relay channel closed");
+            assert_eq!(push["notification"]["event"], "question_required");
+            assert_eq!(push["notification"]["requestId"], item.id.0);
+
+            // 2. Snoozed item answered BEFORE snooze expiry cancels the timer -> ZERO push!
+            let cancelled_item = h
+                .storage
+                .create_bot_item(NewBotItem {
+                    bot_id: bot.id.clone(),
+                    title: "Cancelled snooze".to_owned(),
+                    description: String::new(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "bot".to_owned(),
+                    thread_id: bot.home_thread_id.clone(),
+                    question: Some(BotItemQuestion {
+                        prompt: "Need reply?".to_owned(),
+                        options: vec!["OK".to_owned()],
+                        recommended_index: Some(0),
+                        allow_free_text: true,
+                    }),
+                    wait_reason: None,
+                })
+                .await
+                .expect("create cancelled snooze item");
+            let snooze_until_2 = (Utc::now() + chrono::Duration::milliseconds(140)).to_rfc3339();
+            let snoozed_2 = h
+                .storage
+                .snooze_bot_item(&cancelled_item.id, snooze_until_2)
+                .await
+                .expect("snooze item 2");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: snoozed_2.clone().into_summary(host_id.clone()),
+            });
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let answered = h
+                .storage
+                .answer_bot_item(
+                    &cancelled_item.id,
+                    Some(snoozed_2.version),
+                    Some(0),
+                    None,
+                    "owner",
+                )
+                .await
+                .expect("answer snoozed item");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: answered.into_summary(host_id),
+            });
+
+            assert!(
+                timeout(Duration::from_millis(260), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "answered snoozed item must cancel wake-up timer and send zero pushes"
+            );
+
+            h.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn duplicate_metadata_edit_on_needs_you_item_is_suppressed_until_question_or_status_changes()
+         {
+            use crate::storage::BotItemPatch;
+
+            let mut h = PushTestHarness::start(Duration::from_millis(50)).await;
+            h.desktop_activity.clear_activity();
+            let host_id = HostId(h.transport.host_id().0);
+
+            let bot = h
+                .storage
+                .create_bot_with_home(NewBotWithHome {
+                    id: None,
+                    slug: "dedup-bot".to_owned(),
+                    name: "去重助手".to_owned(),
+                    title: "Dedup".to_owned(),
+                    description: String::new(),
+                    home_dir: h
+                        ._dir
+                        .path()
+                        .join("bots/dedup-bot")
+                        .to_string_lossy()
+                        .into_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    default_model_id: None,
+                    permission_level: BotPermissionLevel::Workspace,
+                    avatar: BotAvatarConfig::default(),
+                    linked_project_ids: Vec::new(),
+                })
+                .await
+                .expect("create bot");
+
+            let item = h
+                .storage
+                .create_bot_item(NewBotItem {
+                    bot_id: bot.id.clone(),
+                    title: "Initial title".to_owned(),
+                    description: "v1".to_owned(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "bot".to_owned(),
+                    thread_id: bot.home_thread_id.clone(),
+                    question: Some(BotItemQuestion {
+                        prompt: "Question A?".to_owned(),
+                        options: vec!["Yes".to_owned(), "No".to_owned()],
+                        recommended_index: Some(0),
+                        allow_free_text: false,
+                    }),
+                    wait_reason: None,
+                })
+                .await
+                .expect("create item");
+
+            // 1. First NeedsYou event pushes.
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: item.clone().into_summary(host_id.clone()),
+            });
+            let first = timeout(Duration::from_secs(2), h.relay.pushes_rx.recv())
+                .await
+                .expect("first push timeout")
+                .expect("relay closed");
+            assert_eq!(first["notification"]["requestId"], item.id.0);
+
+            // 2. Metadata-only edit (same question) -> suppressed!
+            let edited = h
+                .storage
+                .update_bot_item(
+                    &item.id,
+                    BotItemPatch {
+                        expected_version: Some(item.version),
+                        title: Some("Updated title".to_owned()),
+                        description: Some("v2 notes".to_owned()),
+                        ..BotItemPatch::default()
+                    },
+                )
+                .await
+                .expect("metadata edit");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: edited.clone().into_summary(host_id.clone()),
+            });
+            assert!(
+                timeout(Duration::from_millis(180), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "metadata-only edit on already-notified NeedsYou item must NOT duplicate APNs push"
+            );
+
+            // 3. Updating the question itself -> pushes again!
+            let new_question = h
+                .storage
+                .update_bot_item(
+                    &item.id,
+                    BotItemPatch {
+                        expected_version: Some(edited.version),
+                        question: Some(Some(BotItemQuestion {
+                            prompt: "Question B?".to_owned(),
+                            options: vec!["Approve".to_owned()],
+                            recommended_index: Some(0),
+                            allow_free_text: true,
+                        })),
+                        ..BotItemPatch::default()
+                    },
+                )
+                .await
+                .expect("question change");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: new_question.clone().into_summary(host_id.clone()),
+            });
+            let second = timeout(Duration::from_secs(2), h.relay.pushes_rx.recv())
+                .await
+                .expect("new question push timeout")
+                .expect("relay closed");
+            assert_eq!(second["notification"]["requestId"], item.id.0);
+
+            // 4. Transition to Working clears dedup entry -> re-entering NeedsYou pushes again!
+            let working = h
+                .storage
+                .update_bot_item(
+                    &item.id,
+                    BotItemPatch {
+                        expected_version: Some(new_question.version),
+                        status: Some(BotItemStatus::Working),
+                        ..BotItemPatch::default()
+                    },
+                )
+                .await
+                .expect("mark working");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: working.clone().into_summary(host_id.clone()),
+            });
+            let re_needs = h
+                .storage
+                .update_bot_item(
+                    &item.id,
+                    BotItemPatch {
+                        expected_version: Some(working.version),
+                        status: Some(BotItemStatus::NeedsYou),
+                        ..BotItemPatch::default()
+                    },
+                )
+                .await
+                .expect("re-enter needs_you");
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: re_needs.into_summary(host_id),
+            });
+            let third = timeout(Duration::from_secs(2), h.relay.pushes_rx.recv())
+                .await
+                .expect("re-entered NeedsYou push timeout")
+                .expect("relay closed");
+            assert_eq!(third["notification"]["requestId"], item.id.0);
+
+            h.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bot_run_failed_respects_notify_policy_failures_flag() {
+            let mut h = PushTestHarness::start(Duration::from_millis(50)).await;
+            h.desktop_activity.clear_activity();
+
+            let bot = h
+                .storage
+                .create_bot_with_home(NewBotWithHome {
+                    id: None,
+                    slug: "failure-policy-bot".to_owned(),
+                    name: "告警助手".to_owned(),
+                    title: "Alert".to_owned(),
+                    description: String::new(),
+                    home_dir: h
+                        ._dir
+                        .path()
+                        .join("bots/failure-policy-bot")
+                        .to_string_lossy()
+                        .into_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    default_model_id: None,
+                    permission_level: BotPermissionLevel::Workspace,
+                    avatar: BotAvatarConfig::default(),
+                    linked_project_ids: Vec::new(),
+                })
+                .await
+                .expect("create bot");
+            let home_tid = bot.home_thread_id.clone().expect("home tid");
+
+            let make_failed = |tid: ThreadId, run_id: &str| HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq: 1,
+                    thread_id: tid,
+                    run_id: Some(RunId(run_id.to_owned())),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: ThreadEventPayload::RunFailed {
+                        message: "boom".to_owned(),
+                        error_code: None,
+                    },
+                },
+            };
+
+            // 1. Disable `failures = false` -> RunFailed MUST be suppressed.
+            let _updated = h
+                .storage
+                .update_bot(
+                    bot.id.clone(),
+                    BotPatch {
+                        notify_policy: Some(BotNotifyPolicy {
+                            failures: false,
+                            ..BotNotifyPolicy::default()
+                        }),
+                        ..BotPatch::default()
+                    },
+                )
+                .await
+                .expect("disable failures");
+            let _sent = h
+                .events_tx
+                .send(make_failed(home_tid.clone(), "run-fail-suppressed"));
+            assert!(
+                timeout(Duration::from_millis(180), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "RunFailed must be suppressed when bot.notify_policy.failures == false"
+            );
+
+            // 2. Enable `failures = true` -> RunFailed dispatches cleanly.
+            let _updated = h
+                .storage
+                .update_bot(
+                    bot.id.clone(),
+                    BotPatch {
+                        notify_policy: Some(BotNotifyPolicy {
+                            failures: true,
+                            ..BotNotifyPolicy::default()
+                        }),
+                        ..BotPatch::default()
+                    },
+                )
+                .await
+                .expect("enable failures");
+            let _sent = h
+                .events_tx
+                .send(make_failed(home_tid.clone(), "run-fail-dispatched"));
+            let push = timeout(Duration::from_secs(2), h.relay.pushes_rx.recv())
+                .await
+                .expect("RunFailed push timeout")
+                .expect("relay closed");
+            assert_eq!(push["notification"]["event"], "run_failed");
+            assert_eq!(push["notification"]["threadId"], home_tid.0);
+            assert_eq!(push["notification"]["runId"], "run-fail-dispatched");
+
+            h.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bot_channel_thread_suppresses_all_offline_apns_pushes() {
+            let mut h = PushTestHarness::start(Duration::from_millis(50)).await;
+            h.desktop_activity.clear_activity();
+            let bot = h
+                .storage
+                .create_bot_with_home(NewBotWithHome {
+                    id: None,
+                    slug: "channel-push-bot".to_owned(),
+                    name: "群聊助手".to_owned(),
+                    title: "Channel".to_owned(),
+                    description: String::new(),
+                    home_dir: h
+                        ._dir
+                        .path()
+                        .join("bots/channel-push-bot")
+                        .to_string_lossy()
+                        .into_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    default_model_id: None,
+                    permission_level: BotPermissionLevel::Workspace,
+                    avatar: BotAvatarConfig::default(),
+                    linked_project_ids: Vec::new(),
+                })
+                .await
+                .expect("create bot");
+            let channel_thread = h
+                .storage
+                .create_bot_side_thread(crate::storage::NewBotSideThread {
+                    id: None,
+                    bot_id: bot.id.clone(),
+                    project_id: bot.home_project_id.clone().expect("bot home project"),
+                    parent_thread_id: bot.home_thread_id.clone(),
+                    worktree_id: None,
+                    title: "Desktop-only group".to_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    permission_mode: pigcode_protocol::PermissionMode::ApprovalRequired,
+                    thread_kind: pigcode_protocol::BotThreadKind::BotChannel,
+                    task_state: pigcode_protocol::BotTaskState::Idle,
+                    hold_reason: None,
+                    routine_id: None,
+                    silent_unread: false,
+                    created_at: None,
+                })
+                .await
+                .expect("create bot-channel thread");
+
+            let _sent = h.events_tx.send(HostEvent::RequestPending {
+                request: pigcode_protocol::PendingRequestView {
+                    id: pigcode_protocol::RequestId("req-bot-channel-hidden".to_owned()),
+                    thread_id: channel_thread.thread_id.clone(),
+                    run_id: RunId("run-bot-channel-1".to_owned()),
+                    kind: PendingRequestKind::Approval,
+                    created_at: Utc::now().to_rfc3339(),
+                    approval: Some(pigcode_protocol::ApprovalPayload {
+                        tool_name: "shell.exec".to_owned(),
+                        summary: Some("桌面群聊私密审批".to_owned()),
+                        command: None,
+                        input: None,
+                        risk_level: None,
+                        allows_session_grant: false,
+                    }),
+                    questions: None,
+                },
+            });
+            let _sent = h.events_tx.send(HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq: 1,
+                    thread_id: channel_thread.thread_id.clone(),
+                    run_id: Some(RunId("run-bot-channel-1".to_owned())),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: ThreadEventPayload::RunCompleted {
+                        checkpoint_id: None,
+                    },
+                },
+            });
+            let _sent = h.events_tx.send(HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq: 2,
+                    thread_id: channel_thread.thread_id.clone(),
+                    run_id: Some(RunId("run-bot-channel-2".to_owned())),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: ThreadEventPayload::RunFailed {
+                        message: "channel boom".to_owned(),
+                        error_code: None,
+                    },
+                },
+            });
+
+            assert!(
+                timeout(Duration::from_millis(220), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "Desktop-only bot-channel thread must NEVER trigger offline APNs pushes"
+            );
+
+            // Round-5 P1-2: Even if a pre-upgrade `bot_reminders` row exists for a `NeedsYou`
+            // `bot_items` row tied to a `bot-channel` thread, `bot_reminders` dispatch MUST
+            // finish silently without sending any offline APNs push.
+            let channel_item = h
+                .storage
+                .create_bot_item(NewBotItem {
+                    bot_id: bot.id.clone(),
+                    title: "桌面私密群聊待办".to_owned(),
+                    description: String::new(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "bot".to_owned(),
+                    thread_id: Some(channel_thread.thread_id.clone()),
+                    question: Some(BotItemQuestion {
+                        prompt: "仅桌面可见".to_owned(),
+                        options: vec!["确定".to_owned()],
+                        recommended_index: Some(0),
+                        allow_free_text: false,
+                    }),
+                    wait_reason: None,
+                })
+                .await
+                .expect("create channel bot_item");
+            let due_item_id = channel_item.id.0.clone();
+            let raw_db = h._dir.path().join("host.db");
+            {
+                let raw_conn = rusqlite::Connection::open(&raw_db).expect("open push test db");
+                raw_conn
+                    .execute(
+                        "INSERT OR REPLACE INTO bot_reminders (item_id, generation, due_at, desktop_checked, delivered_to_json, done)
+                         VALUES (?1, 1, '2000-01-01T00:00:00.000Z', 0, '[]', 0)",
+                        rusqlite::params![due_item_id],
+                    )
+                    .expect("insert legacy bot-channel reminder");
+            }
+            let _sent = h.events_tx.send(HostEvent::BotItemChanged {
+                item: channel_item.into_summary(h.transport.host_id()),
+            });
+            assert!(
+                timeout(Duration::from_millis(260), h.relay.pushes_rx.recv())
+                    .await
+                    .is_err(),
+                "Round-5 P1-2: bot-channel BotItem reminder must NEVER dispatch an APNs push"
+            );
+
+            h.shutdown().await;
+        }
     }
 }

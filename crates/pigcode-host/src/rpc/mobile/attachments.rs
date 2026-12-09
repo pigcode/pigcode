@@ -12,7 +12,10 @@ use serde_json::Value;
 
 use crate::transport::AuthenticatedPeer;
 
-use super::{MobileRpcDispatcher, map_storage_error, parse_required_params, rpc_err, rpc_ok};
+use super::{
+    MobileRpcDispatcher, map_storage_error, parse_required_params, reject_if_bot_channel_thread,
+    rpc_err, rpc_ok,
+};
 
 /// Handles `attachment.upload` for Mobile clients, enforcing `MOBILE_MAX_IMAGE_BYTES` (5 MiB)
 /// and recording unstaged uploads against `peer.connection_id` so cross-device staging reads
@@ -34,6 +37,11 @@ pub(crate) async fn handle_attachment_upload(
         .is_some_and(|tid| tid.0.trim().is_empty())
     {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
+    }
+    if let Some(ref tid) = parsed.thread_id
+        && let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, tid).await
+    {
+        return err;
     }
 
     let trimmed = parsed.data_base64.trim();
@@ -127,6 +135,11 @@ pub(crate) async fn handle_attachment_read(
     {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
+    if let Some(ref tid) = parsed.thread_id
+        && let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, tid).await
+    {
+        return err;
+    }
 
     // Staged (thread-unbound) reads are strictly limited to the connection that uploaded them.
     if parsed.thread_id.is_none()
@@ -151,6 +164,11 @@ pub(crate) async fn handle_attachment_read(
         Ok(res) => res,
         Err(err) => return map_storage_error(id, err),
     };
+    if let Some(ref tid) = resolved.thread_id
+        && let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, tid).await
+    {
+        return err;
+    }
 
     let bytes = match tokio::fs::read(&resolved.path).await {
         Ok(b) => b,

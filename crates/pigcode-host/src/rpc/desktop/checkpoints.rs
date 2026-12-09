@@ -33,6 +33,7 @@ struct ResolvedWorkspace {
 async fn resolve_thread_workspace(
     inner: &DesktopRpcInner,
     thread_id: &ThreadId,
+    historical: bool,
 ) -> Result<ResolvedWorkspace, RpcError> {
     let thread = inner
         .deps
@@ -78,7 +79,23 @@ async fn resolve_thread_workspace(
             Some(wt) if wt.status == WorktreeStatus::Active => {
                 PathBuf::from(wt.cwd.unwrap_or(wt.path))
             }
-            _ => PathBuf::from(project_root),
+            _ => {
+                if !historical
+                    && inner
+                        .deps
+                        .storage
+                        .get_bot_by_thread(thread_id)
+                        .await
+                        .map_err(map_storage_error)?
+                        .is_some()
+                {
+                    return Err(RpcError::new(
+                        ErrorCode::NotFound,
+                        "the Bot thread's worktree is no longer available",
+                    ));
+                }
+                PathBuf::from(project_root)
+            }
         }
     } else {
         PathBuf::from(project_root)
@@ -172,7 +189,7 @@ pub(crate) async fn checkpoint_create(inner: &DesktopRpcInner, params: Option<Va
         ));
     }
 
-    let resolved = resolve_thread_workspace(inner, &parsed.thread_id).await?;
+    let resolved = resolve_thread_workspace(inner, &parsed.thread_id, false).await?;
     let captured = inner
         .deps
         .checkpoints
@@ -256,7 +273,9 @@ pub(crate) async fn checkpoint_diff(inner: &DesktopRpcInner, params: Option<Valu
         ));
     }
 
-    let resolved = resolve_thread_workspace(inner, &parsed.thread_id).await?;
+    let resolved =
+        resolve_thread_workspace(inner, &parsed.thread_id, parsed.to_checkpoint_id.is_some())
+            .await?;
     let from_cp = match &parsed.from_checkpoint_id {
         Some(id) => Some(load_thread_checkpoint(inner, &resolved.thread.id, id).await?),
         None => None,
@@ -343,7 +362,7 @@ pub(crate) async fn checkpoint_restore(
         ));
     }
 
-    let resolved = resolve_thread_workspace(inner, &parsed.thread_id).await?;
+    let resolved = resolve_thread_workspace(inner, &parsed.thread_id, false).await?;
     if inner.deps.scheduler.is_thread_busy(&resolved.thread.id)
         || inner
             .deps
