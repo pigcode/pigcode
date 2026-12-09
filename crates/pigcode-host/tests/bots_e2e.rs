@@ -605,25 +605,11 @@ async fn call_mobile_err<P: Serialize>(
 }
 
 fn failing_precheck_cmd() -> String {
-    #[cfg(windows)]
-    {
-        "exit /b 1".to_owned()
-    }
-    #[cfg(not(windows))]
-    {
-        "exit 1".to_owned()
-    }
+    "exit 1".to_owned()
 }
 
 fn passing_precheck_cmd() -> String {
-    #[cfg(windows)]
-    {
-        "exit /b 0".to_owned()
-    }
-    #[cfg(not(windows))]
-    {
-        "exit 0".to_owned()
-    }
+    "exit 0".to_owned()
 }
 
 async fn wait_for_host_event<F>(
@@ -2625,6 +2611,25 @@ async fn bot_learning_review_readd_guard_and_skill_distillation_e2e() {
         "bot-skill:<slug> body must be injected into adapter prompt: {}",
         skill_turns[0].prompt
     );
+
+    // Wait for the host's post-turn cleanup (`RunCompleted` + background auto-learning review) to
+    // settle before Step 5 appends a fresh directive for manual review; otherwise the detached
+    // post-turn hook can wake up after Step 5's append and consume the directive first.
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let audits = storage.list_bot_audit_events(&bot_id, 20).await.unwrap();
+        if audits
+            .iter()
+            .any(|ev| ev.reason.as_deref() == Some("auto post-turn learning review"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < settle_deadline,
+            "timed out waiting for post-turn auto-learning review to finish (audits={audits:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let deleted: BotSkillDeleteResult = call_desktop_ok(
         &runtime,
