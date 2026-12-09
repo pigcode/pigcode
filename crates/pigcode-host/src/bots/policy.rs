@@ -4989,6 +4989,7 @@ mod tests {
     use super::*;
     use pigcode_protocol::{BotAvatarConfig, BotCodeWorktreeMode, BotMemoryMode, BotNotifyPolicy};
     use serde_json::json;
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     fn sample_policy(

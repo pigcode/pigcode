@@ -2714,6 +2714,7 @@ pub(crate) enum HostPowerState {
 /// Parses `ioreg -n IOPMrootDomain -r -d 1` / `pmset -g ps` output to detect macOS Dark Wake
 /// (Power Nap / lid-closed maintenance wake) so background routines defer instead of draining
 /// battery while the user's Mac is asleep.
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) fn parse_macos_power_state(pmset_out: &str, ioreg_out: Option<&str>) -> HostPowerState {
     if let Some(ioreg) = ioreg_out {
