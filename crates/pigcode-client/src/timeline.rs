@@ -1678,7 +1678,8 @@ pub fn classify_tool_family(name: &str) -> ToolFamily {
     {
         return ToolFamily::Browser;
     }
-    if lower.starts_with("mcp__computer-use__")
+    if lower.starts_with("mcp__desktop-control__")
+        || lower.starts_with("mcp__computer-use__")
         || lower.starts_with("mcp__pigcode-computer-use__")
         || short.starts_with("computer_")
         || short.starts_with("computer.")
@@ -3855,6 +3856,10 @@ mod tests {
     #[test]
     fn classify_tool_family_and_summary_match_both_new_and_legacy_cua_and_browser_names() {
         for cu_tool in [
+            "mcp__desktop-control__computer_click",
+            "mcp__desktop-control__computer_open_app",
+            "mcp__desktop-control__click",
+            "MCP__DESKTOP-CONTROL__SCREENSHOT",
             "mcp__computer-use__computer_click",
             "mcp__computer-use__computer_open_app",
             "mcp__computer-use__click",
@@ -3887,6 +3892,10 @@ mod tests {
         }
 
         assert_eq!(
+            strip_mcp_tool_prefix("mcp__desktop-control__computer_click"),
+            "computer_click"
+        );
+        assert_eq!(
             strip_mcp_tool_prefix("mcp__computer-use__computer_click"),
             "computer_click"
         );
@@ -3917,11 +3926,12 @@ mod tests {
             },
         };
         let cu_items = vec![
+            mk_cu_item("0", "mcp__desktop-control__computer_click"),
             mk_cu_item("1", "mcp__computer-use__click"),
             mk_cu_item("2", "mcp__pigcode-computer-use__computer_appshot"),
         ];
         let cu_counts = summary_counts(&cu_items);
-        assert_eq!(cu_counts.computer_use, 2);
+        assert_eq!(cu_counts.computer_use, 3);
         assert_eq!(cu_counts.computer_use_app.as_deref(), Some("Calculator"));
         assert_eq!(summary_icon_kind(&cu_items), SummaryIconKind::ComputerUse);
 

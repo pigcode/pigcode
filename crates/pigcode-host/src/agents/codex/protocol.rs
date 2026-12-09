@@ -252,8 +252,8 @@ pub fn build_thread_mcp_config(
     }
 
     for srv in compiled_mcp {
-        let key = sanitize_mcp_key(&srv.name);
-        if key.is_empty() {
+        let key = sanitize_mcp_key(crate::computer_use::compiled_mcp_wire_name(srv));
+        if key.is_empty() || key.eq_ignore_ascii_case(MCP_SERVER_NAME) {
             continue;
         }
         let entry = match &srv.transport {
@@ -264,6 +264,7 @@ pub fn build_thread_mcp_config(
                 env,
             } => {
                 let mut m = Map::new();
+                m.insert("enabled".to_owned(), json!(true));
                 m.insert("command".to_owned(), json!(command));
                 if !args.is_empty() {
                     m.insert("args".to_owned(), json!(args));
@@ -279,6 +280,7 @@ pub fn build_thread_mcp_config(
             CompiledMcpTransport::Http { url, headers }
             | CompiledMcpTransport::Sse { url, headers } => {
                 let mut m = Map::new();
+                m.insert("enabled".to_owned(), json!(true));
                 m.insert("url".to_owned(), json!(url));
                 if !headers.is_empty() {
                     m.insert("http_headers".to_owned(), json!(headers));
@@ -286,7 +288,7 @@ pub fn build_thread_mcp_config(
                 Value::Object(m)
             }
         };
-        servers.insert(key, entry);
+        servers.entry(key).or_insert(entry);
     }
 
     if servers.is_empty() {
@@ -956,6 +958,75 @@ mod tests {
         assert_eq!(
             payload["answers"]["q1"]["answers"],
             json!(["Option A", "extra"])
+        );
+    }
+
+    #[test]
+    fn thread_mcp_config_maps_computer_use_wire_key_and_sets_enabled_true() {
+        use crate::computer_use::{
+            BUILTIN_BROWSER_USE_MCP_ID, BUILTIN_BROWSER_USE_SERVER_NAME,
+            BUILTIN_COMPUTER_USE_MCP_ID, BUILTIN_COMPUTER_USE_SERVER_NAME,
+            BUILTIN_COMPUTER_USE_WIRE_NAME,
+        };
+
+        let compiled = vec![
+            CompiledMcpServer {
+                id: BUILTIN_COMPUTER_USE_MCP_ID.to_owned(),
+                name: BUILTIN_COMPUTER_USE_SERVER_NAME.to_owned(),
+                transport: CompiledMcpTransport::Http {
+                    url: "http://127.0.0.1:4100/mcp/abc/computer-use".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            },
+            CompiledMcpServer {
+                id: BUILTIN_BROWSER_USE_MCP_ID.to_owned(),
+                name: BUILTIN_BROWSER_USE_SERVER_NAME.to_owned(),
+                transport: CompiledMcpTransport::Http {
+                    url: "http://127.0.0.1:4100/mcp/abc/browser-use".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            },
+            CompiledMcpServer {
+                id: "mcp_custom".to_owned(),
+                name: "my.tool".to_owned(),
+                transport: CompiledMcpTransport::Stdio {
+                    command: "npx".to_owned(),
+                    args: vec!["-y".to_owned(), "demo-mcp".to_owned()],
+                    cwd: None,
+                    env: BTreeMap::from([("TOKEN".to_owned(), "secret".to_owned())]),
+                },
+            },
+        ];
+
+        let cfg = build_thread_mcp_config(None, &compiled).expect("mcp config");
+        let servers = cfg["mcp_servers"].as_object().expect("mcp_servers object");
+
+        assert!(
+            !servers.contains_key("computer-use"),
+            "must not emit colliding `computer-use` key"
+        );
+        assert_eq!(
+            servers[BUILTIN_COMPUTER_USE_WIRE_NAME],
+            json!({
+                "enabled": true,
+                "url": "http://127.0.0.1:4100/mcp/abc/computer-use",
+            })
+        );
+        assert_eq!(
+            servers["browser-use"],
+            json!({
+                "enabled": true,
+                "url": "http://127.0.0.1:4100/mcp/abc/browser-use",
+            })
+        );
+        assert_eq!(
+            servers["my_tool"],
+            json!({
+                "enabled": true,
+                "command": "npx",
+                "args": ["-y", "demo-mcp"],
+                "env": { "TOKEN": "secret" },
+            })
         );
     }
 }

@@ -411,9 +411,10 @@ impl CompiledMcpServer {
         }
     }
 
-    /// Serializes this server into ACP's `session/new` `mcpServers[]` wire object.
+    /// Serializes this server into ACP's `session/new` `mcpServers[]` wire object using `wire_name`
+    /// as the ACP server `"name"`.
     #[must_use]
-    pub fn to_acp_json(&self) -> Value {
+    pub fn to_acp_json_with_name(&self, wire_name: &str) -> Value {
         match &self.transport {
             CompiledMcpTransport::Stdio {
                 command, args, env, ..
@@ -423,7 +424,7 @@ impl CompiledMcpServer {
                     .map(|(k, v)| json!({ "name": k, "value": v }))
                     .collect();
                 json!({
-                    "name": self.name,
+                    "name": wire_name,
                     "command": command,
                     "args": args,
                     "env": env_list,
@@ -436,7 +437,7 @@ impl CompiledMcpServer {
                     .collect();
                 json!({
                     "type": "http",
-                    "name": self.name,
+                    "name": wire_name,
                     "url": url,
                     "headers": header_list,
                 })
@@ -448,12 +449,19 @@ impl CompiledMcpServer {
                     .collect();
                 json!({
                     "type": "sse",
-                    "name": self.name,
+                    "name": wire_name,
                     "url": url,
                     "headers": header_list,
                 })
             }
         }
+    }
+
+    /// Serializes this server into ACP's `session/new` `mcpServers[]` wire object using its
+    /// canonical agent MCP wire name.
+    #[must_use]
+    pub fn to_acp_json(&self) -> Value {
+        self.to_acp_json_with_name(crate::computer_use::compiled_mcp_wire_name(self))
     }
 }
 

@@ -978,9 +978,14 @@ impl McpManager {
         let mut effective = Vec::new();
         for (_rank, server) in ranked {
             let key = server.name.to_ascii_lowercase();
-            if seen_names.insert(key) {
-                effective.push(server);
+            let wire_key =
+                crate::computer_use::compiled_mcp_wire_name(&server).to_ascii_lowercase();
+            if seen_names.contains(&key) || seen_names.contains(&wire_key) {
+                continue;
             }
+            seen_names.insert(key);
+            seen_names.insert(wire_key);
+            effective.push(server);
         }
 
         let fingerprint = compute_mcp_fingerprint(&effective);
@@ -996,10 +1001,15 @@ impl McpManager {
     ) -> Value {
         let mut servers_map = Map::new();
         for server in compiled {
-            if server.name.eq_ignore_ascii_case(MCP_SERVER_NAME) {
+            let wire_name = crate::computer_use::compiled_mcp_wire_name(server);
+            if server.name.eq_ignore_ascii_case(MCP_SERVER_NAME)
+                || wire_name.eq_ignore_ascii_case(MCP_SERVER_NAME)
+            {
                 continue;
             }
-            servers_map.insert(server.name.clone(), server.to_claude_entry_json());
+            servers_map
+                .entry(wire_name.to_owned())
+                .or_insert_with(|| server.to_claude_entry_json());
         }
         if let Some(endpoint) = bridge {
             let bridge_json = endpoint.claude_mcp_config_json(MCP_SERVER_NAME);
@@ -1635,18 +1645,27 @@ fn precedence_rank(entry: &McpServerEntry) -> u8 {
 }
 
 fn apply_shadowing(entries: &mut [McpServerEntry]) {
-    // Determine the highest-precedence enabled winner for each server name (case-insensitive).
+    // Determine the highest-precedence enabled winner for each server name (case-insensitive),
+    // including any distinct agent wire key reserved by an enabled built-in server.
     let mut winners: HashMap<String, (u8, String)> = HashMap::new();
     for entry in entries.iter() {
         if !entry.enabled {
             continue;
         }
         let rank = precedence_rank(entry);
-        let key = entry.name.to_ascii_lowercase();
-        match winners.get(&key) {
-            Some((best_rank, _)) if *best_rank <= rank => {}
-            _ => {
-                winners.insert(key, (rank, entry.id.clone()));
+        let mut keys = vec![entry.name.to_ascii_lowercase()];
+        if entry.id == crate::computer_use::BUILTIN_COMPUTER_USE_MCP_ID {
+            let wire_key = crate::computer_use::BUILTIN_COMPUTER_USE_WIRE_NAME.to_ascii_lowercase();
+            if wire_key != keys[0] {
+                keys.push(wire_key);
+            }
+        }
+        for key in keys {
+            match winners.get(&key) {
+                Some((best_rank, _)) if *best_rank <= rank => {}
+                _ => {
+                    winners.insert(key, (rank, entry.id.clone()));
+                }
             }
         }
     }
@@ -3590,6 +3609,218 @@ args = ["--from-codex"]
         assert!(
             mgr.delete("external:claude-plugin:playwright-claude-plugins-official:playwright")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn builtin_computer_use_uses_desktop_control_wire_key_and_blocks_collisions() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use crate::agents::acp::permissions::build_acp_mcp_servers_with_diagnostics;
+        use crate::agents::codex::protocol::build_thread_mcp_config;
+        use crate::computer_use::{
+            BUILTIN_BROWSER_USE_MCP_ID, BUILTIN_BROWSER_USE_SERVER_NAME,
+            BUILTIN_COMPUTER_USE_MCP_ID, BUILTIN_COMPUTER_USE_SERVER_NAME,
+            BUILTIN_COMPUTER_USE_WIRE_NAME,
+        };
+
+        let dir = TempDir::new().expect("tempdir");
+
+        // External Codex config defines `[mcp_servers.computer-use]` (stdio) and external Claude
+        // config defines `"desktop-control"` (stdio) to verify both UI name and wire key collision
+        // protection when `builtin:computer-use` is enabled.
+        let codex_path = dir.path().join("codex.toml");
+        fs::write(
+            &codex_path,
+            r#"
+[mcp_servers.computer-use]
+command = "codex-cu-stdio"
+args = ["--stdio"]
+"#,
+        )
+        .unwrap();
+
+        let claude_path = dir.path().join("claude.json");
+        fs::write(
+            &claude_path,
+            json!({
+                "mcpServers": {
+                    "desktop-control": { "command": "ext-desktop-control", "args": ["--ext"] },
+                    "custom-ok": { "command": "ext-custom", "args": [] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = test_manager(
+            &dir,
+            McpScanRoots {
+                claude_config_path: Some(claude_path),
+                codex_config_path: Some(codex_path),
+                ..McpScanRoots::default()
+            },
+        );
+
+        let cu_url = "http://127.0.0.1:41234/mcp/test/computer-use";
+        let bu_url = "http://127.0.0.1:41234/mcp/test/browser-use";
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41234);
+
+        mgr.register_toggleable_builtin(ToggleableBuiltinMcp {
+            id: BUILTIN_COMPUTER_USE_MCP_ID.to_owned(),
+            name: BUILTIN_COMPUTER_USE_SERVER_NAME.to_owned(),
+            endpoint: McpBridgeEndpoint {
+                addr,
+                path: "/mcp/test/computer-use".to_owned(),
+                url: cu_url.to_owned(),
+            },
+            default_enabled: true,
+            tools: Vec::new(),
+        });
+        mgr.register_toggleable_builtin(ToggleableBuiltinMcp {
+            id: BUILTIN_BROWSER_USE_MCP_ID.to_owned(),
+            name: BUILTIN_BROWSER_USE_SERVER_NAME.to_owned(),
+            endpoint: McpBridgeEndpoint {
+                addr,
+                path: "/mcp/test/browser-use".to_owned(),
+                url: bu_url.to_owned(),
+            },
+            default_enabled: true,
+            tools: Vec::new(),
+        });
+
+        // 1. UI listing preserves clean user-facing `"computer-use"` name and marks conflicting
+        //    external `"computer-use"` and `"desktop-control"` entries as shadowed.
+        let listed = mgr.list(None, None, false).expect("list");
+        let cu_entry = listed
+            .servers
+            .iter()
+            .find(|s| s.id == BUILTIN_COMPUTER_USE_MCP_ID)
+            .expect("builtin:computer-use entry");
+        assert_eq!(cu_entry.name, "computer-use");
+        assert!(cu_entry.enabled);
+        assert_eq!(cu_entry.shadowed_by, None);
+
+        let ext_cu = listed
+            .servers
+            .iter()
+            .find(|s| s.id == "external:codex:computer-use")
+            .expect("external codex computer-use");
+        assert_eq!(
+            ext_cu.shadowed_by.as_deref(),
+            Some(BUILTIN_COMPUTER_USE_MCP_ID)
+        );
+        let ext_dc = listed
+            .servers
+            .iter()
+            .find(|s| s.id == "external:claude:desktop-control")
+            .expect("external claude desktop-control");
+        assert_eq!(
+            ext_dc.shadowed_by.as_deref(),
+            Some(BUILTIN_COMPUTER_USE_MCP_ID)
+        );
+
+        // 2. Session compilation reserves BOTH `"computer-use"` and `"desktop-control"` for rank-0
+        //    `builtin:computer-use`, excluding external collisions while keeping unrelated servers.
+        let (compiled, _) = mgr.compile_for_session(None, None, None).expect("compile");
+        assert!(
+            compiled
+                .iter()
+                .any(|s| s.id == BUILTIN_COMPUTER_USE_MCP_ID && s.name == "computer-use")
+        );
+        assert!(
+            compiled
+                .iter()
+                .any(|s| s.id == BUILTIN_BROWSER_USE_MCP_ID && s.name == "browser-use")
+        );
+        assert!(compiled.iter().any(|s| s.name == "custom-ok"));
+        assert!(
+            !compiled
+                .iter()
+                .any(|s| s.id == "external:codex:computer-use"),
+            "external codex computer-use must be excluded when builtin:computer-use is enabled"
+        );
+        assert!(
+            !compiled
+                .iter()
+                .any(|s| s.id == "external:claude:desktop-control"),
+            "external desktop-control must be excluded to prevent wire collision with builtin:computer-use"
+        );
+
+        // 3. Claude `--mcp-config` JSON uses `"desktop-control"` wire key, NEVER reserved `"computer-use"`.
+        let claude_json = McpManager::build_claude_mcp_config_json(None, &compiled);
+        let claude_servers = claude_json["mcpServers"]
+            .as_object()
+            .expect("claude mcpServers object");
+        assert!(
+            !claude_servers.contains_key("computer-use"),
+            "Claude --mcp-config must never emit reserved key `computer-use`"
+        );
+        assert_eq!(
+            claude_servers[BUILTIN_COMPUTER_USE_WIRE_NAME]["url"],
+            cu_url
+        );
+        assert_eq!(claude_servers["browser-use"]["url"], bu_url);
+        assert_eq!(claude_servers["custom-ok"]["command"], "ext-custom");
+
+        // 4. Codex `config.mcp_servers` uses `"desktop-control"` wire key + `"enabled": true`.
+        let codex_cfg = build_thread_mcp_config(None, &compiled).expect("codex mcp config");
+        let codex_servers = codex_cfg["mcp_servers"]
+            .as_object()
+            .expect("codex mcp_servers object");
+        assert!(
+            !codex_servers.contains_key("computer-use"),
+            "Codex config.mcp_servers must never collide with ~/.codex/config.toml `computer-use`"
+        );
+        assert_eq!(codex_servers[BUILTIN_COMPUTER_USE_WIRE_NAME]["url"], cu_url);
+        assert_eq!(
+            codex_servers[BUILTIN_COMPUTER_USE_WIRE_NAME]["enabled"],
+            json!(true)
+        );
+        assert_eq!(codex_servers["browser-use"]["url"], bu_url);
+        assert_eq!(codex_servers["browser-use"]["enabled"], json!(true));
+        assert_eq!(codex_servers["custom-ok"]["enabled"], json!(true));
+
+        // 5. ACP `mcpServers` array uses `"name": "desktop-control"`, NOT `"computer-use"`.
+        let acp_outcome =
+            build_acp_mcp_servers_with_diagnostics(None, &compiled, true, true, None, &[]);
+        let acp_names: Vec<&str> = acp_outcome
+            .servers
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(
+            !acp_names.contains(&"computer-use"),
+            "ACP mcpServers must not emit `computer-use`, got {acp_names:?}"
+        );
+        let acp_dc = acp_outcome
+            .servers
+            .iter()
+            .find(|s| s["name"] == BUILTIN_COMPUTER_USE_WIRE_NAME)
+            .expect("ACP desktop-control entry");
+        assert_eq!(acp_dc["type"], "http");
+        assert_eq!(acp_dc["url"], cu_url);
+        assert!(acp_names.contains(&"browser-use"));
+
+        // 6. Disabling `builtin:computer-use` lifts the wire-name reservation so external
+        //    `"desktop-control"` compiles cleanly.
+        mgr.toggle(
+            McpToggleParams {
+                id: BUILTIN_COMPUTER_USE_MCP_ID.to_owned(),
+                enabled: false,
+                project_id: None,
+            },
+            None,
+        )
+        .expect("toggle builtin cu off");
+        let (compiled_off, _) = mgr
+            .compile_for_session(None, None, None)
+            .expect("compile after disabling builtin cu");
+        assert!(
+            compiled_off
+                .iter()
+                .any(|s| s.id == "external:claude:desktop-control"),
+            "external desktop-control must be compiled when builtin:computer-use is disabled"
         );
     }
 }

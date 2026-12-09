@@ -5580,6 +5580,11 @@ Body text.
             .expect("read computer-use detail");
         let cu_body = cu_detail.skill.body.as_str();
         assert!(cu_body.contains("computer_*"));
+        assert!(cu_body.contains("desktop-control"));
+        assert!(cu_body.contains("mcp__desktop-control__computer_*"));
+        assert!(cu_body.contains(
+            "ToolSearch(\"computer_windows computer_open_app computer_ax_snapshot computer_click\")"
+        ));
         assert!(cu_body.contains("cua-driver"));
 
         let bu = listed

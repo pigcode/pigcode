@@ -15211,7 +15211,12 @@ pub(crate) fn classify_automation_tool(
             | "computer_clipboard"
             | "computer_run"
     );
-    let is_computer_server = lower.starts_with("mcp__computer-use__")
+    let is_computer_server = lower.starts_with("mcp__desktop-control__")
+        || lower == "desktop-control"
+        || lower.starts_with("desktop-control/")
+        || lower.starts_with("desktop-control:")
+        || lower.starts_with("desktop-control.")
+        || lower.starts_with("mcp__computer-use__")
         || lower == "computer-use"
         || lower.starts_with("computer-use/")
         || lower.starts_with("computer-use:")

@@ -383,22 +383,40 @@ pub fn build_acp_mcp_servers_with_diagnostics(
     }
 
     for server in compiled_mcp {
-        let key = server.name.trim().to_ascii_lowercase();
-        if key.is_empty() || key == MCP_SERVER_NAME || seen_names.contains(&key) {
+        let wire_name = crate::computer_use::compiled_mcp_wire_name(server).trim();
+        let key = wire_name.to_ascii_lowercase();
+        let display_key = server.name.trim().to_ascii_lowercase();
+        if key.is_empty()
+            || key == MCP_SERVER_NAME
+            || display_key == MCP_SERVER_NAME
+            || seen_names.contains(&key)
+            || (!display_key.is_empty() && seen_names.contains(&display_key))
+        {
             continue;
         }
         match &server.transport {
             CompiledMcpTransport::Stdio { .. } => {
-                outcome.servers.push(server.to_acp_json());
+                outcome
+                    .servers
+                    .push(server.to_acp_json_with_name(wire_name));
                 seen_names.insert(key);
+                if !display_key.is_empty() {
+                    seen_names.insert(display_key);
+                }
             }
             CompiledMcpTransport::Http { .. } => {
                 if supports_http_mcp {
-                    outcome.servers.push(server.to_acp_json());
+                    outcome
+                        .servers
+                        .push(server.to_acp_json_with_name(wire_name));
                     seen_names.insert(key);
+                    if !display_key.is_empty() {
+                        seen_names.insert(display_key);
+                    }
                 } else {
                     warn!(
                         server = %server.name,
+                        wire_name = %wire_name,
                         transport = "http",
                         "skipping compiled HTTP MCP server unsupported by target ACP agent"
                     );
@@ -407,11 +425,17 @@ pub fn build_acp_mcp_servers_with_diagnostics(
             }
             CompiledMcpTransport::Sse { .. } => {
                 if supports_sse_mcp {
-                    outcome.servers.push(server.to_acp_json());
+                    outcome
+                        .servers
+                        .push(server.to_acp_json_with_name(wire_name));
                     seen_names.insert(key);
+                    if !display_key.is_empty() {
+                        seen_names.insert(display_key);
+                    }
                 } else {
                     warn!(
                         server = %server.name,
+                        wire_name = %wire_name,
                         transport = "sse",
                         "skipping compiled SSE MCP server unsupported by target ACP agent"
                     );

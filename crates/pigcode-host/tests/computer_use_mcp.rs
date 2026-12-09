@@ -2192,11 +2192,16 @@ async fn audit_round3_live_policy_reload_privacy_redaction_and_plan_mode() {
 #[tokio::test]
 async fn desktop_runtime_enables_computer_use_by_default_respects_override_and_exposes_clean_names()
 {
+    use pigcode_host::agents::acp::permissions::build_acp_mcp_servers_with_diagnostics;
+    use pigcode_host::agents::codex::protocol::build_thread_mcp_config;
+    use pigcode_host::capabilities::McpManager;
     use pigcode_host::computer_use::{
         BUILTIN_BROWSER_USE_SERVER_NAME, BUILTIN_COMPUTER_USE_SERVER_NAME,
+        BUILTIN_COMPUTER_USE_WIRE_NAME,
     };
 
     assert_eq!(BUILTIN_COMPUTER_USE_SERVER_NAME, "computer-use");
+    assert_eq!(BUILTIN_COMPUTER_USE_WIRE_NAME, "desktop-control");
     assert_eq!(BUILTIN_BROWSER_USE_SERVER_NAME, "browser-use");
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2249,8 +2254,64 @@ async fn desktop_runtime_enables_computer_use_by_default_respects_override_and_e
         assert!(names.contains(&"computer-use"));
         assert!(names.contains(&"browser-use"));
 
-        // MCP initialize reports the clean serverInfo.name.
+        // Agent wire configs map `builtin:computer-use` to `"desktop-control"` across Claude,
+        // Codex, and ACP so neither Claude's reserved `"computer-use"` block nor Codex's
+        // `~/.codex/config.toml` stdio collision triggers, while UI display stays `"computer-use"`.
+        let bridge_ep = runtime.mcp_endpoint().expect("mcp bridge endpoint");
         let cu_sub = runtime.computer_use().expect("cu subsystem");
+
+        let claude_cfg = McpManager::build_claude_mcp_config_json(Some(&bridge_ep), &compiled);
+        let claude_servers = claude_cfg["mcpServers"]
+            .as_object()
+            .expect("claude mcpServers");
+        assert!(!claude_servers.contains_key("computer-use"));
+        assert_eq!(
+            claude_servers[BUILTIN_COMPUTER_USE_WIRE_NAME]["url"],
+            cu_sub.computer_use_endpoint().url
+        );
+        assert_eq!(
+            claude_servers["browser-use"]["url"],
+            cu_sub.browser_use_endpoint().url
+        );
+
+        let codex_cfg =
+            build_thread_mcp_config(Some(&bridge_ep), &compiled).expect("codex mcp config");
+        let codex_servers = codex_cfg["mcp_servers"]
+            .as_object()
+            .expect("codex mcp_servers");
+        assert!(!codex_servers.contains_key("computer-use"));
+        assert_eq!(
+            codex_servers[BUILTIN_COMPUTER_USE_WIRE_NAME]["url"],
+            cu_sub.computer_use_endpoint().url
+        );
+        assert_eq!(
+            codex_servers[BUILTIN_COMPUTER_USE_WIRE_NAME]["enabled"],
+            json!(true)
+        );
+        assert_eq!(
+            codex_servers["browser-use"]["url"],
+            cu_sub.browser_use_endpoint().url
+        );
+        assert_eq!(codex_servers["browser-use"]["enabled"], json!(true));
+
+        let acp_outcome = build_acp_mcp_servers_with_diagnostics(
+            Some(&bridge_ep),
+            &compiled,
+            true,
+            true,
+            None,
+            &[],
+        );
+        let acp_names: Vec<&str> = acp_outcome
+            .servers
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(!acp_names.contains(&"computer-use"));
+        assert!(acp_names.contains(&BUILTIN_COMPUTER_USE_WIRE_NAME));
+        assert!(acp_names.contains(&"browser-use"));
+
+        // MCP initialize reports the clean serverInfo.name.
         let cu_init = post_mcp_jsonrpc(
             &cu_sub.computer_use_endpoint().url,
             json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),

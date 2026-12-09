@@ -18403,6 +18403,11 @@ new file mode 100644
         use crate::state_sync::classify_automation_tool;
 
         for (tool, expected_bare) in [
+            ("mcp__desktop-control__computer_click", "computer_click"),
+            ("mcp__desktop-control__computer_appshot", "computer_appshot"),
+            ("mcp__desktop-control__click", "click"),
+            ("MCP__DESKTOP-CONTROL__SCREENSHOT", "SCREENSHOT"),
+            ("desktop-control/computer_click", "computer_click"),
             ("mcp__computer-use__computer_open_app", "computer_open_app"),
             ("mcp__computer-use__click", "click"),
             ("MCP__COMPUTER-USE__SCREENSHOT", "SCREENSHOT"),

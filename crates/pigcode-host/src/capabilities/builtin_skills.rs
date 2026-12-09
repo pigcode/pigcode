@@ -125,7 +125,7 @@ metadata:
 
 # Computer Use 桌面控制规范
 
-> **通道优先级（强制）**：当内置 `computer-use` MCP 工具（`computer_*`）已启用时，**必须优先使用内置 `computer_*` 工具集**完成全部桌面应用观察与操控，**不要**改用外部 `cua-driver` MCP、手写 Playwright 脚本或临时的 AppleScript / shell GUI 脚本替代。
+> **通道优先级（强制）**：当内置 `computer-use` MCP 工具（`computer_*`，在内置 `desktop-control` MCP 通道下暴露，如 `mcp__desktop-control__computer_*`；若工具处于延迟加载状态，请先调用 `ToolSearch("computer_windows computer_open_app computer_ax_snapshot computer_click")`）已启用时，**必须优先使用内置 `computer_*` 工具集**完成全部桌面应用观察与操控，**不要**改用外部 `cua-driver` MCP、手写 Playwright 脚本或临时的 AppleScript / shell GUI 脚本替代。
 
 ## 1. 先查权限与窗口，严格后台定向
 1. 调用 `computer_permissions` 与 `computer_windows` 获取可用窗口及其 `windowId`（附带 `subrole`、`textPreview`、`isMain`、`onscreen`）；需要启动或切换应用时使用 `computer_open_app` / `computer_focus_app`。

@@ -64,8 +64,27 @@ use local_chrome::{LocalChromeTabs, Source as ChromeSource};
 /// Canonical toggleable built-in MCP ID for OS Computer Use (`builtin:computer-use`).
 pub const BUILTIN_COMPUTER_USE_MCP_ID: &str = "builtin:computer-use";
 
-/// Canonical MCP server name exposed to Agents for OS Computer Use.
+/// Canonical user-facing MCP server name for OS Computer Use (Settings UI, `$` popup, `serverInfo`).
 pub const BUILTIN_COMPUTER_USE_SERVER_NAME: &str = "computer-use";
+
+/// Agent MCP wire key for OS Computer Use (`desktop-control`).
+///
+/// Claude Code 2.1.x hard-blocks `"computer-use"` as a reserved MCP server name, and Codex CLI
+/// ships its own `[mcp_servers.computer-use]` stdio entry in `~/.codex/config.toml` that collides
+/// with HTTP `url` overrides. Using `"desktop-control"` strictly on the agent wire preserves the
+/// user-facing `"computer-use"` name with zero `pigcode-` prefix.
+pub const BUILTIN_COMPUTER_USE_WIRE_NAME: &str = "desktop-control";
+
+/// Returns the MCP server key sent over the wire to Coding Agents (Claude Code, Codex, ACP) for
+/// `server`, keeping user-facing [`crate::capabilities::CompiledMcpServer::name`] unchanged.
+#[must_use]
+pub fn compiled_mcp_wire_name(server: &crate::capabilities::CompiledMcpServer) -> &str {
+    if server.id == BUILTIN_COMPUTER_USE_MCP_ID {
+        BUILTIN_COMPUTER_USE_WIRE_NAME
+    } else {
+        server.name.as_str()
+    }
+}
 
 /// Sub-route prefix mounted under `/mcp/<uuid>/computer-use`.
 pub const COMPUTER_USE_SUBROUTE_PREFIX: &str = "computer-use";
