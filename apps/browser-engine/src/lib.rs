@@ -14,6 +14,7 @@
 pub mod ax_prune;
 pub mod cdp;
 pub mod cef_runtime;
+pub mod chrome_import;
 pub mod ipc;
 pub mod profile;
 pub mod recorder;
@@ -33,7 +34,14 @@ pub use cdp::{
 pub use cef_runtime::{
     CefOsrConfig, CefRuntimeProbe, TARGET_CEF_MAJOR_VERSION, default_lazy_cef_dir,
     discover_cef_runtime_dir, discover_cef_sidecar_executable, has_cef_dynamic_library,
-    probe_cef_runtime, spawn_cef_sidecar, verify_bundle_sha256,
+    probe_cef_runtime, spawn_cef_sidecar, spawn_cef_sidecar_with_options, verify_bundle_sha256,
+};
+pub use chrome_import::{
+    ChromeCookieParam, ChromeCookieReadResult, ChromeImportError, ChromeImportReport,
+    ChromeLocalStorageRecord, ChromeProfileSource, CookieDecryptor, decrypt_chrome_v10_cbc,
+    decrypt_chrome_windows_gcm, derive_chrome_cbc_key, discover_chrome_local_storage_origins,
+    discover_chrome_profile, discover_chrome_profile_in, import_chrome_login_state,
+    read_chrome_cookies_from_profile, standard_chrome_user_data_dirs,
 };
 pub use ipc::{
     BrowserCommand, BrowserEvent, ColorGamut, FrameDelivery, ImeCursorRect, InputForwardEvent,

@@ -396,7 +396,7 @@ impl SettingsSection {
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
             Self::BrowserUse => "浏览器控制",
-            Self::ComputerUse => "桌面控制",
+            Self::ComputerUse => "电脑控制",
             Self::Daemon => "守护进程与中继",
         }
     }
@@ -2535,15 +2535,6 @@ pub struct QueuedFollowUp {
     pub plan_mode: bool,
 }
 
-/// One read-only HTTP(S) bookmark imported from system Chrome/Edge/Brave/Arc `Bookmarks` JSON.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportedBookmark {
-    pub title: String,
-    pub url: String,
-    pub source: String,
-}
-
 pub struct SettingsState {
     pub section: SettingsSection,
     pub search_edit: TextEdit,
@@ -2651,23 +2642,22 @@ pub struct SettingsState {
     pub appearance_code_size_edit: TextEdit,
     // Computer Use & Built-in Browser policy settings (persisted to `<profileDir>/computer-use.json`)
     pub cu_config: pigcode_computer_use::ComputerUseConfig,
-    pub cu_allow_app_edit: TextEdit,
     pub cu_hotkey_edit: TextEdit,
     pub browser_homepage_edit: TextEdit,
     pub browser_managed_binary_edit: TextEdit,
     pub browser_remote_cdp_edit: TextEdit,
     pub browser_route_agent_to_builtin: bool,
-    // Persistent site permissions (`<profileDir>/browser-site-permissions.json`) & imported bookmarks
+    pub browser_html_click_opens_browser: bool,
+    pub browser_ignore_certificate_errors: bool,
+    pub browser_default_browser_menu_open: bool,
+    pub browser_chrome_import_in_progress: bool,
+    pub browser_chrome_import_status: Option<String>,
+    pub browser_clear_all_confirm_open: bool,
+    pub show_cua_composer_entry: bool,
+    // Persistent site permissions (`<profileDir>/browser-site-permissions.json`)
     pub browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore,
-    pub browser_perm_origin_edit: TextEdit,
-    pub browser_perm_kind: pigcode_browser_engine::SitePermissionKind,
-    pub browser_perm_kind_menu_open: bool,
     pub cef_runtime_ready: bool,
     pub local_chrome_devtools_ready: bool,
-    pub browser_bookmarks: Vec<ImportedBookmark>,
-    pub browser_bookmarks_status: Option<String>,
-    pub browser_advanced_open: bool,
-    pub cu_advanced_open: bool,
 }
 
 impl SettingsState {
@@ -3892,23 +3882,22 @@ impl SettingsState {
             appearance_content_size_edit: TextEdit::new("14"),
             appearance_code_size_edit: TextEdit::new("13"),
             cu_config: pigcode_computer_use::ComputerUseConfig::default(),
-            cu_allow_app_edit: TextEdit::new(""),
             cu_hotkey_edit: TextEdit::new("Ctrl+Shift+Esc"),
             browser_homepage_edit: TextEdit::new("https://www.baidu.com"),
             browser_managed_binary_edit: TextEdit::new(""),
             browser_remote_cdp_edit: TextEdit::new(""),
             browser_route_agent_to_builtin: true,
+            browser_html_click_opens_browser: false,
+            browser_ignore_certificate_errors: false,
+            browser_default_browser_menu_open: false,
+            browser_chrome_import_in_progress: false,
+            browser_chrome_import_status: None,
+            browser_clear_all_confirm_open: false,
+            show_cua_composer_entry: true,
             browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore::default(
             ),
-            browser_perm_origin_edit: TextEdit::new(""),
-            browser_perm_kind: pigcode_browser_engine::SitePermissionKind::Camera,
-            browser_perm_kind_menu_open: false,
             cef_runtime_ready: false,
             local_chrome_devtools_ready: false,
-            browser_bookmarks: Vec::new(),
-            browser_bookmarks_status: None,
-            browser_advanced_open: false,
-            cu_advanced_open: false,
         }
     }
 }
@@ -5481,6 +5470,11 @@ pub struct DesktopState {
     pub composer_dock_height: f32,
     /// Completion toasts pushed by off-UI-thread maintenance workers (e.g. browser data wipe).
     pub pending_background_toasts: Arc<Mutex<VecDeque<String>>>,
+    /// Completion results pushed by the background Chrome login-state importer worker.
+    pub pending_chrome_import_results:
+        Arc<Mutex<VecDeque<Result<pigcode_browser_engine::ChromeImportReport, String>>>>,
+    /// Active file-tree right-click context menu (`(rel_path, [x, y])`).
+    pub file_tree_context_menu: Option<(String, [f32; 2])>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -5977,6 +5971,8 @@ impl Default for DesktopState {
             conversation_col_size: [760.0, 740.0],
             composer_dock_height: 136.0,
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
+            pending_chrome_import_results: Arc::new(Mutex::new(VecDeque::new())),
+            file_tree_context_menu: None,
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -6235,6 +6231,8 @@ impl DesktopState {
             conversation_col_size: [760.0, 740.0],
             composer_dock_height: 136.0,
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
+            pending_chrome_import_results: Arc::new(Mutex::new(VecDeque::new())),
+            file_tree_context_menu: None,
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -6872,7 +6870,8 @@ impl DesktopState {
         self.sidebar_open = true;
         self.settings.section = section;
         self.settings.agent_version_picker_open = false;
-        self.settings.browser_perm_kind_menu_open = false;
+        self.settings.browser_default_browser_menu_open = false;
+        self.settings.browser_clear_all_confirm_open = false;
         self.workbench.browser_pane.handle_focus_change(false);
         self.sync_cua_live_streams_for_active_view();
         self.general_defaults_menu = None;

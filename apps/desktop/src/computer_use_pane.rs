@@ -1053,23 +1053,6 @@ impl ComputerUsePaneState {
         }
     }
 
-    pub fn toggle_exclude_self_from_capture(&mut self) {
-        self.exclude_self_from_capture = !self.exclude_self_from_capture;
-        #[cfg(not(target_os = "macos"))]
-        if let Some(cb) = &self.set_exclude_cb {
-            cb(self.exclude_self_from_capture);
-        }
-        #[cfg(target_os = "macos")]
-        let _ = &self.set_exclude_cb;
-        if let Some(wn) = self.own_window_number {
-            if self.exclude_self_from_capture {
-                self.excluded_windows.add(u64::from(wn));
-            } else {
-                self.excluded_windows.remove(u64::from(wn));
-            }
-        }
-    }
-
     pub fn trip_or_reset_kill_switch(&mut self) {
         if self.kill_switch.is_tripped() {
             self.kill_switch.reset();

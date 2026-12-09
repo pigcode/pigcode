@@ -96,6 +96,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     headless: bool,
 
+    /// Skip HTTPS certificate verification in the embedded CEF browser only.
+    #[arg(long, default_value_t = false)]
+    ignore_certificate_errors: bool,
+
     /// Print the compile-time CEF framework directory and exit.
     #[arg(long, default_value_t = false)]
     print_cef_dir: bool,
@@ -433,7 +437,7 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
 
     let (pump_tx, pump_rx) = mpsc::channel::<i64>();
     let bp_handler = PigcodeBrowserProcessHandler::new(pump_tx);
-    let mut app = PigcodeCefApp::new(cli.headless, bp_handler);
+    let mut app = PigcodeCefApp::new(cli.headless, cli.ignore_certificate_errors, bp_handler);
 
     #[cfg(target_os = "macos")]
     let bundle = std::env::current_exe()

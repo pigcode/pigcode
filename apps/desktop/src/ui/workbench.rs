@@ -473,7 +473,7 @@ fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
 
     match &active.kind {
         WorkbenchTabKind::NewTab => build_new_tab_home(state, t),
-        WorkbenchTabKind::Files => file_viewer::build_files_tab_body(state, t),
+        WorkbenchTabKind::Files => file_viewer::build_files_tab_body(state, t, layer),
         WorkbenchTabKind::Diff => build_diff_tab_body(state, t, layer),
         WorkbenchTabKind::FilePreview(path) => {
             file_viewer::build_standalone_file_tab_body(path, state, t)

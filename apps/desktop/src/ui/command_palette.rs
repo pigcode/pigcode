@@ -194,14 +194,14 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
             ),
             (
                 "浏览器控制设置（Browser Use）",
-                "开关浏览器控制、默认浏览器、书签导入与缓存清理",
+                "开关浏览器控制、默认浏览器、HTML 打开方式、安全与浏览器数据",
                 "",
                 &icons::GLOBE,
                 PaletteAction::OpenBrowserUseSettings,
             ),
             (
-                "桌面控制设置（Computer Use）",
-                "开关桌面控制、查看辅助功能与屏幕录制权限",
+                "电脑控制设置（Computer Use）",
+                "开关电脑控制、输入框快捷按钮与系统权限",
                 "",
                 &icons::LAPTOP,
                 PaletteAction::OpenComputerUseSettings,

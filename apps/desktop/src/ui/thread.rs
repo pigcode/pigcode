@@ -1395,6 +1395,8 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
 
         let attach_btn = build_composer_attach_trigger("composer-attach-btn", state, t);
         mount_composer_attach_menu(state, t, "composer-attach-btn", layer);
+        let cua_entry_btn =
+            build_composer_cua_entry_btn("composer-cua-entry-btn", !expanded, state, t);
 
         let skills_strip = build_composer_skills_strip(state, t);
         let attach_strip = build_composer_attachments_strip(state, t);
@@ -1407,14 +1409,16 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         };
 
         let composer_card = if expanded {
-            let bottom_bar = row()
+            let mut bottom_bar = row()
                 .key("composer-bottom-bar")
                 .w_full()
                 .center_y()
                 .gap(6.0)
-                .child(attach_btn)
-                .child(el().grow(1.0))
-                .child(right_cluster);
+                .child(attach_btn);
+            if let Some(cua_btn) = cua_entry_btn {
+                bottom_bar = bottom_bar.child(cua_btn);
+            }
+            let bottom_bar = bottom_bar.child(el().grow(1.0)).child(right_cluster);
 
             let mut card = col()
                 .key("composer_box")
@@ -1451,7 +1455,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             )
             .child(bottom_bar)
         } else {
-            row()
+            let mut collapsed_row = row()
                 .key("composer_box")
                 .w_full()
                 .min_h(42.0)
@@ -1468,7 +1472,11 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                         s.composer.box_width_measured = true;
                     }
                 })
-                .child(attach_btn)
+                .child(attach_btn);
+            if let Some(cua_btn) = cua_entry_btn {
+                collapsed_row = collapsed_row.child(cua_btn);
+            }
+            collapsed_row
                 .child(
                     el().grow(1.0)
                         .shrink()
@@ -1988,6 +1996,7 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
 
     let attach_btn = build_composer_attach_trigger("composer-attach-btn", state, t);
     mount_composer_attach_menu(state, t, "composer-attach-btn", layer);
+    let cua_entry_btn = build_composer_cua_entry_btn("composer-cua-entry-btn", !expanded, state, t);
     let skills_strip = build_composer_skills_strip(state, t);
     let attach_strip = build_composer_attachments_strip(state, t);
     let right_cluster = build_agent_and_send_cluster(state, t, layer);
@@ -1999,14 +2008,16 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
     };
 
     let card = if expanded {
-        let bottom_bar = row()
+        let mut bottom_bar = row()
             .key("composer-bottom-bar")
             .w_full()
             .center_y()
             .gap(6.0)
-            .child(attach_btn)
-            .child(el().grow(1.0))
-            .child(right_cluster);
+            .child(attach_btn);
+        if let Some(cua_btn) = cua_entry_btn {
+            bottom_bar = bottom_bar.child(cua_btn);
+        }
+        let bottom_bar = bottom_bar.child(el().grow(1.0)).child(right_cluster);
         let mut card = col()
             .key("composer_box")
             .w_full()
@@ -2025,7 +2036,7 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
         }
         card.child(editor).child(bottom_bar)
     } else {
-        row()
+        let mut collapsed = row()
             .key("composer_box")
             .w_full()
             .min_h(38.0)
@@ -2036,7 +2047,11 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
             .radius(14.0)
             .fill(t.content_bg)
             .border(box_border_w, box_border_col)
-            .child(attach_btn)
+            .child(attach_btn);
+        if let Some(cua_btn) = cua_entry_btn {
+            collapsed = collapsed.child(cua_btn);
+        }
+        collapsed
             .child(el().grow(1.0).shrink().min_w(0.0).child(editor))
             .child(right_cluster)
     };
@@ -5057,7 +5072,7 @@ fn build_composer_attachments_strip(state: &DesktopState, t: &PigcodeTheme) -> O
 
 fn build_composer_controls(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     mount_composer_attach_menu(state, t, "new-composer-attach", layer);
-    row()
+    let mut bar = row()
         .w_full()
         .center_y()
         .gap(6.0)
@@ -5065,9 +5080,102 @@ fn build_composer_controls(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
             "new-composer-attach",
             state,
             t,
-        ))
-        .child(el().grow(1.0))
+        ));
+    if let Some(cua_btn) =
+        build_composer_cua_entry_btn("new-composer-cua-entry-btn", false, state, t)
+    {
+        bar = bar.child(cua_btn);
+    }
+    bar.child(el().grow(1.0))
         .child(build_agent_and_send_cluster(state, t, layer))
+}
+
+/// ZCode-aligned Composer Computer Use quick entry button (`电脑操作`).
+///
+/// Rendered only on local macOS/Windows workspaces when both `builtin:computer-use` and
+/// `settings.show_cua_composer_entry` are enabled. Clicking jumps straight to
+/// `Settings → 电脑控制`; disabled while a run is active.
+fn build_composer_cua_entry_btn(
+    key: &'static str,
+    compact: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> Option<El> {
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
+        return None;
+    }
+    if state.is_active_workspace_remote() {
+        return None;
+    }
+    if !state.settings.show_cua_composer_entry {
+        return None;
+    }
+    if !state.is_builtin_mcp_enabled("builtin:computer-use") {
+        return None;
+    }
+
+    let busy = state.is_active_thread_running();
+    let perms_missing = state
+        .workbench
+        .computer_use_pane
+        .permissions
+        .as_ref()
+        .is_some_and(|p| {
+            !matches!(
+                p.accessibility,
+                pigcode_computer_use::PermissionState::Granted
+                    | pigcode_computer_use::PermissionState::NotApplicable
+            ) || !matches!(
+                p.screen_capture,
+                pigcode_computer_use::PermissionState::Granted
+                    | pigcode_computer_use::PermissionState::NotApplicable
+            )
+        });
+    let tooltip = if busy {
+        "会话进行中，暂不可修改电脑控制设置"
+    } else if perms_missing {
+        "缺少系统权限，点击完成授权"
+    } else {
+        "电脑操作已就绪 · 点击管理电脑控制设置"
+    };
+    let fg = if busy { t.text_muted } else { t.text_secondary };
+
+    let mut btn = row()
+        .key(key)
+        .role("button")
+        .label("电脑操作")
+        .help(tooltip)
+        .help_above()
+        .center()
+        .radius(8.0)
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT);
+
+    if compact {
+        btn = btn
+            .size(26.0, 26.0)
+            .child(icon(&icons::MONITOR_COG, 14.0).color(fg));
+    } else {
+        btn = btn
+            .h(26.0)
+            .px(7.0)
+            .gap(5.0)
+            .child(icon(&icons::MONITOR_COG, 14.0).color(fg))
+            .child(text("电脑操作").font(t.ty_caption).color(fg));
+    }
+
+    if !busy {
+        btn = btn
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(|s: &mut DesktopState| {
+                s.open_settings(crate::state::SettingsSection::ComputerUse);
+            });
+    }
+
+    Some(btn)
 }
 
 fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {

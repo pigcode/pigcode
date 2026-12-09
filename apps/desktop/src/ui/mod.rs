@@ -809,6 +809,18 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.sidebar_context_menu = None;
             return true;
         }
+        if state.file_tree_context_menu.is_some() {
+            state.file_tree_context_menu = None;
+            return true;
+        }
+        if state.settings.browser_default_browser_menu_open {
+            state.settings.browser_default_browser_menu_open = false;
+            return true;
+        }
+        if state.settings.browser_clear_all_confirm_open {
+            state.settings.browser_clear_all_confirm_open = false;
+            return true;
+        }
         if state.user_message_menu.is_some() {
             state.user_message_menu = None;
             return true;
@@ -869,7 +881,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.settings.default_host_menu_open
             || state.settings.mcp_project_menu_open
             || state.settings.skills_project_menu_open
-            || state.settings.browser_perm_kind_menu_open
+            || state.settings.browser_default_browser_menu_open
             || state.usage.ring_menu_open
             || state.usage.open_dropdown.is_some()
             || state.general_defaults_menu.is_some()
@@ -887,7 +899,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.default_host_menu_open = false;
             state.settings.mcp_project_menu_open = false;
             state.settings.skills_project_menu_open = false;
-            state.settings.browser_perm_kind_menu_open = false;
+            state.settings.browser_default_browser_menu_open = false;
             state.usage.ring_menu_open = false;
             state.usage.open_dropdown = None;
             state.general_defaults_menu = None;

@@ -340,6 +340,13 @@ pub static WAND_SPARKLES: Icon = Icon {
     body: r#"<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="m14 7 3 3M5 6v4M19 14v4M10 2v2M7 8H3M21 16h-4M11 3H9" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Composer Computer Use entry button: Lucide `monitor-cog` (24×24, aligned with ZCode).
+pub static MONITOR_COG: Icon = Icon {
+    name: "pigcode-monitor-cog",
+    view: 24.0,
+    body: r#"<path d="M12 17V21M8 21H16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M22 13V15A2 2 0 0 1 20 17H4A2 2 0 0 1 2 15V5A2 2 0 0 1 4 3H12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="18" cy="6" r="2.3" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M18 2.5V3.6M18 8.4V9.5M14.5 6H15.6M20.4 6H21.5M15.5 3.5L16.3 4.3M19.7 7.7L20.5 8.5M20.5 3.5L19.7 4.3M16.3 7.7L15.5 8.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
 pub static BOT: Icon = Icon {
     name: "pigcode-bot",
     view: 24.0,

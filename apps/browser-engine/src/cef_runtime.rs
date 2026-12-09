@@ -31,6 +31,9 @@ pub struct CefOsrConfig {
     pub remote_debugging_port_enabled: bool,
     /// Headless remote Linux/NAS mode (`--ozone-platform=headless` + CPU `OnPaint`).
     pub headless: bool,
+    /// When `true`, skips HTTPS certificate verification in the embedded CEF browser only.
+    #[serde(default)]
+    pub ignore_certificate_errors: bool,
 }
 
 impl CefOsrConfig {
@@ -44,6 +47,7 @@ impl CefOsrConfig {
             proprietary_codecs: false,
             remote_debugging_port_enabled: false,
             headless,
+            ignore_certificate_errors: false,
         }
     }
 
@@ -83,6 +87,9 @@ impl CefOsrConfig {
             switches.push("--disable-gpu".to_owned());
         } else if cfg!(target_os = "linux") {
             switches.push("--ozone-platform-hint=auto".to_owned());
+        }
+        if self.ignore_certificate_errors {
+            switches.push("--ignore-certificate-errors".to_owned());
         }
         switches
     }
@@ -184,6 +191,18 @@ pub fn spawn_cef_sidecar(
     root_cache_path: &Path,
     headless: bool,
 ) -> std::io::Result<std::process::Child> {
+    spawn_cef_sidecar_with_options(exe, socket_path, root_cache_path, headless, false)
+}
+
+/// Spawns the real CEF OSR Sidecar executable with optional certificate-error bypass for the
+/// embedded browser only.
+pub fn spawn_cef_sidecar_with_options(
+    exe: &Path,
+    socket_path: &Path,
+    root_cache_path: &Path,
+    headless: bool,
+    ignore_certificate_errors: bool,
+) -> std::io::Result<std::process::Child> {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--socket")
         .arg(socket_path)
@@ -191,6 +210,9 @@ pub fn spawn_cef_sidecar(
         .arg(root_cache_path);
     if headless {
         cmd.arg("--headless");
+    }
+    if ignore_certificate_errors {
+        cmd.arg("--ignore-certificate-errors");
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

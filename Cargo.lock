@@ -3353,6 +3353,8 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 name = "pigcode-browser-engine"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
  "base64",
  "chrono",
  "clap",
@@ -3360,6 +3362,8 @@ dependencies = [
  "gif",
  "image",
  "png 0.18.1",
+ "ring",
+ "rusqlite",
  "rustix 1.1.6",
  "schemars",
  "serde",
@@ -3372,6 +3376,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

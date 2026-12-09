@@ -2070,12 +2070,17 @@ fn scene_settings_browser_use_light(s: &mut DesktopState) {
     s.settings.cef_runtime_ready = true;
 }
 
+fn scene_settings_browser_use_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.open_settings(SettingsSection::BrowserUse);
+    s.settings.cef_runtime_ready = true;
+}
+
 fn scene_settings_browser_use_advanced_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::BrowserUse);
     s.settings.cef_runtime_ready = true;
-    s.settings.browser_advanced_open = true;
-    s.settings.browser_perm_kind_menu_open = true;
+    s.settings.browser_default_browser_menu_open = true;
 }
 
 fn scene_settings_computer_use_light(s: &mut DesktopState) {
@@ -3439,6 +3444,7 @@ fn main() {
             "settings-browser-use-light",
             scene_settings_browser_use_light,
         ),
+        ("settings-browser-use-dark", scene_settings_browser_use_dark),
         (
             "settings-browser-use-advanced-light",
             scene_settings_browser_use_advanced_light,
@@ -16670,38 +16676,51 @@ new file mode 100644
         assert!(rt.find("mcp-toggle-builtin:browser-use").is_some());
         assert!(rt.find("mcp-toggle-builtin:pigcode").is_none());
 
-        // 2a. Dedicated Settings -> 浏览器控制 page renders minimal default rows,
-        //     with advanced options cleanly collapsed until toggled open.
+        // 2a. Dedicated Settings -> 浏览器控制 page matches ZCode's ultra-clean 4-group layout
+        //     (core switches + default browser dropdown, open behavior, security, browser data).
         rt.update(|s, _| s.open_settings(SettingsSection::BrowserUse));
         rt.frame(0.0);
         assert!(rt.find("settings-browser-use-page").is_some());
+        assert!(rt.find("settings-bu-open-pane-btn").is_none());
         assert!(rt.find("settings-bu-master-toggle").is_some());
         assert!(rt.find("settings-bu-default-browser").is_some());
-        assert!(rt.find("settings-bu-import-bookmarks-btn").is_some());
+        assert!(rt.find("settings-bu-html-click-toggle").is_some());
+        assert!(rt.find("settings-bu-ignore-cert-toggle").is_some());
+        #[cfg(not(target_os = "windows"))]
+        assert!(rt.find("settings-bu-import-chrome-btn").is_some());
         assert!(rt.find("settings-bu-clear-cache-btn").is_some());
         assert!(rt.find("settings-bu-clear-all-data-btn").is_some());
+        assert!(rt.find("settings-bu-advanced-toggle").is_none());
         assert!(rt.find("settings-bu-profile-mode").is_none());
-        rt.update(|s, _| s.settings.browser_advanced_open = true);
+        // Clicking "清除全部" opens the confirmation modal instead of wiping immediately.
+        rt.click("settings-bu-clear-all-data-btn");
         rt.frame(0.0);
-        assert!(rt.find("settings-bu-profile-mode").is_some());
-        assert!(rt.find("settings-bu-copy-chrome-inspect").is_some());
+        assert!(rt.find("settings-bu-clear-all-modal").is_some());
+        rt.click("settings-bu-clear-all-cancel-btn");
+        rt.frame(0.0);
+        assert!(rt.find("settings-bu-clear-all-modal").is_none());
 
-        // 2b. Dedicated Settings -> 桌面控制 page renders minimal default rows without
-        //     the removed "打开桌面接管" button, and with advanced options collapsed until toggled.
-        rt.update(|s, _| s.open_settings(SettingsSection::ComputerUse));
+        // 2b. Dedicated Settings -> 电脑控制 page matches ZCode's ultra-clean layout:
+        //     master toggle + composer entry toggle; permissions group appears when enabled.
+        rt.update(|s, _| {
+            s.toggle_mcp_server("builtin:computer-use", true);
+            s.open_settings(SettingsSection::ComputerUse);
+        });
         rt.frame(0.0);
         assert!(rt.find("settings-computer-use-page").is_some());
         assert!(rt.find("settings-cu-open-pane-btn").is_none());
+        assert!(rt.find("settings-cu-exclude-self-toggle").is_none());
+        assert!(rt.find("settings-cu-advanced-toggle").is_none());
         assert!(rt.find("settings-cu-master-toggle").is_some());
-        assert!(rt.find("settings-cu-exclude-self-toggle").is_some());
+        assert!(rt.find("settings-cu-composer-entry-toggle").is_some());
+        assert!(rt.find("settings-cu-perms-group").is_some());
         assert!(rt.find("settings-cu-perm-guide").is_some());
         assert!(rt.find("settings-cu-reveal-target-app").is_some());
         assert!(rt.find("settings-cu-copy-target-path").is_some());
-        assert!(rt.find("settings-cu-default-access").is_none());
-        rt.update(|s, _| s.settings.cu_advanced_open = true);
+        // Disabling builtin:computer-use hides the OS permissions section cleanly (ZCode parity).
+        rt.update(|s, _| s.toggle_mcp_server("builtin:computer-use", false));
         rt.frame(0.0);
-        assert!(rt.find("settings-cu-default-access").is_some());
-        assert!(rt.find("settings-cu-add-deny-app").is_some());
+        assert!(rt.find("settings-cu-perms-group").is_none());
 
         // 3. Toggling builtin:computer-use ON exposes `$computer` in Composer capability candidates.
         rt.update(|s, _| s.toggle_mcp_server("builtin:computer-use", true));
@@ -16795,7 +16814,7 @@ new file mode 100644
         let pal = crate::ui::command_palette::filtered_entries(&rt.state);
         assert!(pal.iter().all(|e| !e.title.contains("桌面接管")));
         assert!(pal.iter().any(|e| {
-            e.title.contains("桌面控制设置")
+            e.title.contains("电脑控制设置")
                 && matches!(
                     e.action,
                     crate::ui::command_palette::PaletteAction::OpenComputerUseSettings
@@ -17907,16 +17926,79 @@ new file mode 100644
         assert!(crate::state_sync::validate_kill_switch_hotkey("Ctrl+Shift+FooBarKey").is_err());
         assert!(crate::state_sync::validate_kill_switch_hotkey("Ctrl+Shift+Esc").is_ok());
 
-        // 5. Settings -> BrowserUse advanced view uses Capsule Dropdown for 5-option SitePermissionKind.
+        // 5. Settings -> BrowserUse uses Capsule Dropdown for 默认浏览器 (内置浏览器 / Google Chrome).
         rt.update(|s, _| {
             s.open_settings(SettingsSection::BrowserUse);
-            s.settings.browser_advanced_open = true;
         });
         rt.frame(0.0);
-        assert!(rt.find("settings-bu-perm-kind-dd").is_some());
-        rt.click("settings-bu-perm-kind-dd");
+        assert!(rt.find("settings-bu-default-browser").is_some());
+        rt.click("settings-bu-default-browser");
         rt.frame(0.0);
-        assert!(rt.find("settings-bu-perm-kind-popover").is_some());
+        assert!(rt.find("settings-bu-default-browser-popover").is_some());
+        assert!(rt.find("settings-bu-default-browser-opt-0").is_some());
+        assert!(rt.find("settings-bu-default-browser-opt-1").is_some());
+    }
+
+    #[test]
+    fn zcode_settings_composer_cua_entry_and_html_click_wiring() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1440.0, 900.0),
+            Env::new(true, 2.0),
+        );
+
+        // 1. Composer CUA entry button is shown on local macOS/Windows when both builtin:computer-use
+        //    and settings.show_cua_composer_entry are enabled, and navigates to Settings -> 电脑控制.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            rt.update(|s, _| {
+                s.toggle_mcp_server("builtin:computer-use", true);
+                s.settings.show_cua_composer_entry = true;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("composer-cua-entry-btn").is_some());
+
+            // Toggling setting off hides the composer entry button.
+            rt.update(|s, _| s.settings.show_cua_composer_entry = false);
+            rt.frame(0.0);
+            assert!(rt.find("composer-cua-entry-btn").is_none());
+
+            // Re-enabling and clicking jumps straight to Settings -> 电脑控制.
+            rt.update(|s, _| s.settings.show_cua_composer_entry = true);
+            rt.frame(0.0);
+            rt.click("composer-cua-entry-btn");
+            rt.frame(0.0);
+            assert_eq!(rt.state.nav, PrimaryNav::Settings);
+            assert_eq!(rt.state.settings.section, SettingsSection::ComputerUse);
+        }
+
+        // 2. HTML file click opens built-in browser when `browser_html_click_opens_browser` is on.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("demo.html"), "<!doctype html><h1>Hi</h1>").unwrap();
+        rt.update(|s, _| {
+            s.nav = PrimaryNav::Home;
+            s.workbench.files =
+                crate::workspace_fs::WorkspaceFilesState::from_root(tmp.path().to_path_buf());
+            s.workbench.open = true;
+            s.workbench.active_tab_id = Some("tab:files".into());
+            s.settings.browser_html_click_opens_browser = true;
+        });
+        rt.frame(0.0);
+        rt.click("tree-file-demo.html");
+        rt.frame(0.0);
+        assert!(
+            matches!(
+                rt.state.workbench.active_tab().map(|t| &t.kind),
+                Some(WorkbenchTabKind::Browser)
+            ),
+            "clicking .html with html-click-opens-browser enabled must open built-in browser tab"
+        );
+        assert!(
+            rt.state.workbench.browser_pane.url.starts_with("file://"),
+            "built-in browser URL should target the local file:// URI, got {}",
+            rt.state.workbench.browser_pane.url
+        );
     }
 
     #[test]

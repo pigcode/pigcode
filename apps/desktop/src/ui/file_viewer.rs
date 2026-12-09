@@ -27,7 +27,7 @@ use rune::{
 };
 use rune_kit::diff::FileStatus;
 use rune_kit::syntax::highlight as syntax_highlight;
-use rune_kit::{Stage, TextArea, TextAreaMetrics, TextInput};
+use rune_kit::{Menu, MenuItem, Stage, TextArea, TextAreaMetrics, TextInput};
 
 use crate::state::{DesktopState, SplitterId};
 use crate::ui::icons;
@@ -65,7 +65,18 @@ fn is_showing_code_source(file: &LoadedFile, preview_enabled: bool) -> bool {
     }
 }
 
-pub(crate) fn build_files_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+#[must_use]
+fn is_html_file_path(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+pub(crate) fn build_files_tab_body(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
     let files = &state.workbench.files;
     let selected_path = files.selected_path.as_deref();
     let loaded = selected_path.and_then(|p| files.loaded_file(p));
@@ -189,6 +200,8 @@ pub(crate) fn build_files_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El
     } else {
         build_viewer_with_find(selected_path, loaded, viewer_w, state, t)
     };
+
+    mount_file_tree_context_menu(state, t, layer);
 
     col()
         .key("wb-files-pane")
@@ -1163,6 +1176,7 @@ fn build_explorer_row(
         let selected =
             state.workbench.files.selected_path.as_deref() == Some(entry.rel_path.as_str());
         let click_path = entry.rel_path.clone();
+        let ctx_path = entry.rel_path.clone();
         let dbl_path = entry.rel_path.clone();
         let label = if searching {
             entry.rel_path.clone()
@@ -1191,10 +1205,17 @@ fn build_explorer_row(
             })
             .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
                 tx.instant();
-                s.workbench.files.select_file(&click_path);
+                if s.settings.browser_html_click_opens_browser && is_html_file_path(&click_path) {
+                    s.open_local_html_in_builtin_browser(&click_path);
+                } else {
+                    s.workbench.files.select_file(&click_path);
+                }
                 if collapse_on_select {
                     s.workbench.files.explorer_open = false;
                 }
+            })
+            .on_secondary_press(move |s: &mut DesktopState, point, _tx: &mut Tx| {
+                s.file_tree_context_menu = Some((ctx_path.clone(), [point.x, point.y]));
             })
             .on_double_press(move |s: &mut DesktopState| {
                 s.workbench.open_file_preview(&dbl_path, true);
@@ -1234,6 +1255,41 @@ fn build_explorer_row(
         }
         item
     }
+}
+
+fn mount_file_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let Some((rel_path, point)) = &state.file_tree_context_menu else {
+        return;
+    };
+    let open_src_path = rel_path.clone();
+    let is_html = is_html_file_path(rel_path);
+    let mut menu = Menu::new("file-tree-context-menu")
+        .at(point[0], point[1])
+        .open(true)
+        .min_width(172.0)
+        .item(MenuItem::new("打开").icon(&icons::FILE_CODE).on_select(
+            move |s: &mut DesktopState| {
+                s.file_tree_context_menu = None;
+                s.workbench.files.select_file(&open_src_path);
+            },
+        ));
+    if is_html {
+        let open_browser_path = rel_path.clone();
+        menu = menu.item(
+            MenuItem::new("在内置浏览器中打开")
+                .icon(&icons::GLOBE)
+                .on_select(move |s: &mut DesktopState| {
+                    s.file_tree_context_menu = None;
+                    s.open_local_html_in_builtin_browser(&open_browser_path);
+                }),
+        );
+    }
+    drop(
+        menu.on_close(|s: &mut DesktopState| {
+            s.file_tree_context_menu = None;
+        })
+        .build(&t.kit, layer),
+    );
 }
 
 // ============================================================================

@@ -108,19 +108,20 @@ pub(crate) fn section_header(
     trailing: Option<El>,
     t: &PigcodeTheme,
 ) -> El {
+    let mut heading = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text(title).font(t.ty_page_title).color(t.text_primary));
+    if !subtitle.is_empty() {
+        heading = heading.child(text(subtitle).font(t.ty_caption).color(t.text_secondary));
+    }
     row()
         .w_full()
         .center_y()
         .gap(12.0)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(4.0)
-                .child(text(title).font(t.ty_page_title).color(t.text_primary))
-                .child(text(subtitle).font(t.ty_caption).color(t.text_secondary)),
-        )
+        .child(heading)
         .children(trailing)
 }
 

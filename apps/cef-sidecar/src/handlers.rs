@@ -963,6 +963,7 @@ wrap_browser_process_handler! {
 wrap_app! {
     pub struct PigcodeCefApp {
         headless: bool,
+        ignore_certificate_errors: bool,
         browser_process_handler: BrowserProcessHandler,
     }
 
@@ -995,6 +996,9 @@ wrap_app! {
                     Some(&CefString::from("headless")),
                 );
                 cmd.append_switch(Some(&CefString::from("disable-gpu")));
+            }
+            if self.ignore_certificate_errors {
+                cmd.append_switch(Some(&CefString::from("ignore-certificate-errors")));
             }
         }
     }

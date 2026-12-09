@@ -21,7 +21,7 @@ use pigcode_browser_engine::{
     ImeCursorRect, InputForwardEvent, NetworkFailureDiagnostic, RecordedAction, RecordingSession,
     SidecarClient, SkillDraft, TabControlState, compile_recording_to_skill_md,
     default_sidecar_socket_path, discover_cef_sidecar_executable, probe_cef_runtime,
-    read_shm_frame, spawn_cef_sidecar,
+    read_shm_frame, spawn_cef_sidecar_with_options,
 };
 use rune::{
     Cursor, Drag, Ime, Key, KeyEvent, Mods, NativeSurface, Phase, Pixels, PointerEvent, Tx,
@@ -187,6 +187,7 @@ pub struct BrowserPaneState {
     pub is_loading: bool,
     pub focused: bool,
     pub shared_profile: bool,
+    pub ignore_certificate_errors: bool,
     pub control_state: TabControlState,
     pub pixels: Pixels,
     tab_pixels: Arc<Mutex<HashMap<String, (Pixels, u64)>>>,
@@ -266,7 +267,8 @@ impl Default for BrowserPaneState {
             can_go_forward: false,
             is_loading: false,
             focused: false,
-            shared_profile: false,
+            shared_profile: true,
+            ignore_certificate_errors: false,
             control_state: TabControlState::Idle,
             pixels: Pixels::new(),
             tab_pixels: Arc::new(Mutex::new(HashMap::new())),
@@ -420,6 +422,7 @@ impl BrowserPaneState {
         let tab_id = self.tab_id.clone();
         let start_url = initial_url.to_owned();
         let profile = self.profile_kind();
+        let ignore_cert = self.ignore_certificate_errors;
         let width = self.viewport_w;
         let height = self.viewport_h;
         let scale_factor = self.scale_factor;
@@ -452,7 +455,13 @@ impl BrowserPaneState {
                                     );
                                     return;
                                 };
-                                let mut child = match spawn_cef_sidecar(&cef_exe, &socket_path, &root_cache_path, false) {
+                                let mut child = match spawn_cef_sidecar_with_options(
+                                    &cef_exe,
+                                    &socket_path,
+                                    &root_cache_path,
+                                    false,
+                                    ignore_cert,
+                                ) {
                                     Ok(child) => child,
                                     Err(err) => {
                                         push_event(&pending, BrowserEvent::Error {
@@ -506,6 +515,18 @@ impl BrowserPaneState {
                                 })
                                 .await,
                         );
+                        if ignore_cert {
+                            drop(
+                                client
+                                    .send_command(BrowserCommand::CdpCall {
+                                        tab_id: tab_id.clone(),
+                                        call_id: 9_001,
+                                        method: "Security.setIgnoreCertificateErrors".to_owned(),
+                                        params: serde_json::json!({ "ignore": true }),
+                                    })
+                                    .await,
+                            );
+                        }
 
                         drop(client.send_command(BrowserCommand::ListTabs).await);
                         let mut clean_shutdown = false;

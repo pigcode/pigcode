@@ -28,7 +28,7 @@ use pigcode_browser_engine::{
     RecordingFormat, RecordingScriptStep, RecordingSession, SidecarClient, SiteAccessDecision,
     SitePolicy, compile_recording_to_skill_md, default_sidecar_socket_path,
     discover_cef_sidecar_executable, encode_recording_to_file, probe_cef_runtime,
-    record_scripted_demo, spawn_cef_sidecar,
+    record_scripted_demo, spawn_cef_sidecar_with_options,
 };
 use pigcode_computer_use::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, AuditLogger, BatchRequest, BatchRuntime,
@@ -586,6 +586,7 @@ impl Drop for CefTurn {
 
 /// Manages lazy connection (or embedded headless startup) to the `pigcode-browser-engine` Sidecar.
 struct BrowserSidecarManager {
+    profile_dir: PathBuf,
     socket_path: PathBuf,
     root_cache_path: PathBuf,
     client: Mutex<Option<SidecarClient>>,
@@ -604,6 +605,7 @@ impl BrowserSidecarManager {
         kill_switch: KillSwitch,
     ) -> Self {
         Self {
+            profile_dir: profile_dir.to_path_buf(),
             socket_path: default_sidecar_socket_path(profile_dir),
             root_cache_path: profile_dir.join("browser-cache"),
             client: Mutex::new(None),
@@ -613,6 +615,15 @@ impl BrowserSidecarManager {
             approval_gate,
             kill_switch,
         }
+    }
+
+    fn ignore_certificate_errors(&self) -> bool {
+        let path = self.profile_dir.join("browser-settings.json");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val["ignoreCertificateErrors"].as_bool())
+            .unwrap_or(false)
     }
 
     async fn ensure_client(&self) -> Result<SidecarClient, String> {
@@ -641,9 +652,16 @@ impl BrowserSidecarManager {
             *child = None;
         }
         if child.is_none() {
+            let ignore_cert = self.ignore_certificate_errors();
             *child = Some(
-                spawn_cef_sidecar(&exe, &self.socket_path, &self.root_cache_path, true)
-                    .map_err(|err| format!("CEF 引擎启动失败：{err}"))?,
+                spawn_cef_sidecar_with_options(
+                    &exe,
+                    &self.socket_path,
+                    &self.root_cache_path,
+                    true,
+                    ignore_cert,
+                )
+                .map_err(|err| format!("CEF 引擎启动失败：{err}"))?,
             );
         }
         let process = child.as_mut().expect("CEF child was started");
@@ -730,6 +748,19 @@ impl BrowserSidecarManager {
         })
         .await
         .map_err(|_| format!("browser sidecar did not confirm creation of tab {tab_id}"))??;
+
+        if self.ignore_certificate_errors() {
+            drop(
+                client
+                    .send_command(BrowserCommand::CdpCall {
+                        tab_id: tab_id.to_owned(),
+                        call_id: 9_001,
+                        method: "Security.setIgnoreCertificateErrors".to_owned(),
+                        params: json!({ "ignore": true }),
+                    })
+                    .await,
+            );
+        }
 
         let mut runners = self.runners.lock().await;
         if let Some(existing) = runners.get(tab_id) {
@@ -2756,11 +2787,11 @@ impl BrowserUseMcpSubroute {
         let path = self.profile_dir.join("browser-settings.json");
         if let Ok(raw) = std::fs::read_to_string(path)
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && val["sharedProfile"].as_bool() == Some(true)
+            && val["sharedProfile"].as_bool() == Some(false)
         {
-            return BrowserProfileKind::UserShared;
+            return BrowserProfileKind::IsolatedMemory;
         }
-        BrowserProfileKind::IsolatedMemory
+        BrowserProfileKind::UserShared
     }
 
     fn normalize_mcp_url(raw: &str) -> String {
