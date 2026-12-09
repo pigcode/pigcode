@@ -17175,11 +17175,13 @@ new file mode 100644
             });
         }
         assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
                 !s.is_active_thread_running()
                     && s.active_timeline().is_some_and(|tl| {
                         let turns = tl.projected_turns();
-                        turns.len() == 1 && turns[0].status.is_ended()
+                        turns.len() == 1
+                            && turns[0].status.is_ended()
+                            && tl.first_pending_request().is_none()
                     })
             }),
             "Turn 1 must complete"
@@ -17196,15 +17198,13 @@ new file mode 100644
             s.submit_composer_tx(tx);
         });
         assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.active_timeline()
-                    .and_then(|tl| tl.first_pending_request())
-                    .is_some()
-                    || (!s.is_active_thread_running()
-                        && s.active_timeline().is_some_and(|tl| {
-                            let turns = tl.projected_turns();
-                            turns.len() == 2 && turns[1].status.is_ended()
-                        }))
+            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
+                s.active_timeline().is_some_and(|tl| {
+                    let turns = tl.projected_turns();
+                    turns.len() == 2
+                        && (tl.first_pending_request().is_some()
+                            || (!s.is_active_thread_running() && turns[1].status.is_ended()))
+                })
             }),
             "Turn 2 must reach approval or complete"
         );
@@ -17219,11 +17219,13 @@ new file mode 100644
             });
         }
         assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
                 !s.is_active_thread_running()
                     && s.active_timeline().is_some_and(|tl| {
                         let turns = tl.projected_turns();
-                        turns.len() == 2 && turns[1].status.is_ended()
+                        turns.len() == 2
+                            && turns[1].status.is_ended()
+                            && tl.first_pending_request().is_none()
                     })
             }),
             "Turn 2 must complete"

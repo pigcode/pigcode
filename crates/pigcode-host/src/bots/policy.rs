@@ -546,7 +546,7 @@ impl BotPolicySnapshot {
                 format!("{label} must not be empty"),
             ));
         }
-        if !path.is_absolute() && self.has_absolute_excluded_folders() {
+        if !is_absolute_or_rooted(path) && self.has_absolute_excluded_folders() {
             return Some(PolicyEvaluation::new(
                 PolicyOutcome::Deny,
                 format!("relative {label} cannot be verified against absolute excluded folders"),
@@ -564,7 +564,7 @@ impl BotPolicySnapshot {
     fn has_absolute_excluded_folders(&self) -> bool {
         self.excluded_folders
             .iter()
-            .any(|folder| folder.is_absolute())
+            .any(|folder| is_absolute_or_rooted(folder))
     }
 
     fn collect_shell_active_dirs(
@@ -589,7 +589,11 @@ impl BotPolicySnapshot {
                 Ok(expanded)
             } else {
                 let p = PathBuf::from(effective);
-                Ok(if p.is_absolute() { p } else { base.join(p) })
+                Ok(if is_absolute_or_rooted(&p) {
+                    p
+                } else {
+                    base.join(p)
+                })
             }
         };
 
@@ -781,7 +785,11 @@ impl BotPolicySnapshot {
                     expanded
                 } else {
                     let p = PathBuf::from(&cand.text);
-                    if p.is_absolute() { p } else { base.join(p) }
+                    if is_absolute_or_rooted(&p) {
+                        p
+                    } else {
+                        base.join(p)
+                    }
                 };
                 if self.is_excluded(&candidate) {
                     return Ok(Some(candidate));
@@ -839,7 +847,11 @@ impl BotPolicySnapshot {
                     Ok(expanded)
                 } else {
                     let p = PathBuf::from(effective);
-                    Ok(if p.is_absolute() { p } else { base.join(p) })
+                    Ok(if is_absolute_or_rooted(&p) {
+                        p
+                    } else {
+                        base.join(p)
+                    })
                 }
             };
 
@@ -1350,7 +1362,7 @@ impl BotPolicySnapshot {
                             expanded
                         } else {
                             let p = PathBuf::from(&cand.text);
-                            if p.is_absolute() {
+                            if is_absolute_or_rooted(&p) {
                                 p
                             } else {
                                 effective_base.join(p)
@@ -1516,9 +1528,13 @@ fn leading_prefix(path: &Path) -> Option<Prefix<'_>> {
     }
 }
 
+fn is_absolute_or_rooted(path: &Path) -> bool {
+    path.is_absolute() || path.has_root()
+}
+
 fn looks_like_relative_fs_path(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
+    if trimmed.is_empty() || is_absolute_or_rooted(Path::new(trimmed)) {
         return false;
     }
     if trimmed.contains("://") {
@@ -1701,7 +1717,7 @@ fn is_safe_device_sink(path: &Path) -> bool {
 }
 
 fn is_system_executable_path(path: &Path) -> bool {
-    if !path.is_absolute()
+    if !is_absolute_or_rooted(path)
         || path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -4467,7 +4483,7 @@ fn resolve_path_for_containment_inner(path: &Path, depth: usize) -> Option<PathB
                                     return None;
                                 }
                                 let link_target = fs::read_link(&resolved).ok()?;
-                                let next_path = if link_target.is_absolute() {
+                                let next_path = if is_absolute_or_rooted(&link_target) {
                                     link_target
                                 } else if let Some(parent) = resolved.parent() {
                                     parent.join(link_target)
@@ -4488,9 +4504,10 @@ fn resolve_path_for_containment_inner(path: &Path, depth: usize) -> Option<PathB
                                 if matches!(
                                     meta_err.kind(),
                                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                                ) =>
+                                ) || is_windows_invalid_filename_error(&meta_err) =>
                             {
-                                // Non-existent trailing path component: keep lexical normalization.
+                                // Non-existent trailing path component (or Windows invalid-char
+                                // shell token such as awk `/a|b/`): keep lexical normalization.
                             }
                             Err(_) => {
                                 // Fail closed on ELOOP, permission errors, or unreadable segments.
@@ -4507,6 +4524,20 @@ fn resolve_path_for_containment_inner(path: &Path, depth: usize) -> Option<PathB
         Some(PathBuf::from("."))
     } else {
         Some(resolved)
+    }
+}
+
+fn is_windows_invalid_filename_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_INVALID_NAME (123) / ERROR_BAD_PATHNAME (161): characters such as `|`, `<`, `>`,
+        // `?`, `*` cannot exist as real files or symlinks on Windows filesystems.
+        matches!(err.raw_os_error(), Some(123 | 161))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
     }
 }
 
