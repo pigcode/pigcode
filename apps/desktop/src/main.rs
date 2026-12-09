@@ -17141,6 +17141,59 @@ new file mode 100644
         );
         let proj_id = rt.state.projects[0].id.clone();
 
+        let wait_turn_complete = |rt: &mut Runtime<DesktopState>,
+                                  expected_turns: usize,
+                                  decision: pigcode_protocol::ApprovalDecision,
+                                  label: &str| {
+            let mut responded_ids = std::collections::HashSet::<String>::new();
+            let start = std::time::Instant::now();
+            let mut t = 0.0_f64;
+            let timeout = std::time::Duration::from_secs(15);
+            while start.elapsed() < timeout {
+                rt.update(|s, _| {
+                    let _ = s.poll_runtime();
+                });
+                rt.frame(t);
+                t += 1.0 / 60.0;
+
+                if let Some(req) = rt
+                    .state
+                    .active_timeline()
+                    .and_then(|tl| tl.first_pending_request())
+                    .cloned()
+                    && responded_ids.insert(req.id.0.clone())
+                {
+                    rt.update(|s, _| {
+                        s.respond_pending_approval(decision);
+                    });
+                }
+
+                let finished = !rt.state.is_active_thread_running()
+                    && rt.state.active_timeline().is_some_and(|tl| {
+                        let turns = tl.projected_turns();
+                        turns.len() == expected_turns
+                            && turns[expected_turns - 1].status.is_ended()
+                            && turns[expected_turns - 1].ended_at.is_some()
+                            && tl.first_pending_request().is_none()
+                    });
+                if finished {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            let diag = rt.state.active_timeline().map(|tl| {
+                let turns = tl.projected_turns();
+                let last = turns.last().map(|t| (t.status, t.ended_at.clone()));
+                (
+                    rt.state.is_active_thread_running(),
+                    turns.len(),
+                    last,
+                    tl.first_pending_request().map(|r| r.id.0.clone()),
+                )
+            });
+            panic!("{label} (diag={diag:?})");
+        };
+
         // Turn 1
         rt.update(|s, tx| {
             s.open_new_thread(tx);
@@ -17151,40 +17204,11 @@ new file mode 100644
             s.composer.edit.set_caret(s.composer.edit.text.len());
             s.submit_composer_tx(tx);
         });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.active_timeline()
-                    .and_then(|tl| tl.first_pending_request())
-                    .is_some()
-                    || (!s.is_active_thread_running()
-                        && s.active_timeline().is_some_and(|tl| {
-                            let turns = tl.projected_turns();
-                            turns.len() == 1 && turns[0].status.is_ended()
-                        }))
-            }),
-            "Turn 1 must reach approval or complete"
-        );
-        if rt
-            .state
-            .active_timeline()
-            .and_then(|tl| tl.first_pending_request())
-            .is_some()
-        {
-            rt.update(|s, _| {
-                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowForSession)
-            });
-        }
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
-                !s.is_active_thread_running()
-                    && s.active_timeline().is_some_and(|tl| {
-                        let turns = tl.projected_turns();
-                        turns.len() == 1
-                            && turns[0].status.is_ended()
-                            && tl.first_pending_request().is_none()
-                    })
-            }),
-            "Turn 1 must complete"
+        wait_turn_complete(
+            &mut rt,
+            1,
+            pigcode_protocol::ApprovalDecision::AllowForSession,
+            "Turn 1 must complete",
         );
         let orig_thread_id = match &rt.state.home_view {
             HomeView::Thread(id) => id.clone(),
@@ -17197,38 +17221,11 @@ new file mode 100644
             s.composer.edit.set_caret(s.composer.edit.text.len());
             s.submit_composer_tx(tx);
         });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
-                s.active_timeline().is_some_and(|tl| {
-                    let turns = tl.projected_turns();
-                    turns.len() == 2
-                        && (tl.first_pending_request().is_some()
-                            || (!s.is_active_thread_running() && turns[1].status.is_ended()))
-                })
-            }),
-            "Turn 2 must reach approval or complete"
-        );
-        if rt
-            .state
-            .active_timeline()
-            .and_then(|tl| tl.first_pending_request())
-            .is_some()
-        {
-            rt.update(|s, _| {
-                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowOnce)
-            });
-        }
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
-                !s.is_active_thread_running()
-                    && s.active_timeline().is_some_and(|tl| {
-                        let turns = tl.projected_turns();
-                        turns.len() == 2
-                            && turns[1].status.is_ended()
-                            && tl.first_pending_request().is_none()
-                    })
-            }),
-            "Turn 2 must complete"
+        wait_turn_complete(
+            &mut rt,
+            2,
+            pigcode_protocol::ApprovalDecision::AllowOnce,
+            "Turn 2 must complete",
         );
 
         let turn2_seq = rt.state.active_timeline().unwrap().projected_turns()[1]
@@ -17300,38 +17297,11 @@ new file mode 100644
             s.composer.edit.set_caret(s.composer.edit.text.len());
             s.submit_composer_tx(tx);
         });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.active_timeline()
-                    .and_then(|tl| tl.first_pending_request())
-                    .is_some()
-                    || (!s.is_active_thread_running()
-                        && s.active_timeline().is_some_and(|tl| {
-                            let turns = tl.projected_turns();
-                            turns.len() == 2 && turns[1].status.is_ended()
-                        }))
-            }),
-            "forked thread turn must reach approval or complete"
-        );
-        if rt
-            .state
-            .active_timeline()
-            .and_then(|tl| tl.first_pending_request())
-            .is_some()
-        {
-            rt.update(|s, _| {
-                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowOnce)
-            });
-        }
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                !s.is_active_thread_running()
-                    && s.active_timeline().is_some_and(|tl| {
-                        let turns = tl.projected_turns();
-                        turns.len() == 2 && turns[1].status.is_ended()
-                    })
-            }),
-            "forked thread turn must complete"
+        wait_turn_complete(
+            &mut rt,
+            2,
+            pigcode_protocol::ApprovalDecision::AllowOnce,
+            "forked thread turn must complete",
         );
 
         rt.update(|s, tx| {

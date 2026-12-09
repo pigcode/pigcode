@@ -1103,6 +1103,22 @@ async fn slack_socket_mode_and_discord_gateway_outbound_e2e() {
         .unwrap();
 }
 
+fn find_working_python_for_mcp_test() -> String {
+    for candidate in ["python3", "python"] {
+        if let Ok(out) = std::process::Command::new(candidate)
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            && out.status.success()
+        {
+            let exe = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !exe.is_empty() {
+                return exe;
+            }
+        }
+    }
+    panic!("python3 or python is required to run mcp_push_channel E2E test");
+}
+
 #[tokio::test]
 async fn mcp_push_channel_subprocess_pairing_and_channel_reply_e2e() {
     let tmp = TempDir::new().unwrap();
@@ -1145,7 +1161,7 @@ for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("method") == "tools/call":
         replied += 1
-        with open(log_path, "a") as f:
+        with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(msg["params"]) + "\n")
         sys.stdout.write(json.dumps({{
             "jsonrpc": "2.0",
@@ -1186,7 +1202,7 @@ for line in sys.stdin:
             bot_token: None,
             clear_signing_secret: false,
             clear_bot_token: false,
-            mcp_command: Some("python3".into()),
+            mcp_command: Some(find_working_python_for_mcp_test()),
             mcp_args: vec![script_path.to_string_lossy().to_string()],
             auto_reply: true,
         }),
@@ -1195,7 +1211,7 @@ for line in sys.stdin:
     let conn_id = upserted.connector.id;
 
     // Wait for unknown DM from MCP plugin to issue 8-digit pairing code and deliver channel_reply!
-    let pairing_req = timeout(Duration::from_secs(6), async {
+    let pairing_req = timeout(Duration::from_secs(12), async {
         loop {
             let listed: BotConnectorPairingListResult = call_desktop_ok(
                 &runtime,

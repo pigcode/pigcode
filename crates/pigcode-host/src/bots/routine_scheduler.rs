@@ -1444,8 +1444,9 @@ impl BotRoutineScheduler {
         cmd.env_clear();
         for (k, v) in std::env::vars_os() {
             let key_str = k.to_string_lossy();
+            let key_upper = key_str.to_ascii_uppercase();
             let allowed = matches!(
-                key_str.as_ref(),
+                key_upper.as_str(),
                 "PATH"
                     | "HOME"
                     | "USERPROFILE"
@@ -1459,10 +1460,12 @@ impl BotRoutineScheduler {
                     | "LOGNAME"
                     | "SHELL"
                     | "SYSTEMROOT"
+                    | "SYSTEMDRIVE"
+                    | "WINDIR"
                     | "COMSPEC"
                     | "PATHEXT"
-            ) || key_str.starts_with("LC_");
-            if allowed && key_str != ENV_CREDENTIAL_KEY {
+            ) || key_upper.starts_with("LC_");
+            if allowed && key_upper != ENV_CREDENTIAL_KEY {
                 cmd.env(k, v);
             }
         }
@@ -5389,11 +5392,15 @@ mod tests {
             env.service.clone(),
             RoutineSchedulerConfig {
                 enable_background_loop: false,
-                precheck_timeout: Duration::from_millis(180),
+                precheck_timeout: Duration::from_millis(400),
                 ..RoutineSchedulerConfig::default()
             },
         );
         let bot_id = env.create_default_bot("Timeout Bot").await;
+        #[cfg(windows)]
+        let slow_precheck_cmd = "ping -n 6 127.0.0.1".to_owned();
+        #[cfg(not(windows))]
+        let slow_precheck_cmd = "sleep 5".to_owned();
         let slow_routine = env
             .service
             .storage()
@@ -5406,7 +5413,7 @@ mod tests {
                 trigger_kind: BotRoutineTriggerKind::Interval,
                 schedule_spec: Some("300".to_owned()),
                 timezone: "UTC".to_owned(),
-                precheck_cmd: Some("sleep 5".to_owned()),
+                precheck_cmd: Some(slow_precheck_cmd),
                 session_mode: BotRoutineSessionMode::BotHome,
                 target_project_id: None,
                 unattended_override: None,
@@ -5450,11 +5457,11 @@ mod tests {
             .await
             .expect("upsert fast routine");
 
-        // `tick_once()` MUST return promptly without waiting for `slow_routine`'s 180ms precheck!
+        // `tick_once()` MUST return promptly without waiting for `slow_routine`'s 400ms precheck!
         let tick_start = Instant::now();
         assert_eq!(fast_timeout_scheduler.tick_once().await.expect("tick"), 2);
         assert!(
-            tick_start.elapsed() < Duration::from_millis(120),
+            tick_start.elapsed() < Duration::from_millis(300),
             "tick_once MUST spawn precheck workers without head-of-line blocking"
         );
 

@@ -7,6 +7,7 @@
 //! `tools/call` (`channel_reply`) for policy-gated outbound replies.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -21,7 +22,9 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tracing::debug;
 
-use crate::agents::process_tree::{configure_isolated_command, kill_process_group};
+use crate::agents::process_tree::{
+    configure_isolated_command, kill_process_group, resolve_windows_shim_command,
+};
 
 use super::super::policy::redact_inline_secrets;
 use super::super::service::BotService;
@@ -38,6 +41,7 @@ const MAX_MCP_LINE_BYTES: usize = 512 * 1024;
 const MCP_CHANNEL_SAFE_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
+    "USERPROFILE",
     "USER",
     "LOGNAME",
     "LANG",
@@ -45,10 +49,19 @@ const MCP_CHANNEL_SAFE_ENV_KEYS: &[&str] = &[
     "LC_CTYPE",
     "TERM",
     "TMPDIR",
+    "TEMP",
+    "TMP",
     "SHELL",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
 ];
 
 struct McpOutboundCall {
@@ -260,8 +273,10 @@ pub async fn run_mcp_channel_session(
         return Err("MCP channel connector requires a non-empty mcpCommand".into());
     }
 
-    let mut cmd = Command::new(trimmed_cmd);
-    cmd.args(args)
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let resolved = resolve_windows_shim_command(Path::new(trimmed_cmd), &os_args);
+    let mut cmd = Command::new(&resolved.program);
+    cmd.args(&resolved.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

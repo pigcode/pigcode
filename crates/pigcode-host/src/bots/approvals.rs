@@ -1244,7 +1244,7 @@ fn expand_tilde_and_resolve(path: PathBuf, base_cwd: &Path) -> Result<PathBuf, &
     {
         return Ok(expanded);
     }
-    if path.is_absolute() {
+    if super::policy::is_absolute_or_rooted(&path) {
         Ok(path)
     } else {
         Ok(base_cwd.join(&path))

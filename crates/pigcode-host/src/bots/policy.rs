@@ -1528,7 +1528,7 @@ fn leading_prefix(path: &Path) -> Option<Prefix<'_>> {
     }
 }
 
-fn is_absolute_or_rooted(path: &Path) -> bool {
+pub(crate) fn is_absolute_or_rooted(path: &Path) -> bool {
     path.is_absolute() || path.has_root()
 }
 
@@ -1716,6 +1716,33 @@ fn is_safe_device_sink(path: &Path) -> bool {
         || s.eq_ignore_ascii_case("NUL")
 }
 
+const SYSTEM_EXEC_INVOCATION_ROOTS: &[&str] = &[
+    "/bin",
+    "/usr/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/sbin",
+    "/usr/sbin",
+];
+
+const SYSTEM_EXEC_RESOLVED_ROOTS: &[&str] = &[
+    "/bin",
+    "/usr/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/sbin",
+    "/usr/sbin",
+    // OS distributions and package managers legitimately symlink system executables into
+    // read-only lib/Cellar trees (e.g. Ubuntu 25.10+/26.04 `coreutils-from-uutils`
+    // `/usr/bin/env` -> `/usr/lib/cargo/bin/coreutils/env`, Debian alternatives -> `/usr/lib/...`,
+    // macOS Homebrew `/opt/homebrew/bin/*` -> `/opt/homebrew/Cellar/...`).
+    "/usr/lib",
+    "/usr/libexec",
+    "/lib",
+    "/usr/local/Cellar",
+    "/opt/homebrew/Cellar",
+];
+
 fn is_system_executable_path(path: &Path) -> bool {
     if !is_absolute_or_rooted(path)
         || path
@@ -1724,19 +1751,17 @@ fn is_system_executable_path(path: &Path) -> bool {
     {
         return false;
     }
+    let invoked_from_system_bin = SYSTEM_EXEC_INVOCATION_ROOTS.iter().any(|root| {
+        let root_path = Path::new(root);
+        path != root_path && path.starts_with(root_path)
+    });
+    if !invoked_from_system_bin {
+        return false;
+    }
     let Some(resolved) = resolve_path_for_containment(path) else {
         return false;
     };
-    [
-        "/bin",
-        "/usr/bin",
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        "/sbin",
-        "/usr/sbin",
-    ]
-    .iter()
-    .any(|root| {
+    SYSTEM_EXEC_RESOLVED_ROOTS.iter().any(|root| {
         let root_path = Path::new(root);
         let canon_root =
             resolve_path_for_containment(root_path).unwrap_or_else(|| root_path.to_path_buf());
@@ -6867,5 +6892,17 @@ mod tests {
                 "R10-P2-1: benign Workspace command `{allowed_cmd}` must be ALLOWED, got {eval:?}"
             );
         }
+    }
+
+    #[test]
+    fn system_executable_path_allows_symlinked_system_bins_and_rejects_direct_lib_or_escapes() {
+        assert!(is_system_executable_path(Path::new("/usr/bin/env")));
+        assert!(is_system_executable_path(Path::new("/bin/sh")));
+        assert!(!is_system_executable_path(Path::new("/usr/bin")));
+        assert!(!is_system_executable_path(Path::new("/bin/../tmp/evil.sh")));
+        assert!(!is_system_executable_path(Path::new(
+            "/usr/lib/cargo/bin/coreutils/env"
+        )));
+        assert!(!is_system_executable_path(Path::new("/tmp/evil.sh")));
     }
 }

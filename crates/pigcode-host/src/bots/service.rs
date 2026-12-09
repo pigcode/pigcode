@@ -1426,7 +1426,7 @@ impl BotService {
             } else {
                 entry
             };
-            if expanded.is_absolute() {
+            if super::policy::is_absolute_or_rooted(&expanded) {
                 push_unique_path(&mut expanded_excluded, expanded);
             } else {
                 for root in &allowed_roots {
