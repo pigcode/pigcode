@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_update::{AppUpdateDownload, AppUpdateRelease};
 use crate::browser_pane::BrowserPaneState;
-use crate::composer::{ComposerImageDraft, ComposerState};
+use crate::composer::{ComposerDraftSnapshot, ComposerImageDraft, ComposerState};
 use crate::computer_use_pane::ComputerUsePaneState;
 use crate::host_bridge::{BridgeCommand, HostBridge, HostM3Status};
 use crate::terminal_view::TerminalViewState;
@@ -5261,6 +5261,27 @@ impl CuaPipSessionState {
     }
 }
 
+/// Non-modal confirmation state shown above the composer when a submission references a
+/// currently disabled built-in capability MCP (`builtin:computer-use` or `builtin:browser-use`).
+#[derive(Debug, Clone)]
+pub struct PendingCapabilityEnablePrompt {
+    pub mcp_id: &'static str,
+    pub display_name: &'static str,
+    pub host_id: HostId,
+    /// Stashed final outgoing text to dispatch when confirmed.
+    pub text: String,
+    /// Stashed `@file` / `@thread` mention pills for local showcase rendering.
+    pub mention_pills: Vec<String>,
+    /// Stashed pending image attachments.
+    pub attachments: Vec<ComposerImageDraft>,
+    /// Stashed skill references to pass alongside the message.
+    pub skill_refs: Vec<SkillRef>,
+    /// Optional running send mode override captured when the user pressed Enter / ⌘↵.
+    pub override_running_mode: Option<RunningSendMode>,
+    /// Lossless composer draft snapshot so `[取消]` restores text, inline pills, and attachments.
+    pub draft_snapshot: ComposerDraftSnapshot,
+}
+
 pub struct DesktopState {
     pub store: ClientStore,
     pub live_mode: bool,
@@ -5496,6 +5517,7 @@ pub struct DesktopState {
     pub startup_update_check_triggered: bool,
     pub palette: CommandPaletteState,
     pub app_menu: AppMenuState,
+    pub pending_capability_enable: Option<PendingCapabilityEnablePrompt>,
     pub toast_message: Option<String>,
     pub toast_expires_at: Option<Instant>,
 }
@@ -6012,6 +6034,7 @@ impl Default for DesktopState {
             startup_update_check_triggered: false,
             palette: CommandPaletteState::default(),
             app_menu: AppMenuState::default(),
+            pending_capability_enable: None,
             toast_message: None,
             toast_expires_at: None,
         };
@@ -6244,6 +6267,7 @@ impl DesktopState {
             startup_update_check_triggered: false,
             palette: CommandPaletteState::default(),
             app_menu: AppMenuState::default(),
+            pending_capability_enable: None,
             toast_message: None,
             toast_expires_at: None,
         }
@@ -6432,6 +6456,7 @@ impl DesktopState {
         self.agent_picker_open = false;
         self.composer_attach_menu_open = false;
         self.composer_context_popover_open = false;
+        self.pending_capability_enable = None;
         self.usage.ring_menu_open = false;
         self.workbench.browser_pane.handle_focus_change(false);
         self.sync_cua_live_streams_for_active_view();
@@ -6497,11 +6522,9 @@ impl DesktopState {
                 && let Some(seq) = user_seq
                 && let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned()
             {
-                self.composer.edit.replace_text(body);
-                self.composer.edit.set_caret(self.composer.edit.text.len());
-                self.composer.pending_skills = skill_refs.to_vec();
+                self.composer
+                    .restore_message_with_inline_skills(body, skill_refs);
                 self.composer.edit.focused = true;
-                self.composer.sync_after_change();
                 tx.focus_when_shown("composer_input", false);
                 self.send_bridge(BridgeCommand::ThreadRewind {
                     host_id: th.host_id,
@@ -6518,11 +6541,9 @@ impl DesktopState {
                 return;
             }
         }
-        self.composer.edit.replace_text(body);
-        self.composer.edit.set_caret(self.composer.edit.text.len());
-        self.composer.pending_skills = skill_refs.to_vec();
+        self.composer
+            .restore_message_with_inline_skills(body, skill_refs);
         self.composer.edit.focused = true;
-        self.composer.sync_after_change();
         tx.focus_when_shown("composer_input", false);
         if restore_code && checkpoint_id.is_some() {
             if self.live_mode
@@ -6702,6 +6723,7 @@ impl DesktopState {
         self.agent_picker_open = false;
         self.composer_attach_menu_open = false;
         self.composer_context_popover_open = false;
+        self.pending_capability_enable = None;
         self.usage.ring_menu_open = false;
         self.workbench.diff_base_checkpoint_id = None;
         self.workbench.diff_to_checkpoint_id = None;
@@ -7302,11 +7324,15 @@ impl DesktopState {
         if self.composer.pending_images.is_empty()
             && self.composer.pending_skills.is_empty()
             && self.composer.pending_mcps.is_empty()
+            && self.composer.edit.pills().next().is_none()
             && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
         {
             if let Some(prompt) = rewritten {
                 self.submit_plain_prompt_tx(prompt, tx);
             }
+            return;
+        }
+        if self.intercept_disabled_capability_for_composer_submit(None) {
             return;
         }
         let had_content = self.composer.has_content();

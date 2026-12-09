@@ -333,6 +333,13 @@ pub static SPARK: Icon = Icon {
     body: r#"<path d="M12 3.5V20.5M4.6 7.8L19.4 16.2M19.4 7.8L4.6 16.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
 };
 
+/// Skill mention & panel icon: Lucide `wand-sparkles` (24×24, aligned with ZCode).
+pub static WAND_SPARKLES: Icon = Icon {
+    name: "pigcode-wand-sparkles",
+    view: 24.0,
+    body: r#"<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="m14 7 3 3M5 6v4M19 14v4M10 2v2M7 8H3M21 16h-4M11 3H9" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static BOT: Icon = Icon {
     name: "pigcode-bot",
     view: 24.0,

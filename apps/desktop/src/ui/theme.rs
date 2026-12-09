@@ -839,6 +839,11 @@ pub struct PigcodeTheme {
     pub cv_removed: Color,
     pub cv_file_fg: Color,
     pub cv_subagent_fg: Color,
+    // ZCode-aligned inline mention colors (light / dark)
+    pub skill_mention_fg: Color,
+    pub file_mention_fg: Color,
+    pub mcp_mention_fg: Color,
+    pub command_mention_fg: Color,
     // Markdown link & task checkbox tokens (`opencode-rune` parity)
     pub md_link: Color,
     pub md_link_hover: Color,
@@ -1162,6 +1167,18 @@ impl PigcodeTheme {
         } else {
             hex_rgb(0x6F, 0x7A, 0x2F)
         };
+        let skill_mention_fg = if dark {
+            hex_rgb(0xBD, 0xA5, 0xE6)
+        } else {
+            hex_rgb(0x74, 0x53, 0xB0)
+        };
+        let file_mention_fg = cv_file_fg;
+        let mcp_mention_fg = cv_subagent_fg;
+        let command_mention_fg = if dark {
+            hex_rgb(0xB5, 0xC0, 0xCC)
+        } else {
+            hex_rgb(0x56, 0x62, 0x70)
+        };
 
         // Lock rune-kit semantic surfaces to unified `content_bg` and graphite controls.
         kit.c.page = ring_bg;
@@ -1391,6 +1408,10 @@ impl PigcodeTheme {
             cv_removed,
             cv_file_fg,
             cv_subagent_fg,
+            skill_mention_fg,
+            file_mention_fg,
+            mcp_mention_fg,
+            command_mention_fg,
             md_link,
             md_link_hover,
             md_checkbox_checked,

@@ -31,7 +31,8 @@ use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
 use crate::app_update::{self, AppUpdateCheckOutcome};
 use crate::composer::{
-    ComposerImageDraft, ThreadMentionRef, TriggerKind, parse_slash_command, path_looks_like_image,
+    ComposerDraftSnapshot, ComposerImageDraft, McpChipRef, SentMessage, ThreadMentionRef,
+    TriggerKind, parse_slash_command, path_looks_like_image, required_builtin_mcp_for_skill,
 };
 use crate::host_bridge::{
     BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, HostM3Status, UploadImagePayload,
@@ -44,12 +45,13 @@ use crate::state::{
     CLAUDE_GATEWAY_PRESETS, CheckpointItem, CheckpointPhase, ClaudeAuthMode, CodexAuthMode,
     CodexCreateAuthMode, CustomAcpDraft, DesktopState, HomeView, HostUiMeta, ImageLightboxState,
     LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft, McpModal, McpTransportChoice,
-    MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage, PrimaryNav,
-    ProjectUiItem, QueuedFollowUp, RemoteHostDialog, RemotePairingBanner, RunningSendMode,
-    SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection, SkillEditorDraft,
-    SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, UsageAggSortBy, UsageDateField,
-    UsageDropdownKind, UsageRingDisplay, UsageTopTab, WorkbenchDiffScope, WorkbenchTab,
-    WorkbenchTabKind, detect_claude_gateway_preset, sample_usage_summary, schedule_label_for_mins,
+    MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage,
+    PendingCapabilityEnablePrompt, PrimaryNav, ProjectUiItem, QueuedFollowUp, RemoteHostDialog,
+    RemotePairingBanner, RunningSendMode, SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow,
+    SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff,
+    UsageAggSortBy, UsageDateField, UsageDropdownKind, UsageRingDisplay, UsageTopTab,
+    WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, detect_claude_gateway_preset,
+    sample_usage_summary, schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -73,7 +75,10 @@ impl DesktopState {
         self.composer.messages.clear();
         self.composer.submit_count = 0;
         self.composer.pending_skills.clear();
+        self.composer.inline_skill_meta.clear();
+        self.composer.inline_mcp_meta.clear();
         self.composer.available_skills.clear();
+        self.pending_capability_enable = None;
         self.selected_project_id = None;
         self.selected_project_name = "未选择项目".into();
         self.selected_host_name = "本机".into();
@@ -3195,33 +3200,42 @@ impl DesktopState {
                 Some(None)
             }
             "/computer" | "/computer-use" | "/cu" => {
+                let draft_snapshot = self.snapshot_slash_draft(raw);
                 clear_composer(self);
                 if args.is_empty() {
                     self.open_settings(SettingsSection::ComputerUse);
                     return Some(None);
                 }
                 let target_host = self.active_thread_host_id();
-                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:computer-use") {
-                    self.toggle_mcp_server_on_host(
-                        target_host.clone(),
-                        "builtin:computer-use",
-                        true,
-                    );
-                    self.show_toast("已自动启用内置 Computer Use 能力（桌面控制）");
-                }
-                if let Some(skill_ref) = self.find_enabled_builtin_skill_on_host(
+                let skill_ref = self.find_enabled_builtin_skill_on_host(
                     &target_host,
                     "computer-use",
                     "pigcode-computer-use",
-                ) {
-                    self.composer.push_pending_skill(skill_ref);
-                }
+                );
                 let prompt = format!(
                     "请使用内置 `computer-use` MCP 工具完成以下桌面操作，并在关键步骤遵守安全策略与人工审批：{args}"
                 );
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:computer-use") {
+                    self.pending_capability_enable = Some(PendingCapabilityEnablePrompt {
+                        mcp_id: "builtin:computer-use",
+                        display_name: "桌面控制（computer-use）",
+                        host_id: target_host,
+                        text: prompt,
+                        mention_pills: Vec::new(),
+                        attachments: Vec::new(),
+                        skill_refs: skill_ref.into_iter().collect(),
+                        override_running_mode: None,
+                        draft_snapshot,
+                    });
+                    return Some(None);
+                }
+                if let Some(skill_ref) = skill_ref {
+                    self.composer.push_pending_skill(skill_ref);
+                }
                 Some(Some(prompt))
             }
             "/browser" | "/browser-use" => {
+                let draft_snapshot = self.snapshot_slash_draft(raw);
                 clear_composer(self);
                 if args.is_empty() {
                     self.open_workbench_browser(None);
@@ -3236,21 +3250,11 @@ impl DesktopState {
                 // `browser_open`; `observe_automation_thread_event` opens the live Agent Browser
                 // tab directly at 45% width + 1280×720 Fit once navigation begins.
                 let target_host = self.active_thread_host_id();
-                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
-                    self.toggle_mcp_server_on_host(
-                        target_host.clone(),
-                        "builtin:browser-use",
-                        true,
-                    );
-                    self.show_toast("已自动启用内置 Browser Use 能力（CEF 浏览器控制）");
-                }
-                if let Some(skill_ref) = self.find_enabled_builtin_skill_on_host(
+                let skill_ref = self.find_enabled_builtin_skill_on_host(
                     &target_host,
                     "browser-use",
                     "pigcode-browser-use",
-                ) {
-                    self.composer.push_pending_skill(skill_ref);
-                }
+                );
                 let routing_hint = if self.settings.browser_route_agent_to_builtin {
                     "当前已开启「优先使用内置浏览器」，除非用户明确指定使用本机 Chrome，请优先调用 `browser_open` 在内置 CEF 浏览器中执行"
                 } else {
@@ -3259,9 +3263,27 @@ impl DesktopState {
                 let prompt = format!(
                     "请使用内置 `browser-use` MCP 工具（{routing_hint}）完成以下网页操作：{args}"
                 );
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
+                    self.pending_capability_enable = Some(PendingCapabilityEnablePrompt {
+                        mcp_id: "builtin:browser-use",
+                        display_name: "浏览器控制（browser-use）",
+                        host_id: target_host,
+                        text: prompt,
+                        mention_pills: Vec::new(),
+                        attachments: Vec::new(),
+                        skill_refs: skill_ref.into_iter().collect(),
+                        override_running_mode: None,
+                        draft_snapshot,
+                    });
+                    return Some(None);
+                }
+                if let Some(skill_ref) = skill_ref {
+                    self.composer.push_pending_skill(skill_ref);
+                }
                 Some(Some(prompt))
             }
             "/chrome" => {
+                let draft_snapshot = self.snapshot_slash_draft(raw);
                 clear_composer(self);
                 if args.is_empty() {
                     self.settings.browser_advanced_open = true;
@@ -3270,24 +3292,31 @@ impl DesktopState {
                     return Some(None);
                 }
                 let target_host = self.active_thread_host_id();
-                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
-                    self.toggle_mcp_server_on_host(
-                        target_host.clone(),
-                        "builtin:browser-use",
-                        true,
-                    );
-                    self.show_toast("已自动启用内置 Browser Use 能力（支持附着本机 Chrome 144+）");
-                }
-                if let Some(skill_ref) = self.find_enabled_builtin_skill_on_host(
+                let skill_ref = self.find_enabled_builtin_skill_on_host(
                     &target_host,
                     "browser-use",
                     "pigcode-browser-use",
-                ) {
-                    self.composer.push_pending_skill(skill_ref);
-                }
+                );
                 let prompt = format!(
                     "请使用内置 `browser-use` MCP 工具中的 `browser_attach_chrome` 连接用户本机已打开远程调试的 Chrome 144+ 标签页完成以下操作：{args}"
                 );
+                if !self.is_builtin_mcp_enabled_on_host(&target_host, "builtin:browser-use") {
+                    self.pending_capability_enable = Some(PendingCapabilityEnablePrompt {
+                        mcp_id: "builtin:browser-use",
+                        display_name: "浏览器控制（browser-use）",
+                        host_id: target_host,
+                        text: prompt,
+                        mention_pills: Vec::new(),
+                        attachments: Vec::new(),
+                        skill_refs: skill_ref.into_iter().collect(),
+                        override_running_mode: None,
+                        draft_snapshot,
+                    });
+                    return Some(None);
+                }
+                if let Some(skill_ref) = skill_ref {
+                    self.composer.push_pending_skill(skill_ref);
+                }
                 Some(Some(prompt))
             }
             "/review" => {
@@ -3367,10 +3396,16 @@ impl DesktopState {
             if self.composer.pending_images.is_empty()
                 && self.composer.pending_skills.is_empty()
                 && self.composer.pending_mcps.is_empty()
+                && self.composer.edit.pills().next().is_none()
                 && let Some(rewritten) = self.try_execute_slash_command(&raw, tx)
             {
                 if let Some(prompt) = rewritten {
                     self.submit_plain_prompt_tx(prompt, tx);
+                } else if self.live_mode {
+                    let mode = self.effective_running_send_mode(is_mod_enter);
+                    if let Some(pending) = self.pending_capability_enable.as_mut() {
+                        pending.override_running_mode = Some(mode);
+                    }
                 }
                 return true;
             }
@@ -3379,6 +3414,12 @@ impl DesktopState {
                     .id
                     .clone();
                 self.choose_composer_candidate_tx(&chosen, tx);
+                return true;
+            }
+            let override_mode = self
+                .live_mode
+                .then(|| self.effective_running_send_mode(is_mod_enter));
+            if self.intercept_disabled_capability_for_composer_submit(override_mode) {
                 return true;
             }
         }
@@ -3390,10 +3431,31 @@ impl DesktopState {
             && matches!(ev.key, Key::Down | Key::Up)
             && self.composer.popup_active != prev_active
         {
-            tx.scroll_into_view_in(
-                "composer_popup_list",
-                format!("composer-popup-row-{}", self.composer.popup_active),
-            );
+            let candidates = self.composer.filtered_candidates();
+            let active = self.composer.popup_active;
+            let is_section_first = candidates.get(active).is_some_and(|item| {
+                candidates.iter().any(|c| c.section_id != item.section_id)
+                    && (active == 0
+                        || candidates
+                            .get(active - 1)
+                            .is_some_and(|prev| prev.section_id != item.section_id))
+            });
+            if is_section_first && let Some(item) = candidates.get(active) {
+                let header_key = format!("composer-popup-section-{}", item.section_id);
+                let row_key = format!("composer-popup-row-{active}");
+                if active == 0 || ev.key == Key::Up {
+                    tx.scroll_into_view_in("composer_popup_list", row_key);
+                    tx.scroll_into_view_in("composer_popup_list", header_key);
+                } else {
+                    tx.scroll_into_view_in("composer_popup_list", header_key);
+                    tx.scroll_into_view_in("composer_popup_list", row_key);
+                }
+            } else {
+                tx.scroll_into_view_in(
+                    "composer_popup_list",
+                    format!("composer-popup-row-{active}"),
+                );
+            }
         }
         if self.composer.submit_count > before {
             if self.live_mode {
@@ -3477,11 +3539,17 @@ impl DesktopState {
         if self.composer.pending_images.is_empty()
             && self.composer.pending_skills.is_empty()
             && self.composer.pending_mcps.is_empty()
+            && self.composer.edit.pills().next().is_none()
             && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
         {
             if let Some(prompt) = rewritten {
                 self.submit_plain_prompt_tx(prompt, tx);
+            } else if let Some(pending) = self.pending_capability_enable.as_mut() {
+                pending.override_running_mode = override_mode;
             }
+            return;
+        }
+        if self.intercept_disabled_capability_for_composer_submit(override_mode) {
             return;
         }
         if self.composer.submit()
@@ -3495,6 +3563,152 @@ impl DesktopState {
                 tx,
             );
         }
+    }
+
+    fn snapshot_slash_draft(&self, raw: &str) -> ComposerDraftSnapshot {
+        if !self.composer.edit.text.is_empty() {
+            return self.composer.snapshot_draft();
+        }
+        let mut snap = self.composer.snapshot_draft();
+        snap.edit.replace_text(raw);
+        snap.edit.set_caret(snap.edit.text.len());
+        snap
+    }
+
+    fn detect_disabled_required_capability(
+        &self,
+        host_id: &HostId,
+        skill_refs: &[SkillRef],
+        mcp_refs: &[McpChipRef],
+    ) -> Option<(&'static str, &'static str)> {
+        for skill in skill_refs {
+            let required = required_builtin_mcp_for_skill(&skill.name)
+                .or_else(|| {
+                    skill
+                        .id
+                        .rsplit(':')
+                        .next()
+                        .and_then(required_builtin_mcp_for_skill)
+                })
+                .or_else(|| {
+                    self.composer
+                        .available_skills
+                        .iter()
+                        .find(|s| s.id == skill.id)
+                        .and_then(|s| required_builtin_mcp_for_skill(&s.slug))
+                });
+            if let Some((mcp_id, display_name)) = required
+                && !self.is_builtin_mcp_enabled_on_host(host_id, mcp_id)
+            {
+                return Some((mcp_id, display_name));
+            }
+        }
+        for mcp in mcp_refs {
+            let required = match mcp.id.as_str() {
+                "builtin:computer-use" => {
+                    Some(("builtin:computer-use", "桌面控制（computer-use）"))
+                }
+                "builtin:browser-use" => Some(("builtin:browser-use", "浏览器控制（browser-use）")),
+                _ => None,
+            };
+            if let Some((mcp_id, display_name)) = required
+                && !self.is_builtin_mcp_enabled_on_host(host_id, mcp_id)
+            {
+                return Some((mcp_id, display_name));
+            }
+        }
+        None
+    }
+
+    /// Checks whether the current composer draft references a disabled built-in capability MCP
+    /// (`builtin:computer-use` or `builtin:browser-use`). If so, stashes the submission and draft
+    /// snapshot into `self.pending_capability_enable` without sending, returning `true`.
+    pub(crate) fn intercept_disabled_capability_for_composer_submit(
+        &mut self,
+        override_running_mode: Option<RunningSendMode>,
+    ) -> bool {
+        if self.composer.is_composing() {
+            return false;
+        }
+        let Some(payload) = self.composer.build_submission_payload() else {
+            return false;
+        };
+        let target_host = self.active_thread_host_id();
+        let Some((mcp_id, display_name)) = self.detect_disabled_required_capability(
+            &target_host,
+            &payload.skill_refs,
+            &payload.mcp_refs,
+        ) else {
+            return false;
+        };
+        let draft_snapshot = self.composer.snapshot_draft();
+        let attachments = self.composer.pending_images.clone();
+        self.composer.clear_draft();
+        self.pending_capability_enable = Some(PendingCapabilityEnablePrompt {
+            mcp_id,
+            display_name,
+            host_id: target_host,
+            text: payload.body,
+            mention_pills: payload.mention_pills,
+            attachments,
+            skill_refs: payload.skill_refs,
+            override_running_mode,
+            draft_snapshot,
+        });
+        true
+    }
+
+    /// Confirms the non-modal capability enablement bar:
+    /// - `enable_mcp = true` (`[启用并发送]`): enables the built-in MCP on the target host and dispatches immediately.
+    /// - `enable_mcp = false` (`[仅发送文本]`): dispatches the stashed message without enabling the MCP.
+    pub fn confirm_pending_capability_enable(&mut self, enable_mcp: bool, tx: &mut Tx) {
+        let Some(pending) = self.pending_capability_enable.take() else {
+            return;
+        };
+        if enable_mcp {
+            self.toggle_mcp_server_on_host(pending.host_id.clone(), pending.mcp_id, true);
+            self.show_toast(format!("已启用{}", pending.display_name));
+        }
+        let was_new_thread = matches!(self.home_view, HomeView::NewThread);
+        let msg_id = self.composer.next_msg_id;
+        self.composer.next_msg_id = self.composer.next_msg_id.saturating_add(1);
+        self.composer.messages.push(SentMessage {
+            id: msg_id,
+            text: pending.text.clone(),
+            pills: pending.mention_pills.clone(),
+            attachments: pending.attachments.clone(),
+            skill_refs: pending.skill_refs.clone(),
+        });
+        self.composer.submit_count += 1;
+        if self.live_mode {
+            self.dispatch_submitted_message_with_mode(
+                pending.text,
+                pending.attachments,
+                pending.skill_refs,
+                pending.override_running_mode,
+                tx,
+            );
+        } else {
+            if was_new_thread {
+                self.home_view = HomeView::Thread("th_showcase".into());
+            }
+            for img in &pending.attachments {
+                self.cache_local_image_for_bubble(img);
+            }
+            let row_key = format!("u-local-{msg_id}");
+            self.launch_sent_bubble(&row_key, was_new_thread, tx);
+        }
+    }
+
+    /// Cancels the non-modal capability enablement bar (`[取消]`) and restores the stashed draft
+    /// cleanly with zero loss of text, inline pills, or attachments.
+    pub fn cancel_pending_capability_enable(&mut self, tx: &mut Tx) {
+        let Some(pending) = self.pending_capability_enable.take() else {
+            return;
+        };
+        self.composer.restore_draft(pending.draft_snapshot);
+        self.composer.edit.focused = true;
+        tx.focus_when_shown("composer_input", false);
     }
 
     pub(crate) fn reconcile_live_sends(&mut self) {
@@ -3793,15 +4007,14 @@ impl DesktopState {
         let Some(item) = self.take_queued_follow_up(&tid, item_id) else {
             return;
         };
-        if self.composer.has_content() {
-            let current_text = self.composer.edit.text.trim().to_owned();
+        if let Some(payload) = self.composer.build_submission_payload() {
             let current_attachments = std::mem::take(&mut self.composer.pending_images);
-            let current_skills = std::mem::take(&mut self.composer.pending_skills);
+            self.composer.clear_draft();
             let saved = QueuedFollowUp {
                 id: self.allocate_follow_up_id(),
-                text: current_text,
+                text: payload.body,
                 attachments: current_attachments,
-                skill_refs: current_skills,
+                skill_refs: payload.skill_refs,
                 instance_id: self.selected_instance_id.clone(),
                 model_id: self.selected_model_id.clone(),
                 effort: self.effective_selected_effort(),
@@ -3813,15 +4026,13 @@ impl DesktopState {
                 .or_default()
                 .push(saved);
         }
-        self.composer.edit.replace_text(&item.text);
-        self.composer.edit.set_caret(self.composer.edit.text.len());
         self.composer.pending_images.clear();
         for draft in item.attachments {
             let _ = self.cache_composer_image_handle(&draft);
             self.composer.pending_images.push(draft);
         }
-        self.composer.pending_skills = item.skill_refs;
-        self.composer.sync_after_change();
+        self.composer
+            .restore_message_with_inline_skills(&item.text, &item.skill_refs);
     }
 
     /// Removes `item_id` from the active thread's follow-up queue.
@@ -6677,6 +6888,11 @@ impl DesktopState {
         {
             s.enabled = enabled;
         }
+        if host_id.0 == self.active_composer_host_id()
+            && let Some(s) = self.composer.available_mcps.iter_mut().find(|s| s.id == id)
+        {
+            s.enabled = enabled;
+        }
         if !self.live_mode {
             self.composer.available_mcps = self.settings.mcp_servers.clone();
             return;
@@ -6717,8 +6933,15 @@ impl DesktopState {
 
     #[must_use]
     pub fn is_builtin_mcp_enabled_on_host(&self, host_id: &HostId, id: &str) -> bool {
-        if *host_id == self.settings_target_host_id() {
-            return self.is_builtin_mcp_enabled(id);
+        if host_id.0 == self.active_composer_host_id()
+            && let Some(entry) = self.composer.available_mcps.iter().find(|s| s.id == id)
+        {
+            return entry.enabled;
+        }
+        if *host_id == self.settings_target_host_id()
+            && let Some(entry) = self.settings.mcp_servers.iter().find(|s| s.id == id)
+        {
+            return entry.enabled;
         }
         self.composer
             .available_mcps

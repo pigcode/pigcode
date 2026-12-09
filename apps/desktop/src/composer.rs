@@ -1,6 +1,6 @@
 //! Gate 1 PoC: Chinese IME + rich Composer (`TextEdit` pills + `@`/`/` `PopupList` + Preedit guards).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
@@ -32,23 +32,57 @@ pub struct ActiveTrigger {
 pub struct CandidateItem {
     pub id: String,
     pub label: String,
-    /// Optional muted type prefix rendered directly before `display_body` (e.g. `skill:`, `/skill:`, `mcp:`, `/mcp:`).
+    /// Optional muted type prefix rendered directly before `display_body` (unused in ZCode MentionPanel; always `None`).
+    #[allow(dead_code)]
     pub prefix: Option<String>,
-    /// Primary label body rendered in `text_primary` / medium weight (e.g. `mattpocock-skills:pr`, `claude:pencil`).
+    /// Primary label body rendered in `text_primary` / medium weight (e.g. `computer-use`, `$computer-use`, `/plan`).
     pub display_body: String,
     pub insert_text: String,
     pub description: String,
     #[allow(dead_code)]
     pub badge: Option<String>,
     pub kind: TriggerKind,
+    /// Stable section identifier (`"commands"` / `"skills"` / `"mcps"` / `"files"` / `"sessions"`).
+    pub section_id: &'static str,
+    /// Localized Chinese section header (`"命令"` / `"技能"` / `"MCP"` / `"文件"` / `"会话"`).
+    pub section_title: &'static str,
+    /// Optional subtle weak status tag (e.g. `Some("未启用")` when a skill's built-in MCP or an MCP entry is disabled).
+    pub disabled_hint: Option<String>,
 }
 
-/// Removable MCP server chip staged inside the composer strip.
+/// Removable MCP server reference staged inline or in the fallback composer strip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpChipRef {
     pub id: String,
     pub name: String,
     pub display_label: String,
+}
+
+/// Type alias matching the ZCode alignment design doc naming.
+#[allow(dead_code)]
+pub type McpCapabilityRef = McpChipRef;
+
+/// Lossless snapshot of a composer draft (including inline Rune pills and metadata)
+/// used to restore the editor cleanly if a confirmation bar is cancelled.
+#[derive(Debug, Clone)]
+pub struct ComposerDraftSnapshot {
+    pub edit: TextEdit,
+    pub pending_images: Vec<ComposerImageDraft>,
+    pub pending_skills: Vec<SkillRef>,
+    pub pending_mcps: Vec<McpChipRef>,
+    pub inline_skill_meta: HashMap<String, SkillRef>,
+    pub inline_mcp_meta: HashMap<String, McpChipRef>,
+    pub wrapped: bool,
+}
+
+/// Preview / serialized payload extracted from `ComposerState` for submission or pre-send validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerSubmissionPayload {
+    pub raw_body: String,
+    pub body: String,
+    pub mention_pills: Vec<String>,
+    pub skill_refs: Vec<SkillRef>,
+    pub mcp_refs: Vec<McpChipRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +103,12 @@ struct StaticCandidate {
 
 impl StaticCandidate {
     fn to_item(&self) -> CandidateItem {
+        let (section_id, section_title) = match self.kind {
+            TriggerKind::Mention => ("files", "文件"),
+            TriggerKind::Command => ("commands", "命令"),
+            TriggerKind::Skill => ("skills", "技能"),
+            TriggerKind::Mcp => ("mcps", "MCP"),
+        };
         CandidateItem {
             id: self.id.to_owned(),
             label: self.label.to_owned(),
@@ -78,6 +118,9 @@ impl StaticCandidate {
             description: self.description.to_owned(),
             badge: self.badge.map(str::to_owned),
             kind: self.kind,
+            section_id,
+            section_title,
+            disabled_hint: None,
         }
     }
 }
@@ -405,12 +448,16 @@ pub struct ComposerState {
     /// Pending local image attachments staged in the composer preview strip.
     pub pending_images: Vec<ComposerImageDraft>,
     pub next_image_id: u64,
-    /// Pending Skills explicitly attached via `/`/`$`/`¥` trigger chips (sent in `skill_refs`).
+    /// Pending Skills explicitly attached via legacy/programmatic fallback (sent in `skill_refs`).
     pub pending_skills: Vec<SkillRef>,
+    /// Metadata for inline `skill:<id>` pills embedded directly inside `self.edit`.
+    pub inline_skill_meta: HashMap<String, SkillRef>,
     /// Available enabled Skills hydrated for the active host/project.
     pub available_skills: Vec<SkillSummary>,
-    /// Pending MCP servers explicitly summoned via `/`/`$`/`¥` trigger chips.
+    /// Pending MCP servers explicitly staged via legacy/programmatic fallback.
     pub pending_mcps: Vec<McpChipRef>,
+    /// Metadata for inline `mcp:<id>` pills embedded directly inside `self.edit`.
+    pub inline_mcp_meta: HashMap<String, McpChipRef>,
     /// Available MCP servers hydrated for the active host/project.
     pub available_mcps: Vec<McpServerEntry>,
     /// Whether the user is actively hovering dragged files over the composer drop target.
@@ -452,8 +499,10 @@ impl Default for ComposerState {
             pending_images: Vec::new(),
             next_image_id: 1,
             pending_skills: Vec::new(),
+            inline_skill_meta: HashMap::new(),
             available_skills: Vec::new(),
             pending_mcps: Vec::new(),
+            inline_mcp_meta: HashMap::new(),
             available_mcps: Vec::new(),
             image_drop_hover: false,
             workspace_files: Vec::new(),
@@ -556,6 +605,7 @@ impl ComposerState {
     }
 
     /// Appends an MCP chip to the pending MCP list (deduplicating by ID or case-insensitive name).
+    #[allow(dead_code)]
     pub fn push_pending_mcp(&mut self, mcp: McpChipRef) -> bool {
         if self
             .pending_mcps
@@ -597,7 +647,196 @@ impl ComposerState {
             .unwrap_or_else(|| skill_ref.name.clone())
     }
 
-    /// Returns whether the composer has non-empty user text, inline `@` pills, staged images, Skills, or MCPs.
+    /// Captures a lossless snapshot of the current draft (text, Rune pills, metadata, images, chips).
+    #[must_use]
+    pub fn snapshot_draft(&self) -> ComposerDraftSnapshot {
+        ComposerDraftSnapshot {
+            edit: self.edit.clone(),
+            pending_images: self.pending_images.clone(),
+            pending_skills: self.pending_skills.clone(),
+            pending_mcps: self.pending_mcps.clone(),
+            inline_skill_meta: self.inline_skill_meta.clone(),
+            inline_mcp_meta: self.inline_mcp_meta.clone(),
+            wrapped: self.wrapped,
+        }
+    }
+
+    /// Restores a previously captured [`ComposerDraftSnapshot`] cleanly into the editor.
+    pub fn restore_draft(&mut self, snapshot: ComposerDraftSnapshot) {
+        self.edit = snapshot.edit.rich();
+        self.pending_images = snapshot.pending_images;
+        self.pending_skills = snapshot.pending_skills;
+        self.pending_mcps = snapshot.pending_mcps;
+        self.inline_skill_meta = snapshot.inline_skill_meta;
+        self.inline_mcp_meta = snapshot.inline_mcp_meta;
+        self.wrapped = snapshot.wrapped;
+        self.popup_active = 0;
+        self.popup_dismissed_at = None;
+        self.sync_after_change();
+    }
+
+    /// Clears all draft content (text, inline pills, metadata, images, and fallback chips).
+    pub fn clear_draft(&mut self) {
+        self.edit.clear();
+        self.pending_images.clear();
+        self.pending_skills.clear();
+        self.pending_mcps.clear();
+        self.inline_skill_meta.clear();
+        self.inline_mcp_meta.clear();
+        self.wrapped = false;
+        self.popup_active = 0;
+        self.popup_dismissed_at = None;
+    }
+
+    /// Restores a previously sent message body and its `skill_refs` back into the composer,
+    /// converting any `$<name>` tokens back into inline Rune `skill:<id>` pills while keeping
+    /// unmatched legacy `skill_refs` in `pending_skills`.
+    pub fn restore_message_with_inline_skills(&mut self, body: &str, skill_refs: &[SkillRef]) {
+        self.edit.clear();
+        self.pending_skills.clear();
+        self.inline_skill_meta.clear();
+        self.popup_active = 0;
+        self.popup_dismissed_at = None;
+
+        let (matches, matched_flags) = find_inline_skill_token_matches(body, skill_refs);
+        if matches.is_empty() {
+            self.edit.replace_text(body);
+            self.edit.set_caret(self.edit.text.len());
+            self.pending_skills = skill_refs.to_vec();
+        } else {
+            let mut cursor = 0usize;
+            for m in matches {
+                if m.full_range.start > cursor {
+                    self.edit.insert(&body[cursor..m.full_range.start]);
+                }
+                let skill = &skill_refs[m.skill_index];
+                let pill_id = format!("skill:{}", skill.id);
+                let label = &body[m.name_range.clone()];
+                self.inline_skill_meta
+                    .insert(pill_id.clone(), skill.clone());
+                self.edit.insert_pill(&pill_id, label);
+                cursor = m.full_range.end;
+            }
+            if cursor < body.len() {
+                self.edit.insert(&body[cursor..]);
+            }
+            self.edit.set_caret(self.edit.text.len());
+            for (idx, skill) in skill_refs.iter().enumerate() {
+                if !matched_flags[idx] {
+                    self.pending_skills.push(skill.clone());
+                }
+            }
+        }
+        self.sync_after_change();
+    }
+
+    /// Serializes the current composer content without mutating state:
+    /// - Expands inline `skill:*` pills to `$<name>` in `raw_body` and deduplicates into `skill_refs`
+    ///   (merged with any fallback `pending_skills`).
+    /// - Collects inline `mcp:*` pills into `mcp_refs` (merged with `pending_mcps`) and prepends
+    ///   the structured `[MCP: ...]` instruction prefix in `body`.
+    /// - Keeps `@file` / `@thread` mention pills verbatim in text and lists their IDs in `mention_pills`.
+    /// - Returns `None` only when trimmed text, attachments, `skill_refs`, and `mcp_refs` are all empty.
+    #[must_use]
+    pub fn build_submission_payload(&self) -> Option<ComposerSubmissionPayload> {
+        let mut serialized = String::with_capacity(self.edit.text.len() + 16);
+        let mut mention_pills = Vec::new();
+        let mut skill_refs: Vec<SkillRef> = Vec::new();
+        let mut seen_skill_ids: HashSet<String> = HashSet::new();
+        let mut mcp_refs: Vec<McpChipRef> = Vec::new();
+        let mut seen_mcp_ids: HashSet<String> = HashSet::new();
+        let mut cursor = 0usize;
+
+        for (range, id) in self.edit.pills() {
+            if range.start > cursor && range.start <= self.edit.text.len() {
+                serialized.push_str(&self.edit.text[cursor..range.start]);
+            }
+            let pill_label = &self.edit.text[range.clone()];
+            if let Some(raw_id) = id.strip_prefix("skill:") {
+                let skill_ref =
+                    self.inline_skill_meta
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| SkillRef {
+                            id: raw_id.to_owned(),
+                            name: pill_label.to_owned(),
+                        });
+                serialized.push('$');
+                serialized.push_str(&skill_ref.name);
+                if seen_skill_ids.insert(skill_ref.id.clone()) {
+                    skill_refs.push(skill_ref);
+                }
+            } else if let Some(raw_id) = id.strip_prefix("mcp:") {
+                let mcp_ref = self
+                    .inline_mcp_meta
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| McpChipRef {
+                        id: raw_id.to_owned(),
+                        name: pill_label.to_owned(),
+                        display_label: pill_label.to_owned(),
+                    });
+                serialized.push_str(pill_label);
+                if seen_mcp_ids.insert(mcp_ref.id.clone())
+                    && !mcp_refs
+                        .iter()
+                        .any(|m| m.name.eq_ignore_ascii_case(&mcp_ref.name))
+                {
+                    mcp_refs.push(mcp_ref);
+                }
+            } else {
+                serialized.push_str(pill_label);
+                mention_pills.push(id.to_owned());
+            }
+            cursor = range.end;
+        }
+        if cursor < self.edit.text.len() {
+            serialized.push_str(&self.edit.text[cursor..]);
+        }
+
+        for skill in &self.pending_skills {
+            if seen_skill_ids.insert(skill.id.clone()) {
+                skill_refs.push(skill.clone());
+            }
+        }
+        for mcp in &self.pending_mcps {
+            if seen_mcp_ids.insert(mcp.id.clone())
+                && !mcp_refs
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(&mcp.name))
+            {
+                mcp_refs.push(mcp.clone());
+            }
+        }
+
+        let raw_body = serialized.trim().to_owned();
+        if raw_body.is_empty()
+            && self.pending_images.is_empty()
+            && skill_refs.is_empty()
+            && mcp_refs.is_empty()
+        {
+            return None;
+        }
+
+        let mcp_prefix = format_mcp_instruction_prefix(&mcp_refs);
+        let body = if mcp_prefix.is_empty() {
+            raw_body.clone()
+        } else if raw_body.is_empty() {
+            mcp_prefix.trim_end().to_owned()
+        } else {
+            format!("{mcp_prefix}{raw_body}")
+        };
+
+        Some(ComposerSubmissionPayload {
+            raw_body,
+            body,
+            mention_pills,
+            skill_refs,
+            mcp_refs,
+        })
+    }
+
+    /// Returns whether the composer has non-empty user text, inline pills, staged images, Skills, or MCPs.
     #[must_use]
     pub fn has_content(&self) -> bool {
         !self.edit.text.trim().is_empty()
@@ -764,6 +1003,9 @@ impl ComposerState {
                             description: "工作区文件".into(),
                             badge: Some("文件".into()),
                             kind: TriggerKind::Mention,
+                            section_id: "files",
+                            section_title: "文件",
+                            disabled_hint: None,
                         })
                         .collect()
                 } else {
@@ -796,6 +1038,9 @@ impl ComposerState {
                         description: "引用会话".into(),
                         badge: Some("会话".into()),
                         kind: TriggerKind::Mention,
+                        section_id: "sessions",
+                        section_title: "会话",
+                        disabled_hint: None,
                     });
                 }
                 out
@@ -829,8 +1074,7 @@ impl ComposerState {
                     &self.available_mcps,
                     &self.pending_mcps,
                     &trigger.query,
-                    "/skill:",
-                    "/mcp:",
+                    true,
                     100usize.saturating_sub(out.len()),
                 );
                 out.append(&mut cap_items);
@@ -842,15 +1086,13 @@ impl ComposerState {
                 &self.available_mcps,
                 &self.pending_mcps,
                 &trigger.query,
-                "skill:",
-                "mcp:",
+                false,
                 100,
             ),
             TriggerKind::Mcp => rank_mcp_candidates_with_prefix(
                 &self.available_mcps,
                 &self.pending_mcps,
                 &trigger.query,
-                "mcp:",
                 100,
             ),
         }
@@ -903,37 +1145,45 @@ impl ComposerState {
                 (!item.insert_text.ends_with(' ')).then_some(trigger.range.start)
             }
             TriggerKind::Skill => {
-                // Remove the `/`/`$`/`¥`/`￥` query text cleanly and attach a removable Skill chip.
-                self.edit
-                    .set_selection(trigger.range.start, trigger.range.end);
-                self.edit.insert("");
+                // Insert inline Rune pill (`skill:<id>`) directly in the text flow (ZERO stacked chip row!).
                 let raw_id = item
                     .id
                     .strip_prefix("skill:")
                     .unwrap_or(&item.id)
                     .to_owned();
-                let name = item.insert_text.clone();
-                self.push_pending_skill(SkillRef {
-                    id: raw_id,
-                    name: name.clone(),
-                });
-                self.push_log(format!("选择 Skill：skill:{}", item.display_body));
+                let clean_name = item.insert_text.clone();
+                let pill_id = format!("skill:{raw_id}");
+                self.inline_skill_meta.insert(
+                    pill_id.clone(),
+                    SkillRef {
+                        id: raw_id,
+                        name: clean_name.clone(),
+                    },
+                );
+                self.edit
+                    .replace_with_pill(trigger.range, &pill_id, &clean_name);
+                self.edit.insert(" ");
+                self.push_log(format!("插入行内 Skill Pill：{clean_name}"));
                 None
             }
             TriggerKind::Mcp => {
-                // Remove the `/`/`$`/`¥`/`￥` query text cleanly and attach a removable MCP chip.
-                self.edit
-                    .set_selection(trigger.range.start, trigger.range.end);
-                self.edit.insert("");
+                // Insert inline Rune pill (`mcp:<id>`) directly in the text flow (ZERO stacked chip row!).
                 let raw_id = item.id.strip_prefix("mcp:").unwrap_or(&item.id).to_owned();
                 let name = item.insert_text.clone();
                 let display_label = item.display_body.clone();
-                self.push_pending_mcp(McpChipRef {
-                    id: raw_id,
-                    name,
-                    display_label: display_label.clone(),
-                });
-                self.push_log(format!("选择 MCP：mcp:{display_label}"));
+                let pill_id = format!("mcp:{raw_id}");
+                self.inline_mcp_meta.insert(
+                    pill_id.clone(),
+                    McpChipRef {
+                        id: raw_id,
+                        name,
+                        display_label: display_label.clone(),
+                    },
+                );
+                self.edit
+                    .replace_with_pill(trigger.range, &pill_id, &display_label);
+                self.edit.insert(" ");
+                self.push_log(format!("插入行内 MCP Pill：{display_label}"));
                 None
             }
         };
@@ -949,43 +1199,27 @@ impl ComposerState {
             self.push_log("拦截提交：IME 预编辑态未上屏");
             return false;
         }
-        let trimmed = self.edit.text.trim();
-        if trimmed.is_empty()
-            && self.pending_images.is_empty()
-            && self.pending_skills.is_empty()
-            && self.pending_mcps.is_empty()
-        {
+        let Some(payload) = self.build_submission_payload() else {
             return false;
-        }
-        let pills = self
-            .edit
-            .pills()
-            .map(|(_, id)| id.to_owned())
-            .collect::<Vec<_>>();
-        let raw_body = trimmed.to_owned();
-        if raw_body == "/clear"
+        };
+        if payload.raw_body == "/clear"
             && self.pending_images.is_empty()
-            && self.pending_skills.is_empty()
-            && self.pending_mcps.is_empty()
+            && payload.skill_refs.is_empty()
+            && payload.mcp_refs.is_empty()
+            && payload.mention_pills.is_empty()
         {
             self.messages.clear();
-            self.edit.clear();
+            self.clear_draft();
             self.push_log("执行 /clear");
             return true;
         }
         let attachments = std::mem::take(&mut self.pending_images);
-        let skill_refs = std::mem::take(&mut self.pending_skills);
-        let mcp_refs = std::mem::take(&mut self.pending_mcps);
-        let mcp_prefix = format_mcp_instruction_prefix(&mcp_refs);
-        let body = if mcp_prefix.is_empty() {
-            raw_body
-        } else if raw_body.is_empty() {
-            mcp_prefix.trim_end().to_owned()
-        } else {
-            format!("{mcp_prefix}{raw_body}")
-        };
         let id = self.next_msg_id;
         self.next_msg_id = self.next_msg_id.saturating_add(1);
+        let body = payload.body;
+        let pills = payload.mention_pills;
+        let skill_refs = payload.skill_refs;
+        let mcp_refs = payload.mcp_refs;
         self.messages.push(SentMessage {
             id,
             text: body.clone(),
@@ -994,10 +1228,7 @@ impl ComposerState {
             skill_refs: skill_refs.clone(),
         });
         self.submit_count += 1;
-        self.edit.clear();
-        self.wrapped = false;
-        self.popup_active = 0;
-        self.popup_dismissed_at = None;
+        self.clear_draft();
         self.push_log(format!(
             "已发送第 {} 条消息（{} 字符，{} 个引用，{} 张图片，{} 个技能，{} 个 MCP）",
             self.submit_count,
@@ -1043,23 +1274,19 @@ impl ComposerState {
         }
 
         if popup_open {
+            let len = candidates.len();
+            let cur = self.popup_active.min(len - 1);
             match ev.key {
                 Key::Down => {
-                    self.popup_active = (self.popup_active + 1) % candidates.len();
+                    self.popup_active = (cur + 1) % len;
                     return true;
                 }
                 Key::Up => {
-                    self.popup_active = if self.popup_active == 0 {
-                        candidates.len() - 1
-                    } else {
-                        self.popup_active - 1
-                    };
+                    self.popup_active = (cur + len - 1) % len;
                     return true;
                 }
                 Key::Enter | Key::Tab if !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl => {
-                    let chosen = candidates[self.popup_active.min(candidates.len() - 1)]
-                        .id
-                        .clone();
+                    let chosen = candidates[cur].id.clone();
                     self.apply_candidate(&chosen);
                     return true;
                 }
@@ -1156,6 +1383,246 @@ pub fn is_rejected_skill_query(query: &str) -> bool {
         && query
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Maps built-in automation skills (`computer-use` / `browser-use` and their legacy `pigcode-*`
+/// names) to their required built-in MCP server ID and user-facing Chinese display title.
+#[must_use]
+pub fn required_builtin_mcp_for_skill(name_or_slug: &str) -> Option<(&'static str, &'static str)> {
+    match name_or_slug.trim().to_ascii_lowercase().as_str() {
+        "computer-use" | "pigcode-computer-use" => {
+            Some(("builtin:computer-use", "桌面控制（computer-use）"))
+        }
+        "browser-use" | "pigcode-browser-use" => {
+            Some(("builtin:browser-use", "浏览器控制（browser-use）"))
+        }
+        _ => None,
+    }
+}
+
+/// Returns whether `id` is a user-toggleable built-in capability MCP server.
+#[must_use]
+pub fn is_toggleable_builtin_mcp(id: &str) -> bool {
+    matches!(id, "builtin:computer-use" | "builtin:browser-use")
+}
+
+/// Returns a concise Chinese badge label for a Skill, displaying `"内置"` for official built-in
+/// skills materialized into `ManagedGlobal`.
+#[must_use]
+pub fn skill_display_source_badge(skill: &SkillSummary) -> String {
+    if matches!(skill.source, SkillSource::ManagedGlobal {})
+        && matches!(
+            skill.slug.to_ascii_lowercase().as_str(),
+            "computer-use"
+                | "browser-use"
+                | "web-gui-tester"
+                | "pigcode-computer-use"
+                | "pigcode-browser-use"
+        )
+    {
+        return "内置".into();
+    }
+    skill_source_badge(&skill.source)
+}
+
+fn format_skill_candidate_description(skill: &SkillSummary) -> String {
+    let source = skill_display_source_badge(skill);
+    let desc = skill.description.trim();
+    if desc.is_empty() {
+        source
+    } else {
+        format!("{source} · {desc}")
+    }
+}
+
+fn skill_disabled_mcp_hint(skill: &SkillSummary, mcps: &[McpServerEntry]) -> Option<String> {
+    let (mcp_id, _) = required_builtin_mcp_for_skill(&skill.name)
+        .or_else(|| required_builtin_mcp_for_skill(&skill.slug))?;
+    mcps.iter()
+        .find(|m| m.id == mcp_id)
+        .is_some_and(|m| !m.enabled)
+        .then(|| "未启用".to_owned())
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len()
+        && input.is_char_boundary(prefix.len())
+        && input[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn match_case_insensitive_prefix(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    if needle.is_ascii() {
+        let len = needle.len();
+        if haystack.len() >= len
+            && haystack.is_char_boundary(len)
+            && haystack[..len].eq_ignore_ascii_case(needle)
+        {
+            return Some(len);
+        }
+        return None;
+    }
+    let mut h_chars = haystack.char_indices();
+    let mut consumed = 0usize;
+    for n_ch in needle.chars() {
+        let (idx, h_ch) = h_chars.next()?;
+        if h_ch.to_lowercase().ne(n_ch.to_lowercase()) {
+            return None;
+        }
+        consumed = idx + h_ch.len_utf8();
+    }
+    Some(consumed)
+}
+
+fn skill_ref_matches_token(skill: &SkillRef, token: &str) -> bool {
+    let eq_alias = |candidate: &str| {
+        let c = candidate.trim();
+        if c.is_empty() {
+            return false;
+        }
+        if c.eq_ignore_ascii_case(token) {
+            return true;
+        }
+        if let Some(stripped) = strip_ascii_prefix_ignore_case(c, "pigcode-")
+            && stripped.eq_ignore_ascii_case(token)
+        {
+            return true;
+        }
+        if let Some(stripped) = strip_ascii_prefix_ignore_case(token, "pigcode-")
+            && stripped.eq_ignore_ascii_case(c)
+        {
+            return true;
+        }
+        false
+    };
+    eq_alias(&skill.name) || skill.id.rsplit(':').next().is_some_and(eq_alias)
+}
+
+/// Single matched `$<name>` token occurrence inside a user message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineSkillTokenMatch {
+    /// Byte range in `body` covering `$<name>` (including the leading `$`).
+    pub full_range: Range<usize>,
+    /// Byte range in `body` covering `<name>` (excluding the leading `$`).
+    pub name_range: Range<usize>,
+    /// Index of the primary matched `SkillRef` in the input `skill_refs` slice.
+    pub skill_index: usize,
+}
+
+/// Scans `body` for valid `$<name>` tokens matching any `SkillRef` in `skill_refs`
+/// (case-insensitively matching `name`, slug derived from `id`, and legacy `pigcode-` equivalents).
+///
+/// Enforces identifier boundaries:
+/// - Preceding char (if any) must NOT be ASCII alphanumeric, `_`, `-`, or `$`.
+/// - Following char (if any) must NOT be ASCII alphanumeric, `_`, `-`.
+///
+/// CJK characters such as `使用` and `给我` are valid boundaries.
+#[must_use]
+pub(crate) fn find_inline_skill_token_matches(
+    body: &str,
+    skill_refs: &[SkillRef],
+) -> (Vec<InlineSkillTokenMatch>, Vec<bool>) {
+    let mut matched_flags = vec![false; skill_refs.len()];
+    if body.is_empty() || skill_refs.is_empty() {
+        return (Vec::new(), matched_flags);
+    }
+
+    let mut aliases: Vec<(String, usize)> = Vec::new();
+    for (idx, skill) in skill_refs.iter().enumerate() {
+        let mut push_alias = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !aliases
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(trimmed))
+            {
+                aliases.push((trimmed.to_owned(), idx));
+            }
+        };
+
+        let name = skill.name.trim();
+        push_alias(name);
+        if let Some(stripped) = strip_ascii_prefix_ignore_case(name, "pigcode-") {
+            push_alias(stripped);
+        } else if !name.is_empty() {
+            push_alias(&format!("pigcode-{name}"));
+        }
+
+        if let Some(id_slug) = skill.id.rsplit(':').next() {
+            let slug = id_slug.trim();
+            if !slug.is_empty() {
+                push_alias(slug);
+                if let Some(stripped) = strip_ascii_prefix_ignore_case(slug, "pigcode-") {
+                    push_alias(stripped);
+                } else {
+                    push_alias(&format!("pigcode-{slug}"));
+                }
+            }
+        }
+    }
+
+    // Longest alias first so e.g. `review-pr` always beats `review`.
+    aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+    let mut matches = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let Some(ch) = body[pos..].chars().next() else {
+            break;
+        };
+        if ch == '$' {
+            let prev_ok = body[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '$'));
+            if prev_ok {
+                let after_dollar = pos + 1;
+                let rest = &body[after_dollar..];
+                let mut found = None;
+                for (alias, skill_idx) in &aliases {
+                    if let Some(matched_len) = match_case_insensitive_prefix(rest, alias) {
+                        let end = after_dollar + matched_len;
+                        let next_ok = body[end..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'));
+                        if next_ok {
+                            found = Some((end, *skill_idx));
+                            break;
+                        }
+                    }
+                }
+                if let Some((end, skill_idx)) = found {
+                    let matched_token = &body[after_dollar..end];
+                    for (idx, skill) in skill_refs.iter().enumerate() {
+                        if skill_ref_matches_token(skill, matched_token) {
+                            matched_flags[idx] = true;
+                        }
+                    }
+                    matched_flags[skill_idx] = true;
+                    matches.push(InlineSkillTokenMatch {
+                        full_range: pos..end,
+                        name_range: after_dollar..end,
+                        skill_index: skill_idx,
+                    });
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+        pos += ch.len_utf8();
+    }
+
+    (matches, matched_flags)
 }
 
 /// Returns a concise Chinese badge label for a Skill's discovery source (RFC 05 §3.3).
@@ -1439,10 +1906,15 @@ fn score_capability_match(
 fn score_skill_candidates(
     skills: &[SkillSummary],
     pending: &[SkillRef],
+    mcps: &[McpServerEntry],
     query: &str,
-    prefix: &str,
+    slash_context: bool,
 ) -> Vec<(CapabilityRankKey, CandidateItem)> {
-    let q = query.trim().to_ascii_lowercase();
+    let trimmed_q = query.trim();
+    let q = trimmed_q
+        .strip_prefix('$')
+        .unwrap_or(trimmed_q)
+        .to_ascii_lowercase();
     let pending_ids: HashSet<&str> = pending.iter().map(|p| p.id.as_str()).collect();
     let pending_names: HashSet<String> = pending
         .iter()
@@ -1463,8 +1935,8 @@ fn score_skill_candidates(
         }
         let slug_lower = skill.slug.to_ascii_lowercase();
         let desc_lower = skill.description.to_ascii_lowercase();
-        let display_body = format_skill_display_body(skill);
-        let body_lower = display_body.to_ascii_lowercase();
+        let clean_body = format_skill_display_body(skill);
+        let body_lower = clean_body.to_ascii_lowercase();
         let pack_lower = effective_capability_pack(skill.pack.as_deref(), &skill.name)
             .map(str::to_ascii_lowercase);
 
@@ -1484,20 +1956,24 @@ fn score_skill_candidates(
         let scope_rank = skill_source_rank(&skill.source);
         let has_no_pack = pack_lower.is_none();
         let pack_key = pack_lower.unwrap_or_default();
-        let label = format!("{prefix}{display_body}");
+        let display_body = if slash_context {
+            format!("${clean_body}")
+        } else {
+            clean_body
+        };
+        let label = display_body.clone();
         let item = CandidateItem {
             id: format!("skill:{}", skill.id),
             label,
-            prefix: Some(prefix.to_owned()),
+            prefix: None,
             display_body,
             insert_text: skill.name.clone(),
-            description: if skill.description.trim().is_empty() {
-                "Skill 能力指令".into()
-            } else {
-                skill.description.clone()
-            },
-            badge: Some(skill_source_badge(&skill.source)),
+            description: format_skill_candidate_description(skill),
+            badge: Some(skill_display_source_badge(skill)),
             kind: TriggerKind::Skill,
+            section_id: "skills",
+            section_title: "技能",
+            disabled_hint: skill_disabled_mcp_hint(skill, mcps),
         };
         scored.push((
             (
@@ -1517,6 +1993,12 @@ fn score_skill_candidates(
 
 fn describe_mcp_entry(entry: &McpServerEntry) -> String {
     let source = mcp_source_badge(&entry.source);
+    if entry.id == "builtin:computer-use" {
+        return format!("{source} · 控制本机桌面应用与原生输入");
+    }
+    if entry.id == "builtin:browser-use" {
+        return format!("{source} · 控制内置浏览器与网页标签");
+    }
     match &entry.transport {
         McpTransport::Stdio { command, .. } => format!("{source} · Stdio ({command})"),
         McpTransport::Http { url, .. } => format!("{source} · HTTP ({url})"),
@@ -1528,7 +2010,6 @@ fn score_mcp_candidates(
     mcps: &[McpServerEntry],
     pending: &[McpChipRef],
     query: &str,
-    prefix: &str,
 ) -> Vec<(CapabilityRankKey, CandidateItem)> {
     let q = query.trim().to_ascii_lowercase();
     let pending_ids: HashSet<&str> = pending.iter().map(|p| p.id.as_str()).collect();
@@ -1539,7 +2020,11 @@ fn score_mcp_candidates(
 
     let active_mcps: Vec<&McpServerEntry> = mcps
         .iter()
-        .filter(|m| m.enabled && m.shadowed_by.is_none() && m.id != "builtin:pigcode")
+        .filter(|m| {
+            (m.enabled || is_toggleable_builtin_mcp(&m.id))
+                && m.shadowed_by.is_none()
+                && m.id != "builtin:pigcode"
+        })
         .collect();
     let deduped = deduplicate_mcp_entries(active_mcps);
 
@@ -1572,16 +2057,19 @@ fn score_mcp_candidates(
         let scope_rank = mcp_source_rank(entry);
         let has_no_pack = pack_lower.is_none();
         let pack_key = pack_lower.unwrap_or_default();
-        let label = format!("{prefix}{display_body}");
+        let label = display_body.clone();
         let item = CandidateItem {
             id: format!("mcp:{}", entry.id),
             label,
-            prefix: Some(prefix.to_owned()),
+            prefix: None,
             display_body,
             insert_text: entry.name.clone(),
             description: desc,
             badge: Some(mcp_source_badge(&entry.source)),
             kind: TriggerKind::Mcp,
+            section_id: "mcps",
+            section_title: "MCP",
+            disabled_hint: (!entry.enabled).then(|| "未启用".to_owned()),
         };
         scored.push((
             (
@@ -1599,7 +2087,8 @@ fn score_mcp_candidates(
     scored
 }
 
-/// Ranks enabled, deduplicated Skills and MCP servers together with series-aware grouping.
+/// Ranks enabled, deduplicated Skills and MCP servers in strict ZCode section order
+/// (`技能` → `MCP`), sorting within each section while never interleaving sections.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn rank_capability_candidates(
@@ -1608,18 +2097,36 @@ pub fn rank_capability_candidates(
     mcps: &[McpServerEntry],
     pending_mcps: &[McpChipRef],
     query: &str,
-    skill_prefix: &str,
-    mcp_prefix: &str,
+    slash_context: bool,
     limit: usize,
 ) -> Vec<CandidateItem> {
-    let mut scored = score_skill_candidates(skills, pending_skills, query, skill_prefix);
-    scored.extend(score_mcp_candidates(mcps, pending_mcps, query, mcp_prefix));
-    scored.sort_by(|a, b| a.0.cmp(&b.0));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, item)| item)
-        .collect()
+    let mut skill_scored =
+        score_skill_candidates(skills, pending_skills, mcps, query, slash_context);
+    skill_scored.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut mcp_scored = score_mcp_candidates(mcps, pending_mcps, query);
+    mcp_scored.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let (skill_take, mcp_take) = if skill_scored.len() + mcp_scored.len() <= limit {
+        (skill_scored.len(), mcp_scored.len())
+    } else if !skill_scored.is_empty() && !mcp_scored.is_empty() {
+        let reserve_mcp = mcp_scored.len().min(20).min(limit / 2);
+        let take_sk = skill_scored.len().min(limit.saturating_sub(reserve_mcp));
+        let take_mcp = mcp_scored.len().min(limit.saturating_sub(take_sk));
+        (take_sk, take_mcp)
+    } else {
+        (skill_scored.len().min(limit), mcp_scored.len().min(limit))
+    };
+
+    let mut out = Vec::with_capacity(skill_take + mcp_take);
+    out.extend(
+        skill_scored
+            .into_iter()
+            .take(skill_take)
+            .map(|(_, item)| item),
+    );
+    out.extend(mcp_scored.into_iter().take(mcp_take).map(|(_, item)| item));
+    out
 }
 
 /// Ranks enabled, deduplicated Skills matching `query` (capped at 100 items).
@@ -1630,7 +2137,7 @@ pub fn rank_skill_candidates(
     pending: &[SkillRef],
     query: &str,
 ) -> Vec<CandidateItem> {
-    let mut scored = score_skill_candidates(skills, pending, query, "skill:");
+    let mut scored = score_skill_candidates(skills, pending, &[], query, false);
     scored.sort_by(|a, b| a.0.cmp(&b.0));
     scored.into_iter().take(100).map(|(_, item)| item).collect()
 }
@@ -1641,10 +2148,9 @@ pub fn rank_mcp_candidates_with_prefix(
     mcps: &[McpServerEntry],
     pending: &[McpChipRef],
     query: &str,
-    prefix: &str,
     limit: usize,
 ) -> Vec<CandidateItem> {
-    let mut scored = score_mcp_candidates(mcps, pending, query, prefix);
+    let mut scored = score_mcp_candidates(mcps, pending, query);
     scored.sort_by(|a, b| a.0.cmp(&b.0));
     scored
         .into_iter()
@@ -1799,20 +2305,23 @@ mod tests {
             );
         }
 
-        // Slash trigger surfaces built-in commands first, followed by matching `/skill:` and `/mcp:` items.
+        // Slash trigger surfaces built-in commands first, followed by `$skill` items (ZERO `/skill:` prefix).
         c.edit.replace_text("/plan");
         assert_eq!(c.active_trigger().unwrap().kind, TriggerKind::Command);
         let plan_cands = c.filtered_candidates();
         assert_eq!(plan_cands[0].kind, TriggerKind::Command);
         assert_eq!(plan_cands[0].label, "/plan");
+        assert_eq!(plan_cands[0].section_id, "commands");
 
         c.edit.replace_text("/tdd");
         assert_eq!(c.active_trigger().unwrap().kind, TriggerKind::Command);
         let slash_skill_cands = c.filtered_candidates();
         assert_eq!(slash_skill_cands.len(), 1);
         assert_eq!(slash_skill_cands[0].kind, TriggerKind::Skill);
-        assert_eq!(slash_skill_cands[0].prefix.as_deref(), Some("/skill:"));
-        assert_eq!(slash_skill_cands[0].display_body, "tdd-workflow");
+        assert_eq!(slash_skill_cands[0].prefix, None);
+        assert_eq!(slash_skill_cands[0].display_body, "$tdd-workflow");
+        assert_eq!(slash_skill_cands[0].section_id, "skills");
+        assert_eq!(slash_skill_cands[0].section_title, "技能");
     }
 
     #[test]
@@ -1885,30 +2394,65 @@ mod tests {
     }
 
     #[test]
-    fn selecting_skill_cleans_text_and_attaches_removable_chip() {
+    fn selecting_skill_inserts_inline_pill_deletes_with_backspace_and_submits_dollar_syntax() {
         let mut c = ComposerState {
             available_skills: vec![sample_skill(
-                "sk_tdd",
-                "tdd-workflow",
-                "Red green refactor",
-                SkillSource::ProjectAgents { path: None },
+                "managed-global:computer-use",
+                "computer-use",
+                "控制本机桌面应用，支持虚拟鼠标指针与实时预览",
+                SkillSource::ManagedGlobal {},
             )],
             ..Default::default()
         };
-        c.edit.replace_text("帮我写单测 $tdd");
-        assert!(c.apply_candidate("skill:sk_tdd"));
-        assert_eq!(c.edit.text, "帮我写单测 ");
+
+        // 1. Selecting from `$` inserts an inline Rune pill and leaves `pending_skills` empty.
+        c.edit.replace_text("使用 $com");
+        assert!(c.apply_candidate("skill:managed-global:computer-use"));
+        assert!(
+            c.pending_skills.is_empty(),
+            "inline pill insertion must not populate legacy pending_skills chip row"
+        );
+        assert_eq!(c.edit.text, "使用 computer-use ");
+        let pills: Vec<(Range<usize>, String)> =
+            c.edit.pills().map(|(r, id)| (r, id.to_owned())).collect();
+        assert_eq!(pills.len(), 1);
+        assert_eq!(pills[0].1, "skill:managed-global:computer-use");
+        assert_eq!(&c.edit.text[pills[0].0.clone()], "computer-use");
+
+        // Typing trailing text stays strictly inline on the same line, and submit() serializes `$computer-use`.
+        c.edit.insert("给我测试一下");
+        assert_eq!(c.edit.text, "使用 computer-use 给我测试一下");
+        assert!(c.submit());
+        let sent = c.messages.last().unwrap();
+        assert_eq!(sent.text, "使用 $computer-use 给我测试一下");
+        assert!(sent.pills.is_empty());
         assert_eq!(
-            c.pending_skills,
+            sent.skill_refs,
             vec![SkillRef {
-                id: "sk_tdd".into(),
-                name: "tdd-workflow".into(),
+                id: "managed-global:computer-use".into(),
+                name: "computer-use".into(),
             }]
         );
-        // Selecting submits skill_refs and clears pending_skills
-        assert!(c.submit());
+
+        // 2. Selecting from `/` also inserts an inline pill, and Backspace removes the pill atomically.
+        c.edit.replace_text("/com");
+        assert!(c.apply_candidate("skill:managed-global:computer-use"));
         assert!(c.pending_skills.is_empty());
-        assert_eq!(c.messages.last().unwrap().skill_refs.len(), 1);
+        assert_eq!(c.edit.text, "computer-use ");
+        assert_eq!(c.edit.pills().count(), 1);
+        // Delete trailing space, then one Backspace atomically deletes the entire pill.
+        let bs = KeyEvent {
+            key: Key::Backspace,
+            mods: rune::Mods::default(),
+        };
+        c.edit.key(&bs, None);
+        assert_eq!(c.edit.text, "computer-use");
+        assert_eq!(c.edit.pills().count(), 1);
+        c.edit.key(&bs, None);
+        assert_eq!(c.edit.text, "");
+        assert_eq!(c.edit.pills().count(), 0);
+        // Submitting after deleting the pill must be rejected as empty (zero leaked skill_refs).
+        assert!(!c.submit());
     }
 
     #[test]
@@ -1943,11 +2487,13 @@ mod tests {
         let cands = c.filtered_candidates();
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].badge.as_deref(), Some("Claude 插件"));
+        assert_eq!(cands[0].description, "Claude 插件 · Plugin TDD workflow");
 
-        // Selecting a candidate cleanly removes the multi-byte `￥tdd` token.
+        // Selecting a candidate replaces the multi-byte `￥tdd` token with an inline Rune pill.
         assert!(c.apply_candidate("skill:sk_plugin"));
-        assert_eq!(c.edit.text, "帮我审查 ");
-        assert_eq!(c.pending_skills.len(), 1);
+        assert_eq!(c.edit.text, "帮我审查 tdd-workflow ");
+        assert!(c.pending_skills.is_empty());
+        assert_eq!(c.edit.pills().count(), 1);
 
         // Currency (`￥100`), punctuation (`￥￥`, `￥(`), env vars (`￥HOME`), and mid-word must NOT trigger.
         for false_case in ["￥100", "价格 ￥99", "￥￥", "￥(x)", "￥HOME", "foo￥bar"] {
@@ -1960,7 +2506,7 @@ mod tests {
     }
 
     #[test]
-    fn halfwidth_yen_trigger_series_search_dedup_and_mcp_chip_submit() {
+    fn halfwidth_yen_trigger_series_search_dedup_and_inline_mcp_submit() {
         let mut skills = Vec::new();
         for i in 0..38 {
             let mut s = sample_skill(
@@ -2072,21 +2618,23 @@ mod tests {
             38,
             "all 38 mattpocock-skills:* series items must appear without truncation"
         );
-        assert_eq!(matt_cands[0].prefix.as_deref(), Some("skill:"));
+        assert_eq!(matt_cands[0].prefix, None);
         assert_eq!(matt_cands[0].display_body, "mattpocock-skills:skill-00");
         assert_eq!(matt_cands[37].display_body, "mattpocock-skills:skill-37");
 
-        // Selecting cleanly strips the 2-byte `¥matt` token.
+        // Selecting replaces the 2-byte `¥matt` token with an inline skill pill.
         assert!(c.apply_candidate("skill:sk_matt_00"));
-        assert_eq!(c.edit.text, "请使用 ");
-        assert_eq!(c.pending_skills.len(), 1);
+        assert_eq!(c.edit.text, "请使用 skill-00 ");
+        assert!(c.pending_skills.is_empty());
+        assert_eq!(c.edit.pills().count(), 1);
 
         // 2. `/` unified search lists series by acronym (`omc`) and deduplicated MCPs (`pencil`, `context7`).
+        c.edit.clear();
         c.edit.replace_text("/omc");
         let omc_cands = c.filtered_candidates();
         assert_eq!(omc_cands.len(), 1);
-        assert_eq!(omc_cands[0].prefix.as_deref(), Some("/skill:"));
-        assert_eq!(omc_cands[0].display_body, "oh-my-claudecode:autopilot");
+        assert_eq!(omc_cands[0].prefix, None);
+        assert_eq!(omc_cands[0].display_body, "$oh-my-claudecode:autopilot");
 
         c.edit.replace_text("/pencil");
         let pencil_cands = c.filtered_candidates();
@@ -2096,7 +2644,7 @@ mod tests {
             "duplicate pencil MCPs across Claude + OpenCode must deduplicate to 1 candidate"
         );
         assert_eq!(pencil_cands[0].kind, TriggerKind::Mcp);
-        assert_eq!(pencil_cands[0].prefix.as_deref(), Some("/mcp:"));
+        assert_eq!(pencil_cands[0].prefix, None);
         assert_eq!(pencil_cands[0].display_body, "claude:pencil");
 
         // Pack equal to name (`context7`) omits redundant pack prefix.
@@ -2105,12 +2653,16 @@ mod tests {
         assert_eq!(ctx_cands.len(), 1);
         assert_eq!(ctx_cands[0].display_body, "context7");
 
-        // 3. Selecting an MCP attaches McpChipRef and submit() prepends instruction line & clears pending_mcps.
+        // 3. Selecting an MCP inserts an inline `mcp:` pill (leaving `pending_mcps` empty)
+        //    and submit() prepends the MCP instruction line cleanly.
         c.edit.replace_text("帮我画原型 ¥pencil");
         assert!(c.apply_candidate("mcp:ext:claude:pencil"));
-        assert_eq!(c.edit.text, "帮我画原型 ");
-        assert_eq!(c.pending_mcps.len(), 1);
-        assert_eq!(c.pending_mcps[0].display_label, "claude:pencil");
+        assert_eq!(c.edit.text, "帮我画原型 claude:pencil ");
+        assert!(c.pending_mcps.is_empty());
+        assert_eq!(
+            c.edit.pills().map(|(_, id)| id).collect::<Vec<_>>(),
+            vec!["mcp:ext:claude:pencil"]
+        );
         assert!(c.submit());
         assert!(c.pending_mcps.is_empty());
         let sent = &c.messages.last().unwrap().text;
@@ -2118,6 +2670,118 @@ mod tests {
             sent.starts_with("[MCP: claude:pencil] 请优先使用上述 MCP 服务器提供的工具。\n"),
             "submitted prompt must prepend MCP instruction, got: {sent:?}"
         );
-        assert!(sent.ends_with("帮我画原型"));
+        assert!(sent.contains("帮我画原型 claude:pencil"));
+    }
+
+    #[test]
+    fn zcode_sections_order_clean_labels_circular_nav_and_disabled_mcp_hint() {
+        let mut cu_mcp = McpServerEntry {
+            id: "builtin:computer-use".into(),
+            name: "computer-use".into(),
+            scope: McpServerScope::Global {},
+            source: McpServerSource::Builtin {},
+            pack: None,
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:0/mcp/computer-use".into(),
+                headers: BTreeMap::new(),
+                secret_header_keys: Vec::new(),
+            },
+            enabled: false,
+            agent_allowlist: Vec::new(),
+            shadowed_by: None,
+            last_probe: None,
+        };
+        let mut c = ComposerState {
+            available_skills: vec![sample_skill(
+                "managed-global:computer-use",
+                "computer-use",
+                "控制本机桌面应用，支持虚拟鼠标指针与实时预览",
+                SkillSource::ManagedGlobal {},
+            )],
+            available_mcps: vec![cu_mcp.clone()],
+            workspace_files: vec!["src/main.rs".into()],
+            project_threads: vec![ThreadMentionRef {
+                id: "th_1".into(),
+                title: "重构面板".into(),
+                project_id: "proj_1".into(),
+            }],
+            ..Default::default()
+        };
+
+        // 1. `/` section ordering: commands -> skills -> mcps; zero `skill:` / `/skill:` / `mcp:` prefixes.
+        c.edit.replace_text("/");
+        let slash_cands = c.filtered_candidates();
+        let slash_sections: Vec<&str> = {
+            let mut v = Vec::new();
+            for item in &slash_cands {
+                assert!(item.prefix.is_none(), "no legacy prefix allowed: {item:?}");
+                assert!(
+                    !item.display_body.contains("skill:") && !item.display_body.contains("mcp:"),
+                    "clean display_body required: {:?}",
+                    item.display_body
+                );
+                if v.last().copied() != Some(item.section_id) {
+                    v.push(item.section_id);
+                }
+            }
+            v
+        };
+        assert_eq!(slash_sections, vec!["commands", "skills", "mcps"]);
+        let slash_cu = slash_cands
+            .iter()
+            .find(|i| i.id == "skill:managed-global:computer-use")
+            .expect("computer-use skill in `/`");
+        assert_eq!(slash_cu.display_body, "$computer-use");
+        assert_eq!(slash_cu.disabled_hint.as_deref(), Some("未启用"));
+        assert!(slash_cu.description.starts_with("内置 · "));
+
+        // 2. `$` section ordering: skills -> mcps; clean `computer-use` label & `未启用` hint when disabled.
+        c.edit.replace_text("$");
+        let dollar_cands = c.filtered_candidates();
+        let dollar_sections: Vec<&str> = {
+            let mut v = Vec::new();
+            for item in &dollar_cands {
+                assert!(item.prefix.is_none());
+                if v.last().copied() != Some(item.section_id) {
+                    v.push(item.section_id);
+                }
+            }
+            v
+        };
+        assert_eq!(dollar_sections, vec!["skills", "mcps"]);
+        assert_eq!(dollar_cands[0].display_body, "computer-use");
+        assert_eq!(dollar_cands[0].disabled_hint.as_deref(), Some("未启用"));
+        assert_eq!(dollar_cands[1].display_body, "computer-use");
+        assert_eq!(dollar_cands[1].disabled_hint.as_deref(), Some("未启用"));
+
+        // Circular Up/Down navigation wraps cleanly from first -> last and last -> first.
+        let key_ev = |k: Key| KeyEvent {
+            key: k,
+            mods: rune::Mods::default(),
+        };
+        assert_eq!(c.popup_active, 0);
+        assert!(c.handle_key(&key_ev(Key::Up)));
+        assert_eq!(c.popup_active, dollar_cands.len() - 1);
+        assert!(c.handle_key(&key_ev(Key::Down)));
+        assert_eq!(c.popup_active, 0);
+
+        // Enabling `builtin:computer-use` clears `disabled_hint` on both skill and MCP candidates.
+        cu_mcp.enabled = true;
+        c.available_mcps = vec![cu_mcp];
+        let enabled_cands = c.filtered_candidates();
+        assert!(enabled_cands.iter().all(|i| i.disabled_hint.is_none()));
+
+        // 3. `@` section ordering: files -> sessions.
+        c.edit.replace_text("@");
+        let mention_sections: Vec<&str> = {
+            let mut v = Vec::new();
+            for item in c.filtered_candidates() {
+                if v.last().copied() != Some(item.section_id) {
+                    v.push(item.section_id);
+                }
+            }
+            v
+        };
+        assert_eq!(mention_sections, vec!["files", "sessions"]);
     }
 }

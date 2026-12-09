@@ -337,6 +337,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .placeholder("想做什么？输入 @ 引用文件，/ 触发命令或技能，$ / ¥ 调用 Skill 与 MCP")
         .auto_grow(2, 6)
         .width(None)
+        .pill_style(composer_pill_style(t))
         .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
         .on_key(|s: &mut DesktopState, ev, tx| s.handle_composer_key_tx(ev, tx))
         .on_change(|s: &mut DesktopState, _tx| s.sync_composer_after_change())
@@ -500,6 +501,12 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             quota_banner = quota_banner.max_w(680.0);
         }
         stage = stage.child(quota_banner);
+    }
+    if let Some(mut cap_bar) = build_capability_enable_bar(state, t) {
+        if !state.appearance.full_width_page {
+            cap_bar = cap_bar.max_w(680.0);
+        }
+        stage = stage.child(cap_bar);
     }
     stage = stage.child(outer_frame).child(quick_pills);
 
@@ -1358,6 +1365,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             .placeholder(composer_placeholder)
             .auto_grow(1, 6)
             .width(None)
+            .pill_style(composer_pill_style(t))
             .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
             .on_key(|s: &mut DesktopState, ev, tx| {
                 let was_expanded = s.composer.is_expanded(false);
@@ -1477,6 +1485,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         let plan_execute_bar = build_plan_execute_bar(state, t);
         let follow_up_queue = build_composer_follow_up_queue_strip(state, t);
         let quota_banner = build_composer_quota_banner(state, t);
+        let capability_enable_bar = build_capability_enable_bar(state, t);
         let mut inner = col()
             .w_full()
             .min_w(0.0)
@@ -1486,6 +1495,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             .children(plan_execute_bar)
             .children(follow_up_queue)
             .children(quota_banner)
+            .children(capability_enable_bar)
             .child(composer_card);
         if !state.appearance.full_width_page {
             inner = inner.max_w(TRANSCRIPT_DOCK_W);
@@ -1948,6 +1958,7 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
         .placeholder(composer_placeholder)
         .auto_grow(1, 5)
         .width(None)
+        .pill_style(composer_pill_style(t))
         .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
         .on_key(|s: &mut DesktopState, ev, tx| {
             let was_expanded = s.composer.is_expanded(false);
@@ -1987,7 +1998,7 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
         t.control_border
     };
 
-    if expanded {
+    let card = if expanded {
         let bottom_bar = row()
             .key("composer-bottom-bar")
             .w_full()
@@ -2028,6 +2039,11 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
             .child(attach_btn)
             .child(el().grow(1.0).shrink().min_w(0.0).child(editor))
             .child(right_cluster)
+    };
+    if let Some(cap_bar) = build_capability_enable_bar(state, t) {
+        col().w_full().gap(6.0).child(cap_bar).child(card)
+    } else {
+        card
     }
 }
 
@@ -4257,6 +4273,141 @@ fn build_composer_attach_trigger(key: &'static str, state: &DesktopState, t: &Pi
     btn
 }
 
+/// Unified ZCode inline pill styling for all composer `TextArea` editors:
+/// transparent chip surface, colored leading vector icon + label, strictly inline on one line.
+fn composer_pill_style(t: &PigcodeTheme) -> impl Fn(&str) -> rune::PillStyle + 'static {
+    let skill_fg = t.skill_mention_fg;
+    let mcp_fg = t.mcp_mention_fg;
+    let file_fg = t.file_mention_fg;
+    let cmd_fg = t.command_mention_fg;
+    move |id: &str| {
+        if id.starts_with("skill:") {
+            rune::PillStyle::new()
+                .bg(Color::TRANSPARENT)
+                .fg(skill_fg)
+                .icon(&icons::WAND_SPARKLES)
+                .pad_x(2.0)
+                .margin_x(2.0)
+        } else if id.starts_with("mcp:") {
+            rune::PillStyle::new()
+                .bg(Color::TRANSPARENT)
+                .fg(mcp_fg)
+                .icon(&icons::PLUG)
+                .pad_x(2.0)
+                .margin_x(2.0)
+        } else if id.starts_with("cmd:") {
+            rune::PillStyle::new()
+                .bg(Color::TRANSPARENT)
+                .fg(cmd_fg)
+                .icon(&icons::TERMINAL)
+                .pad_x(2.0)
+                .margin_x(2.0)
+        } else {
+            rune::PillStyle::new()
+                .bg(Color::TRANSPARENT)
+                .fg(file_fg)
+                .icon(&icons::FILE_TEXT)
+                .pad_x(2.0)
+                .margin_x(2.0)
+        }
+    }
+}
+
+/// Non-modal enablement confirmation bar mounted directly above the composer when a submission
+/// references a currently disabled built-in capability MCP (`computer-use` or `browser-use`).
+fn build_capability_enable_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    let pending = state.pending_capability_enable.as_ref()?;
+    let cursor = t.interactive_cursor();
+    let message = format!("{}当前已关闭，是否启用后继续？", pending.display_name);
+
+    let enable_btn = el()
+        .key("capability-enable-and-send-btn")
+        .role("button")
+        .label("启用并发送")
+        .h(26.0)
+        .px(10.0)
+        .radius(13.0)
+        .center()
+        .fill(t.primary_bg)
+        .cursor(cursor)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            s.confirm_pending_capability_enable(true, tx);
+        })
+        .child(text("启用并发送").font(t.ty_small).color(t.primary_fg));
+
+    let text_only_btn = el()
+        .key("capability-send-text-only-btn")
+        .role("button")
+        .label("仅发送文本")
+        .h(26.0)
+        .px(10.0)
+        .radius(13.0)
+        .center()
+        .fill(t.content_bg)
+        .border(0.5, t.control_border)
+        .cursor(cursor)
+        .hover(t.hover)
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            s.confirm_pending_capability_enable(false, tx);
+        })
+        .child(text("仅发送文本").font(t.ty_small).color(t.text_primary));
+
+    let cancel_btn = el()
+        .key("capability-enable-cancel-btn")
+        .role("button")
+        .label("取消")
+        .h(26.0)
+        .px(8.0)
+        .radius(13.0)
+        .center()
+        .cursor(cursor)
+        .hover(t.hover)
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            s.cancel_pending_capability_enable(tx);
+        })
+        .child(text("取消").font(t.ty_small).color(t.text_secondary));
+
+    Some(
+        row()
+            .key("composer-capability-enable-bar")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(12.0)
+            .fill(t.field_bg)
+            .border(0.5, t.control_border)
+            .child(icon(&icons::INFO_CIRCLE, 14.0).color(t.warning))
+            .child(
+                text(message)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(enable_btn)
+                    .child(text_only_btn)
+                    .child(cancel_btn),
+            ),
+    )
+}
+
 fn mount_composer_attach_menu(
     state: &DesktopState,
     t: &PigcodeTheme,
@@ -4270,15 +4421,26 @@ fn mount_composer_attach_menu(
     let cursor = t.interactive_cursor();
     let command_enabled = state.composer.edit.text.trim().is_empty();
 
+    let section_header = |key: &'static str, title: &'static str| {
+        row()
+            .key(key)
+            .w_full()
+            .h(26.0)
+            .px(10.0)
+            .center_y()
+            .child(text(title).font(t.ty_small).color(t.text_muted))
+    };
+
     let add_image_item = row()
         .key("composer-attach-image")
         .role("menuitem")
         .w_full()
-        .h(30.0)
-        .px(8.0)
+        .h(32.0)
+        .my(1.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(10.0)
         .cursor(cursor)
         .hover(t.hover)
         .press(t.selected)
@@ -4303,7 +4465,7 @@ fn mount_composer_attach_menu(
                 Err(err) => s.show_toast(format!("打开文件选择器失败：{err}")),
             });
         })
-        .child(icon(&icons::FILE_IMAGE, 13.5).color(t.text_secondary))
+        .child(icon(&icons::FILE_IMAGE, 14.0).color(t.text_secondary))
         .child(
             text("添加图片")
                 .font(t.ty_ui)
@@ -4316,11 +4478,12 @@ fn mount_composer_attach_menu(
         .key("composer-attach-mention")
         .role("menuitem")
         .w_full()
-        .h(30.0)
-        .px(8.0)
+        .h(32.0)
+        .my(1.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(10.0)
         .cursor(cursor)
         .hover(t.hover)
         .press(t.selected)
@@ -4330,7 +4493,7 @@ fn mount_composer_attach_menu(
             s.composer_attach_menu_open = false;
             s.trigger_composer_mention(tx);
         })
-        .child(icon(&icons::FILE_TEXT, 13.5).color(t.text_secondary))
+        .child(icon(&icons::FILE_TEXT, 14.0).color(t.text_secondary))
         .child(
             text("引用文件或会话")
                 .font(t.ty_ui)
@@ -4343,20 +4506,21 @@ fn mount_composer_attach_menu(
         .key("composer-attach-command")
         .role("menuitem")
         .w_full()
-        .h(30.0)
-        .px(8.0)
+        .h(32.0)
+        .my(1.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(10.0)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .press_motion(Anim::INSTANT, Anim::INSTANT)
-        .child(icon(&icons::TERMINAL, 13.5).color(if command_enabled {
+        .child(icon(&icons::TERMINAL, 14.0).color(if command_enabled {
             t.text_secondary
         } else {
             t.text_muted
         }))
         .child(
-            text("快捷命令")
+            text("选择命令与技能")
                 .font(t.ty_ui)
                 .color(if command_enabled {
                     t.text_primary
@@ -4384,11 +4548,12 @@ fn mount_composer_attach_menu(
         .key("composer-attach-skill")
         .role("menuitem")
         .w_full()
-        .h(30.0)
-        .px(8.0)
+        .h(32.0)
+        .my(1.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(10.0)
         .cursor(cursor)
         .hover(t.hover)
         .press(t.selected)
@@ -4398,24 +4563,48 @@ fn mount_composer_attach_menu(
             s.composer_attach_menu_open = false;
             s.trigger_composer_skill(tx);
         })
-        .child(icon(&icons::SPARK, 13.5).color(t.text_secondary))
+        .child(icon(&icons::WAND_SPARKLES, 14.0).color(t.text_secondary))
         .child(
-            text("调用 Skill")
+            text("选择技能")
                 .font(t.ty_ui)
                 .color(t.text_primary)
                 .grow(1.0),
         )
         .child(text("$").font(t.ty_small).color(t.text_muted));
 
-    let body = col()
-        .key("composer-attach-menu")
-        .w(196.0)
-        .padding(5.0)
-        .gap(2.0)
+    let footer_hint = row()
+        .key("composer-attach-hint")
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .center_y()
+        .child(
+            text("@ 引用上下文 · / 选择能力 · $ 选择技能")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        );
+
+    let list = col()
+        .w_full()
+        .padding(4.0)
+        .gap(0.0)
+        .child(section_header("composer-attach-section-add", "添加"))
         .child(add_image_item)
+        .child(section_header(
+            "composer-attach-section-shortcuts",
+            "快捷入口",
+        ))
         .child(mention_item)
         .child(command_item)
         .child(skill_item);
+
+    let body = col()
+        .key("composer-attach-menu")
+        .w(248.0)
+        .gap(0.0)
+        .child(list)
+        .child(hairline(t.hairline).w_full())
+        .child(footer_hint);
 
     layer.push(
         scrim::<DesktopState>("composer-attach-menu-scrim", |s| {
@@ -4423,7 +4612,7 @@ fn mount_composer_attach_menu(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
+    let surface = popover::raised(&t.kit, body, 14.0).on_press(|_: &mut DesktopState| {});
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -4704,13 +4893,11 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
                 s.open_settings(crate::state::SettingsSection::Skills);
                 s.open_skill_detail(&skill_id_open);
             })
-            .child(icon(&icons::SPARK, 11.5).color(t.text_secondary))
+            .child(icon(&icons::WAND_SPARKLES, 12.0).color(t.skill_mention_fg))
             .child(
-                row()
-                    .gap(0.0)
-                    .center_y()
-                    .child(text("skill:").font(t.ty_caption).color(t.text_muted))
-                    .child(text(display_body).font(t.ty_caption).color(t.text_primary)),
+                text(display_body)
+                    .font(t.ty_caption)
+                    .color(t.skill_mention_fg),
             )
             .child(remove_btn);
 
@@ -4764,13 +4951,11 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
             .on_press(|s: &mut DesktopState| {
                 s.open_settings(crate::state::SettingsSection::Mcp);
             })
-            .child(icon(&icons::PLUG, 11.5).color(t.text_secondary))
+            .child(icon(&icons::PLUG, 12.0).color(t.mcp_mention_fg))
             .child(
-                row()
-                    .gap(0.0)
-                    .center_y()
-                    .child(text("mcp:").font(t.ty_caption).color(t.text_muted))
-                    .child(text(display_label).font(t.ty_caption).color(t.text_primary)),
+                text(display_label)
+                    .font(t.ty_caption)
+                    .color(t.mcp_mention_fg),
             )
             .child(remove_btn);
 
@@ -5601,16 +5786,12 @@ fn mount_composer_popup(
     layer: &mut Vec<El>,
 ) {
     let trigger = state.composer.active_trigger();
-    let is_skill_trigger = trigger
-        .as_ref()
-        .is_some_and(|tr| tr.kind == crate::composer::TriggerKind::Skill);
-    let is_command_trigger = trigger
-        .as_ref()
-        .is_some_and(|tr| tr.kind == crate::composer::TriggerKind::Command);
+    let Some(active_trigger) = trigger.as_ref() else {
+        return;
+    };
+    let is_skill_trigger = active_trigger.kind == crate::composer::TriggerKind::Skill;
     let candidates = state.composer.filtered_candidates();
-    let popup_open = trigger.is_some()
-        && (!candidates.is_empty() || is_skill_trigger)
-        && !state.composer.is_composing();
+    let popup_open = (!candidates.is_empty() || is_skill_trigger) && !state.composer.is_composing();
     if !popup_open {
         return;
     }
@@ -5638,13 +5819,14 @@ fn mount_composer_popup(
     };
 
     let cursor = t.interactive_cursor();
+    let show_bottom_hint = active_trigger.query.is_empty();
     let (body_el, footer_hint) = if candidates.is_empty() {
         let empty_msg = if state.composer.available_skills.is_empty()
             && state.composer.available_mcps.is_empty()
         {
-            "当前项目与主机暂无可用 Skill"
+            "当前项目与主机暂无可用技能"
         } else {
-            "未找到匹配的 Skill"
+            "未找到匹配的技能"
         };
         let empty_body = col()
             .key("composer-popup-empty")
@@ -5654,7 +5836,7 @@ fn mount_composer_popup(
             .child(
                 row()
                     .w_full()
-                    .px(8.0)
+                    .px(10.0)
                     .py(6.0)
                     .center_y()
                     .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
@@ -5666,10 +5848,10 @@ fn mount_composer_popup(
                     .cursor(cursor)
                     .w_full()
                     .h(32.0)
-                    .px(8.0)
+                    .px(10.0)
                     .gap(8.0)
                     .center_y()
-                    .radius(6.0)
+                    .radius(10.0)
                     .transition(Transition::none())
                     .hover(t.hover)
                     .press(t.selected)
@@ -5681,7 +5863,7 @@ fn mount_composer_popup(
                         }
                         s.open_settings(crate::state::SettingsSection::Skills);
                     })
-                    .child(icon(&icons::SPARK, 13.5).color(t.text_secondary))
+                    .child(icon(&icons::WAND_SPARKLES, 14.0).color(t.text_secondary))
                     .child(
                         text("前往设置 → Skills")
                             .font(t.ty_ui)
@@ -5690,36 +5872,52 @@ fn mount_composer_popup(
                     )
                     .child(icon(&icons::CHEVRON_RIGHT, 12.5).color(t.text_muted)),
             );
-        (empty_body, "前往设置管理或导入 Skills · Esc 关闭")
+        (empty_body, "前往设置管理或导入技能")
     } else {
         let active_idx = state
             .composer
             .popup_active
             .min(candidates.len().saturating_sub(1));
+        let show_sections = candidates
+            .first()
+            .is_some_and(|first| candidates.iter().any(|c| c.section_id != first.section_id));
         let mut list_col = col()
             .key("composer_popup_list")
             .w_full()
-            .max_h(288.0)
+            .max_h(240.0)
             .padding(4.0)
-            .gap(1.0)
+            .gap(0.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             });
 
+        let mut last_section: Option<&'static str> = None;
         for (idx, item) in candidates.iter().enumerate() {
+            if show_sections && last_section != Some(item.section_id) {
+                last_section = Some(item.section_id);
+                let section_row = row()
+                    .key(format!("composer-popup-section-{}", item.section_id))
+                    .w_full()
+                    .h(30.0)
+                    .px(10.0)
+                    .center_y()
+                    .child(
+                        text(item.section_title)
+                            .font(t.ty_small)
+                            .color(t.text_muted),
+                    );
+                list_col = list_col.child(section_row);
+            }
+
             let is_active = idx == active_idx;
             let cand_id = item.id.clone();
-
-            let mut label_cluster = row().gap(0.0).center_y();
-            if let Some(prefix) = &item.prefix {
-                label_cluster =
-                    label_cluster.child(text(prefix.clone()).font(t.ty_ui).color(t.text_muted));
-            }
-            label_cluster = label_cluster.child(
-                text(item.display_body.clone())
-                    .font(t.ty_ui_medium)
-                    .color(t.text_primary),
-            );
+            let row_icon: &'static Icon = match item.section_id {
+                "skills" => &icons::WAND_SPARKLES,
+                "commands" => &icons::TERMINAL,
+                "mcps" => &icons::PLUG,
+                "sessions" => &icons::MESSAGE_SQUARE,
+                _ => &icons::FILE_TEXT,
+            };
 
             let mut row_el = row()
                 .key(format!("composer-popup-row-{idx}"))
@@ -5728,10 +5926,11 @@ fn mount_composer_popup(
                 .cursor(cursor)
                 .w_full()
                 .h(32.0)
+                .my(1.0)
                 .px(10.0)
                 .gap(8.0)
                 .center_y()
-                .radius(8.0)
+                .radius(10.0)
                 .fill(if is_active {
                     t.selected
                 } else {
@@ -5743,7 +5942,12 @@ fn mount_composer_popup(
                 .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.choose_composer_candidate_tx(&cand_id, tx);
                 })
-                .child(label_cluster)
+                .child(icon(row_icon, 14.0).color(t.text_secondary))
+                .child(
+                    text(item.display_body.clone())
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary),
+                )
                 .child(
                     text(item.description.clone())
                         .font(t.ty_caption)
@@ -5753,41 +5957,59 @@ fn mount_composer_popup(
                         .min_w(0.0)
                         .truncate(),
                 );
+            if let Some(disabled_label) = &item.disabled_hint {
+                row_el = row_el.child(
+                    el().key(format!("composer-popup-disabled-hint-{idx}"))
+                        .px(6.0)
+                        .h(18.0)
+                        .radius(9.0)
+                        .center()
+                        .fill(t.field_bg)
+                        .border(0.5, t.hairline)
+                        .child(
+                            text(disabled_label.clone())
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        ),
+                );
+            }
             if !is_active {
                 row_el = row_el.hover(t.hover).press(t.selected);
             }
             list_col = list_col.child(row_el);
         }
 
-        let hint = if is_skill_trigger {
-            "↑↓ 选择 Skill / MCP · ↵ 附加胶囊 · Esc 关闭"
-        } else if is_command_trigger {
-            "↑↓ 选择命令 / Skill / MCP · ↵ 执行或附加 · Esc 关闭"
-        } else {
-            "↑↓ 选择 · ↵ 插入 · Esc 关闭"
+        let hint = match active_trigger.kind {
+            crate::composer::TriggerKind::Skill => "输入关键词搜索技能",
+            crate::composer::TriggerKind::Command => "输入关键词搜索命令与技能",
+            crate::composer::TriggerKind::Mention => "输入关键词搜索文件或会话",
+            crate::composer::TriggerKind::Mcp => "输入关键词搜索 MCP",
         };
         (list_col, hint)
     };
 
-    let footer = row()
-        .key("composer-popup-hint")
-        .w_full()
-        .px(10.0)
-        .py(5.0)
-        .center_y()
-        .child(text(footer_hint).font(t.ty_small).color(t.text_muted));
-
-    let card = col()
+    let mut card = col()
         .key("composer_popup")
         .w(popup_w)
-        .radius(10.0)
+        .radius(14.0)
         .fill(t.elevated_bg)
         .border(0.5, t.control_border)
         .box_shadow(t.overlay_shadow_key)
-        .clip_rounded(10.0)
-        .child(body_el)
-        .child(hairline(t.hairline).w_full())
-        .child(footer);
+        .clip_rounded(14.0)
+        .child(body_el);
+
+    if show_bottom_hint {
+        let footer = row()
+            .key("composer-popup-hint")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(6.0)
+            .center_y()
+            .child(icon(&icons::INFO_CIRCLE, 13.5).color(t.text_secondary))
+            .child(text(footer_hint).font(t.ty_small).color(t.text_muted));
+        card = card.child(hairline(t.hairline).w_full()).child(footer);
+    }
 
     layer.push(popover::anchored(
         &t.kit,

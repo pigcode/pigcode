@@ -12069,7 +12069,7 @@ new file mode 100644
             );
         }
 
-        // `/` unified popup surfaces built-in slash commands FIRST, followed by enabled `/skill:` and `/mcp:` items.
+        // `/` unified popup surfaces built-in slash commands FIRST, followed by clean `$skill` and MCP items (ZERO `/skill:` or `/mcp:` prefix).
         rt.update(|s, _| {
             s.composer.edit.replace_text("/");
             s.composer.edit.set_caret(1);
@@ -12086,18 +12086,18 @@ new file mode 100644
             slash_cands
                 .iter()
                 .any(|c| c.kind == crate::composer::TriggerKind::Skill
-                    && c.prefix.as_deref() == Some("/skill:")),
-            "`/` popup must also surface enabled `/skill:` items"
+                    && c.prefix.is_none()
+                    && c.display_body.starts_with('$')),
+            "`/` popup must surface clean `$skill` items with zero `/skill:` prefix"
         );
         assert!(
             slash_cands
                 .iter()
-                .any(|c| c.kind == crate::composer::TriggerKind::Mcp
-                    && c.prefix.as_deref() == Some("/mcp:")),
-            "`/` popup must also surface enabled `/mcp:` items"
+                .any(|c| c.kind == crate::composer::TriggerKind::Mcp && c.prefix.is_none()),
+            "`/` popup must surface clean MCP items with zero `/mcp:` prefix"
         );
 
-        // Typing `$tdd` after whitespace opens popup aligned to `composer_box` width.
+        // Typing `$tdd` after whitespace opens popup aligned to `composer_box` width and hides empty-query footer hint.
         rt.update(|s, _| {
             s.composer.edit.replace_text("帮我写单测 $tdd");
             s.composer.edit.set_caret(s.composer.edit.text.len());
@@ -12105,6 +12105,10 @@ new file mode 100644
         });
         rt.frame(0.1);
         assert!(rt.find("composer_popup").is_some());
+        assert!(
+            rt.find("composer-popup-hint").is_none(),
+            "bottom info hint must hide once a non-empty query is typed"
+        );
         let (box_rect, _) = rt.presented("composer_box").expect("composer_box rect");
         let (pop_rect, _) = rt.presented("composer_popup").expect("composer_popup rect");
         assert!(
@@ -12114,27 +12118,27 @@ new file mode 100644
             box_rect[2]
         );
 
-        // Choosing `$tdd-workflow` removes `$tdd` from text and mounts removable chip.
+        // Choosing `$tdd-workflow` inserts an inline Rune pill directly in the text flow (ZERO stacked chip strip!).
         rt.update(|s, tx| {
             assert!(s.choose_composer_candidate_tx("skill:project-agents:tdd-workflow", tx));
         });
         rt.frame(0.35);
-        assert_eq!(rt.state.composer.edit.text, "帮我写单测 ");
-        assert!(rt.find("composer-skills-strip").is_some());
-        assert!(
-            rt.find("composer-skill-chip-project-agents:tdd-workflow")
-                .is_some()
-        );
+        assert_eq!(rt.state.composer.edit.text, "帮我写单测 tdd-workflow ");
+        assert_eq!(rt.state.composer.edit.pills().count(), 1);
+        assert!(rt.state.composer.pending_skills.is_empty());
+        assert!(rt.find("composer-skills-strip").is_none());
 
-        // Submitting renders persisted Skill capsule inside the user message bubble.
+        // Submitting serializes `$tdd-workflow` into message text + `skill_refs` and renders strictly inline (no stacked top skill row).
         rt.update(|s, tx| s.submit_composer_tx(tx));
         rt.frame(0.35);
         assert!(rt.state.composer.pending_skills.is_empty());
-        let last_id = rt.state.composer.messages.last().unwrap().id;
+        let last_msg = rt.state.composer.messages.last().unwrap();
+        assert_eq!(last_msg.text, "帮我写单测 $tdd-workflow");
+        assert_eq!(last_msg.skill_refs.len(), 1);
         assert!(
-            rt.find(&format!("user-bubble-skills-u-local-{last_id}"))
-                .is_some(),
-            "user message bubble must render Skill capsule"
+            rt.find(&format!("user-bubble-skills-u-local-{}", last_msg.id))
+                .is_none(),
+            "inline `$skill` message must render inline in bubble text without a separate stacked skill row"
         );
     }
 
@@ -12268,17 +12272,20 @@ new file mode 100644
         assert!(
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
                 s.active_timeline().is_some_and(|tl| {
-                    tl.projected_turns()
-                        .iter()
-                        .any(|t| t.user_skill_refs.iter().any(|sr| sr.name == "tdd-live"))
+                    tl.projected_turns().iter().any(|t| {
+                        t.user_skill_refs.iter().any(|sr| sr.name == "tdd-live")
+                            && t.user_text
+                                .as_deref()
+                                .is_some_and(|body| body.contains("$tdd-live"))
+                    })
                 })
             }),
-            "thread.create with skill_refs must persist into MessageUser.skill_refs"
+            "thread.create with inline skill pill must persist both `$tdd-live` in text and `tdd-live` in MessageUser.skill_refs"
         );
         rt.frame(0.35);
         assert!(
-            rt.find("user-bubble-skills-u-local-1").is_some(),
-            "persisted MessageUser.skill_refs must render Skill capsule in user bubble"
+            rt.find("user-bubble-skills-u-local-1").is_none(),
+            "inline `$tdd-live` message must render inline in bubble text without a redundant top skill chip strip"
         );
 
         if let Some(mut b) = rt.state.host_bridge.take() {
@@ -12938,10 +12945,12 @@ new file mode 100644
         rt.pointer_down(rx, ry);
         rt.pointer_up(rx, ry);
         rt.frame(0.3);
-        assert_eq!(rt.state.composer.edit.text, "画个页面 ");
+        assert_eq!(rt.state.composer.edit.text, "画个页面 claude:pencil ");
+        assert!(rt.state.composer.pending_mcps.is_empty());
+        assert_eq!(rt.state.composer.edit.pills().count(), 1);
         assert!(
-            rt.find("composer-mcp-chip-ext:claude:pencil").is_some(),
-            "selecting MCP candidate must render removable MCP chip"
+            rt.find("composer-mcp-chip-ext:claude:pencil").is_none(),
+            "selecting MCP candidate must insert an inline pill without a stacked chip bar"
         );
         rt.update(|s, tx| s.submit_composer_tx(tx));
         rt.frame(0.35);
@@ -12949,7 +12958,7 @@ new file mode 100644
         let last_msg = &rt.state.composer.messages.last().unwrap().text;
         assert!(
             last_msg.starts_with("[MCP: claude:pencil] 请优先使用上述 MCP 服务器提供的工具。\n"),
-            "submitting with MCP chip must prepend instruction line, got: {last_msg:?}"
+            "submitting with inline MCP pill must prepend instruction line, got: {last_msg:?}"
         );
     }
 
@@ -19733,5 +19742,165 @@ new file mode 100644
         pane.flush_live_stream_starts_for_test();
         assert_eq!(mock_backend.start_attempts(), 7);
         assert!(pane.is_streaming_preview("th_bo::cua:tr"));
+    }
+
+    #[test]
+    fn zcode_mention_panel_inline_skill_pill_and_disabled_capability_enablement_bar() {
+        use pigcode_protocol::{SkillScope, SkillSource, SkillSummary};
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+
+        let cu_skill = SkillSummary {
+            id: "managed-global:computer-use".into(),
+            name: "computer-use".into(),
+            slug: "computer-use".into(),
+            description: "控制本机桌面应用，支持虚拟鼠标指针与实时预览".into(),
+            scope: SkillScope::Global {},
+            source: SkillSource::ManagedGlobal {},
+            pack: None,
+            enabled: true,
+            shadowed_by: None,
+            diagnostic: None,
+            file_count: 1,
+            editable: true,
+        };
+
+        rt.update(|s, _| {
+            s.composer.available_skills.push(cu_skill);
+            // Disable `builtin:computer-use` on current host to test both `未启用` tag and enablement bar.
+            s.toggle_mcp_server("builtin:computer-use", false);
+        });
+
+        // 1. `+` attach menu renders grouped sections (`添加`, `快捷入口`) and bottom symbol hint bar.
+        rt.update(|s, _| s.composer_attach_menu_open = true);
+        rt.frame(0.05);
+        assert!(rt.find("composer-attach-section-add").is_some());
+        assert!(rt.find("composer-attach-section-shortcuts").is_some());
+        assert!(rt.find("composer-attach-hint").is_some());
+        rt.update(|s, _| s.composer_attach_menu_open = false);
+
+        // 2. `/` MentionPanel renders 3 section headers (`命令` / `技能` / `MCP`) and empty-query bottom Info hint.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("/");
+            s.composer.edit.set_caret(1);
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.1);
+        assert!(rt.find("composer-popup-section-commands").is_some());
+        assert!(rt.find("composer-popup-section-skills").is_some());
+        assert!(rt.find("composer-popup-section-mcps").is_some());
+        assert!(rt.find("composer-popup-hint").is_some());
+
+        // Typing a non-empty query (`$com`) hides bottom Info hint and renders `未启用` hint on disabled computer-use.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("使用 $com");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.15);
+        assert!(
+            rt.find("composer-popup-hint").is_none(),
+            "non-empty query must hide bottom Info hint"
+        );
+        assert!(
+            rt.find("composer-popup-disabled-hint-0").is_some(),
+            "computer-use skill must render `未启用` hint when builtin:computer-use is disabled"
+        );
+
+        // 3. Pick `computer-use`, finish typing, and submit while `builtin:computer-use` is disabled:
+        //    must stash into `pending_capability_enable` and mount non-modal confirmation bar WITHOUT sending!
+        let before_submits = rt.state.composer.submit_count;
+        rt.update(|s, tx| {
+            assert!(s.choose_composer_candidate_tx("skill:managed-global:computer-use", tx));
+            s.composer.edit.insert("给我测试一下");
+            s.submit_composer_tx(tx);
+        });
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.composer.submit_count, before_submits,
+            "disabled built-in MCP must NOT send silently"
+        );
+        assert!(rt.state.pending_capability_enable.is_some());
+        assert!(rt.find("composer-capability-enable-bar").is_some());
+        assert!(rt.find("capability-enable-and-send-btn").is_some());
+        assert!(rt.find("capability-send-text-only-btn").is_some());
+        assert!(rt.find("capability-enable-cancel-btn").is_some());
+
+        // 4. Clicking `[取消]` dismisses the bar and restores exact text + inline pill losslessly.
+        let (cx, cy) = rt
+            .find("capability-enable-cancel-btn")
+            .expect("cancel button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.25);
+        assert!(rt.state.pending_capability_enable.is_none());
+        assert!(rt.find("composer-capability-enable-bar").is_none());
+        assert_eq!(
+            rt.state.composer.edit.text,
+            "使用 computer-use 给我测试一下"
+        );
+        assert_eq!(rt.state.composer.edit.pills().count(), 1);
+        assert!(!rt.state.is_builtin_mcp_enabled("builtin:computer-use"));
+
+        // 5. Re-submit and click `[仅发送文本]`: dispatches without enabling `builtin:computer-use`.
+        rt.update(|s, tx| s.submit_composer_tx(tx));
+        rt.frame(0.3);
+        let (tx_x, tx_y) = rt
+            .find("capability-send-text-only-btn")
+            .expect("send text only button");
+        rt.pointer_down(tx_x, tx_y);
+        rt.pointer_up(tx_x, tx_y);
+        rt.frame(0.35);
+        assert!(rt.state.pending_capability_enable.is_none());
+        assert!(
+            !rt.state.is_builtin_mcp_enabled("builtin:computer-use"),
+            "[仅发送文本] must NOT enable builtin:computer-use"
+        );
+        assert_eq!(rt.state.composer.submit_count, before_submits + 1);
+        assert_eq!(
+            rt.state.composer.messages.last().unwrap().text,
+            "使用 $computer-use 给我测试一下"
+        );
+
+        // 6. Submitting `/computer 帮我打开计算器` while `builtin:computer-use` is disabled also
+        //    triggers `pending_capability_enable`; clicking `[启用并发送]` enables MCP and dispatches!
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/computer 帮我打开计算器");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.submit_composer_tx(tx);
+        });
+        rt.frame(0.4);
+        assert_eq!(
+            rt.state.composer.submit_count,
+            before_submits + 1,
+            "/computer <task> must wait for explicit enablement confirmation when MCP is disabled"
+        );
+        assert!(rt.state.pending_capability_enable.is_some());
+        let (ex, ey) = rt
+            .find("capability-enable-and-send-btn")
+            .expect("enable and send button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.45);
+        assert!(rt.state.pending_capability_enable.is_none());
+        assert!(
+            rt.state.is_builtin_mcp_enabled("builtin:computer-use"),
+            "[启用并发送] must toggle builtin:computer-use ON"
+        );
+        assert_eq!(rt.state.composer.submit_count, before_submits + 2);
+        assert!(
+            rt.state
+                .composer
+                .messages
+                .last()
+                .unwrap()
+                .text
+                .contains("`computer-use`")
+        );
     }
 }

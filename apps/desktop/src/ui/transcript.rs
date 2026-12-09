@@ -3784,12 +3784,21 @@ fn render_user_turn(
         bubble = bubble.child(grid);
     }
 
-    if !skill_refs.is_empty() {
+    let skill_style = rune::PillStyle::new()
+        .bg(Color::TRANSPARENT)
+        .fg(t.skill_mention_fg)
+        .icon(&icons::WAND_SPARKLES)
+        .pad_x(2.0)
+        .margin_x(2.0);
+    let (display_body, inline_pills, remaining_legacy_skills) =
+        build_inline_user_message_pills(body, skill_refs, skill_style);
+
+    if !remaining_legacy_skills.is_empty() {
         let mut skill_row = row()
             .key(format!("user-bubble-skills-{key}"))
             .gap(6.0)
             .flex_wrap();
-        for skill in skill_refs {
+        for skill in &remaining_legacy_skills {
             skill_row = skill_row.child(
                 row()
                     .key(format!("user-bubble-skill-{key}-{}", skill.id))
@@ -3800,27 +3809,29 @@ fn render_user_turn(
                     .radius(11.0)
                     .fill(t.content_bg.alpha(if t.dark { 0.45 } else { 0.85 }))
                     .border(0.5, t.hairline)
-                    .child(icon(&icons::SPARK, 11.0).color(t.text_secondary))
+                    .child(icon(&icons::WAND_SPARKLES, 11.5).color(t.skill_mention_fg))
                     .child(
-                        text(format!("${}", skill.name))
+                        text(skill.name.clone())
                             .font(t.ty_small)
-                            .color(t.text_primary),
+                            .color(t.skill_mention_fg),
                     ),
             );
         }
         bubble = bubble.child(skill_row);
     }
 
-    if !body.trim().is_empty() {
-        bubble = bubble.child(
-            text(body.to_owned())
-                .font(user_message_text_style(t))
-                .color(t.text_primary)
-                .wrap_anywhere()
-                .selectable(true)
-                .selection_color(t.selection_bg)
-                .copy_breaks(2, 2),
-        );
+    if !display_body.trim().is_empty() {
+        let mut body_el = text(display_body)
+            .font(user_message_text_style(t))
+            .color(t.text_primary)
+            .wrap_anywhere()
+            .selectable(true)
+            .selection_color(t.selection_bg)
+            .copy_breaks(2, 2);
+        if !inline_pills.is_empty() {
+            body_el = body_el.pills(inline_pills);
+        }
+        bubble = bubble.child(body_el);
     }
 
     if !pills.is_empty() {
@@ -6473,4 +6484,165 @@ fn extract_exit_code(output: &str) -> Option<i32> {
         }
     }
     None
+}
+
+/// Rewrites inline `$<skill-name>` tokens in `body` that match any entry in `skill_refs` into
+/// Rune inline `(Range<usize>, PillStyle)` spans (stripping the `$` prefix for single-line inline
+/// rendering like `使用 🪄 computer-use 给我测试一下`), returning:
+/// `(display_body, inline_pills, remaining_legacy_skills)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_inline_user_message_pills(
+    body: &str,
+    skill_refs: &[SkillRef],
+    skill_style: rune::PillStyle,
+) -> (
+    String,
+    Vec<(std::ops::Range<usize>, rune::PillStyle)>,
+    Vec<SkillRef>,
+) {
+    let (matches, matched_flags) =
+        crate::composer::find_inline_skill_token_matches(body, skill_refs);
+    if matches.is_empty() {
+        return (body.to_owned(), Vec::new(), skill_refs.to_vec());
+    }
+
+    let mut display_body = String::with_capacity(body.len());
+    let mut inline_pills = Vec::with_capacity(matches.len());
+    let mut cursor = 0usize;
+    for m in matches {
+        if m.full_range.start > cursor {
+            display_body.push_str(&body[cursor..m.full_range.start]);
+        }
+        let start = display_body.len();
+        display_body.push_str(&body[m.name_range.clone()]);
+        let end = display_body.len();
+        inline_pills.push((start..end, skill_style));
+        cursor = m.full_range.end;
+    }
+    if cursor < body.len() {
+        display_body.push_str(&body[cursor..]);
+    }
+
+    let remaining_legacy_skills = skill_refs
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| !matched_flags[idx])
+        .map(|(_, skill)| skill.clone())
+        .collect();
+
+    (display_body, inline_pills, remaining_legacy_skills)
+}
+
+#[cfg(test)]
+mod tests {
+    use pigcode_protocol::SkillRef;
+    use rune::{Color, PillStyle};
+
+    use super::build_inline_user_message_pills;
+    use crate::ui::icons;
+
+    fn test_skill_style() -> PillStyle {
+        PillStyle::new()
+            .bg(Color::TRANSPARENT)
+            .fg(Color::WHITE)
+            .icon(&icons::WAND_SPARKLES)
+            .pad_x(2.0)
+            .margin_x(2.0)
+    }
+
+    #[test]
+    fn inline_user_message_pills_strips_dollar_and_computes_exact_utf8_range() {
+        let refs = vec![SkillRef {
+            id: "managed-global:computer-use".into(),
+            name: "computer-use".into(),
+        }];
+        let (display, pills, remaining) = build_inline_user_message_pills(
+            "使用 $computer-use 给我测试一下",
+            &refs,
+            test_skill_style(),
+        );
+        assert_eq!(display, "使用 computer-use 给我测试一下");
+        assert_eq!(pills.len(), 1);
+        assert_eq!(&display[pills[0].0.clone()], "computer-use");
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn inline_user_message_pills_supports_cjk_adjacent_without_spaces_and_multiple_occurrences() {
+        let refs = vec![SkillRef {
+            id: "managed-global:computer-use".into(),
+            name: "computer-use".into(),
+        }];
+        let (display, pills, remaining) = build_inline_user_message_pills(
+            "使用$computer-use给我测试一下，再调用$computer-use截屏",
+            &refs,
+            test_skill_style(),
+        );
+        assert_eq!(
+            display,
+            "使用computer-use给我测试一下，再调用computer-use截屏"
+        );
+        assert_eq!(pills.len(), 2);
+        assert_eq!(&display[pills[0].0.clone()], "computer-use");
+        assert_eq!(&display[pills[1].0.clone()], "computer-use");
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn inline_user_message_pills_rejects_partial_identifiers_and_keeps_legacy_fallback() {
+        let refs = vec![
+            SkillRef {
+                id: "managed-global:computer-use".into(),
+                name: "computer-use".into(),
+            },
+            SkillRef {
+                id: "managed-global:browser-use".into(),
+                name: "browser-use".into(),
+            },
+        ];
+        // Partial suffix (`$computer-use-extra`), glued prefix (`foo$computer-use`), double dollar (`$$computer-use`)
+        // must NOT match; unmatched skills remain in `remaining_legacy_skills`.
+        let (display, pills, remaining) = build_inline_user_message_pills(
+            "跳过 $computer-use-extra 和 foo$computer-use 以及 $$computer-use",
+            &refs,
+            test_skill_style(),
+        );
+        assert_eq!(
+            display,
+            "跳过 $computer-use-extra 和 foo$computer-use 以及 $$computer-use"
+        );
+        assert!(pills.is_empty());
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].name, "computer-use");
+        assert_eq!(remaining[1].name, "browser-use");
+
+        // Legacy historical message whose body does not contain `$browser-use` keeps it in fallback.
+        let (display2, pills2, remaining2) = build_inline_user_message_pills(
+            "帮我打开计算器并用 $computer-use 点击 7",
+            &refs,
+            test_skill_style(),
+        );
+        assert_eq!(display2, "帮我打开计算器并用 computer-use 点击 7");
+        assert_eq!(pills2.len(), 1);
+        assert_eq!(&display2[pills2[0].0.clone()], "computer-use");
+        assert_eq!(remaining2.len(), 1);
+        assert_eq!(remaining2[0].name, "browser-use");
+    }
+
+    #[test]
+    fn inline_user_message_pills_matches_legacy_pigcode_prefix_case_insensitively() {
+        let refs = vec![SkillRef {
+            id: "managed-global:pigcode-computer-use".into(),
+            name: "pigcode-computer-use".into(),
+        }];
+        let (display, pills, remaining) = build_inline_user_message_pills(
+            "请用 $Computer-Use 打开计算器",
+            &refs,
+            test_skill_style(),
+        );
+        assert_eq!(display, "请用 Computer-Use 打开计算器");
+        assert_eq!(pills.len(), 1);
+        assert_eq!(&display[pills[0].0.clone()], "Computer-Use");
+        assert!(remaining.is_empty());
+    }
 }
