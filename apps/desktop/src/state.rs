@@ -4542,6 +4542,7 @@ pub struct CuaPipSessionState {
     pub active_agent_browser_tab: HashMap<String, String>,
     pub last_pushed_indicator: bool,
     pub last_pushed_sig: String,
+    pub indicator_excluded_window_number: Option<u32>,
 }
 
 impl CuaPipSessionState {
@@ -5199,6 +5200,25 @@ impl CuaPipSessionState {
             };
         }
         cua_to_refresh
+    }
+
+    /// Marks any currently active CUA floating preview windows for `thread_id` inactive when
+    /// `CuaVisualEvent::TurnEnded` or `SessionClosed` arrives, preserving any already-set
+    /// `completed` status from `RunCompleted`.
+    pub fn deactivate_cua_windows_for_thread(&mut self, thread_id: &str) -> bool {
+        let mut changed = self.active_agent_cua_window.remove(thread_id).is_some();
+        for w in &mut self.windows {
+            if w.thread_id == thread_id && w.kind == AutomationPreviewKind::ComputerUse && w.active
+            {
+                w.active = false;
+                w.pending_call_id = None;
+                if !w.completed {
+                    w.action_label = "桌面操控已结束".to_owned();
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn handle_drag(

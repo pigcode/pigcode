@@ -22,10 +22,11 @@
 //!   external apps.
 
 use pigcode_browser_engine::TabControlState;
+use pigcode_computer_use_native::ExcludedWindowRegistry;
 use rune::{
-    Align, Anim, App, AppHandle, Color, Cursor, Cx, Drag, El, KeyPolicy, OverlayHandle,
-    OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Shadow,
-    Spring, SurfaceFit, TextStyle, Transition, Tx, col, el, hairline, icon, row, text,
+    Align, Anim, App, Color, Cursor, Cx, Drag, El, KeyPolicy, OverlayHandle, OverlayInput,
+    OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Shadow, Spring,
+    SurfaceFit, TextStyle, Transition, Tx, col, el, hairline, icon, row, text,
 };
 
 use crate::state::{
@@ -72,10 +73,10 @@ pub struct CuaIndicatorOverlayState {
 }
 
 /// Registers the lightweight click-through top-center CUA operation indicator on `app` before
-/// `App::run()` and excludes its native window number from CUA captures.
+/// `App::run()` and synchronously excludes its native window number from CUA captures.
 pub fn register_cua_indicator_overlay(
     app: &mut App<DesktopState>,
-    main_handle: AppHandle<DesktopState>,
+    excluded_windows: ExcludedWindowRegistry,
 ) -> OverlayHandle<CuaIndicatorOverlayState> {
     let ind_spec = OverlaySpec::new(
         "Pigcode CUA Indicator",
@@ -98,12 +99,7 @@ pub fn register_cua_indicator_overlay(
     })
     .on_created(move |created| {
         if let Some(wn) = created.window_number {
-            main_handle.update(move |s, _tx| {
-                s.workbench
-                    .computer_use_pane
-                    .excluded_windows
-                    .add(u64::from(wn));
-            });
+            excluded_windows.add(u64::from(wn));
         }
     });
 

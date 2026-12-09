@@ -3649,7 +3649,7 @@ fn main() {
     let cua_indicator_overlay = if !is_snap_mode {
         Some(ui::cua_pip_overlay::register_cua_indicator_overlay(
             &mut app,
-            handle.clone(),
+            shared_excluded_windows.clone(),
         ))
     } else {
         None
@@ -18749,9 +18749,19 @@ new file mode 100644
         on_frame: Arc<dyn Fn(pigcode_computer_use::LiveFrame) + Send + Sync>,
     }
 
+    #[derive(Clone, Copy)]
+    enum MockStreamStartMode {
+        Ok,
+        Unsupported,
+        PermissionDenied,
+        TransientNotFound,
+    }
+
     struct MockDesktopCuaBackend {
         streams: std::sync::Mutex<Vec<MockLiveStreamRecord>>,
         occlusion: std::sync::Mutex<pigcode_computer_use::OcclusionProbe>,
+        start_mode: std::sync::Mutex<MockStreamStartMode>,
+        start_attempts: std::sync::atomic::AtomicUsize,
     }
 
     impl MockDesktopCuaBackend {
@@ -18759,7 +18769,18 @@ new file mode 100644
             Arc::new(Self {
                 streams: std::sync::Mutex::new(Vec::new()),
                 occlusion: std::sync::Mutex::new(pigcode_computer_use::OcclusionProbe::Visible),
+                start_mode: std::sync::Mutex::new(MockStreamStartMode::Ok),
+                start_attempts: std::sync::atomic::AtomicUsize::new(0),
             })
+        }
+
+        fn set_start_mode(&self, mode: MockStreamStartMode) {
+            *self.start_mode.lock().unwrap_or_else(|p| p.into_inner()) = mode;
+        }
+
+        fn start_attempts(&self) -> usize {
+            self.start_attempts
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn set_occlusion(&self, probe: pigcode_computer_use::OcclusionProbe) {
@@ -18910,6 +18931,27 @@ new file mode 100644
             Box<dyn pigcode_computer_use::WindowStreamHandle>,
             pigcode_computer_use::BackendError,
         > {
+            self.start_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mode = *self.start_mode.lock().unwrap_or_else(|p| p.into_inner());
+            match mode {
+                MockStreamStartMode::Unsupported => {
+                    return Err(pigcode_computer_use::BackendError::Unsupported(
+                        "mock unsupported".into(),
+                    ));
+                }
+                MockStreamStartMode::PermissionDenied => {
+                    return Err(pigcode_computer_use::BackendError::PermissionDenied(
+                        "mock denied".into(),
+                    ));
+                }
+                MockStreamStartMode::TransientNotFound => {
+                    return Err(pigcode_computer_use::BackendError::NotFound(
+                        "mock transient not found".into(),
+                    ));
+                }
+                MockStreamStartMode::Ok => {}
+            }
             let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.streams
                 .lock()
@@ -18969,6 +19011,10 @@ new file mode 100644
         });
 
         let (status, ui_changed) = state.poll_cua_visual_telemetry_at(t0);
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
         assert_eq!(status, GhostTickStatus::Animating);
         assert!(ui_changed);
         assert_eq!(mock_backend.stream_count(), 1);
@@ -19111,6 +19157,10 @@ new file mode 100644
         // 5. Switching to th_b starts th_b's live stream; minimizing stops it; restoring restarts it;
         //    dismissing stops it; switching away stops it; kill-switch hides cursors & stops streams.
         state.open_thread("th_b");
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
         assert_eq!(mock_backend.stream_count(), 2);
         assert_eq!(mock_backend.stream_window_id(1), "win-notes");
         assert!(!mock_backend.is_stream_stopped(1));
@@ -19132,6 +19182,10 @@ new file mode 100644
 
         // Restore card -> restarts stream.
         state.handle_cua_pip_action("th_b", &win_b.id, CuaPipAction::ToggleMinimized);
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
         assert_eq!(mock_backend.stream_count(), 3);
         assert!(!mock_backend.is_stream_stopped(2));
 
@@ -19145,8 +19199,28 @@ new file mode 100644
 
         // Switch back to th_b -> resumes stream.
         state.open_thread("th_b");
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
         assert_eq!(mock_backend.stream_count(), 4);
         assert!(!mock_backend.is_stream_stopped(3));
+
+        // Switching to Usage page stops stream immediately; returning to Home resumes it.
+        state.open_usage_page();
+        assert!(mock_backend.is_stream_stopped(3));
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+        state.nav = PrimaryNav::Home;
+        state.sync_cua_live_streams_for_active_view();
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.stream_count(), 5);
+        assert!(!mock_backend.is_stream_stopped(4));
 
         // Occlusion probe on th_b: 3 Uncertain ticks hide, Occluded hides immediately.
         mock_backend.set_occlusion(OcclusionProbe::Uncertain);
@@ -19187,7 +19261,7 @@ new file mode 100644
         // Tripping kill-switch hides ghost cursors AND stops active live stream immediately.
         state.toggle_cua_kill_switch();
         assert!(state.workbench.computer_use_pane.kill_switch_tripped());
-        assert!(mock_backend.is_stream_stopped(3));
+        assert!(mock_backend.is_stream_stopped(4));
         assert_eq!(state.ghost_cursors.visible_session_count(), 0);
         assert_eq!(
             state.workbench.computer_use_pane.active_live_stream_count(),
@@ -19196,10 +19270,14 @@ new file mode 100644
 
         // Reset kill-switch -> resumes stream; Dismiss card -> stops stream and blocks restart on TargetBound.
         state.toggle_cua_kill_switch();
-        assert_eq!(mock_backend.stream_count(), 5);
-        assert!(!mock_backend.is_stream_stopped(4));
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.stream_count(), 6);
+        assert!(!mock_backend.is_stream_stopped(5));
         state.handle_cua_pip_action("th_b", &win_b.id, CuaPipAction::Dismiss);
-        assert!(mock_backend.is_stream_stopped(4));
+        assert!(mock_backend.is_stream_stopped(5));
         state.cua_visual_bus.emit(CuaVisualEvent::TargetBound {
             thread_id: "th_b".into(),
             pid: Some(502),
@@ -19207,9 +19285,13 @@ new file mode 100644
             app_name: "Notes".into(),
         });
         let _ = state.poll_cua_visual_telemetry_at(t0 + std::time::Duration::from_millis(600));
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
         assert_eq!(
             mock_backend.stream_count(),
-            5,
+            6,
             "dismissed preview card must not restart live stream on TargetBound in same run"
         );
 
@@ -19238,12 +19320,418 @@ new file mode 100644
                 "win-finder",
                 "Finder"
             ));
-            assert_eq!(mock_backend.stream_count(), 6);
-            assert!(!mock_backend.is_stream_stopped(5));
+            pane.flush_live_stream_starts_for_test();
+            assert_eq!(mock_backend.stream_count(), 7);
+            assert!(!mock_backend.is_stream_stopped(6));
         }
         assert!(
-            mock_backend.is_stream_stopped(5),
+            mock_backend.is_stream_stopped(6),
             "Drop for ComputerUsePaneState must stop all active WindowStreamHandles"
         );
+    }
+
+    #[test]
+    fn ghost_cursor_same_tick_target_bound_and_turn_ended_after_run_completed_keeps_indicator_hidden()
+     {
+        use pigcode_computer_use::CuaVisualEvent;
+        use pigcode_protocol::{RunId, ThreadEvent, ThreadEventPayload, ThreadId};
+
+        let mock_backend = MockDesktopCuaBackend::new();
+        let mut state = DesktopState::default();
+        state
+            .workbench
+            .computer_use_pane
+            .set_backend_for_test(mock_backend.clone());
+        state.home_view = HomeView::Thread("th_fin".into());
+        state.nav = PrimaryNav::Home;
+
+        // Establish an active CUA preview, then finish the run via HostBridge `RunCompleted`.
+        let _ = state.cua_pip.upsert_cua_window(
+            "th_fin",
+            Some("run_1".into()),
+            Some("call_1"),
+            Some("Calculator"),
+            Some("win-calc"),
+            "桌面控制",
+            "点击按钮".into(),
+            true,
+        );
+        state.observe_automation_thread_event(&ThreadEvent {
+            seq: 2,
+            thread_id: ThreadId("th_fin".into()),
+            run_id: Some(RunId("run_1".into())),
+            created_at: "2026-12-09T00:00:00Z".into(),
+            payload: ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        });
+        assert!(!state.cua_pip.should_show_indicator(false));
+        let win_before = state
+            .cua_pip
+            .windows
+            .iter()
+            .find(|w| w.thread_id == "th_fin")
+            .unwrap();
+        assert!(!win_before.active && win_before.completed);
+
+        // Now drain a same-tick `[TargetBound, TurnEnded]` pair that lagged on `cua_visual_bus`:
+        // it must NOT flip `cua_pip` back to active, must NOT show the OS indicator, and must NOT
+        // spawn a dead live stream!
+        state.cua_visual_bus.emit(CuaVisualEvent::TargetBound {
+            thread_id: "th_fin".into(),
+            pid: Some(42),
+            window_id: Some("win-calc".into()),
+            app_name: "Calculator".into(),
+        });
+        state.cua_visual_bus.emit(CuaVisualEvent::TurnEnded {
+            thread_id: "th_fin".into(),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(std::time::Instant::now());
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
+
+        let win_after = state
+            .cua_pip
+            .windows
+            .iter()
+            .find(|w| w.thread_id == "th_fin")
+            .unwrap();
+        assert!(
+            !win_after.active,
+            "same-tick [TargetBound, TurnEnded] after RunCompleted must keep preview inactive"
+        );
+        assert!(
+            win_after.completed,
+            "completed badge must be preserved after lagging visual events"
+        );
+        assert!(!state.cua_pip.should_show_indicator(false));
+        assert_eq!(mock_backend.start_attempts(), 0);
+
+        // Also verify standalone `TurnEnded` on an active card clears `active = false` & hides indicator.
+        state.cua_visual_bus.emit(CuaVisualEvent::TargetBound {
+            thread_id: "th_turn_only".into(),
+            pid: Some(99),
+            window_id: Some("win-99".into()),
+            app_name: "Notes".into(),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(std::time::Instant::now());
+        assert!(state.cua_pip.should_show_indicator(false));
+        state.cua_visual_bus.emit(CuaVisualEvent::TurnEnded {
+            thread_id: "th_turn_only".into(),
+        });
+        let (_, changed) = state.poll_cua_visual_telemetry_at(std::time::Instant::now());
+        assert!(changed);
+        assert!(!state.cua_pip.should_show_indicator(false));
+
+        // Late TargetBound after SessionClosed must never resurrect cua_pip or indicator.
+        state.cua_visual_bus.emit(CuaVisualEvent::SessionClosed {
+            thread_id: "th_turn_only".into(),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(std::time::Instant::now());
+        state.cua_visual_bus.emit(CuaVisualEvent::TargetBound {
+            thread_id: "th_turn_only".into(),
+            pid: Some(99),
+            window_id: Some("win-99".into()),
+            app_name: "Notes".into(),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(std::time::Instant::now());
+        assert!(!state.cua_pip.should_show_indicator(false));
+    }
+
+    #[test]
+    fn live_stream_rename_window_preview_routes_frames_with_updated_label_and_stops_sibling_streams()
+     {
+        use pigcode_computer_use::CuaVisualEvent;
+
+        let mock_backend = MockDesktopCuaBackend::new();
+        let mut state = DesktopState::default();
+        state
+            .workbench
+            .computer_use_pane
+            .set_backend_for_test(mock_backend.clone());
+        state.home_view = HomeView::Thread("th_ren".into());
+        state.nav = PrimaryNav::Home;
+
+        // Start a live stream on placeholder key `th_ren::cua:__desktop__` with initial label.
+        assert!(
+            state
+                .workbench
+                .computer_use_pane
+                .ensure_live_stream_for_window(
+                    "th_ren",
+                    "th_ren::cua:__desktop__",
+                    "win-calc",
+                    "桌面控制"
+                )
+        );
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.stream_count(), 1);
+
+        // Rename preview to resolved app key and refresh its stream label.
+        state
+            .workbench
+            .computer_use_pane
+            .rename_window_preview("th_ren::cua:__desktop__", "th_ren::cua:calculator");
+        assert!(
+            state
+                .workbench
+                .computer_use_pane
+                .ensure_live_stream_for_window(
+                    "th_ren",
+                    "th_ren::cua:calculator",
+                    "win-calc",
+                    "计算器"
+                )
+        );
+        assert_eq!(
+            mock_backend.stream_count(),
+            1,
+            "refreshing same window_id after rename must reuse the active stream"
+        );
+
+        // Post-rename frame from original stream must land on `th_ren::cua:calculator` with updated label.
+        mock_backend.push_frame(0, 2, 2, vec![77u8; 16]);
+        assert!(state.workbench.computer_use_pane.poll_updates());
+        assert!(
+            state
+                .workbench
+                .computer_use_pane
+                .window_preview("th_ren::cua:__desktop__")
+                .is_none()
+        );
+        let renamed_preview = state
+            .workbench
+            .computer_use_pane
+            .window_preview("th_ren::cua:calculator")
+            .expect("post-rename preview must receive frame");
+        assert_eq!(renamed_preview.live_frame_count, 1);
+        assert_eq!(renamed_preview.label, "计算器");
+
+        // Switching target apps mid-turn on the same thread stops the sibling stream (`win-calc`).
+        state.cua_visual_bus.emit(CuaVisualEvent::TargetBound {
+            thread_id: "th_ren".into(),
+            pid: Some(702),
+            window_id: Some("win-notes".into()),
+            app_name: "Notes".into(),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(std::time::Instant::now());
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
+        assert!(
+            mock_backend.is_stream_stopped(0),
+            "switching target app mid-turn must stop sibling thread stream"
+        );
+        assert_eq!(mock_backend.stream_count(), 2);
+        assert_eq!(mock_backend.stream_window_id(1), "win-notes");
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            1
+        );
+    }
+
+    #[test]
+    fn live_stream_discards_late_frames_after_stop_and_window_id_switch() {
+        let mock_backend = MockDesktopCuaBackend::new();
+        let mut pane = crate::computer_use_pane::ComputerUsePaneState::default();
+        pane.set_backend_for_test(mock_backend.clone());
+
+        assert!(pane.ensure_live_stream_for_window(
+            "th_late",
+            "th_late::cua:app",
+            "win-1",
+            "App One"
+        ));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.stream_count(), 1);
+
+        // Deliver one valid frame while stream 0 is active.
+        mock_backend.push_frame(0, 2, 2, vec![11u8; 16]);
+        assert!(pane.poll_updates());
+        assert_eq!(
+            pane.window_preview("th_late::cua:app")
+                .unwrap()
+                .live_frame_count,
+            1
+        );
+
+        // Push a frame right BEFORE stopping stream 0 -> stop must purge buffered pending frames,
+        // and another frame pushed AFTER stop must be dropped by the AtomicBool active gate.
+        mock_backend.push_frame(0, 2, 2, vec![22u8; 16]);
+        pane.stop_live_stream_for_window("th_late::cua:app");
+        assert!(mock_backend.is_stream_stopped(0));
+        mock_backend.push_frame(0, 2, 2, vec![33u8; 16]);
+        assert!(!pane.poll_updates());
+        assert_eq!(
+            pane.window_preview("th_late::cua:app")
+                .unwrap()
+                .live_frame_count,
+            1,
+            "frames racing before/after stop must be discarded"
+        );
+
+        // Start stream 1 for win-1, then switch to win-2 (stream 2); late frame on stream 1 is discarded.
+        assert!(pane.ensure_live_stream_for_window(
+            "th_late",
+            "th_late::cua:app",
+            "win-1",
+            "App One"
+        ));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.stream_count(), 2);
+
+        assert!(pane.ensure_live_stream_for_window(
+            "th_late",
+            "th_late::cua:app",
+            "win-2",
+            "App Two"
+        ));
+        pane.flush_live_stream_starts_for_test();
+        assert!(mock_backend.is_stream_stopped(1));
+        assert_eq!(mock_backend.stream_count(), 3);
+
+        mock_backend.push_frame(1, 2, 2, vec![44u8; 16]);
+        assert!(!pane.poll_updates());
+        assert_eq!(
+            pane.window_preview("th_late::cua:app")
+                .unwrap()
+                .live_frame_count,
+            1,
+            "late frame from superseded window_id stream must be discarded"
+        );
+
+        // Frame from new active stream 2 IS accepted and carries updated label.
+        mock_backend.push_frame(2, 4, 2, vec![55u8; 32]);
+        assert!(pane.poll_updates());
+        let preview = pane.window_preview("th_late::cua:app").unwrap();
+        assert_eq!(preview.live_frame_count, 2);
+        assert_eq!(preview.last_frame_size, Some((4, 2)));
+        assert_eq!(preview.label, "App Two");
+    }
+
+    #[test]
+    fn live_stream_failure_backoff_suppresses_retries_for_unsupported_permission_and_transient() {
+        use pigcode_computer_use::{ExecutionTier, PermissionState, PermissionStatus};
+
+        let mock_backend = MockDesktopCuaBackend::new();
+        let mut pane = crate::computer_use_pane::ComputerUsePaneState::default();
+        pane.set_backend_for_test(mock_backend.clone());
+
+        // 1. Unsupported latches permanently for (preview_key, window_id).
+        mock_backend.set_start_mode(MockStreamStartMode::Unsupported);
+        assert!(pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:unsup",
+            "win-u",
+            "UnsupportedApp"
+        ));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.start_attempts(), 1);
+        assert!(!pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:unsup",
+            "win-u",
+            "UnsupportedApp"
+        ));
+        assert_eq!(
+            mock_backend.start_attempts(),
+            1,
+            "Unsupported must suppress repeated retries"
+        );
+
+        // 2. PermissionDenied suppresses retries until ScreenCapture permission becomes Granted.
+        mock_backend.set_start_mode(MockStreamStartMode::PermissionDenied);
+        assert!(pane.ensure_live_stream_for_window("th_bo", "th_bo::cua:perm", "win-p", "PermApp"));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.start_attempts(), 2);
+        assert!(!pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:perm",
+            "win-p",
+            "PermApp"
+        ));
+        assert_eq!(mock_backend.start_attempts(), 2);
+
+        // Granting ScreenCapture clears PermissionDenied backoff immediately.
+        mock_backend.set_start_mode(MockStreamStartMode::Ok);
+        pane.apply_permission_update_for_test(PermissionStatus {
+            os: "macos".into(),
+            screen_capture: PermissionState::Granted,
+            accessibility: PermissionState::Granted,
+            input_injection: PermissionState::Granted,
+            input_monitoring: PermissionState::Granted,
+            recommended_tier: ExecutionTier::DirectHost,
+            guidance: Vec::new(),
+        });
+        assert!(pane.ensure_live_stream_for_window("th_bo", "th_bo::cua:perm", "win-p", "PermApp"));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.start_attempts(), 3);
+        assert!(pane.is_streaming_preview("th_bo::cua:perm"));
+
+        // 3. Transient failure backs off across repeated calls, and clears on explicit restore
+        //    (`clear_live_stream_backoff`) or when `window_id` changes.
+        mock_backend.set_start_mode(MockStreamStartMode::TransientNotFound);
+        assert!(pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:tr",
+            "win-t1",
+            "TransientApp"
+        ));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.start_attempts(), 4);
+        assert!(!pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:tr",
+            "win-t1",
+            "TransientApp"
+        ));
+        assert_eq!(mock_backend.start_attempts(), 4);
+
+        // Changing window_id clears backoff for the new target.
+        mock_backend.set_start_mode(MockStreamStartMode::Ok);
+        assert!(pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:tr",
+            "win-t2",
+            "TransientApp"
+        ));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.start_attempts(), 5);
+        assert!(pane.is_streaming_preview("th_bo::cua:tr"));
+
+        // Explicit backoff clear (e.g. ToggleMinimized restore) also allows immediate retry.
+        pane.stop_live_stream_for_window("th_bo::cua:tr");
+        mock_backend.set_start_mode(MockStreamStartMode::TransientNotFound);
+        assert!(pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:tr",
+            "win-t2",
+            "TransientApp"
+        ));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.start_attempts(), 6);
+        assert!(!pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:tr",
+            "win-t2",
+            "TransientApp"
+        ));
+        pane.clear_live_stream_backoff("th_bo::cua:tr");
+        mock_backend.set_start_mode(MockStreamStartMode::Ok);
+        assert!(pane.ensure_live_stream_for_window(
+            "th_bo",
+            "th_bo::cua:tr",
+            "win-t2",
+            "TransientApp"
+        ));
+        pane.flush_live_stream_starts_for_test();
+        assert_eq!(mock_backend.start_attempts(), 7);
+        assert!(pane.is_streaming_preview("th_bo::cua:tr"));
     }
 }

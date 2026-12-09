@@ -60,6 +60,7 @@ const GHOST_SPRITE_BYTE_LEN: usize =
 
 const MIN_VISIBLE_ALPHA: f32 = 0.004;
 const MAX_TICK_DT_SECS: f32 = 0.05;
+const MAX_ACCUMULATED_TICK_DT_SECS: f32 = 0.5;
 const OCCLUSION_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CLOSED_SESSION_TOMBSTONES: usize = 256;
 
@@ -293,6 +294,7 @@ struct GhostOverlaySlot {
     pixels_bound: bool,
     scratch: Vec<u8>,
     overlay_shown: bool,
+    registered_window_number: Option<u32>,
     last_placement: Option<OverlayPlacement>,
     last_raster_sig: Option<RasterSignature>,
     last_badge_sig: Option<BadgeSignature>,
@@ -307,6 +309,7 @@ impl GhostOverlaySlot {
             pixels_bound: false,
             scratch: vec![0u8; GHOST_SPRITE_BYTE_LEN],
             overlay_shown: false,
+            registered_window_number: None,
             last_placement: None,
             last_raster_sig: None,
             last_badge_sig: None,
@@ -383,6 +386,7 @@ impl GhostCursorOverlayManager {
             slot.handle = Some(handle);
             slot.pixels_bound = false;
             slot.overlay_shown = false;
+            slot.registered_window_number = None;
             slot.last_placement = None;
             slot.last_raster_sig = None;
             slot.last_badge_sig = None;
@@ -400,13 +404,19 @@ impl GhostCursorOverlayManager {
         }
     }
 
-    /// Registers any already-created overlay `window_number`s into `excluded_windows`.
-    pub fn register_created_window_numbers(&self, excluded_windows: &ExcludedWindowRegistry) {
-        for slot in &self.slots {
+    /// Registers any newly created overlay `window_number`s into `excluded_windows`, caching each
+    /// slot's registered ID to avoid 60Hz `RwLock::write()` churn once registered.
+    pub fn register_created_window_numbers(&mut self, excluded_windows: &ExcludedWindowRegistry) {
+        for slot in &mut self.slots {
             if let Some(handle) = &slot.handle
                 && let Some(wn) = handle.window_number()
+                && slot.registered_window_number != Some(wn)
             {
-                excluded_windows.add(u64::from(wn));
+                let id = u64::from(wn);
+                if !excluded_windows.contains(id) {
+                    excluded_windows.add(id);
+                }
+                slot.registered_window_number = Some(wn);
             }
         }
     }
@@ -670,15 +680,20 @@ impl GhostCursorOverlayManager {
                     let entry = self.ensure_session_mut(&tid);
                     entry.session.move_to(px, py, action_title.as_deref());
                     self.upgrade_palette_if_concurrent();
-                } else if let Some(entry) = self.sessions.get_mut(&tid)
-                    && entry.session.placed
-                    && entry.session.visible
+                } else if self
+                    .sessions
+                    .get(&tid)
+                    .is_some_and(|e| e.session.placed && e.session.visible)
                 {
-                    if let Some(title) = action_title.as_deref() {
-                        entry.session.badge_title = sanitize_badge_title(title);
+                    let seq = self.next_seq();
+                    if let Some(entry) = self.sessions.get_mut(&tid) {
+                        entry.last_event_seq = seq;
+                        if let Some(title) = action_title.as_deref() {
+                            entry.session.badge_title = sanitize_badge_title(title);
+                        }
+                        entry.session.lease_remaining = ACTIVITY_LEASE_SECS;
+                        entry.session.idle_alpha = 1.0;
                     }
-                    entry.session.lease_remaining = ACTIVITY_LEASE_SECS;
-                    entry.session.idle_alpha = 1.0;
                 }
             }
             CuaVisualEvent::TurnEnded { .. } => {
@@ -720,12 +735,12 @@ impl GhostCursorOverlayManager {
             return GhostTickStatus::Idle;
         }
 
-        let dt = self
+        let raw_dt = self
             .last_tick_at
             .map(|prev| {
                 now.saturating_duration_since(prev)
                     .as_secs_f32()
-                    .clamp(0.0, MAX_TICK_DT_SECS)
+                    .clamp(0.0, MAX_ACCUMULATED_TICK_DT_SECS)
             })
             .unwrap_or(0.0);
         self.last_tick_at = Some(now);
@@ -739,6 +754,7 @@ impl GhostCursorOverlayManager {
         let mut any_animating = false;
 
         for entry in self.sessions.values_mut() {
+            let was_visible = entry.session.visible;
             if should_probe_occlusion
                 && entry.session.visible
                 && let Some(pid) = entry.session.target_pid
@@ -748,7 +764,19 @@ impl GhostCursorOverlayManager {
                 probed_any = true;
             }
 
-            entry.session.tick(dt);
+            if raw_dt > 0.0 {
+                let mut remaining = raw_dt;
+                while remaining > 0.0 && entry.session.visible {
+                    let step = remaining.min(MAX_TICK_DT_SECS);
+                    entry.session.tick(step);
+                    remaining -= step;
+                }
+            }
+            if was_visible && !entry.session.visible {
+                // Idle lease expired: clear target_pid/target_app so this session no longer
+                // inflates `active_session_count()` for subsequent single-session color selection.
+                entry.session.hide_immediately();
+            }
 
             let Some(slot) = self.slots.get_mut(entry.slot) else {
                 continue;
@@ -1302,5 +1330,108 @@ mod tests {
         let snap4 = mgr.session_snapshot("s-4").unwrap();
         assert_eq!(snap4.slot, hidden_slot);
         assert_eq!(snap4.badge_title.as_deref(), Some("第五会话"));
+
+        // Verify coordinate-less KeyAction bumps `last_event_seq` so an actively typing session is
+        // NOT evicted ahead of an older idle session when a 5th visible session arrives.
+        let mut mgr2 = GhostCursorOverlayManager::new();
+        mgr2.set_reduce_motion(true);
+        for idx in 0..MAX_GHOST_CURSOR_SLOTS {
+            mgr2.handle_event(CuaVisualEvent::PointerMove {
+                thread_id: format!("k-{idx}"),
+                x: (idx as f32) * 80.0,
+                y: 80.0,
+                action_title: None,
+            });
+        }
+        // k-0 was oldest; sending a coordinate-less KeyAction refreshes k-0's recency so k-1 becomes oldest.
+        mgr2.handle_event(CuaVisualEvent::KeyAction {
+            thread_id: "k-0".into(),
+            x: None,
+            y: None,
+            action_title: Some("键盘输入".into()),
+        });
+        mgr2.handle_event(CuaVisualEvent::PointerMove {
+            thread_id: "k-4".into(),
+            x: 400.0,
+            y: 200.0,
+            action_title: None,
+        });
+        assert!(
+            mgr2.session_snapshot("k-0").is_some(),
+            "keyboard-active session k-0 must not be evicted before older k-1"
+        );
+        assert!(
+            mgr2.session_snapshot("k-1").is_none(),
+            "oldest untouched session k-1 should be evicted first"
+        );
+    }
+
+    #[test]
+    fn visible_idle_100ms_ticks_expire_lease_in_20s_and_reset_next_single_session_to_default_blue()
+    {
+        let backend: Arc<dyn PlatformBackend> = MockOcclusionBackend::new(OcclusionProbe::Visible);
+        let mut mgr = GhostCursorOverlayManager::new();
+        mgr.set_reduce_motion(true);
+        let t0 = Instant::now();
+
+        mgr.handle_event(CuaVisualEvent::TargetBound {
+            thread_id: "lease-a".into(),
+            pid: Some(901),
+            window_id: Some("w-901".into()),
+            app_name: "Calculator".into(),
+        });
+        mgr.handle_event(CuaVisualEvent::PointerMove {
+            thread_id: "lease-a".into(),
+            x: 200.0,
+            y: 200.0,
+            action_title: Some("等待操作".into()),
+        });
+
+        let mut now = t0;
+        assert_eq!(mgr.tick(now, &backend), GhostTickStatus::VisibleIdle);
+        assert!(mgr.session_snapshot("lease-a").unwrap().overlay_shown);
+
+        // Advance 19.5s in 100ms VisibleIdle steps: cursor must still be visible.
+        for _ in 0..195 {
+            now += Duration::from_millis(100);
+            let _ = mgr.tick(now, &backend);
+        }
+        assert!(
+            mgr.session_snapshot("lease-a").unwrap().visible,
+            "cursor must remain visible at 19.5s"
+        );
+
+        // Advance another 1.0s (total 20.5s > 20.0s lease + 0.18s fade): cursor must expire cleanly
+        // in ~20s wall-clock time (NOT ~40s!) and clear target_pid/target_app.
+        let mut final_status = GhostTickStatus::VisibleIdle;
+        for _ in 0..10 {
+            now += Duration::from_millis(100);
+            final_status = mgr.tick(now, &backend);
+        }
+        assert_eq!(final_status, GhostTickStatus::Idle);
+        let expired = mgr.session_snapshot("lease-a").unwrap();
+        assert!(!expired.visible);
+        assert!(!expired.overlay_shown);
+        assert_eq!(expired.target_pid, None);
+        assert!(expired.target_app.is_empty());
+
+        // A brand-new single session arriving after lease expiry must use default #1F8CFF.
+        mgr.handle_event(CuaVisualEvent::TargetBound {
+            thread_id: "lease-b".into(),
+            pid: Some(902),
+            window_id: Some("w-902".into()),
+            app_name: "Notes".into(),
+        });
+        mgr.handle_event(CuaVisualEvent::PointerMove {
+            thread_id: "lease-b".into(),
+            x: 320.0,
+            y: 240.0,
+            action_title: None,
+        });
+        let snap_b = mgr.session_snapshot("lease-b").unwrap();
+        assert_eq!(
+            snap_b.colors.fill, DEFAULT_CURSOR_FILL,
+            "lease-expired session must not poison single-session #1F8CFF color selection"
+        );
     }
 }

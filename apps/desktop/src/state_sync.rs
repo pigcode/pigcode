@@ -7197,32 +7197,10 @@ impl DesktopState {
                                 .rename_window_preview(&old_key, &new_key);
                         }
                         self.cleanup_evicted_previews(res.evicted);
-                        if self.active_cua_stream_thread_id() == Some(ev.thread_id.0.as_str())
-                            && let Some(win) = self.cua_pip.window(&ev.thread_id.0, &res.window_id)
-                            && win.should_show()
-                            && !win.minimized
-                            && let Some(wid) = win
-                                .target_window_id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        {
-                            let cache_key = win.preview_cache_key();
-                            let label = win.target_app.clone();
-                            let wid_owned = wid.to_owned();
-                            if self
-                                .workbench
-                                .computer_use_pane
-                                .ensure_live_stream_for_window(
-                                    &ev.thread_id.0,
-                                    &cache_key,
-                                    &wid_owned,
-                                    &label,
-                                )
-                            {
-                                self.last_cua_live_stream_thread = Some(ev.thread_id.0.clone());
-                            }
-                        }
+                        let _ = self.ensure_active_cua_live_stream_for_window(
+                            &ev.thread_id.0,
+                            &res.window_id,
+                        );
                         self.sync_cua_pip_overlays();
                     }
                 }
@@ -7474,31 +7452,10 @@ impl DesktopState {
                                 )
                             };
 
-                            if self.active_cua_stream_thread_id() == Some(ev.thread_id.0.as_str())
-                                && let Some(win) =
-                                    self.cua_pip.window(&ev.thread_id.0, &res.window_id)
-                                && win.should_show()
-                                && !win.minimized
-                                && let Some(wid) = win
-                                    .target_window_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                            {
-                                let wid_owned = wid.to_owned();
-                                if self
-                                    .workbench
-                                    .computer_use_pane
-                                    .ensure_live_stream_for_window(
-                                        &ev.thread_id.0,
-                                        &cache_key,
-                                        &wid_owned,
-                                        &label,
-                                    )
-                                {
-                                    self.last_cua_live_stream_thread = Some(ev.thread_id.0.clone());
-                                }
-                            }
+                            let _ = self.ensure_active_cua_live_stream_for_window(
+                                &ev.thread_id.0,
+                                &res.window_id,
+                            );
 
                             let live_active_with_frames = self
                                 .workbench
@@ -7603,11 +7560,18 @@ impl DesktopState {
         &mut self,
         indicator: rune::OverlayHandle<crate::ui::cua_pip_overlay::CuaIndicatorOverlayState>,
     ) {
+        self.cua_pip.indicator_excluded_window_number = None;
         if let Some(wn) = indicator.window_number() {
-            self.workbench
+            let id = u64::from(wn);
+            if !self
+                .workbench
                 .computer_use_pane
                 .excluded_windows
-                .add(u64::from(wn));
+                .contains(id)
+            {
+                self.workbench.computer_use_pane.excluded_windows.add(id);
+            }
+            self.cua_pip.indicator_excluded_window_number = Some(wn);
         }
         self.cua_indicator_overlay = Some(indicator);
         self.sync_cua_pip_overlays();
@@ -7648,11 +7612,58 @@ impl DesktopState {
         }
     }
 
+    fn ensure_active_cua_live_stream_for_window(
+        &mut self,
+        thread_id: &str,
+        pip_window_id: &str,
+    ) -> bool {
+        if self.active_cua_stream_thread_id() != Some(thread_id) {
+            return false;
+        }
+        let Some(win) = self.cua_pip.window(thread_id, pip_window_id) else {
+            return false;
+        };
+        if win.kind != crate::state::AutomationPreviewKind::ComputerUse
+            || !win.active
+            || !win.should_show()
+            || win.minimized
+        {
+            return false;
+        }
+        let Some(wid) = win
+            .target_window_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let cache_key = win.preview_cache_key();
+        let label = win.target_app.clone();
+        let wid_owned = wid.to_owned();
+
+        // When switching target apps mid-turn on the same thread, stop sibling app streams first.
+        self.workbench
+            .computer_use_pane
+            .stop_live_streams_for_thread_except(thread_id, &cache_key);
+
+        if self
+            .workbench
+            .computer_use_pane
+            .ensure_live_stream_for_window(thread_id, &cache_key, &wid_owned, &label)
+        {
+            self.last_cua_live_stream_thread = Some(thread_id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
     fn resume_active_thread_cua_live_streams(&mut self) {
         let Some(active_tid) = self.active_cua_stream_thread_id().map(ToOwned::to_owned) else {
             return;
         };
-        let targets: Vec<(String, String, String)> = self
+        let target_ids: Vec<String> = self
             .cua_pip
             .windows
             .iter()
@@ -7662,17 +7673,14 @@ impl DesktopState {
                     && w.active
                     && w.should_show()
                     && !w.minimized
+                    && w.target_window_id
+                        .as_deref()
+                        .is_some_and(|wid| !wid.trim().is_empty())
             })
-            .filter_map(|w| {
-                let wid = w.target_window_id.as_deref()?.trim();
-                (!wid.is_empty())
-                    .then(|| (w.preview_cache_key(), wid.to_owned(), w.target_app.clone()))
-            })
+            .map(|w| w.id.clone())
             .collect();
-        for (cache_key, wid, label) in targets {
-            self.workbench
-                .computer_use_pane
-                .ensure_live_stream_for_window(&active_tid, &cache_key, &wid, &label);
+        for pip_window_id in target_ids {
+            let _ = self.ensure_active_cua_live_stream_for_window(&active_tid, &pip_window_id);
         }
     }
 
@@ -7682,7 +7690,12 @@ impl DesktopState {
     pub fn sync_cua_live_streams_for_active_view(&mut self) {
         let current = self.active_cua_stream_thread_id().map(ToOwned::to_owned);
         if current == self.last_cua_live_stream_thread {
-            if current.is_none() && self.workbench.computer_use_pane.active_live_stream_count() > 0
+            if current.is_none()
+                && (self.workbench.computer_use_pane.active_live_stream_count() > 0
+                    || self
+                        .workbench
+                        .computer_use_pane
+                        .has_in_flight_live_stream_starts())
             {
                 self.workbench.computer_use_pane.stop_all_live_streams();
             }
@@ -7733,10 +7746,21 @@ impl DesktopState {
         self.ghost_cursors.set_reduce_motion(reduce_motion);
 
         let drained = self.cua_visual_bus.drain();
+        let mut last_terminal_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (idx, ev) in drained.iter().enumerate() {
+            if matches!(
+                ev,
+                CuaVisualEvent::TurnEnded { .. } | CuaVisualEvent::SessionClosed { .. }
+            ) {
+                last_terminal_idx.insert(normalize_visual_thread_id(ev.thread_id()), idx);
+            }
+        }
+
         let mut ui_changed = false;
         let mut live_stream_started = false;
 
-        for ev in drained {
+        for (idx, ev) in drained.into_iter().enumerate() {
             match &ev {
                 CuaVisualEvent::TargetBound {
                     thread_id,
@@ -7745,60 +7769,74 @@ impl DesktopState {
                     ..
                 } => {
                     let tid = normalize_visual_thread_id(thread_id);
-                    let existing_run_id = self
-                        .cua_pip
-                        .windows
-                        .iter()
-                        .rev()
-                        .find(|w| {
-                            w.thread_id == tid
+                    let superseded_in_batch = last_terminal_idx
+                        .get(&tid)
+                        .is_some_and(|&term_idx| term_idx > idx);
+                    let thread_known_finished_in_store =
+                        self.store.thread(&ThreadId(tid.clone())).is_some_and(|th| {
+                            matches!(
+                                th.status,
+                                pigcode_protocol::ThreadStatus::Completed
+                                    | pigcode_protocol::ThreadStatus::Failed
+                                    | pigcode_protocol::ThreadStatus::Interrupted
+                                    | pigcode_protocol::ThreadStatus::Idle
+                            )
+                        });
+                    let cua_pip_already_finished = {
+                        let mut any_cua = false;
+                        let mut any_active = false;
+                        let mut any_completed = false;
+                        for w in &self.cua_pip.windows {
+                            if w.thread_id == tid
                                 && w.kind == crate::state::AutomationPreviewKind::ComputerUse
-                        })
-                        .and_then(|w| w.run_id.clone());
-                    let clean_app = app_name.trim();
-                    let action_label = if clean_app.is_empty() {
-                        "正在操控桌面".to_owned()
-                    } else {
-                        format!("正在操控「{clean_app}」")
+                            {
+                                any_cua = true;
+                                any_active |= w.active;
+                                any_completed |= w.completed;
+                            }
+                        }
+                        any_cua && !any_active && any_completed
                     };
-                    let res = self.cua_pip.upsert_cua_window(
-                        &tid,
-                        existing_run_id,
-                        None,
-                        (!clean_app.is_empty()).then_some(clean_app),
-                        window_id.as_deref(),
-                        "桌面控制",
-                        action_label,
-                        false,
-                    );
-                    if let Some((old_key, new_key)) = res.renamed_cache_key {
-                        self.workbench
-                            .computer_use_pane
-                            .rename_window_preview(&old_key, &new_key);
-                    }
-                    self.cleanup_evicted_previews(res.evicted);
-                    ui_changed = true;
+                    let skip_cua_pip = self.ghost_cursors.is_session_closed(&tid)
+                        || superseded_in_batch
+                        || (cua_pip_already_finished && thread_known_finished_in_store);
 
-                    let is_active_thread = self.active_cua_stream_thread_id() == Some(tid.as_str());
-                    if is_active_thread
-                        && let Some(win) = self.cua_pip.window(&tid, &res.window_id)
-                        && win.should_show()
-                        && !win.minimized
-                        && let Some(wid) = win
-                            .target_window_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    {
-                        let cache_key = win.preview_cache_key();
-                        let label = win.target_app.clone();
-                        let wid_owned = wid.to_owned();
-                        if self
-                            .workbench
-                            .computer_use_pane
-                            .ensure_live_stream_for_window(&tid, &cache_key, &wid_owned, &label)
-                        {
-                            self.last_cua_live_stream_thread = Some(tid.clone());
+                    if !skip_cua_pip {
+                        let existing_run_id = self
+                            .cua_pip
+                            .windows
+                            .iter()
+                            .rev()
+                            .find(|w| {
+                                w.thread_id == tid
+                                    && w.kind == crate::state::AutomationPreviewKind::ComputerUse
+                            })
+                            .and_then(|w| w.run_id.clone());
+                        let clean_app = app_name.trim();
+                        let action_label = if clean_app.is_empty() {
+                            "正在操控桌面".to_owned()
+                        } else {
+                            format!("正在操控「{clean_app}」")
+                        };
+                        let res = self.cua_pip.upsert_cua_window(
+                            &tid,
+                            existing_run_id,
+                            None,
+                            (!clean_app.is_empty()).then_some(clean_app),
+                            window_id.as_deref(),
+                            "桌面控制",
+                            action_label,
+                            false,
+                        );
+                        if let Some((old_key, new_key)) = res.renamed_cache_key {
+                            self.workbench
+                                .computer_use_pane
+                                .rename_window_preview(&old_key, &new_key);
+                        }
+                        self.cleanup_evicted_previews(res.evicted);
+                        ui_changed = true;
+
+                        if self.ensure_active_cua_live_stream_for_window(&tid, &res.window_id) {
                             live_stream_started = true;
                         }
                     }
@@ -7813,6 +7851,15 @@ impl DesktopState {
                         self.workbench
                             .computer_use_pane
                             .stop_live_streams_for_thread(thread_id);
+                    }
+                    if self.cua_pip.deactivate_cua_windows_for_thread(&tid) {
+                        ui_changed = true;
+                    }
+                    if !thread_id.is_empty()
+                        && tid != *thread_id
+                        && self.cua_pip.deactivate_cua_windows_for_thread(thread_id)
+                    {
+                        ui_changed = true;
                     }
                 }
                 _ => {}
@@ -7921,25 +7968,11 @@ impl DesktopState {
                         self.workbench
                             .computer_use_pane
                             .stop_live_stream_for_window(&cache_key);
-                    } else if win.active
-                        && win.should_show()
-                        && self.active_cua_stream_thread_id() == Some(thread_id)
-                        && let Some(wid) = win
-                            .target_window_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        && self
-                            .workbench
+                    } else {
+                        self.workbench
                             .computer_use_pane
-                            .ensure_live_stream_for_window(
-                                thread_id,
-                                &cache_key,
-                                wid,
-                                &win.target_app,
-                            )
-                    {
-                        self.last_cua_live_stream_thread = Some(thread_id.to_owned());
+                            .clear_live_stream_backoff(&cache_key);
+                        let _ = self.ensure_active_cua_live_stream_for_window(thread_id, window_id);
                     }
                 }
                 self.sync_cua_pip_overlays();
@@ -8086,11 +8119,19 @@ impl DesktopState {
         let state_dirty = self.cua_pip.last_pushed_sig != sig;
 
         if let Some(ind) = &self.cua_indicator_overlay {
-            if let Some(wn) = ind.window_number() {
-                self.workbench
+            if let Some(wn) = ind.window_number()
+                && self.cua_pip.indicator_excluded_window_number != Some(wn)
+            {
+                let id = u64::from(wn);
+                if !self
+                    .workbench
                     .computer_use_pane
                     .excluded_windows
-                    .add(u64::from(wn));
+                    .contains(id)
+                {
+                    self.workbench.computer_use_pane.excluded_windows.add(id);
+                }
+                self.cua_pip.indicator_excluded_window_number = Some(wn);
             }
             if state_dirty {
                 let target_clone = target_app;
@@ -10147,6 +10188,7 @@ impl DesktopState {
     pub fn open_usage_page(&mut self) {
         self.nav = PrimaryNav::Usage;
         self.workbench.browser_pane.handle_focus_change(false);
+        self.sync_cua_live_streams_for_active_view();
         self.rail_hovered = None;
         self.usage.ring_menu_open = false;
         self.usage.open_dropdown = None;

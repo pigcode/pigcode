@@ -27,8 +27,8 @@ impl Drop for AtomicFlagReset {
 }
 
 use pigcode_computer_use::{
-    KillSwitch, KillSwitchReason, LiveFrame, PermissionState, PermissionStatus, PlatformBackend,
-    WindowInfo, WindowStreamHandle,
+    BackendError, KillSwitch, KillSwitchReason, LiveFrame, PermissionState, PermissionStatus,
+    PlatformBackend, WindowInfo, WindowStreamHandle,
 };
 use pigcode_computer_use_native::{
     ExcludedWindowRegistry, OsPermissionKind, OsPermissionTarget, default_native_backend,
@@ -39,6 +39,7 @@ use tracing::debug;
 
 const LIVE_STREAM_MAX_DIM: u32 = 960;
 const LIVE_STREAM_FPS: u32 = 10;
+const PERMISSION_DENIED_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Independent live GPU pixel buffer and frame stats for a single floating Computer Use window.
 pub struct CuWindowPreview {
@@ -64,17 +65,34 @@ impl Default for CuWindowPreview {
 }
 
 struct ActiveWindowLiveStream {
+    stream_id: u64,
     thread_id: String,
     window_id: String,
     label: String,
+    active: Arc<AtomicBool>,
     handle: Box<dyn WindowStreamHandle>,
 }
 
-struct PendingLiveStreamFrame {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+struct PendingLiveStreamStart {
+    stream_id: u64,
+    thread_id: String,
+    window_id: String,
     label: String,
+    cancelled: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+}
+
+struct LiveStreamStartResult {
+    stream_id: u64,
+    window_id: String,
+    result: Result<Box<dyn WindowStreamHandle>, BackendError>,
+}
+
+#[derive(Debug, Clone)]
+enum LiveStreamBackoff {
+    Unsupported,
+    PermissionDenied { retry_after: Instant },
+    Transient { failures: u32, retry_after: Instant },
 }
 
 enum CuWorkerUpdate {
@@ -99,8 +117,12 @@ pub struct ComputerUsePaneState {
     pub pixels: Pixels,
     pub window_previews: HashMap<String, CuWindowPreview>,
     renamed_preview_keys: HashMap<String, String>,
+    next_live_stream_id: u64,
     live_streams: HashMap<String, ActiveWindowLiveStream>,
-    pending_live_frames: Arc<Mutex<HashMap<String, PendingLiveStreamFrame>>>,
+    in_flight_live_starts: HashMap<String, PendingLiveStreamStart>,
+    completed_live_starts: Arc<Mutex<Vec<LiveStreamStartResult>>>,
+    pending_live_frames: Arc<Mutex<HashMap<u64, LiveFrame>>>,
+    live_stream_failures: HashMap<(String, String), LiveStreamBackoff>,
     pub excluded_windows: ExcludedWindowRegistry,
     pub exclude_self_from_capture: bool,
     pub own_window_number: Option<u32>,
@@ -139,8 +161,12 @@ impl Default for ComputerUsePaneState {
             pixels: Pixels::new(),
             window_previews: HashMap::new(),
             renamed_preview_keys: HashMap::new(),
+            next_live_stream_id: 1,
             live_streams: HashMap::new(),
+            in_flight_live_starts: HashMap::new(),
+            completed_live_starts: Arc::new(Mutex::new(Vec::new())),
             pending_live_frames: Arc::new(Mutex::new(HashMap::new())),
+            live_stream_failures: HashMap::new(),
             excluded_windows,
             exclude_self_from_capture: true,
             own_window_number: None,
@@ -189,7 +215,16 @@ impl ComputerUsePaneState {
 
     /// Replaces the shared [`ExcludedWindowRegistry`] and rebuilds the native backend against it
     /// so main window, indicator, and ghost cursor overlays share one exclusion set.
+    ///
+    /// Copies any already-recorded window IDs into the new registry and tears down active streams
+    /// before swapping the backend.
     pub fn replace_excluded_windows(&mut self, excluded_windows: ExcludedWindowRegistry) {
+        self.stop_all_live_streams();
+        for wn in self.excluded_windows.snapshot() {
+            if !excluded_windows.contains(wn) {
+                excluded_windows.add(wn);
+            }
+        }
         self.excluded_windows = excluded_windows.clone();
         self.backend = default_native_backend(excluded_windows);
     }
@@ -197,6 +232,7 @@ impl ComputerUsePaneState {
     #[cfg(test)]
     pub fn set_backend_for_test(&mut self, backend: Arc<dyn PlatformBackend>) {
         self.stop_all_live_streams();
+        self.live_stream_failures.clear();
         self.backend = backend;
     }
 
@@ -211,22 +247,130 @@ impl ComputerUsePaneState {
     }
 
     #[must_use]
+    pub fn has_in_flight_live_stream_starts(&self) -> bool {
+        !self.in_flight_live_starts.is_empty()
+    }
+
+    /// Deterministically waits for any off-UI-thread live stream starters to finish and drains
+    /// them through [`Self::poll_updates`] in unit/integration tests.
+    #[cfg(test)]
+    pub fn flush_live_stream_starts_for_test(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self.in_flight_live_starts.is_empty() && Instant::now() < deadline {
+            let _ = self.poll_updates();
+            if !self.in_flight_live_starts.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let _ = self.poll_updates();
+    }
+
+    #[must_use]
     pub fn is_streaming_preview(&self, preview_key: &str) -> bool {
-        let resolved = self.resolve_preview_key(preview_key);
-        self.live_streams.contains_key(resolved)
+        self.live_streams.contains_key(preview_key)
     }
 
     #[must_use]
     pub fn has_live_stream_frames(&self, preview_key: &str) -> bool {
-        let resolved = self.resolve_preview_key(preview_key);
         self.window_previews
-            .get(resolved)
+            .get(preview_key)
             .is_some_and(|w| w.live_frame_count > 0)
     }
 
+    /// Clears failure backoff for `preview_key` (e.g. when the user explicitly restores a
+    /// collapsed preview card).
+    pub fn clear_live_stream_backoff(&mut self, preview_key: &str) {
+        self.live_stream_failures
+            .retain(|(pk, _), _| pk != preview_key);
+    }
+
+    fn is_live_stream_suppressed(&self, preview_key: &str, window_id: &str, now: Instant) -> bool {
+        let Some(backoff) = self
+            .live_stream_failures
+            .get(&(preview_key.to_owned(), window_id.to_owned()))
+        else {
+            return false;
+        };
+        match backoff {
+            LiveStreamBackoff::Unsupported => true,
+            LiveStreamBackoff::PermissionDenied { retry_after }
+            | LiveStreamBackoff::Transient { retry_after, .. } => now < *retry_after,
+        }
+    }
+
+    fn record_live_stream_failure(
+        &mut self,
+        preview_key: String,
+        window_id: String,
+        err: &BackendError,
+    ) {
+        let now = Instant::now();
+        let key = (preview_key, window_id);
+        let next = match err {
+            BackendError::Unsupported(_) => LiveStreamBackoff::Unsupported,
+            BackendError::PermissionDenied(_) => LiveStreamBackoff::PermissionDenied {
+                retry_after: now + PERMISSION_DENIED_BACKOFF,
+            },
+            _ => {
+                let prev_failures = match self.live_stream_failures.get(&key) {
+                    Some(LiveStreamBackoff::Transient { failures, .. }) => *failures,
+                    _ => 0,
+                };
+                let failures = prev_failures.saturating_add(1);
+                let delay = match failures {
+                    1 => Duration::from_secs(3),
+                    2 => Duration::from_secs(10),
+                    _ => Duration::from_secs(30),
+                };
+                LiveStreamBackoff::Transient {
+                    failures,
+                    retry_after: now + delay,
+                }
+            }
+        };
+        self.live_stream_failures.insert(key, next);
+    }
+
+    fn stop_active_stream_entry(&self, stream: ActiveWindowLiveStream) {
+        stream.active.store(false, Ordering::Release);
+        stream.handle.stop();
+        self.pending_live_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&stream.stream_id);
+    }
+
+    fn cancel_in_flight_start_entry(&self, pending: PendingLiveStreamStart) {
+        pending.cancelled.store(true, Ordering::Release);
+        pending.active.store(false, Ordering::Release);
+        self.pending_live_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&pending.stream_id);
+        // Stop any handle that already completed on the worker thread before cancellation.
+        let mut completed = self
+            .completed_live_starts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut idx = 0;
+        while idx < completed.len() {
+            if completed[idx].stream_id == pending.stream_id {
+                let res = completed.remove(idx);
+                if let Ok(handle) = res.result {
+                    handle.stop();
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     /// Starts (or refreshes) a persistent per-window live preview stream (`SCStream` on macOS,
-    /// throttled window worker on Windows/Linux). Uses a bounded Drop-Oldest inbox per
-    /// `preview_key` and falls back silently to static tool PNGs if streaming is unsupported.
+    /// throttled window worker on Windows/Linux) OFF the Rune UI thread.
+    ///
+    /// Uses a monotonic `stream_id` + `AtomicBool` active gate and bounded Drop-Oldest inbox so
+    /// stopped or superseded streams never deliver late frames, never leak native handles, and
+    /// fall back silently to static tool PNGs with failure backoff if streaming is unavailable.
     pub fn ensure_live_stream_for_window(
         &mut self,
         thread_id: &str,
@@ -235,11 +379,10 @@ impl ComputerUsePaneState {
         label: &str,
     ) -> bool {
         let clean_wid = window_id.trim();
-        if clean_wid.is_empty() {
+        if clean_wid.is_empty() || self.kill_switch.is_tripped() {
             return false;
         }
-        let resolved = self.resolve_preview_key(preview_key).to_owned();
-        if let Some(existing) = self.live_streams.get_mut(&resolved)
+        if let Some(existing) = self.live_streams.get_mut(preview_key)
             && existing.window_id == clean_wid
         {
             existing.thread_id = thread_id.to_owned();
@@ -248,14 +391,59 @@ impl ComputerUsePaneState {
             }
             return true;
         }
+        if let Some(pending) = self.in_flight_live_starts.get_mut(preview_key)
+            && pending.window_id == clean_wid
+        {
+            pending.thread_id = thread_id.to_owned();
+            if !label.trim().is_empty() {
+                pending.label = label.to_owned();
+            }
+            return true;
+        }
 
-        self.stop_live_stream_for_window(&resolved);
+        // Clear stale backoff entries for old `window_id`s on this preview when target changes.
+        self.live_stream_failures
+            .retain(|(pk, wid), _| pk != preview_key || wid == clean_wid);
 
-        let pending = Arc::clone(&self.pending_live_frames);
-        let wake = self.wake_cb.clone();
-        let pk_owned = resolved.clone();
-        let label_owned = label.to_owned();
+        if self.is_live_stream_suppressed(preview_key, clean_wid, Instant::now()) {
+            return false;
+        }
+
+        self.stop_live_stream_for_window(preview_key);
+
+        let stream_id = self.next_live_stream_id;
+        self.next_live_stream_id = self.next_live_stream_id.wrapping_add(1).max(1);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+
+        let preview = self
+            .window_previews
+            .entry(preview_key.to_owned())
+            .or_default();
+        if preview.label.trim().is_empty() && !label.trim().is_empty() {
+            preview.label = label.to_owned();
+        }
+
+        self.in_flight_live_starts.insert(
+            preview_key.to_owned(),
+            PendingLiveStreamStart {
+                stream_id,
+                thread_id: thread_id.to_owned(),
+                window_id: clean_wid.to_owned(),
+                label: label.to_owned(),
+                cancelled: Arc::clone(&cancelled),
+                active: Arc::clone(&active),
+            },
+        );
+
+        let pending_frames = Arc::clone(&self.pending_live_frames);
+        let wake_for_frame = self.wake_cb.clone();
+        let active_for_cb = Arc::clone(&active);
         let on_frame: Arc<dyn Fn(LiveFrame) + Send + Sync> = Arc::new(move |frame| {
+            if !active_for_cb.load(Ordering::Acquire) {
+                return;
+            }
             let expected = (frame.width as usize)
                 .checked_mul(frame.height as usize)
                 .and_then(|n| n.checked_mul(4));
@@ -263,93 +451,149 @@ impl ComputerUsePaneState {
                 return;
             }
             {
-                let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
-                // Drop-Oldest: keep only the latest unconsumed frame per active preview window.
-                guard.insert(
-                    pk_owned.clone(),
-                    PendingLiveStreamFrame {
-                        width: frame.width,
-                        height: frame.height,
-                        rgba: frame.rgba,
-                        label: label_owned.clone(),
-                    },
-                );
+                let mut guard = pending_frames.lock().unwrap_or_else(|p| p.into_inner());
+                if !active_for_cb.load(Ordering::Acquire) {
+                    return;
+                }
+                // Drop-Oldest per `stream_id`.
+                guard.insert(stream_id, frame);
             }
-            if let Some(cb) = wake.as_ref() {
+            if let Some(cb) = wake_for_frame.as_ref() {
                 cb();
             }
         });
 
-        match self.backend.start_window_stream(
-            clean_wid,
-            LIVE_STREAM_MAX_DIM,
-            LIVE_STREAM_FPS,
-            on_frame,
-        ) {
-            Ok(handle) => {
-                let preview = self.window_previews.entry(resolved.clone()).or_default();
-                if preview.label.trim().is_empty() && !label.trim().is_empty() {
-                    preview.label = label.to_owned();
+        let backend = Arc::clone(&self.backend);
+        let completed = Arc::clone(&self.completed_live_starts);
+        let wake_for_done = self.wake_cb.clone();
+        let wid_owned = clean_wid.to_owned();
+        let pending_for_cancel = Arc::clone(&self.pending_live_frames);
+        let spawned = std::thread::Builder::new()
+            .name("pigcode-cu-stream-start".to_owned())
+            .spawn(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    active.store(false, Ordering::Release);
+                    return;
                 }
-                self.live_streams.insert(
-                    resolved,
-                    ActiveWindowLiveStream {
-                        thread_id: thread_id.to_owned(),
-                        window_id: clean_wid.to_owned(),
-                        label: label.to_owned(),
-                        handle,
-                    },
+                let result = backend.start_window_stream(
+                    &wid_owned,
+                    LIVE_STREAM_MAX_DIM,
+                    LIVE_STREAM_FPS,
+                    on_frame,
                 );
-                true
+                if cancelled.load(Ordering::Acquire) {
+                    active.store(false, Ordering::Release);
+                    if let Ok(handle) = result {
+                        handle.stop();
+                    }
+                    pending_for_cancel
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&stream_id);
+                    return;
+                }
+                {
+                    let mut guard = completed.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.push(LiveStreamStartResult {
+                        stream_id,
+                        window_id: wid_owned,
+                        result,
+                    });
+                }
+                if let Some(cb) = wake_for_done.as_ref() {
+                    cb();
+                }
+            });
+
+        if spawned.is_err() {
+            if let Some(pending) = self.in_flight_live_starts.remove(preview_key) {
+                self.cancel_in_flight_start_entry(pending);
             }
-            Err(err) => {
-                debug!(
-                    window_id = clean_wid,
-                    preview_key = %resolved,
-                    error = %err,
-                    "live window stream unavailable; keeping static tool PNG fallback"
-                );
-                false
-            }
+            return false;
         }
+        true
     }
 
     pub fn stop_live_stream_for_window(&mut self, preview_key: &str) {
-        let resolved = self.resolve_preview_key(preview_key).to_owned();
-        if let Some(stream) = self.live_streams.remove(&resolved) {
-            stream.handle.stop();
+        if let Some(stream) = self.live_streams.remove(preview_key) {
+            self.stop_active_stream_entry(stream);
         }
-        if resolved != preview_key
-            && let Some(stream) = self.live_streams.remove(preview_key)
-        {
-            stream.handle.stop();
+        if let Some(pending) = self.in_flight_live_starts.remove(preview_key) {
+            self.cancel_in_flight_start_entry(pending);
         }
     }
 
     pub fn stop_live_streams_for_thread(&mut self, thread_id: &str) {
-        let keys: Vec<String> = self
+        let active_keys: Vec<String> = self
             .live_streams
             .iter()
             .filter(|(_, s)| s.thread_id == thread_id)
             .map(|(k, _)| k.clone())
             .collect();
-        for key in keys {
+        for key in active_keys {
             if let Some(stream) = self.live_streams.remove(&key) {
-                stream.handle.stop();
+                self.stop_active_stream_entry(stream);
+            }
+        }
+        let pending_keys: Vec<String> = self
+            .in_flight_live_starts
+            .iter()
+            .filter(|(_, s)| s.thread_id == thread_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in pending_keys {
+            if let Some(pending) = self.in_flight_live_starts.remove(&key) {
+                self.cancel_in_flight_start_entry(pending);
+            }
+        }
+    }
+
+    pub fn stop_live_streams_for_thread_except(&mut self, thread_id: &str, keep_preview_key: &str) {
+        let active_keys: Vec<String> = self
+            .live_streams
+            .iter()
+            .filter(|(k, s)| s.thread_id == thread_id && k.as_str() != keep_preview_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in active_keys {
+            if let Some(stream) = self.live_streams.remove(&key) {
+                self.stop_active_stream_entry(stream);
+            }
+        }
+        let pending_keys: Vec<String> = self
+            .in_flight_live_starts
+            .iter()
+            .filter(|(k, s)| s.thread_id == thread_id && k.as_str() != keep_preview_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in pending_keys {
+            if let Some(pending) = self.in_flight_live_starts.remove(&key) {
+                self.cancel_in_flight_start_entry(pending);
             }
         }
     }
 
     pub fn stop_live_streams_except_thread(&mut self, keep_thread_id: &str) {
-        let keys: Vec<String> = self
+        let active_keys: Vec<String> = self
             .live_streams
             .iter()
             .filter(|(_, s)| s.thread_id != keep_thread_id)
             .map(|(k, _)| k.clone())
             .collect();
-        for key in keys {
+        for key in active_keys {
             if let Some(stream) = self.live_streams.remove(&key) {
-                stream.handle.stop();
+                self.stop_active_stream_entry(stream);
+            }
+        }
+        let pending_keys: Vec<String> = self
+            .in_flight_live_starts
+            .iter()
+            .filter(|(_, s)| s.thread_id != keep_thread_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in pending_keys {
+            if let Some(pending) = self.in_flight_live_starts.remove(&key) {
+                self.cancel_in_flight_start_entry(pending);
             }
         }
     }
@@ -358,8 +602,29 @@ impl ComputerUsePaneState {
         let streams: Vec<ActiveWindowLiveStream> =
             self.live_streams.drain().map(|(_, s)| s).collect();
         for stream in streams {
-            stream.handle.stop();
+            self.stop_active_stream_entry(stream);
         }
+        let pendings: Vec<PendingLiveStreamStart> =
+            self.in_flight_live_starts.drain().map(|(_, s)| s).collect();
+        for pending in pendings {
+            self.cancel_in_flight_start_entry(pending);
+        }
+        let leftover: Vec<LiveStreamStartResult> = {
+            let mut guard = self
+                .completed_live_starts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for item in leftover {
+            if let Ok(handle) = item.result {
+                handle.stop();
+            }
+        }
+        self.pending_live_frames
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     /// Connects Rune's window handle callbacks (`wake`, `set_exclude_from_capture`, `window_number`).
@@ -411,13 +676,7 @@ impl ComputerUsePaneState {
 
     pub fn remove_window_preview(&mut self, preview_key: &str) {
         self.stop_live_stream_for_window(preview_key);
-        {
-            let mut pending = self
-                .pending_live_frames
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            pending.remove(preview_key);
-        }
+        self.clear_live_stream_backoff(preview_key);
         self.window_previews.remove(preview_key);
         self.renamed_preview_keys
             .retain(|k, v| k != preview_key && v != preview_key);
@@ -437,19 +696,32 @@ impl ComputerUsePaneState {
         }
         if let Some(stream) = self.live_streams.remove(old_key) {
             if self.live_streams.contains_key(new_key) {
-                stream.handle.stop();
+                self.stop_active_stream_entry(stream);
             } else {
                 self.live_streams.insert(new_key.to_owned(), stream);
             }
         }
-        {
-            let mut pending = self
-                .pending_live_frames
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(frame) = pending.remove(old_key) {
-                pending.entry(new_key.to_owned()).or_insert(frame);
+        if let Some(pending) = self.in_flight_live_starts.remove(old_key) {
+            if self.live_streams.contains_key(new_key)
+                || self.in_flight_live_starts.contains_key(new_key)
+            {
+                self.cancel_in_flight_start_entry(pending);
+            } else {
+                self.in_flight_live_starts
+                    .insert(new_key.to_owned(), pending);
             }
+        }
+        let moved_failures: Vec<(String, LiveStreamBackoff)> = self
+            .live_stream_failures
+            .iter()
+            .filter(|((pk, _), _)| pk == old_key)
+            .map(|((_, wid), backoff)| (wid.clone(), backoff.clone()))
+            .collect();
+        self.live_stream_failures.retain(|(pk, _), _| pk != old_key);
+        for (wid, backoff) in moved_failures {
+            self.live_stream_failures
+                .entry((new_key.to_owned(), wid))
+                .or_insert(backoff);
         }
         for target in self.renamed_preview_keys.values_mut() {
             if target == old_key {
@@ -848,22 +1120,114 @@ impl ComputerUsePaneState {
             changed = true;
         }
 
-        // Drain Drop-Oldest live window stream frames directly into GPU `Pixels` (zero disk I/O).
-        let live_frames: Vec<(String, PendingLiveStreamFrame)> = {
+        // Drain completed off-UI-thread live stream start attempts first so newly active streams
+        // can immediately consume any frames already buffered under their `stream_id`.
+        let start_results: Vec<LiveStreamStartResult> = {
+            let mut guard = self
+                .completed_live_starts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for item in start_results {
+            let matched_key = self
+                .in_flight_live_starts
+                .iter()
+                .find(|(_, p)| p.stream_id == item.stream_id)
+                .map(|(k, _)| k.clone());
+            let Some(preview_key) = matched_key else {
+                if let Ok(handle) = item.result {
+                    handle.stop();
+                }
+                self.pending_live_frames
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&item.stream_id);
+                continue;
+            };
+            let Some(pending) = self.in_flight_live_starts.remove(&preview_key) else {
+                if let Ok(handle) = item.result {
+                    handle.stop();
+                }
+                continue;
+            };
+            if pending.cancelled.load(Ordering::Acquire) || self.kill_switch.is_tripped() {
+                pending.active.store(false, Ordering::Release);
+                if let Ok(handle) = item.result {
+                    handle.stop();
+                }
+                self.pending_live_frames
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&pending.stream_id);
+                continue;
+            }
+            match item.result {
+                Ok(handle) => {
+                    self.live_stream_failures
+                        .remove(&(preview_key.clone(), pending.window_id.clone()));
+                    if let Some(prev) = self.live_streams.remove(&preview_key) {
+                        self.stop_active_stream_entry(prev);
+                    }
+                    self.live_streams.insert(
+                        preview_key,
+                        ActiveWindowLiveStream {
+                            stream_id: pending.stream_id,
+                            thread_id: pending.thread_id,
+                            window_id: pending.window_id,
+                            label: pending.label,
+                            active: pending.active,
+                            handle,
+                        },
+                    );
+                    changed = true;
+                }
+                Err(err) => {
+                    pending.active.store(false, Ordering::Release);
+                    self.pending_live_frames
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&pending.stream_id);
+                    debug!(
+                        window_id = %item.window_id,
+                        preview_key = %preview_key,
+                        error = %err,
+                        "live window stream unavailable; keeping static tool PNG fallback"
+                    );
+                    self.record_live_stream_failure(preview_key, pending.window_id, &err);
+                }
+            }
+        }
+
+        // Drain Drop-Oldest live window stream frames directly into GPU `Pixels` (zero disk I/O),
+        // keyed strictly by active `stream_id` so stopped/superseded streams cannot deliver stale frames.
+        let live_frames: Vec<(u64, LiveFrame)> = {
             let mut guard = self
                 .pending_live_frames
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             guard.drain().collect()
         };
-        for (raw_key, frame) in live_frames {
-            let resolved = self.resolve_preview_key(&raw_key).to_owned();
-            if !self.window_previews.contains_key(&resolved)
-                && !self.live_streams.contains_key(&resolved)
-            {
+        for (stream_id, frame) in live_frames {
+            let target = self
+                .live_streams
+                .iter()
+                .find(|(_, s)| s.stream_id == stream_id && s.active.load(Ordering::Acquire))
+                .map(|(k, s)| (k.clone(), s.label.clone()))
+                .or_else(|| {
+                    self.in_flight_live_starts
+                        .iter()
+                        .find(|(_, p)| {
+                            p.stream_id == stream_id
+                                && !p.cancelled.load(Ordering::Acquire)
+                                && p.active.load(Ordering::Acquire)
+                        })
+                        .map(|(k, p)| (k.clone(), p.label.clone()))
+                });
+            let Some((preview_key, label)) = target else {
                 continue;
-            }
-            let entry = self.window_previews.entry(resolved.clone()).or_default();
+            };
+            let entry = self.window_previews.entry(preview_key).or_default();
             if entry.last_frame_size == Some((frame.width, frame.height)) {
                 entry.pixels.update_rects(
                     frame.width,
@@ -872,18 +1236,14 @@ impl ComputerUsePaneState {
                     &[[0, 0, frame.width, frame.height]],
                 );
             } else {
-                entry.pixels = Pixels::from_rgba(frame.width, frame.height, frame.rgba);
+                entry.pixels.set(frame.width, frame.height, frame.rgba);
             }
             entry.frame_count = entry.frame_count.saturating_add(1);
             entry.live_frame_count = entry.live_frame_count.saturating_add(1);
             entry.last_frame_size = Some((frame.width, frame.height));
             entry.updated_at = Some(Instant::now());
-            if !frame.label.trim().is_empty() {
-                entry.label = frame.label;
-            } else if let Some(stream) = self.live_streams.get(&resolved)
-                && !stream.label.trim().is_empty()
-            {
-                entry.label = stream.label.clone();
+            if !label.trim().is_empty() {
+                entry.label = label;
             }
             changed = true;
         }
@@ -998,6 +1358,11 @@ impl ComputerUsePaneState {
             }
         }
 
+        if now_scr {
+            self.live_stream_failures
+                .retain(|_, b| !matches!(b, LiveStreamBackoff::PermissionDenied { .. }));
+        }
+
         if let Some(awaiting) = self.awaiting_permission {
             let satisfied = match awaiting {
                 OsPermissionKind::Accessibility => now_ax,
@@ -1011,6 +1376,11 @@ impl ComputerUsePaneState {
         }
 
         self.permissions = Some(permissions);
+    }
+
+    #[cfg(test)]
+    pub fn apply_permission_update_for_test(&mut self, permissions: PermissionStatus) {
+        self.apply_permission_update(permissions);
     }
 
     /// Brings a target application window to the foreground off the UI thread (used when
