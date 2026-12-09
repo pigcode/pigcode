@@ -1705,6 +1705,3353 @@
       ],
       "type": "object"
     },
+    "BotAvatarConfig": {
+      "description": "Visual avatar and chat bubble tint metadata for a Bot.",
+      "properties": {
+        "accentHex": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chatColorHex": {
+          "description": "Optional hex color (`#RRGGBB`) tinting this Bot's chat bubbles in IM view.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "emoji": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "glyph": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "BotBackupModel": {
+      "description": "Fallback agent/model candidate tried when a Bot's primary instance hits quota limits.",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agentId"
+      ],
+      "type": "object"
+    },
+    "BotChangedParams": {
+      "properties": {
+        "bot": {
+          "$ref": "#/$defs/BotSummary"
+        },
+        "removed": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "bot"
+      ],
+      "type": "object"
+    },
+    "BotChannelAuthorKind": {
+      "description": "Author role of a multi-Bot group channel message.",
+      "enum": [
+        "user",
+        "bot",
+        "system"
+      ],
+      "type": "string"
+    },
+    "BotChannelChangedParams": {
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/BotChannelSummary"
+        },
+        "removed": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "BotChannelCreateParams": {
+      "properties": {
+        "defaultBotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memberBotIds": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BotId"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "topic": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "BotChannelCreateResult": {
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/BotChannelSummary"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "BotChannelDeleteParams": {
+      "properties": {
+        "channelId": {
+          "$ref": "#/$defs/BotChannelId"
+        }
+      },
+      "required": [
+        "channelId"
+      ],
+      "type": "object"
+    },
+    "BotChannelDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "BotChannelId": {
+      "description": "Unique identifier for a multi-Bot collaboration group channel (`chn_<uuid>`).",
+      "type": "string"
+    },
+    "BotChannelListParams": {
+      "type": "object"
+    },
+    "BotChannelListResult": {
+      "properties": {
+        "channels": {
+          "items": {
+            "$ref": "#/$defs/BotChannelSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "channels"
+      ],
+      "type": "object"
+    },
+    "BotChannelMessage": {
+      "description": "Single persisted message inside a multi-Bot group chat channel.",
+      "properties": {
+        "authorBotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "authorKind": {
+          "$ref": "#/$defs/BotChannelAuthorKind"
+        },
+        "authorName": {
+          "type": "string"
+        },
+        "channelId": {
+          "$ref": "#/$defs/BotChannelId"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "handoffDepth": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/BotChannelMessageId"
+        },
+        "mentionedBotIds": {
+          "items": {
+            "$ref": "#/$defs/BotId"
+          },
+          "type": "array"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "authorKind",
+        "authorName",
+        "channelId",
+        "createdAt",
+        "hostId",
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "BotChannelMessageAppendedParams": {
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/BotChannelMessage"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "BotChannelMessageId": {
+      "description": "Unique identifier for a message posted in a multi-Bot group channel (`cmsg_<uuid>`).",
+      "type": "string"
+    },
+    "BotChannelMessagesParams": {
+      "properties": {
+        "channelId": {
+          "$ref": "#/$defs/BotChannelId"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channelId"
+      ],
+      "type": "object"
+    },
+    "BotChannelMessagesResult": {
+      "properties": {
+        "messages": {
+          "items": {
+            "$ref": "#/$defs/BotChannelMessage"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "messages"
+      ],
+      "type": "object"
+    },
+    "BotChannelSendParams": {
+      "properties": {
+        "channelId": {
+          "$ref": "#/$defs/BotChannelId"
+        },
+        "explicitMentionBotIds": {
+          "items": {
+            "$ref": "#/$defs/BotId"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "channelId",
+        "text"
+      ],
+      "type": "object"
+    },
+    "BotChannelSendResult": {
+      "properties": {
+        "dispatchedBotIds": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BotId"
+          },
+          "type": "array"
+        },
+        "message": {
+          "$ref": "#/$defs/BotChannelMessage"
+        },
+        "skippedReasons": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "BotChannelSummary": {
+      "description": "Summary & configuration of a multi-Bot group chat channel.",
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "defaultBotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/BotChannelId"
+        },
+        "lastMessageAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastMessagePreview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "memberBotIds": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BotId"
+          },
+          "type": "array"
+        },
+        "messageCount": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "topic": {
+          "default": "",
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "createdAt",
+        "hostId",
+        "id",
+        "name",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotChannelUpdateParams": {
+      "properties": {
+        "channelId": {
+          "$ref": "#/$defs/BotChannelId"
+        },
+        "clearDefaultBot": {
+          "default": false,
+          "type": "boolean"
+        },
+        "defaultBotId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memberBotIds": {
+          "items": {
+            "$ref": "#/$defs/BotId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "topic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channelId"
+      ],
+      "type": "object"
+    },
+    "BotChannelUpdateResult": {
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/BotChannelSummary"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "BotCodeWorktreeMode": {
+      "description": "Git Worktree isolation mode for Bot code side tasks bound to a Git project.",
+      "enum": [
+        "auto",
+        "shared"
+      ],
+      "type": "string"
+    },
+    "BotConnectorChangedParams": {
+      "properties": {
+        "connector": {
+          "$ref": "#/$defs/BotConnectorSummary"
+        },
+        "removed": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "connector"
+      ],
+      "type": "object"
+    },
+    "BotConnectorConnectionState": {
+      "description": "Live runtime connection status of an outbound or MCP-plugin connector driver.",
+      "enum": [
+        "idle",
+        "connecting",
+        "connected",
+        "error",
+        "stopped"
+      ],
+      "type": "string"
+    },
+    "BotConnectorDeleteParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "connectorId": {
+          "$ref": "#/$defs/BotConnectorId"
+        }
+      },
+      "required": [
+        "botId",
+        "connectorId"
+      ],
+      "type": "object"
+    },
+    "BotConnectorDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "BotConnectorDirection": {
+      "description": "Direction of a connector event recorded in `bot_connector_events`.",
+      "enum": [
+        "inbound",
+        "outbound"
+      ],
+      "type": "string"
+    },
+    "BotConnectorDispatchInboundParams": {
+      "properties": {
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "rawBody": {
+          "type": "string"
+        },
+        "routeToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rawBody",
+        "routeToken"
+      ],
+      "type": "object"
+    },
+    "BotConnectorDispatchInboundResult": {
+      "properties": {
+        "challenge": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotConnectorEventSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/BotConnectorEventStatus"
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "message",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BotConnectorEventId": {
+      "description": "Unique identifier for a persisted connector event ledger entry (`cev_<uuid>`).",
+      "type": "string"
+    },
+    "BotConnectorEventStatus": {
+      "description": "Disposition status of an inbound or outbound connector event.",
+      "enum": [
+        "accepted",
+        "rejected-signature",
+        "rejected-sender",
+        "skipped-duplicate",
+        "skipped-paused",
+        "skipped-estop",
+        "parked-needs-you",
+        "delivered",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "BotConnectorEventSummary": {
+      "description": "Recorded inbound or outbound connector delivery/webhook event.",
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "connectorId": {
+          "$ref": "#/$defs/BotConnectorId"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "direction": {
+          "$ref": "#/$defs/BotConnectorDirection"
+        },
+        "externalEventId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/BotConnectorEventId"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "senderLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/BotConnectorEventStatus"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "botId",
+        "connectorId",
+        "createdAt",
+        "direction",
+        "hostId",
+        "id",
+        "status",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "BotConnectorEventsParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "connectorId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotConnectorId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotConnectorEventsResult": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/BotConnectorEventSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "type": "object"
+    },
+    "BotConnectorId": {
+      "description": "Unique identifier for a Bot external connector (`conn_<uuid>`).",
+      "type": "string"
+    },
+    "BotConnectorKind": {
+      "description": "Supported external connector & IM channel types.",
+      "enum": [
+        "webhook",
+        "telegram",
+        "feishu",
+        "slack",
+        "discord",
+        "mcp-channel"
+      ],
+      "type": "string"
+    },
+    "BotConnectorListParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotConnectorListResult": {
+      "properties": {
+        "connectors": {
+          "items": {
+            "$ref": "#/$defs/BotConnectorSummary"
+          },
+          "type": "array"
+        },
+        "webhookBaseUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "connectors"
+      ],
+      "type": "object"
+    },
+    "BotConnectorPairingChangedParams": {
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/BotConnectorPairingSummary"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "type": "object"
+    },
+    "BotConnectorPairingListParams": {
+      "properties": {
+        "botId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "connectorId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotConnectorId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "onlyPending": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "BotConnectorPairingListResult": {
+      "properties": {
+        "requests": {
+          "items": {
+            "$ref": "#/$defs/BotConnectorPairingSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "requests"
+      ],
+      "type": "object"
+    },
+    "BotConnectorPairingResolveParams": {
+      "properties": {
+        "approve": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approve",
+        "code"
+      ],
+      "type": "object"
+    },
+    "BotConnectorPairingResolveResult": {
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/BotConnectorPairingSummary"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "type": "object"
+    },
+    "BotConnectorPairingStatus": {
+      "description": "Status of an 8-digit DM pairing challenge generated when an unknown sender messages a Bot.",
+      "enum": [
+        "pending",
+        "approved",
+        "rejected",
+        "expired"
+      ],
+      "type": "string"
+    },
+    "BotConnectorPairingSummary": {
+      "description": "Pending or resolved 8-digit DM pairing request generated for an unknown external IM sender.",
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "chatId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "code": {
+          "type": "string"
+        },
+        "connectorId": {
+          "$ref": "#/$defs/BotConnectorId"
+        },
+        "connectorName": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "kind": {
+          "$ref": "#/$defs/BotConnectorKind"
+        },
+        "resolvedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "senderId": {
+          "type": "string"
+        },
+        "senderLabel": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/BotConnectorPairingStatus"
+        }
+      },
+      "required": [
+        "botId",
+        "code",
+        "connectorId",
+        "connectorName",
+        "createdAt",
+        "expiresAt",
+        "hostId",
+        "kind",
+        "senderId",
+        "senderLabel",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BotConnectorSummary": {
+      "description": "Non-secret summary of a Bot external connector.\n\nSigning secrets and bot tokens are sealed at rest with `MasterKey` AES-256-GCM and NEVER\nserialized on wire responses; Mobile redaction additionally scrubs `route_token` and\n`inbound_url`.",
+      "properties": {
+        "allowedSenders": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "appId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "autoReply": {
+          "default": false,
+          "type": "boolean"
+        },
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "chatTarget": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connectionError": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connectionState": {
+          "$ref": "#/$defs/BotConnectorConnectionState",
+          "default": "idle"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "groupMentionOnly": {
+          "default": true,
+          "type": "boolean"
+        },
+        "hasAppSecret": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hasAppToken": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hasBotToken": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hasSigningSecret": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/BotConnectorId"
+        },
+        "inboundUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/BotConnectorKind"
+        },
+        "lastError": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastEventAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mcpArgs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mcpCommand": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "outboundUrlPreview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pendingPairingCount": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "routeToken": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transport": {
+          "$ref": "#/$defs/BotConnectorTransport",
+          "default": "outbound"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "botId",
+        "createdAt",
+        "enabled",
+        "hostId",
+        "id",
+        "kind",
+        "name",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotConnectorTestParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "connectorId": {
+          "$ref": "#/$defs/BotConnectorId"
+        },
+        "sampleText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "botId",
+        "connectorId"
+      ],
+      "type": "object"
+    },
+    "BotConnectorTestResult": {
+      "properties": {
+        "event": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotConnectorEventSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/$defs/BotConnectorEventStatus"
+        }
+      },
+      "required": [
+        "message",
+        "ok",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BotConnectorTransport": {
+      "description": "Inbound/outbound transport strategy for an external connector.",
+      "oneOf": [
+        {
+          "const": "outbound",
+          "description": "Outbound long-lived connection (Telegram `getUpdates`, Feishu official WS, Slack Socket\nMode WSS, Discord Gateway WSS) — requires zero public IP or reverse proxy.",
+          "type": "string"
+        },
+        {
+          "const": "webhook",
+          "description": "Inbound HTTP webhook callback (`POST /webhooks/<route_token>`).",
+          "type": "string"
+        },
+        {
+          "const": "mcp-plugin",
+          "description": "Out-of-process MCP Push Channel plugin (`capabilities.pigcode.channel`).",
+          "type": "string"
+        }
+      ]
+    },
+    "BotConnectorUpsertParams": {
+      "properties": {
+        "allowedSenders": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "appId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "appSecret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "appToken": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "autoReply": {
+          "default": true,
+          "type": "boolean"
+        },
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "botToken": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chatTarget": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clearAppSecret": {
+          "default": false,
+          "type": "boolean"
+        },
+        "clearAppToken": {
+          "default": false,
+          "type": "boolean"
+        },
+        "clearBotToken": {
+          "default": false,
+          "type": "boolean"
+        },
+        "clearOutboundUrl": {
+          "default": false,
+          "type": "boolean"
+        },
+        "clearSigningSecret": {
+          "default": false,
+          "type": "boolean"
+        },
+        "connectorId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotConnectorId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "groupMentionOnly": {
+          "default": true,
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/BotConnectorKind"
+        },
+        "mcpArgs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mcpCommand": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "outboundUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signingSecret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transport": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotConnectorTransport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "botId",
+        "kind",
+        "name"
+      ],
+      "type": "object"
+    },
+    "BotConnectorUpsertResult": {
+      "properties": {
+        "connector": {
+          "$ref": "#/$defs/BotConnectorSummary"
+        }
+      },
+      "required": [
+        "connector"
+      ],
+      "type": "object"
+    },
+    "BotCreateParams": {
+      "properties": {
+        "avatar": {
+          "$ref": "#/$defs/BotAvatarConfig",
+          "default": {}
+        },
+        "defaultAgentId": {
+          "type": "string"
+        },
+        "defaultInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaultModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "linkedProjectIds": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "permissionLevel": {
+          "$ref": "#/$defs/BotPermissionLevel",
+          "default": "workspace"
+        },
+        "slug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "defaultAgentId",
+        "name"
+      ],
+      "type": "object"
+    },
+    "BotCreateResult": {
+      "properties": {
+        "bot": {
+          "$ref": "#/$defs/BotDetail"
+        }
+      },
+      "required": [
+        "bot"
+      ],
+      "type": "object"
+    },
+    "BotDeleteParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "purgeFiles": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "BotDetail": {
+      "description": "Full Bot configuration detail returned by `bot.get`, `bot.create`, and `bot.update`.",
+      "properties": {
+        "backupModels": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BotBackupModel"
+          },
+          "type": "array"
+        },
+        "codeTaskWorktreeMode": {
+          "$ref": "#/$defs/BotCodeWorktreeMode"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "defaultEffort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "excludedFolders": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "externalActionPolicy": {
+          "$ref": "#/$defs/BotExternalActionPolicy"
+        },
+        "linkedProjectIds": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "type": "array"
+        },
+        "maxConcurrentTasks": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memoryMode": {
+          "$ref": "#/$defs/BotMemoryMode"
+        },
+        "notifyPolicy": {
+          "$ref": "#/$defs/BotNotifyPolicy"
+        },
+        "summary": {
+          "$ref": "#/$defs/BotSummary"
+        },
+        "toolGrants": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotToolGrants"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unattendedPolicy": {
+          "$ref": "#/$defs/BotUnattendedPolicy"
+        }
+      },
+      "required": [
+        "codeTaskWorktreeMode",
+        "createdAt",
+        "externalActionPolicy",
+        "maxConcurrentTasks",
+        "memoryMode",
+        "notifyPolicy",
+        "summary",
+        "unattendedPolicy"
+      ],
+      "type": "object"
+    },
+    "BotDocReadParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "topic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotDocReadResult": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "BotDocWriteParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "content": {
+          "type": "string"
+        },
+        "topic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "botId",
+        "content"
+      ],
+      "type": "object"
+    },
+    "BotDocWriteResult": {
+      "properties": {
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotEstopChangedParams": {
+      "properties": {
+        "estop": {
+          "$ref": "#/$defs/BotEstopStatus"
+        }
+      },
+      "required": [
+        "estop"
+      ],
+      "type": "object"
+    },
+    "BotEstopSetParams": {
+      "properties": {
+        "engaged": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "engaged"
+      ],
+      "type": "object"
+    },
+    "BotEstopStatus": {
+      "description": "Global fail-safe Emergency Stop (`ESTOP`) state on a Host.",
+      "properties": {
+        "engaged": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updatedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "engaged"
+      ],
+      "type": "object"
+    },
+    "BotExternalActionPolicy": {
+      "description": "Gate policy for irreversible or externally visible actions.",
+      "enum": [
+        "ask",
+        "auto"
+      ],
+      "type": "string"
+    },
+    "BotGetParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotGetResult": {
+      "properties": {
+        "bot": {
+          "$ref": "#/$defs/BotDetail"
+        }
+      },
+      "required": [
+        "bot"
+      ],
+      "type": "object"
+    },
+    "BotId": {
+      "description": "Strongly-typed persistent Bot identifier (`bot_<uuid>`).",
+      "type": "string"
+    },
+    "BotItemAnswerParams": {
+      "properties": {
+        "expectedVersion": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "itemId": {
+          "$ref": "#/$defs/BotItemId"
+        },
+        "selectedOptionIndex": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "itemId"
+      ],
+      "type": "object"
+    },
+    "BotItemAnswerResult": {
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/BotItemSummary"
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "BotItemChangedParams": {
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/BotItemSummary"
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "BotItemId": {
+      "description": "Strongly-typed Bot Item identifier (`item_<uuid>`).",
+      "type": "string"
+    },
+    "BotItemListParams": {
+      "properties": {
+        "botId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "includeClosed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "onlyNeedsYou": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "BotItemListResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/BotItemSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "BotItemQuestion": {
+      "description": "Structured decision prompt attached to a `NeedsYou` Bot Item.",
+      "properties": {
+        "allowFreeText": {
+          "default": true,
+          "type": "boolean"
+        },
+        "options": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "recommendedIndex": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "BotItemSnoozeParams": {
+      "properties": {
+        "itemId": {
+          "$ref": "#/$defs/BotItemId"
+        },
+        "snoozeMinutes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "itemId",
+        "snoozeMinutes"
+      ],
+      "type": "object"
+    },
+    "BotItemSnoozeResult": {
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/BotItemSummary"
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "BotItemStatus": {
+      "description": "Lifecycle state of a structured Bot work item.",
+      "enum": [
+        "planned",
+        "working",
+        "waiting",
+        "needs-you",
+        "done",
+        "canceled"
+      ],
+      "type": "string"
+    },
+    "BotItemSummary": {
+      "description": "Summary of a tracked Bot work item or `NeedsYou` decision card.",
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "closeNote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/BotItemId"
+        },
+        "number": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "question": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotItemQuestion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snoozedUntil": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/BotItemStatus"
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "waitReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "botId",
+        "createdAt",
+        "description",
+        "hostId",
+        "id",
+        "number",
+        "source",
+        "status",
+        "title",
+        "updatedAt",
+        "version"
+      ],
+      "type": "object"
+    },
+    "BotLearningChangedParams": {
+      "properties": {
+        "proposal": {
+          "$ref": "#/$defs/BotLearningProposal"
+        }
+      },
+      "required": [
+        "proposal"
+      ],
+      "type": "object"
+    },
+    "BotLearningClearGuardsParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotLearningClearGuardsResult": {
+      "properties": {
+        "clearedCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "clearedCount"
+      ],
+      "type": "object"
+    },
+    "BotLearningDecideParams": {
+      "properties": {
+        "approve": {
+          "type": "boolean"
+        },
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proposalId": {
+          "$ref": "#/$defs/BotLearningId"
+        },
+        "recordReaddGuard": {
+          "default": true,
+          "description": "When `approve == false`, records the fact fingerprint in the Re-add Guard so future\nreviews never silently re-propose the rejected memory.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "approve",
+        "botId",
+        "proposalId"
+      ],
+      "type": "object"
+    },
+    "BotLearningDecideResult": {
+      "properties": {
+        "appliedTarget": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proposal": {
+          "$ref": "#/$defs/BotLearningProposal"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "proposal"
+      ],
+      "type": "object"
+    },
+    "BotLearningId": {
+      "description": "Strongly-typed Bot Learning proposal identifier (`lrn_<uuid>`).",
+      "type": "string"
+    },
+    "BotLearningKind": {
+      "description": "Classification of a proposed Bot learning change (memory edit or distilled `SKILL.md`).",
+      "enum": [
+        "memory-add",
+        "memory-replace",
+        "memory-remove",
+        "skill-create",
+        "skill-update"
+      ],
+      "type": "string"
+    },
+    "BotLearningListParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "includeDecided": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotLearningListResult": {
+      "properties": {
+        "forgottenCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lastReviewedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proposals": {
+          "items": {
+            "$ref": "#/$defs/BotLearningProposal"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "forgottenCount",
+        "proposals"
+      ],
+      "type": "object"
+    },
+    "BotLearningProposal": {
+      "description": "Structured learning proposal generated by `bot_memory_propose` or `bot.learning.review`.",
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "decidedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decisionNote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "factHash": {
+          "type": "string"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/BotLearningId"
+        },
+        "kind": {
+          "$ref": "#/$defs/BotLearningKind"
+        },
+        "oldText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proposedText": {
+          "type": "string"
+        },
+        "skillDescription": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skillSlug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourceThreadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/BotLearningStatus"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "targetDoc": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "botId",
+        "createdAt",
+        "factHash",
+        "hostId",
+        "id",
+        "kind",
+        "proposedText",
+        "status",
+        "summary",
+        "targetDoc",
+        "title",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotLearningReviewParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "includeSkills": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotLearningReviewResult": {
+      "properties": {
+        "createdProposals": {
+          "items": {
+            "$ref": "#/$defs/BotLearningProposal"
+          },
+          "type": "array"
+        },
+        "lastReviewedAt": {
+          "type": "string"
+        },
+        "scannedEvents": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skippedByReaddGuard": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "createdProposals",
+        "lastReviewedAt",
+        "scannedEvents",
+        "skippedByReaddGuard"
+      ],
+      "type": "object"
+    },
+    "BotLearningStatus": {
+      "description": "Review status of a [`BotLearningProposal`].",
+      "enum": [
+        "pending",
+        "approved",
+        "rejected"
+      ],
+      "type": "string"
+    },
+    "BotListParams": {
+      "properties": {
+        "includeArchived": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "BotListResult": {
+      "properties": {
+        "bots": {
+          "items": {
+            "$ref": "#/$defs/BotSummary"
+          },
+          "type": "array"
+        },
+        "estop": {
+          "$ref": "#/$defs/BotEstopStatus"
+        }
+      },
+      "required": [
+        "bots",
+        "estop"
+      ],
+      "type": "object"
+    },
+    "BotMemoryMode": {
+      "description": "Strategy governing how a Bot updates `MEMORY.md` and topical memory files.",
+      "enum": [
+        "auto",
+        "review",
+        "off"
+      ],
+      "type": "string"
+    },
+    "BotNotifyPolicy": {
+      "description": "Per-Bot notification and Desktop-suppression cascade settings.",
+      "properties": {
+        "desktopSuppressSecs": {
+          "default": 30,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failures": {
+          "default": true,
+          "type": "boolean"
+        },
+        "mobileCascadeSecs": {
+          "default": 60,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "needsYou": {
+          "default": true,
+          "type": "boolean"
+        },
+        "taskComplete": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "BotPermissionLevel": {
+      "description": "Workspace filesystem and command permission tier configured per Bot.",
+      "enum": [
+        "workspace",
+        "ask",
+        "full"
+      ],
+      "type": "string"
+    },
+    "BotRoutineDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "BotRoutineId": {
+      "description": "Strongly-typed Bot Routine identifier (`rtn_<uuid>`).",
+      "type": "string"
+    },
+    "BotRoutineIdParams": {
+      "properties": {
+        "routineId": {
+          "$ref": "#/$defs/BotRoutineId"
+        }
+      },
+      "required": [
+        "routineId"
+      ],
+      "type": "object"
+    },
+    "BotRoutineListParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotRoutineListResult": {
+      "properties": {
+        "recentRuns": {
+          "items": {
+            "$ref": "#/$defs/BotRoutineRunSummary"
+          },
+          "type": "array"
+        },
+        "routines": {
+          "items": {
+            "$ref": "#/$defs/BotRoutineSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "recentRuns",
+        "routines"
+      ],
+      "type": "object"
+    },
+    "BotRoutineMissedPolicy": {
+      "description": "Behavior when a Routine's scheduled slot passed while the Host was asleep or offline.",
+      "enum": [
+        "skip",
+        "run-once-within-grace"
+      ],
+      "type": "string"
+    },
+    "BotRoutineRunChangedParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "run": {
+          "$ref": "#/$defs/BotRoutineRunSummary"
+        }
+      },
+      "required": [
+        "botId",
+        "run"
+      ],
+      "type": "object"
+    },
+    "BotRoutineRunId": {
+      "description": "Strongly-typed Bot Routine execution record identifier (`rrun_<uuid>`).",
+      "type": "string"
+    },
+    "BotRoutineRunNowResult": {
+      "properties": {
+        "run": {
+          "$ref": "#/$defs/BotRoutineRunSummary"
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "type": "object"
+    },
+    "BotRoutineRunStatus": {
+      "description": "Outcome of a single scheduled Routine execution slot.",
+      "enum": [
+        "skipped-precheck",
+        "skipped-quota",
+        "skipped-estop",
+        "running",
+        "quiet-ok",
+        "notified",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "BotRoutineRunSummary": {
+      "description": "Execution history record for a single scheduled Routine slot.",
+      "properties": {
+        "finishedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/BotRoutineRunId"
+        },
+        "routineId": {
+          "$ref": "#/$defs/BotRoutineId"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scheduledInstant": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/BotRoutineRunStatus"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "routineId",
+        "scheduledInstant",
+        "startedAt",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BotRoutineSessionMode": {
+      "description": "Thread allocation strategy when a Bot Routine fires.",
+      "enum": [
+        "isolated",
+        "reuse-side-thread",
+        "bot-home"
+      ],
+      "type": "string"
+    },
+    "BotRoutineSummary": {
+      "description": "Summary of a Host-scheduled Bot Routine.",
+      "properties": {
+        "agentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "autoPausedReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "consecutiveFailures": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/BotRoutineId"
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "missedRunPolicy": {
+          "$ref": "#/$defs/BotRoutineMissedPolicy"
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "nextRunAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "precheckCmd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "quotaHoldUntil": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scheduleSpec": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionMode": {
+          "$ref": "#/$defs/BotRoutineSessionMode"
+        },
+        "skillRefs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SkillRef"
+          },
+          "type": "array"
+        },
+        "targetProjectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "triggerKind": {
+          "$ref": "#/$defs/BotRoutineTriggerKind"
+        },
+        "unattendedOverride": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotUnattendedPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "botId",
+        "consecutiveFailures",
+        "enabled",
+        "hostId",
+        "id",
+        "missedRunPolicy",
+        "name",
+        "prompt",
+        "sessionMode",
+        "timezone",
+        "triggerKind",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotRoutineToggleParams": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "routineId": {
+          "$ref": "#/$defs/BotRoutineId"
+        }
+      },
+      "required": [
+        "enabled",
+        "routineId"
+      ],
+      "type": "object"
+    },
+    "BotRoutineToggleResult": {
+      "properties": {
+        "routine": {
+          "$ref": "#/$defs/BotRoutineSummary"
+        }
+      },
+      "required": [
+        "routine"
+      ],
+      "type": "object"
+    },
+    "BotRoutineTriggerKind": {
+      "description": "Scheduling trigger mechanism for a Host-side Bot Routine.",
+      "enum": [
+        "cron",
+        "interval",
+        "once",
+        "event"
+      ],
+      "type": "string"
+    },
+    "BotRoutineUpsertParams": {
+      "properties": {
+        "agentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotRoutineId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "missedRunPolicy": {
+          "$ref": "#/$defs/BotRoutineMissedPolicy",
+          "default": "skip"
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "precheckCmd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "scheduleSpec": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionMode": {
+          "$ref": "#/$defs/BotRoutineSessionMode",
+          "default": "isolated"
+        },
+        "skillRefs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SkillRef"
+          },
+          "type": "array"
+        },
+        "targetProjectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timezone": {
+          "default": "UTC",
+          "type": "string"
+        },
+        "triggerKind": {
+          "$ref": "#/$defs/BotRoutineTriggerKind"
+        },
+        "unattendedOverride": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotUnattendedPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "botId",
+        "enabled",
+        "name",
+        "prompt",
+        "triggerKind"
+      ],
+      "type": "object"
+    },
+    "BotRoutineUpsertResult": {
+      "properties": {
+        "routine": {
+          "$ref": "#/$defs/BotRoutineSummary"
+        }
+      },
+      "required": [
+        "routine"
+      ],
+      "type": "object"
+    },
+    "BotSkillDeleteParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "botId",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "BotSkillDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "BotSkillListParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotSkillListResult": {
+      "properties": {
+        "skills": {
+          "items": {
+            "$ref": "#/$defs/BotSkillSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "skills"
+      ],
+      "type": "object"
+    },
+    "BotSkillSummary": {
+      "description": "Learned Bot-scoped `SKILL.md` stored under `<bot_home>/skills/<slug>/SKILL.md`.",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "description",
+        "instructions",
+        "name",
+        "revision",
+        "slug",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotSummary": {
+      "description": "Lightweight Bot summary used in fleet lists and change notifications.",
+      "properties": {
+        "activeTaskCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "avatar": {
+          "$ref": "#/$defs/BotAvatarConfig"
+        },
+        "defaultAgentId": {
+          "type": "string"
+        },
+        "defaultInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaultModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "homeThreadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/BotId"
+        },
+        "lastPreview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mainUnread": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "needsYouCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "permissionLevel": {
+          "$ref": "#/$defs/BotPermissionLevel"
+        },
+        "sideUnreadDot": {
+          "type": "boolean"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "activeTaskCount",
+        "avatar",
+        "defaultAgentId",
+        "description",
+        "hostId",
+        "id",
+        "mainUnread",
+        "name",
+        "needsYouCount",
+        "paused",
+        "permissionLevel",
+        "sideUnreadDot",
+        "slug",
+        "title",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotTaskArchiveParams": {
+      "properties": {
+        "archived": {
+          "default": false,
+          "type": "boolean"
+        },
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "botId",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "BotTaskArchiveResult": {
+      "properties": {
+        "task": {
+          "$ref": "#/$defs/BotTaskSummary"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "BotTaskChangedParams": {
+      "properties": {
+        "task": {
+          "$ref": "#/$defs/BotTaskSummary"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "BotTaskCreateParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "useWorktree": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "botId",
+        "prompt",
+        "title"
+      ],
+      "type": "object"
+    },
+    "BotTaskCreateResult": {
+      "properties": {
+        "task": {
+          "$ref": "#/$defs/BotTaskSummary"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "BotTaskListParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "includeArchived": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotTaskListResult": {
+      "properties": {
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/BotTaskSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "BotTaskState": {
+      "description": "Lifecycle state of a Bot parallel side task thread.",
+      "enum": [
+        "running",
+        "queued",
+        "idle",
+        "archived"
+      ],
+      "type": "string"
+    },
+    "BotTaskSummary": {
+      "description": "Summary of a Bot parallel side task thread.",
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "holdReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "routineId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotRoutineId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/BotTaskState"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "title": {
+          "type": "string"
+        },
+        "unread": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "worktreeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorktreeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "botId",
+        "hostId",
+        "state",
+        "threadId",
+        "title",
+        "unread",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotThreadKind": {
+      "description": "Classification of a thread row indicating whether it belongs to the user or a Bot context.",
+      "enum": [
+        "user",
+        "bot-home",
+        "bot-side-task",
+        "bot-routine",
+        "bot-channel"
+      ],
+      "type": "string"
+    },
+    "BotToolGrants": {
+      "description": "Per-Bot third-party MCP server & tool allow/deny grants enforced by Host `BotToolRelay`.",
+      "properties": {
+        "allowedServers": {
+          "description": "Optional server allowlist (server ID or display name glob patterns). Empty means all bound\nservers are allowed unless listed in `denied_servers`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowedTools": {
+          "description": "Optional tool allowlist (`server:tool`, `server__tool`, or bare `tool` glob patterns).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deniedServers": {
+          "description": "Server denylist (server ID or display name glob patterns). Always takes precedence.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deniedTools": {
+          "description": "Tool denylist (`server:tool`, `server__tool`, or bare `tool` glob patterns). Always takes\nprecedence over `allowed_tools`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "BotUnattendedPolicy": {
+      "description": "Policy applied when an unattended initiator (Routine / Channel / Handoff) hits an approval gate.",
+      "enum": [
+        "park-needs-you",
+        "fail-closed",
+        "auto"
+      ],
+      "type": "string"
+    },
+    "BotUpdateParams": {
+      "properties": {
+        "avatar": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotAvatarConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backupModels": {
+          "items": {
+            "$ref": "#/$defs/BotBackupModel"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "codeTaskWorktreeMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotCodeWorktreeMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "defaultAgentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaultEffort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaultInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaultModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "excludedFolders": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "externalActionPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotExternalActionPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "linkedProjectIds": {
+          "items": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "maxConcurrentTasks": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memoryMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotMemoryMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notifyPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotNotifyPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "paused": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "permissionLevel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotPermissionLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toolGrants": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotToolGrants"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unattendedPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotUnattendedPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotUpdateResult": {
+      "properties": {
+        "bot": {
+          "$ref": "#/$defs/BotDetail"
+        }
+      },
+      "required": [
+        "bot"
+      ],
+      "type": "object"
+    },
     "CapabilitiesChangedParams": {
       "properties": {
         "kind": {
@@ -2411,6 +5758,34 @@
       ],
       "type": "string"
     },
+    "HostDesktopActivityParams": {
+      "properties": {
+        "idleSecs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "windowFocused": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "idleSecs",
+        "windowFocused"
+      ],
+      "type": "object"
+    },
+    "HostDesktopActivityResult": {
+      "properties": {
+        "recorded": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "recorded"
+      ],
+      "type": "object"
+    },
     "HostEvent": {
       "description": "Real-time host notification stream reduced by `pigcode-client`.",
       "oneOf": [
@@ -2620,6 +5995,182 @@
           },
           "required": [
             "kind",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "bot": {
+              "$ref": "#/$defs/BotSummary"
+            },
+            "removed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "bot-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "task": {
+              "$ref": "#/$defs/BotTaskSummary"
+            },
+            "type": {
+              "const": "bot-task-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "task",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/BotItemSummary"
+            },
+            "type": {
+              "const": "bot-item-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "item",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "botId": {
+              "$ref": "#/$defs/BotId"
+            },
+            "run": {
+              "$ref": "#/$defs/BotRoutineRunSummary"
+            },
+            "type": {
+              "const": "bot-routine-run-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "botId",
+            "run",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "estop": {
+              "$ref": "#/$defs/BotEstopStatus"
+            },
+            "type": {
+              "const": "bot-estop-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "estop",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "proposal": {
+              "$ref": "#/$defs/BotLearningProposal"
+            },
+            "type": {
+              "const": "bot-learning-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "connector": {
+              "$ref": "#/$defs/BotConnectorSummary"
+            },
+            "removed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "bot-connector-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "connector",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/BotConnectorPairingSummary"
+            },
+            "type": {
+              "const": "bot-connector-pairing-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "channel": {
+              "$ref": "#/$defs/BotChannelSummary"
+            },
+            "removed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "bot-channel-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/BotChannelMessage"
+            },
+            "type": {
+              "const": "bot-channel-message-appended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "message",
             "type"
           ],
           "type": "object"
@@ -2842,6 +6393,17 @@
         "sizeBytes"
       ],
       "type": "object"
+    },
+    "InitiatorKind": {
+      "description": "Provenance actor that initiated a Bot run.",
+      "enum": [
+        "person",
+        "routine",
+        "channel",
+        "handoff",
+        "system"
+      ],
+      "type": "string"
     },
     "McpDeleteParams": {
       "properties": {
@@ -8442,6 +12004,411 @@
     "attachmentUploadResult": {
       "$ref": "#/$defs/AttachmentUploadResult"
     },
+    "botAvatarConfig": {
+      "$ref": "#/$defs/BotAvatarConfig"
+    },
+    "botBackupModel": {
+      "$ref": "#/$defs/BotBackupModel"
+    },
+    "botChangedParams": {
+      "$ref": "#/$defs/BotChangedParams"
+    },
+    "botChannelAuthorKind": {
+      "$ref": "#/$defs/BotChannelAuthorKind"
+    },
+    "botChannelChangedParams": {
+      "$ref": "#/$defs/BotChannelChangedParams"
+    },
+    "botChannelCreateParams": {
+      "$ref": "#/$defs/BotChannelCreateParams"
+    },
+    "botChannelCreateResult": {
+      "$ref": "#/$defs/BotChannelCreateResult"
+    },
+    "botChannelDeleteParams": {
+      "$ref": "#/$defs/BotChannelDeleteParams"
+    },
+    "botChannelDeleteResult": {
+      "$ref": "#/$defs/BotChannelDeleteResult"
+    },
+    "botChannelId": {
+      "$ref": "#/$defs/BotChannelId"
+    },
+    "botChannelListParams": {
+      "$ref": "#/$defs/BotChannelListParams"
+    },
+    "botChannelListResult": {
+      "$ref": "#/$defs/BotChannelListResult"
+    },
+    "botChannelMessage": {
+      "$ref": "#/$defs/BotChannelMessage"
+    },
+    "botChannelMessageAppendedParams": {
+      "$ref": "#/$defs/BotChannelMessageAppendedParams"
+    },
+    "botChannelMessageId": {
+      "$ref": "#/$defs/BotChannelMessageId"
+    },
+    "botChannelMessagesParams": {
+      "$ref": "#/$defs/BotChannelMessagesParams"
+    },
+    "botChannelMessagesResult": {
+      "$ref": "#/$defs/BotChannelMessagesResult"
+    },
+    "botChannelSendParams": {
+      "$ref": "#/$defs/BotChannelSendParams"
+    },
+    "botChannelSendResult": {
+      "$ref": "#/$defs/BotChannelSendResult"
+    },
+    "botChannelSummary": {
+      "$ref": "#/$defs/BotChannelSummary"
+    },
+    "botChannelUpdateParams": {
+      "$ref": "#/$defs/BotChannelUpdateParams"
+    },
+    "botChannelUpdateResult": {
+      "$ref": "#/$defs/BotChannelUpdateResult"
+    },
+    "botCodeWorktreeMode": {
+      "$ref": "#/$defs/BotCodeWorktreeMode"
+    },
+    "botConnectorChangedParams": {
+      "$ref": "#/$defs/BotConnectorChangedParams"
+    },
+    "botConnectorConnectionState": {
+      "$ref": "#/$defs/BotConnectorConnectionState"
+    },
+    "botConnectorDeleteParams": {
+      "$ref": "#/$defs/BotConnectorDeleteParams"
+    },
+    "botConnectorDeleteResult": {
+      "$ref": "#/$defs/BotConnectorDeleteResult"
+    },
+    "botConnectorDirection": {
+      "$ref": "#/$defs/BotConnectorDirection"
+    },
+    "botConnectorDispatchInboundParams": {
+      "$ref": "#/$defs/BotConnectorDispatchInboundParams"
+    },
+    "botConnectorDispatchInboundResult": {
+      "$ref": "#/$defs/BotConnectorDispatchInboundResult"
+    },
+    "botConnectorEventId": {
+      "$ref": "#/$defs/BotConnectorEventId"
+    },
+    "botConnectorEventStatus": {
+      "$ref": "#/$defs/BotConnectorEventStatus"
+    },
+    "botConnectorEventSummary": {
+      "$ref": "#/$defs/BotConnectorEventSummary"
+    },
+    "botConnectorEventsParams": {
+      "$ref": "#/$defs/BotConnectorEventsParams"
+    },
+    "botConnectorEventsResult": {
+      "$ref": "#/$defs/BotConnectorEventsResult"
+    },
+    "botConnectorId": {
+      "$ref": "#/$defs/BotConnectorId"
+    },
+    "botConnectorKind": {
+      "$ref": "#/$defs/BotConnectorKind"
+    },
+    "botConnectorListParams": {
+      "$ref": "#/$defs/BotConnectorListParams"
+    },
+    "botConnectorListResult": {
+      "$ref": "#/$defs/BotConnectorListResult"
+    },
+    "botConnectorPairingChangedParams": {
+      "$ref": "#/$defs/BotConnectorPairingChangedParams"
+    },
+    "botConnectorPairingListParams": {
+      "$ref": "#/$defs/BotConnectorPairingListParams"
+    },
+    "botConnectorPairingListResult": {
+      "$ref": "#/$defs/BotConnectorPairingListResult"
+    },
+    "botConnectorPairingResolveParams": {
+      "$ref": "#/$defs/BotConnectorPairingResolveParams"
+    },
+    "botConnectorPairingResolveResult": {
+      "$ref": "#/$defs/BotConnectorPairingResolveResult"
+    },
+    "botConnectorPairingStatus": {
+      "$ref": "#/$defs/BotConnectorPairingStatus"
+    },
+    "botConnectorPairingSummary": {
+      "$ref": "#/$defs/BotConnectorPairingSummary"
+    },
+    "botConnectorSummary": {
+      "$ref": "#/$defs/BotConnectorSummary"
+    },
+    "botConnectorTestParams": {
+      "$ref": "#/$defs/BotConnectorTestParams"
+    },
+    "botConnectorTestResult": {
+      "$ref": "#/$defs/BotConnectorTestResult"
+    },
+    "botConnectorTransport": {
+      "$ref": "#/$defs/BotConnectorTransport"
+    },
+    "botConnectorUpsertParams": {
+      "$ref": "#/$defs/BotConnectorUpsertParams"
+    },
+    "botConnectorUpsertResult": {
+      "$ref": "#/$defs/BotConnectorUpsertResult"
+    },
+    "botCreateParams": {
+      "$ref": "#/$defs/BotCreateParams"
+    },
+    "botCreateResult": {
+      "$ref": "#/$defs/BotCreateResult"
+    },
+    "botDeleteParams": {
+      "$ref": "#/$defs/BotDeleteParams"
+    },
+    "botDeleteResult": {
+      "$ref": "#/$defs/BotDeleteResult"
+    },
+    "botDetail": {
+      "$ref": "#/$defs/BotDetail"
+    },
+    "botDocReadParams": {
+      "$ref": "#/$defs/BotDocReadParams"
+    },
+    "botDocReadResult": {
+      "$ref": "#/$defs/BotDocReadResult"
+    },
+    "botDocWriteParams": {
+      "$ref": "#/$defs/BotDocWriteParams"
+    },
+    "botDocWriteResult": {
+      "$ref": "#/$defs/BotDocWriteResult"
+    },
+    "botEstopChangedParams": {
+      "$ref": "#/$defs/BotEstopChangedParams"
+    },
+    "botEstopSetParams": {
+      "$ref": "#/$defs/BotEstopSetParams"
+    },
+    "botEstopStatus": {
+      "$ref": "#/$defs/BotEstopStatus"
+    },
+    "botExternalActionPolicy": {
+      "$ref": "#/$defs/BotExternalActionPolicy"
+    },
+    "botGetParams": {
+      "$ref": "#/$defs/BotGetParams"
+    },
+    "botGetResult": {
+      "$ref": "#/$defs/BotGetResult"
+    },
+    "botId": {
+      "$ref": "#/$defs/BotId"
+    },
+    "botItemAnswerParams": {
+      "$ref": "#/$defs/BotItemAnswerParams"
+    },
+    "botItemAnswerResult": {
+      "$ref": "#/$defs/BotItemAnswerResult"
+    },
+    "botItemChangedParams": {
+      "$ref": "#/$defs/BotItemChangedParams"
+    },
+    "botItemId": {
+      "$ref": "#/$defs/BotItemId"
+    },
+    "botItemListParams": {
+      "$ref": "#/$defs/BotItemListParams"
+    },
+    "botItemListResult": {
+      "$ref": "#/$defs/BotItemListResult"
+    },
+    "botItemQuestion": {
+      "$ref": "#/$defs/BotItemQuestion"
+    },
+    "botItemSnoozeParams": {
+      "$ref": "#/$defs/BotItemSnoozeParams"
+    },
+    "botItemSnoozeResult": {
+      "$ref": "#/$defs/BotItemSnoozeResult"
+    },
+    "botItemStatus": {
+      "$ref": "#/$defs/BotItemStatus"
+    },
+    "botItemSummary": {
+      "$ref": "#/$defs/BotItemSummary"
+    },
+    "botLearningChangedParams": {
+      "$ref": "#/$defs/BotLearningChangedParams"
+    },
+    "botLearningClearGuardsParams": {
+      "$ref": "#/$defs/BotLearningClearGuardsParams"
+    },
+    "botLearningClearGuardsResult": {
+      "$ref": "#/$defs/BotLearningClearGuardsResult"
+    },
+    "botLearningDecideParams": {
+      "$ref": "#/$defs/BotLearningDecideParams"
+    },
+    "botLearningDecideResult": {
+      "$ref": "#/$defs/BotLearningDecideResult"
+    },
+    "botLearningId": {
+      "$ref": "#/$defs/BotLearningId"
+    },
+    "botLearningKind": {
+      "$ref": "#/$defs/BotLearningKind"
+    },
+    "botLearningListParams": {
+      "$ref": "#/$defs/BotLearningListParams"
+    },
+    "botLearningListResult": {
+      "$ref": "#/$defs/BotLearningListResult"
+    },
+    "botLearningProposal": {
+      "$ref": "#/$defs/BotLearningProposal"
+    },
+    "botLearningReviewParams": {
+      "$ref": "#/$defs/BotLearningReviewParams"
+    },
+    "botLearningReviewResult": {
+      "$ref": "#/$defs/BotLearningReviewResult"
+    },
+    "botLearningStatus": {
+      "$ref": "#/$defs/BotLearningStatus"
+    },
+    "botListParams": {
+      "$ref": "#/$defs/BotListParams"
+    },
+    "botListResult": {
+      "$ref": "#/$defs/BotListResult"
+    },
+    "botMemoryMode": {
+      "$ref": "#/$defs/BotMemoryMode"
+    },
+    "botNotifyPolicy": {
+      "$ref": "#/$defs/BotNotifyPolicy"
+    },
+    "botPermissionLevel": {
+      "$ref": "#/$defs/BotPermissionLevel"
+    },
+    "botRoutineDeleteResult": {
+      "$ref": "#/$defs/BotRoutineDeleteResult"
+    },
+    "botRoutineId": {
+      "$ref": "#/$defs/BotRoutineId"
+    },
+    "botRoutineIdParams": {
+      "$ref": "#/$defs/BotRoutineIdParams"
+    },
+    "botRoutineListParams": {
+      "$ref": "#/$defs/BotRoutineListParams"
+    },
+    "botRoutineListResult": {
+      "$ref": "#/$defs/BotRoutineListResult"
+    },
+    "botRoutineMissedPolicy": {
+      "$ref": "#/$defs/BotRoutineMissedPolicy"
+    },
+    "botRoutineRunChangedParams": {
+      "$ref": "#/$defs/BotRoutineRunChangedParams"
+    },
+    "botRoutineRunId": {
+      "$ref": "#/$defs/BotRoutineRunId"
+    },
+    "botRoutineRunNowResult": {
+      "$ref": "#/$defs/BotRoutineRunNowResult"
+    },
+    "botRoutineRunStatus": {
+      "$ref": "#/$defs/BotRoutineRunStatus"
+    },
+    "botRoutineRunSummary": {
+      "$ref": "#/$defs/BotRoutineRunSummary"
+    },
+    "botRoutineSessionMode": {
+      "$ref": "#/$defs/BotRoutineSessionMode"
+    },
+    "botRoutineSummary": {
+      "$ref": "#/$defs/BotRoutineSummary"
+    },
+    "botRoutineToggleParams": {
+      "$ref": "#/$defs/BotRoutineToggleParams"
+    },
+    "botRoutineToggleResult": {
+      "$ref": "#/$defs/BotRoutineToggleResult"
+    },
+    "botRoutineTriggerKind": {
+      "$ref": "#/$defs/BotRoutineTriggerKind"
+    },
+    "botRoutineUpsertParams": {
+      "$ref": "#/$defs/BotRoutineUpsertParams"
+    },
+    "botRoutineUpsertResult": {
+      "$ref": "#/$defs/BotRoutineUpsertResult"
+    },
+    "botSkillDeleteParams": {
+      "$ref": "#/$defs/BotSkillDeleteParams"
+    },
+    "botSkillDeleteResult": {
+      "$ref": "#/$defs/BotSkillDeleteResult"
+    },
+    "botSkillListParams": {
+      "$ref": "#/$defs/BotSkillListParams"
+    },
+    "botSkillListResult": {
+      "$ref": "#/$defs/BotSkillListResult"
+    },
+    "botSkillSummary": {
+      "$ref": "#/$defs/BotSkillSummary"
+    },
+    "botSummary": {
+      "$ref": "#/$defs/BotSummary"
+    },
+    "botTaskArchiveParams": {
+      "$ref": "#/$defs/BotTaskArchiveParams"
+    },
+    "botTaskArchiveResult": {
+      "$ref": "#/$defs/BotTaskArchiveResult"
+    },
+    "botTaskChangedParams": {
+      "$ref": "#/$defs/BotTaskChangedParams"
+    },
+    "botTaskCreateParams": {
+      "$ref": "#/$defs/BotTaskCreateParams"
+    },
+    "botTaskCreateResult": {
+      "$ref": "#/$defs/BotTaskCreateResult"
+    },
+    "botTaskListParams": {
+      "$ref": "#/$defs/BotTaskListParams"
+    },
+    "botTaskListResult": {
+      "$ref": "#/$defs/BotTaskListResult"
+    },
+    "botTaskState": {
+      "$ref": "#/$defs/BotTaskState"
+    },
+    "botTaskSummary": {
+      "$ref": "#/$defs/BotTaskSummary"
+    },
+    "botThreadKind": {
+      "$ref": "#/$defs/BotThreadKind"
+    },
+    "botToolGrants": {
+      "$ref": "#/$defs/BotToolGrants"
+    },
+    "botUnattendedPolicy": {
+      "$ref": "#/$defs/BotUnattendedPolicy"
+    },
+    "botUpdateParams": {
+      "$ref": "#/$defs/BotUpdateParams"
+    },
+    "botUpdateResult": {
+      "$ref": "#/$defs/BotUpdateResult"
+    },
     "capabilitiesChangedParams": {
       "$ref": "#/$defs/CapabilitiesChangedParams"
     },
@@ -8529,6 +12496,12 @@
     "handshakeStage": {
       "$ref": "#/$defs/HandshakeStage"
     },
+    "hostDesktopActivityParams": {
+      "$ref": "#/$defs/HostDesktopActivityParams"
+    },
+    "hostDesktopActivityResult": {
+      "$ref": "#/$defs/HostDesktopActivityResult"
+    },
     "hostEvent": {
       "$ref": "#/$defs/HostEvent"
     },
@@ -8558,6 +12531,9 @@
     },
     "imageAttachmentRef": {
       "$ref": "#/$defs/ImageAttachmentRef"
+    },
+    "initiatorKind": {
+      "$ref": "#/$defs/InitiatorKind"
     },
     "mcpDeleteParams": {
       "$ref": "#/$defs/McpDeleteParams"
@@ -9142,6 +13118,141 @@
     "attachmentReadResult",
     "attachmentUploadParams",
     "attachmentUploadResult",
+    "botAvatarConfig",
+    "botBackupModel",
+    "botChangedParams",
+    "botChannelAuthorKind",
+    "botChannelChangedParams",
+    "botChannelCreateParams",
+    "botChannelCreateResult",
+    "botChannelDeleteParams",
+    "botChannelDeleteResult",
+    "botChannelId",
+    "botChannelListParams",
+    "botChannelListResult",
+    "botChannelMessage",
+    "botChannelMessageAppendedParams",
+    "botChannelMessageId",
+    "botChannelMessagesParams",
+    "botChannelMessagesResult",
+    "botChannelSendParams",
+    "botChannelSendResult",
+    "botChannelSummary",
+    "botChannelUpdateParams",
+    "botChannelUpdateResult",
+    "botCodeWorktreeMode",
+    "botConnectorChangedParams",
+    "botConnectorConnectionState",
+    "botConnectorDeleteParams",
+    "botConnectorDeleteResult",
+    "botConnectorDirection",
+    "botConnectorDispatchInboundParams",
+    "botConnectorDispatchInboundResult",
+    "botConnectorEventId",
+    "botConnectorEventStatus",
+    "botConnectorEventSummary",
+    "botConnectorEventsParams",
+    "botConnectorEventsResult",
+    "botConnectorId",
+    "botConnectorKind",
+    "botConnectorListParams",
+    "botConnectorListResult",
+    "botConnectorPairingChangedParams",
+    "botConnectorPairingListParams",
+    "botConnectorPairingListResult",
+    "botConnectorPairingResolveParams",
+    "botConnectorPairingResolveResult",
+    "botConnectorPairingStatus",
+    "botConnectorPairingSummary",
+    "botConnectorSummary",
+    "botConnectorTestParams",
+    "botConnectorTestResult",
+    "botConnectorTransport",
+    "botConnectorUpsertParams",
+    "botConnectorUpsertResult",
+    "botCreateParams",
+    "botCreateResult",
+    "botDeleteParams",
+    "botDeleteResult",
+    "botDetail",
+    "botDocReadParams",
+    "botDocReadResult",
+    "botDocWriteParams",
+    "botDocWriteResult",
+    "botEstopChangedParams",
+    "botEstopSetParams",
+    "botEstopStatus",
+    "botExternalActionPolicy",
+    "botGetParams",
+    "botGetResult",
+    "botId",
+    "botItemAnswerParams",
+    "botItemAnswerResult",
+    "botItemChangedParams",
+    "botItemId",
+    "botItemListParams",
+    "botItemListResult",
+    "botItemQuestion",
+    "botItemSnoozeParams",
+    "botItemSnoozeResult",
+    "botItemStatus",
+    "botItemSummary",
+    "botLearningChangedParams",
+    "botLearningClearGuardsParams",
+    "botLearningClearGuardsResult",
+    "botLearningDecideParams",
+    "botLearningDecideResult",
+    "botLearningId",
+    "botLearningKind",
+    "botLearningListParams",
+    "botLearningListResult",
+    "botLearningProposal",
+    "botLearningReviewParams",
+    "botLearningReviewResult",
+    "botLearningStatus",
+    "botListParams",
+    "botListResult",
+    "botMemoryMode",
+    "botNotifyPolicy",
+    "botPermissionLevel",
+    "botRoutineDeleteResult",
+    "botRoutineId",
+    "botRoutineIdParams",
+    "botRoutineListParams",
+    "botRoutineListResult",
+    "botRoutineMissedPolicy",
+    "botRoutineRunChangedParams",
+    "botRoutineRunId",
+    "botRoutineRunNowResult",
+    "botRoutineRunStatus",
+    "botRoutineRunSummary",
+    "botRoutineSessionMode",
+    "botRoutineSummary",
+    "botRoutineToggleParams",
+    "botRoutineToggleResult",
+    "botRoutineTriggerKind",
+    "botRoutineUpsertParams",
+    "botRoutineUpsertResult",
+    "botSkillDeleteParams",
+    "botSkillDeleteResult",
+    "botSkillListParams",
+    "botSkillListResult",
+    "botSkillSummary",
+    "botSummary",
+    "botTaskArchiveParams",
+    "botTaskArchiveResult",
+    "botTaskChangedParams",
+    "botTaskCreateParams",
+    "botTaskCreateResult",
+    "botTaskListParams",
+    "botTaskListResult",
+    "botTaskState",
+    "botTaskSummary",
+    "botThreadKind",
+    "botToolGrants",
+    "botUnattendedPolicy",
+    "botUpdateParams",
+    "botUpdateResult",
     "capabilitiesChangedParams",
     "capabilityChangeKind",
     "checkpointCreateParams",
@@ -9171,6 +13282,8 @@
     "errorCode",
     "handshakeControlFrame",
     "handshakeStage",
+    "hostDesktopActivityParams",
+    "hostDesktopActivityResult",
     "hostEvent",
     "hostId",
     "hostLockRecord",
@@ -9181,6 +13294,7 @@
     "hostStopResult",
     "hostSummary",
     "imageAttachmentRef",
+    "initiatorKind",
     "mcpDeleteParams",
     "mcpDeleteResult",
     "mcpDiscoveredFile",

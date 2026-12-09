@@ -54,6 +54,26 @@ pub mod shared {
     pub const TERMINAL_WRITE: &str = "terminal.write";
     pub const TERMINAL_RESIZE: &str = "terminal.resize";
     pub const TERMINAL_CLOSE: &str = "terminal.close";
+    pub const BOT_LIST: &str = "bot.list";
+    pub const BOT_GET: &str = "bot.get";
+    pub const BOT_TASK_LIST: &str = "bot.task.list";
+    pub const BOT_TASK_CREATE: &str = "bot.task.create";
+    pub const BOT_TASK_ARCHIVE: &str = "bot.task.archive";
+    pub const BOT_ITEM_LIST: &str = "bot.item.list";
+    pub const BOT_ITEM_ANSWER: &str = "bot.item.answer";
+    pub const BOT_ITEM_SNOOZE: &str = "bot.item.snooze";
+    pub const BOT_ROUTINE_LIST: &str = "bot.routine.list";
+    pub const BOT_ROUTINE_RUN_NOW: &str = "bot.routine.runNow";
+    pub const BOT_ROUTINE_TOGGLE: &str = "bot.routine.toggle";
+    pub const BOT_ESTOP_GET: &str = "bot.estop.get";
+    pub const BOT_ESTOP_SET: &str = "bot.estop.set";
+    pub const BOT_LEARNING_LIST: &str = "bot.learning.list";
+    pub const BOT_LEARNING_DECIDE: &str = "bot.learning.decide";
+    pub const BOT_CONNECTOR_PAIRING_LIST: &str = "bot.connector.pairingList";
+    pub const BOT_CONNECTOR_PAIRING_RESOLVE: &str = "bot.connector.pairingResolve";
+    pub const BOT_CHANNEL_LIST: &str = "bot.channel.list";
+    pub const BOT_CHANNEL_MESSAGES: &str = "bot.channel.messages";
+    pub const BOT_CHANNEL_SEND: &str = "bot.channel.send";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -69,6 +89,16 @@ pub mod notifications {
     pub const CAPABILITIES_CHANGED: &str = "capabilities.changed";
     pub const TERMINAL_OUTPUT: &str = "terminal.output";
     pub const TERMINAL_EXIT: &str = "terminal.exit";
+    pub const BOT_CHANGED: &str = "bot.changed";
+    pub const BOT_TASK_CHANGED: &str = "bot.task.changed";
+    pub const BOT_ITEM_CHANGED: &str = "bot.item.changed";
+    pub const BOT_ROUTINE_RUN_CHANGED: &str = "bot.routine.runChanged";
+    pub const BOT_ESTOP_CHANGED: &str = "bot.estop.changed";
+    pub const BOT_LEARNING_CHANGED: &str = "bot.learning.changed";
+    pub const BOT_CONNECTOR_CHANGED: &str = "bot.connector.changed";
+    pub const BOT_CONNECTOR_PAIRING_CHANGED: &str = "bot.connector.pairingChanged";
+    pub const BOT_CHANNEL_CHANGED: &str = "bot.channel.changed";
+    pub const BOT_CHANNEL_MESSAGE_APPENDED: &str = "bot.channel.messageAppended";
 }
 
 /// Desktop-only full-control method names (strictly rejected with `FORBIDDEN` for Mobile).
@@ -120,6 +150,29 @@ pub mod desktop_only {
     pub const USAGE_SUMMARY: &str = "usage.summary";
     pub const AGENT_DEFAULTS_GET: &str = "agent.defaultsGet";
     pub const AGENT_DEFAULTS_SET: &str = "agent.defaultsSet";
+    pub const BOT_CREATE: &str = "bot.create";
+    pub const BOT_UPDATE: &str = "bot.update";
+    pub const BOT_DELETE: &str = "bot.delete";
+    pub const BOT_SOUL_READ: &str = "bot.soul.read";
+    pub const BOT_SOUL_WRITE: &str = "bot.soul.write";
+    pub const BOT_MEMORY_READ: &str = "bot.memory.read";
+    pub const BOT_MEMORY_WRITE: &str = "bot.memory.write";
+    pub const BOT_ROUTINE_UPSERT: &str = "bot.routine.upsert";
+    pub const BOT_ROUTINE_DELETE: &str = "bot.routine.delete";
+    pub const HOST_DESKTOP_ACTIVITY: &str = "host.desktopActivity";
+    pub const BOT_LEARNING_REVIEW: &str = "bot.learning.review";
+    pub const BOT_LEARNING_CLEAR_GUARDS: &str = "bot.learning.clearGuards";
+    pub const BOT_SKILL_LIST: &str = "bot.skill.list";
+    pub const BOT_SKILL_DELETE: &str = "bot.skill.delete";
+    pub const BOT_CONNECTOR_LIST: &str = "bot.connector.list";
+    pub const BOT_CONNECTOR_UPSERT: &str = "bot.connector.upsert";
+    pub const BOT_CONNECTOR_DELETE: &str = "bot.connector.delete";
+    pub const BOT_CONNECTOR_TEST: &str = "bot.connector.test";
+    pub const BOT_CONNECTOR_EVENTS: &str = "bot.connector.events";
+    pub const BOT_CONNECTOR_DISPATCH_INBOUND: &str = "bot.connector.dispatchInbound";
+    pub const BOT_CHANNEL_CREATE: &str = "bot.channel.create";
+    pub const BOT_CHANNEL_UPDATE: &str = "bot.channel.update";
+    pub const BOT_CHANNEL_DELETE: &str = "bot.channel.delete";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -154,6 +207,26 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::TERMINAL_WRITE,
     shared::TERMINAL_RESIZE,
     shared::TERMINAL_CLOSE,
+    shared::BOT_LIST,
+    shared::BOT_GET,
+    shared::BOT_TASK_LIST,
+    shared::BOT_TASK_CREATE,
+    shared::BOT_TASK_ARCHIVE,
+    shared::BOT_ITEM_LIST,
+    shared::BOT_ITEM_ANSWER,
+    shared::BOT_ITEM_SNOOZE,
+    shared::BOT_ROUTINE_LIST,
+    shared::BOT_ROUTINE_RUN_NOW,
+    shared::BOT_ROUTINE_TOGGLE,
+    shared::BOT_ESTOP_GET,
+    shared::BOT_ESTOP_SET,
+    shared::BOT_LEARNING_LIST,
+    shared::BOT_LEARNING_DECIDE,
+    shared::BOT_CONNECTOR_PAIRING_LIST,
+    shared::BOT_CONNECTOR_PAIRING_RESOLVE,
+    shared::BOT_CHANNEL_LIST,
+    shared::BOT_CHANNEL_MESSAGES,
+    shared::BOT_CHANNEL_SEND,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.
@@ -205,6 +278,29 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::USAGE_SUMMARY,
     desktop_only::AGENT_DEFAULTS_GET,
     desktop_only::AGENT_DEFAULTS_SET,
+    desktop_only::BOT_CREATE,
+    desktop_only::BOT_UPDATE,
+    desktop_only::BOT_DELETE,
+    desktop_only::BOT_SOUL_READ,
+    desktop_only::BOT_SOUL_WRITE,
+    desktop_only::BOT_MEMORY_READ,
+    desktop_only::BOT_MEMORY_WRITE,
+    desktop_only::BOT_ROUTINE_UPSERT,
+    desktop_only::BOT_ROUTINE_DELETE,
+    desktop_only::HOST_DESKTOP_ACTIVITY,
+    desktop_only::BOT_LEARNING_REVIEW,
+    desktop_only::BOT_LEARNING_CLEAR_GUARDS,
+    desktop_only::BOT_SKILL_LIST,
+    desktop_only::BOT_SKILL_DELETE,
+    desktop_only::BOT_CONNECTOR_LIST,
+    desktop_only::BOT_CONNECTOR_UPSERT,
+    desktop_only::BOT_CONNECTOR_DELETE,
+    desktop_only::BOT_CONNECTOR_TEST,
+    desktop_only::BOT_CONNECTOR_EVENTS,
+    desktop_only::BOT_CONNECTOR_DISPATCH_INBOUND,
+    desktop_only::BOT_CHANNEL_CREATE,
+    desktop_only::BOT_CHANNEL_UPDATE,
+    desktop_only::BOT_CHANNEL_DELETE,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
