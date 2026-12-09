@@ -1145,9 +1145,9 @@ impl PlatformBackend for WindowsNativeBackend {
         let root = unsafe { GetAncestor(hit, GA_ROOT) };
         let mut candidate = if root.is_null() { hit } else { root };
 
-        let excluded_ids = self.excluded.snapshot();
-        let is_excluded_hwnd = |hwnd: HWND| excluded_ids.contains(&(hwnd as usize as u64));
-        if !is_excluded_hwnd(candidate) && !is_excluded_hwnd(hit) {
+        let overlay_ids = self.excluded.snapshot_overlays();
+        let is_excluded_overlay_hwnd = |hwnd: HWND| overlay_ids.contains(&(hwnd as usize as u64));
+        if !is_excluded_overlay_hwnd(candidate) && !is_excluded_overlay_hwnd(hit) {
             let mut pid: u32 = 0;
             // SAFETY: queries owning PID of top-level HWND into stack slot.
             unsafe {
@@ -1162,14 +1162,14 @@ impl PlatformBackend for WindowsNativeBackend {
             };
         }
 
-        // Point landed on one of Pigcode's own excluded windows/overlays; walk behind it in z-order.
+        // Point landed on one of Pigcode's own click-through overlays; walk behind it in z-order.
         for _ in 0..4096 {
             // SAFETY: traverses next sibling top-level HWND in z-order.
             candidate = unsafe { GetWindow(candidate, GW_HWNDNEXT) };
             if candidate.is_null() {
                 break;
             }
-            if is_excluded_hwnd(candidate) {
+            if is_excluded_overlay_hwnd(candidate) {
                 continue;
             }
             // SAFETY: read-only visibility and minimized checks on valid sibling HWND.

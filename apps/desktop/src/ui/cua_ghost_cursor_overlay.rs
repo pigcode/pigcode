@@ -171,7 +171,7 @@ pub fn register_ghost_cursor_overlays(
             })
             .on_created(move |created| {
                 if let Some(wn) = created.window_number {
-                    excluded.add(u64::from(wn));
+                    excluded.add_overlay(u64::from(wn));
                 }
             });
         handles.push(app.overlay(spec, GhostCursorOverlayState::default()));
@@ -413,8 +413,8 @@ impl GhostCursorOverlayManager {
                 && slot.registered_window_number != Some(wn)
             {
                 let id = u64::from(wn);
-                if !excluded_windows.contains(id) {
-                    excluded_windows.add(id);
+                if !excluded_windows.contains_overlay(id) {
+                    excluded_windows.add_overlay(id);
                 }
                 slot.registered_window_number = Some(wn);
             }

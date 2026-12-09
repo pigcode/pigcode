@@ -99,7 +99,7 @@ pub fn register_cua_indicator_overlay(
     })
     .on_created(move |created| {
         if let Some(wn) = created.window_number {
-            excluded_windows.add(u64::from(wn));
+            excluded_windows.add_overlay(u64::from(wn));
         }
     });
 

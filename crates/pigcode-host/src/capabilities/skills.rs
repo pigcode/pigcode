@@ -1158,9 +1158,42 @@ impl SkillsManager {
             let ref_id = sref.id.trim();
             let ref_name = sref.name.trim();
 
+            if ref_id.is_empty() && ref_name.is_empty() {
+                return Err(SkillError::InvalidParams(
+                    "skillRef must specify a non-empty `id` or `name`".to_owned(),
+                ));
+            }
+
+            let find_by_name_or_slug = |needle: &str| {
+                records
+                    .iter()
+                    .find(|r| {
+                        (r.name.eq_ignore_ascii_case(needle) || r.slug.eq_ignore_ascii_case(needle))
+                            && r.shadowed_by.is_none()
+                    })
+                    .or_else(|| {
+                        records.iter().find(|r| {
+                            r.name.eq_ignore_ascii_case(needle)
+                                || r.slug.eq_ignore_ascii_case(needle)
+                        })
+                    })
+            };
+
+            // Strictly prefer exact `id` / `name` matches first so any user-edited legacy official
+            // skill preserved by `.official-skills-v3` migration still resolves to itself.
             let matched = if !ref_id.is_empty() {
-                records.iter().find(|r| r.id == ref_id)
-            } else if !ref_name.is_empty() {
+                records.iter().find(|r| r.id == ref_id).or_else(|| {
+                    legacy_official_skill_alias(ref_id).and_then(
+                        |(legacy_id, alias_id, alias_slug)| {
+                            records
+                                .iter()
+                                .find(|r| r.id == legacy_id)
+                                .or_else(|| records.iter().find(|r| r.id == alias_id))
+                                .or_else(|| find_by_name_or_slug(alias_slug))
+                        },
+                    )
+                })
+            } else {
                 records
                     .iter()
                     .find(|r| r.name.eq_ignore_ascii_case(ref_name) && r.shadowed_by.is_none())
@@ -1169,10 +1202,17 @@ impl SkillsManager {
                             .iter()
                             .find(|r| r.name.eq_ignore_ascii_case(ref_name))
                     })
-            } else {
-                return Err(SkillError::InvalidParams(
-                    "skillRef must specify a non-empty `id` or `name`".to_owned(),
-                ));
+                    .or_else(|| {
+                        legacy_official_skill_alias(ref_name).and_then(
+                            |(legacy_id, alias_id, alias_slug)| {
+                                records
+                                    .iter()
+                                    .find(|r| r.id == legacy_id)
+                                    .or_else(|| find_by_name_or_slug(alias_slug))
+                                    .or_else(|| records.iter().find(|r| r.id == alias_id))
+                            },
+                        )
+                    })
             };
 
             let Some(rec) = matched else {
@@ -3762,6 +3802,33 @@ fn format_yaml_double_quoted(s: &str) -> String {
     out
 }
 
+/// Maps retired v1/v2 official managed skill IDs or slugs (`pigcode-computer-use`,
+/// `pigcode-browser-use`) to `(legacy_canonical_id, v3_id, v3_slug)`.
+fn legacy_official_skill_alias(
+    id_or_name: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let trimmed = id_or_name.trim();
+    if trimmed.eq_ignore_ascii_case("managed-global:pigcode-computer-use")
+        || trimmed.eq_ignore_ascii_case("pigcode-computer-use")
+    {
+        return Some((
+            "managed-global:pigcode-computer-use",
+            "managed-global:computer-use",
+            "computer-use",
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("managed-global:pigcode-browser-use")
+        || trimmed.eq_ignore_ascii_case("pigcode-browser-use")
+    {
+        return Some((
+            "managed-global:pigcode-browser-use",
+            "managed-global:browser-use",
+            "browser-use",
+        ));
+    }
+    None
+}
+
 /// Returns `true` only when `raw` (after normalizing `\r\n` to `\n`) matches the exact SHA-256
 /// digest of a historically shipped v1/v2 official built-in `SKILL.md` for `slug`.
 fn is_unmodified_legacy_official_skill(slug: &str, raw: &str) -> bool {
@@ -5973,5 +6040,118 @@ metadata:
         );
         assert!(skills_root.join(".official-skills-v3").exists());
         assert!(!skills_root.join(".official-skills-v2").exists());
+    }
+
+    #[test]
+    fn resolve_for_turn_falls_back_for_retired_legacy_official_skills_and_preserves_user_edits() {
+        // 1. After clean v3 migration removes unmodified legacy `pigcode-computer-use` and
+        //    `pigcode-browser-use`, legacy SkillRefs (by id or name, case-insensitive) resolve
+        //    cleanly to v3 `computer-use` / `browser-use`.
+        {
+            let dir = TempDir::new().expect("tempdir");
+            let profile = dir.path().join("profile-migrated");
+            let skills_root = profile.join("skills");
+            fs::create_dir_all(skills_root.join("pigcode-computer-use")).expect("mkdir legacy cu");
+            fs::create_dir_all(skills_root.join("pigcode-browser-use")).expect("mkdir legacy bu");
+            fs::write(skills_root.join(".official-skills-v2"), b"seeded-v1\n").expect("write v2");
+            fs::write(
+                skills_root
+                    .join("pigcode-computer-use")
+                    .join(SKILL_FILE_NAME),
+                SHIPPED_V2_COMPUTER_USE,
+            )
+            .expect("write legacy cu");
+            fs::write(
+                skills_root
+                    .join("pigcode-browser-use")
+                    .join(SKILL_FILE_NAME),
+                SHIPPED_V2_BROWSER_USE,
+            )
+            .expect("write legacy bu");
+
+            let mgr = test_manager(&profile, SkillScanRoots::default());
+            mgr.seed_builtin_official_skills();
+            assert!(!skills_root.join("pigcode-computer-use").exists());
+            assert!(!skills_root.join("pigcode-browser-use").exists());
+
+            let resolved_by_id = mgr
+                .resolve_for_turn(
+                    &[
+                        SkillRef {
+                            id: "managed-global:pigcode-computer-use".into(),
+                            name: "pigcode-computer-use".into(),
+                        },
+                        SkillRef {
+                            id: "managed-global:pigcode-browser-use".into(),
+                            name: "pigcode-browser-use".into(),
+                        },
+                    ],
+                    None,
+                    None,
+                )
+                .expect("legacy managed-global ids must fall back to v3 skills");
+            assert_eq!(resolved_by_id.len(), 2);
+            assert_eq!(resolved_by_id[0].id, "managed-global:computer-use");
+            assert_eq!(resolved_by_id[0].name, "computer-use");
+            assert_eq!(resolved_by_id[1].id, "managed-global:browser-use");
+            assert_eq!(resolved_by_id[1].name, "browser-use");
+
+            // Case-insensitive name-only fallback also resolves cleanly.
+            let resolved_by_name = mgr
+                .resolve_for_turn(
+                    &[
+                        SkillRef {
+                            id: String::new(),
+                            name: "PIGCODE-COMPUTER-USE".into(),
+                        },
+                        SkillRef {
+                            id: String::new(),
+                            name: "Pigcode-Browser-Use".into(),
+                        },
+                    ],
+                    None,
+                    None,
+                )
+                .expect("legacy names must fall back case-insensitively");
+            assert_eq!(resolved_by_name.len(), 2);
+            assert_eq!(resolved_by_name[0].id, "managed-global:computer-use");
+            assert_eq!(resolved_by_name[1].id, "managed-global:browser-use");
+        }
+
+        // 2. When a user-edited legacy `pigcode-computer-use` is preserved by v3 migration,
+        //    exact lookup wins so it still resolves to itself rather than being hijacked.
+        {
+            let dir = TempDir::new().expect("tempdir");
+            let profile = dir.path().join("profile-preserved");
+            let skills_root = profile.join("skills");
+            fs::create_dir_all(skills_root.join("pigcode-computer-use")).expect("mkdir custom cu");
+            fs::write(skills_root.join(".official-skills-v2"), b"seeded-v1\n").expect("write v2");
+            let edited_cu = format!("{SHIPPED_V2_COMPUTER_USE}\n## Custom user instructions\n");
+            fs::write(
+                skills_root
+                    .join("pigcode-computer-use")
+                    .join(SKILL_FILE_NAME),
+                &edited_cu,
+            )
+            .expect("write edited cu");
+
+            let mgr = test_manager(&profile, SkillScanRoots::default());
+            mgr.seed_builtin_official_skills();
+
+            let resolved = mgr
+                .resolve_for_turn(
+                    &[SkillRef {
+                        id: "managed-global:pigcode-computer-use".into(),
+                        name: "pigcode-computer-use".into(),
+                    }],
+                    None,
+                    None,
+                )
+                .expect("preserved user-edited legacy skill must resolve to itself");
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0].id, "managed-global:pigcode-computer-use");
+            assert_eq!(resolved[0].name, "pigcode-computer-use");
+            assert!(resolved[0].body.contains("## Custom user instructions"));
+        }
     }
 }

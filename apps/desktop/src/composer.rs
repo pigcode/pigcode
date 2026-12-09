@@ -1423,19 +1423,38 @@ pub fn is_toggleable_builtin_mcp(id: &str) -> bool {
     matches!(id, "builtin:computer-use" | "builtin:browser-use")
 }
 
+/// Returns the natural sort priority (`0..=2`) for Pigcode's official built-in managed skills
+/// (`computer-use` → `browser-use` → `web-gui-tester`), or `None` for all other skills.
+#[must_use]
+fn official_builtin_skill_priority(skill: &SkillSummary) -> Option<u8> {
+    if !matches!(skill.source, SkillSource::ManagedGlobal {}) {
+        return None;
+    }
+    match skill.slug.to_ascii_lowercase().as_str() {
+        "computer-use" => Some(0),
+        "browser-use" => Some(1),
+        "web-gui-tester" => Some(2),
+        _ => None,
+    }
+}
+
+/// Returns whether `skill` is one of Pigcode's official built-in managed skills
+/// (`computer-use`, `browser-use`, `web-gui-tester`).
+#[must_use]
+pub fn is_official_builtin_skill(skill: &SkillSummary) -> bool {
+    official_builtin_skill_priority(skill).is_some()
+}
+
 /// Returns a concise Chinese badge label for a Skill, displaying `"内置"` for official built-in
 /// skills materialized into `ManagedGlobal`.
 #[must_use]
 pub fn skill_display_source_badge(skill: &SkillSummary) -> String {
-    if matches!(skill.source, SkillSource::ManagedGlobal {})
-        && matches!(
-            skill.slug.to_ascii_lowercase().as_str(),
-            "computer-use"
-                | "browser-use"
-                | "web-gui-tester"
-                | "pigcode-computer-use"
-                | "pigcode-browser-use"
-        )
+    if is_official_builtin_skill(skill)
+        || (matches!(skill.source, SkillSource::ManagedGlobal {})
+            && matches!(
+                skill.slug.to_ascii_lowercase().as_str(),
+                "pigcode-computer-use" | "pigcode-browser-use"
+            ))
     {
         return "内置".into();
     }
@@ -1825,9 +1844,10 @@ pub fn skill_source_rank(source: &SkillSource) -> u8 {
     }
 }
 
-/// Sort key keeping matched series (`pack`) grouped alphabetically while still preferring exact/prefix/boundary matches.
-/// `(tier, type_order, has_no_pack, pack_lower, secondary, scope_rank, name_lower)`
-type CapabilityRankKey = (u8, u8, bool, String, usize, u8, String);
+/// Sort key keeping official built-in skills prioritized on tie scores while keeping matched series
+/// (`pack`) grouped alphabetically and still preferring exact/prefix/boundary matches.
+/// `(tier, type_order, builtin_priority, has_no_pack, pack_lower, secondary, scope_rank, name_lower)`
+type CapabilityRankKey = (u8, u8, u8, bool, String, usize, u8, String);
 
 #[allow(clippy::too_many_arguments)]
 fn score_capability_match(
@@ -1972,6 +1992,7 @@ fn score_skill_candidates(
         };
 
         let scope_rank = skill_source_rank(&skill.source);
+        let builtin_priority = official_builtin_skill_priority(skill).unwrap_or(u8::MAX);
         let has_no_pack = pack_lower.is_none();
         let pack_key = pack_lower.unwrap_or_default();
         let display_body = if slash_context {
@@ -1997,6 +2018,7 @@ fn score_skill_candidates(
             (
                 tier,
                 0u8,
+                builtin_priority,
                 has_no_pack,
                 pack_key,
                 secondary,
@@ -2093,6 +2115,7 @@ fn score_mcp_candidates(
             (
                 tier,
                 1u8,
+                u8::MAX,
                 has_no_pack,
                 pack_key,
                 secondary,
@@ -2897,5 +2920,99 @@ mod tests {
         c.edit.key(&bs, None);
         assert_eq!(c.edit.pills().count(), 0);
         assert!(c.build_submission_payload().is_none());
+    }
+
+    #[test]
+    fn empty_dollar_and_slash_skill_lists_prioritize_official_builtin_skills_first() {
+        let mut codex_aaa = sample_skill(
+            "ext:codex:aaa",
+            "aaa",
+            "External Codex skill that sorts first alphabetically",
+            SkillSource::ExternalUser {
+                cli: "codex".into(),
+                path: None,
+            },
+        );
+        codex_aaa.pack = Some("codex".into());
+
+        let mut claude_aaa = sample_skill(
+            "ext:claude:aaa-helper",
+            "aaa-helper",
+            "External Claude plugin skill",
+            SkillSource::ExternalUser {
+                cli: "claude-plugin".into(),
+                path: None,
+            },
+        );
+        claude_aaa.pack = Some("aaa-pack".into());
+
+        let local_aaa = sample_skill(
+            "managed-global:aaa-local",
+            "aaa-local",
+            "User managed global skill",
+            SkillSource::ManagedGlobal {},
+        );
+        let tester = sample_skill(
+            "managed-global:web-gui-tester",
+            "web-gui-tester",
+            "端到端 GUI 自动化测试专家",
+            SkillSource::ManagedGlobal {},
+        );
+        let browser = sample_skill(
+            "managed-global:browser-use",
+            "browser-use",
+            "控制内置浏览器与网页标签",
+            SkillSource::ManagedGlobal {},
+        );
+        let computer = sample_skill(
+            "managed-global:computer-use",
+            "computer-use",
+            "控制本机桌面应用，支持虚拟鼠标指针与实时预览",
+            SkillSource::ManagedGlobal {},
+        );
+
+        let mut c = ComposerState {
+            available_skills: vec![codex_aaa, claude_aaa, local_aaa, tester, browser, computer],
+            ..Default::default()
+        };
+
+        // Empty `$` query lists `computer-use` -> `browser-use` -> `web-gui-tester` ahead of external packs.
+        c.edit.replace_text("$");
+        let dollar_ids: Vec<String> = c
+            .filtered_candidates()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            dollar_ids,
+            vec![
+                "skill:managed-global:computer-use",
+                "skill:managed-global:browser-use",
+                "skill:managed-global:web-gui-tester",
+                "skill:ext:claude:aaa-helper",
+                "skill:ext:codex:aaa",
+                "skill:managed-global:aaa-local",
+            ]
+        );
+
+        // Empty `/` query also places official built-in skills first inside the `skills` section.
+        c.edit.replace_text("/");
+        let slash_skill_ids: Vec<String> = c
+            .filtered_candidates()
+            .into_iter()
+            .filter(|item| item.section_id == "skills")
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(
+            slash_skill_ids,
+            vec![
+                "skill:managed-global:computer-use",
+                "skill:managed-global:browser-use",
+                "skill:managed-global:web-gui-tester",
+                "skill:ext:claude:aaa-helper",
+                "skill:ext:codex:aaa",
+                "skill:managed-global:aaa-local",
+            ]
+        );
     }
 }

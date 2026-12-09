@@ -145,7 +145,7 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
     };
 
     let markdown = format!(
-        "---\nname: {yaml_name}\ndescription: {yaml_desc}\ncompatibility: pigcode-browser-use\nmetadata:\n  generated_by: pigcode-record-replay\n  created_at: \"{created}\"\n---\n\n# {heading_name}\n\n{body_desc}\n{params_section}\n## 执行步骤\n\n{steps_md}\n## 安全与异常处理\n\n- 优先使用 `builtin:browser-use` 在内置 CEF 浏览器中按 ARIA `ref` 语义执行，每步核对 Console 与 Network 失败增量。\n- 遇到登录态过期、2FA 或 CAPTCHA 时，立即调用 `browser_request_human` 交由人工接管。\n",
+        "---\nname: {yaml_name}\ndescription: {yaml_desc}\ncompatibility: pigcode >= 0.1 (builtin:browser-use)\nmetadata:\n  generated_by: pigcode-record-replay\n  created_at: \"{created}\"\n---\n\n# {heading_name}\n\n{body_desc}\n{params_section}\n## 执行步骤\n\n{steps_md}\n## 安全与异常处理\n\n- 优先使用 `builtin:browser-use` 在内置 CEF 浏览器中按 ARIA `ref` 语义执行，每步核对 Console 与 Network 失败增量。\n- 遇到登录态过期、2FA 或 CAPTCHA 时，立即调用 `browser_request_human` 交由人工接管。\n",
         yaml_name = escape_yaml_scalar(&session.display_name),
         yaml_desc = escape_yaml_scalar(&session.description),
         heading_name = sanitize_markdown_inline(&session.display_name),
@@ -335,6 +335,12 @@ mod tests {
                 .markdown
                 .contains("调用 `browser_run` 执行 `press_key` 动作")
         );
+        assert!(
+            draft
+                .markdown
+                .contains("compatibility: pigcode >= 0.1 (builtin:browser-use)")
+        );
+        assert!(!draft.markdown.contains("pigcode-browser-use"));
         assert!(!draft.markdown.contains("`browser_navigate`"));
         assert!(!draft.markdown.contains("`browser_press_key`"));
     }

@@ -7852,9 +7852,12 @@ impl DesktopState {
                 .workbench
                 .computer_use_pane
                 .excluded_windows
-                .contains(id)
+                .contains_overlay(id)
             {
-                self.workbench.computer_use_pane.excluded_windows.add(id);
+                self.workbench
+                    .computer_use_pane
+                    .excluded_windows
+                    .add_overlay(id);
             }
             self.cua_pip.indicator_excluded_window_number = Some(wn);
         }
@@ -8412,9 +8415,12 @@ impl DesktopState {
                     .workbench
                     .computer_use_pane
                     .excluded_windows
-                    .contains(id)
+                    .contains_overlay(id)
                 {
-                    self.workbench.computer_use_pane.excluded_windows.add(id);
+                    self.workbench
+                        .computer_use_pane
+                        .excluded_windows
+                        .add_overlay(id);
                 }
                 self.cua_pip.indicator_excluded_window_number = Some(wn);
             }

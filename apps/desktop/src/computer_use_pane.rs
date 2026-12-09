@@ -220,9 +220,15 @@ impl ComputerUsePaneState {
     /// before swapping the backend.
     pub fn replace_excluded_windows(&mut self, excluded_windows: ExcludedWindowRegistry) {
         self.stop_all_live_streams();
+        let overlays = self.excluded_windows.snapshot_overlays();
         for wn in self.excluded_windows.snapshot() {
             if !excluded_windows.contains(wn) {
                 excluded_windows.add(wn);
+            }
+        }
+        for wn in overlays {
+            if !excluded_windows.contains_overlay(wn) {
+                excluded_windows.add_overlay(wn);
             }
         }
         self.excluded_windows = excluded_windows.clone();
@@ -1470,5 +1476,28 @@ fn push_update(
     }
     if let Some(cb) = wake {
         cb();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_excluded_windows_preserves_main_window_vs_overlay_distinction() {
+        let mut pane = ComputerUsePaneState::default();
+        pane.excluded_windows.add(101); // opaque main window
+        pane.excluded_windows.add_overlay(202); // click-through overlay
+
+        let shared = ExcludedWindowRegistry::new();
+        shared.add_overlay(303);
+        pane.replace_excluded_windows(shared.clone());
+
+        assert!(shared.contains(101));
+        assert!(!shared.contains_overlay(101));
+        assert!(shared.contains(202));
+        assert!(shared.contains_overlay(202));
+        assert!(shared.contains(303));
+        assert!(shared.contains_overlay(303));
     }
 }

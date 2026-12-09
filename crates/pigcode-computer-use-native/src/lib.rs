@@ -100,9 +100,14 @@ fn ax_snapshot_prefix() -> String {
 
 /// Shared set of OS window IDs belonging to Pigcode itself (e.g. Rune `WindowHandle::window_number()`),
 /// excluded from screen capture & window targeting to prevent self-capture recursion.
+///
+/// Click-through Pigcode overlays (top indicator bar, Ghost Cursor overlays) are additionally
+/// recorded in `overlay_ids` so occlusion probes skip transparent overlays while still treating
+/// Pigcode's opaque main window as a real occluder over covered target applications.
 #[derive(Debug, Default, Clone)]
 pub struct ExcludedWindowRegistry {
     ids: Arc<RwLock<HashSet<u64>>>,
+    overlay_ids: Arc<RwLock<HashSet<u64>>>,
 }
 
 impl ExcludedWindowRegistry {
@@ -121,14 +126,38 @@ impl ExcludedWindowRegistry {
             .insert(window_id);
     }
 
+    /// Registers a click-through Pigcode overlay window ID so it is excluded from BOTH screen
+    /// capture (`ids`) and point-occlusion probes (`overlay_ids`).
+    pub fn add_overlay(&self, window_id: u64) {
+        if window_id == 0 {
+            return;
+        }
+        self.ids
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(window_id);
+        self.overlay_ids
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(window_id);
+    }
+
     pub fn remove(&self, window_id: u64) {
         self.ids
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&window_id);
+        self.overlay_ids
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&window_id);
     }
 
     pub fn replace_all(&self, ids: impl IntoIterator<Item = u64>) {
+        self.overlay_ids
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         let mut guard = self.ids.write().unwrap_or_else(|p| p.into_inner());
         guard.clear();
         for id in ids {
@@ -147,6 +176,14 @@ impl ExcludedWindowRegistry {
     }
 
     #[must_use]
+    pub fn contains_overlay(&self, window_id: u64) -> bool {
+        self.overlay_ids
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&window_id)
+    }
+
+    #[must_use]
     pub fn snapshot(&self) -> Vec<u64> {
         self.ids
             .read()
@@ -154,6 +191,14 @@ impl ExcludedWindowRegistry {
             .iter()
             .copied()
             .collect()
+    }
+
+    #[must_use]
+    pub fn snapshot_overlays(&self) -> HashSet<u64> {
+        self.overlay_ids
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -171,8 +216,10 @@ pub struct ZOrderWindowEntry {
 }
 
 /// Classifies whether desktop logical point `(x, y)` is visible on `target_pid` or occluded by
-/// another window, walking `entries` in front-to-back z-order while skipping `excluded` Pigcode
-/// windows, non-standard layers (`layer != 0`), transparent (`alpha <= 0.01`), or zero-sized boxes.
+/// another window, walking `entries` in front-to-back z-order while skipping click-through Pigcode
+/// overlays registered in `excluded`, non-standard layers (`layer != 0`), transparent
+/// (`alpha <= 0.01`), or zero-sized boxes. Pigcode's opaque main window (`add` only) is NOT
+/// skipped so covered target windows properly report [`OcclusionProbe::Occluded`].
 #[must_use]
 pub fn classify_occlusion_from_z_order(
     x: f32,
@@ -186,9 +233,9 @@ pub fn classify_occlusion_from_z_order(
     }
     let px = f64::from(x);
     let py = f64::from(y);
-    let excluded_ids = excluded.ids.read().unwrap_or_else(|p| p.into_inner());
+    let overlay_ids = excluded.snapshot_overlays();
     for entry in entries {
-        if entry.window_id != 0 && excluded_ids.contains(&entry.window_id) {
+        if entry.window_id != 0 && overlay_ids.contains(&entry.window_id) {
             continue;
         }
         if entry.layer != 0 {
@@ -1635,20 +1682,122 @@ mod tests {
     fn excluded_window_registry_tracks_and_replaces_ids() {
         let reg = ExcludedWindowRegistry::new();
         reg.add(42);
+        reg.add_overlay(77);
         assert!(reg.contains(42));
+        assert!(!reg.contains_overlay(42));
+        assert!(reg.contains(77));
+        assert!(reg.contains_overlay(77));
+        let snap = reg.snapshot();
+        assert!(snap.contains(&42));
+        assert!(snap.contains(&77));
+        let overlays = reg.snapshot_overlays();
+        assert!(!overlays.contains(&42));
+        assert!(overlays.contains(&77));
+
+        reg.remove(77);
+        assert!(!reg.contains(77));
+        assert!(!reg.contains_overlay(77));
+
         reg.replace_all([100, 200]);
         assert!(!reg.contains(42));
         assert!(reg.contains(100));
         assert!(reg.contains(200));
+        assert!(reg.snapshot_overlays().is_empty());
+    }
+
+    #[test]
+    fn classify_occlusion_separates_click_through_overlays_from_opaque_main_window() {
+        let excluded = ExcludedWindowRegistry::new();
+        excluded.add(50); // Pigcode opaque main window (capture-excluded only)
+        excluded.add_overlay(60); // Pigcode click-through overlay (capture + occlusion excluded)
+
+        // Both main window and overlay IDs appear in `snapshot()` for SCContentFilter anti-self-capture.
+        let capture_snapshot = excluded.snapshot();
+        assert!(capture_snapshot.contains(&50));
+        assert!(capture_snapshot.contains(&60));
+        assert!(!excluded.contains_overlay(50));
+        assert!(excluded.contains_overlay(60));
+
+        // 1. Target window covered ONLY by a click-through overlay (`add_overlay`) -> Visible.
+        let overlay_only_entries = vec![
+            ZOrderWindowEntry {
+                window_id: 60,
+                owner_pid: 9999,
+                layer: 0,
+                alpha: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            ZOrderWindowEntry {
+                window_id: 30,
+                owner_pid: 100,
+                layer: 0,
+                alpha: 1.0,
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 400.0,
+            },
+        ];
+        assert_eq!(
+            classify_occlusion_from_z_order(250.0, 250.0, 100, &excluded, &overlay_only_entries),
+            OcclusionProbe::Visible
+        );
+
+        // 2. Target window covered by Pigcode's opaque main window (`add` only) -> Occluded.
+        let main_window_entries = vec![
+            ZOrderWindowEntry {
+                window_id: 60,
+                owner_pid: 9999,
+                layer: 0,
+                alpha: 1.0,
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            ZOrderWindowEntry {
+                window_id: 50,
+                owner_pid: 9999,
+                layer: 0,
+                alpha: 1.0,
+                x: 100.0,
+                y: 100.0,
+                width: 250.0,
+                height: 250.0,
+            },
+            ZOrderWindowEntry {
+                window_id: 30,
+                owner_pid: 100,
+                layer: 0,
+                alpha: 1.0,
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 400.0,
+            },
+        ];
+        // Under Pigcode's opaque main window -> Occluded.
+        assert_eq!(
+            classify_occlusion_from_z_order(200.0, 200.0, 100, &excluded, &main_window_entries),
+            OcclusionProbe::Occluded
+        );
+        // Exposed corner of target outside Pigcode's main window (covered only by overlay 60) -> Visible.
+        assert_eq!(
+            classify_occlusion_from_z_order(400.0, 400.0, 100, &excluded, &main_window_entries),
+            OcclusionProbe::Visible
+        );
     }
 
     #[test]
     fn classify_occlusion_from_z_order_handles_excluded_layers_alpha_and_hit_order() {
         let excluded = ExcludedWindowRegistry::new();
-        excluded.add(10); // Pigcode main window / overlay
+        excluded.add_overlay(10); // Pigcode click-through overlay
 
         let entries = vec![
-            // Excluded Pigcode window sitting directly on top — must be skipped.
+            // Excluded click-through Pigcode overlay sitting directly on top — must be skipped.
             ZOrderWindowEntry {
                 window_id: 10,
                 owner_pid: 9999,
