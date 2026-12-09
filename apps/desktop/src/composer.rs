@@ -695,6 +695,8 @@ impl ComposerState {
         self.edit.clear();
         self.pending_skills.clear();
         self.inline_skill_meta.clear();
+        self.pending_mcps.clear();
+        self.inline_mcp_meta.clear();
         self.popup_active = 0;
         self.popup_dismissed_at = None;
 
@@ -761,8 +763,22 @@ impl ComposerState {
                             id: raw_id.to_owned(),
                             name: pill_label.to_owned(),
                         });
+                if serialized
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
+                {
+                    serialized.push(' ');
+                }
                 serialized.push('$');
                 serialized.push_str(&skill_ref.name);
+                if self.edit.text[range.end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                {
+                    serialized.push(' ');
+                }
                 if seen_skill_ids.insert(skill_ref.id.clone()) {
                     skill_refs.push(skill_ref);
                 }
@@ -936,9 +952,9 @@ impl ComposerState {
         let kind = match trigger_ch {
             '@' => TriggerKind::Mention,
             '/' => TriggerKind::Command,
-            // macOS Chinese Pinyin Shift+4 emits halfwidth `¥` (`\u{00A5}`) or fullwidth `￥` (`\u{FFE5}`);
-            // treat `$`, `¥`, and `￥` uniformly as capability triggers while preserving price/env guards.
-            '$' | '\u{00A5}' | '\u{FFE5}' => TriggerKind::Skill,
+            // macOS Chinese Pinyin Shift+4 emits halfwidth `¥` (`\u{00A5}`), fullwidth `￥` (`\u{FFE5}`),
+            // or fullwidth `＄` (`\u{FF04}`); treat all uniformly as capability triggers while preserving guards.
+            '$' | '\u{FF04}' | '\u{00A5}' | '\u{FFE5}' => TriggerKind::Skill,
             _ => return None,
         };
 
@@ -1347,6 +1363,7 @@ pub fn is_rejected_skill_query(query: &str) -> bool {
         first,
         '(' | '{'
             | '$'
+            | '\u{FF04}'
             | '\u{00A5}'
             | '\u{FFE5}'
             | '?'
@@ -1913,6 +1930,7 @@ fn score_skill_candidates(
     let trimmed_q = query.trim();
     let q = trimmed_q
         .strip_prefix('$')
+        .or_else(|| trimmed_q.strip_prefix('\u{FF04}'))
         .unwrap_or(trimmed_q)
         .to_ascii_lowercase();
     let pending_ids: HashSet<&str> = pending.iter().map(|p| p.id.as_str()).collect();
@@ -2783,5 +2801,101 @@ mod tests {
             v
         };
         assert_eq!(mention_sections, vec!["files", "sessions"]);
+    }
+
+    #[test]
+    fn adjacent_inline_skill_pills_duplicate_backspace_and_fullwidth_dollar() {
+        let mut c = ComposerState {
+            available_skills: vec![
+                sample_skill(
+                    "managed-global:computer-use",
+                    "computer-use",
+                    "桌面控制",
+                    SkillSource::ManagedGlobal {},
+                ),
+                sample_skill(
+                    "managed-global:browser-use",
+                    "browser-use",
+                    "浏览器控制",
+                    SkillSource::ManagedGlobal {},
+                ),
+            ],
+            ..Default::default()
+        };
+
+        // 1. Fullwidth dollar `＄` (\u{FF04}) triggers Skill and honors anti-false-trigger guards.
+        c.edit.replace_text("使用 \u{FF04}com");
+        let fw_trig = c.active_trigger().expect("fullwidth ＄ must trigger Skill");
+        assert_eq!(fw_trig.kind, TriggerKind::Skill);
+        assert_eq!(fw_trig.query, "com");
+        for bad in ["\u{FF04}100", "\u{FF04}\u{FF04}", "\u{FF04}HOME"] {
+            c.edit.replace_text(bad);
+            assert!(
+                c.active_trigger().is_none(),
+                "{bad:?} must not trigger skill popup"
+            );
+        }
+
+        // 2. Tightly adjacent inline pills (`[computer-use][browser-use]` with zero separating space)
+        //    serialize with a separating space and round-trip cleanly into two inline pills.
+        c.edit.clear();
+        c.inline_skill_meta.insert(
+            "skill:managed-global:computer-use".into(),
+            SkillRef {
+                id: "managed-global:computer-use".into(),
+                name: "computer-use".into(),
+            },
+        );
+        c.inline_skill_meta.insert(
+            "skill:managed-global:browser-use".into(),
+            SkillRef {
+                id: "managed-global:browser-use".into(),
+                name: "browser-use".into(),
+            },
+        );
+        c.edit
+            .insert_pill("skill:managed-global:computer-use", "computer-use");
+        c.edit
+            .insert_pill("skill:managed-global:browser-use", "browser-use");
+        assert_eq!(c.edit.text, "computer-usebrowser-use");
+        let payload = c
+            .build_submission_payload()
+            .expect("adjacent pills payload");
+        assert_eq!(payload.body, "$computer-use $browser-use");
+        assert_eq!(payload.skill_refs.len(), 2);
+
+        // Restoring the serialized string reconstructs both inline pills with zero pending_skills.
+        c.restore_message_with_inline_skills(&payload.body, &payload.skill_refs);
+        assert!(c.pending_skills.is_empty());
+        assert_eq!(c.edit.pills().count(), 2);
+
+        // 3. Duplicate inline skill pill: deleting 1 keeps 1 SkillRef; deleting both leaves 0.
+        let bs = KeyEvent {
+            key: Key::Backspace,
+            mods: rune::Mods::default(),
+        };
+        c.clear_draft();
+        c.edit.replace_text("$com");
+        assert!(c.apply_candidate("skill:managed-global:computer-use"));
+        c.edit.insert("$com");
+        assert!(c.apply_candidate("skill:managed-global:computer-use"));
+        assert_eq!(c.edit.pills().count(), 2);
+        let dup_payload = c.build_submission_payload().unwrap();
+        assert_eq!(dup_payload.skill_refs.len(), 1);
+        assert_eq!(dup_payload.body, "$computer-use $computer-use");
+
+        // Remove trailing space + second pill -> 1 pill and 1 SkillRef remain.
+        c.edit.key(&bs, None);
+        c.edit.key(&bs, None);
+        assert_eq!(c.edit.pills().count(), 1);
+        let one_left = c.build_submission_payload().unwrap();
+        assert_eq!(one_left.skill_refs.len(), 1);
+        assert_eq!(one_left.body, "$computer-use");
+
+        // Remove space + first pill -> 0 pills and empty submission rejected.
+        c.edit.key(&bs, None);
+        c.edit.key(&bs, None);
+        assert_eq!(c.edit.pills().count(), 0);
+        assert!(c.build_submission_payload().is_none());
     }
 }

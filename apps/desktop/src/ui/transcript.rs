@@ -6645,4 +6645,50 @@ mod tests {
         assert_eq!(&display[pills[0].0.clone()], "Computer-Use");
         assert!(remaining.is_empty());
     }
+
+    #[test]
+    fn inline_user_message_pills_prefers_longest_overlapping_skill_name_and_adjacent_pair() {
+        let refs = vec![
+            SkillRef {
+                id: "managed-global:web".into(),
+                name: "web".into(),
+            },
+            SkillRef {
+                id: "managed-global:web-gui-tester".into(),
+                name: "web-gui-tester".into(),
+            },
+        ];
+        let (display, pills, remaining) = build_inline_user_message_pills(
+            "先用 $web-gui-tester 再用 $web 检查页面",
+            &refs,
+            test_skill_style(),
+        );
+        assert_eq!(display, "先用 web-gui-tester 再用 web 检查页面");
+        assert_eq!(pills.len(), 2);
+        assert_eq!(&display[pills[0].0.clone()], "web-gui-tester");
+        assert_eq!(&display[pills[1].0.clone()], "web");
+        assert!(remaining.is_empty());
+
+        // Adjacent serialized pair `$computer-use $browser-use` renders two clean inline pills.
+        let pair_refs = vec![
+            SkillRef {
+                id: "managed-global:computer-use".into(),
+                name: "computer-use".into(),
+            },
+            SkillRef {
+                id: "managed-global:browser-use".into(),
+                name: "browser-use".into(),
+            },
+        ];
+        let (pair_display, pair_pills, pair_rem) = build_inline_user_message_pills(
+            "$computer-use $browser-use",
+            &pair_refs,
+            test_skill_style(),
+        );
+        assert_eq!(pair_display, "computer-use browser-use");
+        assert_eq!(pair_pills.len(), 2);
+        assert_eq!(&pair_display[pair_pills[0].0.clone()], "computer-use");
+        assert_eq!(&pair_display[pair_pills[1].0.clone()], "browser-use");
+        assert!(pair_rem.is_empty());
+    }
 }

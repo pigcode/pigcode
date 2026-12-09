@@ -19862,9 +19862,11 @@ new file mode 100644
             "[仅发送文本] must NOT enable builtin:computer-use"
         );
         assert_eq!(rt.state.composer.submit_count, before_submits + 1);
-        assert_eq!(
-            rt.state.composer.messages.last().unwrap().text,
-            "使用 $computer-use 给我测试一下"
+        let text_only_msg = rt.state.composer.messages.last().unwrap();
+        assert_eq!(text_only_msg.text, "使用 $computer-use 给我测试一下");
+        assert!(
+            text_only_msg.skill_refs.is_empty(),
+            "[仅发送文本] must strip disabled capability skill_refs"
         );
 
         // 6. Submitting `/computer 帮我打开计算器` while `builtin:computer-use` is disabled also
@@ -19901,6 +19903,262 @@ new file mode 100644
                 .unwrap()
                 .text
                 .contains("`computer-use`")
+        );
+    }
+
+    #[test]
+    fn zcode_review_regressions_multi_capability_text_only_stale_clear_send_failed_and_host_isolation()
+     {
+        use pigcode_protocol::{
+            HostId, McpServerEntry, McpServerScope, McpServerSource, McpTransport, SkillRef,
+            SkillScope, SkillSource, SkillSummary,
+        };
+        use std::collections::BTreeMap;
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+
+        let mk_skill = |id: &str, name: &str| SkillSummary {
+            id: id.into(),
+            name: name.into(),
+            slug: name.into(),
+            description: format!("{name} skill"),
+            scope: SkillScope::Global {},
+            source: SkillSource::ManagedGlobal {},
+            pack: None,
+            enabled: true,
+            shadowed_by: None,
+            diagnostic: None,
+            file_count: 1,
+            editable: true,
+        };
+
+        rt.update(|s, _| {
+            s.composer
+                .available_skills
+                .push(mk_skill("managed-global:computer-use", "computer-use"));
+            s.composer
+                .available_skills
+                .push(mk_skill("managed-global:browser-use", "browser-use"));
+            s.composer
+                .available_skills
+                .push(mk_skill("managed-global:tdd-helper", "tdd-helper"));
+            s.composer.available_mcps.push(McpServerEntry {
+                id: "ext:claude:pencil".into(),
+                name: "pencil".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::ExternalCli {
+                    cli: "claude".into(),
+                    path: None,
+                },
+                pack: Some("claude".into()),
+                transport: McpTransport::Stdio {
+                    command: "pencil-mcp".into(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: None,
+            });
+            s.settings.mcp_servers = s.composer.available_mcps.clone();
+            s.toggle_mcp_server("builtin:computer-use", false);
+            s.toggle_mcp_server("builtin:browser-use", false);
+        });
+
+        // 1. Both `computer-use` and `browser-use` disabled simultaneously in one prompt:
+        //    both appear in `missing_mcps` and BOTH are enabled on `[启用并发送]`.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("先用 $com");
+            assert!(s.choose_composer_candidate_tx("skill:managed-global:computer-use", tx));
+            assert!(
+                s.composer.edit.focused,
+                "choosing a MentionPanel candidate must keep composer_input focused"
+            );
+            s.composer.edit.insert("再用 $bro");
+            assert!(s.choose_composer_candidate_tx("skill:managed-global:browser-use", tx));
+            s.submit_composer_tx(tx);
+        });
+        let pending = rt
+            .state
+            .pending_capability_enable
+            .as_ref()
+            .expect("both disabled built-in capabilities must be stashed");
+        assert_eq!(pending.missing_mcps.len(), 2);
+        assert_eq!(pending.missing_mcps[0].0, "builtin:computer-use");
+        assert_eq!(pending.missing_mcps[1].0, "builtin:browser-use");
+        rt.update(|s, tx| s.confirm_pending_capability_enable(true, tx));
+        assert!(rt.state.is_builtin_mcp_enabled("builtin:computer-use"));
+        assert!(rt.state.is_builtin_mcp_enabled("builtin:browser-use"));
+        assert_eq!(
+            rt.state.composer.messages.last().unwrap().skill_refs.len(),
+            2
+        );
+
+        // 2. `[仅发送文本]` strips disabled capability `skill_refs` & disabled `[MCP: ...]` prefix
+        //    while preserving other enabled skills & enabled MCPs; for `/computer <args>`, sends `<args>` raw.
+        rt.update(|s, _| s.toggle_mcp_server("builtin:computer-use", false));
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("用 $com");
+            assert!(s.choose_composer_candidate_tx("skill:managed-global:computer-use", tx));
+            s.composer.edit.insert("和 $tdd-h");
+            assert!(s.choose_composer_candidate_tx("skill:managed-global:tdd-helper", tx));
+            s.composer.edit.insert("配合 $pencil");
+            assert!(s.choose_composer_candidate_tx("mcp:ext:claude:pencil", tx));
+            s.composer.edit.insert("以及 $computer");
+            assert!(s.choose_composer_candidate_tx("mcp:builtin:computer-use", tx));
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.pending_capability_enable.is_some());
+        rt.update(|s, tx| s.confirm_pending_capability_enable(false, tx));
+        assert!(!rt.state.is_builtin_mcp_enabled("builtin:computer-use"));
+        let sent_text_only = rt.state.composer.messages.last().unwrap().clone();
+        assert_eq!(
+            sent_text_only.skill_refs,
+            vec![SkillRef {
+                id: "managed-global:tdd-helper".into(),
+                name: "tdd-helper".into(),
+            }],
+            "[仅发送文本] must strip disabled computer-use skill_ref while preserving enabled tdd-helper"
+        );
+        assert!(
+            sent_text_only
+                .text
+                .starts_with("[MCP: claude:pencil] 请优先使用上述 MCP 服务器提供的工具。\n"),
+            "enabled MCP instruction must remain while disabled computer-use MCP instruction is stripped, got: {:?}",
+            sent_text_only.text
+        );
+        assert!(
+            !sent_text_only
+                .text
+                .starts_with("[MCP: claude:pencil, computer-use]")
+        );
+
+        // `/computer <args>` with `[仅发送文本]` sends raw `<args>` without the MCP rewrite prompt.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/computer 打开计算器算 1+1");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.pending_capability_enable.is_some());
+        rt.update(|s, tx| s.confirm_pending_capability_enable(false, tx));
+        let slash_text_only = rt.state.composer.messages.last().unwrap().clone();
+        assert_eq!(slash_text_only.text, "打开计算器算 1+1");
+        assert!(slash_text_only.skill_refs.is_empty());
+        assert!(!rt.state.is_builtin_mcp_enabled("builtin:computer-use"));
+
+        // 3. Stale bar hygiene: typing new text clears bar; switching project clears bar;
+        //    `[取消]` NEVER overwrites newly typed content; Esc cancels when composer is empty.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/computer 旧草稿任务");
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.pending_capability_enable.is_some());
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("全新的输入");
+            s.sync_composer_after_change();
+        });
+        assert!(
+            rt.state.pending_capability_enable.is_none(),
+            "typing new content must clear stale capability enablement bar"
+        );
+
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/computer 项目切换测试");
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.pending_capability_enable.is_some());
+        let proj_id = rt.state.projects[0].id.clone();
+        rt.update(|s, _| s.select_project(&proj_id));
+        assert!(
+            rt.state.pending_capability_enable.is_none(),
+            "switching project must clear stale capability enablement bar"
+        );
+
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/computer 不可覆盖测试");
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.pending_capability_enable.is_some());
+        rt.update(|s, tx| {
+            // Simulate new content written directly before cancel triggers.
+            s.composer.edit.replace_text("保留这段新编辑");
+            s.cancel_pending_capability_enable(tx);
+        });
+        assert!(rt.state.pending_capability_enable.is_none());
+        assert_eq!(rt.state.composer.edit.text, "保留这段新编辑");
+
+        // Esc when composer is empty cancels bar and restores stashed draft cleanly.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/computer Esc恢复草稿");
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.pending_capability_enable.is_some());
+        rt.update(|s, tx| {
+            assert!(s.handle_composer_key_tx(&key(Key::Escape), tx));
+        });
+        assert!(rt.state.pending_capability_enable.is_none());
+        assert_eq!(rt.state.composer.edit.text, "/computer Esc恢复草稿");
+
+        // 4. `BridgeEvent::SendFailed` restores inline skill pills + `skill_refs`,
+        //    `undo_user_message` clears stale `pending_mcps`, and cross-host check returns `false`.
+        rt.update(|s, _| {
+            s.composer.clear_draft();
+            s.pending_live_sends
+                .push(crate::state::OptimisticUserMessage {
+                    id: 99,
+                    thread_id: None,
+                    text: "使用 $computer-use 失败重试".into(),
+                    attachments: Vec::new(),
+                    skill_refs: vec![SkillRef {
+                        id: "managed-global:computer-use".into(),
+                        name: "computer-use".into(),
+                    }],
+                    baseline_seq: 0,
+                    matched_seq: None,
+                    created_at_ms: 0,
+                });
+            s.apply_bridge_event(crate::host_bridge::BridgeEvent::SendFailed {
+                local_id: 99,
+                error: "network error".into(),
+            });
+        });
+        assert_eq!(rt.state.composer.edit.text, "使用 computer-use 失败重试");
+        assert_eq!(rt.state.composer.edit.pills().count(), 1);
+        assert!(rt.state.composer.pending_skills.is_empty());
+        let restored = rt.state.composer.build_submission_payload().unwrap();
+        assert_eq!(restored.body, "使用 $computer-use 失败重试");
+        assert_eq!(restored.skill_refs.len(), 1);
+
+        // `undo_user_message` clears stale `pending_mcps` and `inline_mcp_meta`.
+        rt.update(|s, tx| {
+            s.composer.push_pending_mcp(crate::composer::McpChipRef {
+                id: "ext:claude:pencil".into(),
+                name: "pencil".into(),
+                display_label: "claude:pencil".into(),
+            });
+            s.undo_user_message("回退正文", None, None, &[], false, tx);
+        });
+        assert!(rt.state.composer.pending_mcps.is_empty());
+        assert!(rt.state.composer.inline_mcp_meta.is_empty());
+
+        // Cross-host check: remote host that matches neither composer nor settings returns `false`
+        // even when local host has `builtin:computer-use` enabled.
+        rt.update(|s, _| s.toggle_mcp_server("builtin:computer-use", true));
+        assert!(rt.state.is_builtin_mcp_enabled("builtin:computer-use"));
+        assert!(
+            !rt.state.is_builtin_mcp_enabled_on_host(
+                &HostId("host_unrelated_remote".into()),
+                "builtin:computer-use"
+            ),
+            "is_builtin_mcp_enabled_on_host must NOT leak another host's composer.available_mcps"
         );
     }
 }

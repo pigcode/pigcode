@@ -4302,6 +4302,13 @@ fn composer_pill_style(t: &PigcodeTheme) -> impl Fn(&str) -> rune::PillStyle + '
                 .icon(&icons::TERMINAL)
                 .pad_x(2.0)
                 .margin_x(2.0)
+        } else if id.starts_with("thread:") {
+            rune::PillStyle::new()
+                .bg(Color::TRANSPARENT)
+                .fg(file_fg)
+                .icon(&icons::MESSAGE_SQUARE)
+                .pad_x(2.0)
+                .margin_x(2.0)
         } else {
             rune::PillStyle::new()
                 .bg(Color::TRANSPARENT)
@@ -4317,8 +4324,17 @@ fn composer_pill_style(t: &PigcodeTheme) -> impl Fn(&str) -> rune::PillStyle + '
 /// references a currently disabled built-in capability MCP (`computer-use` or `browser-use`).
 fn build_capability_enable_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
     let pending = state.pending_capability_enable.as_ref()?;
+    if pending.missing_mcps.is_empty() {
+        return None;
+    }
     let cursor = t.interactive_cursor();
-    let message = format!("{}当前已关闭，是否启用后继续？", pending.display_name);
+    let joined_names = pending
+        .missing_mcps
+        .iter()
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join("与");
+    let message = format!("{joined_names}当前已关闭，是否启用后继续？");
 
     let enable_btn = el()
         .key("capability-enable-and-send-btn")
@@ -4329,6 +4345,8 @@ fn build_capability_enable_bar(state: &DesktopState, t: &PigcodeTheme) -> Option
         .radius(13.0)
         .center()
         .fill(t.primary_bg)
+        .hover(t.primary_bg.alpha(0.88))
+        .press(t.primary_bg.alpha(0.76))
         .cursor(cursor)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .press_motion(Anim::INSTANT, Anim::INSTANT)
@@ -5946,7 +5964,11 @@ fn mount_composer_popup(
                 .child(
                     text(item.display_body.clone())
                         .font(t.ty_ui_medium)
-                        .color(t.text_primary),
+                        .color(t.text_primary)
+                        .max_w((popup_w * 0.52).max(112.0))
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
                 )
                 .child(
                     text(item.description.clone())

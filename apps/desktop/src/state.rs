@@ -5261,20 +5261,24 @@ impl CuaPipSessionState {
     }
 }
 
-/// Non-modal confirmation state shown above the composer when a submission references a
-/// currently disabled built-in capability MCP (`builtin:computer-use` or `builtin:browser-use`).
+/// Non-modal confirmation state shown above the composer when a submission references one or
+/// more currently disabled built-in capability MCPs (`builtin:computer-use` / `builtin:browser-use`).
 #[derive(Debug, Clone)]
 pub struct PendingCapabilityEnablePrompt {
-    pub mcp_id: &'static str,
-    pub display_name: &'static str,
+    /// Deduplicated `(mcp_id, display_name)` pairs in first-seen order for all disabled built-in
+    /// capabilities required by this submission.
+    pub missing_mcps: Vec<(&'static str, &'static str)>,
     pub host_id: HostId,
-    /// Stashed final outgoing text to dispatch when confirmed.
+    /// Stashed final outgoing text to dispatch when user chooses `[启用并发送]`.
     pub text: String,
+    /// Stashed text-only outgoing text when user chooses `[仅发送文本]` (omitting disabled
+    /// `[MCP: ...]` instructions or `/computer` / `/browser` / `/chrome` rewrites).
+    pub text_only_text: String,
     /// Stashed `@file` / `@thread` mention pills for local showcase rendering.
     pub mention_pills: Vec<String>,
     /// Stashed pending image attachments.
     pub attachments: Vec<ComposerImageDraft>,
-    /// Stashed skill references to pass alongside the message.
+    /// Stashed skill references to pass alongside the message on `[启用并发送]`.
     pub skill_refs: Vec<SkillRef>,
     /// Optional running send mode override captured when the user pressed Enter / ⌘↵.
     pub override_running_mode: Option<RunningSendMode>,
@@ -6512,6 +6516,7 @@ impl DesktopState {
         tx: &mut Tx,
     ) {
         self.user_message_menu = None;
+        self.pending_capability_enable = None;
         self.workbench.browser_pane.handle_focus_change(false);
         if self.live_mode {
             if self.is_active_thread_running() {
@@ -6603,6 +6608,7 @@ impl DesktopState {
         self.thread_details_popover_open = false;
         self.composer_context_popover_open = false;
         self.user_message_menu = None;
+        self.pending_capability_enable = None;
         self.workbench.browser_pane.handle_focus_change(false);
         self.sync_cua_live_streams_for_active_view();
         self.workbench.full_view_chat.answer_bubble = None;
@@ -7335,6 +7341,7 @@ impl DesktopState {
         if self.intercept_disabled_capability_for_composer_submit(None) {
             return;
         }
+        self.pending_capability_enable = None;
         let had_content = self.composer.has_content();
         let was_new_thread = matches!(self.home_view, HomeView::NewThread);
         if self.composer.submit() && had_content {
