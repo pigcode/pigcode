@@ -7292,6 +7292,22 @@ impl DesktopState {
     pub fn observe_automation_thread_event(&mut self, ev: &pigcode_protocol::ThreadEvent) {
         use crate::state::AutomationPreviewKind;
 
+        // ZCode `pipBeginTurn` barrier: starting a new turn clears stale completed green badges
+        // and prior-turn dismissals on that session's CUA previews before any new capture arrives.
+        if matches!(ev.payload, ThreadEventPayload::RunStarted { .. }) {
+            let run_id = ev.run_id.as_ref().map(|r| r.0.as_str());
+            self.workbench
+                .computer_use_pane
+                .stop_live_streams_for_thread(&ev.thread_id.0);
+            if self
+                .cua_pip
+                .begin_cua_turn_for_thread(&ev.thread_id.0, run_id)
+            {
+                self.sync_cua_pip_overlays();
+            }
+            return;
+        }
+
         // Always process run termination for the tracked preview thread even if the user switched
         // to another thread mid-run, so `preview.active` never gets stuck in active state.
         if matches!(
@@ -7894,6 +7910,71 @@ impl DesktopState {
         self.sync_cua_pip_overlays();
     }
 
+    /// Attaches the pre-registered standalone OS Computer Use preview overlay handles.
+    pub fn set_cua_pip_window_overlays(
+        &mut self,
+        overlays: Vec<
+            rune::OverlayHandle<crate::ui::cua_pip_window_overlay::CuaPipWindowOverlayState>,
+        >,
+    ) {
+        self.cua_pip_overlays.set_overlays(overlays);
+        self.cua_pip_overlays
+            .register_created_window_numbers(&self.workbench.computer_use_pane.excluded_windows);
+        self.sync_cua_pip_overlays();
+    }
+
+    /// Handles an interactive command forwarded from a standalone OS Computer Use preview overlay.
+    pub fn handle_cua_pip_overlay_command(
+        &mut self,
+        cmd: crate::ui::cua_pip_window_overlay::CuaPipOverlayCommand,
+    ) {
+        use crate::ui::cua_pip_window_overlay::CuaPipOverlayCommand;
+        match cmd {
+            CuaPipOverlayCommand::Action {
+                thread_id,
+                window_id,
+                action,
+            } => {
+                self.handle_cua_pip_action(&thread_id, &window_id, action);
+            }
+            CuaPipOverlayCommand::ResetPosition {
+                thread_id,
+                window_id,
+            } => {
+                self.cua_pip.reset_position(&thread_id, &window_id);
+                self.sync_cua_pip_overlays();
+            }
+            CuaPipOverlayCommand::PresentedOrigin {
+                thread_id,
+                window_id,
+                placement_epoch,
+                origin,
+            } => {
+                self.cua_pip_overlays.record_presented_origin(
+                    &thread_id,
+                    &window_id,
+                    placement_epoch,
+                    origin,
+                );
+            }
+        }
+    }
+
+    /// Returns the currently focused active thread ID eligible to display standalone OS Computer
+    /// Use preview overlays (100% ZCode `cuaPipFocusRouter` semantics: returns `None` whenever
+    /// Pigcode's main window is blurred, on Settings/Usage/NewThread/Schedules, or no thread is
+    /// selected).
+    #[must_use]
+    pub fn effective_cua_pip_focus_thread(&self) -> Option<&str> {
+        if !self.window_focused || self.nav != PrimaryNav::Home {
+            return None;
+        }
+        match &self.home_view {
+            HomeView::Thread(tid) => Some(tid.as_str()),
+            _ => None,
+        }
+    }
+
     /// Attaches the pre-registered compact click-through Ghost Cursor overlay handles.
     pub fn set_ghost_cursor_overlays(
         &mut self,
@@ -7920,13 +8001,10 @@ impl DesktopState {
     }
 
     fn active_cua_stream_thread_id(&self) -> Option<&str> {
-        if self.nav != PrimaryNav::Home || self.workbench.computer_use_pane.kill_switch_tripped() {
+        if self.workbench.computer_use_pane.kill_switch_tripped() {
             return None;
         }
-        match &self.home_view {
-            HomeView::Thread(tid) => Some(tid.as_str()),
-            _ => None,
-        }
+        self.effective_cua_pip_focus_thread()
     }
 
     fn ensure_active_cua_live_stream_for_window(
@@ -8158,8 +8236,7 @@ impl DesktopState {
                         }
                     }
                 }
-                CuaVisualEvent::TurnEnded { thread_id }
-                | CuaVisualEvent::SessionClosed { thread_id } => {
+                CuaVisualEvent::TurnEnded { thread_id } => {
                     let tid = normalize_visual_thread_id(thread_id);
                     self.workbench
                         .computer_use_pane
@@ -8177,6 +8254,27 @@ impl DesktopState {
                         && self.cua_pip.deactivate_cua_windows_for_thread(thread_id)
                     {
                         ui_changed = true;
+                    }
+                }
+                CuaVisualEvent::SessionClosed { thread_id } => {
+                    let tid = normalize_visual_thread_id(thread_id);
+                    self.workbench
+                        .computer_use_pane
+                        .stop_live_streams_for_thread(&tid);
+                    if !thread_id.is_empty() && tid != *thread_id {
+                        self.workbench
+                            .computer_use_pane
+                            .stop_live_streams_for_thread(thread_id);
+                    }
+                    for key in self.cua_pip.remove_cua_windows_for_thread(&tid) {
+                        self.workbench.computer_use_pane.remove_window_preview(&key);
+                        ui_changed = true;
+                    }
+                    if !thread_id.is_empty() && tid != *thread_id {
+                        for key in self.cua_pip.remove_cua_windows_for_thread(thread_id) {
+                            self.workbench.computer_use_pane.remove_window_preview(&key);
+                            ui_changed = true;
+                        }
                     }
                 }
                 _ => {}
@@ -8222,12 +8320,17 @@ impl DesktopState {
                 // which would mutate Workbench state and send `SetVisibility(false)` to the
                 // Agent's currently active CEF tab.
                 self.cua_pip.bring_to_front(thread_id, window_id);
+                if win_snapshot.kind == AutomationPreviewKind::ComputerUse {
+                    self.cua_pip_overlays.request_promote(thread_id, window_id);
+                    self.sync_cua_pip_overlays();
+                }
             }
             CuaPipAction::FocusTargetApp => {
                 self.cua_pip.bring_to_front(thread_id, window_id);
                 if win_snapshot.kind == AutomationPreviewKind::Browser {
                     self.open_browser_from_in_app_pip(&win_snapshot);
                 } else {
+                    self.cua_pip_overlays.request_promote(thread_id, window_id);
                     let is_placeholder = |s: &str| {
                         s.is_empty() || s == "桌面控制" || s == "桌面画面" || s == "Agent 桌面画面"
                     };
@@ -8249,6 +8352,7 @@ impl DesktopState {
                     } else if let Some(cb) = &self.focus_window_cb {
                         cb();
                     }
+                    self.sync_cua_pip_overlays();
                 }
             }
             CuaPipAction::OpenInWorkbench => {
@@ -8409,14 +8513,27 @@ impl DesktopState {
                 );
         }
 
-        // 3. Synchronize the lightweight OS-level click-through top-center CUA safety indicator.
+        // 3. Synchronize standalone OS Computer Use preview overlay windows strictly bound to the
+        //    currently focused active session (hidden on thread switch, non-thread pages, or blur).
+        let tripped = self.workbench.computer_use_pane.kill_switch.is_tripped();
+        let dark = self.theme_mode == ThemeMode::Dark;
+        let focused_thread_id = self.effective_cua_pip_focus_thread().map(ToOwned::to_owned);
+        let sync_ctx = crate::ui::cua_pip_window_overlay::CuaPipSyncContext {
+            focused_thread_id: focused_thread_id.as_deref(),
+            dark,
+            accent: self.accent,
+            tripped,
+            cu_pane: &self.workbench.computer_use_pane,
+        };
+        self.cua_pip_overlays
+            .sync(&sync_ctx, &mut self.cua_pip.windows);
+
+        // 4. Synchronize the lightweight OS-level click-through top-center CUA safety indicator.
         let active_cua = self
             .cua_pip
             .active_cua_indicator_window()
             .map(|w| (w.target_app.clone(), w.action_label.clone()));
-        let tripped = self.workbench.computer_use_pane.kill_switch.is_tripped();
         let show_ind = self.cua_pip.should_show_indicator(tripped);
-        let dark = self.theme_mode == ThemeMode::Dark;
         let (target_app, action_label) = match active_cua {
             Some((app, act)) => (
                 if app.trim().is_empty() {
@@ -10265,7 +10382,7 @@ impl DesktopState {
     pub fn open_usage_page(&mut self) {
         self.nav = PrimaryNav::Usage;
         self.workbench.browser_pane.handle_focus_change(false);
-        self.sync_cua_live_streams_for_active_view();
+        self.sync_cua_pip_overlays();
         self.rail_hovered = None;
         self.usage.ring_menu_open = false;
         self.usage.open_dropdown = None;

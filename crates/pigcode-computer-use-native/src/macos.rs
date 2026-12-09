@@ -480,6 +480,39 @@ fn cf_dict_rect(dict: CFDictionaryRef, key: &str) -> Option<RectI32> {
     ))
 }
 
+/// Queries macOS WindowServer for the live top-left origin `[x, y]` (in global top-down display
+/// points) of a single `CGWindowID`. Reflects real-time window coordinates even right after
+/// AppKit's asynchronous `performWindowDragWithEvent:` finishes moving an `NSPanel`.
+#[must_use]
+pub fn window_origin_by_number(window_number: u32) -> Option<[f32; 2]> {
+    if window_number == 0 {
+        return None;
+    }
+    // SAFETY: CoreGraphics returns a retained `CFArrayRef` containing at most one window dict for
+    // `window_number` (or null on failure).
+    let arr = CfOwned::new(unsafe {
+        CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, window_number)
+    })?;
+    // SAFETY: verify runtime type ID before invoking `CFArray` APIs.
+    if unsafe { CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() } {
+        return None;
+    }
+    // SAFETY: `arr` is a verified `CFArrayRef`.
+    if unsafe { CFArrayGetCount(arr.as_ptr()) } <= 0 {
+        return None;
+    }
+    let key_bounds = cf_str("kCGWindowBounds")?;
+    // SAFETY: index 0 is in bounds of the verified non-empty `CFArrayRef`.
+    let dict = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
+    if dict.is_null() || unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
+        return None;
+    }
+    let rect = cf_dict_cg_rect_key(dict, key_bounds.as_ptr())?;
+    let x = rect.origin.x as f32;
+    let y = rect.origin.y as f32;
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+}
+
 fn ax_copy_attr(elem: AXUIElementRef, attr: &str) -> Option<CfOwned> {
     let k = cf_str(attr)?;
     let mut out: CFTypeRef = ptr::null();

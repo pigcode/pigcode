@@ -401,7 +401,7 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         expanded,
         |s: &mut DesktopState| {
             s.nav = PrimaryNav::Home;
-            s.sync_cua_live_streams_for_active_view();
+            s.sync_cua_pip_overlays();
             s.rail_hovered = None;
             s.usage.ring_menu_open = false;
         },

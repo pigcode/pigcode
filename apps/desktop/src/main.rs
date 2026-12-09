@@ -3626,6 +3626,7 @@ fn main() {
             if !focused {
                 s.workbench.browser_pane.handle_focus_change(false);
             }
+            s.sync_cua_pip_overlays();
             if became_focused
                 && ((s.nav == state::PrimaryNav::Settings
                     && s.settings.section == SettingsSection::ComputerUse)
@@ -3653,6 +3654,14 @@ fn main() {
     let wake_handle = handle.clone();
     let focus_handle = handle.clone();
     let shared_excluded_windows = pigcode_computer_use_native::ExcludedWindowRegistry::new();
+    let cua_pip_window_overlays = if !is_snap_mode {
+        ui::cua_pip_window_overlay::register_cua_pip_window_overlays(
+            &mut app,
+            shared_excluded_windows.clone(),
+        )
+    } else {
+        Vec::new()
+    };
     let cua_indicator_overlay = if !is_snap_mode {
         Some(ui::cua_pip_overlay::register_cua_indicator_overlay(
             &mut app,
@@ -3675,6 +3684,7 @@ fn main() {
         let fh = focus_handle.clone();
         let eh = win.clone();
         let own_win_num = win.window_number();
+        let cua_pip_windows_ready = cua_pip_window_overlays.clone();
         let cua_indicator_ready = cua_indicator_overlay.clone();
         let ghost_overlays_ready = ghost_cursor_overlays.clone();
         let shared_excluded_ready = shared_excluded_windows.clone();
@@ -3699,6 +3709,7 @@ fn main() {
                 set_exclude_cb,
                 own_win_num,
             );
+            s.set_cua_pip_window_overlays(cua_pip_windows_ready);
             if let Some(ind_ov) = cua_indicator_ready {
                 s.attach_cua_indicator_overlay(ind_ov);
             }
@@ -17050,7 +17061,8 @@ new file mode 100644
                 .window(&active_tid, calc_win_id)
                 .is_some_and(|w| w.completed)
         );
-        // Both the session's Browser window and the new Calculator window are stacked together!
+        // Both the session's Browser window (in-app) and Calculator window (standalone OS overlay)
+        // are tracked together, while Computer Use NEVER renders an in-app card inside main window!
         assert_eq!(
             rt.state
                 .cua_pip
@@ -17063,91 +17075,61 @@ new file mode 100644
                 &browser_win_id,
                 "card"
             ))
-            .is_some()
+            .is_some(),
+            "Browser preview must remain in-app"
         );
         assert!(
             rt.find(&ui::cua_pip_overlay::floating_preview_key(
                 calc_win_id,
                 "card"
             ))
-            .is_some()
-        );
-        assert!(
-            rt.find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "stage"
-            ))
-            .is_some()
-        );
-
-        // In-app drag moves the Calculator preview window smoothly inside unified-content-container.
-        let (hx, hy) = rt
-            .find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "header",
-            ))
-            .expect("in-app pip header");
-        rt.pointer_move(hx, hy);
-        rt.pointer_down(hx, hy);
-        rt.pointer_move(hx - 180.0, hy - 140.0);
-        rt.pointer_up(hx - 180.0, hy - 140.0);
-        rt.frame(0.0);
-        assert!(
-            rt.state
-                .cua_pip
-                .window(&active_tid, calc_win_id)
-                .and_then(|w| w.pos)
-                .is_some()
-        );
-
-        // Minimize collapses stage, clicking again restores it.
-        rt.click(&ui::cua_pip_overlay::floating_preview_key(
-            calc_win_id,
-            "minimize-btn",
-        ));
-        rt.frame(0.0);
-        assert!(
-            rt.state
-                .cua_pip
-                .window(&active_tid, calc_win_id)
-                .is_some_and(|w| w.minimized)
-        );
-        assert!(
-            rt.find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "stage"
-            ))
-            .is_none()
-        );
-        rt.click(&ui::cua_pip_overlay::floating_preview_key(
-            calc_win_id,
-            "minimize-btn",
-        ));
-        rt.frame(0.0);
-        assert!(
-            !rt.state
-                .cua_pip
-                .window(&active_tid, calc_win_id)
-                .is_some_and(|w| w.minimized)
-        );
-        assert!(
-            rt.find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "stage"
-            ))
-            .is_some()
-        );
-
-        // CUA floating preview MUST NOT render `[◧]` workbench expand button (Browser keeps it),
-        // and double-clicking the CUA stage triggers `FocusTargetApp` without opening Workbench.
-        assert!(
-            rt.find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "workbench-btn",
-            ))
             .is_none(),
-            "CUA floating preview must not render [◧] workbench expand button"
+            "Computer Use preview must render in a standalone OS overlay, never inside the main window"
         );
+        assert!(
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, calc_win_id)
+                .is_some_and(|s| s.shown && !s.minimized && !s.completed),
+            "Calculator must be shown in a standalone OS overlay slot"
+        );
+
+        // Standalone overlay commands: minimize collapses the OS overlay, toggling restores it.
+        rt.update(|s, _| {
+            s.handle_cua_pip_overlay_command(
+                ui::cua_pip_window_overlay::CuaPipOverlayCommand::Action {
+                    thread_id: active_tid.clone(),
+                    window_id: calc_win_id.into(),
+                    action: ui::cua_pip_overlay::CuaPipAction::ToggleMinimized,
+                },
+            );
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, calc_win_id)
+                .is_some_and(|s| s.shown && s.minimized)
+        );
+        rt.update(|s, _| {
+            s.handle_cua_pip_overlay_command(
+                ui::cua_pip_window_overlay::CuaPipOverlayCommand::Action {
+                    thread_id: active_tid.clone(),
+                    window_id: calc_win_id.into(),
+                    action: ui::cua_pip_overlay::CuaPipAction::ToggleMinimized,
+                },
+            );
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, calc_win_id)
+                .is_some_and(|s| s.shown && !s.minimized)
+        );
+
+        // Browser floating preview keeps `[◧]` workbench expand button; double-clicking the CUA
+        // standalone overlay triggers `FocusTargetApp` without opening Workbench.
         assert!(
             rt.find(&ui::cua_pip_overlay::floating_preview_key(
                 &browser_win_id,
@@ -17156,22 +17138,19 @@ new file mode 100644
             .is_some(),
             "Browser floating preview must preserve [◧] workbench expand button"
         );
-        let (sx, sy) = rt
-            .find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "stage",
-            ))
-            .expect("cua stage");
-        for _ in 0..2 {
-            rt.pointer_move(sx, sy);
-            rt.pointer_down(sx, sy);
-            rt.frame(1.0 / 120.0);
-            rt.pointer_up(sx, sy);
-            rt.frame(1.0 / 120.0);
-        }
+        rt.update(|s, _| {
+            s.handle_cua_pip_overlay_command(
+                ui::cua_pip_window_overlay::CuaPipOverlayCommand::Action {
+                    thread_id: active_tid.clone(),
+                    window_id: calc_win_id.into(),
+                    action: ui::cua_pip_overlay::CuaPipAction::FocusTargetApp,
+                },
+            );
+        });
+        rt.frame(0.0);
         assert!(
             !rt.state.workbench.open,
-            "double-clicking CUA floating preview must not open Workbench"
+            "double-clicking CUA standalone preview must not open Workbench"
         );
         assert_eq!(
             rt.state
@@ -17180,17 +17159,16 @@ new file mode 100644
                 .last_focused_app()
                 .as_deref(),
             Some("Calculator"),
-            "double-clicking CUA floating preview must trigger FocusTargetApp"
+            "double-clicking CUA standalone preview must trigger FocusTargetApp"
         );
         assert!(
-            rt.find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "card"
-            ))
-            .is_some()
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, calc_win_id)
+                .is_some_and(|s| s.shown)
         );
 
-        // Turn completion keeps in-app floating previews visible with green `✓ 已完成` state and hides indicator.
+        // Turn completion keeps standalone OS CUA preview visible with green `✓ 已完成` state and hides indicator.
         let cu_done = ThreadEvent {
             seq: 202,
             thread_id: ThreadId(active_tid.clone()),
@@ -17210,18 +17188,22 @@ new file mode 100644
         );
         assert!(!rt.state.cua_pip.should_show_indicator(false));
         assert!(
-            rt.find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "status-badge",
-            ))
-            .is_some()
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, calc_win_id)
+                .is_some_and(|s| s.shown && s.completed)
         );
 
-        // Dismissing hides only the Calculator floating preview cleanly for current run.
-        rt.click(&ui::cua_pip_overlay::floating_preview_key(
-            calc_win_id,
-            "close-btn",
-        ));
+        // Dismissing hides only the Calculator standalone preview cleanly for current run.
+        rt.update(|s, _| {
+            s.handle_cua_pip_overlay_command(
+                ui::cua_pip_window_overlay::CuaPipOverlayCommand::Action {
+                    thread_id: active_tid.clone(),
+                    window_id: calc_win_id.into(),
+                    action: ui::cua_pip_overlay::CuaPipAction::Dismiss,
+                },
+            );
+        });
         rt.frame(0.0);
         assert!(
             !rt.state
@@ -17230,11 +17212,10 @@ new file mode 100644
                 .is_some_and(|w| w.should_show())
         );
         assert!(
-            rt.find(&ui::cua_pip_overlay::floating_preview_key(
-                calc_win_id,
-                "card"
-            ))
-            .is_none()
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, calc_win_id)
+                .is_none()
         );
         assert!(
             rt.find(&ui::cua_pip_overlay::floating_preview_key(
@@ -17524,27 +17505,46 @@ new file mode 100644
             ]
         );
 
-        // Verify diagonal cascading geometry: each older window sits higher-left so its header peeks out!
+        // Verify independent cascading geometry:
+        // - Browser tabs cascade in-app (`tab-alpha` above `tab-beta`).
+        // - CUA target apps render ONLY in standalone OS overlays (absent from main window) and
+        //   cascade independently on screen (`calculator` slot 1 higher-left than `notes` slot 0).
         let alpha_pos = rt
             .find(&floating_preview_key("browser:tab-alpha", "header"))
             .expect("alpha header");
         let beta_pos = rt
             .find(&floating_preview_key("browser:tab-beta", "header"))
             .expect("beta header");
-        let calc_pos = rt
-            .find(&floating_preview_key("cua:calculator", "header"))
-            .expect("calc header");
-        let notes_pos = rt
-            .find(&floating_preview_key("cua:notes", "header"))
-            .expect("notes header");
         assert!(
             alpha_pos.1 < beta_pos.1,
             "alpha header must peek above beta"
         );
-        assert!(beta_pos.1 < calc_pos.1, "beta header must peek above calc");
         assert!(
-            calc_pos.1 < notes_pos.1,
-            "calc header must peek above notes"
+            rt.find(&floating_preview_key("cua:calculator", "card"))
+                .is_none(),
+            "CUA previews must not render inside main window"
+        );
+        assert!(
+            rt.find(&floating_preview_key("cua:notes", "card"))
+                .is_none(),
+            "CUA previews must not render inside main window"
+        );
+        assert_eq!(rt.state.cua_pip_overlays.shown_slot_count(), 2);
+        assert_eq!(
+            rt.state
+                .cua_pip
+                .window(&active_tid, "cua:notes")
+                .map(|w| w.cascade_slot),
+            Some(0),
+            "newest CUA standalone window anchors at slot 0 independently of Browser tabs"
+        );
+        assert_eq!(
+            rt.state
+                .cua_pip
+                .window(&active_tid, "cua:calculator")
+                .map(|w| w.cascade_slot),
+            Some(1),
+            "older CUA standalone window cascades at slot 1"
         );
 
         // Click-to-front promotes `browser:tab-alpha` to top of z-order without pinning `pos`,
@@ -17596,19 +17596,30 @@ new file mode 100644
             "click-to-front without drag must not pin manual pos"
         );
 
-        // Dismissing the active CUA preview card must NOT suppress the OS safety indicator while
-        // desktop automation is still actively running!
+        // Dismissing the active CUA standalone preview must NOT suppress the OS safety indicator
+        // while desktop automation is still actively running!
         assert!(rt.state.cua_pip.should_show_indicator(false));
-        rt.click(&floating_preview_key("cua:notes", "close-btn"));
+        rt.update(|s, _| {
+            s.handle_cua_pip_overlay_command(
+                ui::cua_pip_window_overlay::CuaPipOverlayCommand::Action {
+                    thread_id: active_tid.clone(),
+                    window_id: "cua:notes".into(),
+                    action: ui::cua_pip_overlay::CuaPipAction::Dismiss,
+                },
+            );
+        });
         rt.frame(0.0);
         assert!(
-            rt.find(&floating_preview_key("cua:notes", "card"))
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, "cua:notes")
                 .is_none(),
-            "dismissed CUA card must hide in-app"
+            "dismissed CUA standalone preview must hide"
         );
+        assert_eq!(rt.state.cua_pip_overlays.shown_slot_count(), 1);
         assert!(
             rt.state.cua_pip.should_show_indicator(false),
-            "OS safety indicator must remain visible while CUA is active even if in-app card was dismissed"
+            "OS safety indicator must remain visible while CUA is active even if standalone preview was dismissed"
         );
         // Re-restore notes visibility cleanly as a new run so cascade slots compact & notes sits on top.
         rt.update(|s, _| {
@@ -17622,25 +17633,19 @@ new file mode 100644
                 "桌面画面已更新".into(),
                 true,
             );
+            s.sync_cua_pip_overlays();
         });
         rt.frame(0.0);
+        assert_eq!(rt.state.cua_pip_overlays.shown_slot_count(), 2);
 
-        // CUA floating cards do NOT render `[◧]` workbench expand buttons, while Browser cards do.
-        assert!(
-            rt.find(&floating_preview_key("cua:notes", "workbench-btn"))
-                .is_none()
-        );
-        assert!(
-            rt.find(&floating_preview_key("cua:calculator", "workbench-btn"))
-                .is_none()
-        );
+        // Browser cards render `[◧]` workbench expand button in-app; CUA stays in standalone OS overlays.
         assert!(
             rt.find(&floating_preview_key("browser:tab-alpha", "workbench-btn"))
                 .is_some()
         );
 
-        // Opening `tab-alpha` in the right Workbench yields ONLY `browser:tab-alpha`, keeping the
-        // other 3 stacked preview windows visible!
+        // Opening `tab-alpha` in the right Workbench yields ONLY `browser:tab-alpha`, keeping
+        // sibling browser tab in-app and both CUA standalone OS overlays visible!
         rt.click(&floating_preview_key("browser:tab-alpha", "workbench-btn"));
         rt.frame(0.0);
         assert!(
@@ -17651,14 +17656,7 @@ new file mode 100644
             rt.find(&floating_preview_key("browser:tab-beta", "card"))
                 .is_some()
         );
-        assert!(
-            rt.find(&floating_preview_key("cua:calculator", "card"))
-                .is_some()
-        );
-        assert!(
-            rt.find(&floating_preview_key("cua:notes", "card"))
-                .is_some()
-        );
+        assert_eq!(rt.state.cua_pip_overlays.shown_slot_count(), 2);
         rt.update(|s, _| s.workbench.open = false);
         rt.frame(0.0);
 
@@ -17694,19 +17692,16 @@ new file mode 100644
 
         // Switching to another thread isolates this session's preview stack completely, while
         // background thread events still close/clean up the background session's windows!
-        rt.update(|s, _| s.home_view = crate::state::HomeView::Thread("thread_other".into()));
+        rt.update(|s, _| s.open_thread("thread_other"));
         rt.frame(0.0);
         assert!(
             rt.find(&floating_preview_key("browser:tab-alpha", "card"))
                 .is_none()
         );
-        assert!(
-            rt.find(&floating_preview_key("cua:calculator", "card"))
-                .is_none()
-        );
-        assert!(
-            rt.find(&floating_preview_key("cua:notes", "card"))
-                .is_none()
+        assert_eq!(
+            rt.state.cua_pip_overlays.shown_slot_count(),
+            0,
+            "switching away must immediately hide standalone OS CUA preview overlays"
         );
         rt.update(|s, _| {
             s.observe_automation_thread_event(&mk_ev(
@@ -17728,22 +17723,26 @@ new file mode 100644
                 .is_none(),
             "background thread browser_close_tab must still clean up its floating window"
         );
-        // Switching back restores the remaining 2 CUA stacked windows!
-        rt.update(|s, _| s.home_view = crate::state::HomeView::Thread(active_tid.clone()));
+        // Switching back restores the remaining 2 CUA standalone OS overlays!
+        rt.update(|s, _| s.open_thread(&active_tid));
         rt.frame(0.0);
         assert!(
             rt.find(&floating_preview_key("browser:tab-alpha", "card"))
                 .is_none()
         );
         assert!(
-            rt.find(&floating_preview_key("cua:calculator", "card"))
-                .is_some()
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, "cua:calculator")
+                .is_some_and(|s| s.shown)
         );
         assert!(
-            rt.find(&floating_preview_key("cua:notes", "card"))
-                .is_some()
+            rt.state
+                .cua_pip_overlays
+                .slot_for(&active_tid, "cua:notes")
+                .is_some_and(|s| s.shown)
         );
-        // Verify 6+ cascading unpinned windows never collide at identical resolved positions!
+        // Verify 6+ cascading unpinned Browser windows never collide at identical resolved positions!
         rt.update(|s, _| {
             for i in 1..=6 {
                 let _ = s.cua_pip.upsert_browser_window(
@@ -17761,7 +17760,7 @@ new file mode 100644
         let positions: Vec<[i32; 2]> = rt
             .state
             .cua_pip
-            .visible_windows_for_thread(&active_tid)
+            .visible_browser_windows_for_thread(&active_tid)
             .into_iter()
             .map(|w| {
                 let [x, y] = w.resolved_position([1440.0, 960.0], 0.0);
@@ -19561,6 +19560,249 @@ new file mode 100644
         });
         let _ = state.poll_cua_visual_telemetry_at(std::time::Instant::now());
         assert!(!state.cua_pip.should_show_indicator(false));
+    }
+
+    #[test]
+    fn standalone_cua_pip_session_focus_blur_and_turn_lifecycle() {
+        use pigcode_computer_use::CuaVisualEvent;
+        use pigcode_protocol::{RunId, ThreadEvent, ThreadEventPayload, ThreadId};
+
+        let mock_backend = MockDesktopCuaBackend::new();
+        let mut state = DesktopState::default();
+        state
+            .workbench
+            .computer_use_pane
+            .set_backend_for_test(mock_backend.clone());
+        state.nav = PrimaryNav::Home;
+        state.window_focused = true;
+        state.open_thread("th_a");
+
+        let mk_ev = |tid: &str, seq: u64, run_id: &str, payload: ThreadEventPayload| ThreadEvent {
+            seq,
+            thread_id: ThreadId(tid.into()),
+            run_id: Some(RunId(run_id.into())),
+            created_at: "2026-12-09T00:00:00Z".into(),
+            payload,
+        };
+
+        // 1. Active focused `th_a` binds Calculator -> standalone OS overlay shown + live stream starts.
+        state.observe_automation_thread_event(&mk_ev(
+            "th_a",
+            1,
+            "run_a1",
+            ThreadEventPayload::ToolStarted {
+                tool_id: "t1".into(),
+                tool_name: "mcp__desktop-control__computer_open_app".into(),
+                summary: None,
+                input: Some(serde_json::json!({ "app": "Calculator", "windowId": "win-calc" })),
+                parent_tool_use_id: None,
+            },
+        ));
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 1);
+        assert!(
+            state
+                .cua_pip_overlays
+                .slot_for("th_a", "cua:calculator")
+                .is_some_and(|s| s.shown && !s.completed)
+        );
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            1
+        );
+
+        // Save user-dragged custom screen position on `th_a`'s Calculator preview.
+        state
+            .cua_pip
+            .window_mut("th_a", "cua:calculator")
+            .unwrap()
+            .screen_pos = Some([280.0, 160.0]);
+        state.sync_cua_pip_overlays();
+
+        // 2. Switch to `th_b` -> hides `th_a` standalone overlay & stops stream immediately.
+        state.open_thread("th_b");
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 0);
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+
+        // 3. Background `th_a` opens Notes while `th_b` is selected -> MUST stay hidden!
+        state.observe_automation_thread_event(&mk_ev(
+            "th_a",
+            2,
+            "run_a1",
+            ThreadEventPayload::ToolStarted {
+                tool_id: "t2".into(),
+                tool_name: "mcp__desktop-control__computer_open_app".into(),
+                summary: None,
+                input: Some(serde_json::json!({ "app": "Notes", "windowId": "win-notes" })),
+                parent_tool_use_id: None,
+            },
+        ));
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
+        assert_eq!(
+            state.cua_pip_overlays.shown_slot_count(),
+            0,
+            "background session must never pop up standalone preview over selected thread"
+        );
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+
+        // 4. Switch back to `th_a` -> BOTH Calculator (at custom [280, 160]) and Notes appear!
+        state.open_thread("th_a");
+        state
+            .workbench
+            .computer_use_pane
+            .flush_live_stream_starts_for_test();
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 2);
+        assert_eq!(
+            state
+                .cua_pip_overlays
+                .slot_for("th_a", "cua:calculator")
+                .unwrap()
+                .placement,
+            Some(rune::OverlayPlacement::Rect {
+                x: 280.0,
+                y: 160.0,
+                width: ui::cua_pip_window_overlay::cua_pip_surface_size(false).0,
+                height: ui::cua_pip_window_overlay::cua_pip_surface_size(false).1,
+            })
+        );
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            1
+        );
+
+        // 5. Navigating to Settings / Schedules / Usage hides overlays & stops streams; returning restores.
+        state.open_settings(SettingsSection::ComputerUse);
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 0);
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+        state.open_schedules();
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 0);
+        state.open_usage_page();
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 0);
+        state.open_thread("th_a");
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 2);
+
+        // 6. Main window blur (`window_focused = false`) hides all standalone overlays & stops stream;
+        //    refocusing (`window_focused = true`) immediately restores them!
+        state.window_focused = false;
+        state.sync_cua_pip_overlays();
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 0);
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+        state.window_focused = true;
+        state.sync_cua_pip_overlays();
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 2);
+
+        // 7. RunCompleted stops live stream & shows green `✓ 已完成` completion state.
+        state.observe_automation_thread_event(&mk_ev(
+            "th_a",
+            3,
+            "run_a1",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+        assert_eq!(
+            state.workbench.computer_use_pane.active_live_stream_count(),
+            0
+        );
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 2);
+        assert!(
+            state
+                .cua_pip_overlays
+                .slot_for("th_a", "cua:calculator")
+                .is_some_and(|s| s.shown && s.completed)
+        );
+
+        // 8. RunStarted (ZCode `pipBeginTurn` barrier) clears previous green badge & hides stale
+        //    panels until the new turn binds a desktop target, while preserving `screen_pos` memory.
+        state.observe_automation_thread_event(&mk_ev(
+            "th_a",
+            4,
+            "run_a2",
+            ThreadEventPayload::RunStarted {
+                agent_id: None,
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 0);
+        assert_eq!(
+            state
+                .cua_pip
+                .window("th_a", "cua:calculator")
+                .and_then(|w| w.screen_pos),
+            Some([280.0, 160.0]),
+            "new turn must preserve remembered dragged desktop position"
+        );
+
+        // New turn re-binds Calculator -> pops back at remembered [280, 160] with active (no green badge).
+        state.observe_automation_thread_event(&mk_ev(
+            "th_a",
+            5,
+            "run_a2",
+            ThreadEventPayload::ToolStarted {
+                tool_id: "t3".into(),
+                tool_name: "mcp__desktop-control__computer_click".into(),
+                summary: None,
+                input: Some(serde_json::json!({ "app": "Calculator", "windowId": "win-calc" })),
+                parent_tool_use_id: None,
+            },
+        ));
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 1);
+        assert!(
+            state
+                .cua_pip_overlays
+                .slot_for("th_a", "cua:calculator")
+                .is_some_and(|s| s.shown && !s.completed)
+        );
+
+        // 9. RunFailed hides standalone overlay cleanly without green badge.
+        state.observe_automation_thread_event(&mk_ev(
+            "th_a",
+            6,
+            "run_a2",
+            ThreadEventPayload::RunFailed {
+                error_code: None,
+                message: "permission denied".into(),
+            },
+        ));
+        assert_eq!(state.cua_pip_overlays.shown_slot_count(), 0);
+        assert!(
+            !state
+                .cua_pip
+                .window("th_a", "cua:calculator")
+                .is_some_and(|w| w.completed)
+        );
+
+        // 10. SessionClosed permanently removes `th_a`'s CUA preview records.
+        state.cua_visual_bus.emit(CuaVisualEvent::SessionClosed {
+            thread_id: "th_a".into(),
+        });
+        let _ = state.poll_cua_visual_telemetry_at(std::time::Instant::now());
+        assert!(
+            state
+                .cua_pip
+                .visible_cua_windows_for_thread("th_a")
+                .is_empty()
+        );
+        assert!(state.cua_pip.window("th_a", "cua:calculator").is_none());
     }
 
     #[test]

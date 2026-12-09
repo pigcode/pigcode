@@ -148,28 +148,27 @@ pub fn build_in_app_cua_floating_previews(state: &DesktopState, t: &PigcodeTheme
         .then(|| state.workbench.active_tab())
         .flatten();
 
-    // Filter out only the specific browser tab already displayed in the right Workbench so sibling
-    // browser tabs and desktop apps in the same session remain visible.
+    // Computer Use previews render in dedicated standalone OS floating overlay windows
+    // (`ui/cua_pip_window_overlay.rs`), strictly following ZCode. Only Browser Use tabs render
+    // in-app here, yielding only when the right Workbench already shows that matching browser tab.
     let renderable: Vec<&FloatingPreviewWindow> = visible
         .into_iter()
         .filter(|win| {
+            if win.kind != AutomationPreviewKind::Browser {
+                return false;
+            }
             let Some(wb_tab) = active_wb_tab else {
                 return true;
             };
-            match win.kind {
-                AutomationPreviewKind::Browser => {
-                    if wb_tab.kind != WorkbenchTabKind::Browser {
-                        return true;
-                    }
-                    let Some(tab_id) = win.browser_tab_id.as_deref() else {
-                        return false;
-                    };
-                    let wb_tab_matches = wb_tab.id.strip_prefix("tab:browser:") == Some(tab_id)
-                        || (wb_tab.id == "tab:browser" && bp.tab_id == tab_id);
-                    !wb_tab_matches
-                }
-                AutomationPreviewKind::ComputerUse => true,
+            if wb_tab.kind != WorkbenchTabKind::Browser {
+                return true;
             }
+            let Some(tab_id) = win.browser_tab_id.as_deref() else {
+                return false;
+            };
+            let wb_tab_matches = wb_tab.id.strip_prefix("tab:browser:") == Some(tab_id)
+                || (wb_tab.id == "tab:browser" && bp.tab_id == tab_id);
+            !wb_tab_matches
         })
         .collect();
 

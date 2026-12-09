@@ -4352,9 +4352,15 @@ pub struct FloatingPreviewWindow {
     pub minimized: bool,
     /// Stepped cascade slot (`0` = bottom-right anchor; `1, 2, ...` step up-left by `(-28, -34)`).
     pub cascade_slot: usize,
-    /// Explicit `[x, y]` position inside `unified-content-container` after user drag; `None`
-    /// uses the window's cascade slot.
+    /// Explicit `[x, y]` position inside `unified-content-container` after user drag (Browser
+    /// in-app cards); `None` uses the window's cascade slot.
     pub pos: Option<[f32; 2]>,
+    /// Explicit `[x, y]` logical top-left origin on the desktop after user `.window_drag()`
+    /// (standalone OS Computer Use preview overlays); `None` uses bottom-right Edge cascading.
+    pub screen_pos: Option<[f32; 2]>,
+    /// Monotonic counter bumped by [`Self::reset_position`] so the OS overlay manager reclaims
+    /// Rune's `PositionOwner` back to default bottom-right Edge placement.
+    pub position_reset_epoch: u64,
     pub drag_origin: Option<[f32; 2]>,
     pub browser_tab_id: Option<String>,
     pub browser_url: Option<String>,
@@ -4462,7 +4468,9 @@ impl FloatingPreviewWindow {
 
     pub fn reset_position(&mut self) {
         self.pos = None;
+        self.screen_pos = None;
         self.drag_origin = None;
+        self.position_reset_epoch = self.position_reset_epoch.saturating_add(1);
     }
 
     pub fn toggle_minimized(&mut self) {
@@ -4540,6 +4548,35 @@ impl CuaPipSessionState {
         self.windows
             .iter()
             .filter(|w| w.thread_id == thread_id && w.should_show())
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn visible_cua_windows_for_thread(&self, thread_id: &str) -> Vec<&FloatingPreviewWindow> {
+        self.windows
+            .iter()
+            .filter(|w| {
+                w.thread_id == thread_id
+                    && w.kind == AutomationPreviewKind::ComputerUse
+                    && w.should_show()
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn visible_browser_windows_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Vec<&FloatingPreviewWindow> {
+        self.windows
+            .iter()
+            .filter(|w| {
+                w.thread_id == thread_id
+                    && w.kind == AutomationPreviewKind::Browser
+                    && w.should_show()
+            })
             .collect()
     }
 
@@ -4642,14 +4679,20 @@ impl CuaPipSessionState {
         false
     }
 
-    /// Compacts `cascade_slot` values for visible unpinned windows in `thread_id` into dense
-    /// `0, 1, 2, ...` indices while preserving each window's relative cascade order.
-    fn compact_cascade_slots_for_thread(&mut self, thread_id: &str) {
+    /// Compacts `cascade_slot` values for visible unpinned windows of `kind` in `thread_id` into
+    /// dense `0, 1, 2, ...` indices while preserving each window's relative cascade order.
+    fn compact_cascade_slots_for_thread(&mut self, thread_id: &str, kind: AutomationPreviewKind) {
         let mut indices: Vec<(usize, usize)> = self
             .windows
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.thread_id == thread_id && w.should_show() && w.pos.is_none())
+            .filter(|(_, w)| {
+                let unpinned = match kind {
+                    AutomationPreviewKind::Browser => w.pos.is_none(),
+                    AutomationPreviewKind::ComputerUse => w.screen_pos.is_none(),
+                };
+                w.thread_id == thread_id && w.kind == kind && w.should_show() && unpinned
+            })
             .map(|(i, w)| (i, w.cascade_slot))
             .collect();
         // Keep smaller cascade slots first; break ties so newer windows (higher vec index) stay closer to 0.
@@ -4659,10 +4702,14 @@ impl CuaPipSessionState {
         }
     }
 
-    fn bump_cascade_slots_for_thread(&mut self, thread_id: &str) {
-        self.compact_cascade_slots_for_thread(thread_id);
+    fn bump_cascade_slots_for_thread(&mut self, thread_id: &str, kind: AutomationPreviewKind) {
+        self.compact_cascade_slots_for_thread(thread_id, kind);
         for w in &mut self.windows {
-            if w.thread_id == thread_id && w.should_show() && w.pos.is_none() {
+            let unpinned = match kind {
+                AutomationPreviewKind::Browser => w.pos.is_none(),
+                AutomationPreviewKind::ComputerUse => w.screen_pos.is_none(),
+            };
+            if w.thread_id == thread_id && w.kind == kind && w.should_show() && unpinned {
                 w.cascade_slot = w.cascade_slot.saturating_add(1);
             }
         }
@@ -4710,7 +4757,8 @@ impl CuaPipSessionState {
             }
         }
         if !evicted.is_empty() {
-            self.compact_cascade_slots_for_thread(thread_id);
+            self.compact_cascade_slots_for_thread(thread_id, AutomationPreviewKind::Browser);
+            self.compact_cascade_slots_for_thread(thread_id, AutomationPreviewKind::ComputerUse);
         }
         evicted
     }
@@ -4797,11 +4845,11 @@ impl CuaPipSessionState {
                 win.pending_call_id = Some(cid.to_owned());
             }
             self.windows.push(win);
-            self.compact_cascade_slots_for_thread(thread_id);
+            self.compact_cascade_slots_for_thread(thread_id, AutomationPreviewKind::Browser);
             return (target_id, Vec::new());
         }
 
-        self.bump_cascade_slots_for_thread(thread_id);
+        self.bump_cascade_slots_for_thread(thread_id, AutomationPreviewKind::Browser);
         self.windows.push(FloatingPreviewWindow {
             id: target_id.clone(),
             kind: AutomationPreviewKind::Browser,
@@ -4814,6 +4862,8 @@ impl CuaPipSessionState {
             minimized: false,
             cascade_slot: 0,
             pos: None,
+            screen_pos: None,
+            position_reset_epoch: 0,
             drag_origin: None,
             browser_tab_id: Some(tab_id.to_owned()),
             browser_url: url,
@@ -4979,7 +5029,7 @@ impl CuaPipSessionState {
             self.windows.push(win);
             self.active_agent_cua_window
                 .insert(thread_id.to_owned(), out_id.clone());
-            self.compact_cascade_slots_for_thread(thread_id);
+            self.compact_cascade_slots_for_thread(thread_id, AutomationPreviewKind::ComputerUse);
             return UpsertCuaResult {
                 window_id: out_id,
                 renamed_cache_key,
@@ -4997,7 +5047,7 @@ impl CuaPipSessionState {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| fallback_label.to_owned());
 
-        self.bump_cascade_slots_for_thread(thread_id);
+        self.bump_cascade_slots_for_thread(thread_id, AutomationPreviewKind::ComputerUse);
         let mut created = FloatingPreviewWindow {
             id: id.clone(),
             kind: AutomationPreviewKind::ComputerUse,
@@ -5010,6 +5060,8 @@ impl CuaPipSessionState {
             minimized: false,
             cascade_slot: 0,
             pos: None,
+            screen_pos: None,
+            position_reset_epoch: 0,
             drag_origin: None,
             browser_tab_id: None,
             browser_url: None,
@@ -5072,7 +5124,7 @@ impl CuaPipSessionState {
                     self.active_agent_browser_tab.remove(thread_id);
                 }
             }
-            self.compact_cascade_slots_for_thread(thread_id);
+            self.compact_cascade_slots_for_thread(thread_id, AutomationPreviewKind::Browser);
         }
         removed
     }
@@ -5138,7 +5190,7 @@ impl CuaPipSessionState {
                     self.active_agent_cua_window.remove(thread_id);
                 }
             }
-            self.compact_cascade_slots_for_thread(thread_id);
+            self.compact_cascade_slots_for_thread(thread_id, AutomationPreviewKind::ComputerUse);
             return Some(removed.preview_cache_key());
         }
         let win = &mut self.windows[idx];
@@ -5183,12 +5235,62 @@ impl CuaPipSessionState {
                     if completed_cleanly {
                         "桌面操控已完成".to_owned()
                     } else {
+                        // Align with ZCode `turn-failed`: failed/interrupted turns close/hide CUA
+                        // preview windows cleanly without leaving a stale panel or green badge.
+                        w.visible = false;
                         "桌面操控已结束".to_owned()
                     }
                 }
             };
         }
+        if !completed_cleanly {
+            self.compact_cascade_slots_for_thread(thread_id, AutomationPreviewKind::ComputerUse);
+        }
         cua_to_refresh
+    }
+
+    /// ZCode `pipBeginTurn` barrier: starting a new turn in `thread_id` clears the previous turn's
+    /// green completion badge and dismissal markers and hides stale completed CUA preview windows
+    /// until the new turn actually binds a desktop target (while preserving user `screen_pos`).
+    pub fn begin_cua_turn_for_thread(&mut self, thread_id: &str, run_id: Option<&str>) -> bool {
+        let mut changed = self.active_agent_cua_window.remove(thread_id).is_some();
+        for w in &mut self.windows {
+            if w.thread_id != thread_id || w.kind != AutomationPreviewKind::ComputerUse {
+                continue;
+            }
+            if w.completed || w.active || w.visible || w.dismissed_run_id.is_some() {
+                changed = true;
+            }
+            w.active = false;
+            w.completed = false;
+            w.visible = false;
+            w.dismissed_run_id = None;
+            w.pending_call_id = None;
+            if let Some(rid) = run_id {
+                w.run_id = Some(rid.to_owned());
+            }
+        }
+        if changed {
+            self.compact_cascade_slots_for_thread(thread_id, AutomationPreviewKind::ComputerUse);
+        }
+        changed
+    }
+
+    /// Permanently removes every Computer Use preview window belonging to `thread_id` (e.g. on
+    /// `CuaVisualEvent::SessionClosed` or thread deletion), returning removed cache keys for GPU
+    /// buffer cleanup.
+    pub fn remove_cua_windows_for_thread(&mut self, thread_id: &str) -> Vec<String> {
+        self.active_agent_cua_window.remove(thread_id);
+        let mut removed_keys = Vec::new();
+        self.windows.retain(|w| {
+            if w.thread_id == thread_id && w.kind == AutomationPreviewKind::ComputerUse {
+                removed_keys.push(w.preview_cache_key());
+                false
+            } else {
+                true
+            }
+        });
+        removed_keys
     }
 
     /// Marks any currently active CUA floating preview windows for `thread_id` inactive when
@@ -5228,11 +5330,15 @@ impl CuaPipSessionState {
     }
 
     pub fn reset_position(&mut self, thread_id: &str, window_id: &str) {
+        let mut kind = None;
         if let Some(win) = self.window_mut(thread_id, window_id) {
             win.reset_position();
             win.cascade_slot = 0;
+            kind = Some(win.kind);
         }
-        self.compact_cascade_slots_for_thread(thread_id);
+        if let Some(k) = kind {
+            self.compact_cascade_slots_for_thread(thread_id, k);
+        }
     }
 
     pub fn toggle_minimized(&mut self, thread_id: &str, window_id: &str) {
@@ -5243,10 +5349,14 @@ impl CuaPipSessionState {
     }
 
     pub fn dismiss_window(&mut self, thread_id: &str, window_id: &str) {
+        let mut kind = None;
         if let Some(win) = self.window_mut(thread_id, window_id) {
             win.dismiss();
+            kind = Some(win.kind);
         }
-        self.compact_cascade_slots_for_thread(thread_id);
+        if let Some(k) = kind {
+            self.compact_cascade_slots_for_thread(thread_id, k);
+        }
     }
 }
 
@@ -5455,8 +5565,10 @@ pub struct DesktopState {
     pub thread_details_popover_open: bool,
     /// Transient composer context-window details popover open state.
     pub composer_context_popover_open: bool,
-    /// Per-session cascading in-app floating preview & top-center indicator session coordinator.
+    /// Per-session floating preview & top-center indicator session coordinator.
     pub cua_pip: CuaPipSessionState,
+    /// Standalone OS-level Computer Use preview overlay window pool (strictly session-scoped).
+    pub cua_pip_overlays: crate::ui::cua_pip_window_overlay::CuaPipWindowOverlayManager,
     pub cua_indicator_overlay: Option<OverlayHandle<CuaIndicatorOverlayState>>,
     /// Transient in-process visual telemetry bus shared with the local embedded Host runtime.
     pub cua_visual_bus: Arc<pigcode_computer_use::CuaVisualEventBus>,
@@ -5966,6 +6078,8 @@ impl Default for DesktopState {
             thread_details_popover_open: false,
             composer_context_popover_open: false,
             cua_pip: CuaPipSessionState::default(),
+            cua_pip_overlays:
+                crate::ui::cua_pip_window_overlay::CuaPipWindowOverlayManager::new(),
             cua_indicator_overlay: None,
             cua_visual_bus: pigcode_computer_use::CuaVisualEventBus::new(),
             ghost_cursors: crate::ui::cua_ghost_cursor_overlay::GhostCursorOverlayManager::new(),
@@ -6227,6 +6341,7 @@ impl DesktopState {
             thread_details_popover_open: false,
             composer_context_popover_open: false,
             cua_pip: CuaPipSessionState::default(),
+            cua_pip_overlays: crate::ui::cua_pip_window_overlay::CuaPipWindowOverlayManager::new(),
             cua_indicator_overlay: None,
             cua_visual_bus: pigcode_computer_use::CuaVisualEventBus::new(),
             ghost_cursors: crate::ui::cua_ghost_cursor_overlay::GhostCursorOverlayManager::new(),
@@ -6465,7 +6580,7 @@ impl DesktopState {
         self.pending_capability_enable = None;
         self.usage.ring_menu_open = false;
         self.workbench.browser_pane.handle_focus_change(false);
-        self.sync_cua_live_streams_for_active_view();
+        self.sync_cua_pip_overlays();
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.seen_answer_turn_key = None;
         self.workbench.full_view_chat.menu_open = false;
@@ -6612,7 +6727,7 @@ impl DesktopState {
         self.user_message_menu = None;
         self.pending_capability_enable = None;
         self.workbench.browser_pane.handle_focus_change(false);
-        self.sync_cua_live_streams_for_active_view();
+        self.sync_cua_pip_overlays();
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.seen_answer_turn_key = None;
         self.workbench.full_view_chat.menu_open = false;
@@ -6753,7 +6868,7 @@ impl DesktopState {
             }
         }
         self.on_thread_opened_live(thread_id);
-        self.sync_cua_live_streams_for_active_view();
+        self.sync_cua_pip_overlays();
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.menu_open = false;
         self.workbench.full_view_chat.seen_answer_turn_key = self
@@ -6877,7 +6992,7 @@ impl DesktopState {
         self.settings.browser_default_browser_menu_open = false;
         self.settings.browser_clear_all_confirm_open = false;
         self.workbench.browser_pane.handle_focus_change(false);
-        self.sync_cua_live_streams_for_active_view();
+        self.sync_cua_pip_overlays();
         self.general_defaults_menu = None;
         self.usage.ring_menu_open = false;
         self.rail_hovered = None;

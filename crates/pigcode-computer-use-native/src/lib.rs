@@ -202,6 +202,22 @@ impl ExcludedWindowRegistry {
     }
 }
 
+/// Queries the live OS top-left origin `[x, y]` (in global top-down display points) of a native
+/// window by its platform window number (`CGWindowID` on macOS). Returns `None` on platforms that
+/// do not expose global window queries or when the window cannot be resolved.
+#[must_use]
+pub fn native_window_origin(window_number: u32) -> Option<[f32; 2]> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::window_origin_by_number(window_number)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window_number;
+        None
+    }
+}
+
 /// Front-to-back onscreen window geometry entry used for pure-Rust point occlusion classification.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZOrderWindowEntry {

@@ -7,6 +7,7 @@
 pub mod command_palette;
 pub mod cua_ghost_cursor_overlay;
 pub mod cua_pip_overlay;
+pub mod cua_pip_window_overlay;
 pub mod file_viewer;
 pub mod icons;
 pub mod model_picker;
@@ -1014,7 +1015,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             (',', false) => {
                 if state.nav == PrimaryNav::Settings {
                     state.nav = PrimaryNav::Home;
-                    state.sync_cua_live_streams_for_active_view();
+                    state.sync_cua_pip_overlays();
                 } else {
                     state.open_settings(SettingsSection::Agents);
                 }
