@@ -144,7 +144,7 @@ pub fn build_usage_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .child(main_scroll);
 
     if let Some((log, idx, total_in_page)) = selected_log {

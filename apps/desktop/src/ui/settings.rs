@@ -1,8 +1,7 @@
-//! Settings main pane on unified `content_bg` (720px centered single column or full-width mode),
-//! strictly following the unified ChatGPT-inspired flat hairline Settings language documented in
-//! `agents/desktop-settings-style.md` (RFC 04 decision U10):
-//! - Zero outer card boxes or nested bordered containers; all groups sit directly on `content_bg`.
-//! - Consistent page header -> group header + `0.5px` hairline -> `56px` flat hairline-separated rows.
+//! Settings main pane on unified `pane_bg` (720px centered single column or full-width mode),
+//! styled after macOS System Settings & OpenBot grouped bordered cards:
+//! - Quiet section headers above rounded `12px` cards with crisp `1px` borders and hairline row dividers.
+//! - Translucent frosted cards in `透明窗口` mode; solid OpenBot-aligned grouped cards otherwise.
 //! - Unified controls: `Switch::flat()`, quiet inline choice pills, rounded capsule dropdowns/buttons,
 //!   anchored popovers, zero secondary hover on active items, and live `t.interactive_cursor()`.
 
@@ -52,7 +51,7 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
             .min_w(340.0)
             .h_full()
             .min_h(0.0)
-            .fill(t.content_bg)
+            .fill(t.pane_bg)
             .px(28.0)
             .pt(20.0)
             .items_center()
@@ -92,7 +91,7 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .shrink()
         .min_w(340.0)
         .h_full()
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .px(32.0)
         .py(24.0)
         .items_center()
@@ -125,32 +124,58 @@ pub(crate) fn section_header(
         .children(trailing)
 }
 
-/// Shared flat section group header: quiet `ty_ui_medium` title (+ optional right control) + `8px` + hairline.
+/// Shared macOS System Settings group header positioned quietly above a grouped bordered card.
 pub(crate) fn settings_group_header(
     title: impl Into<String>,
     trailing: Option<El>,
     t: &PigcodeTheme,
 ) -> El {
-    col()
+    row()
         .w_full()
+        .px(4.0)
+        .center_y()
+        .gap(12.0)
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(12.0)
-                .child(
-                    text(title.into())
-                        .font(t.ty_ui_medium)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .children(trailing),
+            text(title.into())
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .grow(1.0),
         )
-        .child(el().h(8.0))
-        .child(hairline(t.hairline).w_full())
+        .children(trailing)
 }
 
-/// Shared ChatGPT-style flat setting row (`min_h=56`, `py=11`, zero horizontal card inset).
+/// Shared macOS System Settings grouped rounded card (`12px` radius, `1px` crisp non-hit top rim
+/// border so row hover states and hairlines never clip or paint over the card's outer border).
+pub(crate) fn settings_group_card(body: El, t: &PigcodeTheme) -> El {
+    col()
+        .w_full()
+        .radius(12.0)
+        .fill(t.settings_card_bg)
+        .clip_rounded(12.0)
+        .child(body)
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(12.0)
+                .border(1.0, t.settings_card_border)
+                .a11y_hidden(),
+        )
+}
+
+/// Shared macOS System Settings grouped section: quiet header above a rounded `1px` bordered card.
+pub(crate) fn settings_group_section(
+    title: impl Into<String>,
+    trailing: Option<El>,
+    body: El,
+    t: &PigcodeTheme,
+) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(settings_group_header(title, trailing, t))
+        .child(settings_group_card(body, t))
+}
+
+/// Shared macOS Settings row inside a grouped card (`min_h=54`, `px=16`, `py=11`).
 pub(crate) fn settings_flat_row(
     title: impl Into<String>,
     desc: impl Into<String>,
@@ -159,7 +184,8 @@ pub(crate) fn settings_flat_row(
 ) -> El {
     row()
         .w_full()
-        .min_h(56.0)
+        .min_h(54.0)
+        .px(16.0)
         .py(11.0)
         .gap(16.0)
         .center_y()
@@ -238,7 +264,11 @@ pub(crate) fn pill_secondary_btn(
             .gap(6.0)
             .center_y()
             .radius(16.0)
-            .fill(if active { t.selected } else { t.content_bg })
+            .fill(if active {
+                t.selected
+            } else {
+                t.settings_control_bg
+            })
             .border(0.5, t.control_border)
             .on_press(on_press),
     );
@@ -331,7 +361,7 @@ fn settings_field_input_inner(
         .px(10.0)
         .radius(radius)
         .center_y()
-        .fill(t.content_bg)
+        .fill(t.settings_input_bg)
         .border(0.5, t.control_border)
         .child(input);
     if let Some(w) = width {
@@ -368,7 +398,7 @@ pub(crate) fn quiet_badge(label: impl Into<String>, text_color: Color, t: &Pigco
     el().px(7.0)
         .py(2.0)
         .radius(6.0)
-        .fill(t.field_bg)
+        .fill(t.settings_badge_bg)
         .child(text(label.into()).font(t.ty_small).color(text_color))
 }
 
@@ -401,11 +431,12 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     let bg_swatch = swatch_color(&bg_hex, t.content_bg);
     let fg_swatch = swatch_color(&fg_hex, t.text_primary);
 
-    // Helper: quiet flat hairline row matching ChatGPT Settings -> 外观
+    // Helper: macOS grouped card setting row
     let flat_row = |title: &'static str, desc: &'static str, control: El| {
         row()
             .w_full()
-            .min_h(56.0)
+            .min_h(54.0)
+            .px(16.0)
             .py(11.0)
             .gap(16.0)
             .center_y()
@@ -446,7 +477,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             } else if subtle {
                 Color::TRANSPARENT
             } else {
-                t.content_bg
+                t.settings_control_bg
             })
             .on_press(move |s: &mut DesktopState| {
                 if s.settings.appearance_open_menu == Some(menu_kind) {
@@ -823,32 +854,37 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     }
 
     // ---- 视觉风格 header (with optional [浅色 | 深色] slot selector when separate_light_dark is ON) ----
-    let mut style_header = row().w_full().center_y().gap(12.0).child(
-        text("视觉风格")
-            .font(t.ty_ui_medium)
-            .color(t.text_primary)
-            .grow(1.0),
-    );
-    if state.appearance.separate_light_dark {
-        style_header = style_header.child(build_inline_choice_pill(
+    let style_trailing = state.appearance.separate_light_dark.then(|| {
+        build_inline_choice_pill(
             "appearance-slot-picker",
             &[("浅色", false), ("深色", true)],
             editing_dark,
             t,
             |s, is_dark| s.set_appearance_editing_dark(is_dark),
-        ));
-    }
+        )
+    });
 
-    let primary_rows = col()
-        .key("settings-appearance-visual-style")
+    let primary_card_body = col()
         .w_full()
-        .child(style_header)
-        .child(el().h(8.0))
-        .child(hairline(t.hairline).w_full())
         .child(flat_row(
             "颜色模式",
             "使用浅色或深色模式，或跟随系统设置",
             mode_cards,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(flat_row(
+            "透明窗口",
+            "在窗口后显示模糊的桌面",
+            Switch::new(state.frosted_chrome)
+                .flat()
+                .label("透明窗口")
+                .hide_label()
+                .on_toggle(|s: &mut DesktopState| {
+                    s.frosted_chrome = !s.frosted_chrome;
+                    s.persist_ui_prefs();
+                })
+                .build(&t.kit)
+                .key("appearance-window-glass-toggle"),
         ))
         .child(hairline(t.hairline).w_full())
         .child(flat_row(
@@ -869,13 +905,17 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .child(hairline(t.hairline).w_full())
         .child(flat_row("字体", "设置菜单和控件的字体", ui_font_trigger));
 
+    let primary_rows = settings_group_section("视觉风格", style_trailing, primary_card_body, t)
+        .key("settings-appearance-visual-style");
+
     // ---- Bottom toggle row: `高级 >` / `高级 ⌄`  +  `重置为默认设置` ----
     let adv_open = state.settings.appearance_advanced_open;
     let adv_toggle_row = row()
         .key("appearance-advanced-bar")
         .w_full()
-        .pt(14.0)
-        .pb(10.0)
+        .px(4.0)
+        .pt(6.0)
+        .pb(2.0)
         .center_y()
         .child(instant_interactive(
             row()
@@ -944,12 +984,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             t,
         ))
         .child(primary_rows)
-        .child(
-            col()
-                .w_full()
-                .child(adv_toggle_row)
-                .child(hairline(t.hairline).w_full()),
-        );
+        .child(adv_toggle_row);
 
     // ---- Expanded `高级` Section (14 rows matching ChatGPT Screenshots 2–4) ----
     if adv_open {
@@ -1244,20 +1279,6 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             ))
             .child(hairline(t.hairline).w_full())
             .child(flat_row(
-                "半透明侧边栏",
-                "让背景透过侧边栏显示",
-                Switch::new(state.frosted_chrome)
-                    .flat()
-                    .label("半透明侧边栏")
-                    .hide_label()
-                    .on_toggle(|s: &mut DesktopState| {
-                        s.frosted_chrome = !s.frosted_chrome;
-                        s.persist_ui_prefs();
-                    })
-                    .build(&t.kit),
-            ))
-            .child(hairline(t.hairline).w_full())
-            .child(flat_row(
                 "对比度",
                 "调整文字和控件与背景的对比度",
                 contrast_control,
@@ -1320,7 +1341,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                     .build(&t.kit),
             ));
 
-        page = page.child(advanced_col);
+        page = page.child(settings_group_card(advanced_col, t));
     }
 
     page
@@ -1452,7 +1473,7 @@ fn build_color_mode_card(mode: ThemeMode, active: bool, t: &PigcodeTheme) -> El 
         .size(72.0, 50.0)
         .padding(if active { 2.0 } else { 1.0 })
         .radius(9.0)
-        .fill(t.content_bg)
+        .fill(t.settings_control_bg)
         .border(border_w, border_color)
         .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
             s.set_theme_mode(mode, tx);
@@ -1530,7 +1551,7 @@ fn build_hex_color_capsule(
         .gap(5.0)
         .center_y()
         .radius(16.0)
-        .fill(t.content_bg)
+        .fill(t.settings_input_bg)
         .border(
             0.5,
             if picker_open {
@@ -1735,7 +1756,7 @@ fn build_px_size_input(
                 .px(8.0)
                 .radius(8.0)
                 .center_y()
-                .fill(t.content_bg)
+                .fill(t.settings_input_bg)
                 .border(0.5, t.control_border)
                 .child(input),
         )
@@ -1901,42 +1922,43 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         |s| s.open_share_computer_dialog(false),
     );
 
-    let share_group = col()
-        .key("settings-pairing-card")
-        .w_full()
-        .child(settings_group_header("本机共享", None, t))
-        .child(
-            row()
-                .w_full()
-                .min_h(56.0)
-                .py(11.0)
-                .gap(12.0)
-                .center_y()
-                .child(icon(&icons::LAPTOP, 16.0).color(t.text_secondary))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("共享此电脑")
-                                .font(t.ty_ui_medium)
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            text(share_summary)
-                                .font(t.ty_caption)
-                                .color(if incoming_code.is_some() {
-                                    t.warning
-                                } else {
-                                    t.text_muted
-                                })
-                                .wrap(),
-                        ),
-                )
-                .child(share_btn),
-        );
+    let share_group = settings_group_section(
+        "本机共享",
+        None,
+        row()
+            .w_full()
+            .min_h(54.0)
+            .px(16.0)
+            .py(11.0)
+            .gap(12.0)
+            .center_y()
+            .child(icon(&icons::LAPTOP, 16.0).color(t.text_secondary))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("共享此电脑")
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary),
+                    )
+                    .child(
+                        text(share_summary)
+                            .font(t.ty_caption)
+                            .color(if incoming_code.is_some() {
+                                t.warning
+                            } else {
+                                t.text_muted
+                            })
+                            .wrap(),
+                    ),
+            )
+            .child(share_btn),
+        t,
+    )
+    .key("settings-pairing-card");
 
     // ---- Group 2: 默认运行主机 (Orca `RuntimeDefaultHostRow`) ----
     let selected_host = state
@@ -1964,7 +1986,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .fill(if default_menu_open {
             t.selected
         } else {
-            t.content_bg
+            t.settings_control_bg
         })
         .border(0.5, t.control_border)
         .on_press(|s: &mut DesktopState| {
@@ -2056,15 +2078,17 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         ));
     }
 
-    let default_host_group = col()
-        .w_full()
-        .child(settings_group_header("默认运行主机", None, t))
-        .child(settings_flat_row(
+    let default_host_group = settings_group_section(
+        "默认运行主机",
+        None,
+        settings_flat_row(
             "新建会话默认主机",
             "新建会话或项目时默认选中的执行主机，不影响已打开的会话",
             default_host_trigger,
             t,
-        ));
+        ),
+        t,
+    );
 
     // ---- Group 3: 远程主机列表 (Orca `RuntimeServerList`) ----
     let remote_hosts: Vec<_> = state.hosts.iter().filter(|h| !h.is_local).collect();
@@ -2075,20 +2099,14 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             .color(t.text_muted)
     });
 
-    let mut hosts_group = col()
-        .key("settings-hosts-list")
-        .w_full()
-        .child(settings_group_header(
-            "已添加的远程主机",
-            remote_count_badge,
-            t,
-        ));
+    let mut hosts_body = col().w_full();
 
     if remote_hosts.is_empty() {
-        hosts_group = hosts_group.child(
+        hosts_body = hosts_body.child(
             col()
                 .key("settings-remote-hosts-empty")
                 .w_full()
+                .px(16.0)
                 .py(28.0)
                 .gap(10.0)
                 .items_center()
@@ -2096,7 +2114,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     el().size(36.0, 36.0)
                         .radius(10.0)
                         .center()
-                        .fill(t.field_bg)
+                        .fill(t.settings_badge_bg)
                         .child(icon(&icons::HOST_NODE, 18.0).color(t.text_muted)),
                 )
                 .child(
@@ -2121,7 +2139,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     } else {
         for (idx, host) in remote_hosts.iter().enumerate() {
             if idx > 0 {
-                hosts_group = hosts_group.child(hairline(t.hairline).w_full());
+                hosts_body = hosts_body.child(hairline(t.hairline).w_full());
             }
             let hid_reconnect = host.id.clone();
             let hid_remove = host.id.clone();
@@ -2162,7 +2180,8 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             let host_row = row()
                 .key(format!("settings-host-{}", host.id))
                 .w_full()
-                .min_h(56.0)
+                .min_h(54.0)
+                .px(16.0)
                 .py(11.0)
                 .gap(12.0)
                 .center_y()
@@ -2188,9 +2207,12 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 )
                 .child(actions);
 
-            hosts_group = hosts_group.child(host_row);
+            hosts_body = hosts_body.child(host_row);
         }
     }
+
+    let hosts_group = settings_group_section("已添加的远程主机", remote_count_badge, hosts_body, t)
+        .key("settings-hosts-list");
 
     // ---- Mount active Orca-style modal dialog on `layer` ----
     if let Some(dialog) = &state.settings.remote_host_dialog {
@@ -3004,15 +3026,11 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     right_col = right_col.child(action_row);
 
     // Compact paired devices list inside Share modal (Orca `Active links / RuntimeAccessGrantList`).
-    let mut grants_col =
-        col()
-            .w_full()
-            .gap(4.0)
-            .child(settings_group_header("已授权设备", None, t));
+    let mut grants_body = col().w_full();
     if state.live_mode {
         if state.settings.devices.is_empty() {
-            grants_col = grants_col.child(
-                el().w_full().py(10.0).child(
+            grants_body = grants_body.child(
+                el().w_full().px(16.0).py(12.0).child(
                     text("暂无已配对的外部设备")
                         .font(t.ty_caption)
                         .color(t.text_muted),
@@ -3021,7 +3039,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         } else {
             for (idx, dev) in state.settings.devices.iter().enumerate() {
                 if idx > 0 {
-                    grants_col = grants_col.child(hairline(t.hairline).w_full());
+                    grants_body = grants_body.child(hairline(t.hairline).w_full());
                 }
                 let glyph = match dev.platform {
                     DevicePlatform::Ios | DevicePlatform::Android => &icons::SMARTPHONE,
@@ -3032,7 +3050,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     DeviceRole::Desktop => "桌面端",
                 };
                 let apns_configured = dev.role == DeviceRole::Mobile && device_has_apns_token(dev);
-                grants_col = grants_col.child(paired_device_row(
+                grants_body = grants_body.child(paired_device_row(
                     dev.device_id.0.clone(),
                     glyph,
                     dev.name.clone(),
@@ -3044,7 +3062,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             }
         }
     } else {
-        grants_col = grants_col.child(paired_device_row(
+        grants_body = grants_body.child(paired_device_row(
             "dev-iphone".into(),
             &icons::SMARTPHONE,
             "iPhone 16 Pro".into(),
@@ -3054,6 +3072,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             t,
         ));
     }
+    let grants_col = settings_group_section("已授权设备", None, grants_body, t);
 
     // Orca-style inline machine identity footer (`Shown to others as <Name> · Edit`).
     let footer_left = if state.settings.share_editing_name {
@@ -3298,9 +3317,8 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         "当前主机未开启远程终端能力"
     };
 
-    let channel_group = col()
+    let channel_body = col()
         .w_full()
-        .child(settings_group_header("连接通道", None, t))
         .child(settings_flat_row(
             "局域网直连（LAN）",
             lan_desc,
@@ -3386,15 +3404,14 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                     t,
                 )),
         );
+    let channel_group = settings_group_section("连接通道", None, channel_body, t);
 
-    let mut devices_group = col()
-        .w_full()
-        .child(settings_group_header("已配对设备", None, t));
+    let mut devices_body = col().w_full();
 
     if state.live_mode {
         if state.settings.devices.is_empty() {
-            devices_group = devices_group.child(
-                el().w_full().py(16.0).child(
+            devices_body = devices_body.child(
+                el().w_full().px(16.0).py(16.0).child(
                     text("尚未配对任何手机端或远程桌面设备")
                         .font(t.ty_caption)
                         .color(t.text_muted),
@@ -3403,7 +3420,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         } else {
             for (idx, dev) in state.settings.devices.iter().enumerate() {
                 if idx > 0 {
-                    devices_group = devices_group.child(hairline(t.hairline).w_full());
+                    devices_body = devices_body.child(hairline(t.hairline).w_full());
                 }
                 let glyph = match dev.platform {
                     DevicePlatform::Ios | DevicePlatform::Android => &icons::SMARTPHONE,
@@ -3423,7 +3440,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                     "离线".into()
                 };
                 let apns_configured = dev.role == DeviceRole::Mobile && device_has_apns_token(dev);
-                devices_group = devices_group.child(paired_device_row(
+                devices_body = devices_body.child(paired_device_row(
                     dev.device_id.0.clone(),
                     glyph,
                     dev.name.clone(),
@@ -3435,7 +3452,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             }
         }
     } else {
-        devices_group = devices_group
+        devices_body = devices_body
             .child(paired_device_row(
                 "dev-iphone".into(),
                 &icons::SMARTPHONE,
@@ -3463,11 +3480,11 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             .role("button")
             .cursor(t.interactive_cursor())
             .w_full()
-            .min_h(56.0)
+            .min_h(54.0)
+            .px(16.0)
             .py(11.0)
             .gap(12.0)
             .center_y()
-            .radius(8.0)
             .hover(t.hover)
             .press(t.selected)
             .on_press(|s: &mut DesktopState| {
@@ -3491,9 +3508,10 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(t.text_muted)),
     );
 
-    devices_group = devices_group
+    devices_body = devices_body
         .child(hairline(t.hairline).w_full())
         .child(pair_link);
+    let devices_group = settings_group_section("已配对设备", None, devices_body, t);
 
     col()
         .w_full()
@@ -3543,9 +3561,8 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         },
     );
 
-    let behavior_group = col()
+    let behavior_body = col()
         .w_full()
-        .child(settings_group_header("会话与工作台", None, t))
         .child(settings_flat_row(
             "启动时恢复上次会话",
             "重新打开 Pigcode 时自动回到上次所在的项目与会话",
@@ -3582,7 +3599,7 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 .h(26.0)
                 .radius(13.0)
                 .center()
-                .fill(t.field_bg)
+                .fill(t.settings_badge_bg)
                 .child(
                     text("动态多标签")
                         .font(t.ty_caption)
@@ -3590,6 +3607,7 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 ),
             t,
         ));
+    let behavior_group = settings_group_section("会话与工作台", None, behavior_body, t);
 
     let defaults_group = build_general_agent_defaults_group(state, t, layer);
     let about_group = build_general_about_and_update_group(state, t);
@@ -3653,7 +3671,11 @@ fn build_general_agent_defaults_group(
                     .gap(6.0)
                     .center_y()
                     .radius(16.0)
-                    .fill(if open { t.selected } else { t.content_bg })
+                    .fill(if open {
+                        t.selected
+                    } else {
+                        t.settings_control_bg
+                    })
                     .border(0.5, t.control_border)
                     .on_press(move |s: &mut DesktopState| {
                         s.general_defaults_menu = if s.general_defaults_menu == Some(menu_kind) {
@@ -3962,10 +3984,8 @@ fn build_general_agent_defaults_group(
         }
     }
 
-    let mut group = col()
-        .key("general-agent-defaults-group")
+    let mut body = col()
         .w_full()
-        .child(settings_group_header("默认 Agent 与回退", None, t))
         .child(settings_flat_row(
             "新建会话默认 Agent",
             "未设置项目级覆盖时，新建会话默认选中的 Agent 实例与模型（右键侧栏项目可单独覆盖）",
@@ -3989,7 +4009,7 @@ fn build_general_agent_defaults_group(
                 .map_or_else(|| sel.instance_id.clone(), |a| a.display_name.clone());
             let hid_c = host_id.0.clone();
             let pid_c = pid.clone();
-            group = group
+            body = body
                 .child(hairline(t.hairline).w_full())
                 .child(settings_flat_row(
                     format!("项目覆盖 · {proj_name}"),
@@ -4006,7 +4026,7 @@ fn build_general_agent_defaults_group(
         }
     }
 
-    group
+    settings_group_section("默认 Agent 与回退", None, body, t).key("general-agent-defaults-group")
 }
 
 fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -4066,7 +4086,8 @@ fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) 
     let version_row = row()
         .key("general-current-version-row")
         .w_full()
-        .min_h(56.0)
+        .min_h(54.0)
+        .px(16.0)
         .py(11.0)
         .gap(16.0)
         .center_y()
@@ -4103,11 +4124,7 @@ fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) 
             |s| s.check_app_updates(false),
         ));
 
-    let mut group = col()
-        .key("general-about-update-group")
-        .w_full()
-        .child(settings_group_header("关于与更新", None, t))
-        .child(version_row);
+    let mut body = col().w_full().child(version_row);
 
     if let Some(release) = state.settings.app_update.available_release() {
         let mut action_btns = row().gap(8.0).center_y();
@@ -4129,7 +4146,7 @@ fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) 
                         .px(12.0)
                         .radius(16.0)
                         .center()
-                        .fill(t.field_bg)
+                        .fill(t.settings_badge_bg)
                         .child(text("下载中…").font(t.ty_caption).color(t.text_muted)),
                 );
             }
@@ -4176,7 +4193,8 @@ fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) 
         let update_detail_row = row()
             .key("general-update-available-row")
             .w_full()
-            .min_h(56.0)
+            .min_h(54.0)
+            .px(16.0)
             .py(11.0)
             .gap(16.0)
             .center_y()
@@ -4196,12 +4214,12 @@ fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) 
             )
             .child(action_btns);
 
-        group = group
+        body = body
             .child(hairline(t.hairline).w_full())
             .child(update_detail_row);
     }
 
-    group
+    body = body
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "启动时自动检查更新",
@@ -4230,7 +4248,9 @@ fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) 
                 |s| s.open_onboarding_modal(),
             ),
             t,
-        ))
+        ));
+
+    settings_group_section("关于与更新", None, body, t).key("general-about-update-group")
 }
 
 fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -4258,7 +4278,7 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             .size(26.0, 26.0)
             .radius(13.0)
             .center()
-            .fill(t.content_bg)
+            .fill(t.settings_control_bg)
             .border(
                 if selected { 2.0 } else { 1.0 },
                 if selected {
@@ -4302,9 +4322,8 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .map(|p| format!("数据目录：{}", p.display()))
         .unwrap_or_else(|| "通过本地内核或 E2EE 通道保持项目与 PTY 持久运行".into());
 
-    let mut identity_group = col()
+    let identity_body = col()
         .w_full()
-        .child(settings_group_header("主机身份与状态", None, t))
         .child(settings_flat_row(
             "主机显示名称",
             "在手机端与其他远程桌面端展示的当前主机名称",
@@ -4343,14 +4362,15 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         ));
 
+    let mut identity_group = settings_group_section("主机身份与状态", None, identity_body, t);
+
     if let Some(err) = &state.local_host_error {
         identity_group = identity_group.child(
             el().w_full()
-                .mt(8.0)
                 .px(12.0)
                 .py(10.0)
                 .radius(10.0)
-                .fill(t.field_bg)
+                .fill(t.settings_card_bg)
                 .border(0.5, t.danger.alpha(0.5))
                 .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
         );
@@ -4367,23 +4387,8 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         _ => "未配置",
     };
 
-    let relay_group = col()
-        .key("settings-relay-card")
+    let relay_body = col()
         .w_full()
-        .child(settings_group_header(
-            "盲转中继（Relay）",
-            Some(status_dot_label(
-                relay_connected.then_some(t.success),
-                relay_status_txt,
-                if relay_connected {
-                    t.success
-                } else {
-                    t.text_secondary
-                },
-                t,
-            )),
-            t,
-        ))
         .child(settings_flat_row(
             "中继地址",
             "跨网访问与手机端推送使用的盲转中继服务 URL",
@@ -4417,7 +4422,8 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(
             row()
                 .w_full()
-                .pt(12.0)
+                .px(16.0)
+                .py(12.0)
                 .justify_end()
                 .center_y()
                 .gap(8.0)
@@ -4435,6 +4441,22 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                     |s| s.save_relay_config(),
                 )),
         );
+    let relay_group = settings_group_section(
+        "盲转中继（Relay）",
+        Some(status_dot_label(
+            relay_connected.then_some(t.success),
+            relay_status_txt,
+            if relay_connected {
+                t.success
+            } else {
+                t.text_secondary
+            },
+            t,
+        )),
+        relay_body,
+        t,
+    )
+    .key("settings-relay-card");
 
     col()
         .w_full()
@@ -4474,7 +4496,8 @@ fn paired_device_row(
     row()
         .key(format!("paired-dev-{device_id}"))
         .w_full()
-        .min_h(56.0)
+        .min_h(54.0)
+        .px(16.0)
         .py(11.0)
         .gap(12.0)
         .center_y()

@@ -17,7 +17,7 @@ use crate::ui::icons;
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, mount_settings_modal, pill_primary_btn,
     pill_secondary_btn, quiet_badge, quiet_text_btn, section_header, settings_field_input,
-    settings_flat_row, settings_group_header, status_dot_label,
+    settings_flat_row, settings_group_section, status_dot_label,
 };
 use crate::ui::theme::PigcodeTheme;
 
@@ -84,7 +84,11 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             .gap(6.0)
             .center_y()
             .radius(16.0)
-            .fill(if menu_open { t.selected } else { t.content_bg })
+            .fill(if menu_open {
+                t.selected
+            } else {
+                t.settings_control_bg
+            })
             .border(0.5, t.control_border)
             .on_press(|s: &mut DesktopState| {
                 s.settings.mcp_project_menu_open = !s.settings.mcp_project_menu_open;
@@ -162,22 +166,10 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .collect();
 
     // Group 1: Managed MCP Servers
-    let mut managed_group =
-        col()
-            .key("settings-mcp-managed-group")
-            .w_full()
-            .child(settings_group_header(
-                "已托管服务器",
-                Some(
-                    text(format!("{} 项", managed.len()))
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
-                t,
-            ));
+    let mut managed_body = col().w_full();
     if managed.is_empty() {
-        managed_group = managed_group.child(
-            el().w_full().py(16.0).child(
+        managed_body = managed_body.child(
+            el().w_full().px(16.0).py(16.0).child(
                 text("暂无托管 MCP 服务器，点击右上角「+ 添加服务器」或「导入 JSON」快速配置")
                     .font(t.ty_caption)
                     .color(t.text_muted),
@@ -186,30 +178,29 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     } else {
         for (idx, (entry, dups)) in managed.iter().enumerate() {
             if idx > 0 {
-                managed_group = managed_group.child(hairline(t.hairline).w_full());
+                managed_body = managed_body.child(hairline(t.hairline).w_full());
             }
-            managed_group =
-                managed_group.child(build_mcp_server_row(entry, dups, &host_projects, state, t));
+            managed_body =
+                managed_body.child(build_mcp_server_row(entry, dups, &host_projects, state, t));
         }
     }
+    let managed_group = settings_group_section(
+        "已托管服务器",
+        Some(
+            text(format!("{} 项", managed.len()))
+                .font(t.ty_small)
+                .color(t.text_muted),
+        ),
+        managed_body,
+        t,
+    )
+    .key("settings-mcp-managed-group");
 
     // Group 2: External Read-Only Discovery
-    let mut external_group =
-        col()
-            .key("settings-mcp-external-group")
-            .w_full()
-            .child(settings_group_header(
-                "外部发现（只读合并）",
-                Some(
-                    text(format!("{} 项", external.len()))
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
-                t,
-            ));
+    let mut external_body = col().w_full();
     if external.is_empty() {
-        external_group = external_group.child(
-            el().w_full().py(14.0).child(
+        external_body = external_body.child(
+            el().w_full().px(16.0).py(16.0).child(
                 text("未在 .mcp.json、Claude Code、Codex、OpenCode 或 Cursor 发现外部 MCP 配置")
                     .font(t.ty_caption)
                     .color(t.text_muted),
@@ -218,13 +209,13 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     } else {
         for (idx, (entry, dups)) in external.iter().enumerate() {
             if idx > 0 {
-                external_group = external_group.child(hairline(t.hairline).w_full());
+                external_body = external_body.child(hairline(t.hairline).w_full());
             }
-            external_group =
-                external_group.child(build_mcp_server_row(entry, dups, &host_projects, state, t));
+            external_body =
+                external_body.child(build_mcp_server_row(entry, dups, &host_projects, state, t));
         }
-        external_group = external_group.child(
-            el().w_full().pt(8.0).child(
+        external_body = external_body.child(hairline(t.hairline).w_full()).child(
+            el().w_full().px(16.0).py(10.0).child(
                 text("仅在运行时只读合并并在宿主机覆盖启停状态，绝不改写外部配置文件。")
                     .font(t.ty_small)
                     .color(t.text_muted),
@@ -244,10 +235,11 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 .path
                 .as_deref()
                 .unwrap_or(file_diag.source_kind.as_str());
-            external_group = external_group.child(
+            external_body = external_body.child(hairline(t.hairline).w_full()).child(
                 row()
                     .w_full()
-                    .pt(8.0)
+                    .px(16.0)
+                    .py(10.0)
                     .gap(6.0)
                     .center_y()
                     .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.warning))
@@ -260,26 +252,26 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             );
         }
     }
+    let external_group = settings_group_section(
+        "外部发现（只读合并）",
+        Some(
+            text(format!("{} 项", external.len()))
+                .font(t.ty_small)
+                .color(t.text_muted),
+        ),
+        external_body,
+        t,
+    )
+    .key("settings-mcp-external-group");
 
     // Group 3: Built-in Bridge & Toggleable Built-in Capabilities
-    let mut builtin_group =
-        col()
-            .key("settings-mcp-builtin-group")
-            .w_full()
-            .child(settings_group_header(
-                "内置能力与桥接",
-                Some(
-                    text("主机内置 · 支持按需启停")
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
-                t,
-            ));
+    let mut builtin_body = col().w_full();
     if builtin.is_empty() {
-        builtin_group = builtin_group.child(
+        builtin_body = builtin_body.child(
             row()
                 .w_full()
-                .min_h(56.0)
+                .min_h(54.0)
+                .px(16.0)
                 .py(11.0)
                 .gap(16.0)
                 .center_y()
@@ -305,12 +297,23 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     } else {
         for (idx, entry) in builtin.iter().enumerate() {
             if idx > 0 {
-                builtin_group = builtin_group.child(hairline(t.hairline).w_full());
+                builtin_body = builtin_body.child(hairline(t.hairline).w_full());
             }
-            builtin_group =
-                builtin_group.child(build_mcp_server_row(entry, &[], &host_projects, state, t));
+            builtin_body =
+                builtin_body.child(build_mcp_server_row(entry, &[], &host_projects, state, t));
         }
     }
+    let builtin_group = settings_group_section(
+        "内置能力与桥接",
+        Some(
+            text("主机内置 · 支持按需启停")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        ),
+        builtin_body,
+        t,
+    )
+    .key("settings-mcp-builtin-group");
 
     // Mount active modal if open.
     match state.settings.mcp_modal {
@@ -583,7 +586,8 @@ fn build_mcp_server_row(
     let head = row()
         .key(format!("mcp-row-{}", entry.id))
         .w_full()
-        .min_h(56.0)
+        .min_h(54.0)
+        .px(16.0)
         .py(11.0)
         .gap(12.0)
         .center_y()
@@ -763,7 +767,8 @@ fn build_mcp_server_row(
 
     let detail_wrap = row()
         .w_full()
-        .pl(20.0)
+        .pl(36.0)
+        .pr(16.0)
         .pb(12.0)
         .gap(12.0)
         .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())

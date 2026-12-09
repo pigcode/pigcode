@@ -788,6 +788,7 @@ impl CodeSyntaxPalette {
 #[derive(Clone)]
 pub struct PigcodeTheme {
     pub dark: bool,
+    pub window_glass: bool,
     pub pointer_cursor: bool,
     pub reduce_motion: bool,
     pub kit: Kit,
@@ -797,9 +798,26 @@ pub struct PigcodeTheme {
     pub frost_veil: Color,
     pub search_bg: Color,
     pub search_hover: Color,
+    pub rail_hover: Color,
     pub rail_active: Color,
     // Unified content surfaces
     pub content_bg: Color,
+    /// Fill for the unified rounded content container (`content_bg` when solid, translucent
+    /// OpenBot glass card fill when transparent window mode is enabled).
+    pub container_bg: Color,
+    /// Crisp 1px top border rim around the unified rounded content container.
+    pub container_border: Color,
+    /// Fill for top-level panes inside the unified container (`Color::TRANSPARENT` in transparent
+    /// window mode so desktop blur shines cleanly without stacked alpha muddiness).
+    pub pane_bg: Color,
+    /// macOS System Settings grouped bordered card background, border, and inner controls.
+    pub settings_card_bg: Color,
+    pub settings_card_border: Color,
+    pub settings_control_bg: Color,
+    pub settings_input_bg: Color,
+    pub settings_badge_bg: Color,
+    /// Chat composer pill fill (solid `#212121` / `#FFFFFF`, or translucent glass in glass mode).
+    pub composer_bg: Color,
     pub elevated_bg: Color,
     pub field_bg: Color,
     pub code_inset_bg: Color,
@@ -886,6 +904,16 @@ impl PigcodeTheme {
         accent: AccentPreset,
         appearance: &AppearanceConfig,
     ) -> Self {
+        Self::build_with_appearance_and_glass(dark, accent, appearance, false)
+    }
+
+    #[must_use]
+    pub fn build_with_appearance_and_glass(
+        dark: bool,
+        accent: AccentPreset,
+        appearance: &AppearanceConfig,
+        window_glass: bool,
+    ) -> Self {
         let slot = appearance.slot(dark);
         let bg_hex = slot.effective_bg_hex(dark);
         let fg_hex = slot.effective_fg_hex(dark);
@@ -930,51 +958,78 @@ impl PigcodeTheme {
                 // Exact OpenBot `--openbot-bg-frame: #0d0d0d` obsidian outer frame.
                 (0x0D, 0x0D, 0x0D)
             } else {
-                (0xF5, 0xF5, 0xF5)
+                // Exact OpenBot light `--openbot-bg-frame: #e8e8eb`.
+                (0xE8, 0xE8, 0xEB)
             }
         } else if dark {
             blend_rgb(bg_rgb, (0x05, 0x05, 0x05), 0.40)
         } else {
-            blend_rgb(bg_rgb, fg_rgb, 0.04)
+            blend_rgb(bg_rgb, fg_rgb, 0.06)
         };
         let ring_bg = hex_rgb(ring_rgb.0, ring_rgb.1, ring_rgb.2);
 
+        // OpenBot `data-openbot-window-glass` translucent outer shell veil:
+        // grounds the behind-window `NSVisualEffectView` into a smoky dark/light frame so higher
+        // surfaces (`container_bg`, `settings_card_bg`, `composer_bg`) step cleanly upward in
+        // luminance without double-stacking dark alpha.
         let frost_veil = if dark {
-            // Deep obsidian veil over macOS `SystemMaterial::Sidebar` keeps the dark outer shell
-            // faithful to OpenBot's `#0D0D0D` frame even above bright white background windows,
-            // avoiding focus/blur luminance jumps while retaining subtle ambient glass sheen.
-            hex_rgba(ring_rgb.0, ring_rgb.1, ring_rgb.2, 0.94)
+            hex_rgba(ring_rgb.0, ring_rgb.1, ring_rgb.2, 0.50)
         } else {
-            hex_rgba(bg_rgb.0, bg_rgb.1, bg_rgb.2, 0.46)
+            hex_rgba(ring_rgb.0, ring_rgb.1, ring_rgb.2, 0.36)
         };
         let search_bg = if dark {
-            if is_default_surfaces {
+            if window_glass {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.06)
+            } else if is_default_surfaces {
                 hex_rgb(0x1A, 0x1A, 0x1A)
             } else {
                 hex_rgba(0xFF, 0xFF, 0xFF, 0.055)
             }
+        } else if window_glass {
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.52)
         } else {
-            hex_rgba(0xFF, 0xFF, 0xFF, 0.64)
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.72)
         };
         let search_hover = if dark {
-            if is_default_surfaces {
+            if window_glass {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.10)
+            } else if is_default_surfaces {
                 hex_rgb(0x24, 0x24, 0x24)
             } else {
                 hex_rgba(0xFF, 0xFF, 0xFF, 0.095)
             }
+        } else if window_glass {
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.78)
         } else {
-            hex_rgba(0xFF, 0xFF, 0xFF, 0.88)
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.92)
+        };
+        let rail_hover = if dark {
+            if window_glass {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.07)
+            } else if is_default_surfaces {
+                hex_rgb(0x24, 0x24, 0x24)
+            } else {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.07)
+            }
+        } else if window_glass {
+            hex_rgba(0x14, 0x14, 0x14, 0.06)
+        } else {
+            hex_rgba(0x00, 0x00, 0x00, 0.05)
         };
         let rail_active = if dark {
-            if is_default_surfaces {
+            if window_glass {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.11)
+            } else if is_default_surfaces {
                 // Exact OpenBot `--openbot-bg-control-active: #2a2a2a` active rail capsule.
                 hex_rgb(0x2A, 0x2A, 0x2A)
             } else {
                 let c = blend_rgb(ring_rgb, (0xFF, 0xFF, 0xFF), 0.12);
                 hex_rgb(c.0, c.1, c.2)
             }
+        } else if window_glass {
+            hex_rgba(0x14, 0x14, 0x14, 0.09)
         } else {
-            hex_rgba(0x00, 0x00, 0x00, (0.07 * cf).clamp(0.04, 0.16))
+            hex_rgba(0x00, 0x00, 0x00, (0.075 * cf).clamp(0.04, 0.16))
         };
         let elevated_rgb = if is_default_surfaces {
             if dark {
@@ -1001,6 +1056,80 @@ impl PigcodeTheme {
             blend_rgb(bg_rgb, fg_rgb, 0.04)
         };
         let field_bg = hex_rgb(field_rgb.0, field_rgb.1, field_rgb.2);
+
+        let container_bg = if window_glass {
+            if dark {
+                if is_default_surfaces {
+                    // Subtle frosted lift above `frost_veil` so the inner workspace container
+                    // stays brighter than the darker outer frame while desktop blur shines through.
+                    hex_rgba(0xFF, 0xFF, 0xFF, 0.045)
+                } else {
+                    content_bg.alpha(0.32)
+                }
+            } else {
+                content_bg.alpha(0.54)
+            }
+        } else {
+            content_bg
+        };
+        let container_border = if dark {
+            hex_rgba(0xFF, 0xFF, 0xFF, if window_glass { 0.12 } else { 0.095 })
+        } else {
+            hex_rgba(0x14, 0x14, 0x14, if window_glass { 0.11 } else { 0.095 })
+        };
+        let pane_bg = if window_glass {
+            Color::TRANSPARENT
+        } else {
+            content_bg
+        };
+        let settings_card_bg = if dark {
+            if window_glass {
+                // Crisp frosted elevation above `container_bg` matching macOS Dark Glass cards.
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.045)
+            } else {
+                field_bg
+            }
+        } else if window_glass {
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.62)
+        } else {
+            // Crisp white macOS System Settings card over `#FFFFFF` / subtle tinted canvas.
+            hex_rgb(0xFF, 0xFF, 0xFF)
+        };
+        let settings_card_border = if dark {
+            hex_rgba(0xFF, 0xFF, 0xFF, if window_glass { 0.10 } else { 0.09 })
+        } else {
+            hex_rgba(0x14, 0x14, 0x14, 0.095)
+        };
+        let settings_control_bg = if dark {
+            hex_rgba(0xFF, 0xFF, 0xFF, if window_glass { 0.07 } else { 0.045 })
+        } else if window_glass {
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.68)
+        } else {
+            hex_rgb(0xFF, 0xFF, 0xFF)
+        };
+        let settings_input_bg = if dark {
+            hex_rgba(0x00, 0x00, 0x00, if window_glass { 0.24 } else { 0.20 })
+        } else if window_glass {
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.72)
+        } else {
+            hex_rgb(0xFF, 0xFF, 0xFF)
+        };
+        let settings_badge_bg = if dark {
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.08)
+        } else {
+            hex_rgba(0x14, 0x14, 0x14, 0.05)
+        };
+        let composer_bg = if dark {
+            if window_glass {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.055)
+            } else {
+                field_bg
+            }
+        } else if window_glass {
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.68)
+        } else {
+            content_bg
+        };
 
         let code_inset_rgb = if is_default_surfaces {
             if dark {
@@ -1135,29 +1264,54 @@ impl PigcodeTheme {
         let cv_hairline = hairline.alpha(hairline.a * 0.72);
         let cv_user_fill = if is_default_surfaces {
             if dark {
-                // Exact OpenBot `--openbot-bg-control-active` / `--openbot-tabs-pill-bg: #2a2a2a`.
-                hex_rgb(0x2A, 0x2A, 0x2A)
+                // Exact OpenBot `--openbot-bg-control-active` (`#2A2A2A` solid, crisp frosted lift
+                // in Dark Glass so active rows, tabs, and user bubbles sit clearly above the canvas).
+                if window_glass {
+                    hex_rgba(0xFF, 0xFF, 0xFF, 0.09)
+                } else {
+                    hex_rgb(0x2A, 0x2A, 0x2A)
+                }
+            } else if window_glass {
+                hex_rgba(0x14, 0x14, 0x14, 0.07)
             } else {
                 hex_rgb(0xF2, 0xF2, 0xF2)
             }
         } else {
             let c = blend_rgb(bg_rgb, fg_rgb, if dark { 0.10 } else { 0.055 });
-            hex_rgb(c.0, c.1, c.2)
+            if window_glass {
+                hex_rgba(c.0, c.1, c.2, if dark { 0.42 } else { 0.65 })
+            } else {
+                hex_rgb(c.0, c.1, c.2)
+            }
         };
         let surface_active = cv_user_fill;
         let cv_code_block_bg = if is_default_surfaces {
             if dark {
-                // Exact OpenBot `--openbot-bg-native-canvas: #141414`.
-                hex_rgb(0x14, 0x14, 0x14)
+                // Exact OpenBot `--openbot-bg-native-canvas: #141414` (recessed dark well in glass).
+                if window_glass {
+                    hex_rgba(0x00, 0x00, 0x00, 0.28)
+                } else {
+                    hex_rgb(0x14, 0x14, 0x14)
+                }
+            } else if window_glass {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.55)
             } else {
                 hex_rgb(0xFC, 0xFC, 0xFC)
             }
         } else if dark {
             let c = blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.18);
-            hex_rgb(c.0, c.1, c.2)
+            if window_glass {
+                hex_rgba(c.0, c.1, c.2, 0.48)
+            } else {
+                hex_rgb(c.0, c.1, c.2)
+            }
         } else {
             let c = blend_rgb(bg_rgb, (0xFF, 0xFF, 0xFF), 0.35);
-            hex_rgb(c.0, c.1, c.2)
+            if window_glass {
+                hex_rgba(c.0, c.1, c.2, 0.55)
+            } else {
+                hex_rgb(c.0, c.1, c.2)
+            }
         };
         // `opencode-rune` `palette.rs:473`: `color-mix(in oklch, text-base 8%, transparent)`
         let cv_inline_code = text_primary.alpha(0.08);
@@ -1402,6 +1556,7 @@ impl PigcodeTheme {
 
         Self {
             dark,
+            window_glass,
             pointer_cursor: appearance.pointer_cursor,
             reduce_motion: matches!(appearance.reduce_motion, MotionPref::On),
             kit,
@@ -1410,8 +1565,18 @@ impl PigcodeTheme {
             frost_veil,
             search_bg,
             search_hover,
+            rail_hover,
             rail_active,
             content_bg,
+            container_bg,
+            container_border,
+            pane_bg,
+            settings_card_bg,
+            settings_card_border,
+            settings_control_bg,
+            settings_input_bg,
+            settings_badge_bg,
+            composer_bg,
             elevated_bg,
             field_bg,
             code_inset_bg,

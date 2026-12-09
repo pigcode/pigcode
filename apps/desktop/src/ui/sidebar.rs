@@ -26,7 +26,7 @@ use crate::ui::theme::{HostDotColor, PigcodeTheme, hex_rgba};
 pub fn build_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     match state.nav {
         PrimaryNav::Home => build_work_sidebar(state, t, layer),
-        PrimaryNav::Usage => el().w_full().h_full().fill(t.content_bg),
+        PrimaryNav::Usage => el().w_full().h_full().fill(t.pane_bg),
         PrimaryNav::Settings => build_settings_sidebar(state, t),
     }
 }
@@ -320,7 +320,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         .min_w(0.0)
         .h_full()
         .clip_rounded(0.0)
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .child(fixed_head)
         .child(scroll_body)
 }
@@ -1529,8 +1529,8 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
     let search = el()
         .w_full()
         .radius(8.0)
-        .fill(t.field_bg)
-        .border(0.5, t.hairline)
+        .fill(t.settings_input_bg)
+        .border(0.5, t.control_border)
         .child(
             TextInput::new(&state.settings.search_edit)
                 .plain()
@@ -1559,7 +1559,7 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .center_y()
         .radius(8.0)
         .cursor(t.interactive_cursor())
-        .fill(t.content_bg)
+        .fill(t.settings_control_bg)
         .border(0.5, t.control_border)
         .hover(t.hover)
         .on_press(|s: &mut DesktopState| {
@@ -1620,7 +1620,7 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .px(12.0)
         .py(12.0)
         .gap(4.0)
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .child(search)
         .child(
             el().px(8.0)

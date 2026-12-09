@@ -4235,6 +4235,79 @@ mod tests {
     }
 
     #[test]
+    fn openbot_window_glass_inner_container_border_and_macos_settings_cards() {
+        let appearance = ui::theme::AppearanceConfig::default();
+        let dark_solid = ui::theme::PigcodeTheme::build_with_appearance_and_glass(
+            true,
+            ui::theme::AccentPreset::Graphite,
+            &appearance,
+            false,
+        );
+        let dark_glass = ui::theme::PigcodeTheme::build_with_appearance_and_glass(
+            true,
+            ui::theme::AccentPreset::Graphite,
+            &appearance,
+            true,
+        );
+        let light_glass = ui::theme::PigcodeTheme::build_with_appearance_and_glass(
+            false,
+            ui::theme::AccentPreset::Graphite,
+            &appearance,
+            true,
+        );
+
+        // Glass mode makes pane fills transparent and container/settings cards translucent while
+        // keeping popovers/modals (`content_bg` & `elevated_bg`) strictly opaque.
+        assert_eq!(dark_solid.pane_bg.a, 1.0);
+        assert_eq!(dark_solid.container_bg.a, 1.0);
+        assert_eq!(dark_solid.settings_card_bg.a, 1.0);
+        assert!(dark_solid.container_border.a > 0.05);
+        assert!(dark_solid.settings_card_border.a > 0.05);
+
+        assert_eq!(dark_glass.pane_bg.a, 0.0);
+        assert!(dark_glass.container_bg.a > 0.02 && dark_glass.container_bg.a < 0.20);
+        assert!(dark_glass.settings_card_bg.a > 0.02 && dark_glass.settings_card_bg.a < 0.20);
+        assert_eq!(dark_glass.content_bg.a, 1.0);
+        assert_eq!(dark_glass.elevated_bg.a, 1.0);
+
+        assert_eq!(light_glass.pane_bg.a, 0.0);
+        assert!(light_glass.container_bg.a > 0.35 && light_glass.container_bg.a < 0.75);
+        assert!(light_glass.settings_card_bg.a > 0.45 && light_glass.settings_card_bg.a < 0.80);
+        assert_eq!(light_glass.content_bg.a, 1.0);
+        assert_eq!(light_glass.elevated_bg.a, 1.0);
+
+        // Mounted unified inner container always renders its dedicated top border rim, and
+        // Settings -> 外观 exposes the primary `透明窗口` toggle (`appearance-window-glass-toggle`).
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("unified-content-container-border").is_some(),
+            "expected unified inner container 1px border rim to be mounted"
+        );
+
+        rt.update(|s, _| s.open_settings(state::SettingsSection::Appearance));
+        rt.frame(0.0);
+        assert!(rt.state.frosted_chrome);
+        assert!(
+            rt.find("appearance-window-glass-toggle").is_some(),
+            "expected 透明窗口 toggle in primary Appearance card"
+        );
+        rt.click("appearance-window-glass-toggle");
+        rt.frame(0.0);
+        assert!(
+            !rt.state.frosted_chrome,
+            "toggling 透明窗口 switch must turn frosted_chrome off"
+        );
+        rt.click("appearance-window-glass-toggle");
+        rt.frame(0.0);
+        assert!(
+            rt.state.frosted_chrome,
+            "toggling 透明窗口 switch again must turn frosted_chrome back on"
+        );
+    }
+
+    #[test]
     fn m2_bottom_terminal_drawer_multi_tab_new_close_and_reopen_matches_electron() {
         let env = Env::new(false, 2.0);
         let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
@@ -8779,6 +8852,8 @@ mod tests {
             } else {
                 scene_active_thread_light(&mut s);
             }
+            // Verify opaque `surface_active` with transparent window glass turned off.
+            s.frosted_chrome = false;
             // Do NOT pre-expand inner items so we verify default-collapsed behavior first!
             configure_wave10_alignment_scene(&mut s, false);
 

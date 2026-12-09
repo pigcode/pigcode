@@ -41,7 +41,15 @@ use crate::ui::thread::PANEL_SPRING;
 
 pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let dark = state.theme_mode.resolve_dark(cx.system_dark());
-    let t = PigcodeTheme::build_with_appearance(dark, state.accent, &state.appearance);
+    let window_glass = state.frosted_chrome
+        && (cfg!(target_os = "macos")
+            || (cx.window_backdrop().is_active() && state.window_focused));
+    let t = PigcodeTheme::build_with_appearance_and_glass(
+        dark,
+        state.accent,
+        &state.appearance,
+        window_glass,
+    );
     let tip_font = TextStyle::new(11.5, 500.0)
         .family(t.ty_ui.family)
         .lh(16.0)
@@ -199,13 +207,22 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 
     let in_app_cua_pips = cua_pip_overlay::build_in_app_cua_floating_previews(state, &t);
 
+    // Non-hit top border rim drawn above inner panes so sidebar/main/workbench fills never paint
+    // over the 1px rounded container border (works identically in both solid and transparent glass
+    // window modes).
+    let container_border_rim = el()
+        .key("unified-content-container-border")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(12.0)
+        .border(1.0, t.container_border)
+        .a11y_hidden();
+
     let mut content_container = el()
         .key("unified-content-container")
         .w_full()
         .h_full()
         .radius(12.0)
-        .fill(t.content_bg)
-        .border(0.5, t.hairline)
+        .fill(t.container_bg)
         .clip_rounded(12.0)
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[2] > 320.0 {
@@ -221,6 +238,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         })
         .child(panes_row)
         .child(splitter_track)
+        .child(container_border_rim)
         .children(in_app_cua_pips);
     if !t.reduce_motion {
         content_container = content_container.motion(PANEL_SPRING);
@@ -286,12 +304,9 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 
     if state.frosted_chrome {
         if cfg!(target_os = "macos") {
-            // In transparent macOS windows (`WindowOptions { transparent: true }`):
-            // - Light mode uses lighter `Popover` vibrancy + bright veil so chrome stays crisp over
-            //   dark wallpapers.
-            // - Dark mode uses deeper `Sidebar` vibrancy + obsidian veil (`t.frost_veil`) so the
-            //   outer shell matches OpenBot's `#0D0D0D` frame over the `#1A1A1A` workspace even
-            //   above bright white background windows.
+            // OpenBot-style full transparent window mode: behind-window vibrancy spans the entire
+            // window (`Sidebar` in dark mode, `Popover` in light mode) while `frost_veil` and
+            // translucent `container_bg` tint the outer frame and inner workspace card.
             let mac_material = if dark {
                 SystemMaterial::Sidebar
             } else {

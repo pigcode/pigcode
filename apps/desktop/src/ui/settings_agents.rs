@@ -26,7 +26,7 @@ use crate::ui::icons;
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, mount_settings_modal, pill_primary_btn,
     pill_secondary_btn, quiet_badge, quiet_text_btn, settings_field_input, settings_flat_row,
-    settings_group_header, settings_secure_field_input, status_dot_label,
+    settings_group_section, settings_secure_field_input, status_dot_label,
 };
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
@@ -788,10 +788,7 @@ fn build_agent_auth_section(
         ),
     };
 
-    let mut section = col()
-        .key("settings-agent-auth-section")
-        .w_full()
-        .child(settings_group_header("认证与登录", None, t));
+    let mut section = col().w_full();
 
     match provider {
         MultiInstanceProvider::Antigravity => {
@@ -879,7 +876,8 @@ fn build_agent_auth_section(
                         row()
                             .key("agent-auth-status-row")
                             .w_full()
-                            .min_h(56.0)
+                            .min_h(54.0)
+                            .px(16.0)
                             .py(11.0)
                             .gap(16.0)
                             .center_y()
@@ -995,18 +993,12 @@ fn build_agent_auth_section(
                             ),
                             t,
                         ))
-                        .child(
-                            row()
-                                .w_full()
-                                .pt(10.0)
-                                .justify_end()
-                                .child(pill_primary_btn(
-                                    "agent-auth-save-btn",
-                                    "保存",
-                                    t,
-                                    move |s| s.save_agent_antigravity_auth_config(&iid_save),
-                                )),
-                        );
+                        .child(hairline(t.hairline).w_full())
+                        .child(row().w_full().px(16.0).py(12.0).justify_end().child(
+                            pill_primary_btn("agent-auth-save-btn", "保存", t, move |s| {
+                                s.save_agent_antigravity_auth_config(&iid_save)
+                            }),
+                        ));
                 }
             }
         }
@@ -1074,7 +1066,8 @@ fn build_agent_auth_section(
                         row()
                             .key("agent-auth-status-row")
                             .w_full()
-                            .min_h(56.0)
+                            .min_h(54.0)
+                            .px(16.0)
                             .py(11.0)
                             .gap(16.0)
                             .center_y()
@@ -1112,6 +1105,7 @@ fn build_agent_auth_section(
                         .child(
                             col()
                                 .w_full()
+                                .px(16.0)
                                 .py(11.0)
                                 .gap(8.0)
                                 .child(text("快捷预设").font(t.ty_ui_medium).color(t.text_primary))
@@ -1157,18 +1151,12 @@ fn build_agent_auth_section(
                             ),
                             t,
                         ))
-                        .child(
-                            row()
-                                .w_full()
-                                .pt(10.0)
-                                .justify_end()
-                                .child(pill_primary_btn(
-                                    "agent-auth-save-btn",
-                                    "保存",
-                                    t,
-                                    move |s| s.save_agent_claude_gateway_config(&iid_save),
-                                )),
-                        );
+                        .child(hairline(t.hairline).w_full())
+                        .child(row().w_full().px(16.0).py(12.0).justify_end().child(
+                            pill_primary_btn("agent-auth-save-btn", "保存", t, move |s| {
+                                s.save_agent_claude_gateway_config(&iid_save)
+                            }),
+                        ));
                 }
             }
         }
@@ -1239,7 +1227,8 @@ fn build_agent_auth_section(
                         row()
                             .key("agent-auth-status-row")
                             .w_full()
-                            .min_h(56.0)
+                            .min_h(54.0)
+                            .px(16.0)
                             .py(11.0)
                             .gap(16.0)
                             .center_y()
@@ -1306,18 +1295,12 @@ fn build_agent_auth_section(
                             ),
                             t,
                         ))
-                        .child(
-                            row()
-                                .w_full()
-                                .pt(10.0)
-                                .justify_end()
-                                .child(pill_primary_btn(
-                                    "agent-auth-save-btn",
-                                    "保存",
-                                    t,
-                                    move |s| s.save_agent_codex_gateway_config(&iid_save),
-                                )),
-                        );
+                        .child(hairline(t.hairline).w_full())
+                        .child(row().w_full().px(16.0).py(12.0).justify_end().child(
+                            pill_primary_btn("agent-auth-save-btn", "保存", t, move |s| {
+                                s.save_agent_codex_gateway_config(&iid_save)
+                            }),
+                        ));
                 }
             }
         }
@@ -1325,10 +1308,11 @@ fn build_agent_auth_section(
     }
 
     if let Some(err) = &draft.auth_error {
-        section = section.child(
+        section = section.child(hairline(t.hairline).w_full()).child(
             row()
                 .w_full()
-                .pt(8.0)
+                .px(16.0)
+                .py(10.0)
                 .gap(6.0)
                 .center_y()
                 .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.danger))
@@ -1336,7 +1320,7 @@ fn build_agent_auth_section(
         );
     }
 
-    Some(section)
+    Some(settings_group_section("认证与登录", None, section, t).key("settings-agent-auth-section"))
 }
 
 fn build_active_auth_flow_strip(
@@ -1347,6 +1331,7 @@ fn build_active_auth_flow_strip(
     let mut strip = col()
         .key("agent-auth-flow-panel")
         .w_full()
+        .px(16.0)
         .py(12.0)
         .gap(10.0);
 
@@ -1403,7 +1388,7 @@ fn build_active_auth_flow_strip(
                             .gap(6.0)
                             .center_y()
                             .radius(15.0)
-                            .fill(t.content_bg)
+                            .fill(t.settings_control_bg)
                             .border(0.5, t.control_border)
                             .hover(t.hover)
                             .press(t.selected)
@@ -1431,7 +1416,7 @@ fn build_active_auth_flow_strip(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .fill(t.content_bg)
+                .fill(t.settings_input_bg)
                 .border(0.5, t.control_border)
                 .child(
                     TextInput::new(&flow.code_input)
@@ -1516,7 +1501,7 @@ fn build_active_auth_flow_strip(
                             .gap(6.0)
                             .center_y()
                             .radius(15.0)
-                            .fill(t.content_bg)
+                            .fill(t.settings_control_bg)
                             .border(0.5, t.control_border)
                             .hover(t.hover)
                             .press(t.selected)
@@ -1549,7 +1534,7 @@ fn build_active_auth_flow_strip(
                             .gap(6.0)
                             .center_y()
                             .radius(15.0)
-                            .fill(t.content_bg)
+                            .fill(t.settings_control_bg)
                             .border(0.5, t.control_border)
                             .hover(t.hover)
                             .press(t.selected)
@@ -1677,7 +1662,11 @@ fn build_claude_preset_pills(
             .px(10.0)
             .center()
             .radius(13.0)
-            .fill(if active { t.selected } else { t.content_bg })
+            .fill(if active {
+                t.selected
+            } else {
+                t.settings_control_bg
+            })
             .border(0.5, if active { t.control_border } else { t.hairline })
             .on_press(move |s: &mut DesktopState| on_pick(s, id))
             .child(text(label).font(t.ty_caption).color(if active {
@@ -1746,10 +1735,8 @@ fn build_agent_identity_section(
         ));
     }
 
-    col()
-        .key("settings-agent-identity-section")
+    let body = col()
         .w_full()
-        .child(settings_group_header("外观与标识", None, t))
         .child(settings_flat_row(
             "显示名称",
             "在侧栏、消息栏与模型选择器中展示的实例名称",
@@ -1770,7 +1757,9 @@ fn build_agent_identity_section(
             "多开并行时作为图标右下角徽标色，在侧栏、消息栏与模型选择器中区分实例",
             dots,
             t,
-        ))
+        ));
+
+    settings_group_section("外观与标识", None, body, t).key("settings-agent-identity-section")
 }
 
 fn build_agent_version_section(
@@ -1915,7 +1904,7 @@ fn build_agent_version_section(
                 .gap(6.0)
                 .center_y()
                 .radius(15.0)
-                .fill(t.content_bg)
+                .fill(t.settings_control_bg)
                 .border(0.5, t.control_border)
                 .hover(t.hover)
                 .press(t.selected)
@@ -1948,11 +1937,10 @@ fn build_agent_version_section(
         )
     };
 
-    let mut group = col()
-        .key(format!("settings-agent-version-{}", agent.id))
-        .w_full()
-        .child(settings_group_header("版本与更新", header_action, t))
-        .child(settings_flat_row("当前版本", version_desc, row1_control, t));
+    let mut group =
+        col()
+            .w_full()
+            .child(settings_flat_row("当前版本", version_desc, row1_control, t));
 
     if supports_pinning {
         let available_versions: &[String] =
@@ -1982,7 +1970,7 @@ fn build_agent_version_section(
                 .fill(if picker_open {
                     t.selected
                 } else {
-                    t.content_bg
+                    t.settings_control_bg
                 })
                 .border(0.5, t.control_border)
                 .on_press(|s: &mut DesktopState| {
@@ -2082,7 +2070,7 @@ fn build_agent_version_section(
             .px(10.0)
             .radius(8.0)
             .center_y()
-            .fill(t.content_bg)
+            .fill(t.settings_input_bg)
             .border(0.5, t.control_border)
             .child(
                 TextInput::new(&state.settings.agent_version_target_input)
@@ -2129,6 +2117,7 @@ fn build_agent_version_section(
                 .key("agent-version-manual-cmd-row")
                 .w_full()
                 .min_h(52.0)
+                .px(16.0)
                 .py(10.0)
                 .gap(14.0)
                 .center_y()
@@ -2161,7 +2150,7 @@ fn build_agent_version_section(
                         .gap(5.0)
                         .center_y()
                         .radius(14.0)
-                        .fill(t.content_bg)
+                        .fill(t.settings_control_bg)
                         .border(0.5, t.control_border)
                         .hover(t.hover)
                         .press(t.selected)
@@ -2183,6 +2172,7 @@ fn build_agent_version_section(
             row()
                 .key("agent-version-notice-strip")
                 .w_full()
+                .px(16.0)
                 .py(9.0)
                 .gap(12.0)
                 .center_y()
@@ -2202,7 +2192,8 @@ fn build_agent_version_section(
         );
     }
 
-    group
+    settings_group_section("版本与更新", header_action, group, t)
+        .key(format!("settings-agent-version-{}", agent.id))
 }
 
 /// Formats remaining quota percentage cleanly (`4%` or `4.5%`).
@@ -2283,18 +2274,7 @@ fn build_agent_models_section(
         })
         .unwrap_or_else(|| "跟随 CLI 默认".to_owned());
 
-    let mut group = col()
-        .key(format!("settings-agent-models-{}", agent.id))
-        .w_full()
-        .child(settings_group_header(
-            "模型管理",
-            Some(
-                text(format!("默认：{current_default_label}"))
-                    .font(t.ty_small)
-                    .color(t.text_muted),
-            ),
-            t,
-        ));
+    let mut group = col().w_full();
 
     if agent.models.is_empty() {
         let probing = state.settings.agent_probing_ids.contains(&agent.id);
@@ -2315,6 +2295,7 @@ fn build_agent_models_section(
             row()
                 .key("agent-models-empty-row")
                 .w_full()
+                .px(16.0)
                 .py(14.0)
                 .gap(12.0)
                 .center_y()
@@ -2366,7 +2347,7 @@ fn build_agent_models_section(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .fill(t.content_bg)
+                .fill(t.settings_input_bg)
                 .border(0.5, t.control_border)
                 .child(
                     TextInput::new(&state.settings.agent_detail.model_filter_edit)
@@ -2386,8 +2367,8 @@ fn build_agent_models_section(
             let mut filter_bar = row()
                 .key("agent-models-filter-bar")
                 .w_full()
-                .pt(10.0)
-                .pb(6.0)
+                .px(16.0)
+                .py(10.0)
                 .gap(8.0)
                 .center_y()
                 .child(filter_input)
@@ -2401,13 +2382,14 @@ fn build_agent_models_section(
                     |s| s.settings.agent_detail.model_filter_edit.replace_text(""),
                 ));
             }
-            group = group.child(filter_bar);
+            group = group.child(filter_bar).child(hairline(t.hairline).w_full());
         }
 
         if filtered.is_empty() {
             group = group.child(
                 el().key("agent-models-filter-empty")
                     .w_full()
+                    .px(16.0)
                     .py(14.0)
                     .child(
                         text("没有找到匹配的模型，请调整关键词或点击清除")
@@ -2574,11 +2556,10 @@ fn build_agent_models_section(
                 .cursor(cursor)
                 .w_full()
                 .min_h(46.0)
-                .px(6.0)
+                .px(16.0)
                 .py(7.0)
                 .gap(10.0)
                 .center_y()
-                .radius(6.0)
                 .on_press(move |s: &mut DesktopState| {
                     s.set_agent_default_model(&iid_default, Some(mid_default.clone()));
                 })
@@ -2601,7 +2582,7 @@ fn build_agent_models_section(
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .fill(t.content_bg)
+        .fill(t.settings_input_bg)
         .border(0.5, t.control_border)
         .child(
             TextInput::new(&state.settings.agent_detail.new_model_edit)
@@ -2632,10 +2613,11 @@ fn build_agent_models_section(
                 .key("agent-add-model-input"),
         );
 
-    group.child(hairline(t.hairline).w_full()).child(
+    let body = group.child(hairline(t.hairline).w_full()).child(
         row()
             .w_full()
-            .pt(10.0)
+            .px(16.0)
+            .py(10.0)
             .gap(8.0)
             .center_y()
             .child(add_input)
@@ -2658,7 +2640,19 @@ fn build_agent_models_section(
                     }
                 },
             )),
+    );
+
+    settings_group_section(
+        "模型管理",
+        Some(
+            text(format!("默认：{current_default_label}"))
+                .font(t.ty_small)
+                .color(t.text_muted),
+        ),
+        body,
+        t,
     )
+    .key(format!("settings-agent-models-{}", agent.id))
 }
 
 fn build_agent_launch_section(
@@ -2677,7 +2671,7 @@ fn build_agent_launch_section(
         .as_deref()
         .map(|p| format!("当前解析路径：{p}"));
 
-    let mut env_table = col().w_full().py(10.0).gap(8.0).child(
+    let mut env_table = col().w_full().px(16.0).py(11.0).gap(8.0).child(
         row()
             .w_full()
             .center_y()
@@ -2720,13 +2714,7 @@ fn build_agent_launch_section(
     );
 
     let mut group = col()
-        .key("settings-agent-launch-section")
         .w_full()
-        .child(settings_group_header(
-            "启动与环境",
-            resolved_hint.map(|h| text(h).font(t.ty_small).color(t.text_muted).truncate()),
-            t,
-        ))
         .child(settings_flat_row(
             if is_acp {
                 "启动命令"
@@ -2819,9 +2807,9 @@ fn build_agent_launch_section(
                 .cursor(cursor)
                 .w_full()
                 .h(40.0)
+                .px(16.0)
                 .gap(6.0)
                 .center_y()
-                .radius(6.0)
                 .hover(t.hover)
                 .on_press(|s: &mut DesktopState| {
                     s.settings.agent_detail.advanced_open = !s.settings.agent_detail.advanced_open;
@@ -2907,10 +2895,11 @@ fn build_agent_launch_section(
     }
 
     if let Some(err) = &draft.error {
-        group = group.child(
+        group = group.child(hairline(t.hairline).w_full()).child(
             row()
                 .w_full()
-                .pt(8.0)
+                .px(16.0)
+                .py(10.0)
                 .gap(6.0)
                 .center_y()
                 .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.danger))
@@ -2921,7 +2910,8 @@ fn build_agent_launch_section(
     let iid_reset = agent.id.clone();
     let mut footer = row()
         .w_full()
-        .pt(12.0)
+        .px(16.0)
+        .py(12.0)
         .gap(10.0)
         .center_y()
         .child(if dirty {
@@ -2948,7 +2938,14 @@ fn build_agent_launch_section(
         |s| s.save_agent_launch_config(),
     ));
 
-    group.child(hairline(t.hairline).w_full()).child(footer)
+    let body = group.child(hairline(t.hairline).w_full()).child(footer);
+    settings_group_section(
+        "启动与环境",
+        resolved_hint.map(|h| text(h).font(t.ty_small).color(t.text_muted).truncate()),
+        body,
+        t,
+    )
+    .key("settings-agent-launch-section")
 }
 
 // ---------------------------------------------------------------------------

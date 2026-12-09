@@ -86,7 +86,7 @@ pub fn build_home_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .shrink()
         .min_w(0.0)
         .h_full()
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .clip_rounded(0.0)
         .on_drop_hover(|s: &mut DesktopState, hovering, _tx| {
             s.set_composer_drop_hover(hovering);
@@ -356,7 +356,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .key("composer_box")
         .w_full()
         .radius(16.0)
-        .fill(if t.dark { t.field_bg } else { t.content_bg })
+        .fill(t.composer_bg)
         .px(12.0)
         .pt(8.0)
         .pb(10.0)
@@ -1428,7 +1428,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .pb(8.0)
                 .gap(8.0)
                 .radius(20.0)
-                .fill(if t.dark { t.field_bg } else { t.content_bg })
+                .fill(t.composer_bg)
                 .border(box_border_w, box_border_col)
                 .on_layout(|s: &mut DesktopState, rect| {
                     if rect[2] > 120.0 {
@@ -1464,7 +1464,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .gap(6.0)
                 .center_y()
                 .radius(20.0)
-                .fill(if t.dark { t.field_bg } else { t.content_bg })
+                .fill(t.composer_bg)
                 .border(box_border_w, box_border_col)
                 .on_layout(|s: &mut DesktopState, rect| {
                     if rect[2] > 120.0 {
@@ -2026,7 +2026,7 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
             .pb(6.0)
             .gap(6.0)
             .radius(14.0)
-            .fill(if t.dark { t.field_bg } else { t.content_bg })
+            .fill(t.composer_bg)
             .border(box_border_w, box_border_col);
         if let Some(strip) = skills_strip {
             card = card.child(strip);
@@ -2045,7 +2045,7 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
             .gap(6.0)
             .center_y()
             .radius(14.0)
-            .fill(if t.dark { t.field_bg } else { t.content_bg })
+            .fill(t.composer_bg)
             .border(box_border_w, box_border_col)
             .child(attach_btn);
         if let Some(cua_btn) = cua_entry_btn {
@@ -4165,7 +4165,7 @@ fn build_bottom_terminal_drawer(state: &DesktopState, t: &PigcodeTheme) -> El {
         .pr(8.0)
         .gap(6.0)
         .center_y()
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .child(icon(&icons::TERMINAL, 13.5).color(t.text_muted))
         .child(text("终端").font(t.ty_caption).color(t.text_secondary));
 
@@ -4225,7 +4225,7 @@ fn build_bottom_terminal_drawer(state: &DesktopState, t: &PigcodeTheme) -> El {
             DesktopState::focus_terminal,
         )
     } else {
-        el().w_full().grow(1.0).fill(t.content_bg)
+        el().w_full().grow(1.0).fill(t.pane_bg)
     };
 
     // Always mounted inside a zero-min clipped container so collapsing/expanding animates
@@ -4235,7 +4235,7 @@ fn build_bottom_terminal_drawer(state: &DesktopState, t: &PigcodeTheme) -> El {
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .clip_rounded(0.0)
         .opacity(if open { 1.0 } else { 0.0 })
         .child(tab_bar)

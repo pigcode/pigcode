@@ -62,14 +62,22 @@ pub fn build_topbar(
         "Ctrl K"
     };
     let search_border = if t.dark {
-        hex_rgba(0xFF, 0xFF, 0xFF, 0.075)
+        hex_rgba(0xFF, 0xFF, 0xFF, if t.window_glass { 0.11 } else { 0.08 })
     } else {
         t.hairline
     };
     let search_fg = t.text_muted;
-    let kbd_bg = if t.dark { t.field_bg } else { t.hover };
+    let kbd_bg = if t.dark {
+        if t.window_glass {
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.08)
+        } else {
+            t.field_bg
+        }
+    } else {
+        t.hover
+    };
     let kbd_border = if t.dark {
-        hex_rgba(0xFF, 0xFF, 0xFF, 0.08)
+        hex_rgba(0xFF, 0xFF, 0xFF, if t.window_glass { 0.11 } else { 0.085 })
     } else {
         t.hairline
     };
@@ -530,7 +538,7 @@ fn rail_nav_item(
         });
     if !active {
         btn = btn
-            .hover(if t.dark { t.elevated_bg } else { t.hover })
+            .hover(t.rail_hover)
             .press(if t.dark { t.rail_active } else { t.selected });
     }
 
@@ -709,7 +717,7 @@ fn rail_usage_item(
         });
     if !active {
         btn = btn
-            .hover(if t.dark { t.elevated_bg } else { t.hover })
+            .hover(t.rail_hover)
             .press(if t.dark { t.rail_active } else { t.selected });
     }
 

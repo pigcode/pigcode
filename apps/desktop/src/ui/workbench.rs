@@ -72,7 +72,7 @@ pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .h_full()
         .min_w(0.0)
         .clip_rounded(0.0)
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[2] > 60.0 {
                 s.workbench.rendered_width = rect[2];
@@ -1439,7 +1439,7 @@ fn build_terminal_tab_body(seq: usize, state: &DesktopState, t: &PigcodeTheme) -
         .shrink()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(t.content_bg)
+        .fill(t.pane_bg)
         .child(surface)
 }
 

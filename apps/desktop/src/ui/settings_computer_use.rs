@@ -26,7 +26,7 @@ use crate::state::DesktopState;
 use crate::ui::icons;
 use crate::ui::settings::{
     mount_settings_modal, pill_secondary_btn, quiet_badge, quiet_text_btn, section_header,
-    settings_flat_row, settings_group_header, status_dot_label,
+    settings_flat_row, settings_group_card, settings_group_section, status_dot_label,
 };
 use crate::ui::theme::PigcodeTheme;
 
@@ -42,10 +42,8 @@ pub fn build_browser_use_section(
     let bu_enabled = state.is_builtin_mcp_enabled("builtin:browser-use");
 
     if state.is_configuring_remote_host() {
-        let remote_group = col()
-            .key("settings-bu-remote-group")
+        let remote_body = col()
             .w_full()
-            .child(settings_group_header("远程主机开关", None, t))
             .child(settings_flat_row(
                 "启用浏览器控制",
                 "控制当前所选远程主机是否启用 builtin:browser-use MCP 能力",
@@ -73,6 +71,8 @@ pub fn build_browser_use_section(
                 quiet_badge("仅限本机", t.text_muted, t),
                 t,
             ));
+        let remote_group = settings_group_section("远程主机开关", None, remote_body, t)
+            .key("settings-bu-remote-group");
         return col()
             .key("settings-browser-use-page")
             .w_full()
@@ -89,10 +89,8 @@ pub fn build_browser_use_section(
     // ---- 核心控制（启用浏览器控制 / 默认浏览器） ----
     let default_browser_dd = build_default_browser_dropdown(state, t, layer);
 
-    let core_group = col()
-        .key("settings-bu-core-group")
+    let core_body = col()
         .w_full()
-        .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "启用浏览器控制",
             "启用 Browser Use 官方插件，让新会话可以通过浏览器访问和操作网页。",
@@ -120,13 +118,13 @@ pub fn build_browser_use_section(
             default_browser_dd,
             t,
         ));
+    let core_group = settings_group_card(core_body, t).key("settings-bu-core-group");
 
     // ---- 打开方式 ----
-    let open_group = col()
-        .key("settings-bu-open-group")
-        .w_full()
-        .child(settings_group_header("打开方式", None, t))
-        .child(settings_flat_row(
+    let open_group = settings_group_section(
+        "打开方式",
+        None,
+        settings_flat_row(
             "单击 HTML 文件时在内置浏览器中打开",
             "开启后，在文件树中单击本地 .html 文件会在内置浏览器中打开；关闭时打开源码预览。右键菜单的「打开」始终打开源码预览。",
             Switch::new(state.settings.browser_html_click_opens_browser)
@@ -144,14 +142,16 @@ pub fn build_browser_use_section(
                 .build(&t.kit)
                 .key("settings-bu-html-click-toggle"),
             t,
-        ));
+        ),
+        t,
+    )
+    .key("settings-bu-open-group");
 
     // ---- 安全 ----
-    let security_group = col()
-        .key("settings-bu-security-group")
-        .w_full()
-        .child(settings_group_header("安全", None, t))
-        .child(settings_flat_row(
+    let security_group = settings_group_section(
+        "安全",
+        None,
+        settings_flat_row(
             "忽略证书校验",
             "开启后内置浏览器不再校验 HTTPS 证书，仅影响内置浏览器。修改后需重启生效。",
             Switch::new(state.settings.browser_ignore_certificate_errors)
@@ -171,7 +171,10 @@ pub fn build_browser_use_section(
                 .build(&t.kit)
                 .key("settings-bu-ignore-cert-toggle"),
             t,
-        ));
+        ),
+        t,
+    )
+    .key("settings-bu-security-group");
 
     // ---- 浏览器数据（导入 Chrome 登录状态 / 清除内置浏览器缓存 / 清除全部浏览器数据） ----
     let importing = state.settings.browser_chrome_import_in_progress;
@@ -221,23 +224,21 @@ pub fn build_browser_use_section(
                 });
     }
 
-    let mut data_group = col()
-        .key("settings-bu-data-group")
-        .w_full()
-        .child(settings_group_header("浏览器数据", None, t));
+    let mut data_body = col().w_full();
 
     #[cfg(not(target_os = "windows"))]
     {
-        data_group = data_group.child(settings_flat_row(
+        data_body = data_body.child(settings_flat_row(
             "导入 Chrome 登录状态",
             "一次性把 Chrome 登录状态带到内置浏览器，AI 就能直接打开你已经登录的网站，操作更流畅。",
             import_btn,
             t,
         ));
         if let Some(status) = &state.settings.browser_chrome_import_status {
-            data_group = data_group.child(
+            data_body = data_body.child(
                 el().key("settings-bu-import-chrome-status")
                     .w_full()
+                    .px(16.0)
                     .pb(10.0)
                     .child(
                         text(status.clone())
@@ -247,14 +248,14 @@ pub fn build_browser_use_section(
                     ),
             );
         }
-        data_group = data_group.child(hairline(t.hairline).w_full());
+        data_body = data_body.child(hairline(t.hairline).w_full());
     }
     #[cfg(target_os = "windows")]
     {
         let _ = import_btn;
     }
 
-    data_group = data_group
+    data_body = data_body
         .child(settings_flat_row(
             "清除内置浏览器缓存",
             "清除 HTTP 缓存、Cache Storage 和 Service Worker，保留 Cookie、本地站点数据和最近访问记录。",
@@ -268,6 +269,9 @@ pub fn build_browser_use_section(
             clear_all_btn,
             t,
         ));
+
+    let data_group =
+        settings_group_section("浏览器数据", None, data_body, t).key("settings-bu-data-group");
 
     if state.settings.browser_clear_all_confirm_open {
         mount_clear_all_browser_data_modal(t, layer);
@@ -309,7 +313,11 @@ fn build_default_browser_dropdown(
         .gap(8.0)
         .center_y()
         .radius(16.0)
-        .fill(if menu_open { t.selected } else { t.content_bg })
+        .fill(if menu_open {
+            t.selected
+        } else {
+            t.settings_control_bg
+        })
         .border(0.5, t.control_border)
         .transition(Transition::none())
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
@@ -606,10 +614,8 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
     let cu_pane = &state.workbench.computer_use_pane;
 
     if state.is_configuring_remote_host() {
-        let mut remote_group = col()
-            .key("settings-cu-remote-group")
+        let mut remote_body = col()
             .w_full()
-            .child(settings_group_header("远程主机开关", None, t))
             .child(settings_flat_row(
                 "启用电脑控制",
                 "控制当前所选远程主机是否启用 builtin:computer-use MCP 能力",
@@ -637,7 +643,9 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
                 quiet_badge("仅限本机", t.text_muted, t),
                 t,
             ));
-        remote_group = append_external_cua_conflict_rows(remote_group, state, cu_enabled, t);
+        remote_body = append_external_cua_conflict_rows(remote_body, state, cu_enabled, t);
+        let remote_group = settings_group_section("远程主机开关", None, remote_body, t)
+            .key("settings-cu-remote-group");
         return col()
             .key("settings-computer-use-page")
             .w_full()
@@ -677,10 +685,8 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
             .opacity(0.45)
     };
 
-    let mut core_group = col()
-        .key("settings-cu-core-group")
+    let mut core_body = col()
         .w_full()
-        .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "启用电脑控制",
             "开启后将启用电脑控制及其 MCP 与技能。",
@@ -708,7 +714,8 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
             composer_entry_switch,
             t,
         ));
-    core_group = append_external_cua_conflict_rows(core_group, state, cu_enabled, t);
+    core_body = append_external_cua_conflict_rows(core_body, state, cu_enabled, t);
+    let core_group = settings_group_card(core_body, t).key("settings-cu-core-group");
 
     let mut page = col()
         .key("settings-computer-use-page")
@@ -776,7 +783,16 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
                     st,
                     PermissionState::Granted | PermissionState::NotApplicable
                 ) {
-                    status_dot_label(Some(t.success), "已授权", t.text_secondary, t)
+                    el().px(10.0)
+                        .py(5.0)
+                        .radius(8.0)
+                        .fill(t.settings_badge_bg)
+                        .child(status_dot_label(
+                            Some(t.success),
+                            "已授权",
+                            t.text_secondary,
+                            t,
+                        ))
                 } else {
                     let is_waiting = awaiting_kind == Some(kind);
                     let (dot_color, status_text, btn_label) = if is_waiting {
@@ -809,14 +825,8 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
                 }
             };
 
-        let mut perms_group = col()
-            .key("settings-cu-perms-group")
+        let mut perms_body = col()
             .w_full()
-            .child(settings_group_header(
-                "系统权限",
-                Some(perms_refresh_btn),
-                t,
-            ))
             .child(settings_flat_row(
                 "辅助功能 (Accessibility)",
                 "读取/驱动 UI 元素 + 合成键鼠输入",
@@ -855,6 +865,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
             let mut guide_col = col()
                 .key("settings-cu-perm-guide")
                 .w_full()
+                .px(16.0)
                 .py(12.0)
                 .gap(6.0)
                 .child(
@@ -1002,11 +1013,14 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
                     );
             }
 
-            perms_group = perms_group
+            perms_body = perms_body
                 .child(hairline(t.hairline).w_full())
                 .child(guide_col);
         }
 
+        let perms_group =
+            settings_group_section("系统权限", Some(perms_refresh_btn), perms_body, t)
+                .key("settings-cu-perms-group");
         page = page.child(perms_group);
     }
 
