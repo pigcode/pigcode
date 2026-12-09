@@ -146,6 +146,19 @@ impl DesktopState {
         true
     }
 
+    /// Synchronizes Rune's native window `ColorScheme` (`NSAppearance` on macOS, dark titlebar /
+    /// Mica tint on Windows) whenever `theme_mode` changes (including async startup restoration
+    /// via `UiPrefsLoaded`) so frosted outer chrome always matches the active light/dark theme.
+    pub fn sync_runtime_color_scheme(&mut self, tx: &mut rune::Tx) -> bool {
+        let desired = self.theme_mode.color_scheme();
+        if self.applied_color_scheme == desired {
+            return false;
+        }
+        self.applied_color_scheme = desired;
+        tx.set_color_scheme(desired);
+        true
+    }
+
     /// Unified Rune `spec.poll` hook draining both live PTY terminals and async HostBridge events.
     pub fn poll_runtime(&mut self) -> bool {
         let mut changed = self.poll_terminals();
@@ -6253,7 +6266,9 @@ impl DesktopState {
         for term in self.workbench.terminals.values_mut() {
             term.set_light_theme(true);
         }
-        tx.set_color_scheme(ThemeMode::Light.color_scheme());
+        let light_scheme = ThemeMode::Light.color_scheme();
+        self.applied_color_scheme = light_scheme;
+        tx.set_color_scheme(light_scheme);
         self.sync_appearance_inputs(false);
         self.persist_ui_prefs();
         self.show_toast("已重置外观为默认设置");

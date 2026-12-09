@@ -19,7 +19,7 @@ use crate::state::{
 };
 use crate::ui::icons;
 use crate::ui::settings_agents::{format_remaining_percent, format_reset_countdown};
-use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
+use crate::ui::theme::{PigcodeTheme, hex_rgb, hex_rgba, parse_hex_rgb};
 
 pub const TOPBAR_H: f32 = 40.0;
 pub const RING_MARGIN: f32 = 6.0;
@@ -49,9 +49,9 @@ pub fn build_topbar(
         })
         .child(
             icon(&icons::SIDEBAR_LEFT, 15.0).color(if state.sidebar_open {
-                t.text_primary
+                if t.dark { t.text_body } else { t.text_primary }
             } else {
-                t.text_secondary
+                t.text_muted
             }),
         );
 
@@ -60,6 +60,18 @@ pub fn build_topbar(
         "⌘K"
     } else {
         "Ctrl K"
+    };
+    let search_border = if t.dark {
+        hex_rgba(0xFF, 0xFF, 0xFF, 0.075)
+    } else {
+        t.hairline
+    };
+    let search_fg = t.text_muted;
+    let kbd_bg = if t.dark { t.field_bg } else { t.hover };
+    let kbd_border = if t.dark {
+        hex_rgba(0xFF, 0xFF, 0xFF, 0.08)
+    } else {
+        t.hairline
     };
     let search_pill = row()
         .key("topbar-search-pill")
@@ -74,24 +86,24 @@ pub fn build_topbar(
         .center_y()
         .radius(8.0)
         .fill(t.search_bg)
-        .border(0.5, t.hairline)
+        .border(0.5, search_border)
         .hover(t.search_hover)
         .press(t.selected)
         .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| s.open_command_palette(tx))
-        .child(icon(&icons::SEARCH, 13.5).color(t.text_muted))
+        .child(icon(&icons::SEARCH, 13.5).color(search_fg))
         .child(
             text("搜索会话、项目或命令")
                 .font(t.ty_caption)
-                .color(t.text_muted)
+                .color(search_fg)
                 .grow(1.0),
         )
         .child(
             el().px(5.0)
                 .py(1.0)
                 .radius(4.0)
-                .fill(t.hover)
-                .border(0.5, t.hairline)
-                .child(text(shortcut_hint).font(t.ty_small).color(t.text_muted)),
+                .fill(kbd_bg)
+                .border(0.5, kbd_border)
+                .child(text(shortcut_hint).font(t.ty_small).color(search_fg)),
         );
 
     let center_slot = row()
@@ -517,26 +529,24 @@ fn rail_nav_item(
             }
         });
     if !active {
-        btn = btn.hover(t.hover).press(t.selected);
+        btn = btn
+            .hover(if t.dark { t.elevated_bg } else { t.hover })
+            .press(if t.dark { t.rail_active } else { t.selected });
     }
 
-    let glyph_el = icon(glyph, 16.0).color(if active {
-        t.text_primary
+    let inactive_ink = if t.dark {
+        t.text_muted
     } else {
         t.text_secondary
-    });
+    };
+    let glyph_el = icon(glyph, 16.0).color(if active { t.text_primary } else { inactive_ink });
 
     if expanded {
-        btn =
-            btn.w_full()
-                .px(8.0)
-                .gap(10.0)
-                .child(glyph_el)
-                .child(text(title).font(t.ty_ui).color(if active {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }));
+        btn = btn.w_full().px(8.0).gap(10.0).child(glyph_el).child(
+            text(title)
+                .font(t.ty_ui)
+                .color(if active { t.text_primary } else { inactive_ink }),
+        );
         btn
     } else {
         btn = btn.w(32.0).justify_center().child(glyph_el);
@@ -632,10 +642,20 @@ fn rail_usage_item(
         Some(rem) if rem <= 10.0 => t.danger,
         Some(rem) if rem <= 25.0 => t.warning,
         Some(_) if active => t.text_primary,
-        Some(_) => t.text_secondary,
+        Some(_) => {
+            if t.dark {
+                t.text_muted
+            } else {
+                t.text_secondary
+            }
+        }
         None => t.text_muted.alpha(0.55),
     };
-    let track_color = t.text_muted.alpha(if t.dark { 0.26 } else { 0.22 });
+    let track_color = if t.dark {
+        hex_rgba(0xFF, 0xFF, 0xFF, 0.14)
+    } else {
+        t.text_muted.alpha(0.22)
+    };
     let center_color = if ring.remaining_pct.is_some_and(|rem| rem <= 10.0) {
         t.danger.alpha(0.72)
     } else if !ring.is_auto
@@ -643,8 +663,10 @@ fn rail_usage_item(
         && let Some((r, g, b)) = parse_hex_rgb(hex)
     {
         hex_rgb(r, g, b).alpha(0.78)
+    } else if t.dark {
+        hex_rgba(0xFF, 0xFF, 0xFF, 0.44)
     } else {
-        t.text_muted.alpha(if t.dark { 0.50 } else { 0.42 })
+        t.text_muted.alpha(0.42)
     };
 
     let ring_icon = build_usage_ring_icon(
@@ -686,7 +708,9 @@ fn rail_usage_item(
             }
         });
     if !active {
-        btn = btn.hover(t.hover).press(t.selected);
+        btn = btn
+            .hover(if t.dark { t.elevated_bg } else { t.hover })
+            .press(if t.dark { t.rail_active } else { t.selected });
     }
 
     let trigger_el = if expanded {

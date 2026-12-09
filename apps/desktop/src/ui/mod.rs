@@ -286,12 +286,18 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 
     if state.frosted_chrome {
         if cfg!(target_os = "macos") {
-            // In transparent macOS windows (`WindowOptions { transparent: true }`), `Popover`
-            // provides lighter, crisper behind-window vibrancy than `Sidebar`, topped with a soft
-            // translucent veil (`t.frost_veil`) so light mode stays bright over dark wallpapers.
-            window_root = window_root
-                .system_material(SystemMaterial::Popover)
-                .fill(t.ring_bg);
+            // In transparent macOS windows (`WindowOptions { transparent: true }`):
+            // - Light mode uses lighter `Popover` vibrancy + bright veil so chrome stays crisp over
+            //   dark wallpapers.
+            // - Dark mode uses deeper `Sidebar` vibrancy + obsidian veil (`t.frost_veil`) so the
+            //   outer shell matches OpenBot's `#0D0D0D` frame over the `#1A1A1A` workspace even
+            //   above bright white background windows.
+            let mac_material = if dark {
+                SystemMaterial::Sidebar
+            } else {
+                SystemMaterial::Popover
+            };
+            window_root = window_root.system_material(mac_material).fill(t.ring_bg);
         } else if cx.window_backdrop().is_active() && state.window_focused {
             window_root = window_root.fill(Color::TRANSPARENT);
         } else {

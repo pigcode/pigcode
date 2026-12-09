@@ -5405,6 +5405,7 @@ pub struct DesktopState {
     pub frosted_chrome: bool,
     pub appearance: AppearanceConfig,
     pub applied_mono_slot: &'static str,
+    pub applied_color_scheme: rune::ColorScheme,
     pub window_focused: bool,
     // Primary & secondary navigation
     pub nav: PrimaryNav,
@@ -5970,6 +5971,7 @@ impl Default for DesktopState {
             frosted_chrome: true,
             appearance: AppearanceConfig::default(),
             applied_mono_slot: crate::ui::theme::BUNDLED_FONT_FAMILIES.1,
+            applied_color_scheme: rune::ColorScheme::Light,
             window_focused: true,
             nav: PrimaryNav::Home,
             home_view: HomeView::Thread("th_showcase".into()),
@@ -6236,6 +6238,7 @@ impl DesktopState {
             frosted_chrome: true,
             appearance: AppearanceConfig::default(),
             applied_mono_slot: crate::ui::theme::BUNDLED_FONT_FAMILIES.1,
+            applied_color_scheme: rune::ColorScheme::Light,
             window_focused: true,
             nav: PrimaryNav::Home,
             home_view: HomeView::NewThread,
@@ -7490,7 +7493,9 @@ impl DesktopState {
             self.settings.appearance_editing_dark = dark;
             self.sync_appearance_inputs(dark);
         }
-        tx.set_color_scheme(mode.color_scheme());
+        let scheme = mode.color_scheme();
+        self.applied_color_scheme = scheme;
+        tx.set_color_scheme(scheme);
         self.persist_ui_prefs();
     }
 

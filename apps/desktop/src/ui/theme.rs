@@ -207,8 +207,8 @@ pub const THEME_PRESETS: &[ThemePresetDef] = &[
         light_bg: "#FFFFFF",
         light_fg: "#161616",
         light_accent: "#242424",
-        dark_bg: "#161616",
-        dark_fg: "#FAFAFA",
+        dark_bg: "#1A1A1A",
+        dark_fg: "#FFFFFF",
         dark_accent: "#EDEDED",
     },
     ThemePresetDef {
@@ -892,12 +892,12 @@ impl PigcodeTheme {
         let accent_hex = slot.effective_accent_hex(dark, accent);
 
         let bg_rgb = parse_hex_rgb(&bg_hex).unwrap_or(if dark {
-            (0x16, 0x16, 0x16)
+            (0x1A, 0x1A, 0x1A)
         } else {
             (0xFF, 0xFF, 0xFF)
         });
         let fg_rgb = parse_hex_rgb(&fg_hex).unwrap_or(if dark {
-            (0xFA, 0xFA, 0xFA)
+            (0xFF, 0xFF, 0xFF)
         } else {
             (0x16, 0x16, 0x16)
         });
@@ -927,39 +927,58 @@ impl PigcodeTheme {
 
         let ring_rgb = if is_default_surfaces {
             if dark {
-                (0x0E, 0x0E, 0x0F)
+                // Exact OpenBot `--openbot-bg-frame: #0d0d0d` obsidian outer frame.
+                (0x0D, 0x0D, 0x0D)
             } else {
                 (0xF5, 0xF5, 0xF5)
             }
         } else if dark {
-            blend_rgb(bg_rgb, (0x08, 0x08, 0x08), 0.25)
+            blend_rgb(bg_rgb, (0x05, 0x05, 0x05), 0.40)
         } else {
             blend_rgb(bg_rgb, fg_rgb, 0.04)
         };
         let ring_bg = hex_rgb(ring_rgb.0, ring_rgb.1, ring_rgb.2);
 
         let frost_veil = if dark {
-            hex_rgba(ring_rgb.0, ring_rgb.1, ring_rgb.2, 0.22)
+            // Deep obsidian veil over macOS `SystemMaterial::Sidebar` keeps the dark outer shell
+            // faithful to OpenBot's `#0D0D0D` frame even above bright white background windows,
+            // avoiding focus/blur luminance jumps while retaining subtle ambient glass sheen.
+            hex_rgba(ring_rgb.0, ring_rgb.1, ring_rgb.2, 0.94)
         } else {
             hex_rgba(bg_rgb.0, bg_rgb.1, bg_rgb.2, 0.46)
         };
         let search_bg = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, 0.07)
+            if is_default_surfaces {
+                hex_rgb(0x1A, 0x1A, 0x1A)
+            } else {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.055)
+            }
         } else {
             hex_rgba(0xFF, 0xFF, 0xFF, 0.64)
         };
         let search_hover = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, 0.11)
+            if is_default_surfaces {
+                hex_rgb(0x24, 0x24, 0x24)
+            } else {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.095)
+            }
         } else {
             hex_rgba(0xFF, 0xFF, 0xFF, 0.88)
         };
         let rail_active = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, (0.10 * cf).clamp(0.05, 0.20))
+            if is_default_surfaces {
+                // Exact OpenBot `--openbot-bg-control-active: #2a2a2a` active rail capsule.
+                hex_rgb(0x2A, 0x2A, 0x2A)
+            } else {
+                let c = blend_rgb(ring_rgb, (0xFF, 0xFF, 0xFF), 0.12);
+                hex_rgb(c.0, c.1, c.2)
+            }
         } else {
             hex_rgba(0x00, 0x00, 0x00, (0.07 * cf).clamp(0.04, 0.16))
         };
         let elevated_rgb = if is_default_surfaces {
             if dark {
+                // Exact OpenBot `--openbot-bg-surface-raised` / `--openbot-bg-control-hover: #242424`.
                 (0x24, 0x24, 0x24)
             } else {
                 (0xFF, 0xFF, 0xFF)
@@ -973,23 +992,27 @@ impl PigcodeTheme {
 
         let field_rgb = if is_default_surfaces {
             if dark {
-                (0x24, 0x24, 0x24)
+                // Exact OpenBot `--openbot-bg-surface` / `--openbot-bg-control: #212121`.
+                (0x21, 0x21, 0x21)
             } else {
                 (0xF5, 0xF5, 0xF5)
             }
         } else {
-            blend_rgb(bg_rgb, fg_rgb, if dark { 0.06 } else { 0.04 })
+            blend_rgb(bg_rgb, fg_rgb, 0.04)
         };
         let field_bg = hex_rgb(field_rgb.0, field_rgb.1, field_rgb.2);
 
         let code_inset_rgb = if is_default_surfaces {
             if dark {
-                (0x24, 0x24, 0x24)
+                // Exact OpenBot `--openbot-bg-native-canvas` / `--openbot-bg-sheet: #141414`.
+                (0x14, 0x14, 0x14)
             } else {
                 (0xFA, 0xFA, 0xFA)
             }
+        } else if dark {
+            blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.22)
         } else {
-            blend_rgb(bg_rgb, fg_rgb, if dark { 0.06 } else { 0.02 })
+            blend_rgb(bg_rgb, fg_rgb, 0.02)
         };
         let code_inset_bg = hex_rgb(code_inset_rgb.0, code_inset_rgb.1, code_inset_rgb.2);
 
@@ -1009,27 +1032,28 @@ impl PigcodeTheme {
             hex_rgba(0x00, 0x00, 0x00, (0.14 * cf).clamp(0.10, 0.24))
         };
         let hairline = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, (0.10 * cf).clamp(0.04, 0.22))
+            hex_rgba(0xFF, 0xFF, 0xFF, (0.065 * cf).clamp(0.035, 0.16))
         } else {
             hex_rgba(0x00, 0x00, 0x00, (0.09 * cf).clamp(0.04, 0.22))
         };
         let control_border = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, (0.15 * cf).clamp(0.06, 0.30))
+            hex_rgba(0xFF, 0xFF, 0xFF, (0.095 * cf).clamp(0.045, 0.22))
         } else {
             hex_rgba(0x00, 0x00, 0x00, (0.14 * cf).clamp(0.06, 0.30))
         };
         let focus_border = if dark {
-            hex_rgb(0xD4, 0xD4, 0xD4)
+            hex_rgb(0x97, 0x97, 0x97)
         } else {
             hex_rgb(0x24, 0x24, 0x24)
         };
 
-        let body_mix = if dark { 0.88 } else { 0.90 };
-        let sec_mix = (0.64 * cf).clamp(0.42, 0.84);
-        let mut_mix = (0.46 * cf).clamp(0.28, 0.68);
+        let body_mix = if dark { 0.86 } else { 0.90 };
+        let sec_mix = (0.68 * cf).clamp(0.45, 0.86);
+        let mut_mix = (0.54 * cf).clamp(0.34, 0.74);
         let text_body = if is_default_surfaces && appearance.contrast == 45 {
             if dark {
-                hex_rgb(0xE0, 0xE0, 0xE0)
+                // Exact OpenBot `--openbot-text-secondary: #dcdcdc`.
+                hex_rgb(0xDC, 0xDC, 0xDC)
             } else {
                 hex_rgb(0x24, 0x24, 0x24)
             }
@@ -1039,7 +1063,7 @@ impl PigcodeTheme {
         };
         let text_secondary = if is_default_surfaces && appearance.contrast == 45 {
             if dark {
-                hex_rgb(0xAE, 0xAE, 0xAE)
+                hex_rgb(0xB4, 0xB4, 0xB4)
             } else {
                 hex_rgb(0x5C, 0x5C, 0x5C)
             }
@@ -1048,7 +1072,12 @@ impl PigcodeTheme {
             hex_rgb(c.0, c.1, c.2)
         };
         let text_muted = if is_default_surfaces && appearance.contrast == 45 {
-            hex_rgb(0x80, 0x80, 0x80)
+            if dark {
+                // Exact OpenBot `--openbot-text-muted: #979797`.
+                hex_rgb(0x97, 0x97, 0x97)
+            } else {
+                hex_rgb(0x80, 0x80, 0x80)
+            }
         } else {
             let c = blend_rgb(bg_rgb, fg_rgb, mut_mix);
             hex_rgb(c.0, c.1, c.2)
@@ -1084,7 +1113,7 @@ impl PigcodeTheme {
         // `layer-02` = `#F2F2F2` light / `#2E2E2E` dark for soft borderless user bubbles).
         let cv_subtle = if is_default_surfaces && appearance.contrast == 45 {
             if dark {
-                hex_rgb(0xAE, 0xAE, 0xAE)
+                hex_rgb(0xB4, 0xB4, 0xB4)
             } else {
                 hex_rgb(0x5C, 0x5C, 0x5C)
             }
@@ -1093,16 +1122,21 @@ impl PigcodeTheme {
             hex_rgb(c.0, c.1, c.2)
         };
         let cv_subtlest = if is_default_surfaces && appearance.contrast == 45 {
-            hex_rgb(0x80, 0x80, 0x80)
+            if dark {
+                hex_rgb(0x97, 0x97, 0x97)
+            } else {
+                hex_rgb(0x80, 0x80, 0x80)
+            }
         } else {
-            let mix = if dark { 0.44 } else { 0.46 };
-            let c = blend_rgb(bg_rgb, fg_rgb, (mix * cf).clamp(0.28, 0.65));
+            let mix = if dark { 0.50 } else { 0.46 };
+            let c = blend_rgb(bg_rgb, fg_rgb, (mix * cf).clamp(0.28, 0.68));
             hex_rgb(c.0, c.1, c.2)
         };
-        let cv_hairline = hairline.alpha(hairline.a * 0.60);
+        let cv_hairline = hairline.alpha(hairline.a * 0.72);
         let cv_user_fill = if is_default_surfaces {
             if dark {
-                hex_rgb(0x2E, 0x2E, 0x2E)
+                // Exact OpenBot `--openbot-bg-control-active` / `--openbot-tabs-pill-bg: #2a2a2a`.
+                hex_rgb(0x2A, 0x2A, 0x2A)
             } else {
                 hex_rgb(0xF2, 0xF2, 0xF2)
             }
@@ -1113,12 +1147,13 @@ impl PigcodeTheme {
         let surface_active = cv_user_fill;
         let cv_code_block_bg = if is_default_surfaces {
             if dark {
-                hex_rgb(0x15, 0x15, 0x15)
+                // Exact OpenBot `--openbot-bg-native-canvas: #141414`.
+                hex_rgb(0x14, 0x14, 0x14)
             } else {
                 hex_rgb(0xFC, 0xFC, 0xFC)
             }
         } else if dark {
-            let c = blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.08);
+            let c = blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.18);
             hex_rgb(c.0, c.1, c.2)
         } else {
             let c = blend_rgb(bg_rgb, (0xFF, 0xFF, 0xFF), 0.35);

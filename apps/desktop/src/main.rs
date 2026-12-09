@@ -3610,6 +3610,7 @@ fn main() {
         }
         changed |= s.poll_image_lightbox(now, tx);
         changed |= s.sync_runtime_font_families(tx);
+        changed |= s.sync_runtime_color_scheme(tx);
         changed |= s.drain_pending_transcript_scroll(tx);
         changed |= s.try_drain_pending_diff_scroll(tx);
         changed |= s.poll_scheduled_tasks(tx);
@@ -4203,6 +4204,34 @@ mod tests {
         rt.update(|s, _| s.frosted_chrome = false);
         rt.frame(0.0);
         assert!(rt.system_materials().is_empty());
+
+        // Restoring persisted Dark mode via UiPrefsLoaded must immediately synchronize Rune's
+        // native window ColorScheme (`NSAppearance`) and switch macOS frosted chrome to the deeper
+        // `Sidebar` material so the dark shell never launches with bright Light Aqua vibrancy.
+        rt.update(|s, tx| {
+            s.frosted_chrome = true;
+            s.apply_ui_prefs(host_bridge::DesktopUiPrefs {
+                theme_mode: Some("Dark".into()),
+                ..Default::default()
+            });
+            assert!(
+                s.sync_runtime_color_scheme(tx),
+                "expected cold-start Dark UiPrefsLoaded to push ColorScheme::Dark"
+            );
+            assert_eq!(s.applied_color_scheme, ColorScheme::Dark);
+            assert!(
+                !s.sync_runtime_color_scheme(tx),
+                "subsequent sync with unchanged theme_mode must be a no-op"
+            );
+        });
+        rt.frame(0.0);
+        if cfg!(target_os = "macos") {
+            let mats = rt.system_materials();
+            assert!(
+                mats.iter().any(|m| m.material == SystemMaterial::Sidebar),
+                "expected deeper SystemMaterial::Sidebar on dark frosted outer ring, got {mats:?}"
+            );
+        }
     }
 
     #[test]
@@ -5379,7 +5408,7 @@ mod tests {
         tap(&mut rt, "appearance-mode-card-Dark");
         rt.frame(0.8);
         assert_eq!(rt.state.theme_mode, ThemeMode::Dark);
-        assert_eq!(rt.state.settings.appearance_bg_hex_edit.text, "#161616");
+        assert_eq!(rt.state.settings.appearance_bg_hex_edit.text, "#1A1A1A");
 
         // Switch back to Light and pick the ChatGPT preset from the Theme dropdown.
         tap(&mut rt, "appearance-mode-card-Light");
@@ -8721,10 +8750,10 @@ mod tests {
         assert_eq!(light.md_checkbox_unchecked, hex_rgb(0xF9, 0xF9, 0xF9));
         assert_eq!(light.md_checkbox_border, hex_rgb(0xD1, 0xD1, 0xD1));
 
-        assert_eq!(dark.cv_user_fill, hex_rgb(0x2E, 0x2E, 0x2E));
+        assert_eq!(dark.cv_user_fill, hex_rgb(0x2A, 0x2A, 0x2A));
         assert_eq!(dark.surface_active, dark.cv_user_fill);
-        assert_eq!(dark.code_inset_bg, hex_rgb(0x24, 0x24, 0x24));
-        assert_eq!(dark.cv_code_block_bg, hex_rgb(0x15, 0x15, 0x15));
+        assert_eq!(dark.code_inset_bg, hex_rgb(0x14, 0x14, 0x14));
+        assert_eq!(dark.cv_code_block_bg, hex_rgb(0x14, 0x14, 0x14));
         assert_eq!(dark.cv_inline_code, dark.text_primary.alpha(0.08));
         assert_eq!(dark.md_link, hex_rgb(0xA2, 0xBC, 0xFF));
         assert_eq!(dark.md_link_hover, hex_rgb(0xC3, 0xD4, 0xFD));
