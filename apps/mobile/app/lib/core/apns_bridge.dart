@@ -54,7 +54,8 @@ final class ApnsNotificationTap {
 
   bool get hasTarget =>
       (hostId != null && hostId!.isNotEmpty) ||
-      (threadId != null && threadId!.isNotEmpty);
+      (threadId != null && threadId!.isNotEmpty) ||
+      (requestId != null && requestId!.isNotEmpty);
 }
 
 /// Result returned when requesting APNs notification permissions from iOS.

@@ -72,8 +72,14 @@ final class ApprovalState {
 /// `request.details`, `run.respondApproval`, and `run.answerQuestion`.
 final class ApprovalNotifier extends Notifier<ApprovalState> {
   StreamSubscription<HostNotification>? _eventsSub;
+  RpcCancelToken? _sessionCancelToken;
   int _boundSessionId = 0;
+  int _livePendingEventGen = 0;
   bool _disposed = false;
+  final Set<RequestId> _resolvedRequestIds = <RequestId>{};
+  final Set<ThreadId> _queuedHydrateThreads = <ThreadId>{};
+  final Set<ThreadId> _inFlightHydrateThreads = <ThreadId>{};
+  Future<void>? _activeHydrateFuture;
 
   @override
   ApprovalState build() {
@@ -91,11 +97,15 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
         _attach(next);
       } else if (!next.isReady && _boundSessionId != 0) {
         unawaited(_detachEvents());
+        if (state.submittingIds.isNotEmpty) {
+          state = state.copyWith(submittingIds: const <RequestId>{});
+        }
       }
     });
 
     ref.onDispose(() {
       _disposed = true;
+      _cancelHydration();
       unawaited(_detachEvents());
     });
 
@@ -103,7 +113,10 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     if (currentConnection.isReady) {
       Future<void>.microtask(() {
         if (!_disposed) {
-          _attach(ref.read(connectionProvider));
+          final latest = ref.read(connectionProvider);
+          if (latest.isReady && latest.rpcSessionId != _boundSessionId) {
+            _attach(latest);
+          }
         }
       });
     }
@@ -117,7 +130,17 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       return;
     }
     final sessionId = connection.rpcSessionId;
+    if (sessionId == _boundSessionId && _eventsSub != null) {
+      return;
+    }
+    final hostId = connection.activeHostId;
     _boundSessionId = sessionId;
+    _resolvedRequestIds.clear();
+    _cancelHydration();
+    // P1 #39: Clear stale approvals even on same-host reconnect; SidebarNotifier
+    // and BotsNotifier immediately rehydrate unresolved approvals via
+    // `hydratePendingForThreads` once thread/bot lists load.
+    state = ApprovalState(hostId: hostId);
     unawaited(_eventsSub?.cancel());
     _eventsSub = rpc.events.listen((notification) {
       if (_disposed || _boundSessionId != sessionId) {
@@ -127,8 +150,169 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     });
   }
 
+  void _cancelHydration() {
+    _sessionCancelToken?.cancel('superseded');
+    _sessionCancelToken = null;
+    _queuedHydrateThreads.clear();
+    _inFlightHydrateThreads.clear();
+    _activeHydrateFuture = null;
+  }
+
+  /// Hydrates unresolved approval/question requests across [threadIds] on the
+  /// active Host when `host.status` reports pending requests (or after reconnect).
+  ///
+  /// Concurrent callers in the same session (e.g. `SidebarNotifier` and
+  /// `BotsNotifier` hydrating simultaneously on reconnect) are coalesced via
+  /// [_inFlightHydrateThreads] and [_queuedHydrateThreads] without permanently
+  /// skipping future refreshes after zero-pending checks or transient RPC errors.
+  Future<void> hydratePendingForThreads(Iterable<ThreadId> threadIds) async {
+    final connection = ref.read(connectionProvider);
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final hostId = connection.activeHostId;
+    if (_disposed || rpc == null || !connection.isReady || hostId == null) {
+      return;
+    }
+    if (connection.rpcSessionId != _boundSessionId) {
+      _attach(connection);
+    }
+    final sessionId = _boundSessionId;
+    if (sessionId <= 0) {
+      return;
+    }
+    var added = false;
+    for (final tid in threadIds) {
+      // Always enqueue requested threads even if currently in-flight so a
+      // concurrent re-trigger after a thread was already scanned in pass 1
+      // schedules a merged pass 2 rather than being dropped.
+      if (tid.isNotEmpty) {
+        if (_queuedHydrateThreads.add(tid)) {
+          added = true;
+        }
+      }
+    }
+    if (_activeHydrateFuture != null) {
+      await _activeHydrateFuture;
+      return;
+    }
+    if (!added) {
+      return;
+    }
+    final token = _sessionCancelToken ??= RpcCancelToken();
+    late final Future<void> fut;
+    fut = () async {
+      try {
+        while (!_disposed &&
+            !token.isCancelled &&
+            _boundSessionId == sessionId &&
+            state.hostId == hostId &&
+            _queuedHydrateThreads.isNotEmpty) {
+          final batch = Set<ThreadId>.of(_queuedHydrateThreads);
+          _queuedHydrateThreads.clear();
+          _inFlightHydrateThreads
+            ..clear()
+            ..addAll(batch);
+          await _hydratePendingForSession(
+            rpc,
+            hostId,
+            sessionId,
+            candidateThreads: batch,
+            cancelToken: token,
+          );
+          if (_boundSessionId == sessionId &&
+              identical(_activeHydrateFuture, fut)) {
+            _inFlightHydrateThreads.clear();
+          }
+        }
+      } finally {
+        if (_boundSessionId == sessionId &&
+            identical(_activeHydrateFuture, fut)) {
+          _inFlightHydrateThreads.clear();
+          _activeHydrateFuture = null;
+        }
+      }
+    }();
+    _activeHydrateFuture = fut;
+    await fut;
+  }
+
+  Future<void> _hydratePendingForSession(
+    PigcodeRpcClient rpc,
+    HostId hostId,
+    int sessionId, {
+    required Set<ThreadId> candidateThreads,
+    required RpcCancelToken cancelToken,
+  }) async {
+    final startPendingGen = _livePendingEventGen;
+    try {
+      final status = await rpc.callTyped<HostStatusResult>(
+        RpcMethods.hostStatus,
+        fromJson: HostStatusResult.fromJson,
+        cancelToken: cancelToken,
+      );
+      if (_disposed ||
+          cancelToken.isCancelled ||
+          _boundSessionId != sessionId ||
+          state.hostId != hostId) {
+        return;
+      }
+      if (status.pendingRequests <= 0) {
+        // Never wipe live approval/question cards that arrived while
+        // `host.status` was in flight.
+        if (_livePendingEventGen == startPendingGen &&
+            state.pendingById.isNotEmpty) {
+          state = state.copyWith(
+            pendingById: const <RequestId, PendingRequestView>{},
+          );
+        }
+        return;
+      }
+      for (final tid in candidateThreads) {
+        if (_disposed ||
+            cancelToken.isCancelled ||
+            _boundSessionId != sessionId ||
+            state.hostId != hostId) {
+          return;
+        }
+        try {
+          final evRes = await rpc.callTyped<ThreadEventsResult>(
+            RpcMethods.threadEvents,
+            params: ThreadEventsParams(threadId: tid, limit: 50).toJson(),
+            fromJson: ThreadEventsResult.fromJson,
+            cancelToken: cancelToken,
+          );
+          if (_disposed ||
+              cancelToken.isCancelled ||
+              _boundSessionId != sessionId ||
+              state.hostId != hostId) {
+            return;
+          }
+          hydrateFromThreadEvents(tid, evRes.events);
+        } on RpcRemoteException catch (err) {
+          if (err.code == ErrorCode.deviceRevoked) {
+            unawaited(
+              ref.read(connectionProvider.notifier).handleDeviceRevoked(hostId),
+            );
+            return;
+          }
+        } catch (_) {
+          // Best-effort hydration; skip inaccessible threads.
+        }
+      }
+    } on RpcRemoteException catch (err) {
+      if (err.code == ErrorCode.deviceRevoked) {
+        unawaited(
+          ref.read(connectionProvider.notifier).handleDeviceRevoked(hostId),
+        );
+      }
+    } catch (_) {
+      // Older hosts or mocked RPC clients without host.status remain unaffected.
+    }
+  }
+
   Future<void> _detachEvents() async {
     _boundSessionId = 0;
+    _resolvedRequestIds.clear();
+    _cancelHydration();
     final sub = _eventsSub;
     _eventsSub = null;
     if (sub != null) {
@@ -191,11 +375,30 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     }
 
     final next = Map<RequestId, PendingRequestView>.of(state.pendingById);
+    var mutated = false;
     for (final resolvedId in resolvedIds) {
-      next.remove(resolvedId);
+      if (!_resolvedRequestIds.contains(resolvedId)) {
+        mutated = true;
+      }
+      _recordResolvedRequestId(resolvedId);
+      if (next.remove(resolvedId) != null) {
+        mutated = true;
+      }
     }
     for (final entry in unresolved.entries) {
-      next.putIfAbsent(entry.key, () => entry.value);
+      if (_resolvedRequestIds.contains(entry.key)) {
+        continue;
+      }
+      if (!next.containsKey(entry.key)) {
+        next[entry.key] = entry.value;
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      // R9-P2-12: Bump `_livePendingEventGen` whenever thread-event hydration
+      // inserts or resolves pending requests so a concurrent stale
+      // `host.status` (`pendingRequests == 0`) cannot wipe them.
+      _livePendingEventGen += 1;
     }
 
     state = state.copyWith(
@@ -208,22 +411,30 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final requestHostId =
         state.hostId ?? ref.read(connectionProvider).activeHostId;
-    if (rpc == null || requestHostId == null) {
+    final requestSessionId = _boundSessionId;
+    if (rpc == null || requestHostId == null || requestSessionId <= 0) {
       return null;
     }
     try {
       final result = await rpc.requestDetails(
         RequestDetailsParams(requestId: requestId),
       );
-      if (_disposed || state.hostId != requestHostId) {
+      if (_disposed ||
+          state.hostId != requestHostId ||
+          _boundSessionId != requestSessionId) {
         return result.request;
       }
       final next = Map<RequestId, PendingRequestView>.of(state.pendingById);
       final req = result.request;
-      if (req != null) {
+      if (req != null && !_resolvedRequestIds.contains(req.id)) {
+        _livePendingEventGen += 1;
         next[req.id] = req;
       } else {
         next.remove(requestId);
+        if (req == null) {
+          _livePendingEventGen += 1;
+          _recordResolvedRequestId(requestId);
+        }
       }
       state = state.copyWith(
         pendingById: Map<RequestId, PendingRequestView>.unmodifiable(next),
@@ -232,7 +443,9 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       return req;
     } catch (err) {
       await _handleRpcFailure(err, requestHostId: requestHostId);
-      if (!_disposed && state.hostId == requestHostId) {
+      if (!_disposed &&
+          state.hostId == requestHostId &&
+          _boundSessionId == requestSessionId) {
         state = state.copyWith(errorMessage: describeError(err));
       }
       return null;
@@ -251,7 +464,8 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final requestHostId =
         state.hostId ?? ref.read(connectionProvider).activeHostId;
-    if (rpc == null || requestHostId == null) {
+    final requestSessionId = _boundSessionId;
+    if (rpc == null || requestHostId == null || requestSessionId <= 0) {
       return null;
     }
 
@@ -264,7 +478,9 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
           reason: reason,
         ),
       );
-      if (_disposed || state.hostId != requestHostId) {
+      if (_disposed ||
+          state.hostId != requestHostId ||
+          _boundSessionId != requestSessionId) {
         return result.state;
       }
       _removePending(
@@ -277,12 +493,16 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       return result.state;
     } catch (err) {
       await _handleRpcFailure(err, requestHostId: requestHostId);
-      if (!_disposed && state.hostId == requestHostId) {
+      if (!_disposed &&
+          state.hostId == requestHostId &&
+          _boundSessionId == requestSessionId) {
         state = state.copyWith(errorMessage: describeError(err));
       }
       return null;
     } finally {
-      if (!_disposed && state.hostId == requestHostId) {
+      if (!_disposed &&
+          state.hostId == requestHostId &&
+          _boundSessionId == requestSessionId) {
         _setSubmitting(requestId, false);
       }
     }
@@ -299,7 +519,8 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final requestHostId =
         state.hostId ?? ref.read(connectionProvider).activeHostId;
-    if (rpc == null || requestHostId == null) {
+    final requestSessionId = _boundSessionId;
+    if (rpc == null || requestHostId == null || requestSessionId <= 0) {
       return null;
     }
 
@@ -308,7 +529,9 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       final result = await rpc.runAnswerQuestion(
         RunAnswerQuestionParams(requestId: requestId, answers: answers),
       );
-      if (_disposed || state.hostId != requestHostId) {
+      if (_disposed ||
+          state.hostId != requestHostId ||
+          _boundSessionId != requestSessionId) {
         return result.state;
       }
       _removePending(
@@ -318,12 +541,16 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       return result.state;
     } catch (err) {
       await _handleRpcFailure(err, requestHostId: requestHostId);
-      if (!_disposed && state.hostId == requestHostId) {
+      if (!_disposed &&
+          state.hostId == requestHostId &&
+          _boundSessionId == requestSessionId) {
         state = state.copyWith(errorMessage: describeError(err));
       }
       return null;
     } finally {
-      if (!_disposed && state.hostId == requestHostId) {
+      if (!_disposed &&
+          state.hostId == requestHostId &&
+          _boundSessionId == requestSessionId) {
         _setSubmitting(requestId, false);
       }
     }
@@ -342,6 +569,10 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     }
     switch (notification) {
       case RequestPendingNotification(:final params):
+        if (_resolvedRequestIds.contains(params.request.id)) {
+          return;
+        }
+        _livePendingEventGen += 1;
         final next = Map<RequestId, PendingRequestView>.of(state.pendingById)
           ..[params.request.id] = params.request;
         state = state.copyWith(
@@ -356,6 +587,10 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
             :final requestId,
             :final approval,
           ):
+            if (_resolvedRequestIds.contains(requestId)) {
+              return;
+            }
+            _livePendingEventGen += 1;
             if (!state.pendingById.containsKey(requestId)) {
               final next =
                   Map<RequestId, PendingRequestView>.of(state.pendingById)
@@ -377,6 +612,10 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
             :final requestId,
             :final questions,
           ):
+            if (_resolvedRequestIds.contains(requestId)) {
+              return;
+            }
+            _livePendingEventGen += 1;
             if (!state.pendingById.containsKey(requestId)) {
               final next =
                   Map<RequestId, PendingRequestView>.of(state.pendingById)
@@ -424,7 +663,17 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     );
   }
 
+  void _recordResolvedRequestId(RequestId requestId) {
+    _resolvedRequestIds.remove(requestId);
+    while (_resolvedRequestIds.length >= 512) {
+      _resolvedRequestIds.remove(_resolvedRequestIds.first);
+    }
+    _resolvedRequestIds.add(requestId);
+  }
+
   void _removePending(RequestId requestId, {String? feedback}) {
+    _livePendingEventGen += 1;
+    _recordResolvedRequestId(requestId);
     final next = Map<RequestId, PendingRequestView>.of(state.pendingById)
       ..remove(requestId);
     state = state.copyWith(

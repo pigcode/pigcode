@@ -63,6 +63,12 @@ class _InlineApprovalCardState extends State<InlineApprovalCard> {
     final riskLevel = approval?.riskLevel;
     final formattedInput = formatCompactJson(approval?.input);
     final hasCommand = command != null && command.trim().isNotEmpty;
+    final hasRedactedContent =
+        containsMobileRedactedContent(approval?.toolName) ||
+        containsMobileRedactedContent(summary) ||
+        containsMobileRedactedContent(command) ||
+        containsMobileRedactedValue(approval?.input);
+    final allowsSessionGrant = approval?.allowsSessionGrant ?? false;
 
     return Container(
       key: ValueKey<String>('approval-card-${widget.request.id}'),
@@ -76,40 +82,59 @@ class _InlineApprovalCardState extends State<InlineApprovalCard> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Icon(Icons.shield_outlined, size: 16, color: c.warning),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  hasCommand ? '运行这条命令？' : '确认工具操作？',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                    color: c.textPrimary,
+          LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final maxToolWidth = (constraints.maxWidth * 0.34).clamp(
+                48.0,
+                140.0,
+              );
+              return Row(
+                children: <Widget>[
+                  Icon(Icons.shield_outlined, size: 16, color: c.warning),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      hasCommand ? '运行这条命令？' : '确认工具操作？',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: c.textPrimary,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                decoration: BoxDecoration(
-                  color: c.field,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  toolName,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    color: c.textSecondary,
+                  const SizedBox(width: 6),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: maxToolWidth),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.field,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        toolName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              if (riskLevel != null && riskLevel.isNotEmpty) ...<Widget>[
-                const SizedBox(width: 8),
-                _RiskLabel(level: riskLevel),
-              ],
-            ],
+                  if (riskLevel != null && riskLevel.isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 8),
+                    _RiskLabel(level: riskLevel),
+                  ],
+                ],
+              );
+            },
           ),
           if (summary != null && summary.trim().isNotEmpty) ...<Widget>[
             const SizedBox(height: 6),
@@ -219,6 +244,38 @@ class _InlineApprovalCardState extends State<InlineApprovalCard> {
                 ),
               ),
           ],
+          if (hasRedactedContent) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              key: ValueKey<String>(
+                'approval-redacted-notice-${widget.request.id}',
+              ),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: c.warningTint,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: c.warningBorder, width: 0.5),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Icon(Icons.privacy_tip_outlined, size: 14, color: c.warning),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '部分本机路径已在手机端脱敏，批准执行需在桌面端核对完整内容（手机端仍可直接拒绝）。',
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.4,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           if (widget.isSubmitting)
             Row(
@@ -267,31 +324,32 @@ class _InlineApprovalCardState extends State<InlineApprovalCard> {
                       ),
                     ),
                   ),
-                  OutlinedButton(
-                    key: ValueKey<String>(
-                      'approval-allow-session-${widget.request.id}',
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: c.textPrimary,
-                      side: BorderSide(color: c.controlBorder, width: 0.5),
-                      shape: const StadiumBorder(),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
+                  if (allowsSessionGrant)
+                    OutlinedButton(
+                      key: ValueKey<String>(
+                        'approval-allow-session-${widget.request.id}',
                       ),
-                      minimumSize: const Size(0, 32),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    onPressed: () =>
-                        widget.onDecision(ApprovalDecision.allowForSession),
-                    child: const Text(
-                      '本会话允许',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: c.textPrimary,
+                        side: BorderSide(color: c.controlBorder, width: 0.5),
+                        shape: const StadiumBorder(),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () =>
+                          widget.onDecision(ApprovalDecision.allowForSession),
+                      child: const Text(
+                        '本会话允许',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
                     ),
-                  ),
                   FilledButton(
                     key: ValueKey<String>(
                       'approval-allow-once-${widget.request.id}',

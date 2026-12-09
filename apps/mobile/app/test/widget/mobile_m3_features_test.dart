@@ -551,6 +551,25 @@ void main() {
                 req.id,
                 const PushUnregisterResult(unregistered: true).toJson(),
               );
+            case RpcMethods.botList:
+              t.respondSuccess(
+                req.id,
+                const BotListResult(
+                  bots: <BotSummary>[],
+                  estop: BotEstopStatus(engaged: false),
+                ).toJson(),
+              );
+            case RpcMethods.botItemList:
+              t.respondSuccess(
+                req.id,
+                const BotItemListResult(items: <BotItemSummary>[]).toJson(),
+              );
+            default:
+              t.respondFailure(
+                req.id,
+                code: ErrorCode.methodNotFound,
+                message: 'Unused test RPC',
+              );
           }
         };
 
@@ -625,7 +644,10 @@ void main() {
             container: container,
             child: MaterialApp(
               theme: PigcodeTheme.light(),
-              home: const AppShell(autoBootstrap: false, initialTab: 1),
+              home: const AppShell(
+                autoBootstrap: false,
+                initialTab: AppShell.hostsTab,
+              ),
             ),
           ),
         );
@@ -870,9 +892,12 @@ void main() {
             .selectHost(hostIdA);
         seedContainer.dispose();
 
-        FakeRpcTransport buildHostTransport(String hostId, String hostName) {
+        FakeHostConnectionDriver buildHostDriver() {
           final transport = FakeRpcTransport();
+          final driver = FakeHostConnectionDriver(transport: transport);
           transport.onRequest = (req, t) {
+            final hostId = driver.state.welcome!.hostId;
+            final hostName = hostId == hostIdB ? '主机 B' : '主机 A';
             switch (req.method) {
               case RpcMethods.hostStatus:
                 t.respondSuccess(
@@ -900,12 +925,13 @@ void main() {
                   req.id,
                   ThreadListResult(
                     threads: <ThreadSummary>[
-                      buildTestThread(
-                        id: 'th-cold-b',
-                        hostId: hostId,
-                        projectId: 'proj-b',
-                        title: '冷启动直达会话 B',
-                      ),
+                      if (hostId == hostIdB)
+                        buildTestThread(
+                          id: 'th-cold-b',
+                          hostId: hostId,
+                          projectId: 'proj-b',
+                          title: '冷启动直达会话 B',
+                        ),
                     ],
                   ).toJson(),
                 );
@@ -925,17 +951,32 @@ void main() {
                   req.id,
                   const ThreadUnsubscribeResult(unsubscribed: true).toJson(),
                 );
+              case RpcMethods.botList:
+                t.respondSuccess(
+                  req.id,
+                  const BotListResult(
+                    bots: <BotSummary>[],
+                    estop: BotEstopStatus(engaged: false),
+                  ).toJson(),
+                );
+              case RpcMethods.botItemList:
+                t.respondSuccess(
+                  req.id,
+                  const BotItemListResult(items: <BotItemSummary>[]).toJson(),
+                );
+              default:
+                t.respondFailure(
+                  req.id,
+                  code: ErrorCode.methodNotFound,
+                  message: 'Unused test RPC',
+                );
             }
           };
-          return transport;
+          return driver;
         }
 
         final factory = FakeHostConnectionDriverFactory(
-          driverBuilder: (index) => FakeHostConnectionDriver(
-            transport: index == 0
-                ? buildHostTransport(hostIdA, '主机 A')
-                : buildHostTransport(hostIdB, '主机 B'),
-          ),
+          driverBuilder: (_) => buildHostDriver(),
         );
         final coldBridge = FakeApnsPlatformBridge(
           initialTap: ApnsNotificationTap(
