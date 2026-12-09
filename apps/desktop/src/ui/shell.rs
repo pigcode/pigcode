@@ -418,12 +418,28 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         PrimaryNav::Home,
         "首页",
         &icons::HOME,
+        0,
         expanded,
         |s: &mut DesktopState| {
             s.nav = PrimaryNav::Home;
             s.sync_cua_pip_overlays();
             s.rail_hovered = None;
             s.usage.ring_menu_open = false;
+        },
+    );
+
+    let bots_badge = state.bots_badge_count();
+    let bots_btn = rail_nav_item(
+        state,
+        t,
+        layer,
+        PrimaryNav::Bots,
+        "Bots",
+        &icons::BOT,
+        bots_badge,
+        expanded,
+        |s: &mut DesktopState| {
+            s.open_bots_page();
         },
     );
 
@@ -436,6 +452,7 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         PrimaryNav::Settings,
         "设置",
         &icons::SETTINGS,
+        0,
         expanded,
         |s: &mut DesktopState| {
             s.open_settings(s.settings.section);
@@ -482,6 +499,7 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .px(8.0)
         .gap(4.0)
         .child(home_btn)
+        .child(bots_btn)
         .child(el().grow(1.0))
         .child(usage_btn)
         .child(settings_btn);
@@ -502,12 +520,14 @@ fn rail_nav_item(
     item: PrimaryNav,
     title: &'static str,
     glyph: &'static Icon,
+    badge: u32,
     expanded: bool,
     on_press: fn(&mut DesktopState),
 ) -> El {
     let active = state.nav == item;
     let key = match item {
         PrimaryNav::Home => "rail-nav-home",
+        PrimaryNav::Bots => "rail-nav-bots",
         PrimaryNav::Usage => "rail-nav-usage",
         PrimaryNav::Settings => "rail-nav-settings",
     };
@@ -549,18 +569,56 @@ fn rail_nav_item(
     };
     let glyph_el = icon(glyph, 16.0).color(if active { t.text_primary } else { inactive_ink });
 
+    let badge_label = if badge > 99 {
+        "99+".to_owned()
+    } else {
+        badge.to_string()
+    };
+
     if expanded {
         btn = btn.w_full().px(8.0).gap(10.0).child(glyph_el).child(
             text(title)
                 .font(t.ty_ui)
-                .color(if active { t.text_primary } else { inactive_ink }),
+                .color(if active { t.text_primary } else { inactive_ink })
+                .grow(1.0),
         );
+        if badge > 0 {
+            let badge_bg = crate::ui::theme::hex_rgb(0xD9, 0x77, 0x06);
+            btn = btn.child(
+                el().key(format!("{key}-badge"))
+                    .min_w(16.0)
+                    .h(16.0)
+                    .px(5.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(badge_bg)
+                    .child(text(badge_label).font(t.ty_small).color(Color::WHITE)),
+            );
+        }
         btn
     } else {
-        btn = btn.w(32.0).justify_center().child(glyph_el);
+        let trigger = if badge > 0 {
+            let badge_bg = crate::ui::theme::hex_rgb(0xD9, 0x77, 0x06);
+            el().size(32.0, 32.0)
+                .child(btn.w(32.0).justify_center().child(glyph_el))
+                .child(
+                    el().key(format!("{key}-badge"))
+                        .pin(None, Some(-3.0), Some(-3.0), None)
+                        .min_w(15.0)
+                        .h(15.0)
+                        .px(4.0)
+                        .radius(7.5)
+                        .center()
+                        .fill(badge_bg)
+                        .a11y_hidden()
+                        .child(text(badge_label).font(t.ty_small).color(Color::WHITE)),
+                )
+        } else {
+            btn.w(32.0).justify_center().child(glyph_el)
+        };
         let tip_open = state.rail_hovered == Some(item);
         Tooltip::new(format!("{key}-tip"))
-            .trigger(btn)
+            .trigger(trigger)
             .appearance(TooltipAppearance::Compact)
             .placement(Placement::Right)
             .label(title)

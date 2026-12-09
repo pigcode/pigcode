@@ -508,6 +508,69 @@ pub static ACTIVITY: Icon = Icon {
     body: r#"<path d="M21 12H17.5L15 19.5L9 4.5L6.5 12H3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Bot routine manual run trigger (`Play`).
+pub static PLAY: Icon = Icon {
+    name: "pigcode-play",
+    view: 24.0,
+    body: r#"<path d="M7.5 5.5L18.5 12L7.5 18.5V5.5Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>"#,
+};
+
+/// Bot / routine delete action (`Trash2`).
+pub static TRASH: Icon = Icon {
+    name: "pigcode-trash",
+    view: 24.0,
+    body: r#"<path d="M4.5 6.5H19.5M9.5 6.5V4.8C9.5 4.1 10.1 3.5 10.8 3.5H13.2C13.9 3.5 14.5 4.1 14.5 4.8V6.5M6.5 6.5L7.3 18.8C7.4 19.8 8.2 20.5 9.2 20.5H14.8C15.8 20.5 16.6 19.8 16.7 18.8L17.5 6.5M10 10.5V16.5M14 10.5V16.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Bot drawer primary model selector (`Cpu`).
+pub static CPU: Icon = Icon {
+    name: "pigcode-cpu",
+    view: 24.0,
+    body: r#"<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="10" y="10" width="4" height="4" rx="0.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M9.5 3.5V6.5M14.5 3.5V6.5M9.5 17.5V20.5M14.5 17.5V20.5M3.5 9.5H6.5M3.5 14.5H6.5M17.5 9.5H20.5M17.5 14.5H20.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>"#,
+};
+
+/// Bot backup model fallback chain (`Repeat`).
+pub static REPEAT: Icon = Icon {
+    name: "pigcode-repeat",
+    view: 24.0,
+    body: r#"<path d="M17 3.5L20 6.5L17 9.5M4 11V9.5C4 7.8 5.3 6.5 7 6.5H20M7 20.5L4 17.5L7 14.5M20 13V14.5C20 16.2 18.7 17.5 17 17.5H4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Bot notification policy (`Bell`).
+pub static BELL: Icon = Icon {
+    name: "pigcode-bell",
+    view: 24.0,
+    body: r#"<path d="M6.5 9.5C6.5 6.5 8.9 4 12 4C15.1 4 17.5 6.5 17.5 9.5C17.5 14 19.2 15.8 20 16.8H4C4.8 15.8 6.5 14 6.5 9.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 19.5C10.5 20.3 11.2 20.7 12 20.7C12.8 20.7 13.5 20.3 14 19.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
+};
+
+/// Bot IM bubble action: emoji reaction trigger (`Smile`).
+pub static SMILE: Icon = Icon {
+    name: "pigcode-smile",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8.5 14.3C9.4 15.6 10.6 16.3 12 16.3C13.4 16.3 14.6 15.6 15.5 14.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="9.2" cy="10" r="1" fill="currentColor"/><circle cx="14.8" cy="10" r="1" fill="currentColor"/>"#,
+};
+
+/// Bot IM bubble action: quote reply (`CornerUpLeft`).
+pub static REPLY: Icon = Icon {
+    name: "pigcode-reply",
+    view: 24.0,
+    body: r#"<path d="M9 14L4 9L9 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M20 19.5V13C20 10.8 18.2 9 16 9H4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Schedules template: daily standup (`Target`).
+pub static TARGET: Icon = Icon {
+    name: "pigcode-target",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.65"/><circle cx="12" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="1.65"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/>"#,
+};
+
+/// Schedules action/status: pause (`Pause`).
+pub static PAUSE: Icon = Icon {
+    name: "pigcode-pause",
+    view: 24.0,
+    body: r#"<rect x="6.5" y="5" width="3.5" height="14" rx="1" fill="none" stroke="currentColor" stroke-width="1.65"/><rect x="14" y="5" width="3.5" height="14" rx="1" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
+};
+
 /// Crisp thin-stroke monochrome mark for generic ACP protocol adapters (replaces faint `(A)` circle).
 pub static AGENT_ACP: Icon = Icon {
     name: "agent-brand-acp",

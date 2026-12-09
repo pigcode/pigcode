@@ -6,17 +6,18 @@
 //! - Footer: compact reasoning effort selector, Plan mode toggle, and upward inline Permission
 //!   mode switcher (`PermissionSwitch`).
 
-use pigcode_protocol::{AgentInstanceOption, PermissionMode};
+use pigcode_protocol::{AgentInstanceOption, BotSummary, HostId, PermissionMode};
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Placement, TextInput, popover, scrim};
 
-use crate::state::{DesktopState, SettingsSection};
+use crate::state::{DesktopState, HomeSchedulePopover, SettingsSection};
 use crate::state_sync::{effort_short_label, permission_mode_label};
 use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 pub const FAVORITES_TAB: &str = "__favorites__";
+const DEFAULT_FAV_MODEL_KEY: &str = "__default__";
 
 struct PickerRowItem {
     instance_id: String,
@@ -410,11 +411,10 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 == Some(item.instance_id.as_str())
                 && (item.model_id.is_none()
                     || state.selected_model_id.as_deref() == item.model_id.as_deref());
-            let fav_model_key = item
-                .model_id
-                .as_deref()
-                .unwrap_or(item.model_label.as_str());
-            let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key);
+            let fav_model_key = item.model_id.as_deref().unwrap_or(DEFAULT_FAV_MODEL_KEY);
+            let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key)
+                || (item.model_id.is_none()
+                    && state.is_favorite_model(&item.instance_id, &item.instance_name));
 
             let iid_choose = item.instance_id.clone();
             let mid_choose = item.model_id.clone();
@@ -997,7 +997,8 @@ fn collect_picker_rows(
             let acct_label = state.resolve_effective_account_label(inst);
             let models = visible_models(inst);
             if models.is_empty() {
-                if state.is_favorite_model(&inst.id, &inst.display_name)
+                if (state.is_favorite_model(&inst.id, DEFAULT_FAV_MODEL_KEY)
+                    || state.is_favorite_model(&inst.id, &inst.display_name))
                     && matches_query(
                         &inst.display_name,
                         &inst.id,
@@ -1179,6 +1180,954 @@ fn select_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
         return false;
     };
     state.select_composer_agent_keep_open(&chosen.instance_id, chosen.model_id.clone());
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Home「定时任务」Composer Agent & Model Selector (aligned with `ScheduleComposer`
+// + two-pane `ModelPicker`, scoped to the target task's Host)
+// ---------------------------------------------------------------------------
+
+/// Builds the interactive Agent & Model selector pill inside the Home「定时任务」editor's
+/// nested composer card and mounts its two-pane searchable picker popover onto `layer` when open.
+pub fn build_schedule_agent_selector(
+    state: &DesktopState,
+    host_id: &str,
+    editing_bot: Option<&BotSummary>,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let effective_bot = state.home_schedule_effective_bot(host_id, editing_bot);
+    let options = state.home_schedule_agent_options_for_host(host_id);
+    let selected_agent = state.resolve_home_schedule_effective_agent(host_id, effective_bot);
+    let selected_model = state.resolve_home_schedule_effective_model(host_id, effective_bot);
+    let effective_effort = state.resolve_home_schedule_effective_effort(host_id, effective_bot);
+    let form = &state.home_schedules.form;
+
+    let explicit_agent_or_instance = form
+        .agent_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || form
+            .instance_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let explicit_model_requested = form
+        .model_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let override_unavailable = (explicit_agent_or_instance
+        && selected_agent.is_none_or(|a| !a.enabled))
+        || (explicit_model_requested && selected_model.is_none());
+
+    let fallback_agent_id = effective_bot
+        .map(|b| b.default_agent_id.clone())
+        .unwrap_or_else(|| state.preferred_default_agent_id_for_host(&HostId(host_id.to_owned())));
+    let chip_agent_id = selected_agent
+        .map(|a| a.agent_id.as_str())
+        .or_else(|| {
+            form.agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(fallback_agent_id.as_str());
+    let chip_instance_id = selected_agent
+        .map(|a| a.id.as_str())
+        .or_else(|| {
+            form.instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| effective_bot.and_then(|b| b.default_instance_id.as_deref()));
+    let chip_agent_name = selected_agent
+        .map(|a| a.display_name.as_str())
+        .unwrap_or(chip_agent_id);
+    let base_chip_label = selected_model
+        .map(|m| m.display_name.clone())
+        .or_else(|| {
+            form.model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| selected_agent.map(|a| a.display_name.clone()))
+        .or_else(|| {
+            form.instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| effective_bot.and_then(|b| b.default_model_id.clone()))
+        .unwrap_or_else(|| fallback_agent_id.clone());
+    let chip_label = if override_unavailable {
+        format!("{base_chip_label} (不可用)")
+    } else {
+        base_chip_label
+    };
+
+    let selected_accent_hex = selected_agent.and_then(|inst| inst.accent_color.as_deref());
+    let chip_same_brand = icons::count_same_brand(
+        chip_agent_id,
+        chip_instance_id,
+        chip_agent_name,
+        options.iter().map(|a| {
+            (
+                a.agent_id.as_str(),
+                Some(a.id.as_str()),
+                a.display_name.as_str(),
+            )
+        }),
+    );
+    let chip_show_badge = icons::should_show_instance_badge(chip_same_brand, selected_accent_hex);
+
+    let open = state.home_schedules.open_popover == Some(HomeSchedulePopover::FormAgentModel);
+    let host_for_open = host_id.to_owned();
+    let default_tab_hint = selected_agent.map(|a| a.id.clone());
+    let card_surface = if t.dark { t.elevated_bg } else { t.content_bg };
+
+    let mut chip = row()
+        .key("schedule-form-agent-btn")
+        .role("button")
+        .label(format!("切换定时任务 Agent 与模型：{chip_label}"))
+        .h(26.0)
+        .px(7.0)
+        .gap(5.0)
+        .center_y()
+        .radius(13.0)
+        .cursor(t.interactive_cursor())
+        .fill(if open { t.selected } else { Color::TRANSPARENT })
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            if s.home_schedules.open_popover == Some(HomeSchedulePopover::FormAgentModel) {
+                s.home_schedules.open_popover = None;
+                return;
+            }
+            s.home_schedules.open_popover = Some(HomeSchedulePopover::FormAgentModel);
+            s.home_schedules.model_picker_search.replace_text("");
+            let opts = s.home_schedule_agent_options_for_host(&host_for_open);
+            let default_tab = default_tab_hint
+                .clone()
+                .filter(|id| opts.iter().any(|a| &a.id == id))
+                .or_else(|| opts.first().map(|a| a.id.clone()))
+                .unwrap_or_else(|| FAVORITES_TAB.into());
+            s.home_schedules.model_picker_tab = default_tab;
+            tx.focus_when_shown("schedule-model-picker-search-input", false);
+        })
+        .child(icons::agent_instance_icon(
+            chip_agent_id,
+            chip_instance_id,
+            chip_agent_name,
+            selected_accent_hex,
+            chip_show_badge,
+            15.0,
+            if open { t.selected } else { card_surface },
+            t,
+        ))
+        .child(
+            text(chip_label)
+                .font(t.ty_caption)
+                .color(if override_unavailable {
+                    t.warning
+                } else {
+                    t.text_primary
+                })
+                .truncate()
+                .max_w(168.0),
+        );
+
+    if let Some(ref eff) = effective_effort {
+        let fallback_label = selected_model
+            .and_then(|m| {
+                m.efforts
+                    .iter()
+                    .find(|opt| opt.value.eq_ignore_ascii_case(eff))
+                    .map(|opt| opt.label.as_str())
+            })
+            .unwrap_or(eff.as_str());
+        chip = chip.child(
+            text(effort_short_label(eff, fallback_label).to_owned())
+                .font(t.ty_small)
+                .color(t.text_muted),
+        );
+    }
+
+    chip = chip.child(icon(&icons::CHEVRON_DOWN, 10.5).color(t.text_muted));
+    if !open {
+        chip = chip.hover(t.hover).press(t.selected);
+    }
+
+    if open {
+        mount_schedule_model_picker_popover(state, host_id, effective_bot, &options, t, layer);
+    }
+
+    instant_interactive(chip)
+}
+
+fn resolve_schedule_picker_tab(
+    state: &DesktopState,
+    options: &[AgentInstanceOption],
+    effective_instance_id: Option<&str>,
+) -> String {
+    let cur = state.home_schedules.model_picker_tab.as_str();
+    if cur == FAVORITES_TAB {
+        return FAVORITES_TAB.into();
+    }
+    if !cur.is_empty() && options.iter().any(|a| a.id == cur) {
+        return cur.to_owned();
+    }
+    effective_instance_id
+        .filter(|id| options.iter().any(|a| a.id == *id))
+        .map(str::to_owned)
+        .or_else(|| options.first().map(|a| a.id.clone()))
+        .unwrap_or_else(|| FAVORITES_TAB.into())
+}
+
+fn mount_schedule_model_picker_popover(
+    state: &DesktopState,
+    host_id: &str,
+    editing_bot: Option<&BotSummary>,
+    options: &[AgentInstanceOption],
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let selected_agent = state.resolve_home_schedule_effective_agent(host_id, editing_bot);
+    let selected_model = state.resolve_home_schedule_effective_model(host_id, editing_bot);
+    let effective_iid = selected_agent.map(|a| a.id.as_str());
+    let effective_mid =
+        selected_model
+            .map(|m| m.id.as_str())
+            .or(state.home_schedules.form.model_id.as_deref());
+    let active_tab = resolve_schedule_picker_tab(state, options, effective_iid);
+
+    let fav_gold = if t.dark {
+        hex_rgb(0xE8, 0xB3, 0x39)
+    } else {
+        hex_rgb(0xC9, 0x8A, 0x18)
+    };
+
+    // --- Left vertical rail: Favorites + official Agent brand icon tabs ---
+    let fav_selected = active_tab == FAVORITES_TAB;
+    let mut fav_btn = el()
+        .key("schedule-model-rail-favorites")
+        .role("tab")
+        .label("收藏的模型")
+        .size(32.0, 32.0)
+        .radius(8.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .fill(if fav_selected {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.home_schedules.model_picker_tab = FAVORITES_TAB.into();
+        })
+        .child(
+            icon(
+                if fav_selected {
+                    &icons::STAR_FILLED
+                } else {
+                    &icons::STAR
+                },
+                15.0,
+            )
+            .color(if fav_selected {
+                fav_gold
+            } else {
+                t.text_secondary
+            }),
+        );
+    if !fav_selected {
+        fav_btn = fav_btn.hover(t.hover).press(t.selected);
+    }
+
+    let mut rail = col()
+        .key("schedule-model-picker-rail")
+        .w(46.0)
+        .h_full()
+        .py(8.0)
+        .gap(4.0)
+        .items_center()
+        .fill(t.field_bg)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(fav_btn)
+        .child(el().w(22.0).h(1.0).my(2.0).fill(t.hairline).a11y_hidden());
+
+    for inst in options {
+        let selected = active_tab == inst.id;
+        let is_current = effective_iid == Some(inst.id.as_str());
+        let tab_id = inst.id.clone();
+        let same_brand_count = icons::count_same_brand(
+            &inst.agent_id,
+            Some(&inst.id),
+            &inst.display_name,
+            options.iter().map(|a| {
+                (
+                    a.agent_id.as_str(),
+                    Some(a.id.as_str()),
+                    a.display_name.as_str(),
+                )
+            }),
+        );
+        let show_badge =
+            icons::should_show_instance_badge(same_brand_count, inst.accent_color.as_deref());
+        let cutout_bg = if selected { t.selected } else { t.field_bg };
+
+        let mut brand_el = icons::agent_instance_icon(
+            &inst.agent_id,
+            Some(&inst.id),
+            &inst.display_name,
+            inst.accent_color.as_deref(),
+            show_badge,
+            19.0,
+            cutout_bg,
+            t,
+        );
+        if show_badge {
+            brand_el = brand_el.key(format!("schedule-model-rail-accent-{}", inst.id));
+        }
+        if !inst.available {
+            brand_el = brand_el.opacity(0.48);
+        }
+
+        let mut tab_btn = el()
+            .key(format!("schedule-model-rail-agent-{}", inst.id))
+            .role("tab")
+            .label(inst.display_name.clone())
+            .help(inst.display_name.clone())
+            .size(34.0, 34.0)
+            .radius(8.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .fill(if selected {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| {
+                s.home_schedules.model_picker_tab = tab_id.clone();
+            })
+            .child(brand_el);
+
+        if is_current {
+            tab_btn = tab_btn.child(
+                el().size(6.5, 6.5)
+                    .radius(3.25)
+                    .fill(t.success)
+                    .border(1.5, cutout_bg)
+                    .pin(Some(2.0), Some(2.0), None, None)
+                    .a11y_hidden(),
+            );
+        }
+        if !selected {
+            tab_btn = tab_btn.hover(t.hover).press(t.selected);
+        }
+        rail = rail.child(instant_interactive(tab_btn));
+    }
+
+    // --- Right pane: Search header + Agent header + scrollable Model rows ---
+    let query_raw = state.home_schedules.model_picker_search.text.clone();
+    let query = query_raw.trim().to_ascii_lowercase();
+
+    let mut search_bar = row()
+        .key("schedule-model-picker-search-bar")
+        .w_full()
+        .h(38.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::SEARCH, 13.0).color(t.text_muted))
+        .child(
+            el().grow(1.0).shrink().min_w(0.0).child(
+                TextInput::new(&state.home_schedules.model_picker_search)
+                    .plain()
+                    .label("搜索定时任务模型")
+                    .placeholder("搜索模型…")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopState| &mut s.home_schedules.model_picker_search)
+                    .build(&t.kit)
+                    .key("schedule-model-picker-search-input"),
+            ),
+        );
+    if !query_raw.is_empty() {
+        search_bar = search_bar.child(
+            el().key("schedule-model-picker-search-clear")
+                .role("button")
+                .label("清空搜索")
+                .size(20.0, 20.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.home_schedules.model_picker_search.replace_text("");
+                })
+                .child(icon(&icons::CLOSE, 10.5).color(t.text_muted)),
+        );
+    }
+
+    let rows = collect_picker_rows(state, options, &active_tab, &query);
+    let mut list_col = col()
+        .key("schedule-model-picker-list")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(8.0)
+        .pt(6.0)
+        .pb(12.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(20.0)
+        .scroll_margin(12.0);
+
+    if options.is_empty() {
+        list_col = list_col.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .px(16.0)
+                .child(
+                    text("当前主机暂无可用 Agent")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                )
+                .child(
+                    el().key("schedule-model-picker-open-settings")
+                        .role("button")
+                        .h(26.0)
+                        .px(12.0)
+                        .radius(13.0)
+                        .center()
+                        .cursor(t.interactive_cursor())
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press(|s: &mut DesktopState| {
+                            s.home_schedules.open_popover = None;
+                            s.open_settings(SettingsSection::Agents);
+                        })
+                        .child(
+                            text("打开 Agent 设置…")
+                                .font(t.ty_caption)
+                                .color(t.text_primary),
+                        ),
+                ),
+        );
+    } else if rows.is_empty() {
+        let empty_msg = if active_tab == FAVORITES_TAB && query.is_empty() {
+            "暂无收藏模型，点击星标收藏常用模型"
+        } else {
+            "没有匹配的模型"
+        };
+        list_col = list_col.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(6.0)
+                .px(16.0)
+                .children(
+                    (active_tab == FAVORITES_TAB && query.is_empty())
+                        .then(|| icon(&icons::STAR, 18.0).color(t.text_muted)),
+                )
+                .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
+        );
+    } else {
+        for (idx, item) in rows.into_iter().enumerate() {
+            let is_current = effective_iid == Some(item.instance_id.as_str())
+                && match item.model_id.as_deref() {
+                    Some(mid) => effective_mid == Some(mid),
+                    None => effective_mid.is_none(),
+                };
+            let fav_model_key = item.model_id.as_deref().unwrap_or(DEFAULT_FAV_MODEL_KEY);
+            let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key)
+                || (item.model_id.is_none()
+                    && state.is_favorite_model(&item.instance_id, &item.instance_name));
+
+            let hid_choose = host_id.to_owned();
+            let iid_choose = item.instance_id.clone();
+            let mid_choose = item.model_id.clone();
+            let iid_fav = item.instance_id.clone();
+            let mid_fav = fav_model_key.to_owned();
+            let row_key = format!(
+                "schedule-model-row-{}-{}",
+                item.instance_id,
+                item.model_id.as_deref().unwrap_or("default")
+            );
+            let row_brand_key = format!("{row_key}-brand");
+            let row_meta_key = format!("{row_key}-meta");
+            let row_trail_key = format!("{row_key}-trail");
+            let star_key = format!(
+                "schedule-model-star-{}-{}",
+                item.instance_id,
+                item.model_id.as_deref().unwrap_or("default")
+            );
+
+            let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+                text(item.model_label.clone())
+                    .font(t.ty_ui)
+                    .color(t.text_primary)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+            if item.is_default {
+                line1 = line1.child(text("默认").font(t.ty_small).color(t.text_muted));
+            }
+
+            let mut sub_parts = vec![item.instance_name.clone()];
+            if let Some(ctx) = item.context_window {
+                sub_parts.push(format_context_window(ctx));
+            }
+            if !item.available {
+                sub_parts.push("未安装".into());
+            }
+            let line2 = text(sub_parts.join(" · "))
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate();
+
+            let star_btn = el()
+                .key(star_key)
+                .role("button")
+                .label(if is_fav {
+                    "取消收藏"
+                } else {
+                    "收藏模型"
+                })
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    s.toggle_favorite_model(&iid_fav, &mid_fav);
+                })
+                .child(
+                    icon(
+                        if is_fav {
+                            &icons::STAR_FILLED
+                        } else {
+                            &icons::STAR
+                        },
+                        12.0,
+                    )
+                    .color(if is_fav { fav_gold } else { t.text_muted }),
+                );
+
+            let mut trailing = row().key(row_trail_key).gap(5.0).center_y();
+            if is_current {
+                trailing = trailing.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
+            }
+            if idx < 9 {
+                let sc = if cfg!(target_os = "macos") {
+                    format!("⌘{}", idx + 1)
+                } else {
+                    format!("^{}", idx + 1)
+                };
+                trailing = trailing.child(text(sc).font(t.ty_small).color(t.text_muted));
+            }
+            trailing = trailing.child(star_btn);
+
+            let mut row_el = row()
+                .key(row_key)
+                .role("option")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .cursor(t.interactive_cursor())
+                .fill(if is_current {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.select_home_schedule_model(&hid_choose, &iid_choose, mid_choose.clone());
+                });
+
+            if active_tab == FAVORITES_TAB {
+                let fav_inst = options.iter().find(|a| a.id == item.instance_id);
+                let fav_accent = fav_inst.and_then(|a| a.accent_color.as_deref());
+                let fav_same = icons::count_same_brand(
+                    &item.agent_id,
+                    Some(&item.instance_id),
+                    &item.instance_name,
+                    options.iter().map(|a| {
+                        (
+                            a.agent_id.as_str(),
+                            Some(a.id.as_str()),
+                            a.display_name.as_str(),
+                        )
+                    }),
+                );
+                let fav_badge = icons::should_show_instance_badge(fav_same, fav_accent);
+                row_el = row_el.child(
+                    icons::agent_instance_icon(
+                        &item.agent_id,
+                        Some(&item.instance_id),
+                        &item.instance_name,
+                        fav_accent,
+                        fav_badge,
+                        16.0,
+                        if is_current {
+                            t.selected
+                        } else {
+                            t.elevated_bg
+                        },
+                        t,
+                    )
+                    .key(row_brand_key),
+                );
+            }
+
+            row_el = row_el
+                .child(
+                    col()
+                        .key(row_meta_key)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(line1)
+                        .child(line2),
+                )
+                .child(trailing);
+
+            if !is_current {
+                row_el = row_el.hover(t.hover).press(t.selected);
+            }
+            if !item.available {
+                row_el = row_el.opacity(0.65);
+            }
+            list_col = list_col.child(row_el);
+        }
+    }
+
+    let active_agent_header = if active_tab == FAVORITES_TAB {
+        None
+    } else {
+        options.iter().find(|a| a.id == active_tab).map(|inst| {
+            let accent = inst
+                .accent_color
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .map(|(r, g, b)| hex_rgb(r, g, b));
+            let acct_label = state.resolve_effective_account_label(inst);
+            let mut hdr = row()
+                .key(format!("schedule-model-picker-agent-header-{}", inst.id))
+                .w_full()
+                .h(28.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .fill(t.field_bg.alpha(0.55));
+            if let Some(ac) = accent {
+                hdr = hdr.child(el().size(6.0, 6.0).radius(3.0).fill(ac).a11y_hidden());
+            }
+            hdr = hdr.child(
+                text(inst.display_name.clone())
+                    .font(t.ty_small)
+                    .color(t.text_secondary)
+                    .truncate(),
+            );
+            if let Some(lbl) = acct_label {
+                hdr = hdr
+                    .child(text("·").font(t.ty_small).color(t.text_muted))
+                    .child(
+                        el().key(format!("schedule-model-picker-account-badge-{}", inst.id))
+                            .px(6.0)
+                            .py(1.0)
+                            .radius(5.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.hairline)
+                            .child(text(lbl).font(t.ty_small).color(t.text_primary).truncate()),
+                    );
+            }
+            hdr
+        })
+    };
+
+    let mut right_pane = col()
+        .key("schedule-model-picker-pane")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.elevated_bg)
+        .clip_rounded(0.0)
+        .child(search_bar)
+        .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden());
+    if let Some(hdr) = active_agent_header {
+        right_pane = right_pane
+            .child(hdr)
+            .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden());
+    }
+    let right_pane = right_pane.child(list_col);
+
+    let body = row()
+        .key("schedule-model-picker-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .clip_rounded(0.0)
+        .child(rail)
+        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+        .child(right_pane);
+
+    let footer = build_schedule_picker_footer(state, host_id, editing_bot, t);
+
+    let frame = col()
+        .key("schedule-model-picker-popover")
+        .w(492.0)
+        .h(344.0)
+        .clip_rounded(11.0)
+        .on_key_preview(handle_schedule_model_picker_key)
+        .child(body)
+        .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden())
+        .child(footer);
+
+    layer.push(
+        scrim::<DesktopState>("schedule-model-picker-scrim", |s| {
+            s.home_schedules.open_popover = None;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let surface = popover::raised(&t.kit, el().padding(1.0).child(frame), 12.0)
+        .on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "schedule-form-agent-btn",
+        Placement::TopEnd,
+        8.0,
+    ));
+}
+
+fn build_schedule_picker_footer(
+    state: &DesktopState,
+    host_id: &str,
+    editing_bot: Option<&BotSummary>,
+    t: &PigcodeTheme,
+) -> El {
+    let model_efforts = state
+        .resolve_home_schedule_effective_model(host_id, editing_bot)
+        .map_or(&[][..], |m| m.efforts.as_slice());
+    let effective_effort = state.resolve_home_schedule_effective_effort(host_id, editing_bot);
+
+    let effort_control = if model_efforts.is_empty() {
+        None
+    } else {
+        let stop_px = if model_efforts.len() >= 5 { 6.0 } else { 7.0 };
+        let mut effort_bar = row()
+            .key("schedule-model-effort-control")
+            .padding(2.0)
+            .gap(1.0)
+            .center_y()
+            .radius(7.0)
+            .fill(t.content_bg)
+            .border(0.5, t.control_border);
+
+        let default_active = effective_effort.is_none();
+        let hid_default = host_id.to_owned();
+        let mut default_seg = el()
+            .key("schedule-model-effort-default")
+            .role("button")
+            .label("思考深度：默认")
+            .h(20.0)
+            .px(stop_px)
+            .radius(5.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .fill(if default_active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| {
+                s.set_home_schedule_effort(&hid_default, None);
+            })
+            .child(text("默认").font(t.ty_small).color(if default_active {
+                t.text_primary
+            } else {
+                t.text_muted
+            }));
+        if !default_active {
+            default_seg = default_seg.hover(t.hover);
+        }
+        effort_bar = effort_bar.child(instant_interactive(default_seg));
+
+        for opt in model_efforts {
+            let active = effective_effort
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&opt.value));
+            let next_val = Some(opt.value.clone());
+            let hid_opt = host_id.to_owned();
+            let label = effort_short_label(&opt.value, &opt.label).to_owned();
+            let seg_key = format!("schedule-model-effort-{}", opt.value.to_ascii_lowercase());
+            let mut seg = el()
+                .key(seg_key)
+                .role("button")
+                .label(format!("思考深度：{label}"))
+                .h(20.0)
+                .px(stop_px)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .fill(if active {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.set_home_schedule_effort(&hid_opt, next_val.clone());
+                })
+                .child(text(label).font(t.ty_small).color(if active {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                }));
+            if !active {
+                seg = seg.hover(t.hover);
+            }
+            effort_bar = effort_bar.child(instant_interactive(seg));
+        }
+
+        Some(effort_bar)
+    };
+
+    let right_slot = if state.home_schedules.form.has_explicit_model_override() {
+        instant_interactive(
+            el().key("schedule-model-reset-default")
+                .role("button")
+                .label("用默认的 Agent")
+                .h(24.0)
+                .px(9.0)
+                .radius(12.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.reset_home_schedule_model_override();
+                })
+                .child(
+                    text("用默认的 Agent")
+                        .font(t.ty_small)
+                        .color(t.text_primary),
+                ),
+        )
+    } else {
+        text("用默认的 Agent")
+            .key("schedule-model-default-caption")
+            .font(t.ty_small)
+            .color(t.text_muted)
+    };
+
+    row()
+        .key("schedule-model-picker-footer")
+        .w_full()
+        .h(42.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(t.field_bg)
+        .children(effort_control)
+        .child(el().key("schedule-model-footer-spacer").grow(1.0))
+        .child(right_slot)
+}
+
+pub(crate) fn handle_schedule_model_picker_key(
+    state: &mut DesktopState,
+    ev: &KeyEvent,
+    _tx: &mut Tx,
+) -> bool {
+    if state.home_schedules.open_popover != Some(HomeSchedulePopover::FormAgentModel) {
+        return false;
+    }
+
+    if ev.key == Key::Escape {
+        state.home_schedules.open_popover = None;
+        return true;
+    }
+
+    let primary = if cfg!(target_os = "macos") {
+        ev.mods.cmd
+    } else {
+        ev.mods.ctrl
+    };
+
+    let digit_char = match &ev.key {
+        Key::Command(ch) if ch.is_ascii_digit() && *ch != '0' => Some(*ch),
+        Key::Text(s) if primary => s
+            .chars()
+            .next()
+            .filter(|ch| s.len() == 1 && ch.is_ascii_digit() && *ch != '0'),
+        _ => None,
+    };
+
+    if let Some(ch) = digit_char {
+        let idx = (ch as u8 - b'1') as usize;
+        if select_schedule_picker_row_at(state, idx) {
+            return true;
+        }
+    }
+
+    ev.key == Key::Enter
+        && !ev.mods.shift
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && select_schedule_picker_row_at(state, 0)
+}
+
+fn select_schedule_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
+    let host_id = state.home_schedule_active_host_id();
+    let editing_bot = state
+        .home_schedules
+        .form
+        .editing_target
+        .as_ref()
+        .and_then(|(hid, bid, _)| state.store.bots().bot(hid, bid))
+        .cloned();
+    let effective_bot = state
+        .home_schedule_effective_bot(&host_id, editing_bot.as_ref())
+        .cloned();
+    let options = state.home_schedule_agent_options_for_host(&host_id);
+    let effective_iid = state
+        .resolve_home_schedule_effective_agent(&host_id, effective_bot.as_ref())
+        .map(|a| a.id.clone());
+    let active_tab = resolve_schedule_picker_tab(state, &options, effective_iid.as_deref());
+    let query = state
+        .home_schedules
+        .model_picker_search
+        .text
+        .trim()
+        .to_ascii_lowercase();
+    let rows = collect_picker_rows(state, &options, &active_tab, &query);
+    let Some(chosen) = rows.get(idx) else {
+        return false;
+    };
+    state.select_home_schedule_model(&host_id, &chosen.instance_id, chosen.model_id.clone());
     true
 }
 

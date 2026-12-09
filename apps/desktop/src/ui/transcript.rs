@@ -77,18 +77,29 @@ fn effective_transcript_stage_width(state: &DesktopState) -> f32 {
     } else {
         0.0
     };
-    let workbench_used = if state.workbench.open && !state.workbench.maximized {
-        state.workbench.width + 1.0
+    let workbench = state.current_workbench();
+    let workbench_used = if state.show_workbench() && !workbench.maximized {
+        workbench.width + 1.0
     } else {
         0.0
     };
-    let docked_details_used = if state.can_dock_thread_details() && state.thread_details_open {
-        288.0
+    let (right_used, docked_details_used) = if state.nav == crate::state::PrimaryNav::Bots {
+        let right = if state.bots.drawer_open {
+            crate::state::BOT_DRAWER_W + 1.0
+        } else {
+            workbench_used
+        };
+        (right, 0.0)
     } else {
-        0.0
+        let details = if state.can_dock_thread_details() && state.thread_details_open {
+            288.0
+        } else {
+            0.0
+        };
+        (workbench_used, details)
     };
     let computed =
-        (state.content_width - sidebar_used - workbench_used - docked_details_used).max(260.0);
+        (state.content_width - sidebar_used - right_used - docked_details_used).max(260.0);
     if state.transcript_stage_width > 60.0
         && (state.transcript_stage_width - computed).abs() <= 24.0
     {
@@ -331,7 +342,7 @@ pub(crate) fn plain_preview(raw: &str) -> String {
 /// Renders the full transcript area: scrollable viewport with centered readable column +
 /// left-edge Side Turn Navigator + scroll-driven floating "回到底部" pill + anchored user menu.
 pub fn build_transcript_stage(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    mount_user_message_menu(state, t, layer);
+    mount_user_message_menu(state, true, t, layer);
 
     let (column, user_turns) = if state.live_mode {
         build_live_column(state, t)
@@ -3878,7 +3889,12 @@ fn render_user_turn(
 /// Mounts the floating user-message action menu (timestamp header + `复制消息` / `从此消息创建新会话`
 /// / `撤销对话和代码` & `仅撤销对话` or `撤销`) into the app's top overlay `layer` when opened from
 /// a user bubble's `v` chevron or right-click context menu.
-fn mount_user_message_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+pub(crate) fn mount_user_message_menu(
+    state: &DesktopState,
+    allow_home_mutations: bool,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
     let Some(menu) = state.user_message_menu.as_ref() else {
         return;
     };
@@ -3946,58 +3962,62 @@ fn mount_user_message_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
                     s.mark_copied(copy_feedback_key.clone(), "已复制消息");
                 },
             ),
-        )
-        .child(
-            menu_item("user-menu-fork", &icons::FORK, "从此消息创建新会话", false).on_press_tx(
-                move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.fork_new_thread_from_message(&body_fork, fork_through_seq, tx);
-                },
-            ),
-        )
-        .child(hairline(t.hairline).w_full().my(2.0));
+        );
 
-    if has_checkpoint {
+    if allow_home_mutations {
         card = card
             .child(
-                menu_item("user-menu-undo", &icons::UNDO, "撤销对话和代码", false).on_press_tx(
+                menu_item("user-menu-fork", &icons::FORK, "从此消息创建新会话", false).on_press_tx(
                     move |s: &mut DesktopState, tx: &mut Tx| {
-                        s.undo_user_message(
-                            &body_undo,
-                            user_seq,
-                            cp_undo.as_deref(),
-                            &skills_undo,
-                            true,
-                            tx,
-                        );
+                        s.fork_new_thread_from_message(&body_fork, fork_through_seq, tx);
                     },
                 ),
             )
-            .child(
-                menu_item(
-                    "user-menu-undo-chat-only",
-                    &icons::UNDO,
-                    "仅撤销对话",
-                    false,
+            .child(hairline(t.hairline).w_full().my(2.0));
+
+        if has_checkpoint {
+            card = card
+                .child(
+                    menu_item("user-menu-undo", &icons::UNDO, "撤销对话和代码", false).on_press_tx(
+                        move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.undo_user_message(
+                                &body_undo,
+                                user_seq,
+                                cp_undo.as_deref(),
+                                &skills_undo,
+                                true,
+                                tx,
+                            );
+                        },
+                    ),
                 )
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.undo_user_message(
-                        &body_undo_chat,
-                        user_seq,
-                        None,
-                        &skills_undo_chat,
+                .child(
+                    menu_item(
+                        "user-menu-undo-chat-only",
+                        &icons::UNDO,
+                        "仅撤销对话",
                         false,
-                        tx,
-                    );
-                }),
+                    )
+                    .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.undo_user_message(
+                            &body_undo_chat,
+                            user_seq,
+                            None,
+                            &skills_undo_chat,
+                            false,
+                            tx,
+                        );
+                    }),
+                );
+        } else {
+            card = card.child(
+                menu_item("user-menu-undo", &icons::UNDO, "撤销", false).on_press_tx(
+                    move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.undo_user_message(&body_undo, user_seq, None, &skills_undo, false, tx);
+                    },
+                ),
             );
-    } else {
-        card = card.child(
-            menu_item("user-menu-undo", &icons::UNDO, "撤销", false).on_press_tx(
-                move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.undo_user_message(&body_undo, user_seq, None, &skills_undo, false, tx);
-                },
-            ),
-        );
+        }
     }
 
     layer.push(

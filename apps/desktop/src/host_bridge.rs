@@ -11,8 +11,8 @@ use std::thread::JoinHandle;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use pigcode_client::{
-    CapabilityRpcExt, HostChannel, HostSlot, OfflineSnapshot, RemoteHostCredentials,
-    RemotePairingUpdate, RemoteRpcSession,
+    BotRpcExt, CapabilityRpcExt, ClientRpcFuture, HostChannel, HostRpcCaller, HostSlot,
+    OfflineSnapshot, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
 };
 use pigcode_host::crypto::MasterKey;
 use pigcode_host::rpc::RoleRpcDispatcher;
@@ -53,11 +53,23 @@ use pigcode_protocol::relay::RelayApnsEnvironment;
 use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
 use pigcode_protocol::{
     AcpProbeResult, AgentAuthPhase, AgentAuthStatusResult, AgentDefaultsConfig,
-    AgentFallbackNotice, AgentInstanceOption, ApprovalDecision, AttachmentId, CheckpointId,
-    CheckpointSummary, CommandId, DeviceId, DeviceRole, DeviceSummary, HostEvent, HostId,
-    HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION, PermissionMode, ProjectId,
-    ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef, SkillSummary,
-    ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    AgentFallbackNotice, AgentInstanceOption, ApprovalDecision, AttachmentId,
+    BotChannelCreateParams, BotChannelId, BotChannelListParams, BotChannelMessage,
+    BotChannelSendParams, BotChannelSendResult, BotChannelSummary, BotChannelUpdateParams,
+    BotConnectorEventSummary, BotConnectorId, BotConnectorListResult,
+    BotConnectorPairingListParams, BotConnectorPairingListResult, BotConnectorPairingResolveResult,
+    BotConnectorPairingSummary, BotConnectorSummary, BotConnectorTestResult,
+    BotConnectorUpsertParams, BotCreateParams, BotDeleteParams, BotDetail, BotDocReadResult,
+    BotDocWriteResult, BotEstopSetParams, BotEstopStatus, BotId, BotItemAnswerParams, BotItemId,
+    BotItemListParams, BotItemSnoozeParams, BotItemSummary, BotLearningClearGuardsResult,
+    BotLearningDecideParams, BotLearningDecideResult, BotLearningId, BotLearningListResult,
+    BotLearningReviewResult, BotListParams, BotListResult, BotRoutineId, BotRoutineListResult,
+    BotRoutineRunSummary, BotRoutineSummary, BotRoutineToggleParams, BotRoutineUpsertParams,
+    BotSkillSummary, BotTaskArchiveParams, BotTaskCreateParams, BotTaskSummary, BotUpdateParams,
+    CheckpointId, CheckpointSummary, CommandId, DeviceId, DeviceRole, DeviceSummary, HostEvent,
+    HostId, HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION, PermissionMode,
+    ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef,
+    SkillSummary, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -153,6 +165,10 @@ pub struct HostHydrationPayload {
     pub pairing_view: Option<PairingViewResult>,
     pub devices: Vec<DeviceSummary>,
     pub host_status: HostM3Status,
+    pub bots: Option<BotListResult>,
+    pub bot_items: Option<Vec<BotItemSummary>>,
+    pub bot_channels: Option<Vec<BotChannelSummary>>,
+    pub bot_pairings: Option<Vec<BotConnectorPairingSummary>>,
 }
 
 /// Raw image bytes queued from the UI composer to be uploaded via `attachment.upload`.
@@ -306,6 +322,7 @@ pub enum BridgeCommand {
         thread_id: ThreadId,
         from_checkpoint_id: Option<CheckpointId>,
         to_checkpoint_id: Option<CheckpointId>,
+        request_id: Option<uuid::Uuid>,
     },
     TurnCheckpointDiff {
         host_id: HostId,
@@ -525,6 +542,219 @@ pub enum BridgeCommand {
         asset: AppUpdateAsset,
         allow_loopback_http: bool,
     },
+    BotList {
+        host_id: HostId,
+    },
+    BotGet {
+        host_id: HostId,
+        bot_id: BotId,
+        request_gen: u64,
+    },
+    BotCreate {
+        host_id: HostId,
+        params: Box<BotCreateParams>,
+        draft_submit_gen: u64,
+    },
+    BotUpdate {
+        host_id: HostId,
+        params: Box<BotUpdateParams>,
+        /// Non-`None` strictly for debounced/manual identity field saves (`name`/`title`/`description`),
+        /// carrying the caller's `identity_save_gen` so unrelated policy/avatar updates never
+        /// clear or overwrite live user edits in the identity fields.
+        identity_save_gen: Option<u64>,
+        /// Monotonic per-submit generation across BOTH identity and non-identity updates so
+        /// out-of-order responses never roll back newer committed store state.
+        update_gen: u64,
+    },
+    BotDelete {
+        host_id: HostId,
+        params: BotDeleteParams,
+    },
+    BotSoulRead {
+        host_id: HostId,
+        bot_id: BotId,
+        load_gen: u64,
+    },
+    BotSoulWrite {
+        host_id: HostId,
+        bot_id: BotId,
+        content: String,
+        save_gen: u64,
+    },
+    BotMemoryRead {
+        host_id: HostId,
+        bot_id: BotId,
+        load_gen: u64,
+    },
+    BotMemoryWrite {
+        host_id: HostId,
+        bot_id: BotId,
+        content: String,
+        save_gen: u64,
+    },
+    BotTaskList {
+        host_id: HostId,
+        bot_id: BotId,
+        include_archived: bool,
+    },
+    BotTaskCreate {
+        host_id: HostId,
+        params: BotTaskCreateParams,
+        draft_submit_gen: u64,
+    },
+    BotTaskArchive {
+        host_id: HostId,
+        params: BotTaskArchiveParams,
+    },
+    BotItemList {
+        host_id: HostId,
+        params: BotItemListParams,
+        request_gen: u64,
+    },
+    BotItemAnswer {
+        host_id: HostId,
+        params: BotItemAnswerParams,
+    },
+    BotItemSnooze {
+        host_id: HostId,
+        params: BotItemSnoozeParams,
+    },
+    BotRoutineList {
+        host_id: HostId,
+        bot_id: BotId,
+    },
+    BotRoutineUpsert {
+        host_id: HostId,
+        params: Box<BotRoutineUpsertParams>,
+        /// Monotonic `routine_draft_gen` when submitted from `routine_draft`; `None` for non-draft updates.
+        draft_submit_gen: Option<u64>,
+    },
+    /// Saves a Home「定时任务」entry directly into Host `bot_routines`, automatically creating
+    /// the local `scheduled-assistant` Bot (when `target_bot_id` is `None`) and ensuring Workspace
+    /// project linkage when `params.target_project_id` is set.
+    HomeScheduleSave {
+        host_id: HostId,
+        target_bot_id: Option<BotId>,
+        default_agent_id: String,
+        default_instance_id: Option<String>,
+        default_model_id: Option<String>,
+        bot_detail_gen: u64,
+        params: Box<BotRoutineUpsertParams>,
+        submit_gen: u64,
+    },
+    BotRoutineToggle {
+        host_id: HostId,
+        bot_id: BotId,
+        params: BotRoutineToggleParams,
+    },
+    BotRoutineRunNow {
+        host_id: HostId,
+        bot_id: BotId,
+        routine_id: BotRoutineId,
+    },
+    BotRoutineDelete {
+        host_id: HostId,
+        bot_id: BotId,
+        routine_id: BotRoutineId,
+    },
+    BotEstopSet {
+        host_id: HostId,
+        params: BotEstopSetParams,
+    },
+    BotLearningList {
+        host_id: HostId,
+        bot_id: BotId,
+        include_decided: bool,
+        /// Suppress error toasts for background fan-out hydration across all Bots.
+        silent: bool,
+    },
+    BotLearningReview {
+        host_id: HostId,
+        bot_id: BotId,
+        include_skills: bool,
+    },
+    BotLearningDecide {
+        host_id: HostId,
+        params: BotLearningDecideParams,
+    },
+    BotLearningClearGuards {
+        host_id: HostId,
+        bot_id: BotId,
+    },
+    BotSkillList {
+        host_id: HostId,
+        bot_id: BotId,
+    },
+    BotSkillDelete {
+        host_id: HostId,
+        bot_id: BotId,
+        slug: String,
+    },
+    BotConnectorList {
+        host_id: HostId,
+        bot_id: BotId,
+    },
+    BotConnectorUpsert {
+        host_id: HostId,
+        params: Box<BotConnectorUpsertParams>,
+        /// Monotonic `connector_draft_gen` when submitted from `connector_draft`; `None`
+        /// for background toggles (e.g. row enable switch) so toggling or stale responses never
+        /// wipe an open/newer draft.
+        draft_submit_gen: Option<u64>,
+    },
+    BotConnectorDelete {
+        host_id: HostId,
+        bot_id: BotId,
+        connector_id: BotConnectorId,
+    },
+    BotConnectorTest {
+        host_id: HostId,
+        bot_id: BotId,
+        connector_id: BotConnectorId,
+    },
+    BotConnectorEvents {
+        host_id: HostId,
+        bot_id: BotId,
+    },
+    BotConnectorPairingList {
+        host_id: HostId,
+        bot_id: Option<BotId>,
+        connector_id: Option<BotConnectorId>,
+    },
+    BotConnectorPairingResolve {
+        host_id: HostId,
+        code: String,
+        approve: bool,
+    },
+    BotChannelList {
+        host_id: HostId,
+        request_gen: u64,
+    },
+    BotChannelCreate {
+        host_id: HostId,
+        params: BotChannelCreateParams,
+        draft_submit_gen: u64,
+    },
+    BotChannelUpdate {
+        host_id: HostId,
+        params: BotChannelUpdateParams,
+    },
+    BotChannelDelete {
+        host_id: HostId,
+        channel_id: BotChannelId,
+    },
+    BotChannelMessages {
+        host_id: HostId,
+        channel_id: BotChannelId,
+    },
+    BotChannelSend {
+        host_id: HostId,
+        params: BotChannelSendParams,
+    },
+    HostDesktopActivity {
+        idle_secs: u64,
+        window_focused: bool,
+    },
     Shutdown,
 }
 
@@ -601,12 +831,15 @@ pub enum BridgeEvent {
         attachment_id: AttachmentId,
     },
     CheckpointsLoaded {
+        host_id: HostId,
         thread_id: ThreadId,
         checkpoints: Vec<CheckpointSummary>,
     },
     CheckpointDiffLoaded {
+        host_id: HostId,
         thread_id: ThreadId,
-        diff: CheckpointDiffResult,
+        request_id: Option<uuid::Uuid>,
+        result: Result<CheckpointDiffResult, String>,
     },
     TurnCheckpointDiffLoaded {
         from_checkpoint_id: CheckpointId,
@@ -614,6 +847,7 @@ pub enum BridgeEvent {
         diff: Option<CheckpointDiffResult>,
     },
     CheckpointRestored {
+        host_id: HostId,
         thread_id: ThreadId,
         checkpoint_id: CheckpointId,
     },
@@ -625,6 +859,10 @@ pub enum BridgeEvent {
         host_id: HostId,
         instance: Box<AgentInstanceOption>,
         select_after_save: bool,
+    },
+    AgentDeleted {
+        host_id: HostId,
+        instance_id: String,
     },
     AgentProbed {
         host_id: HostId,
@@ -796,6 +1034,230 @@ pub enum BridgeEvent {
     AppUpdateDownloaded {
         result: Result<AppUpdateDownload, String>,
     },
+    BotListLoaded {
+        host_id: HostId,
+        result: BotListResult,
+    },
+    BotDetailLoaded {
+        host_id: HostId,
+        request_gen: u64,
+        bot: Box<BotDetail>,
+    },
+    BotCreated {
+        host_id: HostId,
+        draft_submit_gen: u64,
+        result: Result<Box<BotDetail>, String>,
+    },
+    BotUpdated {
+        host_id: HostId,
+        bot_id: BotId,
+        identity_save_gen: Option<u64>,
+        update_gen: u64,
+        result: Result<Box<BotDetail>, String>,
+    },
+    BotDeleted {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<bool, String>,
+    },
+    BotSoulLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        load_gen: u64,
+        result: Result<BotDocReadResult, String>,
+    },
+    BotSoulSaved {
+        host_id: HostId,
+        bot_id: BotId,
+        save_gen: u64,
+        result: Result<BotDocWriteResult, String>,
+    },
+    BotMemoryLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        load_gen: u64,
+        result: Result<BotDocReadResult, String>,
+    },
+    BotMemorySaved {
+        host_id: HostId,
+        bot_id: BotId,
+        save_gen: u64,
+        result: Result<BotDocWriteResult, String>,
+    },
+    BotTasksLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        tasks: Vec<BotTaskSummary>,
+    },
+    BotTaskCreated {
+        host_id: HostId,
+        bot_id: BotId,
+        draft_submit_gen: u64,
+        result: Result<BotTaskSummary, String>,
+    },
+    BotTaskArchived {
+        host_id: HostId,
+        result: Result<BotTaskSummary, String>,
+    },
+    BotItemsLoaded {
+        host_id: HostId,
+        bot_id: Option<BotId>,
+        request_gen: u64,
+        items: Vec<BotItemSummary>,
+    },
+    BotItemsLoadFailed {
+        host_id: HostId,
+        bot_id: Option<BotId>,
+        request_gen: u64,
+    },
+    BotItemAnswered {
+        host_id: HostId,
+        item_id: BotItemId,
+        result: Result<BotItemSummary, String>,
+    },
+    BotItemSnoozed {
+        host_id: HostId,
+        result: Result<BotItemSummary, String>,
+    },
+    BotRoutinesLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        result: BotRoutineListResult,
+    },
+    BotRoutineUpserted {
+        host_id: HostId,
+        bot_id: BotId,
+        draft_submit_gen: Option<u64>,
+        result: Result<BotRoutineSummary, String>,
+    },
+    HomeScheduleSaved {
+        host_id: HostId,
+        bot_id: Option<BotId>,
+        submit_gen: u64,
+        bot_detail_gen: u64,
+        bot_detail: Option<Box<BotDetail>>,
+        result: Result<BotRoutineSummary, String>,
+    },
+    BotRoutineToggled {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<BotRoutineSummary, String>,
+    },
+    BotRoutineRunNowDone {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<BotRoutineRunSummary, String>,
+    },
+    BotRoutineDeleted {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<bool, String>,
+    },
+    BotEstopUpdated {
+        host_id: HostId,
+        estop: BotEstopStatus,
+    },
+    BotLearningsLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        silent: bool,
+        result: Result<BotLearningListResult, String>,
+    },
+    BotLearningReviewed {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<BotLearningReviewResult, String>,
+    },
+    BotLearningDecided {
+        host_id: HostId,
+        bot_id: BotId,
+        proposal_id: BotLearningId,
+        result: Result<BotLearningDecideResult, String>,
+    },
+    BotLearningGuardsCleared {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<BotLearningClearGuardsResult, String>,
+    },
+    BotSkillsLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<Vec<BotSkillSummary>, String>,
+    },
+    BotSkillDeleted {
+        host_id: HostId,
+        bot_id: BotId,
+        slug: String,
+        result: Result<bool, String>,
+    },
+    BotConnectorsLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<BotConnectorListResult, String>,
+    },
+    BotConnectorUpserted {
+        host_id: HostId,
+        bot_id: BotId,
+        draft_submit_gen: Option<u64>,
+        result: Result<BotConnectorSummary, String>,
+    },
+    BotConnectorDeleted {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<bool, String>,
+    },
+    BotConnectorTested {
+        host_id: HostId,
+        bot_id: BotId,
+        connector_id: BotConnectorId,
+        result: Result<BotConnectorTestResult, String>,
+    },
+    BotConnectorEventsLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<Vec<BotConnectorEventSummary>, String>,
+    },
+    BotConnectorPairingsLoaded {
+        host_id: HostId,
+        bot_id: Option<BotId>,
+        result: Result<Vec<BotConnectorPairingSummary>, String>,
+    },
+    BotConnectorPairingResolved {
+        host_id: HostId,
+        code: String,
+        approve: bool,
+        result: Result<BotConnectorPairingResolveResult, String>,
+    },
+    BotChannelsLoaded {
+        host_id: HostId,
+        request_gen: u64,
+        result: Result<Vec<BotChannelSummary>, String>,
+    },
+    BotChannelCreated {
+        host_id: HostId,
+        draft_submit_gen: u64,
+        result: Result<BotChannelSummary, String>,
+    },
+    BotChannelUpdated {
+        host_id: HostId,
+        result: Result<BotChannelSummary, String>,
+    },
+    BotChannelDeleted {
+        host_id: HostId,
+        channel_id: BotChannelId,
+        result: Result<bool, String>,
+    },
+    BotChannelMessagesLoaded {
+        host_id: HostId,
+        channel_id: BotChannelId,
+        result: Result<Vec<BotChannelMessage>, String>,
+    },
+    BotChannelSent {
+        host_id: HostId,
+        channel_id: BotChannelId,
+        text: String,
+        result: Result<BotChannelSendResult, String>,
+    },
     Toast(String),
     Error(String),
 }
@@ -924,31 +1386,31 @@ impl Drop for HostBridge {
 }
 
 #[derive(Clone)]
-struct UiEmitter {
+pub(crate) struct UiEmitter {
     tx: mpsc::Sender<BridgeEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl UiEmitter {
-    fn send(&self, event: BridgeEvent) {
+    pub(crate) fn send(&self, event: BridgeEvent) {
         if self.tx.send(event).is_ok() {
             (self.wake)();
         }
     }
 }
 
-struct BridgeContext {
-    local_host_id: HostId,
-    local_rpc: Arc<RoleRpcDispatcher>,
+pub(crate) struct BridgeContext {
+    pub(crate) local_host_id: HostId,
+    pub(crate) local_rpc: Arc<RoleRpcDispatcher>,
     profile_dir: PathBuf,
     settings_store: SettingsStore,
     client_private_key: Option<StaticPrivateKey>,
     remote_creds: HashMap<HostId, RemoteHostCredentials>,
-    remote_sessions: HashMap<HostId, RemoteRpcSession>,
+    pub(crate) remote_sessions: HashMap<HostId, RemoteRpcSession>,
     oauth_poll_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     agent_list_gen: Arc<AtomicU64>,
     allow_insecure_loopback: bool,
-    emitter: UiEmitter,
+    pub(crate) emitter: UiEmitter,
     cmd_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
 }
 
@@ -1458,6 +1920,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .await
                     {
                         ctx.emitter.send(BridgeEvent::CheckpointsLoaded {
+                            host_id,
                             thread_id: thread_id.clone(),
                             checkpoints: cps.checkpoints,
                         });
@@ -1804,6 +2267,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await
             {
                 ctx.emitter.send(BridgeEvent::CheckpointsLoaded {
+                    host_id,
                     thread_id,
                     checkpoints: res.checkpoints,
                 });
@@ -1839,6 +2303,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .await
                     {
                         ctx.emitter.send(BridgeEvent::CheckpointsLoaded {
+                            host_id,
                             thread_id,
                             checkpoints: list.checkpoints,
                         });
@@ -1854,8 +2319,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             thread_id,
             from_checkpoint_id,
             to_checkpoint_id,
+            request_id,
         } => {
-            if let Ok(diff) = dispatch_typed::<_, CheckpointDiffResult>(
+            let result = dispatch_typed::<_, CheckpointDiffResult>(
                 ctx,
                 &host_id,
                 desktop_only::CHECKPOINT_DIFF,
@@ -1867,10 +2333,14 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     limit_bytes: Some(256 * 1024),
                 }),
             )
-            .await
-            {
-                ctx.emitter
-                    .send(BridgeEvent::CheckpointDiffLoaded { thread_id, diff });
+            .await;
+            if result.is_ok() || request_id.is_some() {
+                ctx.emitter.send(BridgeEvent::CheckpointDiffLoaded {
+                    host_id,
+                    thread_id,
+                    request_id,
+                    result,
+                });
             }
         }
         BridgeCommand::TurnCheckpointDiff {
@@ -1916,6 +2386,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             match res {
                 Ok(restored) => {
                     ctx.emitter.send(BridgeEvent::CheckpointRestored {
+                        host_id,
                         thread_id,
                         checkpoint_id: restored.checkpoint_id,
                     });
@@ -2072,12 +2543,31 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
             match res {
                 Ok(_) => {
+                    let is_builtin_slot = matches!(
+                        instance_id.as_str(),
+                        "claude"
+                            | "claude-default"
+                            | "codex"
+                            | "codex-default"
+                            | "opencode-acp"
+                            | "antigravity-acp"
+                            | "kiro-acp"
+                            | "goose-acp"
+                    );
                     let toast = if matches!(instance_id.as_str(), "claude" | "claude-default") {
                         "已恢复内置 Claude 默认配置".to_owned()
+                    } else if is_builtin_slot {
+                        format!("已恢复默认 Agent「{instance_id}」配置")
                     } else {
                         format!("已删除 Agent「{instance_id}」")
                     };
                     ctx.emitter.send(BridgeEvent::Toast(toast));
+                    if !is_builtin_slot {
+                        ctx.emitter.send(BridgeEvent::AgentDeleted {
+                            host_id: host_id.clone(),
+                            instance_id: instance_id.clone(),
+                        });
+                    }
                     spawn_agent_list_refresh(ctx, &host_id, false);
                     if let Ok(target) = resolve_rpc_target(ctx, &host_id) {
                         let emitter = ctx.emitter.clone();
@@ -3517,6 +4007,50 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 emitter.send(BridgeEvent::AppUpdateDownloaded { result });
             }));
         }
+        cmd @ (BridgeCommand::BotList { .. }
+        | BridgeCommand::BotGet { .. }
+        | BridgeCommand::BotCreate { .. }
+        | BridgeCommand::BotUpdate { .. }
+        | BridgeCommand::BotDelete { .. }
+        | BridgeCommand::BotSoulRead { .. }
+        | BridgeCommand::BotSoulWrite { .. }
+        | BridgeCommand::BotMemoryRead { .. }
+        | BridgeCommand::BotMemoryWrite { .. }
+        | BridgeCommand::BotTaskList { .. }
+        | BridgeCommand::BotTaskCreate { .. }
+        | BridgeCommand::BotTaskArchive { .. }
+        | BridgeCommand::BotItemList { .. }
+        | BridgeCommand::BotItemAnswer { .. }
+        | BridgeCommand::BotItemSnooze { .. }
+        | BridgeCommand::BotRoutineList { .. }
+        | BridgeCommand::BotRoutineUpsert { .. }
+        | BridgeCommand::HomeScheduleSave { .. }
+        | BridgeCommand::BotRoutineToggle { .. }
+        | BridgeCommand::BotRoutineRunNow { .. }
+        | BridgeCommand::BotRoutineDelete { .. }
+        | BridgeCommand::BotEstopSet { .. }
+        | BridgeCommand::BotLearningList { .. }
+        | BridgeCommand::BotLearningReview { .. }
+        | BridgeCommand::BotLearningDecide { .. }
+        | BridgeCommand::BotLearningClearGuards { .. }
+        | BridgeCommand::BotSkillList { .. }
+        | BridgeCommand::BotSkillDelete { .. }
+        | BridgeCommand::BotConnectorList { .. }
+        | BridgeCommand::BotConnectorUpsert { .. }
+        | BridgeCommand::BotConnectorDelete { .. }
+        | BridgeCommand::BotConnectorTest { .. }
+        | BridgeCommand::BotConnectorEvents { .. }
+        | BridgeCommand::BotConnectorPairingList { .. }
+        | BridgeCommand::BotConnectorPairingResolve { .. }
+        | BridgeCommand::BotChannelList { .. }
+        | BridgeCommand::BotChannelCreate { .. }
+        | BridgeCommand::BotChannelUpdate { .. }
+        | BridgeCommand::BotChannelDelete { .. }
+        | BridgeCommand::BotChannelMessages { .. }
+        | BridgeCommand::BotChannelSend { .. }
+        | BridgeCommand::HostDesktopActivity { .. }) => {
+            crate::bots_bridge::dispatch_bot_command(ctx, cmd);
+        }
         BridgeCommand::Shutdown => {}
     }
 }
@@ -3550,10 +4084,56 @@ async fn upload_images_to_host(
     Ok(ids)
 }
 
+#[derive(Debug)]
+pub(crate) struct BridgeRpcError(String);
+
+impl fmt::Display for BridgeRpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<serde_json::Error> for BridgeRpcError {
+    fn from(err: serde_json::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
 #[derive(Clone)]
-enum RpcTarget {
+pub(crate) enum RpcTarget {
     Local(Arc<RoleRpcDispatcher>),
     Remote(RemoteRpcSession),
+}
+
+impl HostRpcCaller for RpcTarget {
+    type Error = BridgeRpcError;
+
+    fn call_json_rpc<'a>(
+        &'a self,
+        method: &'a str,
+        params: Option<Value>,
+    ) -> ClientRpcFuture<'a, Result<Value, Self::Error>> {
+        Box::pin(async move {
+            match self {
+                Self::Local(rpc) => {
+                    let req = RpcRequest::new(
+                        format!("local-{}", Uuid::new_v4().simple()),
+                        method.to_owned(),
+                        params,
+                    );
+                    match rpc.dispatch_local(req).await {
+                        RpcMessage::Success(ok) => Ok(ok.result),
+                        RpcMessage::Failure(fail) => Err(BridgeRpcError(fail.error.message)),
+                        _ => Err(BridgeRpcError("unexpected JSON-RPC reply".into())),
+                    }
+                }
+                Self::Remote(remote) => remote
+                    .call_raw(method, params)
+                    .await
+                    .map_err(|e| BridgeRpcError(e.to_string())),
+            }
+        })
+    }
 }
 
 impl RpcTarget {
@@ -3592,7 +4172,10 @@ impl RpcTarget {
     }
 }
 
-fn resolve_rpc_target(ctx: &BridgeContext, host_id: &HostId) -> Result<RpcTarget, String> {
+pub(crate) fn resolve_rpc_target(
+    ctx: &BridgeContext,
+    host_id: &HostId,
+) -> Result<RpcTarget, String> {
     if host_id == &ctx.local_host_id {
         Ok(RpcTarget::Local(ctx.local_rpc.clone()))
     } else if let Some(remote) = ctx.remote_sessions.get(host_id) {
@@ -3677,6 +4260,47 @@ async fn hydrate_local_host(
         .await
         .map(|d| d.devices)
         .unwrap_or_default();
+    let bots = local_call::<_, BotListResult>(
+        rpc,
+        shared::BOT_LIST,
+        Some(&BotListParams {
+            include_archived: false,
+        }),
+    )
+    .await
+    .ok();
+    let bot_items = local_call::<_, pigcode_protocol::BotItemListResult>(
+        rpc,
+        shared::BOT_ITEM_LIST,
+        Some(&BotItemListParams {
+            bot_id: None,
+            only_needs_you: false,
+            include_closed: true,
+        }),
+    )
+    .await
+    .map(|r| r.items)
+    .ok();
+    let bot_channels = local_call::<_, pigcode_protocol::BotChannelListResult>(
+        rpc,
+        shared::BOT_CHANNEL_LIST,
+        Some(&BotChannelListParams {}),
+    )
+    .await
+    .map(|r| r.channels)
+    .ok();
+    let bot_pairings = local_call::<_, BotConnectorPairingListResult>(
+        rpc,
+        shared::BOT_CONNECTOR_PAIRING_LIST,
+        Some(&BotConnectorPairingListParams {
+            bot_id: None,
+            connector_id: None,
+            only_pending: true,
+        }),
+    )
+    .await
+    .map(|r| r.requests)
+    .ok();
 
     let host_status = HostM3Status::from_status_result(&status);
     let summary = HostSummary {
@@ -3748,6 +4372,10 @@ async fn hydrate_local_host(
         pairing_view,
         devices,
         host_status,
+        bots,
+        bot_items,
+        bot_channels,
+        bot_pairings,
     })
 }
 
@@ -3800,6 +4428,35 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
         .await
         .map(|d| d.devices)
         .unwrap_or_default();
+    let bots = session
+        .bot_list(&BotListParams {
+            include_archived: false,
+        })
+        .await
+        .ok();
+    let bot_items = session
+        .bot_item_list(&BotItemListParams {
+            bot_id: None,
+            only_needs_you: false,
+            include_closed: true,
+        })
+        .await
+        .map(|r| r.items)
+        .ok();
+    let bot_channels = session
+        .bot_channel_list(&BotChannelListParams {})
+        .await
+        .map(|r| r.channels)
+        .ok();
+    let bot_pairings = session
+        .bot_connector_pairing_list(&BotConnectorPairingListParams {
+            bot_id: None,
+            connector_id: None,
+            only_pending: true,
+        })
+        .await
+        .map(|r| r.requests)
+        .ok();
 
     let host_status = HostM3Status::from_status_result(&status);
     let channel = match welcome.channel {
@@ -3865,6 +4522,10 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
         pairing_view,
         devices,
         host_status,
+        bots,
+        bot_items,
+        bot_channels,
+        bot_pairings,
     })
 }
 

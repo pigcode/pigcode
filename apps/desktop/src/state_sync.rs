@@ -19,13 +19,14 @@ use pigcode_protocol::{
     AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState,
     AgentConfigSummary, AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod,
     AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, AgentModelSelection,
-    AgentUsageLimits, AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision,
-    CapabilityChangeKind, CheckpointId, CheckpointPhase as ProtoCheckpointPhase,
-    DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent, HostId, McpProbeSummary, McpServerEntry,
-    McpServerScope, McpServerSource, McpToolSummary, McpTransport, PendingRequestKind,
-    PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope,
-    SkillSource, SkillSummary, ThreadEventPayload, ThreadId, ThreadStatus, UsageLogSortBy,
-    UsageRange, WorktreeId, WorktreeStatus,
+    AgentUsageLimits, AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision, BotChannelId,
+    BotId, BotItemId, BotItemStatus, CapabilityChangeKind, CheckpointId,
+    CheckpointPhase as ProtoCheckpointPhase, CheckpointSummary, DESKTOP_MAX_IMAGE_BYTES,
+    DeviceRole, HostEvent, HostId, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, PendingRequestKind, PermissionMode, ProjectId,
+    QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadEventPayload, ThreadId, ThreadStatus, UsageLogSortBy, UsageRange, WorktreeId,
+    WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -48,11 +49,10 @@ use crate::state::{
     LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft, McpModal, McpTransportChoice,
     MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage,
     PendingCapabilityEnablePrompt, PrimaryNav, ProjectUiItem, QueuedFollowUp, RemoteHostDialog,
-    RemotePairingBanner, RunningSendMode, SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow,
-    SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff,
-    UsageAggSortBy, UsageDateField, UsageDropdownKind, UsageRingDisplay, UsageTopTab,
-    WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, detect_claude_gateway_preset,
-    sample_usage_summary, schedule_label_for_mins,
+    RemotePairingBanner, RunningSendMode, SAMPLE_DIFF_PATCH, SecretKvRow, SettingsSection,
+    SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, UsageAggSortBy,
+    UsageDateField, UsageDropdownKind, UsageRingDisplay, UsageTopTab, WorkbenchDiffScope,
+    WorkbenchTab, WorkbenchTabKind, detect_claude_gateway_preset, sample_usage_summary,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -302,7 +302,6 @@ impl DesktopState {
                 self.local_host_id = Some(host_id.clone());
                 self.local_lan_addr = lan_addr;
                 self.local_profile_dir = Some(profile_dir);
-                self.load_scheduled_tasks_from_profile();
                 self.load_computer_use_settings_from_disk();
                 self.local_host_error = None;
                 self.selected_host_id = host_id.0.clone();
@@ -349,6 +348,62 @@ impl DesktopState {
                 }
                 self.store
                     .set_host_agents(&host_id, payload.agents, payload.default_instance_id);
+                if let Some(bots) = payload.bots {
+                    let detail_floor = self.alloc_bot_update_gen();
+                    self.bots
+                        .host_bot_detail_floor_gen
+                        .insert(host_id.clone(), detail_floor);
+                    let hydrated_bot_ids: Vec<BotId> =
+                        bots.bots.iter().map(|b| b.id.clone()).collect();
+                    let retained_ids: std::collections::HashSet<&BotId> =
+                        hydrated_bot_ids.iter().collect();
+                    self.bots
+                        .identity_last_applied_gen
+                        .retain(|(hid, bid), _| hid != &host_id || retained_ids.contains(bid));
+                    self.bots
+                        .bot_update_last_applied_gen
+                        .retain(|(hid, bid), _| hid != &host_id || retained_ids.contains(bid));
+                    self.bots
+                        .bot_detail_last_applied_gen
+                        .retain(|(hid, bid), _| hid != &host_id || retained_ids.contains(bid));
+                    self.store.bots_mut().set_host_bots(&host_id, bots);
+                    self.reconcile_home_schedules_after_bot_list(&host_id);
+                    for bot_id in hydrated_bot_ids {
+                        self.send_bridge(BridgeCommand::BotLearningList {
+                            host_id: host_id.clone(),
+                            bot_id,
+                            include_decided: false,
+                            silent: true,
+                        });
+                    }
+                }
+                if let Some(bot_items) = payload.bot_items {
+                    self.prune_item_list_fetch_seqs_for_host(&host_id);
+                    self.bump_bot_item_list_gen_for_host(&host_id);
+                    self.store
+                        .bots_mut()
+                        .merge_hydrated_host_items(&host_id, bot_items);
+                    self.prune_missing_bot_item_ui_state(&host_id);
+                }
+                if let Some(bot_channels) = payload.bot_channels {
+                    self.bump_bot_channel_list_gen(&host_id);
+                    self.store
+                        .bots_mut()
+                        .merge_hydrated_host_channels(&host_id, bot_channels);
+                    if let Some((sel_h, sel_c)) = self.bots.selected_channel.clone()
+                        && sel_h == host_id
+                        && self.store.bots().channel(&sel_h, &sel_c).is_none()
+                    {
+                        self.bots.selected_channel = None;
+                        self.bots.channel_drawer_open = false;
+                        self.bots.channel_delete_confirm_open = false;
+                    }
+                }
+                if let Some(bot_pairings) = payload.bot_pairings {
+                    self.store
+                        .bots_mut()
+                        .set_host_pairings(&host_id, None, bot_pairings);
+                }
                 self.agent_defaults_by_host
                     .insert(host_id.0.clone(), payload.agent_defaults);
                 self.draft_default_model_by_host
@@ -370,6 +425,7 @@ impl DesktopState {
                 if self.settings.active_host_id == host_id.0 {
                     self.settings.host_name_edit.replace_text(&host_name);
                 }
+                self.bots.skills_by_host.remove(&host_id);
                 self.sync_from_store();
                 self.ensure_initial_selections();
                 self.refresh_composer_skills();
@@ -377,6 +433,50 @@ impl DesktopState {
                 if self.nav == PrimaryNav::Settings && self.settings.active_host_id == host_id.0 {
                     let sec = self.settings.section;
                     self.refresh_settings_section_data(sec);
+                }
+                if self.nav == PrimaryNav::Home
+                    && matches!(self.home_view, HomeView::Schedules)
+                    && self.host_bridge.is_some()
+                {
+                    let bot_ids: Vec<BotId> = self
+                        .store
+                        .bots()
+                        .bots_for_host(&host_id)
+                        .into_iter()
+                        .map(|b| b.id.clone())
+                        .collect();
+                    for bot_id in bot_ids {
+                        self.send_bridge(BridgeCommand::BotRoutineList {
+                            host_id: host_id.clone(),
+                            bot_id,
+                        });
+                    }
+                }
+                if self.nav == PrimaryNav::Bots
+                    && self.bots.selected_bot.is_none()
+                    && self.bots.selected_channel.is_none()
+                {
+                    self.auto_select_first_bot();
+                } else if let Some((sel_host, sel_bot)) = self.bots.selected_bot.clone()
+                    && sel_host == host_id
+                {
+                    if self.store.bots().bot(&sel_host, &sel_bot).is_some() {
+                        self.sync_bot_identity_edits_from_store(false);
+                        self.ensure_host_skills_loaded(&host_id);
+                        // R9-P1-13: `HostHydrated` raised `host_bot_detail_floor_gen` and only
+                        // hydrated `BotSummary` rows; dispatch a fresh `BotGet` above the new
+                        // floor so `BotDetail`-only fields refresh cleanly across reconnects.
+                        if self.host_bridge.is_some() {
+                            let request_gen = self.alloc_bot_update_gen();
+                            self.send_bridge(BridgeCommand::BotGet {
+                                host_id: sel_host,
+                                bot_id: sel_bot,
+                                request_gen,
+                            });
+                        }
+                    } else {
+                        self.handle_selected_bot_removed();
+                    }
                 }
 
                 // Restore last active thread once after local host hydrates if enabled.
@@ -410,6 +510,24 @@ impl DesktopState {
                 }
             }
             BridgeEvent::HostDisconnected { host_id, reason } => {
+                let detail_floor = self.alloc_bot_update_gen();
+                self.bots
+                    .host_bot_detail_floor_gen
+                    .insert(host_id.clone(), detail_floor);
+                self.prune_item_list_fetch_seqs_for_host(&host_id);
+                self.bump_bot_item_list_gen_for_host(&host_id);
+                self.bump_bot_channel_list_gen(&host_id);
+                if self
+                    .bots
+                    .selected_bot
+                    .as_ref()
+                    .is_some_and(|(hid, _)| hid == &host_id)
+                {
+                    self.bots.soul_load_gen = self.bots.soul_load_gen.wrapping_add(1);
+                    self.bots.soul_loading = false;
+                    self.bots.memory_load_gen = self.bots.memory_load_gen.wrapping_add(1);
+                    self.bots.memory_loading = false;
+                }
                 self.store.set_host_offline(&host_id, Some(reason));
                 self.sync_from_store();
                 let snap = self.store.export_remote_snapshot();
@@ -422,6 +540,15 @@ impl DesktopState {
                 let mut newly_added_project = None;
                 let mut cap_changed = None;
                 let mut terminal_run_thread: Option<(String, bool)> = None;
+                let mut bot_removed_key: Option<(HostId, BotId)> = None;
+                let mut bot_updated_key: Option<(HostId, BotId)> = None;
+                let mut bot_removed_item_keys: Vec<(HostId, BotItemId)> = Vec::new();
+                let mut bot_item_resolved_key: Option<(HostId, BotItemId)> = None;
+                let mut bot_connector_changed_bot: Option<(HostId, BotId)> = None;
+                let mut bot_channel_purged: Option<(HostId, BotChannelId, bool, Vec<BotId>)> = None;
+                let mut bot_channel_updated_prev: Option<(HostId, BotChannelId, String, String)> =
+                    None;
+                let mut bot_thread_accepted: Option<(HostId, ThreadId)> = None;
                 match &event {
                     HostEvent::ProjectChanged { project, removed } if !removed => {
                         self.expanded_projects.insert(project.id.0.clone());
@@ -429,6 +556,75 @@ impl DesktopState {
                     }
                     HostEvent::CapabilitiesChanged { kind, .. } => {
                         cap_changed = Some(*kind);
+                    }
+                    HostEvent::BotChanged { bot, removed } => {
+                        if *removed {
+                            bot_removed_item_keys = self
+                                .store
+                                .bots()
+                                .items_for_bot(&host_id, &bot.id)
+                                .into_iter()
+                                .map(|item| (host_id.clone(), item.id.clone()))
+                                .collect();
+                            bot_removed_key = Some((host_id.clone(), bot.id.clone()));
+                        } else {
+                            bot_updated_key = Some((host_id.clone(), bot.id.clone()));
+                        }
+                    }
+                    HostEvent::BotItemChanged { item } => {
+                        if item.status != BotItemStatus::NeedsYou {
+                            bot_item_resolved_key = Some((host_id.clone(), item.id.clone()));
+                        }
+                    }
+                    HostEvent::BotConnectorChanged { connector, removed } => {
+                        if *removed
+                            && let Some((ref ch, ref cb, ref cid, _)) =
+                                self.bots.confirm_delete_connector
+                            && ch == &host_id
+                            && cb == &connector.bot_id
+                            && cid == &connector.id
+                        {
+                            self.bots.confirm_delete_connector = None;
+                        }
+                        bot_connector_changed_bot =
+                            Some((host_id.clone(), connector.bot_id.clone()));
+                    }
+                    HostEvent::BotChannelChanged { channel, removed } => {
+                        self.bump_bot_channel_list_gen(&host_id);
+                        if *removed {
+                            bot_channel_purged = Some((
+                                host_id.clone(),
+                                channel.id.clone(),
+                                true,
+                                channel.member_bot_ids.clone(),
+                            ));
+                        } else if let Some(prev) = self.store.bots().channel(&host_id, &channel.id)
+                        {
+                            if self.bots.selected_channel.as_ref()
+                                == Some(&(host_id.clone(), channel.id.clone()))
+                            {
+                                bot_channel_updated_prev = Some((
+                                    host_id.clone(),
+                                    channel.id.clone(),
+                                    prev.name.clone(),
+                                    prev.topic.clone(),
+                                ));
+                            }
+                            let removed_members: Vec<BotId> = prev
+                                .member_bot_ids
+                                .iter()
+                                .filter(|bid| !channel.member_bot_ids.contains(bid))
+                                .cloned()
+                                .collect();
+                            if !removed_members.is_empty() {
+                                bot_channel_purged = Some((
+                                    host_id.clone(),
+                                    channel.id.clone(),
+                                    false,
+                                    removed_members,
+                                ));
+                            }
+                        }
                     }
                     HostEvent::ThreadEvent { event: tev } => {
                         self.observe_automation_thread_event_for_host(&host_id, tev);
@@ -440,12 +636,25 @@ impl DesktopState {
                             | ThreadEventPayload::RunFailed { .. } => {
                                 terminal_run_thread = Some((tev.thread_id.0.clone(), false));
                             }
+                            ThreadEventPayload::MessageUser { .. }
+                            | ThreadEventPayload::RunStarted { .. } => {
+                                bot_thread_accepted =
+                                    Some((host_id.clone(), tev.thread_id.clone()));
+                            }
                             _ => {}
                         }
-                        let is_active_thread = matches!(
+                        let is_active_home_thread = matches!(
                             &self.home_view,
                             HomeView::Thread(tid) if tid == &tev.thread_id.0
-                        );
+                        ) && self
+                            .store
+                            .thread(&tev.thread_id)
+                            .is_some_and(|thread| thread.host_id == host_id);
+                        let is_active_bot_thread = self.nav == PrimaryNav::Bots
+                            && self
+                                .active_bot_thread_id()
+                                .is_some_and(|(hid, tid)| hid == host_id && tid == tev.thread_id);
+                        let is_active_thread = is_active_home_thread || is_active_bot_thread;
                         if is_active_thread {
                             if let ThreadEventPayload::MessageUser { attachments, .. } =
                                 &tev.payload
@@ -460,13 +669,16 @@ impl DesktopState {
                             {
                                 should_fetch_attachments = Some(tev.thread_id.clone());
                             }
-                            if matches!(
-                                tev.payload,
-                                ThreadEventPayload::RunCompleted { .. }
-                                    | ThreadEventPayload::RunFailed { .. }
-                                    | ThreadEventPayload::RunInterrupted { .. }
-                                    | ThreadEventPayload::CheckpointCreated { .. }
-                            ) {
+                            if (is_active_home_thread
+                                || self.bot_workbench_target() == Some((&host_id, &tev.thread_id)))
+                                && matches!(
+                                    tev.payload,
+                                    ThreadEventPayload::RunCompleted { .. }
+                                        | ThreadEventPayload::RunFailed { .. }
+                                        | ThreadEventPayload::RunInterrupted { .. }
+                                        | ThreadEventPayload::CheckpointCreated { .. }
+                                )
+                            {
                                 should_refresh_thread_artifacts =
                                     Some((host_id.clone(), tev.thread_id.clone()));
                             }
@@ -513,6 +725,55 @@ impl DesktopState {
                 }
 
                 self.store.apply_event_for_host(&host_id, event);
+                for key in bot_removed_item_keys {
+                    self.prune_bot_item_state(&key);
+                }
+                if let Some(key) = bot_item_resolved_key {
+                    self.prune_bot_item_state(&key);
+                }
+                if let Some((hid, bid)) = bot_connector_changed_bot {
+                    self.on_bot_connector_host_event(&hid, &bid);
+                }
+                if let Some((hid, cid, removed, affected)) = bot_channel_purged {
+                    self.on_bot_channel_host_purged(&hid, &cid, removed, &affected);
+                }
+                if let Some((hid, cid, prev_name, prev_topic)) = bot_channel_updated_prev
+                    && self.bots.selected_channel.as_ref() == Some(&(hid.clone(), cid.clone()))
+                    && let Some(committed) = self.store.bots().channel(&hid, &cid).cloned()
+                {
+                    if self.bots.channel_name_edit.text == prev_name {
+                        self.bots.channel_name_edit.replace_text(&committed.name);
+                    }
+                    if self.bots.channel_topic_edit.text == prev_topic {
+                        self.bots.channel_topic_edit.replace_text(&committed.topic);
+                    }
+                }
+                if let Some((hid, tid)) = bot_thread_accepted {
+                    self.bots
+                        .pending_bot_sends
+                        .retain(|_, ((h, _, t), _)| !(h == &hid && t == &tid));
+                }
+                if let Some(ref removed_key) = bot_removed_key {
+                    self.bots.identity_last_applied_gen.remove(removed_key);
+                    self.bots.bot_update_last_applied_gen.remove(removed_key);
+                    self.bots.bot_detail_last_applied_gen.remove(removed_key);
+                    self.cleanup_home_schedules_for_bot(&removed_key.0, &removed_key.1);
+                }
+                if let Some((ref uh, ref ub)) = bot_updated_key
+                    && self.nav == PrimaryNav::Home
+                    && matches!(self.home_view, HomeView::Schedules)
+                    && self.host_bridge.is_some()
+                {
+                    self.send_bridge(BridgeCommand::BotRoutineList {
+                        host_id: uh.clone(),
+                        bot_id: ub.clone(),
+                    });
+                }
+                if bot_removed_key.is_some() && self.bots.selected_bot == bot_removed_key {
+                    self.handle_selected_bot_removed();
+                } else if bot_updated_key.is_some() && self.bots.selected_bot == bot_updated_key {
+                    self.sync_bot_identity_edits_from_store(false);
+                }
                 if let Some(tid) = should_fetch_attachments {
                     self.ensure_thread_attachments_loaded(&tid);
                 }
@@ -537,9 +798,22 @@ impl DesktopState {
                             }
                         }
                         CapabilityChangeKind::Skills => {
+                            self.bots.skills_by_host.remove(&host_id);
                             self.refresh_composer_skills();
                             if self.settings.active_host_id == host_id.0 {
                                 self.refresh_settings_skills();
+                            }
+                            if self
+                                .bots
+                                .selected_bot
+                                .as_ref()
+                                .is_some_and(|(hid, _)| hid == &host_id)
+                            {
+                                self.send_bridge(BridgeCommand::SkillList {
+                                    host_id: host_id.clone(),
+                                    project_id: None,
+                                    for_composer: false,
+                                });
                             }
                         }
                         CapabilityChangeKind::Agents => {
@@ -566,17 +840,25 @@ impl DesktopState {
                 }
 
                 if let Some((hid, tid)) = should_refresh_thread_artifacts {
+                    let refresh_bot = self.bot_workbench_target() == Some((&hid, &tid));
+                    let refresh_home = matches!(&self.home_view, HomeView::Thread(id) if id == &tid.0)
+                        && self.store.thread(&tid).is_some_and(|th| th.host_id == hid);
                     self.send_bridge(BridgeCommand::CheckpointList {
                         host_id: hid,
                         thread_id: tid.clone(),
                     });
-                    self.refresh_active_diff();
-                    self.fetch_missing_turn_checkpoint_diffs(&tid);
-                    self.workbench.files.refresh();
+                    if refresh_home {
+                        self.refresh_home_diff();
+                        self.fetch_missing_turn_checkpoint_diffs(&tid);
+                        self.workbench.files.refresh();
+                    }
+                    if refresh_bot {
+                        self.refresh_bot_workbench_diff();
+                    }
                 }
 
                 if let Some((tid, completed_cleanly)) = terminal_run_thread {
-                    self.handle_thread_run_terminal(&tid, completed_cleanly);
+                    self.handle_thread_run_terminal(&host_id, &tid, completed_cleanly);
                 }
             }
             BridgeEvent::ProjectAdded { host_id, project } => {
@@ -690,7 +972,7 @@ impl DesktopState {
                     && matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0)
                 {
                     self.workbench.files.refresh();
-                    self.refresh_active_diff();
+                    self.refresh_home_diff();
                     if let Some(th) = self.store.thread(&thread_id).cloned() {
                         self.send_bridge(BridgeCommand::CheckpointList {
                             host_id: th.host_id,
@@ -785,18 +1067,70 @@ impl DesktopState {
                 self.attachment_read_inflight.remove(&attachment_id.0);
             }
             BridgeEvent::CheckpointsLoaded {
+                host_id,
                 thread_id,
                 checkpoints,
             } => {
-                self.store.set_thread_checkpoints(&thread_id, checkpoints);
-                if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
+                if self.bot_workbench_target() == Some((&host_id, &thread_id))
+                    && let Some(workbench) = &mut self.bot_workbench
+                {
+                    let panel = &mut workbench.panel;
+                    panel.checkpoints = checkpoints
+                        .iter()
+                        .rev()
+                        .map(Self::checkpoint_item)
+                        .collect();
+                    panel.diff_has_session_checkpoints = panel
+                        .checkpoints
+                        .iter()
+                        .any(|cp| cp.phase == CheckpointPhase::Baseline);
+                    if panel.diff_scope == WorkbenchDiffScope::Session
+                        && panel.diff_base_checkpoint_id.is_none()
+                    {
+                        self.refresh_bot_workbench_diff();
+                    }
+                }
+                let owner = self.store.thread(&thread_id).map(|th| &th.host_id);
+                let is_active_home = owner == Some(&host_id)
+                    && matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0);
+                if owner.is_none_or(|owner| owner == &host_id) {
+                    self.store.set_thread_checkpoints(&thread_id, checkpoints);
+                }
+                if is_active_home {
                     self.sync_active_thread_checkpoints(&thread_id);
-                    self.refresh_active_diff();
+                    self.refresh_home_diff();
                     self.fetch_missing_turn_checkpoint_diffs(&thread_id);
                 }
             }
-            BridgeEvent::CheckpointDiffLoaded { thread_id, diff } => {
-                if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
+            BridgeEvent::CheckpointDiffLoaded {
+                host_id,
+                thread_id,
+                request_id,
+                result,
+            } => {
+                if let Some(request_id) = request_id {
+                    if self.bot_workbench_target() == Some((&host_id, &thread_id))
+                        && let Some(workbench) = &mut self.bot_workbench
+                        && workbench.diff_request_id == Some(request_id)
+                    {
+                        workbench.diff_request_id = None;
+                        workbench.panel.pending_diff_scroll_awaiting_load = false;
+                        match result {
+                            Ok(diff) => workbench.panel.apply_patch_text(&diff.patch, true),
+                            Err(error) => {
+                                workbench.panel.pending_diff_scroll_path = None;
+                                workbench.panel.apply_patch_text("", true);
+                                workbench.diff_error = Some(error);
+                            }
+                        }
+                    }
+                } else if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0)
+                    && self
+                        .store
+                        .thread(&thread_id)
+                        .is_some_and(|th| th.host_id == host_id)
+                    && let Ok(diff) = result
+                {
                     self.workbench.apply_patch_text(&diff.patch, true);
                     self.workbench.pending_diff_scroll_awaiting_load = false;
                 }
@@ -814,14 +1148,23 @@ impl DesktopState {
                 }
             }
             BridgeEvent::CheckpointRestored {
+                host_id,
                 thread_id,
                 checkpoint_id,
             } => {
-                self.workbench.confirming_checkpoint_id = None;
-                self.workbench.files.refresh();
                 self.show_toast(format!("已恢复检查点 {}", short_id(&checkpoint_id.0)));
-                if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
-                    self.refresh_active_diff();
+                if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0)
+                    && self
+                        .store
+                        .thread(&thread_id)
+                        .is_some_and(|th| th.host_id == host_id)
+                {
+                    self.workbench.confirming_checkpoint_id = None;
+                    self.workbench.files.refresh();
+                    self.refresh_home_diff();
+                }
+                if self.bot_workbench_target() == Some((&host_id, &thread_id)) {
+                    self.refresh_bot_workbench_diff();
                 }
             }
             BridgeEvent::AgentsUpdated { host_id, instances } => {
@@ -868,6 +1211,32 @@ impl DesktopState {
                     }
                     self.start_agent_auth(&inst_id);
                 }
+            }
+            BridgeEvent::AgentDeleted {
+                host_id,
+                instance_id,
+            } => {
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.agents.retain(|a| a.id != instance_id);
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.agent_probes.remove(&instance_id);
+                    if self
+                        .settings
+                        .agent_auth_flow
+                        .as_ref()
+                        .is_some_and(|f| f.instance_id == instance_id)
+                    {
+                        self.settings.agent_auth_flow = None;
+                    }
+                    if self.settings.pending_select_agent_id.as_deref()
+                        == Some(instance_id.as_str())
+                    {
+                        self.settings.pending_select_agent_id = None;
+                    }
+                }
+                self.sync_from_store();
+                self.ensure_selected_agent_valid();
             }
             BridgeEvent::AgentAuthUpdated {
                 host_id,
@@ -1708,6 +2077,11 @@ impl DesktopState {
                 result,
             } => match result {
                 Ok(res) => {
+                    if project_id.is_none() {
+                        self.bots
+                            .skills_by_host
+                            .insert(host_id.clone(), res.skills.clone());
+                    }
                     if for_composer {
                         let active_host = self.active_composer_host_id();
                         let active_proj = self.active_composer_project_id();
@@ -1717,10 +2091,17 @@ impl DesktopState {
                             self.composer.available_skills = res.skills.clone();
                         }
                     }
-                    if !for_composer && self.settings.active_host_id == host_id.0 {
+                    let settings_proj_matches = project_id.as_ref().map(|p| p.0.as_str())
+                        == self.settings.skills_project_id.as_deref();
+                    if !for_composer
+                        && self.settings.active_host_id == host_id.0
+                        && settings_proj_matches
+                    {
                         self.settings.skills_loading = false;
                         self.settings.skills_error = None;
                         self.settings.skills = res.skills.clone();
+                    }
+                    if !for_composer && self.settings.active_host_id == host_id.0 {
                         // Also keep composer candidates fresh when looking at the same host/project.
                         let active_host = self.active_composer_host_id();
                         let active_proj = self.active_composer_project_id();
@@ -1732,7 +2113,12 @@ impl DesktopState {
                     }
                 }
                 Err(err) => {
-                    if !for_composer && self.settings.active_host_id == host_id.0 {
+                    let settings_proj_matches = project_id.as_ref().map(|p| p.0.as_str())
+                        == self.settings.skills_project_id.as_deref();
+                    if !for_composer
+                        && self.settings.active_host_id == host_id.0
+                        && settings_proj_matches
+                    {
                         self.settings.skills_loading = false;
                         self.settings.skills_error = Some(err);
                     }
@@ -1850,6 +2236,7 @@ impl DesktopState {
             }
             BridgeEvent::RemoteHostRemoved(host_id) => {
                 self.store.remove_host(&host_id);
+                self.cleanup_removed_host_bots_state(&host_id);
                 self.sync_from_store();
                 self.show_toast("已移除远程主机");
             }
@@ -1887,6 +2274,18 @@ impl DesktopState {
                 }
             }
             BridgeEvent::SendFailed { local_id, error } => {
+                if let Some(((hid, bid, tid), draft_text)) =
+                    self.bots.pending_bot_sends.remove(&local_id)
+                    && self.bots.selected_bot.as_ref() == Some(&(hid.clone(), bid))
+                    && self.active_bot_thread_id().as_ref() == Some(&(hid, tid))
+                    && self.bots.chat_composer_edit.text.is_empty()
+                    && !draft_text.is_empty()
+                {
+                    self.bots.chat_composer_edit.replace_text(&draft_text);
+                    self.bots
+                        .chat_composer_edit
+                        .set_caret(self.bots.chat_composer_edit.text.len());
+                }
                 let removed = self
                     .pending_live_sends
                     .iter()
@@ -1983,6 +2382,50 @@ impl DesktopState {
                     self.show_toast(err);
                 }
             },
+            event @ (BridgeEvent::BotListLoaded { .. }
+            | BridgeEvent::BotDetailLoaded { .. }
+            | BridgeEvent::BotCreated { .. }
+            | BridgeEvent::BotUpdated { .. }
+            | BridgeEvent::BotDeleted { .. }
+            | BridgeEvent::BotSoulLoaded { .. }
+            | BridgeEvent::BotSoulSaved { .. }
+            | BridgeEvent::BotMemoryLoaded { .. }
+            | BridgeEvent::BotMemorySaved { .. }
+            | BridgeEvent::BotTasksLoaded { .. }
+            | BridgeEvent::BotTaskCreated { .. }
+            | BridgeEvent::BotTaskArchived { .. }
+            | BridgeEvent::BotItemsLoaded { .. }
+            | BridgeEvent::BotItemsLoadFailed { .. }
+            | BridgeEvent::BotItemAnswered { .. }
+            | BridgeEvent::BotItemSnoozed { .. }
+            | BridgeEvent::BotRoutinesLoaded { .. }
+            | BridgeEvent::HomeScheduleSaved { .. }
+            | BridgeEvent::BotRoutineUpserted { .. }
+            | BridgeEvent::BotRoutineToggled { .. }
+            | BridgeEvent::BotRoutineRunNowDone { .. }
+            | BridgeEvent::BotRoutineDeleted { .. }
+            | BridgeEvent::BotEstopUpdated { .. }
+            | BridgeEvent::BotLearningsLoaded { .. }
+            | BridgeEvent::BotLearningReviewed { .. }
+            | BridgeEvent::BotLearningDecided { .. }
+            | BridgeEvent::BotLearningGuardsCleared { .. }
+            | BridgeEvent::BotSkillsLoaded { .. }
+            | BridgeEvent::BotSkillDeleted { .. }
+            | BridgeEvent::BotConnectorsLoaded { .. }
+            | BridgeEvent::BotConnectorUpserted { .. }
+            | BridgeEvent::BotConnectorDeleted { .. }
+            | BridgeEvent::BotConnectorTested { .. }
+            | BridgeEvent::BotConnectorEventsLoaded { .. }
+            | BridgeEvent::BotConnectorPairingsLoaded { .. }
+            | BridgeEvent::BotConnectorPairingResolved { .. }
+            | BridgeEvent::BotChannelsLoaded { .. }
+            | BridgeEvent::BotChannelCreated { .. }
+            | BridgeEvent::BotChannelUpdated { .. }
+            | BridgeEvent::BotChannelDeleted { .. }
+            | BridgeEvent::BotChannelMessagesLoaded { .. }
+            | BridgeEvent::BotChannelSent { .. }) => {
+                self.apply_bot_bridge_event(event);
+            }
             BridgeEvent::Toast(msg) => self.show_toast(msg),
             BridgeEvent::Error(err) => {
                 self.settings.pending_auto_auth_instance_id = None;
@@ -2061,6 +2504,7 @@ impl DesktopState {
                 .any(|h| h.id == self.settings.active_host_id)
         {
             self.settings.active_host_id = self.hosts[0].id.clone();
+            self.settings.skills.clear();
             self.settings
                 .host_name_edit
                 .replace_text(&self.hosts[0].name);
@@ -2268,19 +2712,7 @@ impl DesktopState {
             .checkpoints
             .iter()
             .rev()
-            .map(|cp| {
-                let phase = match cp.phase {
-                    ProtoCheckpointPhase::Baseline => CheckpointPhase::Baseline,
-                    ProtoCheckpointPhase::Final => CheckpointPhase::Final,
-                    ProtoCheckpointPhase::Manual => CheckpointPhase::Manual,
-                };
-                CheckpointItem {
-                    id: cp.id.0.clone(),
-                    phase,
-                    label: crate::state::normalize_checkpoint_label(phase, cp.label.as_deref()),
-                    created_at: format_relative_timestamp(&cp.created_at),
-                }
-            })
+            .map(Self::checkpoint_item)
             .collect();
         if cps.is_empty() {
             // Also reflect inline CheckpointCreated events if checkpoint.list hasn't returned yet.
@@ -2306,6 +2738,20 @@ impl DesktopState {
             }
         }
         self.workbench.checkpoints = cps;
+    }
+
+    fn checkpoint_item(cp: &CheckpointSummary) -> CheckpointItem {
+        let phase = match cp.phase {
+            ProtoCheckpointPhase::Baseline => CheckpointPhase::Baseline,
+            ProtoCheckpointPhase::Final => CheckpointPhase::Final,
+            ProtoCheckpointPhase::Manual => CheckpointPhase::Manual,
+        };
+        CheckpointItem {
+            id: cp.id.0.clone(),
+            phase,
+            label: crate::state::normalize_checkpoint_label(phase, cp.label.as_deref()),
+            created_at: format_relative_timestamp(&cp.created_at),
+        }
     }
 
     fn ensure_initial_selections(&mut self) {
@@ -2788,7 +3234,7 @@ impl DesktopState {
             })
     }
 
-    fn allocate_follow_up_id(&mut self) -> u64 {
+    pub(crate) fn allocate_follow_up_id(&mut self) -> u64 {
         let id = self.next_follow_up_id;
         self.next_follow_up_id = self.next_follow_up_id.saturating_add(1);
         id
@@ -3915,7 +4361,7 @@ impl DesktopState {
             })
             .collect();
         match self.home_view.clone() {
-            HomeView::NewThread | HomeView::Schedules => {
+            HomeView::NewThread => {
                 let Some(project_id) = self.selected_project_id.clone() else {
                     self.show_toast("请先点击侧栏「添加项目」选择一个文件夹");
                     return;
@@ -3972,6 +4418,7 @@ impl DesktopState {
                     skill_refs,
                 });
             }
+            HomeView::Schedules => {}
             HomeView::PendingThread(_) => {
                 self.show_toast("正在创建会话，请稍候…");
             }
@@ -4238,6 +4685,9 @@ impl DesktopState {
         steered: bool,
         error: Option<String>,
     ) {
+        if self.try_handle_bot_run_steer_outcome(local_steer_id, steered, error.as_deref()) {
+            return;
+        }
         let Some((tid, item)) = self.pending_steer_inflight.remove(&local_steer_id) else {
             return;
         };
@@ -4280,7 +4730,8 @@ impl DesktopState {
         }
     }
 
-    fn handle_thread_run_terminal(&mut self, tid: &str, completed_cleanly: bool) {
+    fn handle_thread_run_terminal(&mut self, host_id: &HostId, tid: &str, completed_cleanly: bool) {
+        self.handle_bot_thread_run_terminal(host_id, &ThreadId(tid.to_owned()), completed_cleanly);
         // 1. A steer fallback waiting for `run.interrupt` always dispatches immediately.
         if let Some(steer_item) = self.pending_steer_after_interrupt.remove(tid) {
             self.user_interrupted_threads.remove(tid);
@@ -4561,12 +5012,18 @@ impl DesktopState {
 
     /// Creates a manual workspace checkpoint with an optional custom label (`/checkpoint [label]`).
     pub fn create_manual_checkpoint_with_label(&mut self, custom_label: Option<String>) {
+        if self.nav == PrimaryNav::Bots
+            && (self.bot_workbench_target().is_none() || self.is_active_bot_thread_archived())
+        {
+            return;
+        }
         let label = custom_label
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "手动检查点".into());
         if !self.live_mode {
-            let seq = self.workbench.checkpoints.len() + 1;
-            self.workbench.checkpoints.insert(
+            let workbench = self.current_workbench_mut();
+            let seq = workbench.checkpoints.len() + 1;
+            workbench.checkpoints.insert(
                 0,
                 CheckpointItem {
                     id: format!("cp_manual_{seq}"),
@@ -4578,16 +5035,13 @@ impl DesktopState {
             self.show_toast(format!("已创建检查点「{label}」"));
             return;
         }
-        let HomeView::Thread(tid) = &self.home_view else {
+        let Some((host_id, thread_id)) = self.checkpoint_action_target() else {
             self.show_toast("请先打开一个会话再创建检查点");
             return;
         };
-        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
-            return;
-        };
         self.send_bridge(BridgeCommand::CheckpointCreate {
-            host_id: th.host_id,
-            thread_id: th.id,
+            host_id,
+            thread_id,
             label: Some(label),
         });
     }
@@ -4620,22 +5074,43 @@ impl DesktopState {
 
     /// Restores the workspace to `checkpoint_id` via `checkpoint.restore`.
     pub fn restore_checkpoint(&mut self, checkpoint_id: &str, label_desc: &str) {
-        self.workbench.confirming_checkpoint_id = None;
+        if self.nav == PrimaryNav::Bots
+            && (self.bot_workbench_target().is_none()
+                || self.is_active_bot_thread_archived()
+                || !self
+                    .current_workbench()
+                    .checkpoints
+                    .iter()
+                    .any(|cp| cp.id == checkpoint_id))
+        {
+            return;
+        }
+        self.current_workbench_mut().confirming_checkpoint_id = None;
         if !self.live_mode {
             self.show_toast(format!("已恢复检查点「{label_desc}」"));
             return;
         }
-        let HomeView::Thread(tid) = &self.home_view else {
-            return;
-        };
-        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+        let Some((host_id, thread_id)) = self.checkpoint_action_target() else {
             return;
         };
         self.send_bridge(BridgeCommand::CheckpointRestore {
-            host_id: th.host_id,
-            thread_id: th.id,
+            host_id,
+            thread_id,
             checkpoint_id: CheckpointId(checkpoint_id.to_owned()),
         });
+    }
+
+    fn checkpoint_action_target(&self) -> Option<(HostId, ThreadId)> {
+        if self.nav == PrimaryNav::Bots {
+            let (host_id, thread_id) = self.bot_workbench_target()?;
+            return Some((host_id.clone(), thread_id.clone()));
+        }
+        let HomeView::Thread(tid) = &self.home_view else {
+            return None;
+        };
+        self.store
+            .thread(&ThreadId(tid.clone()))
+            .map(|th| (th.host_id.clone(), th.id.clone()))
     }
 
     /// Fetches immutable per-turn `(baseline, final)` checkpoint diffs for ended turns in
@@ -4726,13 +5201,14 @@ impl DesktopState {
 
     /// Switches the workbench `改动` (Diff) tab scope (`当前会话` vs `工作区`) and refreshes it.
     pub fn set_workbench_diff_scope(&mut self, scope: WorkbenchDiffScope) {
-        if self.workbench.diff_scope == scope && self.workbench.diff_base_checkpoint_id.is_none() {
+        let workbench = self.current_workbench_mut();
+        if workbench.diff_scope == scope && workbench.diff_base_checkpoint_id.is_none() {
             return;
         }
-        self.workbench.diff_scope = scope;
-        self.workbench.diff_base_checkpoint_id = None;
-        self.workbench.diff_to_checkpoint_id = None;
-        self.workbench.diff_base_picker_open = false;
+        workbench.diff_scope = scope;
+        workbench.diff_base_checkpoint_id = None;
+        workbench.diff_to_checkpoint_id = None;
+        workbench.diff_base_picker_open = false;
         self.refresh_active_diff();
     }
 
@@ -4742,16 +5218,27 @@ impl DesktopState {
         cp_id: Option<String>,
         scope: WorkbenchDiffScope,
     ) {
-        self.workbench.diff_base_picker_open = false;
-        self.workbench.diff_scope = scope;
-        self.workbench.diff_base_checkpoint_id = cp_id;
-        self.workbench.diff_to_checkpoint_id = None;
+        let workbench = self.current_workbench_mut();
+        workbench.diff_base_picker_open = false;
+        workbench.diff_scope = scope;
+        workbench.diff_base_checkpoint_id = cp_id;
+        workbench.diff_to_checkpoint_id = None;
         self.refresh_active_diff();
     }
 
     /// Opens the Diff tab anchored to `cp_id` as baseline (invoked from `"查看改动"` on a Checkpoint card).
     pub fn open_diff_from_checkpoint(&mut self, cp_id: &str) {
         self.select_diff_baseline_checkpoint(Some(cp_id.to_owned()), WorkbenchDiffScope::Session);
+        self.activate_diff_tab();
+    }
+
+    fn activate_diff_tab(&mut self) {
+        if self.nav == PrimaryNav::Bots {
+            if self.bot_workbench_target().is_some() {
+                self.current_workbench_mut().select_tab("tab:diff");
+            }
+            return;
+        }
         let badge = (self.workbench.diff_file_count > 0)
             .then(|| self.workbench.diff_file_count.to_string());
         self.workbench.open_or_replace_new_tab(WorkbenchTab {
@@ -4771,15 +5258,15 @@ impl DesktopState {
         turn_pair: Option<(String, String)>,
         tx: &mut Tx,
     ) {
-        self.workbench.pending_diff_scroll_path = Some(path.to_owned());
-        self.workbench.pending_diff_scroll_awaiting_load = false;
-        if let Some((ref from_id, ref to_id)) = turn_pair {
-            self.workbench.diff_base_checkpoint_id = Some(from_id.clone());
-            self.workbench.diff_to_checkpoint_id = Some(to_id.clone());
-        } else {
-            self.workbench.diff_base_checkpoint_id = None;
-            self.workbench.diff_to_checkpoint_id = None;
+        if self.nav == PrimaryNav::Bots && self.bot_workbench_target().is_none() {
+            self.open_bot_workbench();
+            if self.bot_workbench_target().is_none() {
+                return;
+            }
         }
+        let workbench = self.current_workbench_mut();
+        workbench.pending_diff_scroll_path = Some(path.to_owned());
+        workbench.pending_diff_scroll_awaiting_load = false;
         self.open_diff_for_turn_or_session(turn_pair);
         let _ = self.try_drain_pending_diff_scroll(tx);
     }
@@ -4788,20 +5275,20 @@ impl DesktopState {
     /// Waits while an async `CheckpointDiff` RPC is in flight (`pending_diff_scroll_awaiting_load`)
     /// and consumes the pending target once ready so a missing path never fires unexpectedly later.
     pub fn try_drain_pending_diff_scroll(&mut self, tx: &mut Tx) -> bool {
-        if self.workbench.pending_diff_scroll_awaiting_load {
+        let workbench = self.current_workbench_mut();
+        if workbench.pending_diff_scroll_awaiting_load {
             return false;
         }
-        let Some(target) = self.workbench.pending_diff_scroll_path.take() else {
+        let Some(target) = workbench.pending_diff_scroll_path.take() else {
             return false;
         };
         let norm = target.trim_start_matches("./");
-        let idx = self
-            .workbench
+        let idx = workbench
             .diff_state
             .file_index(norm)
-            .or_else(|| self.workbench.diff_state.file_index(&target))
+            .or_else(|| workbench.diff_state.file_index(&target))
             .or_else(|| {
-                self.workbench.diff_state.files().iter().position(|f| {
+                workbench.diff_state.files().iter().position(|f| {
                     let p = f
                         .new_path
                         .as_deref()
@@ -4814,13 +5301,34 @@ impl DesktopState {
         let Some(file_idx) = idx else {
             return false;
         };
-        self.workbench.diff_state.set_collapsed(file_idx, false);
-        self.workbench.diff_state.scroll_to_file(file_idx, tx);
+        workbench.diff_state.set_collapsed(file_idx, false);
+        workbench.diff_state.scroll_to_file(file_idx, tx);
         true
     }
 
     /// Opens the right workbench `改动` tab, optionally scoped to a specific turn's checkpoint pair.
     pub fn open_diff_for_turn_or_session(&mut self, turn_pair: Option<(String, String)>) {
+        if self.nav == PrimaryNav::Bots {
+            if self.bot_workbench_target().is_none() {
+                self.open_bot_workbench();
+            }
+            if self.bot_workbench_target().is_none() {
+                return;
+            }
+            let workbench = self.current_workbench_mut();
+            let (from, to) = turn_pair.unzip();
+            workbench.diff_scope = if from.is_some() {
+                WorkbenchDiffScope::Session
+            } else {
+                WorkbenchDiffScope::Workspace
+            };
+            workbench.diff_base_checkpoint_id = from;
+            workbench.diff_to_checkpoint_id = to;
+            workbench.diff_base_picker_open = false;
+            self.refresh_active_diff();
+            self.activate_diff_tab();
+            return;
+        }
         let was_custom_baseline = self.workbench.diff_base_checkpoint_id.is_some()
             || self.workbench.diff_to_checkpoint_id.is_some();
         if let Some((ref from_id, ref to_id)) = turn_pair {
@@ -4854,6 +5362,7 @@ impl DesktopState {
                     thread_id: th.id,
                     from_checkpoint_id: Some(CheckpointId(from_id)),
                     to_checkpoint_id: Some(CheckpointId(to_id)),
+                    request_id: None,
                 });
             } else {
                 self.refresh_active_diff();
@@ -4861,21 +5370,20 @@ impl DesktopState {
         } else if was_custom_baseline && turn_pair.is_none() {
             self.refresh_active_diff();
         }
-        let badge = (self.workbench.diff_file_count > 0)
-            .then(|| self.workbench.diff_file_count.to_string());
-        self.workbench.open_or_replace_new_tab(WorkbenchTab {
-            id: "tab:diff".into(),
-            kind: WorkbenchTabKind::Diff,
-            title: "改动".into(),
-            badge,
-            closable: true,
-            preview: false,
-        });
+        self.activate_diff_tab();
     }
 
     /// Refreshes the Diff tab (using Host `checkpoint.diff` scoped to an explicit checkpoint
     /// baseline, `Session` checkpoints, or `Workspace` HEAD..WORKTREE in live mode, else local/sample).
     pub fn refresh_active_diff(&mut self) {
+        if self.nav == PrimaryNav::Bots {
+            self.refresh_bot_workbench_diff();
+        } else {
+            self.refresh_home_diff();
+        }
+    }
+
+    fn refresh_home_diff(&mut self) {
         if self.live_mode
             && let HomeView::Thread(tid) = &self.home_view
             && let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned()
@@ -4903,6 +5411,7 @@ impl DesktopState {
                 thread_id: th.id,
                 from_checkpoint_id,
                 to_checkpoint_id,
+                request_id: None,
             });
             return;
         }
@@ -4919,6 +5428,56 @@ impl DesktopState {
             return;
         }
         self.workbench.refresh_diff();
+    }
+
+    fn refresh_bot_workbench_diff(&mut self) {
+        if !self.live_mode || self.bot_workbench_target().is_none() {
+            return;
+        }
+        let running = self.is_active_bot_thread_running();
+        let Some(workbench) = &mut self.bot_workbench else {
+            return;
+        };
+        let panel = &mut workbench.panel;
+        let (from_checkpoint_id, to_checkpoint_id) =
+            if let Some(base) = &panel.diff_base_checkpoint_id {
+                (
+                    Some(CheckpointId(base.clone())),
+                    panel.diff_to_checkpoint_id.clone().map(CheckpointId),
+                )
+            } else if panel.diff_scope == WorkbenchDiffScope::Session {
+                let first_baseline = panel
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .find(|cp| cp.phase == CheckpointPhase::Baseline)
+                    .map(|cp| CheckpointId(cp.id.clone()));
+                let final_snapshot = if !running && first_baseline.is_some() {
+                    panel
+                        .checkpoints
+                        .iter()
+                        .find(|cp| cp.phase == CheckpointPhase::Final)
+                        .map(|cp| CheckpointId(cp.id.clone()))
+                } else {
+                    None
+                };
+                (first_baseline, final_snapshot)
+            } else {
+                (None, None)
+            };
+        let request_id = uuid::Uuid::new_v4();
+        workbench.diff_request_id = Some(request_id);
+        workbench.diff_error = None;
+        panel.pending_diff_scroll_awaiting_load = panel.pending_diff_scroll_path.is_some();
+        let host_id = workbench.host_id.clone();
+        let thread_id = workbench.thread_id.clone();
+        self.send_bridge(BridgeCommand::CheckpointDiff {
+            host_id,
+            thread_id,
+            from_checkpoint_id,
+            to_checkpoint_id,
+            request_id: Some(request_id),
+        });
     }
 
     // ---- Wave 15: File Editing / Save / Dirty Tab Close Guard ----
@@ -5055,177 +5614,6 @@ impl DesktopState {
     }
 
     // ---- Wave 15: Persistent Local Scheduled Tasks (`schedules.json`) ----
-
-    fn schedules_file_path(&self) -> Option<std::path::PathBuf> {
-        self.local_profile_dir
-            .as_ref()
-            .map(|dir| dir.join("schedules.json"))
-    }
-
-    pub fn load_scheduled_tasks_from_profile(&mut self) {
-        let Some(path) = self.schedules_file_path() else {
-            return;
-        };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        if let Ok(tasks) = serde_json::from_str::<Vec<ScheduledTask>>(&raw) {
-            self.scheduled_tasks = tasks;
-        }
-    }
-
-    pub fn persist_scheduled_tasks(&self) {
-        let Some(path) = self.schedules_file_path() else {
-            return;
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&self.scheduled_tasks) {
-            drop(std::fs::write(path, json));
-        }
-    }
-
-    pub fn open_new_schedule_form(&mut self) {
-        self.schedule_form.open = true;
-        self.schedule_form.name.clear();
-        self.schedule_form.prompt.clear();
-        self.schedule_form.interval_mins = 60;
-        self.schedule_form.project_id = self
-            .selected_project_id
-            .clone()
-            .or_else(|| self.projects.first().map(|p| p.id.clone()));
-    }
-
-    pub fn cycle_schedule_form_project(&mut self) {
-        if self.projects.is_empty() {
-            return;
-        }
-        let cur = self.schedule_form.project_id.as_deref();
-        let next_idx = cur
-            .and_then(|id| self.projects.iter().position(|p| p.id == id))
-            .map(|i| (i + 1) % self.projects.len())
-            .unwrap_or(0);
-        self.schedule_form.project_id = Some(self.projects[next_idx].id.clone());
-    }
-
-    pub fn save_schedule_from_form(&mut self) -> bool {
-        let name = self.schedule_form.name.text.trim().to_owned();
-        let prompt = self.schedule_form.prompt.text.trim().to_owned();
-        if name.is_empty() || prompt.is_empty() {
-            self.show_toast("请填写任务名称和执行指令");
-            return false;
-        }
-        let project_id = self
-            .schedule_form
-            .project_id
-            .clone()
-            .or_else(|| self.selected_project_id.clone())
-            .or_else(|| self.projects.first().map(|p| p.id.clone()))
-            .unwrap_or_else(|| "default".into());
-        let interval_mins = self.schedule_form.interval_mins.max(5);
-        let now_secs = chrono::Utc::now().timestamp();
-        let id = format!("sched_{}_{}", now_secs, self.scheduled_tasks.len() + 1);
-        self.scheduled_tasks.insert(
-            0,
-            ScheduledTask {
-                id,
-                name: name.clone(),
-                project_id,
-                prompt,
-                interval_mins,
-                schedule_label: schedule_label_for_mins(interval_mins),
-                enabled: true,
-                last_run_at: None,
-                last_status: None,
-                next_run_epoch_secs: Some(now_secs + i64::from(interval_mins) * 60),
-            },
-        );
-        self.schedule_form.open = false;
-        self.schedule_form.name.clear();
-        self.schedule_form.prompt.clear();
-        self.persist_scheduled_tasks();
-        self.show_toast(format!("已创建定时任务「{name}」"));
-        true
-    }
-
-    pub fn toggle_scheduled_task(&mut self, id: &str) {
-        let now_secs = chrono::Utc::now().timestamp();
-        if let Some(task) = self.scheduled_tasks.iter_mut().find(|t| t.id == id) {
-            task.enabled = !task.enabled;
-            if task.enabled {
-                task.next_run_epoch_secs = Some(now_secs + i64::from(task.interval_mins) * 60);
-            } else {
-                task.next_run_epoch_secs = None;
-            }
-            self.persist_scheduled_tasks();
-        }
-    }
-
-    pub fn delete_scheduled_task(&mut self, id: &str) {
-        let before = self.scheduled_tasks.len();
-        self.scheduled_tasks.retain(|t| t.id != id);
-        if self.scheduled_tasks.len() < before {
-            self.persist_scheduled_tasks();
-            self.show_toast("已删除定时任务");
-        }
-    }
-
-    pub fn run_scheduled_task_now(&mut self, id: &str, tx: &mut Tx) {
-        let Some(idx) = self.scheduled_tasks.iter().position(|t| t.id == id) else {
-            return;
-        };
-        let now_secs = chrono::Utc::now().timestamp();
-        let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
-        let (project_id, prompt, name) = {
-            let task = &mut self.scheduled_tasks[idx];
-            task.last_run_at = Some(now_hhmm);
-            task.last_status = Some("已触发".into());
-            if task.enabled {
-                task.next_run_epoch_secs = Some(now_secs + i64::from(task.interval_mins) * 60);
-            }
-            (
-                task.project_id.clone(),
-                task.prompt.clone(),
-                task.name.clone(),
-            )
-        };
-        self.persist_scheduled_tasks();
-
-        if self.project_by_id(&project_id).is_some() {
-            self.select_project(&project_id);
-        }
-        if self.live_mode {
-            self.home_view = HomeView::NewThread;
-            self.dispatch_submitted_message(prompt, Vec::new(), Vec::new(), tx);
-        } else {
-            self.home_view = HomeView::Thread("th_showcase".into());
-            self.submit_plain_prompt_tx(prompt, tx);
-            self.show_toast(format!("已运行定时任务「{name}」"));
-        }
-    }
-
-    /// Periodic live-mode scheduler tick (throttled to every 15 seconds) triggering due tasks.
-    pub fn poll_scheduled_tasks(&mut self, tx: &mut Tx) -> bool {
-        if !self.live_mode || self.scheduled_tasks.is_empty() {
-            return false;
-        }
-        if self.last_schedule_check.elapsed() < Duration::from_secs(15) {
-            return false;
-        }
-        self.last_schedule_check = Instant::now();
-        let now_secs = chrono::Utc::now().timestamp();
-        let due_ids: Vec<String> = self
-            .scheduled_tasks
-            .iter()
-            .filter(|t| t.enabled && t.next_run_epoch_secs.is_some_and(|due| now_secs >= due))
-            .map(|t| t.id.clone())
-            .collect();
-        if due_ids.is_empty() {
-            return false;
-        }
-        for id in due_ids {
-            self.run_scheduled_task_now(&id, tx);
-        }
-        true
-    }
 
     // ---- Wave 16: Composer Image Attachments, Host Read/Upload Cache & Full-Window Lightbox ----
 
@@ -5397,10 +5785,33 @@ impl DesktopState {
     /// Returns `true` when consumed (image or image files handled), `false` for plain text paste
     /// so normal text insertion & M0 Chinese IME stay untouched.
     pub fn handle_composer_paste(&mut self, content: &ClipboardContent) -> bool {
-        if self.nav != PrimaryNav::Home
-            || self.active_thread_offline_host().is_some()
-            || matches!(self.home_view, HomeView::Schedules)
-        {
+        if self.nav == PrimaryNav::Bots {
+            if self.bots.selected_channel.is_some()
+                || self.bots.selected_bot.is_none()
+                || self.is_active_bot_thread_archived()
+            {
+                return false;
+            }
+            if !content.files().is_empty() {
+                let image_paths: Vec<PathBuf> = content
+                    .files()
+                    .iter()
+                    .filter(|p| path_looks_like_image(p))
+                    .cloned()
+                    .collect();
+                if !image_paths.is_empty() {
+                    let _ = self.attach_bot_image_files_from_paths(&image_paths);
+                    return true;
+                }
+            }
+            if let Some(img) = content.image() {
+                let bytes: Arc<[u8]> = Arc::from(img.png());
+                let _ = self.attach_bot_image_bytes("pasted-image.png".into(), bytes);
+                return true;
+            }
+            return false;
+        }
+        if self.nav != PrimaryNav::Home || self.active_thread_offline_host().is_some() {
             return false;
         }
         // Prefer explicit image file URLs first: on macOS Finder `⌘C` on an image file populates
@@ -5426,16 +5837,12 @@ impl DesktopState {
     }
 
     pub fn set_composer_drop_hover(&mut self, hovering: bool) {
-        self.composer.image_drop_hover = hovering
-            && self.active_thread_offline_host().is_none()
-            && !matches!(self.home_view, HomeView::Schedules);
+        self.composer.image_drop_hover = hovering && self.active_thread_offline_host().is_none();
     }
 
     pub fn attach_dropped_files(&mut self, paths: &[PathBuf]) {
         self.composer.image_drop_hover = false;
-        if self.active_thread_offline_host().is_some()
-            || matches!(self.home_view, HomeView::Schedules)
-        {
+        if self.active_thread_offline_host().is_some() {
             return;
         }
         let _ = self.attach_image_files_from_paths(paths);
@@ -9011,6 +9418,7 @@ impl DesktopState {
 
     pub fn select_skills_project(&mut self, project_id: Option<String>) {
         self.settings.skills_project_id = project_id;
+        self.settings.skills.clear();
         self.settings.skills_project_menu_open = false;
         self.refresh_settings_skills();
     }
@@ -10398,6 +10806,7 @@ impl DesktopState {
         self.nav = PrimaryNav::Usage;
         self.workbench.browser_pane.handle_focus_change(false);
         self.sync_cua_pip_overlays();
+        self.bots.clear_confirmations();
         self.rail_hovered = None;
         self.usage.ring_menu_open = false;
         self.usage.open_dropdown = None;
@@ -15280,3 +15689,10 @@ pub(crate) fn validate_kill_switch_hotkey(hotkey: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Pigcode Bots State Machine, RPC Dispatch & `host.desktopActivity` Heartbeat
+// ---------------------------------------------------------------------------
+
+/// Interval for `host.desktopActivity` heartbeats powering Desktop-suppression cascade.
+pub const DESKTOP_ACTIVITY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
