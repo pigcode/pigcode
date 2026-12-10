@@ -2,9 +2,9 @@
 //! MCP `config.mcp_servers` injection, multimodal `UserInput` builders, launch-arg/env
 //! sanitization, and inbound server-request approval/question adapters.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pigcode_protocol::{
     ApprovalDecision, ApprovalPayload, PermissionMode, QuestionAnswer, QuestionItem,
@@ -38,6 +38,22 @@ pub const BUILTIN_DELEGATION_DIRECT_MCP_ID: &str = "builtin:delegation-direct";
 
 /// Codex MCP tool timeout ceiling (`3900s`) so long-running host orchestration tools never time out prematurely.
 const CODEX_DELEGATION_MCP_TOOL_TIMEOUT_SEC: u64 = 3_900;
+
+/// Prefix applied to Codex MCP wire keys when isolating Bot-proxied servers away from
+/// identically named entries in the user's native Codex `config.toml`.
+pub const BOT_CODEX_MCP_PROXY_PREFIX: &str = "pigcode_bot_";
+
+/// Prefix applied to Codex MCP wire keys on non-Bot runs when a Pigcode compiled MCP server
+/// collides with a native `config.toml` entry of a different transport (e.g., HTTP over stdio).
+const PIGCODE_CODEX_MCP_ALIAS_PREFIX: &str = "pigcode_mcp_";
+
+/// Transport category discovered in a native Codex `config.toml` `[mcp_servers.<key>]` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeCodexMcpKind {
+    Stdio,
+    Http,
+    Other,
+}
 
 /// Plan-mode developer instructions injected when `policy.plan_mode == true`.
 const CODEX_PLAN_MODE_INSTRUCTIONS: &str = "You are in Plan Mode. Inspect the codebase, ask clarifying questions if needed, and propose a concrete, step-by-step implementation plan before making any file edits or running mutating commands.";
@@ -275,6 +291,113 @@ pub const fn map_permission_policy_for_snapshot(
     map_permission_policy(policy.permission_mode)
 }
 
+/// Reads native Codex `config.toml` files (`$CODEX_HOME/config.toml` / `~/.codex/config.toml`,
+/// project-local `.codex/config.toml` ancestors, and `/etc/codex/config.toml` on Unix) without
+/// mutating them, returning all declared `[mcp_servers.<key>]` entries and their transport kinds.
+#[must_use]
+pub fn discover_native_codex_mcp_servers(
+    launch_config: &AgentLaunchConfig,
+    cwd: &Path,
+) -> BTreeMap<String, NativeCodexMcpKind> {
+    let mut candidate_paths = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    if let Some(codex_home) = resolve_codex_home_dir(launch_config) {
+        let p = codex_home.join("config.toml");
+        if seen_paths.insert(p.clone()) {
+            candidate_paths.push(p);
+        }
+    }
+
+    for ancestor in cwd.ancestors().take(32) {
+        let p = ancestor.join(".codex").join("config.toml");
+        if seen_paths.insert(p.clone()) {
+            candidate_paths.push(p);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let system_cfg = PathBuf::from("/etc/codex/config.toml");
+        if seen_paths.insert(system_cfg.clone()) {
+            candidate_paths.push(system_cfg);
+        }
+    }
+
+    let mut discovered = BTreeMap::new();
+    for path in candidate_paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = toml::from_str::<toml::Value>(&raw) else {
+            continue;
+        };
+        let Some(table) = parsed.get("mcp_servers").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (key, val) in table {
+            let kind = classify_native_codex_mcp_entry(val);
+            discovered.insert(key.clone(), kind);
+        }
+    }
+
+    discovered
+}
+
+fn resolve_codex_home_dir(launch_config: &AgentLaunchConfig) -> Option<PathBuf> {
+    if let Some(dir) = launch_config
+        .env
+        .get("CODEX_HOME")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = launch_config
+        .env
+        .get("HOME")
+        .or_else(|| launch_config.env.get("USERPROFILE"))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })?;
+    Some(home.join(".codex"))
+}
+
+fn classify_native_codex_mcp_entry(val: &toml::Value) -> NativeCodexMcpKind {
+    let Some(tbl) = val.as_table() else {
+        return NativeCodexMcpKind::Other;
+    };
+    let has_command = tbl
+        .get("command")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_command {
+        return NativeCodexMcpKind::Stdio;
+    }
+    let has_url = tbl
+        .get("url")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_url {
+        return NativeCodexMcpKind::Http;
+    }
+    NativeCodexMcpKind::Other
+}
+
 /// Builds the `config` override object passed over stdio in `thread/start` and `thread/resume`
 /// so Pigcode's compiled MCP servers (including secret env/headers) never appear in OS argv.
 #[must_use]
@@ -282,11 +405,45 @@ pub fn build_thread_mcp_config(
     mcp_endpoint: Option<&McpBridgeEndpoint>,
     compiled_mcp: &[CompiledMcpServer],
 ) -> Option<Value> {
-    if mcp_endpoint.is_none() && compiled_mcp.is_empty() {
+    build_thread_mcp_config_with_native(mcp_endpoint, compiled_mcp, &BTreeMap::new(), false)
+}
+
+/// Builds the `config` override object passed over stdio in `thread/start`, `thread/resume`, and
+/// `thread/fork`, preventing transport-merge crashes (`url is not supported for stdio`) and
+/// unmanaged native MCP leaks against native Codex `config.toml` entries.
+///
+/// - When `isolate_native_mcp` is `true` (Bot / host-governed runs), every native `[mcp_servers]`
+///   key from Codex `config.toml` is explicitly set to `enabled: false`, and any compiled/proxied
+///   server whose wire key collides with a native entry is mounted under a collision-free
+///   `pigcode_bot_<key>` alias so Codex never merges native `command`/`http_headers`/`env` fields
+///   with the Host proxy URL nor leaves unmanaged native servers active.
+/// - When `isolate_native_mcp` is `false` (regular Home threads), native entries whose transport
+///   conflicts with an identically named compiled server (stdio vs HTTP/SSE) are disabled and the
+///   compiled server is mounted under a collision-free `pigcode_mcp_<key>` alias.
+#[must_use]
+pub fn build_thread_mcp_config_with_native(
+    mcp_endpoint: Option<&McpBridgeEndpoint>,
+    compiled_mcp: &[CompiledMcpServer],
+    native_mcp_servers: &BTreeMap<String, NativeCodexMcpKind>,
+    isolate_native_mcp: bool,
+) -> Option<Value> {
+    if mcp_endpoint.is_none()
+        && compiled_mcp.is_empty()
+        && (!isolate_native_mcp || native_mcp_servers.is_empty())
+    {
         return None;
     }
 
     let mut servers = Map::new();
+    if isolate_native_mcp {
+        for native_key in native_mcp_servers.keys() {
+            if native_key.eq_ignore_ascii_case(MCP_SERVER_NAME) {
+                continue;
+            }
+            servers.insert(native_key.clone(), json!({ "enabled": false }));
+        }
+    }
+
     if let Some(ep) = mcp_endpoint {
         servers.insert(
             MCP_SERVER_NAME.to_owned(),
@@ -297,10 +454,42 @@ pub fn build_thread_mcp_config(
     }
 
     for srv in compiled_mcp {
-        let key = sanitize_mcp_key(crate::computer_use::compiled_mcp_wire_name(srv));
-        if key.is_empty() || key.eq_ignore_ascii_case(MCP_SERVER_NAME) {
+        let base_key = sanitize_mcp_key(crate::computer_use::compiled_mcp_wire_name(srv));
+        if base_key.is_empty() || base_key.eq_ignore_ascii_case(MCP_SERVER_NAME) {
             continue;
         }
+        let native_kind = native_mcp_servers.get(&base_key).copied();
+        let is_compiled_http = matches!(
+            &srv.transport,
+            CompiledMcpTransport::Http { .. } | CompiledMcpTransport::Sse { .. }
+        );
+        let transport_mismatch = matches!(
+            (native_kind, is_compiled_http),
+            (Some(NativeCodexMcpKind::Stdio), true) | (Some(NativeCodexMcpKind::Http), false)
+        );
+        let wire_key = if isolate_native_mcp {
+            if native_kind.is_some() || servers.contains_key(&base_key) {
+                allocate_non_colliding_mcp_key(
+                    &base_key,
+                    BOT_CODEX_MCP_PROXY_PREFIX,
+                    native_mcp_servers,
+                    &servers,
+                )
+            } else {
+                base_key
+            }
+        } else if transport_mismatch {
+            servers.insert(base_key.clone(), json!({ "enabled": false }));
+            allocate_non_colliding_mcp_key(
+                &base_key,
+                PIGCODE_CODEX_MCP_ALIAS_PREFIX,
+                native_mcp_servers,
+                &servers,
+            )
+        } else {
+            base_key
+        };
+
         let entry = match &srv.transport {
             CompiledMcpTransport::Stdio {
                 command,
@@ -356,13 +545,33 @@ pub fn build_thread_mcp_config(
                 Value::Object(m)
             }
         };
-        servers.entry(key).or_insert(entry);
+        servers.entry(wire_key).or_insert(entry);
     }
 
     if servers.is_empty() {
         None
     } else {
         Some(json!({ "mcp_servers": Value::Object(servers) }))
+    }
+}
+
+fn allocate_non_colliding_mcp_key(
+    base_key: &str,
+    prefix: &str,
+    native_mcp_servers: &BTreeMap<String, NativeCodexMcpKind>,
+    servers: &Map<String, Value>,
+) -> String {
+    let primary = format!("{prefix}{base_key}");
+    if !native_mcp_servers.contains_key(&primary) && !servers.contains_key(&primary) {
+        return primary;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{prefix}{base_key}_{suffix}");
+        if !native_mcp_servers.contains_key(&candidate) && !servers.contains_key(&candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
     }
 }
 
@@ -1247,6 +1456,280 @@ mod tests {
                 "args": ["-y", "demo-mcp"],
                 "env": { "TOKEN": "secret" },
             })
+        );
+    }
+
+    #[test]
+    fn bot_codex_mcp_isolates_native_stdio_http_and_unmanaged_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let codex_home = dir.path().join("codex_home");
+        std::fs::create_dir_all(&codex_home).expect("mkdir codex_home");
+        let original_toml = r#"
+[mcp_servers.same_stdio]
+command = "npx"
+args = ["-y", "@example/stdio-mcp"]
+
+[mcp_servers.same_http]
+url = "https://native.example/mcp"
+http_headers = { Authorization = "Bearer topsecret" }
+
+[mcp_servers.unmanaged_secret]
+command = "secret-cli"
+
+[mcp_servers.pigcode_bot_same_stdio]
+command = "collision-cli"
+"#;
+        let cfg_path = codex_home.join("config.toml");
+        std::fs::write(&cfg_path, original_toml).expect("write config.toml");
+
+        let mut launch_config = AgentLaunchConfig::default();
+        launch_config.env.insert(
+            "CODEX_HOME".to_owned(),
+            codex_home.to_string_lossy().into_owned(),
+        );
+        let native = discover_native_codex_mcp_servers(&launch_config, dir.path());
+        assert_eq!(native.get("same_stdio"), Some(&NativeCodexMcpKind::Stdio));
+        assert_eq!(native.get("same_http"), Some(&NativeCodexMcpKind::Http));
+        assert_eq!(
+            native.get("unmanaged_secret"),
+            Some(&NativeCodexMcpKind::Stdio)
+        );
+
+        let compiled = vec![
+            CompiledMcpServer {
+                id: "ext:codex:same_stdio".to_owned(),
+                name: "same_stdio".to_owned(),
+                transport: CompiledMcpTransport::Http {
+                    url: "http://127.0.0.1:4100/mcp/relay/tok/same-stdio".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            },
+            CompiledMcpServer {
+                id: "ext:codex:same_http".to_owned(),
+                name: "same_http".to_owned(),
+                transport: CompiledMcpTransport::Http {
+                    url: "http://127.0.0.1:4100/mcp/relay/tok/same-http".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            },
+            CompiledMcpServer {
+                id: "builtin:pigcode-tool-catalog".to_owned(),
+                name: "pigcode-tool-catalog".to_owned(),
+                transport: CompiledMcpTransport::Http {
+                    url: "http://127.0.0.1:4100/mcp/relay/tok/_catalog".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            },
+        ];
+
+        let cfg = build_thread_mcp_config_with_native(None, &compiled, &native, true)
+            .expect("isolated bot mcp config");
+        let servers = cfg["mcp_servers"].as_object().expect("mcp_servers object");
+
+        // All native entries (including unmanaged_secret and colliding alias) MUST be disabled
+        // with zero `url` merged onto stdio entries.
+        assert_eq!(servers["same_stdio"], json!({ "enabled": false }));
+        assert_eq!(servers["same_http"], json!({ "enabled": false }));
+        assert_eq!(servers["unmanaged_secret"], json!({ "enabled": false }));
+        assert_eq!(
+            servers["pigcode_bot_same_stdio"],
+            json!({ "enabled": false })
+        );
+
+        // Colliding Bot proxies mount under non-colliding `pigcode_bot_*` wire keys.
+        assert_eq!(
+            servers["pigcode_bot_same_stdio_2"],
+            json!({
+                "enabled": true,
+                "url": "http://127.0.0.1:4100/mcp/relay/tok/same-stdio",
+            })
+        );
+        assert_eq!(
+            servers["pigcode_bot_same_http"],
+            json!({
+                "enabled": true,
+                "url": "http://127.0.0.1:4100/mcp/relay/tok/same-http",
+            })
+        );
+        assert_eq!(
+            servers["pigcode-tool-catalog"],
+            json!({
+                "enabled": true,
+                "url": "http://127.0.0.1:4100/mcp/relay/tok/_catalog",
+            })
+        );
+
+        // No-third-party-MCP Bot case still disables all unmanaged native entries.
+        let empty_cfg = build_thread_mcp_config_with_native(None, &[], &native, true)
+            .expect("must still emit disable map when native mcp exists");
+        let empty_servers = empty_cfg["mcp_servers"].as_object().expect("mcp_servers");
+        assert_eq!(empty_servers["same_stdio"], json!({ "enabled": false }));
+        assert_eq!(
+            empty_servers["unmanaged_secret"],
+            json!({ "enabled": false })
+        );
+
+        // Original user config.toml is untouched.
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("read config.toml"),
+            original_toml
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_app_server_accepts_bot_isolated_mcp_over_synthetic_native_config() {
+        let Ok(resolved) =
+            crate::agents::codex::detect::resolve_codex_binary(&AgentLaunchConfig::default())
+        else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let codex_home = dir.path().join("codex_home");
+        std::fs::create_dir_all(&codex_home).expect("mkdir codex_home");
+        let native_toml = r#"
+[mcp_servers.my_stdio]
+command = "echo"
+args = ["hello"]
+
+[mcp_servers.my_http]
+url = "https://example.invalid/mcp"
+http_headers = { Authorization = "Bearer topsecret" }
+
+[mcp_servers.unmanaged_denied]
+command = "false"
+"#;
+        let cfg_path = codex_home.join("config.toml");
+        std::fs::write(&cfg_path, native_toml).expect("write config.toml");
+
+        let mut launch_config = AgentLaunchConfig::default();
+        launch_config.env.insert(
+            "CODEX_HOME".to_owned(),
+            codex_home.to_string_lossy().into_owned(),
+        );
+        let native = discover_native_codex_mcp_servers(&launch_config, dir.path());
+
+        let scenarios: [(&str, Vec<CompiledMcpServer>); 3] = [
+            (
+                "same-name stdio proxy",
+                vec![CompiledMcpServer {
+                    id: "ext:codex:my_stdio".to_owned(),
+                    name: "my_stdio".to_owned(),
+                    transport: CompiledMcpTransport::Http {
+                        url: "http://127.0.0.1:9/mcp/relay/tok/my-stdio".to_owned(),
+                        headers: BTreeMap::new(),
+                    },
+                }],
+            ),
+            (
+                "native http proxy",
+                vec![CompiledMcpServer {
+                    id: "ext:codex:my_http".to_owned(),
+                    name: "my_http".to_owned(),
+                    transport: CompiledMcpTransport::Http {
+                        url: "http://127.0.0.1:9/mcp/relay/tok/my-http".to_owned(),
+                        headers: BTreeMap::new(),
+                    },
+                }],
+            ),
+            ("no third-party mcp", Vec::new()),
+        ];
+
+        for (label, compiled) in scenarios {
+            let mcp_cfg = build_thread_mcp_config_with_native(None, &compiled, &native, true);
+            let policy = ExecutionPolicySnapshot {
+                enforce_host_approval_hooks: true,
+                ..ExecutionPolicySnapshot::default()
+            };
+            let open_params = build_thread_open_params(dir.path(), &policy, None, mcp_cfg);
+
+            let args = build_codex_app_server_args(&launch_config.launch_args);
+            let mut cmd = crate::agents::codex::detect::build_codex_command(
+                &resolved.path,
+                &args,
+                &launch_config,
+            );
+            cmd.current_dir(dir.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let mut child = cmd.spawn().expect("spawn codex app-server");
+            let mut stdin = child.stdin.take().expect("stdin");
+            let stdout = child.stdout.take().expect("stdout");
+            let mut reader = tokio::io::BufReader::new(stdout);
+
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let init_line = serde_json::to_string(&build_initialize_request(1)).unwrap();
+            stdin
+                .write_all(format!("{init_line}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("init timeout")
+                .expect("read init");
+                assert!(n > 0, "{label}: unexpected EOF waiting for initialize");
+                if let Some(CodexWireMessage::Response { id, .. }) = parse_wire_message(&line)
+                    && id == json!(1)
+                {
+                    break;
+                }
+            }
+
+            let init_notif = serde_json::to_string(&build_initialized_notification()).unwrap();
+            stdin
+                .write_all(format!("{init_notif}\n").as_bytes())
+                .await
+                .unwrap();
+            let start_req =
+                serde_json::to_string(&build_rpc_request(2, "thread/start", open_params)).unwrap();
+            stdin
+                .write_all(format!("{start_req}\n").as_bytes())
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+
+            let thread_id = loop {
+                line.clear();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("thread/start timeout")
+                .expect("read thread/start");
+                assert!(n > 0, "{label}: unexpected EOF waiting for thread/start");
+                match parse_wire_message(&line) {
+                    Some(CodexWireMessage::Response { id, result }) if id == json!(2) => {
+                        break result
+                            .get("thread")
+                            .and_then(|t| t.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    Some(CodexWireMessage::ErrorResponse { id, message, .. }) if id == json!(2) => {
+                        panic!("{label}: codex rejected thread/start: {message}");
+                    }
+                    _ => {}
+                }
+            };
+            drop(child.kill().await);
+            assert!(
+                thread_id.is_some(),
+                "{label}: expected thread.id from codex thread/start"
+            );
+        }
+
+        // User's config.toml must remain untouched.
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("read config.toml"),
+            native_toml
         );
     }
 }

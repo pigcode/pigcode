@@ -62,7 +62,7 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
 
     let pinned_bar = active_tid
         .as_ref()
-        .and_then(|tid| build_pinned_messages_bar(tid, state, t, layer));
+        .and_then(|tid| build_pinned_messages_bar(&bot.host_id, tid, state, t, layer));
 
     let transcript_el = if let Some(tid) = active_tid.as_ref() {
         build_bot_im_transcript(&bot, state, tid, running, is_side_thread, t, layer)
@@ -152,6 +152,66 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
             cards = cards.child(build_needs_you_card(item, state, t, layer));
         }
         dock_col = dock_col.child(cards);
+    }
+
+    if let Some(tid) = active_tid.as_ref()
+        && let Some(failed) =
+            state
+                .bots
+                .failed_bot_sends
+                .get(&(bot.host_id.clone(), bot.id.clone(), tid.clone()))
+    {
+        let hid_r = bot.host_id.clone();
+        let bid_r = bot.id.clone();
+        let tid_r = tid.clone();
+        let hid_d = bot.host_id.clone();
+        let bid_d = bot.id.clone();
+        let tid_d = tid.clone();
+        let err_label = failed
+            .error
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|e| format!("上次消息发送失败（已保留未覆盖当前草稿）：{e}"))
+            .unwrap_or_else(|| "上次消息发送失败（已保留未覆盖当前草稿）".to_owned());
+        let mut failed_banner = row()
+            .key("bot-failed-send-recovery-banner")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(10.0)
+            .fill(t.danger.alpha(if t.dark { 0.16 } else { 0.08 }))
+            .border(0.5, t.danger.alpha(0.32))
+            .child(icon(&icons::SHIELD_ALERT, 13.5).color(t.danger))
+            .child(
+                text(err_label)
+                    .font(t.ty_caption)
+                    .color(t.danger)
+                    .wrap()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(pill_secondary_btn(
+                "bot-failed-send-retry-btn",
+                "直接重试",
+                None,
+                false,
+                t,
+                move |s| s.retry_failed_bot_send(hid_r.clone(), bid_r.clone(), tid_r.clone()),
+            ))
+            .child(quiet_text_btn(
+                "bot-failed-send-dismiss-btn",
+                "忽略",
+                t.text_muted,
+                t,
+                move |s| s.dismiss_failed_bot_send(hid_d.clone(), bid_d.clone(), tid_d.clone()),
+            ));
+        if !state.appearance.full_width_page {
+            failed_banner = failed_banner.max_w(TRANSCRIPT_DOCK_W);
+        }
+        dock_col = dock_col.child(failed_banner);
     }
 
     if let Some(archived_tid) = active_archived_tid {
@@ -421,25 +481,70 @@ fn build_chat_top_bar(
         ));
     }
 
-    if state.active_bot_worktree_task().is_some() && !state.show_workbench() {
-        right_cluster = right_cluster.child(instant_interactive(
-            row()
-                .key("bot-workbench-toggle")
-                .role("button")
-                .label("打开侧线程工作台")
-                .help("打开侧线程工作台")
-                .cursor(t.interactive_cursor())
-                .h(28.0)
-                .px(7.0)
-                .gap(5.0)
-                .radius(7.0)
-                .center_y()
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(|s: &mut DesktopState| s.toggle_workbench())
-                .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_secondary))
-                .child(text("工作台").font(t.ty_caption).color(t.text_secondary)),
-        ));
+    if let Some(wt_task) = state.active_bot_worktree_task() {
+        let wt_branch = wt_task
+            .worktree_id
+            .as_ref()
+            .and_then(|wid| {
+                wt_task.project_id.as_ref().and_then(|pid| {
+                    state
+                        .store
+                        .worktrees_for_project(pid)
+                        .iter()
+                        .find(|wt| &wt.id == wid)
+                        .and_then(|wt| wt.branch.clone())
+                })
+            })
+            .or_else(|| {
+                wt_task.project_id.as_ref().and_then(|pid| {
+                    state
+                        .projects
+                        .iter()
+                        .find(|p| p.host_id == wt_task.host_id.0 && p.id == pid.0)
+                        .and_then(|p| p.default_branch.clone())
+                })
+            });
+        if let Some(branch) = wt_branch {
+            right_cluster = right_cluster.child(
+                row()
+                    .key("bot-chat-wt-branch-chip")
+                    .help(format!("Worktree 分支：{branch}"))
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(t.success.alpha(if t.dark { 0.18 } else { 0.11 }))
+                    .child(icon(&icons::GIT_BRANCH, 11.0).color(t.success))
+                    .child(
+                        text(branch)
+                            .font(t.ty_small)
+                            .color(t.success)
+                            .truncate()
+                            .max_w(118.0),
+                    ),
+            );
+        }
+        if !state.show_workbench() {
+            right_cluster = right_cluster.child(instant_interactive(
+                row()
+                    .key("bot-workbench-toggle")
+                    .role("button")
+                    .label("打开侧线程工作台（改动与检查点）")
+                    .help("打开侧线程工作台（Diff 与 Checkpoint 检查点）")
+                    .cursor(t.interactive_cursor())
+                    .h(28.0)
+                    .px(7.0)
+                    .gap(5.0)
+                    .radius(7.0)
+                    .center_y()
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(|s: &mut DesktopState| s.toggle_workbench())
+                    .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_secondary))
+                    .child(text("工作台").font(t.ty_caption).color(t.text_secondary)),
+            ));
+        }
     }
 
     if let Some(host) = state.host_meta(&bot.host_id.0) {
@@ -1409,12 +1514,16 @@ fn build_needs_you_card(
 }
 
 fn build_pinned_messages_bar(
+    host_id: &HostId,
     thread_id: &ThreadId,
     state: &DesktopState,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) -> Option<El> {
-    let pins = state.bots.pinned_messages.get(thread_id)?;
+    let pins = state
+        .bots
+        .pinned_messages
+        .get(&(host_id.clone(), thread_id.clone()))?;
     if pins.is_empty() {
         return None;
     }
@@ -1437,36 +1546,65 @@ fn build_pinned_messages_bar(
             if idx > 0 {
                 menu = menu.child(hairline(t.hairline).w_full());
             }
+            let hid_rm = host_id.clone();
             let tid_rm = thread_id.clone();
             let mk_rm = pin.message_key.clone();
             let author_rm = pin.author_name.clone();
             let prev_rm = pin.preview.clone();
-            menu = menu.child(
-                row()
-                    .key(format!("bot-pinned-item-{}", pin.message_key))
-                    .w_full()
-                    .py(6.0)
-                    .px(4.0)
-                    .gap(8.0)
-                    .center_y()
+            let tid_jump = thread_id.clone();
+            let mk_jump = pin.message_key.clone();
+            let msg_available = state.store.timeline(thread_id).is_some_and(|tl| {
+                tl.projected_turns().iter().any(|turn| {
+                    format!("bot:{}", turn.key) == pin.message_key
+                        || format!("user:{}", turn.key) == pin.message_key
+                })
+            });
+            let mut body_col =
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
                     .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(2.0)
+                        row()
+                            .gap(6.0)
+                            .center_y()
                             .child(
                                 text(pin.author_name.clone())
                                     .font(t.ty_small)
                                     .color(t.text_muted),
                             )
-                            .child(
-                                text(pin.preview.clone())
-                                    .font(t.ty_caption)
-                                    .color(t.text_primary)
-                                    .truncate(),
-                            ),
+                            .children((!msg_available).then(|| {
+                                text("（已归档或未加载）").font(t.ty_small).color(t.warning)
+                            })),
                     )
+                    .child(
+                        text(pin.preview.clone())
+                            .font(t.ty_caption)
+                            .color(if msg_available {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            })
+                            .truncate(),
+                    );
+            body_col = body_col
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .on_press(move |s: &mut DesktopState| {
+                    s.jump_to_pinned_bot_message(tid_jump.clone(), mk_jump.clone());
+                });
+            menu = menu.child(
+                row()
+                    .key(format!("bot-pinned-item-{}", pin.message_key))
+                    .w_full()
+                    .py(6.0)
+                    .px(6.0)
+                    .gap(8.0)
+                    .radius(6.0)
+                    .center_y()
+                    .hover(t.hover)
+                    .child(body_col)
                     .child(instant_interactive(
                         el().key(format!("bot-pinned-unpin-{}", pin.message_key))
                             .role("button")
@@ -1479,6 +1617,7 @@ fn build_pinned_messages_bar(
                             .press(t.selected)
                             .on_press(move |s: &mut DesktopState| {
                                 s.toggle_bot_pin_message(
+                                    hid_rm.clone(),
                                     tid_rm.clone(),
                                     mk_rm.clone(),
                                     author_rm.clone(),
@@ -1719,7 +1858,7 @@ fn mount_bot_composer_add_menu(t: &PigcodeTheme, layer: &mut Vec<El>) {
                     s.bots.clear_history_modal_open = true;
                 })
                 .child(icon(&icons::REFRESH, 13.5).color(t.text_secondary))
-                .child(text("开启新对话").font(t.ty_caption).color(t.text_primary)),
+                .child(text("开启新话题").font(t.ty_caption).color(t.text_primary)),
         ));
 
     let surface = popover::raised(&t.kit, menu, 10.0)
@@ -1984,9 +2123,15 @@ fn mount_bot_composer_context_popover(
 
     body = body
         .child(hairline(t.hairline).w_full())
+        .child(
+            text("仅请求 Agent 原生压缩以释放上下文窗口，保留全部历史消息；如需空白会话请在「+」菜单选择「开启新话题」。")
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .wrap(),
+        )
         .child(row().w_full().justify_end().child(pill_secondary_btn(
             "bot-composer-compact-btn",
-            "压缩上下文",
+            "压缩当前上下文",
             Some(&icons::REFRESH),
             false,
             t,

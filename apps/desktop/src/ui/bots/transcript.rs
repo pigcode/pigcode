@@ -12,11 +12,11 @@
 
 use chrono::{DateTime, Local};
 use pigcode_client::{ProjectedTurn, ToolStatus, TurnStatus, TurnWorkItem};
-use pigcode_protocol::{BotSummary, NoticeLevel, ThreadId};
+use pigcode_protocol::{BotSummary, HostId, NoticeLevel, ThreadId};
 use rune::{Color, El, ScrollSpec, col, el, hairline, icon, row, text};
 use rune_kit::{Placement, popover, scrim};
 
-use crate::state::{BOT_REACTION_EMOJIS, DesktopState};
+use crate::state::{BOT_REACTION_EMOJIS, BotDrawerPage, DesktopState, SettingsSection};
 use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
@@ -37,13 +37,6 @@ pub fn build_bot_im_transcript(
     layer: &mut Vec<El>,
 ) -> El {
     crate::ui::transcript::mount_user_message_menu(state, false, t, layer);
-
-    let cleared_before = state
-        .bots
-        .cleared_before_seq
-        .get(thread_id)
-        .copied()
-        .unwrap_or(0);
 
     let full_width = state.appearance.full_width_page;
     let stage_w = if state.transcript_stage_width > 200.0 {
@@ -75,23 +68,7 @@ pub fn build_bot_im_transcript(
     let visible_turns: Vec<ProjectedTurn> = state
         .store
         .timeline(thread_id)
-        .map(|tl| {
-            tl.projected_turns()
-                .into_iter()
-                .filter(|turn| {
-                    if cleared_before == 0 {
-                        return true;
-                    }
-                    let turn_seq = turn
-                        .answer
-                        .as_ref()
-                        .and_then(|a| a.seq)
-                        .or(turn.user_seq)
-                        .unwrap_or(u64::MAX);
-                    turn_seq > cleared_before
-                })
-                .collect()
-        })
+        .map(|tl| tl.projected_turns())
         .unwrap_or_default();
 
     if visible_turns.is_empty() && !running {
@@ -681,6 +658,11 @@ fn build_bot_assistant_row(
 
     let (bubble_fill, bubble_border) = bot_bubble_colors(bot, t);
     let msg_key = format!("bot:{}", turn.key);
+    let is_highlighted = state
+        .bots
+        .highlighted_message_key
+        .as_ref()
+        .is_some_and(|(tid, mk)| tid == thread_id && mk == &msg_key);
     let compact_plain = !answer_text.is_empty() && is_compact_plain_reply(answer_text);
 
     // 1. Bot Bubble body (shrink-wraps tightly for short plain replies, rich Markdown otherwise).
@@ -718,7 +700,9 @@ fn build_bot_assistant_row(
                 .fill(bubble_fill)
                 .child(md)
         };
-        if let Some(b) = bubble_border {
+        if is_highlighted {
+            bubble = bubble.border(1.5, t.primary_bg);
+        } else if let Some(b) = bubble_border {
             bubble = bubble.border(0.5, b);
         }
         Some(bubble)
@@ -740,7 +724,9 @@ fn build_bot_assistant_row(
             .radius(18.0)
             .fill(bubble_fill)
             .child(text(label).font(t.ty_caption).color(t.text_muted));
-        if let Some(b) = bubble_border {
+        if is_highlighted {
+            bubble = bubble.border(1.5, t.primary_bg);
+        } else if let Some(b) = bubble_border {
             bubble = bubble.border(0.5, b);
         }
         Some(bubble)
@@ -756,7 +742,7 @@ fn build_bot_assistant_row(
     let is_pinned = state
         .bots
         .pinned_messages
-        .get(thread_id)
+        .get(&(bot.host_id.clone(), thread_id.clone()))
         .is_some_and(|list| list.iter().any(|p| p.message_key == msg_key));
 
     let msg_key_react = msg_key.clone();
@@ -849,6 +835,7 @@ fn build_bot_assistant_row(
     }
     if more_open {
         mount_message_more_popover(
+            bot.host_id.clone(),
             thread_id.clone(),
             msg_key.clone(),
             bot.name.clone(),
@@ -1036,32 +1023,15 @@ fn build_bot_assistant_row(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        container = container.child(
-            row()
-                .key(format!("bot-turn-error-{}", turn.key))
-                .max_w(bubble_max_w)
-                .px(12.0)
-                .py(8.5)
-                .gap(7.0)
-                .items_start()
-                .radius(12.0)
-                .fill(t.danger.alpha(if t.dark { 0.16 } else { 0.08 }))
-                .border(0.5, t.danger.alpha(0.32))
-                .child(
-                    el().pt(2.0)
-                        .child(icon(&icons::SHIELD_ALERT, 13.0).color(t.danger)),
-                )
-                .child(
-                    text(format!("运行失败：{err}"))
-                        .font(t.ty_caption)
-                        .color(t.danger)
-                        .wrap()
-                        .selectable(true)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        );
+        container = container.child(build_bot_turn_error_card(
+            bot,
+            thread_id,
+            turn,
+            err,
+            bubble_max_w,
+            is_live,
+            t,
+        ));
     }
 
     // 6. Turn notices (warnings/errors) kept visible cleanly below the bubble.
@@ -1420,6 +1390,7 @@ fn mount_reaction_picker_popover(
 
 #[allow(clippy::too_many_arguments)]
 fn mount_message_more_popover(
+    host_id: HostId,
     thread_id: ThreadId,
     msg_key: String,
     author_name: String,
@@ -1479,6 +1450,7 @@ fn mount_message_more_popover(
             .press(t.selected)
             .on_press(move |s: &mut DesktopState| {
                 s.toggle_bot_pin_message(
+                    host_id.clone(),
                     thread_id.clone(),
                     msg_key.clone(),
                     author_name.clone(),
@@ -1622,4 +1594,229 @@ fn format_day_marker(previous_iso: Option<&str>, current_iso: &str) -> Option<St
         1 => Some(format!("昨天 {hm}")),
         _ => Some(format!("{} {hm}", curr.format("%-m月%-d日"))),
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BotErrorNavAction {
+    OpenAgentSettings,
+    OpenBotSettings,
+}
+
+pub(crate) fn classify_bot_turn_error(
+    err: &str,
+) -> (
+    &'static str,
+    Option<&'static str>,
+    Option<BotErrorNavAction>,
+) {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("url is not supported for stdio")
+        || lower.contains("failed to load configuration")
+        || lower.contains("config.toml")
+        || (lower.contains("mcp") && (lower.contains("config") || lower.contains("配置")))
+    {
+        (
+            "Agent MCP 配置异常，会话未能启动",
+            Some("请检查本机 CLI 配置文件（如 ~/.codex/config.toml）或 Bot 工具授权后重试"),
+            Some(BotErrorNavAction::OpenBotSettings),
+        )
+    } else if lower.contains("not logged in")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+        || lower.contains("authentication")
+        || lower.contains("未登录")
+        || lower.contains("凭据")
+        || lower.contains("api key")
+    {
+        (
+            "Agent 账号未登录或凭据已失效",
+            Some("请前往「设置 → Agent」重新登录或检查凭据后再重试"),
+            Some(BotErrorNavAction::OpenAgentSettings),
+        )
+    } else if lower.contains("enoent")
+        || lower.contains("not found")
+        || lower.contains("未安装")
+        || lower.contains("找不到")
+    {
+        (
+            "未检测到可用的 Agent CLI",
+            Some("请前往「设置 → Agent」检查可执行文件路径或完成安装"),
+            Some(BotErrorNavAction::OpenAgentSettings),
+        )
+    } else if lower.contains("estop") || err.contains("急停") {
+        (
+            "全局急停（ESTOP）已激活，本次运行被阻断",
+            Some("解除主机急停后可直接重试原消息"),
+            None,
+        )
+    } else if lower.contains("paused") || err.contains("已暂停") {
+        (
+            "当前 Bot 处于暂停状态",
+            Some("在右侧设置抽屉恢复运行后即可重试"),
+            Some(BotErrorNavAction::OpenBotSettings),
+        )
+    } else if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("connection")
+        || err.contains("超时")
+    {
+        (
+            "模型服务或网络临时异常",
+            Some("原消息已保留，可直接点击重试"),
+            None,
+        )
+    } else {
+        ("本次运行失败", None, None)
+    }
+}
+
+fn build_bot_turn_error_card(
+    bot: &BotSummary,
+    thread_id: &ThreadId,
+    turn: &ProjectedTurn,
+    err: &str,
+    bubble_max_w: f32,
+    is_live: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let (headline, hint, nav_action) = classify_bot_turn_error(err);
+    let mut details = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text(headline).font(t.ty_ui_medium).color(t.danger).wrap());
+    if let Some(hint_text) = hint {
+        details = details.child(
+            text(hint_text)
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    details = details.child(
+        text(format!("详情：{err}"))
+            .font(t.ty_small)
+            .color(t.danger.alpha(0.9))
+            .wrap()
+            .selectable(true),
+    );
+
+    let retry_text = turn
+        .user_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let retry_skills = turn.user_skill_refs.clone();
+
+    let mut actions = row().gap(6.0).pt(2.0).center_y().flex_wrap();
+    let mut has_actions = false;
+
+    if let Some(prompt_text) = retry_text.clone()
+        && !is_live
+    {
+        has_actions = true;
+        let hid = bot.host_id.clone();
+        let bid = bot.id.clone();
+        let tid = thread_id.clone();
+        let txt = prompt_text.clone();
+        let skills = retry_skills.clone();
+        actions = actions.child(instant_interactive(
+            el().key(format!("bot-turn-retry-btn-{}", turn.key))
+                .role("button")
+                .label("重试原消息")
+                .cursor(t.interactive_cursor())
+                .h(24.0)
+                .px(9.0)
+                .radius(12.0)
+                .center()
+                .fill(t.danger.alpha(if t.dark { 0.24 } else { 0.14 }))
+                .hover(t.danger.alpha(if t.dark { 0.34 } else { 0.22 }))
+                .press(t.danger.alpha(0.3))
+                .on_press(move |s: &mut DesktopState| {
+                    s.retry_bot_turn_message(
+                        hid.clone(),
+                        bid.clone(),
+                        tid.clone(),
+                        txt.clone(),
+                        skills.clone(),
+                    );
+                })
+                .child(text("重试").font(t.ty_small).color(t.danger)),
+        ));
+
+        let txt_restore = prompt_text;
+        let skills_restore = retry_skills;
+        actions = actions.child(instant_interactive(
+            el().key(format!("bot-turn-restore-btn-{}", turn.key))
+                .role("button")
+                .label("填回输入框")
+                .cursor(t.interactive_cursor())
+                .h(24.0)
+                .px(8.0)
+                .radius(12.0)
+                .center()
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    s.restore_bot_turn_to_composer(txt_restore.clone(), skills_restore.clone());
+                })
+                .child(text("填回输入框").font(t.ty_small).color(t.text_secondary)),
+        ));
+    }
+
+    if let Some(nav) = nav_action {
+        has_actions = true;
+        let (btn_label, btn_key_suffix) = match nav {
+            BotErrorNavAction::OpenAgentSettings => ("前往 Agent 设置", "agent-settings"),
+            BotErrorNavAction::OpenBotSettings => ("打开 Bot 设置", "bot-settings"),
+        };
+        actions = actions.child(instant_interactive(
+            el().key(format!("bot-turn-nav-{btn_key_suffix}-{}", turn.key))
+                .role("button")
+                .label(btn_label)
+                .cursor(t.interactive_cursor())
+                .h(24.0)
+                .px(8.0)
+                .radius(12.0)
+                .center()
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| match nav {
+                    BotErrorNavAction::OpenAgentSettings => {
+                        s.open_settings(SettingsSection::Agents);
+                    }
+                    BotErrorNavAction::OpenBotSettings => {
+                        s.bots.drawer_open = true;
+                        s.bots.drawer_page = BotDrawerPage::Root;
+                    }
+                })
+                .child(text(btn_label).font(t.ty_small).color(t.text_secondary)),
+        ));
+    }
+
+    if has_actions {
+        details = details.child(actions);
+    }
+
+    row()
+        .key(format!("bot-turn-error-{}", turn.key))
+        .max_w(bubble_max_w)
+        .px(12.0)
+        .py(9.5)
+        .gap(8.0)
+        .items_start()
+        .radius(12.0)
+        .fill(t.danger.alpha(if t.dark { 0.16 } else { 0.08 }))
+        .border(0.5, t.danger.alpha(0.32))
+        .child(
+            el().pt(2.0)
+                .child(icon(&icons::SHIELD_ALERT, 13.5).color(t.danger)),
+        )
+        .child(details)
 }

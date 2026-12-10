@@ -550,7 +550,11 @@ impl BotToolRelay {
             return false;
         };
         let catalog_underscore = BOT_TOOL_CATALOG_SERVER_NAME.replace('-', "_");
-        if server_part == BOT_TOOL_CATALOG_SERVER_NAME || server_part == catalog_underscore {
+        let candidate_parts = codex_relay_server_part_candidates(server_part);
+        if candidate_parts
+            .iter()
+            .any(|part| *part == BOT_TOOL_CATALOG_SERVER_NAME || *part == catalog_underscore)
+        {
             return true;
         }
         let servers = grant.servers.read().unwrap_or_else(|p| p.into_inner());
@@ -558,10 +562,31 @@ impl BotToolRelay {
             let norm_name = srv.name.trim().to_ascii_lowercase();
             let norm_name_u = norm_name.replace('-', "_");
             let norm_slug_u = slug.replace('-', "_");
-            server_part == slug
-                || server_part == norm_slug_u
-                || server_part == norm_name
-                || server_part == norm_name_u
+            let wire_norm = crate::computer_use::compiled_mcp_wire_name(srv)
+                .trim()
+                .to_ascii_lowercase();
+            let wire_norm_u = wire_norm.replace('-', "_");
+            let sanitized_wire: String = wire_norm
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let sanitized_wire_u = sanitized_wire.replace('-', "_");
+            candidate_parts.iter().any(|part| {
+                *part == slug
+                    || *part == norm_slug_u
+                    || *part == norm_name
+                    || *part == norm_name_u
+                    || *part == wire_norm
+                    || *part == wire_norm_u
+                    || *part == sanitized_wire
+                    || *part == sanitized_wire_u
+            })
         })
     }
 
@@ -1211,6 +1236,23 @@ impl McpSubrouteHandler for BotToolRelay {
             .await
         })
     }
+}
+
+fn codex_relay_server_part_candidates(server_part: &str) -> Vec<&str> {
+    let mut out = vec![server_part];
+    if let Some(stripped) =
+        server_part.strip_prefix(crate::agents::codex::BOT_CODEX_MCP_PROXY_PREFIX)
+    {
+        out.push(stripped);
+        if let Some((base, suffix)) = stripped.rsplit_once('_')
+            && !base.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            out.push(base);
+        }
+    }
+    out
 }
 
 fn make_server_slug(
@@ -1877,6 +1919,34 @@ mod tests {
             }
         }
         assert_eq!(rewritten[2].name, BOT_TOOL_CATALOG_SERVER_NAME);
+        assert!(
+            relay.is_proxied_mcp_tool_for_run(&RunId("run_1".into()), "mcp__github__list_issues")
+        );
+        assert!(
+            relay.is_proxied_mcp_tool_for_run(
+                &RunId("run_1".into()),
+                "mcp__pigcode_bot_github__list_issues"
+            ),
+            "Codex Bot proxy alias prefix must still resolve as proxied MCP"
+        );
+        assert!(
+            relay.is_proxied_mcp_tool_for_run(
+                &RunId("run_1".into()),
+                "mcp__pigcode_bot_localdb_2__query"
+            ),
+            "Codex Bot proxy collision suffix must still resolve as proxied MCP"
+        );
+        assert!(
+            relay.is_proxied_mcp_tool_for_run(
+                &RunId("run_1".into()),
+                "mcp__pigcode_bot_pigcode_tool_catalog__search_tools"
+            ),
+            "Codex Bot proxy catalog alias must still resolve as proxied MCP"
+        );
+        assert!(
+            !relay.is_proxied_mcp_tool_for_run(&RunId("run_1".into()), "mcp__blocked_srv__delete"),
+            "Denied servers must never match as proxied MCP"
+        );
         drop(lease);
         // Revoked lease yields empty list on subsequent rewrites.
         assert!(rewriter.rewrite(vec![]).is_empty());

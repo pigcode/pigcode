@@ -881,6 +881,61 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
     }
   }
 
+  Future<void> _confirmStartNewTopic(BotSummary bot) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('开启新话题？'),
+        content: const Text(
+          '当前主对话若有内容将归档到历史侧线程中（随时可回看），并为你开启一个干净的新主对话。Bot 的灵魂（SOUL）、长期记忆（MEMORY）与「待你处理」均保持不变。',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey<String>('bot-detail-confirm-new-topic'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('开启新话题'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    final res = await ref.read(botsProvider.notifier).startNewTopic(bot.id);
+    if (res != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            res.archivedTopic != null
+                ? '已开启新话题，旧对话已归档可随时回看'
+                : '当前已是干净的新话题',
+          ),
+        ),
+      );
+      await _openThread(res.homeThreadId);
+    }
+  }
+
+  Future<void> _compactMainThread(BotSummary bot) async {
+    final homeThreadId = bot.homeThreadId;
+    if (homeThreadId == null || homeThreadId.isEmpty) {
+      return;
+    }
+    final res = await ref
+        .read(botsProvider.notifier)
+        .compactThread(homeThreadId);
+    if (res != null && mounted) {
+      final msg = res.message.trim().isNotEmpty
+          ? res.message.trim()
+          : (res.compacted ? '已完成上下文压缩（历史消息保持完整）' : '当前上下文无需压缩');
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final connection = ref.watch(connectionProvider);
@@ -1087,17 +1142,95 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                 bot.homeThreadId!.isNotEmpty) ...<Widget>[
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    key: ValueKey<String>('bot-detail-open-home-${bot.id}'),
-                    onPressed: () => _openThread(bot.homeThreadId!),
-                    icon: const Icon(
-                      Icons.chat_bubble_outline_rounded,
-                      size: 16,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        key: ValueKey<String>('bot-detail-open-home-${bot.id}'),
+                        onPressed: () => _openThread(bot.homeThreadId!),
+                        icon: const Icon(
+                          Icons.chat_bubble_outline_rounded,
+                          size: 16,
+                        ),
+                        label: const Text('打开主对话'),
+                      ),
                     ),
-                    label: const Text('打开主对话'),
-                  ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            key: ValueKey<String>(
+                              'bot-detail-new-topic-${bot.id}',
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: c.textPrimary,
+                              side: BorderSide(
+                                color: c.controlBorder,
+                                width: 0.6,
+                              ),
+                              minimumSize: const Size(0, 36),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                            ),
+                            onPressed:
+                                (!connection.isReady ||
+                                    botsState.isStartingNewTopic(bot.id))
+                                ? null
+                                : () => _confirmStartNewTopic(bot),
+                            icon: const Icon(
+                              Icons.add_comment_outlined,
+                              size: 15,
+                            ),
+                            label: Text(
+                              botsState.isStartingNewTopic(bot.id)
+                                  ? '开启中…'
+                                  : '开启新话题',
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            key: ValueKey<String>(
+                              'bot-detail-compact-home-${bot.id}',
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: c.textPrimary,
+                              side: BorderSide(
+                                color: c.controlBorder,
+                                width: 0.6,
+                              ),
+                              minimumSize: const Size(0, 36),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                            ),
+                            onPressed:
+                                (!connection.isReady ||
+                                    botsState.isCompactingThread(
+                                      bot.homeThreadId!,
+                                    ))
+                                ? null
+                                : () => _compactMainThread(bot),
+                            icon: const Icon(Icons.compress_rounded, size: 15),
+                            label: Text(
+                              botsState.isCompactingThread(bot.homeThreadId!)
+                                  ? '压缩中…'
+                                  : '压缩当前上下文',
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -2193,7 +2326,42 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
   final TextEditingController _titleController = TextEditingController();
   final TextEditingController _promptController = TextEditingController();
   ProjectId? _selectedProjectId;
-  bool _useWorktree = true;
+  bool _useWorktree = false;
+
+  ProjectSummary? get _selectedProject {
+    final pid = _selectedProjectId;
+    if (pid == null) {
+      return null;
+    }
+    for (final project in widget.projects) {
+      if (project.id == pid) {
+        return project;
+      }
+    }
+    return null;
+  }
+
+  bool get _canUseWorktree {
+    final proj = _selectedProject;
+    if (proj == null) {
+      return false;
+    }
+    return proj.isGit != false;
+  }
+
+  String get _workingDirHint {
+    final proj = _selectedProject;
+    if (proj == null) {
+      return '运行目录：Bot 专属主目录（BotHome），轻量直跑，无需 Git Worktree。';
+    }
+    if (proj.isGit == false) {
+      return '运行目录：项目「${proj.name}」（非 Git 仓库，将直接运行，不支持 Worktree / Checkpoint）。';
+    }
+    if (_useWorktree) {
+      return '运行目录：项目「${proj.name}」（将创建独立 Git Worktree，支持改动审阅与 Checkpoint）。';
+    }
+    return '运行目录：项目「${proj.name}」（将在当前工作区直接运行）。';
+  }
 
   @override
   void dispose() {
@@ -2217,7 +2385,7 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
           title: _titleController.text.trim(),
           prompt: _promptController.text.trim(),
           projectId: _selectedProjectId,
-          useWorktree: _selectedProjectId != null ? _useWorktree : null,
+          useWorktree: _canUseWorktree ? _useWorktree : null,
         );
     if (created != null && mounted) {
       Navigator.of(context).pop(created);
@@ -2314,7 +2482,9 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
                   DropdownMenuItem<ProjectId?>(
                     value: project.id,
                     child: Text(
-                      project.name,
+                      project.isGit == false
+                          ? '${project.name}（非 Git）'
+                          : project.name,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -2325,10 +2495,11 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
                   : (value) {
                       setState(() {
                         _selectedProjectId = value;
+                        _useWorktree = _canUseWorktree;
                       });
                     },
             ),
-            if (_selectedProjectId != null) ...<Widget>[
+            if (_canUseWorktree) ...<Widget>[
               const SizedBox(height: 6),
               SwitchListTile.adaptive(
                 contentPadding: EdgeInsets.zero,
@@ -2347,6 +2518,20 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
               ),
             ],
           ],
+          const SizedBox(height: 10),
+          Container(
+            key: const ValueKey<String>('create-side-task-dir-hint'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: c.field,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: c.hairline, width: 0.5),
+            ),
+            child: Text(
+              _workingDirHint,
+              style: TextStyle(fontSize: 12, color: c.textSecondary, height: 1.4),
+            ),
+          ),
           const SizedBox(height: 14),
           FilledButton(
             key: const ValueKey<String>('create-side-task-submit-button'),

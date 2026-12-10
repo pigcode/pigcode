@@ -1958,5 +1958,341 @@ void main() {
         );
       },
     );
+
+    test(
+      'BOT-04/05/07: startNewTopic, compactThread, dispatch lifecycle + retry, and 315-message backward pagination',
+      () async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 112);
+        final hostId = await hostKey.fingerprintHex();
+        final transport = FakeRpcTransport();
+        final botA = _buildBot(
+          id: 'bot_a',
+          hostId: hostId,
+          name: '值班助手',
+          homeThreadId: 'th_home_v1',
+        );
+        final botB = _buildBot(
+          id: 'bot_b',
+          hostId: hostId,
+          name: '值班助手',
+          homeThreadId: 'th_home_b1',
+        );
+        final channel = BotChannelSummary(
+          id: 'chn_paginated',
+          hostId: hostId,
+          name: 'review-room',
+          topic: '分页与派发状态回归',
+          memberBotIds: <BotId>[botA.id, botB.id],
+          messageCount: 315,
+          createdAt: fixedTestNow.toIso8601String(),
+          updatedAt: fixedTestNow.toIso8601String(),
+        );
+        final allMessages = <BotChannelMessage>[
+          for (var i = 1; i <= 315; i++)
+            BotChannelMessage(
+              id: 'cmsg_${i.toString().padLeft(4, '0')}',
+              channelId: channel.id,
+              hostId: hostId,
+              authorKind: BotChannelAuthorKind.user,
+              authorName: '你',
+              text: '历史消息 #$i',
+              createdAt: fixedTestNow
+                  .add(Duration(seconds: i))
+                  .toIso8601String(),
+            ),
+        ];
+
+        BotTopicNewParams? capturedTopicNew;
+        ThreadCompactParams? capturedCompact;
+        BotChannelRetryParams? capturedRetry;
+
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '测试主机',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.botList:
+              t.respondSuccess(
+                req.id,
+                BotListResult(
+                  bots: <BotSummary>[botA, botB],
+                  estop: const BotEstopStatus(engaged: false),
+                ).toJson(),
+              );
+            case RpcMethods.botItemList:
+              t.respondSuccess(
+                req.id,
+                const BotItemListResult(items: <BotItemSummary>[]).toJson(),
+              );
+            case RpcMethods.botLearningList:
+              t.respondSuccess(
+                req.id,
+                const BotLearningListResult(
+                  proposals: <BotLearningProposal>[],
+                  forgottenCount: 0,
+                ).toJson(),
+              );
+            case RpcMethods.botConnectorPairingList:
+              t.respondSuccess(
+                req.id,
+                const BotConnectorPairingListResult(
+                  requests: <BotConnectorPairingSummary>[],
+                ).toJson(),
+              );
+            case RpcMethods.botChannelList:
+              t.respondSuccess(
+                req.id,
+                BotChannelListResult(
+                  channels: <BotChannelSummary>[channel],
+                ).toJson(),
+              );
+            case RpcMethods.botTopicNew:
+              capturedTopicNew = BotTopicNewParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              final rotatedBot = BotSummary.fromJson(<String, Object?>{
+                ...botA.toJson(),
+                'homeThreadId': 'th_home_v2',
+              });
+              t.respondSuccess(
+                req.id,
+                BotTopicNewResult(
+                  bot: rotatedBot,
+                  homeThreadId: 'th_home_v2',
+                  archivedTopic: BotTaskSummary(
+                    threadId: 'th_home_v1',
+                    botId: botA.id,
+                    hostId: hostId,
+                    title: '旧话题归档',
+                    state: BotTaskState.archived,
+                    unread: false,
+                    updatedAt: fixedTestNow.toIso8601String(),
+                  ),
+                ).toJson(),
+              );
+            case RpcMethods.threadCompact:
+              capturedCompact = ThreadCompactParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              t.respondSuccess(
+                req.id,
+                const ThreadCompactResult(
+                  compacted: false,
+                  mode: 'noop',
+                  message: '上下文较短，无需压缩',
+                ).toJson(),
+              );
+            case RpcMethods.botChannelMessages:
+              final p = BotChannelMessagesParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              final limit = p.limit ?? 100;
+              var endExclusive = allMessages.length;
+              if (p.beforeMessageId != null) {
+                final idx = allMessages.indexWhere(
+                  (m) => m.id == p.beforeMessageId,
+                );
+                if (idx >= 0) {
+                  endExclusive = idx;
+                }
+              }
+              final start = (endExclusive - limit).clamp(0, endExclusive);
+              final page = allMessages.sublist(start, endExclusive);
+              t.respondSuccess(
+                req.id,
+                BotChannelMessagesResult(
+                  messages: page,
+                  hasMore: start > 0,
+                  nextBeforeMessageId: start > 0 && page.isNotEmpty
+                      ? page.first.id
+                      : null,
+                ).toJson(),
+              );
+            case RpcMethods.botChannelRetry:
+              capturedRetry = BotChannelRetryParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              t.respondSuccess(
+                req.id,
+                BotChannelRetryResult(
+                  dispatches: <BotChannelDispatch>[
+                    BotChannelDispatch(
+                      id: 'disp_retry_b',
+                      hostId: hostId,
+                      channelId: channel.id,
+                      sourceMessageId: 'cmsg_0315',
+                      botId: botB.id,
+                      botName: botB.name,
+                      status: BotChannelDispatchStatus.queued,
+                      createdAt: fixedTestNow.toIso8601String(),
+                      updatedAt: fixedTestNow
+                          .add(const Duration(seconds: 20))
+                          .toIso8601String(),
+                    ),
+                  ],
+                ).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(transport: transport),
+        );
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            clockProvider.overrideWithValue(() => fixedTestNow),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok',
+            );
+        await container
+            .read(connectionProvider.notifier)
+            .connectToHost(hostId);
+        await container.read(botsProvider.notifier).refresh();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        // 1. BOT-04: startNewTopic rotates homeThreadId & archives old topic; compactThread reports noop honestly.
+        final topicRes = await container
+            .read(botsProvider.notifier)
+            .startNewTopic(botA.id);
+        expect(capturedTopicNew?.botId, equals(botA.id));
+        expect(topicRes?.homeThreadId, equals('th_home_v2'));
+        expect(
+          container.read(botsProvider).findBot(botA.id)?.homeThreadId,
+          equals('th_home_v2'),
+        );
+        expect(
+          container
+              .read(botsProvider)
+              .tasksForBot(botA.id)
+              .any((t) => t.threadId == 'th_home_v1'),
+          isTrue,
+        );
+        final compactRes = await container
+            .read(botsProvider.notifier)
+            .compactThread('th_home_v2');
+        expect(capturedCompact?.threadId, equals('th_home_v2'));
+        expect(compactRes?.compacted, isFalse);
+        expect(compactRes?.message, equals('上下文较短，无需压缩'));
+
+        // 2. BOT-07: Load all 315 messages via backward cursor pagination without truncation or duplicates.
+        await container
+            .read(botsProvider.notifier)
+            .loadChannelMessages(channel.id, limit: 100);
+        expect(
+          container.read(botsProvider).channelMessages(channel.id),
+          hasLength(100),
+        );
+        expect(container.read(botsProvider).channelHasMore(channel.id), isTrue);
+        while (container.read(botsProvider).channelHasMore(channel.id)) {
+          final ok = await container
+              .read(botsProvider.notifier)
+              .loadOlderChannelMessages(channel.id, limit: 100);
+          expect(ok, isTrue);
+        }
+        final loaded = container.read(botsProvider).channelMessages(channel.id);
+        expect(loaded, hasLength(315));
+        expect(loaded.first.id, equals('cmsg_0001'));
+        expect(loaded.last.id, equals('cmsg_0315'));
+
+        // 3. BOT-05: Live BotChannelDispatchChanged updates message dispatches, ignores stale regressions, and supports retry!
+        transport.deliverNotification(
+          RpcNotifications.botChannelDispatchChanged,
+          BotChannelDispatchChangedParams(
+            dispatch: BotChannelDispatch(
+              id: 'disp_b_fail',
+              hostId: hostId,
+              channelId: channel.id,
+              sourceMessageId: 'cmsg_0315',
+              botId: botB.id,
+              botName: botB.name,
+              status: BotChannelDispatchStatus.failed,
+              reason: '模型超时',
+              createdAt: fixedTestNow.toIso8601String(),
+              updatedAt: fixedTestNow
+                  .add(const Duration(seconds: 10))
+                  .toIso8601String(),
+            ),
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        final failedMsg = container
+            .read(botsProvider)
+            .channelMessages(channel.id)
+            .last;
+        expect(failedMsg.dispatches, hasLength(1));
+        expect(
+          failedMsg.dispatches.first.status,
+          equals(BotChannelDispatchStatus.failed),
+        );
+
+        // Stale older running notification must NOT overwrite failed!
+        transport.deliverNotification(
+          RpcNotifications.botChannelDispatchChanged,
+          BotChannelDispatchChangedParams(
+            dispatch: BotChannelDispatch(
+              id: 'disp_b_stale',
+              hostId: hostId,
+              channelId: channel.id,
+              sourceMessageId: 'cmsg_0315',
+              botId: botB.id,
+              botName: botB.name,
+              status: BotChannelDispatchStatus.running,
+              createdAt: fixedTestNow.toIso8601String(),
+              updatedAt: fixedTestNow
+                  .add(const Duration(seconds: 5))
+                  .toIso8601String(),
+            ),
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(
+          container
+              .read(botsProvider)
+              .channelMessages(channel.id)
+              .last
+              .dispatches
+              .first
+              .status,
+          equals(BotChannelDispatchStatus.failed),
+        );
+
+        // Retry transitions failed -> queued with newer timestamp!
+        await container
+            .read(botsProvider.notifier)
+            .retryChannelDispatch(
+              channelId: channel.id,
+              messageId: 'cmsg_0315',
+              botId: botB.id,
+            );
+        expect(capturedRetry?.messageId, equals('cmsg_0315'));
+        expect(capturedRetry?.botId, equals(botB.id));
+        expect(
+          container.read(botsProvider).activeChannelDispatches(channel.id),
+          hasLength(1),
+        );
+      },
+    );
   });
 }

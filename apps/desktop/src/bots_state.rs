@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use pigcode_protocol::{
     BotChannelAuthorKind, BotChannelCreateParams, BotChannelId, BotChannelMessage,
-    BotChannelMessageId, BotChannelSendParams, BotChannelSummary, BotChannelUpdateParams,
-    BotConnectorConnectionState, BotConnectorDirection, BotConnectorEventId,
-    BotConnectorEventStatus, BotConnectorEventSummary, BotConnectorId, BotConnectorPairingStatus,
-    BotConnectorSummary, BotConnectorTransport, BotConnectorUpsertParams, BotId, BotItemListParams,
-    BotLearningDecideParams, BotLearningId, BotLearningKind, BotLearningListResult,
-    BotLearningProposal, BotLearningStatus, BotSkillSummary, HostEvent, HostId, SkillRef,
-    ThreadEvent, ThreadEventPayload, ThreadId,
+    BotChannelMessageId, BotChannelRetryParams, BotChannelSendParams, BotChannelSummary,
+    BotChannelUpdateParams, BotConnectorConnectionState, BotConnectorDirection,
+    BotConnectorEventId, BotConnectorEventStatus, BotConnectorEventSummary, BotConnectorId,
+    BotConnectorPairingStatus, BotConnectorSummary, BotConnectorTransport,
+    BotConnectorUpsertParams, BotId, BotItemListParams, BotLearningDecideParams, BotLearningId,
+    BotLearningKind, BotLearningListResult, BotLearningProposal, BotLearningStatus,
+    BotSkillSummary, BotSummary, BotTaskState, HostEvent, HostId, SkillRef, ThreadEvent,
+    ThreadEventPayload, ThreadId,
 };
 
 use crate::host_bridge::{BridgeCommand, BridgeEvent, UploadImagePayload};
@@ -560,21 +561,40 @@ impl DesktopState {
             BridgeEvent::BotChannelMessagesLoaded {
                 host_id,
                 channel_id,
+                before_message_id,
                 result,
-            } => match result {
-                Ok(messages) => {
-                    self.store
-                        .bots_mut()
-                        .set_channel_messages(&host_id, &channel_id, messages);
+            } => {
+                let is_older = before_message_id.is_some();
+                self.bots
+                    .channel_loading_older
+                    .remove(&(host_id.clone(), channel_id.clone()));
+                match result {
+                    Ok(page) => {
+                        if is_older
+                            && self.bots.selected_channel.as_ref()
+                                == Some(&(host_id.clone(), channel_id.clone()))
+                        {
+                            self.bots.channel_stick_bottom = false;
+                        }
+                        self.store.bots_mut().merge_channel_messages_page(
+                            &host_id,
+                            &channel_id,
+                            page.messages,
+                            page.has_more,
+                            page.next_before_message_id,
+                            is_older,
+                        );
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("读取频道消息失败: {err}"));
+                    }
                 }
-                Err(err) => {
-                    self.show_toast(format!("读取频道消息失败: {err}"));
-                }
-            },
+            }
             BridgeEvent::BotChannelSent {
                 host_id,
                 channel_id,
                 text,
+                explicit_mention_bot_ids,
                 result,
             } => {
                 self.bots
@@ -590,10 +610,15 @@ impl DesktopState {
                                 message: res.message,
                             },
                         );
+                        for dispatch in &res.dispatches {
+                            self.store.bots_mut().apply_event(
+                                &host_id,
+                                &HostEvent::BotChannelDispatchChanged {
+                                    dispatch: dispatch.clone(),
+                                },
+                            );
+                        }
                         if !res.dispatched_bot_ids.is_empty() {
-                            // Guard against response/notification ordering races where a fast Bot
-                            // reply already arrived via `BotChannelMessageAppended` before this
-                            // `BotChannelSent` RPC response was processed on the UI thread.
                             let existing_msgs =
                                 self.store.bots().channel_messages(&host_id, &channel_id);
                             let already_replied: Vec<BotId> = res
@@ -624,21 +649,136 @@ impl DesktopState {
                                     .remove(&(host_id.clone(), channel_id.clone()));
                             }
                         }
-                        if !res.skipped_reasons.is_empty() && res.dispatched_bot_ids.is_empty() {
-                            self.show_toast(res.skipped_reasons[0].clone());
+                        // BOT-05: Surface skipped/failed reasons even on PARTIAL failures!
+                        if !res.skipped_reasons.is_empty() {
+                            let summary = if res.skipped_reasons.len() == 1 {
+                                res.skipped_reasons[0].clone()
+                            } else {
+                                format!(
+                                    "{}（另有 {} 项状态提示）",
+                                    res.skipped_reasons[0],
+                                    res.skipped_reasons.len() - 1
+                                )
+                            };
+                            self.show_toast(summary);
                         }
                     }
                     Err(err) => {
-                        if self.bots.selected_channel.as_ref() == Some(&(host_id, channel_id))
-                            && self.bots.channel_composer_edit.text.trim().is_empty()
-                            && !text.is_empty()
-                        {
-                            self.bots.channel_composer_edit.replace_text(&text);
-                            self.bots
-                                .channel_composer_edit
-                                .set_caret(self.bots.channel_composer_edit.text.len());
+                        let ch_key = (host_id, channel_id);
+                        if !text.is_empty() {
+                            if self.bots.selected_channel.as_ref() == Some(&ch_key) {
+                                if self.bots.channel_composer_edit.text.trim().is_empty() {
+                                    self.bots.channel_composer_edit.replace_text(&text);
+                                    self.bots
+                                        .channel_composer_edit
+                                        .set_caret(self.bots.channel_composer_edit.text.len());
+                                    self.bots.channel_explicit_mentions = explicit_mention_bot_ids;
+                                    self.save_active_channel_draft();
+                                    self.persist_ui_prefs();
+                                }
+                            } else {
+                                let saved_empty = self
+                                    .bots
+                                    .channel_drafts
+                                    .get(&ch_key)
+                                    .is_none_or(|(t, _)| t.trim().is_empty());
+                                if saved_empty {
+                                    self.bots
+                                        .channel_drafts
+                                        .insert(ch_key, (text, explicit_mention_bot_ids));
+                                    self.persist_ui_prefs();
+                                }
+                            }
                         }
                         self.show_toast(format!("发送群聊消息失败: {err}"));
+                    }
+                }
+            }
+            BridgeEvent::BotChannelRetried {
+                host_id,
+                channel_id,
+                message_id,
+                result,
+            } => {
+                self.bots.channel_retrying.remove(&(
+                    host_id.clone(),
+                    channel_id.clone(),
+                    message_id,
+                ));
+                match result {
+                    Ok(res) => {
+                        let mut restarted = 0usize;
+                        for dispatch in res.dispatches {
+                            if !dispatch.status.is_terminal() {
+                                restarted += 1;
+                            }
+                            self.store.bots_mut().apply_event(
+                                &host_id,
+                                &HostEvent::BotChannelDispatchChanged { dispatch },
+                            );
+                        }
+                        if restarted > 0 {
+                            self.show_toast(format!("已重新派发 {restarted} 位未完成的 Bot"));
+                        } else {
+                            self.show_toast("当前消息没有需要重试的失败或中断任务");
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("重试群聊派发失败: {err}"));
+                    }
+                }
+            }
+            BridgeEvent::BotTopicCreated {
+                host_id,
+                bot_id,
+                result,
+            } => {
+                self.bots.starting_new_topic = false;
+                match result {
+                    Ok(res) => {
+                        let archived_prev = res.archived_topic.is_some();
+                        let new_tid = res.home_thread_id.clone();
+                        if let Some(archived) = res.archived_topic {
+                            self.store.bots_mut().apply_event(
+                                &host_id,
+                                &HostEvent::BotTaskChanged { task: archived },
+                            );
+                        }
+                        self.store.bots_mut().apply_event(
+                            &host_id,
+                            &HostEvent::BotChanged {
+                                bot: res.bot,
+                                removed: false,
+                            },
+                        );
+                        if self.bots.selected_bot.as_ref()
+                            == Some(&(host_id.clone(), bot_id.clone()))
+                        {
+                            self.bots.active_side_thread_id = None;
+                            self.bot_workbench = None;
+                            self.bots.chat_stick_bottom = true;
+                            self.bots.highlighted_message_key = None;
+                            self.load_bot_thread_draft(&(
+                                host_id.clone(),
+                                bot_id.clone(),
+                                new_tid.clone(),
+                            ));
+                            if self.host_bridge.is_some() {
+                                self.send_bridge(BridgeCommand::ThreadOpen {
+                                    host_id,
+                                    thread_id: new_tid,
+                                    after_seq: None,
+                                });
+                            }
+                        }
+                        self.show_toast(if archived_prev {
+                            "已开启新话题，原主对话已归档至「已归档」可随时回访"
+                        } else {
+                            "当前已是全新的空白话题"
+                        });
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("开启新话题失败: {err}"));
                     }
                 }
             }
@@ -673,14 +813,16 @@ impl DesktopState {
             return;
         };
 
-        let text = if let Some(quote) = self.bots.reply_quote.take() {
+        let saved_quote = self.bots.reply_quote.take();
+        let text = if let Some(ref quote) = saved_quote {
             let clean_quote = quote.preview.replace('\n', " ");
             format!("> 回复 {}：{clean_quote}\n\n{raw_text}", quote.author_name)
         } else {
-            raw_text
+            raw_text.clone()
         };
 
-        let mut skill_refs = std::mem::take(&mut self.bots.composer_skills);
+        let explicit_skills = std::mem::take(&mut self.bots.composer_skills);
+        let mut skill_refs = explicit_skills.clone();
         // Merge any Bot-pinned skills enabled in the Skills drawer subpage (deduplicated).
         // P1 #27: Read global skills scoped to `bot_host_id` (NOT local `self.settings.skills`).
         if let Some(enabled) = self
@@ -700,8 +842,15 @@ impl DesktopState {
         let images_draft = std::mem::take(&mut self.bots.composer_images);
 
         self.bots.chat_composer_edit.replace_text("");
+        self.bots
+            .thread_drafts
+            .remove(&(host_id.clone(), bot_id.clone(), thread_id.clone()));
+        self.bots
+            .failed_bot_sends
+            .remove(&(host_id.clone(), bot_id.clone(), thread_id.clone()));
         self.bots.chat_stick_bottom = true;
         self.close_all_bot_popovers();
+        self.persist_ui_prefs();
 
         if self.is_active_bot_thread_running() {
             let queued_item = BotQueuedMessage {
@@ -728,7 +877,97 @@ impl DesktopState {
             }
         }
 
-        self.dispatch_bot_chat_payload(host_id, bot_id, thread_id, text, skill_refs, images_draft);
+        self.dispatch_bot_chat_payload_with_snapshot(
+            host_id,
+            bot_id,
+            thread_id,
+            text,
+            raw_text,
+            saved_quote,
+            explicit_skills,
+            images_draft,
+        );
+    }
+
+    /// Retries a previously failed Bot turn on its original `(host_id, bot_id, thread_id)`
+    /// without clobbering any in-progress draft in the composer.
+    pub fn retry_bot_turn_message(
+        &mut self,
+        host_id: HostId,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        text: String,
+        skill_refs: Vec<SkillRef>,
+    ) {
+        if self.is_bot_thread_archived(&host_id, &bot_id, &thread_id) {
+            self.show_toast("该侧线程已归档，请先恢复后再重试");
+            return;
+        }
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() && skill_refs.is_empty() {
+            return;
+        }
+        if self.is_thread_running(&thread_id.0) {
+            self.bots
+                .queued_messages
+                .entry((host_id.clone(), thread_id))
+                .or_default()
+                .push(BotQueuedMessage {
+                    host_id,
+                    bot_id,
+                    text: trimmed,
+                    skill_refs,
+                    images: Vec::new(),
+                });
+            self.show_toast("当前回合仍在运行，已将重试消息加入待发队列");
+            return;
+        }
+        self.bots.chat_stick_bottom = true;
+        self.dispatch_bot_chat_payload(host_id, bot_id, thread_id, trimmed, skill_refs, Vec::new());
+    }
+
+    /// Copies a failed turn's original prompt back into the active Bot composer without losing any
+    /// text the user has already started typing.
+    pub fn restore_bot_turn_to_composer(&mut self, text: String, skill_refs: Vec<SkillRef>) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let current = self.bots.chat_composer_edit.text.trim().to_owned();
+            let merged = if current.is_empty() {
+                trimmed.to_owned()
+            } else if current.contains(trimmed) {
+                current
+            } else {
+                format!("{current}\n\n{trimmed}")
+            };
+            self.bots.chat_composer_edit.replace_text(&merged);
+            self.bots
+                .chat_composer_edit
+                .set_caret(self.bots.chat_composer_edit.text.len());
+        }
+        for sr in skill_refs {
+            if !self
+                .bots
+                .composer_skills
+                .iter()
+                .any(|existing| existing.id == sr.id)
+            {
+                self.bots.composer_skills.push(sr);
+            }
+        }
+        self.show_toast("已将原消息填回输入框");
+    }
+
+    fn is_bot_thread_archived(
+        &self,
+        host_id: &HostId,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+    ) -> bool {
+        self.store
+            .bots()
+            .tasks_for_bot(host_id, bot_id)
+            .iter()
+            .any(|t| &t.thread_id == thread_id && t.state == BotTaskState::Archived)
     }
 
     pub(crate) fn dispatch_bot_chat_payload(
@@ -740,6 +979,45 @@ impl DesktopState {
         skill_refs: Vec<SkillRef>,
         images_draft: Vec<crate::composer::ComposerImageDraft>,
     ) {
+        self.dispatch_bot_chat_payload_with_snapshot(
+            host_id,
+            bot_id,
+            thread_id,
+            text.clone(),
+            text,
+            None,
+            skill_refs,
+            images_draft,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_bot_chat_payload_with_snapshot(
+        &mut self,
+        host_id: HostId,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        text: String,
+        raw_text: String,
+        reply_quote: Option<crate::bots_types::BotReplyQuote>,
+        explicit_skills: Vec<SkillRef>,
+        images_draft: Vec<crate::composer::ComposerImageDraft>,
+    ) {
+        let mut skill_refs = explicit_skills.clone();
+        if let Some(enabled) = self
+            .bots
+            .enabled_skill_ids_by_bot
+            .get(&(host_id.clone(), bot_id.clone()))
+        {
+            for skill in self.global_skills_for_host(&host_id) {
+                if enabled.contains(&skill.id) && !skill_refs.iter().any(|r| r.id == skill.id) {
+                    skill_refs.push(SkillRef {
+                        id: skill.id.clone(),
+                        name: skill.name.clone(),
+                    });
+                }
+            }
+        }
         let upload_images: Vec<UploadImagePayload> = images_draft
             .iter()
             .map(|img| UploadImagePayload {
@@ -755,7 +1033,16 @@ impl DesktopState {
             self.next_local_send_id = self.next_local_send_id.saturating_add(1);
             self.bots.pending_bot_sends.insert(
                 local_send_id,
-                ((host_id.clone(), bot_id, thread_id.clone()), text.clone()),
+                crate::bots_types::BotPendingSendSnapshot {
+                    host_id: host_id.clone(),
+                    bot_id,
+                    thread_id: thread_id.clone(),
+                    raw_text,
+                    reply_quote,
+                    skills: explicit_skills,
+                    images: images_draft,
+                    error: None,
+                },
             );
             self.send_bridge(BridgeCommand::RunStart {
                 local_send_id,
@@ -2092,8 +2379,16 @@ impl DesktopState {
         self.store.bots().channel(hid, cid)
     }
 
-    /// Selects a multi-Bot group channel, loads its chronological messages, and syncs drawer fields.
+    /// Selects a multi-Bot group channel, preserves per-thread & per-channel drafts, loads its
+    /// latest chronological page, and syncs drawer fields.
     pub fn select_bot_channel(&mut self, host_id: HostId, channel_id: BotChannelId) {
+        if self.bots.selected_channel.is_none() {
+            self.save_active_bot_thread_draft();
+        } else {
+            self.save_active_channel_draft();
+        }
+        let changed =
+            self.bots.selected_channel.as_ref() != Some(&(host_id.clone(), channel_id.clone()));
         self.bots.selected_channel = Some((host_id.clone(), channel_id.clone()));
         self.bots.drawer_open = false;
         self.bot_workbench = None;
@@ -2106,8 +2401,12 @@ impl DesktopState {
         self.bots.permission_confirm = None;
         self.bots.clear_history_confirm_open = false;
         self.bots.clear_history_modal_open = false;
-        self.bots.channel_composer_edit.replace_text("");
+        self.bots.channel_stick_bottom = true;
         self.close_all_bot_popovers();
+        if changed {
+            self.load_channel_draft(&(host_id.clone(), channel_id.clone()));
+            self.persist_ui_prefs();
+        }
         if let Some(ch) = self.store.bots().channel(&host_id, &channel_id).cloned() {
             self.bots.channel_name_edit.replace_text(&ch.name);
             self.bots.channel_topic_edit.replace_text(&ch.topic);
@@ -2116,6 +2415,62 @@ impl DesktopState {
             self.send_bridge(BridgeCommand::BotChannelMessages {
                 host_id,
                 channel_id,
+                before_message_id: None,
+            });
+        }
+    }
+
+    /// Loads an older page of history upward for the currently selected group channel without
+    /// jumping scroll back to bottom (`BOT-07`).
+    pub fn load_older_channel_messages(&mut self) {
+        let Some((host_id, channel_id)) = self.bots.selected_channel.clone() else {
+            return;
+        };
+        let key = (host_id.clone(), channel_id.clone());
+        if self.bots.channel_loading_older.contains(&key) {
+            return;
+        }
+        let Some(cursor) = self
+            .store
+            .bots()
+            .channel_next_before_message_id(&host_id, &channel_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.bots.channel_stick_bottom = false;
+        if self.host_bridge.is_some() {
+            self.bots.channel_loading_older.insert(key);
+            self.send_bridge(BridgeCommand::BotChannelMessages {
+                host_id,
+                channel_id,
+                before_message_id: Some(cursor),
+            });
+        }
+    }
+
+    /// Retries a failed, skipped, or interrupted Bot dispatch on a channel message without
+    /// re-dispatching already completed Bots (`BOT-05`).
+    pub fn retry_bot_channel_dispatch(
+        &mut self,
+        host_id: HostId,
+        channel_id: BotChannelId,
+        message_id: BotChannelMessageId,
+        bot_id: Option<BotId>,
+    ) {
+        let key = (host_id.clone(), channel_id.clone(), message_id.clone());
+        if self.bots.channel_retrying.contains(&key) {
+            return;
+        }
+        if self.host_bridge.is_some() {
+            self.bots.channel_retrying.insert(key);
+            self.send_bridge(BridgeCommand::BotChannelRetry {
+                host_id,
+                params: BotChannelRetryParams {
+                    channel_id,
+                    message_id,
+                    bot_id,
+                },
             });
         }
     }
@@ -2237,8 +2592,9 @@ impl DesktopState {
         }
     }
 
-    /// Inserts `@mention ` for a member Bot into the active group channel composer.
-    pub fn insert_channel_mention(&mut self, handle: &str) {
+    /// Inserts `@mention ` for a member Bot into the active group channel composer and records
+    /// its stable [`BotId`] so duplicate display names still route deterministically (`BOT-07`).
+    pub fn insert_channel_mention_bot(&mut self, bot_id: BotId, handle: &str) {
         let mut current = self.bots.channel_composer_edit.text.clone();
         if !current.is_empty() && !current.ends_with(char::is_whitespace) {
             current.push(' ');
@@ -2247,6 +2603,63 @@ impl DesktopState {
         current.push_str(handle);
         current.push(' ');
         self.bots.channel_composer_edit.replace_text(&current);
+        self.bots
+            .channel_composer_edit
+            .set_caret(self.bots.channel_composer_edit.text.len());
+        if !self.bots.channel_explicit_mentions.contains(&bot_id) {
+            self.bots.channel_explicit_mentions.push(bot_id);
+        }
+        self.save_active_channel_draft();
+    }
+
+    /// Computes live pre-send recipient routing preview matching Host's exact
+    /// `resolve_channel_mentions` + `default_bot_id` fallback rules (`BOT-07`).
+    #[must_use]
+    pub fn preview_channel_recipients(
+        &self,
+        channel: &BotChannelSummary,
+        member_bots: &[BotSummary],
+    ) -> (Vec<BotSummary>, bool) {
+        let roster: Vec<(BotId, String, String)> = member_bots
+            .iter()
+            .map(|b| (b.id.clone(), b.slug.clone(), b.name.clone()))
+            .collect();
+        let text = self.bots.channel_composer_edit.text.trim();
+        let active_explicit: Vec<BotId> = if text.is_empty() {
+            Vec::new()
+        } else {
+            self.bots
+                .channel_explicit_mentions
+                .iter()
+                .filter(|bid| {
+                    member_bots.iter().any(|b| {
+                        &b.id == *bid
+                            && (text
+                                .to_lowercase()
+                                .contains(&format!("@{}", b.name.to_lowercase()))
+                                || text
+                                    .to_lowercase()
+                                    .contains(&format!("@{}", b.slug.to_lowercase())))
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        let mentioned =
+            pigcode_host::bots::channels::resolve_channel_mentions(text, &roster, &active_explicit);
+        if !mentioned.is_empty() {
+            let bots = mentioned
+                .iter()
+                .filter_map(|id| member_bots.iter().find(|b| &b.id == id).cloned())
+                .collect();
+            return (bots, false);
+        }
+        if let Some(ref def_id) = channel.default_bot_id
+            && let Some(bot) = member_bots.iter().find(|b| &b.id == def_id).cloned()
+        {
+            return (vec![bot], true);
+        }
+        (Vec::new(), false)
     }
 
     /// Sends the current channel composer message into the selected multi-Bot group channel.
@@ -2259,7 +2672,26 @@ impl DesktopState {
         if text.is_empty() || self.bots.channel_sending.contains(&busy_key) {
             return;
         }
+        // Keep only explicit Bot IDs whose `@name` or `@slug` is still present in the text.
+        let lower_text = text.to_lowercase();
+        let explicit_mention_bot_ids: Vec<BotId> = self
+            .bots
+            .channel_explicit_mentions
+            .iter()
+            .filter(|bid| {
+                self.store.bots().bot(&host_id, bid).is_some_and(|b| {
+                    lower_text.contains(&format!("@{}", b.name.to_lowercase()))
+                        || lower_text.contains(&format!("@{}", b.slug.to_lowercase()))
+                })
+            })
+            .cloned()
+            .collect();
+
         self.bots.channel_composer_edit.replace_text("");
+        self.bots.channel_explicit_mentions.clear();
+        self.bots.channel_drafts.remove(&busy_key);
+        self.bots.channel_stick_bottom = true;
+        self.persist_ui_prefs();
 
         if self.host_bridge.is_some() {
             self.bots.channel_sending.insert(busy_key);
@@ -2268,7 +2700,7 @@ impl DesktopState {
                 params: BotChannelSendParams {
                     channel_id,
                     text,
-                    explicit_mention_bot_ids: Vec::new(),
+                    explicit_mention_bot_ids,
                 },
             });
         } else {
@@ -2280,10 +2712,11 @@ impl DesktopState {
                 author_bot_id: None,
                 author_name: "你".into(),
                 text,
-                mentioned_bot_ids: Vec::new(),
+                mentioned_bot_ids: explicit_mention_bot_ids,
                 handoff_depth: 0,
                 run_id: None,
-                created_at: "2026-12-06T10:15:00.000Z".into(),
+                dispatches: Vec::new(),
+                created_at: chrono::Utc::now().to_rfc3339(),
             };
             self.store.bots_mut().apply_event(
                 &host_id,

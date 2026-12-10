@@ -200,6 +200,16 @@ void main() {
           find.byKey(const ValueKey<String>('host-list-pair-button')),
         );
         await tester.pumpAndSettle();
+        // BOT-09: Camera scanner must NOT auto-mount before explicit user opt-in.
+        expect(find.text('模拟相机扫码预览'), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('pairing-enable-camera-button')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('pairing-enable-camera-button')),
+        );
+        await tester.pumpAndSettle();
         expect(find.text('模拟相机扫码预览'), findsOneWidget);
 
         capturedOnDetected!(

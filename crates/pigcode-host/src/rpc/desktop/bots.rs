@@ -4,7 +4,7 @@
 use chrono::{SecondsFormat, Utc};
 use pigcode_protocol::bots::{
     BotChannelCreateParams, BotChannelDeleteParams, BotChannelListParams, BotChannelMessagesParams,
-    BotChannelSendParams, BotChannelUpdateParams, BotConnectorDeleteParams,
+    BotChannelRetryParams, BotChannelSendParams, BotChannelUpdateParams, BotConnectorDeleteParams,
     BotConnectorDispatchInboundParams, BotConnectorEventsParams, BotConnectorListParams,
     BotConnectorPairingListParams, BotConnectorPairingResolveParams, BotConnectorTestParams,
     BotConnectorUpsertParams, BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult,
@@ -15,8 +15,8 @@ use pigcode_protocol::bots::{
     BotRoutineIdParams, BotRoutineListParams, BotRoutineRunNowResult, BotRoutineToggleParams,
     BotRoutineToggleResult, BotRoutineUpsertParams, BotRoutineUpsertResult, BotSkillDeleteParams,
     BotSkillListParams, BotTaskArchiveParams, BotTaskArchiveResult, BotTaskCreateParams,
-    BotTaskCreateResult, BotTaskListParams, BotTaskListResult, BotUpdateParams, BotUpdateResult,
-    HostDesktopActivityParams, HostDesktopActivityResult, InitiatorKind,
+    BotTaskCreateResult, BotTaskListParams, BotTaskListResult, BotTopicNewParams, BotUpdateParams,
+    BotUpdateResult, HostDesktopActivityParams, HostDesktopActivityResult, InitiatorKind,
 };
 use pigcode_protocol::domain::DeviceRole;
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
@@ -707,6 +707,33 @@ pub(crate) async fn bot_channel_send(inner: &DesktopRpcInner, params: Option<Val
     let service = require_bot_service(inner)?;
     let result = service
         .send_bot_channel_message(parsed)
+        .await
+        .map_err(map_bot_error)?;
+    encode_result(&result)
+}
+
+/// `bot.channel.retry` — retries failed/skipped/interrupted Bot dispatches without re-running
+/// already completed or live targets.
+pub(crate) async fn bot_channel_retry(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: BotChannelRetryParams = decode_required_params(params)?;
+    require_non_empty_id(&parsed.channel_id.0, "channelId")?;
+    require_non_empty_id(&parsed.message_id.0, "messageId")?;
+    let service = require_bot_service(inner)?;
+    let result = service
+        .retry_bot_channel_dispatch(parsed)
+        .await
+        .map_err(map_bot_error)?;
+    encode_result(&result)
+}
+
+/// `bot.topic.new` — rotates a Bot's main conversation to a fresh empty thread while archiving
+/// the previous non-empty main conversation so it stays revisit-able.
+pub(crate) async fn bot_topic_new(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: BotTopicNewParams = decode_required_params(params)?;
+    require_non_empty_id(&parsed.bot_id.0, "botId")?;
+    let service = require_bot_service(inner)?;
+    let result = service
+        .start_new_bot_topic(parsed)
         .await
         .map_err(map_bot_error)?;
     encode_result(&result)

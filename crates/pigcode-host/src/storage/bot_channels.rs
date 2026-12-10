@@ -4,8 +4,8 @@
 //! Keeps `PRAGMA user_version = 1` unchanged (registered via `ensure_bots_schema`).
 
 use pigcode_protocol::{
-    BotChannelAuthorKind, BotChannelId, BotChannelMessage, BotChannelMessageId, BotChannelSummary,
-    BotId, HostId, RunId, ThreadId,
+    BotChannelAuthorKind, BotChannelDispatch, BotChannelDispatchStatus, BotChannelId,
+    BotChannelMessage, BotChannelMessageId, BotChannelSummary, BotId, HostId, RunId, ThreadId,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -49,6 +49,33 @@ CREATE TABLE IF NOT EXISTS bot_channel_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_channel_messages_channel_time
     ON bot_channel_messages(channel_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_bot_channel_messages_channel_run
+    ON bot_channel_messages(channel_id, run_id);
+"#;
+
+/// Initializes the channel dispatch ledger independently of the channel and message tables.
+pub const BOT_CHANNEL_DISPATCHES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS bot_channel_dispatches (
+    id                 TEXT PRIMARY KEY,
+    channel_id         TEXT NOT NULL REFERENCES bot_channels(id) ON DELETE CASCADE,
+    source_message_id  TEXT NOT NULL REFERENCES bot_channel_messages(id) ON DELETE CASCADE,
+    bot_id             TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    bot_name           TEXT NOT NULL,
+    thread_id          TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    run_id             TEXT,
+    reply_message_id   TEXT REFERENCES bot_channel_messages(id) ON DELETE SET NULL,
+    status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'skipped', 'interrupted')),
+    reason             TEXT,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    UNIQUE (source_message_id, bot_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_channel_dispatches_channel_msg
+    ON bot_channel_dispatches(channel_id, source_message_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_bot_channel_dispatches_run
+    ON bot_channel_dispatches(run_id);
+CREATE INDEX IF NOT EXISTS idx_bot_channel_dispatches_status
+    ON bot_channel_dispatches(status);
 "#;
 
 /// Additive columns ensured on pre-existing `bot_channel_members` tables without bumping
@@ -90,6 +117,96 @@ pub struct NewBotChannelMessage {
     pub mentioned_bot_ids: Vec<BotId>,
     pub handoff_depth: u8,
     pub run_id: Option<RunId>,
+}
+
+/// Input payload for upserting a durable channel dispatch status row.
+#[derive(Debug, Clone)]
+pub struct UpsertBotChannelDispatch {
+    pub id: String,
+    pub channel_id: BotChannelId,
+    pub source_message_id: BotChannelMessageId,
+    pub bot_id: BotId,
+    pub bot_name: String,
+    pub thread_id: Option<ThreadId>,
+    pub run_id: Option<RunId>,
+    pub reply_message_id: Option<BotChannelMessageId>,
+    pub status: BotChannelDispatchStatus,
+    pub reason: Option<String>,
+}
+
+/// Paginated backward-scrollable channel message page returned by [`StorageHandle::list_bot_channel_messages_page`].
+#[derive(Debug, Clone)]
+pub struct BotChannelMessagesPage {
+    pub messages: Vec<BotChannelMessage>,
+    pub has_more: bool,
+    pub next_before_message_id: Option<BotChannelMessageId>,
+}
+
+fn dispatch_status_to_db(status: BotChannelDispatchStatus) -> &'static str {
+    match status {
+        BotChannelDispatchStatus::Queued => "queued",
+        BotChannelDispatchStatus::Running => "running",
+        BotChannelDispatchStatus::Completed => "completed",
+        BotChannelDispatchStatus::Failed => "failed",
+        BotChannelDispatchStatus::Skipped => "skipped",
+        BotChannelDispatchStatus::Interrupted => "interrupted",
+    }
+}
+
+fn dispatch_status_from_db(raw: &str) -> Result<BotChannelDispatchStatus, StorageError> {
+    match raw {
+        "queued" => Ok(BotChannelDispatchStatus::Queued),
+        "running" => Ok(BotChannelDispatchStatus::Running),
+        "completed" => Ok(BotChannelDispatchStatus::Completed),
+        "failed" => Ok(BotChannelDispatchStatus::Failed),
+        "skipped" => Ok(BotChannelDispatchStatus::Skipped),
+        "interrupted" => Ok(BotChannelDispatchStatus::Interrupted),
+        other => Err(StorageError::InvalidInput(format!(
+            "unknown bot_channel_dispatches.status: {other}"
+        ))),
+    }
+}
+
+fn row_to_channel_dispatch(
+    row: &rusqlite::Row<'_>,
+    host_id: &HostId,
+) -> Result<BotChannelDispatch, StorageError> {
+    let status_raw: String = row.get(8)?;
+    Ok(BotChannelDispatch {
+        id: row.get(0)?,
+        channel_id: BotChannelId(row.get(1)?),
+        host_id: host_id.clone(),
+        source_message_id: BotChannelMessageId(row.get(2)?),
+        bot_id: BotId(row.get(3)?),
+        bot_name: row.get(4)?,
+        thread_id: row.get::<_, Option<String>>(5)?.map(ThreadId),
+        run_id: row.get::<_, Option<String>>(6)?.map(RunId),
+        reply_message_id: row.get::<_, Option<String>>(7)?.map(BotChannelMessageId),
+        status: dispatch_status_from_db(&status_raw)?,
+        reason: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn load_dispatches_for_message_sync(
+    conn: &rusqlite::Connection,
+    host_id: &HostId,
+    source_message_id: &str,
+) -> Result<Vec<BotChannelDispatch>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                reply_message_id, status, reason, created_at, updated_at
+         FROM bot_channel_dispatches
+         WHERE source_message_id = ?1
+         ORDER BY rowid ASC",
+    )?;
+    let mut rows = stmt.query(params![source_message_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(row_to_channel_dispatch(row, host_id)?);
+    }
+    Ok(out)
 }
 
 fn author_to_db(kind: BotChannelAuthorKind) -> &'static str {
@@ -207,6 +324,7 @@ fn row_to_channel_message(
         mentioned_bot_ids,
         handoff_depth: u8::try_from(depth.max(0)).unwrap_or(u8::MAX),
         run_id: run_id.map(RunId),
+        dispatches: Vec::new(),
         created_at: row.get(9)?,
     })
 }
@@ -458,6 +576,9 @@ impl StorageHandle {
 
     /// Appends a message to a channel and updates its `last_message_preview` / `last_message_at`
     /// atomically inside an `IMMEDIATE` transaction.
+    ///
+    /// For Bot replies carrying a `run_id`, this is strictly idempotent on `(channel_id, run_id)`
+    /// so duplicate events, watcher lag replays, or crash recovery never insert duplicate replies.
     pub async fn append_bot_channel_message(
         &self,
         host_id: &HostId,
@@ -466,6 +587,31 @@ impl StorageHandle {
         let host_id = host_id.clone();
         self.run(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if input.author_kind == BotChannelAuthorKind::Bot
+                && let Some(ref rid) = input.run_id
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
+                            mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                     FROM bot_channel_messages
+                     WHERE channel_id = ?1 AND author_kind = 'bot' AND run_id = ?2
+                     LIMIT 1",
+                )?;
+                let mut rows = stmt.query(params![input.channel_id.0, rid.0])?;
+                let existing = match rows.next()? {
+                    Some(row) => Some(row_to_channel_message(row, &host_id)?),
+                    None => None,
+                };
+                drop(rows);
+                drop(stmt);
+                if let Some(mut msg) = existing {
+                    msg.dispatches = load_dispatches_for_message_sync(&tx, &host_id, &msg.id.0)?;
+                    let summary = load_channel_summary_sync(&tx, &host_id, &input.channel_id.0)?;
+                    tx.commit()?;
+                    return Ok((msg, summary));
+                }
+            }
+
             let now = now_utc_iso8601();
             let mentions_json =
                 serde_json::to_string(&input.mentioned_bot_ids).unwrap_or_else(|_| "[]".into());
@@ -511,9 +657,227 @@ impl StorageHandle {
                 mentioned_bot_ids: input.mentioned_bot_ids,
                 handoff_depth: input.handoff_depth,
                 run_id: input.run_id,
+                dispatches: Vec::new(),
                 created_at: now,
             };
             Ok((msg, summary))
+        })
+        .await
+    }
+
+    /// Fetches a single channel message by `(channel_id, message_id)` hydrated with its dispatches.
+    pub async fn get_bot_channel_message(
+        &self,
+        host_id: &HostId,
+        channel_id: BotChannelId,
+        message_id: BotChannelMessageId,
+    ) -> Result<Option<BotChannelMessage>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
+                        mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                 FROM bot_channel_messages
+                 WHERE channel_id = ?1 AND id = ?2",
+            )?;
+            let mut rows = stmt.query(params![channel_id.0, message_id.0])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let mut msg = row_to_channel_message(row, &host_id)?;
+            msg.dispatches = load_dispatches_for_message_sync(conn, &host_id, &msg.id.0)?;
+            Ok(Some(msg))
+        })
+        .await
+    }
+
+    /// Finds an existing Bot reply message recorded for `(channel_id, run_id)`, if any.
+    pub async fn find_bot_channel_reply_for_run(
+        &self,
+        host_id: &HostId,
+        channel_id: BotChannelId,
+        run_id: RunId,
+    ) -> Result<Option<BotChannelMessage>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
+                        mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                 FROM bot_channel_messages
+                 WHERE channel_id = ?1 AND author_kind = 'bot' AND run_id = ?2
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![channel_id.0, run_id.0])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let mut msg = row_to_channel_message(row, &host_id)?;
+            msg.dispatches = load_dispatches_for_message_sync(conn, &host_id, &msg.id.0)?;
+            Ok(Some(msg))
+        })
+        .await
+    }
+
+    /// Inserts or updates a durable `(source_message_id, bot_id)` dispatch record atomically.
+    pub async fn upsert_bot_channel_dispatch(
+        &self,
+        host_id: &HostId,
+        input: UpsertBotChannelDispatch,
+    ) -> Result<BotChannelDispatch, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            tx.execute(
+                "INSERT INTO bot_channel_dispatches (
+                    id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                    reply_message_id, status, reason, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                 ON CONFLICT(source_message_id, bot_id) DO UPDATE SET
+                    bot_name = excluded.bot_name,
+                    thread_id = COALESCE(excluded.thread_id, bot_channel_dispatches.thread_id),
+                    run_id = excluded.run_id,
+                    reply_message_id = COALESCE(excluded.reply_message_id, bot_channel_dispatches.reply_message_id),
+                    status = excluded.status,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at",
+                params![
+                    input.id,
+                    input.channel_id.0,
+                    input.source_message_id.0,
+                    input.bot_id.0,
+                    input.bot_name,
+                    input.thread_id.as_ref().map(|t| t.0.as_str()),
+                    input.run_id.as_ref().map(|r| r.0.as_str()),
+                    input.reply_message_id.as_ref().map(|m| m.0.as_str()),
+                    dispatch_status_to_db(input.status),
+                    input.reason,
+                    now,
+                ],
+            )?;
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1 AND bot_id = ?2",
+            )?;
+            let mut rows = stmt.query(params![input.source_message_id.0, input.bot_id.0])?;
+            let row = rows.next()?.ok_or_else(|| StorageError::NotFound {
+                entity: "bot_channel_dispatch",
+                id: format!("{}:{}", input.source_message_id.0, input.bot_id.0),
+            })?;
+            let record = row_to_channel_dispatch(row, &host_id)?;
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Transitions a dispatch row only if its active `run_id` still matches `expected_run_id`,
+    /// preventing stale watchers from clobbering a newer retry dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn transition_bot_channel_dispatch_for_run(
+        &self,
+        host_id: &HostId,
+        source_message_id: BotChannelMessageId,
+        bot_id: BotId,
+        expected_run_id: RunId,
+        status: BotChannelDispatchStatus,
+        reply_message_id: Option<BotChannelMessageId>,
+        reason: Option<String>,
+    ) -> Result<Option<BotChannelDispatch>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            let updated = tx.execute(
+                "UPDATE bot_channel_dispatches
+                 SET status = ?1,
+                     reply_message_id = COALESCE(?2, reply_message_id),
+                     reason = ?3,
+                     updated_at = ?4
+                 WHERE source_message_id = ?5 AND bot_id = ?6 AND run_id = ?7",
+                params![
+                    dispatch_status_to_db(status),
+                    reply_message_id.as_ref().map(|m| m.0.as_str()),
+                    reason,
+                    now,
+                    source_message_id.0,
+                    bot_id.0,
+                    expected_run_id.0,
+                ],
+            )?;
+            if updated == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1 AND bot_id = ?2",
+            )?;
+            let mut rows = stmt.query(params![source_message_id.0, bot_id.0])?;
+            let record = match rows.next()? {
+                Some(row) => Some(row_to_channel_dispatch(row, &host_id)?),
+                None => None,
+            };
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Lists all dispatch rows recorded for a single source channel message.
+    pub async fn list_bot_channel_dispatches_for_message(
+        &self,
+        host_id: &HostId,
+        source_message_id: BotChannelMessageId,
+    ) -> Result<Vec<BotChannelDispatch>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| load_dispatches_for_message_sync(conn, &host_id, &source_message_id.0))
+            .await
+    }
+
+    /// Lists non-terminal (`queued` / `running`) channel dispatches, optionally scoped to one channel.
+    pub async fn list_active_bot_channel_dispatches(
+        &self,
+        host_id: &HostId,
+        channel_id: Option<BotChannelId>,
+    ) -> Result<Vec<BotChannelDispatch>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let mut out = Vec::new();
+            if let Some(cid) = channel_id {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                            reply_message_id, status, reason, created_at, updated_at
+                     FROM bot_channel_dispatches
+                     WHERE channel_id = ?1 AND status IN ('queued', 'running')
+                     ORDER BY rowid ASC",
+                )?;
+                let mut rows = stmt.query(params![cid.0])?;
+                while let Some(row) = rows.next()? {
+                    out.push(row_to_channel_dispatch(row, &host_id)?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                            reply_message_id, status, reason, created_at, updated_at
+                     FROM bot_channel_dispatches
+                     WHERE status IN ('queued', 'running')
+                     ORDER BY rowid ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    out.push(row_to_channel_dispatch(row, &host_id)?);
+                }
+            }
+            Ok(out)
         })
         .await
     }
@@ -578,6 +942,83 @@ impl StorageHandle {
         .await
     }
 
+    /// Lists chronological messages in a channel with cursor-based backward pagination
+    /// (`before_message_id`) and hydrated per-message dispatch status rows.
+    pub async fn list_bot_channel_messages_page(
+        &self,
+        host_id: &HostId,
+        channel_id: BotChannelId,
+        limit: u32,
+        before_message_id: Option<BotChannelMessageId>,
+    ) -> Result<BotChannelMessagesPage, StorageError> {
+        let host_id = host_id.clone();
+        let capped = usize::try_from(limit.clamp(1, 300)).unwrap_or(100);
+        let fetch_limit = i64::try_from(capped.saturating_add(1)).unwrap_or(301);
+        self.run(move |conn| {
+            let mut desc_rows: Vec<BotChannelMessage> = Vec::new();
+            if let Some(cursor_id) = before_message_id {
+                let cursor_rowid: Option<i64> = conn
+                    .query_row(
+                        "SELECT rowid FROM bot_channel_messages
+                         WHERE channel_id = ?1 AND id = ?2",
+                        params![channel_id.0, cursor_id.0],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(before_rowid) = cursor_rowid else {
+                    return Ok(BotChannelMessagesPage {
+                        messages: Vec::new(),
+                        has_more: false,
+                        next_before_message_id: None,
+                    });
+                };
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
+                            mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                     FROM bot_channel_messages
+                     WHERE channel_id = ?1 AND rowid < ?2
+                     ORDER BY rowid DESC
+                     LIMIT ?3",
+                )?;
+                let mut rows = stmt.query(params![channel_id.0, before_rowid, fetch_limit])?;
+                while let Some(row) = rows.next()? {
+                    desc_rows.push(row_to_channel_message(row, &host_id)?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
+                            mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                     FROM bot_channel_messages
+                     WHERE channel_id = ?1
+                     ORDER BY rowid DESC
+                     LIMIT ?2",
+                )?;
+                let mut rows = stmt.query(params![channel_id.0, fetch_limit])?;
+                while let Some(row) = rows.next()? {
+                    desc_rows.push(row_to_channel_message(row, &host_id)?);
+                }
+            }
+
+            let has_more = desc_rows.len() > capped;
+            if has_more {
+                desc_rows.truncate(capped);
+            }
+            desc_rows.reverse();
+            for msg in &mut desc_rows {
+                msg.dispatches = load_dispatches_for_message_sync(conn, &host_id, &msg.id.0)?;
+            }
+            let next_before_message_id = has_more
+                .then(|| desc_rows.first().map(|m| m.id.clone()))
+                .flatten();
+            Ok(BotChannelMessagesPage {
+                messages: desc_rows,
+                has_more,
+                next_before_message_id,
+            })
+        })
+        .await
+    }
+
     /// Lists chronological messages in a channel (most recent `limit` messages returned in ascending
     /// order so the UI renders naturally top-to-bottom).
     pub async fn list_bot_channel_messages(
@@ -586,29 +1027,9 @@ impl StorageHandle {
         channel_id: BotChannelId,
         limit: u32,
     ) -> Result<Vec<BotChannelMessage>, StorageError> {
-        let host_id = host_id.clone();
-        let capped = i64::from(limit.clamp(1, 300));
-        self.run(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
-                        mentioned_bot_ids_json, handoff_depth, run_id, created_at
-                 FROM (
-                     SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
-                            mentioned_bot_ids_json, handoff_depth, run_id, created_at, rowid
-                     FROM bot_channel_messages
-                     WHERE channel_id = ?1
-                     ORDER BY rowid DESC
-                     LIMIT ?2
-                 )
-                 ORDER BY rowid ASC",
-            )?;
-            let mut rows = stmt.query(params![channel_id.0, capped])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(row_to_channel_message(row, &host_id)?);
-            }
-            Ok(out)
-        })
-        .await
+        Ok(self
+            .list_bot_channel_messages_page(host_id, channel_id, limit, None)
+            .await?
+            .messages)
     }
 }

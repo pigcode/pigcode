@@ -311,6 +311,11 @@ pub fn ensure_bots_schema(conn: &mut Connection) -> Result<(), StorageError> {
         super::bot_connectors::BOT_CONNECTORS_PAIRING_SQL,
     )?;
     let _ = ensure_table_ddl(conn, "bot_channels", super::bot_channels::BOT_CHANNELS_SQL)?;
+    let _ = ensure_table_ddl(
+        conn,
+        "bot_channel_dispatches",
+        super::bot_channels::BOT_CHANNEL_DISPATCHES_SQL,
+    )?;
     let _ = ensure_columns_exist(
         conn,
         "bot_channel_members",
@@ -882,6 +887,45 @@ impl BotTaskRecord {
             unread,
             updated_at: self.updated_at,
         }
+    }
+}
+
+/// Result of rotating a Bot's main conversation thread (`home_thread_id`) to a fresh topic.
+#[derive(Debug, Clone)]
+pub struct RotatedBotTopic {
+    pub bot: BotRecord,
+    pub home_thread_id: ThreadId,
+    pub archived_topic: Option<BotTaskRecord>,
+}
+
+fn infer_topic_title_from_events(conn: &Connection, thread_id: &ThreadId) -> Option<String> {
+    let payload_json: Option<String> = conn
+        .query_row(
+            "SELECT payload_json
+             FROM thread_events
+             WHERE thread_id = ?1 AND kind = 'message-user'
+             ORDER BY seq ASC
+             LIMIT 1",
+            params![thread_id.0],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let raw = payload_json?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let text = val.get("text")?.as_str()?;
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let snippet: String = chars.by_ref().take(36).collect();
+    if chars.next().is_some() {
+        Some(format!("{snippet}…"))
+    } else {
+        Some(snippet)
     }
 }
 
@@ -4002,6 +4046,147 @@ impl StorageHandle {
             .await
     }
 
+    /// Atomically rotates a Bot's `home_thread_id` to a brand-new empty `bot-home` thread while
+    /// converting the previous non-empty main thread into an archived revisit-able topic.
+    ///
+    /// If the current `home_thread_id` has zero persisted events, returns it idempotently without
+    /// creating an empty archived topic.
+    pub async fn rotate_bot_home_thread(
+        &self,
+        bot_id: BotId,
+        title: Option<String>,
+    ) -> Result<RotatedBotTopic, StorageError> {
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(bot) = get_bot_conn(&tx, &bot_id)? else {
+                return Err(StorageError::NotFound {
+                    entity: "bot",
+                    id: bot_id.0,
+                });
+            };
+            if bot.archived_at.is_some() {
+                return Err(StorageError::Conflict {
+                    entity: "bot",
+                    message: format!("bot `{}` is archived", bot.id.0),
+                });
+            }
+
+            if let Some(ref old_tid) = bot.home_thread_id {
+                let active_runs: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM runs WHERE thread_id = ?1 AND status IN ('queued', 'running')",
+                    params![old_tid.0],
+                    |row| row.get(0),
+                )?;
+                if active_runs > 0 {
+                    return Err(StorageError::Conflict {
+                        entity: "thread",
+                        message: "当前主对话仍在运行中，请先停止或等待完成后再开启新话题"
+                            .to_owned(),
+                    });
+                }
+
+                let event_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM thread_events WHERE thread_id = ?1",
+                    params![old_tid.0],
+                    |row| row.get(0),
+                )?;
+                if event_count == 0 {
+                    let existing_tid = old_tid.clone();
+                    tx.commit()?;
+                    return Ok(RotatedBotTopic {
+                        bot,
+                        home_thread_id: existing_tid,
+                        archived_topic: None,
+                    });
+                }
+            }
+
+            let home_project_id = bot.home_project_id.clone().ok_or_else(|| StorageError::Conflict {
+                entity: "bot",
+                message: format!("bot `{}` has no home project", bot.id.0),
+            })?;
+            let now = now_utc_iso8601();
+            let new_home_tid = ThreadId(format!("th_bot_{}", Uuid::new_v4()));
+            let thread_perm = permission_level_to_thread_mode(bot.permission_level);
+
+            tx.execute(
+                "INSERT INTO threads (
+                    id, project_id, parent_thread_id, worktree_id, title,
+                    default_agent_id, default_instance_id, last_agent_id, last_instance_id, last_model_id,
+                    permission_mode, plan_mode, pinned, last_run_id, read_seq, read_at,
+                    created_at, updated_at, archived_at,
+                    bot_id, thread_kind, task_state, task_hold_reason, routine_id, silent_unread
+                 ) VALUES (
+                    ?1, ?2, NULL, NULL, ?3,
+                    ?4, ?5, NULL, NULL, NULL,
+                    ?6, 0, 0, NULL, 0, NULL,
+                    ?7, ?7, NULL,
+                    ?8, 'bot-home', NULL, NULL, NULL, 0
+                 )",
+                params![
+                    new_home_tid.0,
+                    home_project_id.0,
+                    bot.name,
+                    bot.default_agent_id,
+                    bot.default_instance_id,
+                    permission_mode_to_str(thread_perm),
+                    now,
+                    bot.id.0,
+                ],
+            )
+            .map_err(|err| map_sqlite_err(err, "thread"))?;
+
+            tx.execute(
+                "UPDATE bots SET home_thread_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_home_tid.0, now, bot.id.0],
+            )
+            .map_err(|err| map_sqlite_err(err, "bot"))?;
+
+            let archived_topic = if let Some(ref old_tid) = bot.home_thread_id {
+                let explicit_title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(80).collect::<String>());
+                let topic_title = explicit_title
+                    .or_else(|| infer_topic_title_from_events(&tx, old_tid))
+                    .unwrap_or_else(|| {
+                        let stamp = chrono::Local::now().format("%m-%d %H:%M");
+                        format!("历史话题 · {stamp}")
+                    });
+
+                tx.execute(
+                    "UPDATE threads
+                     SET thread_kind = 'bot-side-task',
+                         task_state = 'archived',
+                         archived_at = COALESCE(archived_at, ?1),
+                         title = ?2,
+                         parent_thread_id = NULL,
+                         updated_at = ?1
+                     WHERE id = ?3",
+                    params![now, topic_title, old_tid.0],
+                )
+                .map_err(|err| map_sqlite_err(err, "thread"))?;
+
+                get_bot_task_conn(&tx, old_tid)?
+            } else {
+                None
+            };
+
+            let updated_bot = get_bot_conn(&tx, &bot.id)?.ok_or_else(|| StorageError::NotFound {
+                entity: "bot",
+                id: bot.id.0.clone(),
+            })?;
+            tx.commit()?;
+            Ok(RotatedBotTopic {
+                bot: updated_bot,
+                home_thread_id: new_home_tid,
+                archived_topic,
+            })
+        })
+        .await
+    }
+
     /// Creates a Bot side thread (`bot-side-task`, `bot-routine`, or `bot-channel`) in `threads`.
     pub async fn create_bot_side_thread(
         &self,
@@ -6998,6 +7183,32 @@ mod tests {
         assert_eq!(still_paused.next_run_at, None);
 
         storage.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn bot_channel_dispatch_schema_is_initialized_independently() {
+        let mut conn = Connection::open_in_memory().expect("open test database");
+        conn.execute_batch(SCHEMA_V1_SQL).expect("apply schema v1");
+        ensure_bots_schema(&mut conn).expect("initialize Bot tables");
+
+        // A channel table can already exist when the dispatch ledger still needs initialization.
+        conn.execute_batch("DROP TABLE bot_channel_dispatches;")
+            .expect("remove dispatch table from the in-memory fixture");
+        ensure_bots_schema(&mut conn).expect("initialize dispatch ledger");
+        ensure_bots_schema(&mut conn).expect("initialize idempotently");
+
+        let objects: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE tbl_name = 'bot_channel_dispatches' AND sql IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("inspect dispatch schema");
+        assert_eq!(
+            objects, 4,
+            "dispatch table and its three indexes must exist"
+        );
     }
 
     #[tokio::test]

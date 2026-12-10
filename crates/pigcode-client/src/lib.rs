@@ -853,7 +853,8 @@ impl ClientStore {
             | HostEvent::BotConnectorChanged { .. }
             | HostEvent::BotConnectorPairingChanged { .. }
             | HostEvent::BotChannelChanged { .. }
-            | HostEvent::BotChannelMessageAppended { .. } => {
+            | HostEvent::BotChannelMessageAppended { .. }
+            | HostEvent::BotChannelDispatchChanged { .. } => {
                 let effective_host = host_id
                     .cloned()
                     .or_else(|| match &event {
@@ -874,6 +875,9 @@ impl ClientStore {
                         }
                         HostEvent::BotChannelMessageAppended { message } => {
                             Some(message.host_id.clone())
+                        }
+                        HostEvent::BotChannelDispatchChanged { dispatch } => {
+                            Some(dispatch.host_id.clone())
                         }
                         _ => None,
                     })
@@ -1231,6 +1235,7 @@ mod tests {
                     id: ProjectId("p_rem".into()),
                     name: "relay".into(),
                     root_path: Some("/srv/relay".into()),
+                    is_git: None,
                     created_at: "2026-12-01T00:00:00Z".into(),
                     archived_at: None,
                 },

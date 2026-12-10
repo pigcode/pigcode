@@ -13,11 +13,14 @@ pub mod drawer;
 pub mod list;
 pub mod transcript;
 
-use pigcode_protocol::{BotAvatarConfig, BotPermissionLevel, BotSummary, HostId, ProjectId};
+use pigcode_protocol::{BotAvatarConfig, BotPermissionLevel, BotSummary, ProjectId};
 use rune::{Color, El, ScrollSpec, col, el, hairline, icon, row, text};
 use rune_kit::{Switch, TextArea, TextInput, scrim};
 
-use crate::state::{BOT_AVATAR_COLORS, BotPolicyConfirmKind, DesktopState, PrimaryNav};
+use crate::bots_types::BotCreateAgentStatus;
+use crate::state::{
+    BOT_AVATAR_COLORS, BotPolicyConfirmKind, DesktopState, PrimaryNav, SettingsSection,
+};
 use crate::ui::icons;
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, pill_primary_btn, pill_secondary_btn,
@@ -458,7 +461,7 @@ fn mount_permission_confirm_modal(state: &DesktopState, t: &PigcodeTheme, layer:
     );
 }
 
-/// Confirmation modal before `+ -> 开启新对话` clears visible Bot chat history and compacts context.
+/// Confirmation modal before `+ -> 开启新话题` rotates the Bot's main conversation to a fresh thread.
 fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     if !state.bots.clear_history_modal_open {
         return;
@@ -477,7 +480,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
     let dialog = col()
         .key("bot-clear-history-dialog")
         .role("dialog")
-        .label("确认开启新对话")
+        .label("确认开启新话题")
         .w(400.0)
         .max_w(440.0)
         .padding(20.0)
@@ -494,7 +497,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
                 .center_y()
                 .child(icon(&icons::REFRESH, 16.0).color(t.text_secondary))
                 .child(
-                    text("开启新对话")
+                    text("开启新话题")
                         .font(t.ty_ui_semibold)
                         .color(t.text_primary)
                         .grow(1.0),
@@ -502,7 +505,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
         )
         .child(
             text(format!(
-                "确定清空「{bot_name}」当前对话视图并压缩上下文？长期记忆 (MEMORY.md) 与工作项不受影响。"
+                "确定为「{bot_name}」开启新话题？当前主对话将归档保存到顶部「已归档」可随时回访，新话题将以全新空白上下文启动；SOUL、长期记忆 (MEMORY.md) 与工作项继续保留。"
             ))
             .font(t.ty_caption)
             .color(t.text_secondary)
@@ -525,11 +528,11 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
                 ))
                 .child(pill_primary_btn(
                     "bot-clear-history-confirm-btn",
-                    "确认开启新对话",
+                    "确认开启新话题",
                     t,
                     |s| {
                         s.bots.clear_history_modal_open = false;
-                        s.clear_active_bot_chat_history();
+                        s.start_new_bot_topic();
                     },
                 )),
         );
@@ -555,34 +558,17 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .fill(Color::BLACK.alpha(scrim_alpha)),
     );
 
-    let target_hid = HostId(draft.host_id.clone());
-    let host_agents: Vec<(String, String, Option<String>, Option<String>)> = state
-        .store
-        .host_slot(&target_hid)
-        .map(|slot| {
-            slot.agents
-                .iter()
-                .filter(|a| a.enabled)
-                .map(|a| {
-                    let default_model = a
-                        .default_model_id
-                        .clone()
-                        .filter(|m| !a.hidden_models.iter().any(|h| h == m));
-                    (
-                        a.display_name.clone(),
-                        a.agent_id.clone(),
-                        Some(a.id.clone()),
-                        default_model,
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let target_hid = state.bot_create_target_host();
+    let host_agents = state.bot_create_agent_options();
+    let selected_agent = state.bot_create_selected_agent();
+    let can_submit = !draft.submitting
+        && selected_agent
+            .is_some_and(|agent| BotCreateAgentStatus::from_instance(agent).can_create());
 
     let host_projects: Vec<(ProjectId, String)> = state
         .projects
         .iter()
-        .filter(|p| p.host_id == draft.host_id || draft.host_id.is_empty())
+        .filter(|p| p.host_id == target_hid.0)
         .map(|p| (ProjectId(p.id.clone()), p.name.clone()))
         .collect();
 
@@ -607,26 +593,12 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     Color::TRANSPARENT
                 })
                 .on_press(move |s: &mut DesktopState| {
-                    if s.bots.create_draft.host_id != hid_str {
-                        s.bots.create_draft.host_id = hid_str.clone();
-                        s.bots.create_draft.linked_project_ids.clear();
-                        if let Some(inst) =
-                            s.store
-                                .host_slot(&HostId(hid_str.clone()))
-                                .and_then(|slot| {
-                                    slot.agents
-                                        .iter()
-                                        .find(|a| a.enabled && a.available)
-                                        .or_else(|| slot.agents.iter().find(|a| a.enabled))
-                                })
-                        {
-                            s.bots.create_draft.agent_id = inst.agent_id.clone();
-                            s.bots.create_draft.instance_id = Some(inst.id.clone());
-                            s.bots.create_draft.model_id = inst
-                                .default_model_id
-                                .clone()
-                                .filter(|m| !inst.hidden_models.iter().any(|h| h == m));
-                        }
+                    let draft = &mut s.bots.create_draft;
+                    if !draft.submitting && draft.host_id != hid_str {
+                        draft.host_id = hid_str.clone();
+                        draft.linked_project_ids.clear();
+                        draft.instance_id = None;
+                        draft.error = None;
                     }
                 })
                 .child(el().size(6.0, 6.0).radius(3.0).fill(host.dot.color(t.dark)))
@@ -679,46 +651,80 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
     }
 
     let mut agents_bar = row().w_full().gap(4.0).center_y().flex_wrap();
-    if host_agents.is_empty() {
-        agents_bar = agents_bar.child(
-            text(format!("默认：{}", draft.agent_id))
-                .font(t.ty_caption)
-                .color(t.text_muted),
-        );
-    } else {
-        for (label, agent_id, inst_id, model_id) in host_agents {
-            let active = draft.instance_id == inst_id
-                || (draft.instance_id.is_none() && draft.agent_id == agent_id);
-            let key_id = inst_id.as_deref().unwrap_or(agent_id.as_str()).to_owned();
-            let mut chip = el()
-                .key(format!("bot-create-agent-{key_id}"))
-                .role("button")
+    for agent in host_agents.iter().filter(|agent| agent.enabled) {
+        let status = BotCreateAgentStatus::from_instance(agent);
+        let active = selected_agent.is_some_and(|selected| selected.id == agent.id);
+        let selectable = status.can_create() && !draft.submitting;
+        let instance_id = agent.id.clone();
+        let label = if matches!(status, BotCreateAgentStatus::Ready) {
+            agent.display_name.clone()
+        } else {
+            format!("{} · {}", agent.display_name, status.label())
+        };
+        let mut chip = el()
+            .key(format!("bot-create-agent-{instance_id}"))
+            .role("button")
+            .label(label.clone())
+            .disabled(!selectable)
+            .h(28.0)
+            .px(10.0)
+            .radius(8.0)
+            .center()
+            .fill(if active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(text(label).font(t.ty_caption).color(if active {
+                t.text_primary
+            } else {
+                t.text_muted
+            }));
+
+        if selectable {
+            chip = chip
                 .cursor(t.interactive_cursor())
-                .h(28.0)
-                .px(10.0)
-                .radius(8.0)
-                .center()
-                .fill(if active {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
                 .on_press(move |s: &mut DesktopState| {
-                    s.bots.create_draft.agent_id = agent_id.clone();
-                    s.bots.create_draft.instance_id = inst_id.clone();
-                    s.bots.create_draft.model_id = model_id.clone();
-                })
-                .child(text(label).font(t.ty_caption).color(if active {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                }));
+                    let draft = &mut s.bots.create_draft;
+                    draft.instance_id = Some(instance_id.clone());
+                    draft.error = None;
+                });
             if !active {
                 chip = chip.hover(t.hover).press(t.selected);
             }
-            agents_bar = agents_bar.child(instant_interactive(chip));
         }
+        agents_bar = agents_bar.child(instant_interactive(chip));
     }
+    let agents_header = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("默认 Agent")
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .grow(1.0),
+        )
+        .children((!draft.submitting).then(|| {
+            pill_secondary_btn(
+                "bot-create-agent-settings",
+                "Agent 设置",
+                None,
+                false,
+                t,
+                |s| {
+                    let host_id = s.bot_create_target_host().0;
+                    let host_name = s.host_meta(&host_id).map(|host| host.name.clone());
+                    if host_id != s.settings.active_host_id
+                        && let Some(host_name) = host_name
+                    {
+                        s.select_settings_host(host_id, host_name);
+                    }
+                    s.bots.dismiss_create_bot_modal();
+                    s.open_settings(SettingsSection::Agents);
+                },
+            )
+        }));
 
     let perm_pill = build_inline_choice_pill(
         "bot-create-perm-pill",
@@ -842,8 +848,14 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             col()
                 .w_full()
                 .gap(5.0)
-                .child(text("默认 Agent").font(t.ty_caption).color(t.text_muted))
-                .child(agents_bar),
+                .child(agents_header)
+                .child(agents_bar)
+                .children((!draft.submitting && !can_submit).then(|| {
+                    text("请先选择可用 Agent，或在设置中完成安装与认证。")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .wrap()
+                })),
         )
         .child(
             row()
@@ -870,6 +882,28 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
     if let Some(err) = &draft.error {
         body = body.child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
     }
+
+    let submit_button = if can_submit {
+        pill_primary_btn("bot-create-submit-btn", "创建", t, |s| {
+            s.submit_create_bot()
+        })
+    } else {
+        let label = if draft.submitting {
+            "创建中…"
+        } else {
+            "创建"
+        };
+        el().key("bot-create-submit-btn")
+            .role("button")
+            .label(label)
+            .disabled(true)
+            .h(32.0)
+            .px(14.0)
+            .radius(16.0)
+            .center()
+            .fill(t.selected)
+            .child(text(label).font(t.ty_caption).color(t.text_muted))
+    };
 
     let dialog = col()
         .key("bot-create-dialog")
@@ -924,16 +958,7 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     t,
                     |s| s.bots.dismiss_create_bot_modal(),
                 ))
-                .child(pill_primary_btn(
-                    "bot-create-submit-btn",
-                    if draft.submitting {
-                        "创建中…"
-                    } else {
-                        "创建"
-                    },
-                    t,
-                    |s| s.submit_create_bot(),
-                )),
+                .child(submit_button),
         );
 
     layer.push(
@@ -990,7 +1015,7 @@ fn mount_create_side_task_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                 Color::TRANSPARENT
             })
             .on_press(move |s: &mut DesktopState| {
-                s.bots.side_task_draft.project_id = pid.clone();
+                s.set_side_task_project(pid.clone());
             })
             .child(text(label).font(t.ty_caption).color(if active {
                 t.text_primary
@@ -1002,6 +1027,58 @@ fn mount_create_side_task_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
         }
         proj_bar = proj_bar.child(instant_interactive(chip));
     }
+
+    let selected_project = draft.project_id.as_ref().and_then(|pid| {
+        state
+            .projects
+            .iter()
+            .find(|p| p.host_id == bot.host_id.0 && p.id == pid.0)
+    });
+    let supports_worktree =
+        state.side_task_project_supports_worktree(&bot.host_id, draft.project_id.as_ref());
+    let run_dir_summary = match selected_project {
+        None => "运行目录：Bot 专属主目录（BotHome），轻量直跑，无需 Git Worktree。".to_owned(),
+        Some(proj) if !proj.is_git => {
+            let dir_label = proj.root_path.as_deref().unwrap_or(proj.name.as_str());
+            format!(
+                "运行目录：{dir_label}（非 Git 仓库，将直接在目录中运行，不支持 Worktree 与 Checkpoint）。"
+            )
+        }
+        Some(proj) => {
+            let dir_label = proj.root_path.as_deref().unwrap_or(proj.name.as_str());
+            let branch_part = proj
+                .default_branch
+                .as_deref()
+                .map(|b| format!(" · 分支 {b}"))
+                .unwrap_or_default();
+            if draft.use_worktree {
+                format!(
+                    "运行目录：{dir_label}{branch_part}（将创建独立 Git Worktree，完成后可查看 Diff 与 Checkpoint 检查点）。"
+                )
+            } else {
+                format!("运行目录：{dir_label}{branch_part}（将在当前工作区目录直接运行）。")
+            }
+        }
+    };
+
+    let worktree_control = if supports_worktree {
+        Switch::new(draft.use_worktree)
+            .flat()
+            .label("自动隔离 Git Worktree")
+            .hide_label()
+            .on_toggle(|s: &mut DesktopState| {
+                s.bots.side_task_draft.use_worktree = !s.bots.side_task_draft.use_worktree;
+            })
+            .build(&t.kit)
+    } else {
+        el().key("bot-side-wt-disabled-pill")
+            .h(22.0)
+            .px(8.0)
+            .radius(11.0)
+            .center()
+            .fill(t.field_bg)
+            .child(text("不可用").font(t.ty_small).color(t.text_muted))
+    };
 
     let mut body = col()
         .w_full()
@@ -1056,6 +1133,30 @@ fn mount_create_side_task_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
         )
         .child(
             row()
+                .key("bot-side-task-dir-hint")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(7.0)
+                .items_start()
+                .radius(9.0)
+                .fill(t.field_bg)
+                .child(
+                    el().pt(1.5)
+                        .child(icon(&icons::FOLDER, 12.5).color(t.text_muted)),
+                )
+                .child(
+                    text(run_dir_summary)
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        )
+        .child(
+            row()
                 .w_full()
                 .center_y()
                 .gap(12.0)
@@ -1063,28 +1164,25 @@ fn mount_create_side_task_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                     col()
                         .grow(1.0)
                         .gap(2.0)
+                        .child(text("自动隔离 Git Worktree").font(t.ty_ui_medium).color(
+                            if supports_worktree {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            },
+                        ))
                         .child(
-                            text("自动隔离 Git Worktree")
-                                .font(t.ty_ui_medium)
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            text("在独立分支工作树中执行代码修改，不干扰主工作区")
-                                .font(t.ty_caption)
-                                .color(t.text_muted),
+                            text(if supports_worktree {
+                                "在独立分支工作树中执行代码修改，不干扰主工作区"
+                            } else {
+                                "仅绑定有效 Git 项目时支持自动隔离 Worktree 与 Checkpoint"
+                            })
+                            .font(t.ty_caption)
+                            .color(t.text_muted)
+                            .wrap(),
                         ),
                 )
-                .child(
-                    Switch::new(draft.use_worktree)
-                        .flat()
-                        .label("自动隔离 Git Worktree")
-                        .hide_label()
-                        .on_toggle(|s: &mut DesktopState| {
-                            s.bots.side_task_draft.use_worktree =
-                                !s.bots.side_task_draft.use_worktree;
-                        })
-                        .build(&t.kit),
-                ),
+                .child(worktree_control),
         );
 
     if let Some(err) = &draft.error {

@@ -4626,12 +4626,12 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("开启新对话")
+                            text("开启新话题")
                                 .font(t.ty_ui_medium)
                                 .color(t.text_primary),
                         )
                         .child(
-                            text("压缩当前上下文并以干净视图开始新话题")
+                            text("归档当前主对话并以全新空白上下文开始新话题（原话题可随时回访）")
                                 .font(t.ty_caption)
                                 .color(t.text_muted)
                                 .wrap(),
@@ -4639,7 +4639,7 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                 )
                 .child(pill_secondary_btn(
                     "bot-advanced-new-chat-btn",
-                    "新对话",
+                    "新话题",
                     Some(&icons::REFRESH),
                     false,
                     t,
@@ -4658,11 +4658,11 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                 .gap(8.0)
                 .child(
                     text(format!(
-                        "确定清空「{}」当前对话视图并压缩上下文？长期记忆 (MEMORY.md) 不受影响。",
+                        "确定为「{}」开启新话题？当前主对话将归档保存以供回访；SOUL、长期记忆 (MEMORY.md) 与工作项继续保留。",
                         bot.name
                     ))
                     .font(t.ty_caption)
-                    .color(t.danger)
+                    .color(t.text_secondary)
                     .wrap(),
                 )
                 .child(
@@ -4679,10 +4679,10 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                         ))
                         .child(quiet_text_btn(
                             "bot-advanced-clear-confirm-btn",
-                            "确认清空",
-                            t.danger,
+                            "确认开启新话题",
+                            t.primary_bg,
                             t,
-                            |s| s.clear_active_bot_chat_history(),
+                            |s| s.start_new_bot_topic(),
                         )),
                 ),
         );

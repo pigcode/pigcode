@@ -35,6 +35,7 @@ class PairingPage extends ConsumerStatefulWidget {
 
 class _PairingPageState extends ConsumerState<PairingPage> {
   late _PairingInputMode _mode;
+  bool _cameraArmed = false;
   late final TextEditingController _jsonController;
   late final TextEditingController _deviceNameController;
   late final ConnectionNotifier _connectionNotifier;
@@ -153,7 +154,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
         Text(
           widget.isRelayUpdate
               ? '请扫描或粘贴目标主机生成的最新中继配对二维码（手机端配对仅经中继验证可达性）。'
-              : '请在桌面端或远程主机上发起手机端配对，扫描二维码或粘贴配对 JSON。',
+              : '手机端配对需先在主机启用并配置中继，再扫描二维码或粘贴配对 JSON。',
           style: TextStyle(fontSize: 13.5, height: 1.5, color: c.textSecondary),
         ),
         const SizedBox(height: 16),
@@ -176,6 +177,9 @@ class _PairingPageState extends ConsumerState<PairingPage> {
           onChanged: (value) {
             setState(() {
               _mode = value;
+              if (_mode != _PairingInputMode.scan) {
+                _cameraArmed = false;
+              }
             });
           },
         ),
@@ -218,13 +222,86 @@ class _PairingPageState extends ConsumerState<PairingPage> {
               border: Border.all(color: c.hairline, width: 0.5),
             ),
             clipBehavior: Clip.antiAlias,
-            child: scannerBuilder(context, (raw) {
-              unawaited(_submitRawPayload(raw));
-            }),
+            child: _cameraArmed
+                ? scannerBuilder(context, (raw) {
+                    unawaited(_submitRawPayload(raw));
+                  })
+                : Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.qr_code_scanner_rounded,
+                            size: 40,
+                            color: c.textSecondary,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            '点击下方按钮后才请求相机权限',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '相机仅用于扫描主机配对二维码；如不方便授予权限，可直接切换到「粘贴配对 JSON」。',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              height: 1.45,
+                              color: c.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          FilledButton.icon(
+                            key: const ValueKey<String>(
+                              'pairing-enable-camera-button',
+                            ),
+                            onPressed: () {
+                              setState(() {
+                                _cameraArmed = true;
+                              });
+                            },
+                            icon: const Icon(
+                              Icons.photo_camera_outlined,
+                              size: 17,
+                            ),
+                            label: const Text('开启相机扫码'),
+                          ),
+                          const SizedBox(height: 6),
+                          TextButton(
+                            key: const ValueKey<String>(
+                              'pairing-switch-to-paste-button',
+                            ),
+                            onPressed: () {
+                              setState(() {
+                                _mode = _PairingInputMode.paste;
+                                _cameraArmed = false;
+                              });
+                            },
+                            child: Text(
+                              '改用粘贴配对 JSON',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: c.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
           ),
           const SizedBox(height: 12),
           Text(
-            '将主机显示的手机端配对二维码置于取景框内，识别后自动进入 6 位核对码确认步骤。',
+            _cameraArmed
+                ? '将主机显示的手机端配对二维码置于取景框内，识别后自动进入 6 位核对码确认步骤。'
+                : '进入页面不会自动弹出相机权限；你可按需开启扫码，或随时粘贴主机复制的配对 JSON。',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 12.5, height: 1.5, color: c.textMuted),
           ),

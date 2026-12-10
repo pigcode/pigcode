@@ -2099,7 +2099,7 @@ impl RunScheduler {
         ))
     }
 
-    fn busy_run_for_thread(&self, thread_id: &ThreadId) -> Option<RunId> {
+    pub(crate) fn busy_run_for_thread(&self, thread_id: &ThreadId) -> Option<RunId> {
         let guard = self
             .inner
             .pool

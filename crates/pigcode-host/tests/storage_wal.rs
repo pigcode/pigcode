@@ -117,6 +117,7 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "attachments",
         "bot_action_approvals",
         "bot_audit_events",
+        "bot_channel_dispatches",
         "bot_channel_members",
         "bot_channel_messages",
         "bot_channels",

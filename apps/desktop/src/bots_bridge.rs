@@ -11,7 +11,7 @@ use pigcode_protocol::{
     BotDocReadParams, BotDocWriteParams, BotGetParams, BotLearningClearGuardsParams,
     BotLearningListParams, BotLearningReviewParams, BotListParams, BotRoutineIdParams,
     BotRoutineListParams, BotSkillDeleteParams, BotSkillListParams, BotTaskListParams,
-    HostDesktopActivityParams,
+    BotTopicNewParams, HostDesktopActivityParams,
 };
 use tracing::{debug, warn};
 
@@ -1296,23 +1296,26 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::BotChannelMessages {
             host_id,
             channel_id,
+            before_message_id,
         } => match resolve_rpc_target(ctx, &host_id) {
             Ok(target) => {
                 let emitter = ctx.emitter.clone();
                 let hid = host_id.clone();
                 let cid = channel_id.clone();
+                let cursor = before_message_id.clone();
                 drop(tokio::spawn(async move {
                     let result = target
                         .bot_channel_messages(&BotChannelMessagesParams {
                             channel_id: cid.clone(),
-                            limit: Some(120),
+                            limit: Some(80),
+                            before_message_id: cursor.clone(),
                         })
                         .await
-                        .map(|r| r.messages)
                         .map_err(|e| e.to_string());
                     emitter.send(BridgeEvent::BotChannelMessagesLoaded {
                         host_id: hid,
                         channel_id: cid,
+                        before_message_id: cursor,
                         result,
                     });
                 }));
@@ -1320,12 +1323,14 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
             Err(err) => ctx.emitter.send(BridgeEvent::BotChannelMessagesLoaded {
                 host_id,
                 channel_id,
+                before_message_id,
                 result: Err(err),
             }),
         },
         BridgeCommand::BotChannelSend { host_id, params } => {
             let channel_id = params.channel_id.clone();
             let text = params.text.clone();
+            let explicit_mention_bot_ids = params.explicit_mention_bot_ids.clone();
             match resolve_rpc_target(ctx, &host_id) {
                 Ok(target) => {
                     let emitter = ctx.emitter.clone();
@@ -1339,6 +1344,7 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                             host_id: hid,
                             channel_id,
                             text,
+                            explicit_mention_bot_ids,
                             result,
                         });
                     }));
@@ -1347,10 +1353,69 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                     host_id,
                     channel_id,
                     text,
+                    explicit_mention_bot_ids,
                     result: Err(err),
                 }),
             }
         }
+        BridgeCommand::BotChannelRetry { host_id, params } => {
+            let channel_id = params.channel_id.clone();
+            let message_id = params.message_id.clone();
+            match resolve_rpc_target(ctx, &host_id) {
+                Ok(target) => {
+                    let emitter = ctx.emitter.clone();
+                    let hid = host_id.clone();
+                    drop(tokio::spawn(async move {
+                        let result = target
+                            .bot_channel_retry(&params)
+                            .await
+                            .map_err(|e| e.to_string());
+                        emitter.send(BridgeEvent::BotChannelRetried {
+                            host_id: hid,
+                            channel_id,
+                            message_id,
+                            result,
+                        });
+                    }));
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::BotChannelRetried {
+                    host_id,
+                    channel_id,
+                    message_id,
+                    result: Err(err),
+                }),
+            }
+        }
+        BridgeCommand::BotTopicNew {
+            host_id,
+            bot_id,
+            title,
+        } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                let hid = host_id.clone();
+                let bid = bot_id.clone();
+                drop(tokio::spawn(async move {
+                    let result = target
+                        .bot_topic_new(&BotTopicNewParams {
+                            bot_id: bid.clone(),
+                            title,
+                        })
+                        .await
+                        .map_err(|e| e.to_string());
+                    emitter.send(BridgeEvent::BotTopicCreated {
+                        host_id: hid,
+                        bot_id: bid,
+                        result,
+                    });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::BotTopicCreated {
+                host_id,
+                bot_id,
+                result: Err(err),
+            }),
+        },
         BridgeCommand::HostDesktopActivity {
             idle_secs,
             window_focused,

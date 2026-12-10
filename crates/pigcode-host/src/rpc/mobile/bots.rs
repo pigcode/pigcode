@@ -3,7 +3,7 @@
 //! host filesystem paths are unconditionally stripped).
 
 use pigcode_protocol::bots::{
-    BotChannelListParams, BotChannelMessagesParams, BotChannelSendParams,
+    BotChannelListParams, BotChannelMessagesParams, BotChannelRetryParams, BotChannelSendParams,
     BotConnectorPairingListParams, BotConnectorPairingResolveParams, BotDetail, BotEstopSetParams,
     BotEstopStatus, BotGetParams, BotGetResult, BotItemAnswerParams, BotItemAnswerResult,
     BotItemListParams, BotItemSnoozeParams, BotItemSnoozeResult, BotItemSummary,
@@ -11,7 +11,7 @@ use pigcode_protocol::bots::{
     BotRoutineListParams, BotRoutineListResult, BotRoutineRunNowResult, BotRoutineRunSummary,
     BotRoutineSummary, BotRoutineToggleParams, BotRoutineToggleResult, BotSummary,
     BotTaskArchiveParams, BotTaskArchiveResult, BotTaskCreateParams, BotTaskCreateResult,
-    BotTaskListParams, BotTaskListResult, BotTaskSummary, InitiatorKind,
+    BotTaskListParams, BotTaskListResult, BotTaskSummary, BotTopicNewParams, InitiatorKind,
 };
 use pigcode_protocol::domain::{DeviceRole, sanitize_host_paths_for_mobile};
 use pigcode_protocol::rpc::{ErrorCode, RpcMessage};
@@ -1120,6 +1120,11 @@ pub(crate) async fn handle_bot_channel_send(
     match service.send_bot_channel_message(parsed).await {
         Ok(mut res) => {
             res.message = res.message.for_role(DeviceRole::Mobile);
+            res.dispatches = res
+                .dispatches
+                .into_iter()
+                .map(|d| d.for_role(DeviceRole::Mobile))
+                .collect();
             res.skipped_reasons = res
                 .skipped_reasons
                 .into_iter()
@@ -1127,6 +1132,62 @@ pub(crate) async fn handle_bot_channel_send(
                 .collect();
             rpc_ok(id, &res)
         }
+        Err(err) => map_bot_error(id, err),
+    }
+}
+
+/// Handles `bot.channel.retry` with strict `DeviceRole::Mobile` path redaction.
+pub(crate) async fn handle_bot_channel_retry(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: BotChannelRetryParams = match parse_required_params(&id, params) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_non_empty_id(&id, &parsed.channel_id.0, "channelId") {
+        return resp;
+    }
+    if let Err(resp) = check_non_empty_id(&id, &parsed.message_id.0, "messageId") {
+        return resp;
+    }
+    let service = match require_bot_service(dispatcher, &id) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match service.retry_bot_channel_dispatch(parsed).await {
+        Ok(mut res) => {
+            res.dispatches = res
+                .dispatches
+                .into_iter()
+                .map(|d| d.for_role(DeviceRole::Mobile))
+                .collect();
+            rpc_ok(id, &res)
+        }
+        Err(err) => map_bot_error(id, err),
+    }
+}
+
+/// Handles `bot.topic.new` with strict `DeviceRole::Mobile` path redaction.
+pub(crate) async fn handle_bot_topic_new(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: BotTopicNewParams = match parse_required_params(&id, params) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_non_empty_id(&id, &parsed.bot_id.0, "botId") {
+        return resp;
+    }
+    let service = match require_bot_service(dispatcher, &id) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match service.start_new_bot_topic(parsed).await {
+        Ok(res) => rpc_ok(id, &res.for_role(DeviceRole::Mobile)),
         Err(err) => map_bot_error(id, err),
     }
 }

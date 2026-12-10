@@ -20,25 +20,26 @@ use crate::admin::{
 use crate::bots::{
     BotAvatarConfig, BotBackupModel, BotChangedParams, BotChannelAuthorKind,
     BotChannelChangedParams, BotChannelCreateParams, BotChannelCreateResult,
-    BotChannelDeleteParams, BotChannelDeleteResult, BotChannelId, BotChannelListParams,
+    BotChannelDeleteParams, BotChannelDeleteResult, BotChannelDispatch,
+    BotChannelDispatchChangedParams, BotChannelDispatchStatus, BotChannelId, BotChannelListParams,
     BotChannelListResult, BotChannelMessage, BotChannelMessageAppendedParams, BotChannelMessageId,
-    BotChannelMessagesParams, BotChannelMessagesResult, BotChannelSendParams, BotChannelSendResult,
-    BotChannelSummary, BotChannelUpdateParams, BotChannelUpdateResult, BotCodeWorktreeMode,
-    BotConnectorChangedParams, BotConnectorConnectionState, BotConnectorDeleteParams,
-    BotConnectorDeleteResult, BotConnectorDirection, BotConnectorDispatchInboundParams,
-    BotConnectorDispatchInboundResult, BotConnectorEventId, BotConnectorEventStatus,
-    BotConnectorEventSummary, BotConnectorEventsParams, BotConnectorEventsResult, BotConnectorId,
-    BotConnectorKind, BotConnectorListParams, BotConnectorListResult,
-    BotConnectorPairingChangedParams, BotConnectorPairingListParams, BotConnectorPairingListResult,
-    BotConnectorPairingResolveParams, BotConnectorPairingResolveResult, BotConnectorPairingStatus,
-    BotConnectorPairingSummary, BotConnectorSummary, BotConnectorTestParams,
-    BotConnectorTestResult, BotConnectorTransport, BotConnectorUpsertParams,
-    BotConnectorUpsertResult, BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult,
-    BotDetail, BotDocReadParams, BotDocReadResult, BotDocWriteParams, BotDocWriteResult,
-    BotEstopChangedParams, BotEstopSetParams, BotEstopStatus, BotExternalActionPolicy,
-    BotGetParams, BotGetResult, BotId, BotItemAnswerParams, BotItemAnswerResult,
-    BotItemChangedParams, BotItemId, BotItemListParams, BotItemListResult, BotItemQuestion,
-    BotItemSnoozeParams, BotItemSnoozeResult, BotItemStatus, BotItemSummary,
+    BotChannelMessagesParams, BotChannelMessagesResult, BotChannelRetryParams,
+    BotChannelRetryResult, BotChannelSendParams, BotChannelSendResult, BotChannelSummary,
+    BotChannelUpdateParams, BotChannelUpdateResult, BotCodeWorktreeMode, BotConnectorChangedParams,
+    BotConnectorConnectionState, BotConnectorDeleteParams, BotConnectorDeleteResult,
+    BotConnectorDirection, BotConnectorDispatchInboundParams, BotConnectorDispatchInboundResult,
+    BotConnectorEventId, BotConnectorEventStatus, BotConnectorEventSummary,
+    BotConnectorEventsParams, BotConnectorEventsResult, BotConnectorId, BotConnectorKind,
+    BotConnectorListParams, BotConnectorListResult, BotConnectorPairingChangedParams,
+    BotConnectorPairingListParams, BotConnectorPairingListResult, BotConnectorPairingResolveParams,
+    BotConnectorPairingResolveResult, BotConnectorPairingStatus, BotConnectorPairingSummary,
+    BotConnectorSummary, BotConnectorTestParams, BotConnectorTestResult, BotConnectorTransport,
+    BotConnectorUpsertParams, BotConnectorUpsertResult, BotCreateParams, BotCreateResult,
+    BotDeleteParams, BotDeleteResult, BotDetail, BotDocReadParams, BotDocReadResult,
+    BotDocWriteParams, BotDocWriteResult, BotEstopChangedParams, BotEstopSetParams, BotEstopStatus,
+    BotExternalActionPolicy, BotGetParams, BotGetResult, BotId, BotItemAnswerParams,
+    BotItemAnswerResult, BotItemChangedParams, BotItemId, BotItemListParams, BotItemListResult,
+    BotItemQuestion, BotItemSnoozeParams, BotItemSnoozeResult, BotItemStatus, BotItemSummary,
     BotLearningChangedParams, BotLearningClearGuardsParams, BotLearningClearGuardsResult,
     BotLearningDecideParams, BotLearningDecideResult, BotLearningId, BotLearningKind,
     BotLearningListParams, BotLearningListResult, BotLearningProposal, BotLearningReviewParams,
@@ -51,8 +52,9 @@ use crate::bots::{
     BotSkillDeleteResult, BotSkillListParams, BotSkillListResult, BotSkillSummary, BotSummary,
     BotTaskArchiveParams, BotTaskArchiveResult, BotTaskChangedParams, BotTaskCreateParams,
     BotTaskCreateResult, BotTaskListParams, BotTaskListResult, BotTaskState, BotTaskSummary,
-    BotThreadKind, BotToolGrants, BotUnattendedPolicy, BotUpdateParams, BotUpdateResult,
-    HostDesktopActivityParams, HostDesktopActivityResult, InitiatorKind,
+    BotThreadKind, BotToolGrants, BotTopicNewParams, BotTopicNewResult, BotUnattendedPolicy,
+    BotUpdateParams, BotUpdateResult, HostDesktopActivityParams, HostDesktopActivityResult,
+    InitiatorKind,
 };
 use crate::domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
@@ -667,6 +669,13 @@ struct ProtocolV1Schema {
     bot_channel_send_result: BotChannelSendResult,
     bot_channel_changed_params: BotChannelChangedParams,
     bot_channel_message_appended_params: BotChannelMessageAppendedParams,
+    bot_channel_dispatch_status: BotChannelDispatchStatus,
+    bot_channel_dispatch: BotChannelDispatch,
+    bot_channel_dispatch_changed_params: BotChannelDispatchChangedParams,
+    bot_channel_retry_params: BotChannelRetryParams,
+    bot_channel_retry_result: BotChannelRetryResult,
+    bot_topic_new_params: BotTopicNewParams,
+    bot_topic_new_result: BotTopicNewResult,
 }
 
 /// Builds the canonicalized Draft 2020-12 JSON Schema for all Pigcode v1 protocol types.
@@ -1092,7 +1101,9 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "BotChannelMessageId"
         | "BotChannelAuthorKind"
         | "BotChannelSummary"
-        | "BotChannelMessage" => DartModule::Domain,
+        | "BotChannelMessage"
+        | "BotChannelDispatchStatus"
+        | "BotChannelDispatch" => DartModule::Domain,
 
         "HostStatusResult"
         | "RelayAcknowledgeParams"
@@ -1343,7 +1354,12 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "BotChannelSendParams"
         | "BotChannelSendResult"
         | "BotChannelChangedParams"
-        | "BotChannelMessageAppendedParams" => DartModule::Methods,
+        | "BotChannelMessageAppendedParams"
+        | "BotChannelDispatchChangedParams"
+        | "BotChannelRetryParams"
+        | "BotChannelRetryResult"
+        | "BotTopicNewParams"
+        | "BotTopicNewResult" => DartModule::Methods,
 
         "RelayHealthResponse"
         | "RelayProbeStatus"
@@ -2718,6 +2734,8 @@ fn render_dart_constants() -> String {
         ("botChannelList", shared::BOT_CHANNEL_LIST),
         ("botChannelMessages", shared::BOT_CHANNEL_MESSAGES),
         ("botChannelSend", shared::BOT_CHANNEL_SEND),
+        ("botTopicNew", shared::BOT_TOPIC_NEW),
+        ("botChannelRetry", shared::BOT_CHANNEL_RETRY),
     ];
     writeln!(
         out,
@@ -2778,6 +2796,10 @@ fn render_dart_constants() -> String {
         (
             "botChannelMessageAppended",
             notifications::BOT_CHANNEL_MESSAGE_APPENDED,
+        ),
+        (
+            "botChannelDispatchChanged",
+            notifications::BOT_CHANNEL_DISPATCH_CHANGED,
         ),
     ];
     writeln!(

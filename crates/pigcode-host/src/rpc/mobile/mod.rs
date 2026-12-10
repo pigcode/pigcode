@@ -24,9 +24,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use pigcode_protocol::bots::{
-    BotChangedParams, BotChannelChangedParams, BotChannelMessageAppendedParams,
-    BotConnectorPairingChangedParams, BotEstopChangedParams, BotItemChangedParams,
-    BotLearningChangedParams, BotRoutineRunChangedParams, BotTaskChangedParams,
+    BotChangedParams, BotChannelChangedParams, BotChannelDispatchChangedParams,
+    BotChannelMessageAppendedParams, BotConnectorPairingChangedParams, BotEstopChangedParams,
+    BotItemChangedParams, BotLearningChangedParams, BotRoutineRunChangedParams,
+    BotTaskChangedParams,
 };
 use pigcode_protocol::domain::{AttachmentId, DeviceRole, HostEvent, HostId, ThreadId};
 use pigcode_protocol::methods::{
@@ -879,6 +880,8 @@ impl MobileRpcDispatcher {
                 Box::pin(bots::handle_bot_channel_messages(self, id, params))
             }
             shared::BOT_CHANNEL_SEND => Box::pin(bots::handle_bot_channel_send(self, id, params)),
+            shared::BOT_CHANNEL_RETRY => Box::pin(bots::handle_bot_channel_retry(self, id, params)),
+            shared::BOT_TOPIC_NEW => Box::pin(bots::handle_bot_topic_new(self, id, params)),
             _ => return None,
         };
         Some(fut)
@@ -1698,6 +1701,16 @@ impl SubscriptionHubState {
                 };
                 if let Some(notif) =
                     encode_notification(notifications::BOT_CHANNEL_MESSAGE_APPENDED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotChannelDispatchChanged { dispatch } => {
+                let payload = BotChannelDispatchChangedParams {
+                    dispatch: dispatch.for_role(DeviceRole::Mobile),
+                };
+                if let Some(notif) =
+                    encode_notification(notifications::BOT_CHANNEL_DISPATCH_CHANGED, &payload)
                 {
                     self.broadcast_to_all(&notif, None);
                 }

@@ -1185,6 +1185,7 @@ fn bot_connector_pairing_and_mobile_redaction_roundtrip() {
         mentioned_bot_ids: vec![],
         handoff_depth: 0,
         run_id: None,
+        dispatches: vec![],
         created_at: "2026-12-07T04:00:00Z".into(),
     };
     let mobile_msg = msg.for_role(DeviceRole::Mobile);

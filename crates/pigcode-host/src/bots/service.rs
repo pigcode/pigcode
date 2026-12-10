@@ -19,9 +19,9 @@ use pigcode_protocol::{
     BotItemSnoozeParams, BotItemStatus, BotItemSummary, BotListResult, BotPermissionLevel,
     BotRoutineId, BotRoutineListResult, BotRoutineRunSummary, BotRoutineSummary,
     BotRoutineTriggerKind, BotRoutineUpsertParams, BotTaskCreateParams, BotTaskState,
-    BotTaskSummary, BotThreadKind, BotUpdateParams, HostEvent, HostId, InitiatorKind, NoticeLevel,
-    PermissionMode, ProjectId, ProjectSummary, RunId, RunStatus, SkillRef, ThreadEventPayload,
-    ThreadId, WorktreeId, WorktreeStatus,
+    BotTaskSummary, BotThreadKind, BotTopicNewParams, BotTopicNewResult, BotUpdateParams,
+    HostEvent, HostId, InitiatorKind, NoticeLevel, PermissionMode, ProjectId, ProjectSummary,
+    RunId, RunStatus, SkillRef, ThreadEventPayload, ThreadId, WorktreeId, WorktreeStatus,
 };
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -2087,6 +2087,67 @@ impl BotService {
     ///
     /// Calling this on an already-archived side thread returns idempotently without appending a
     /// duplicate `bot.task.archived` notice.
+    /// Starts a genuinely fresh Main conversation topic for a Bot (`bot.topic.new`), archiving
+    /// the previous non-empty main thread so it remains revisit-able while preserving SOUL.md,
+    /// MEMORY.md, and Work Items.
+    pub async fn start_new_bot_topic(
+        &self,
+        params: BotTopicNewParams,
+    ) -> Result<BotTopicNewResult, BotError> {
+        let bot = self.load_bot(&params.bot_id).await?;
+        ensure_bot_not_archived(&bot)?;
+        if let Some(ref old_tid) = bot.home_thread_id
+            && self.inner.scheduler.busy_run_for_thread(old_tid).is_some()
+        {
+            return Err(BotError::Conflict(
+                "当前主对话仍在运行中，请先停止或等待完成后再开启新话题".to_owned(),
+            ));
+        }
+
+        let rotated = self
+            .inner
+            .storage
+            .rotate_bot_home_thread(params.bot_id.clone(), params.title)
+            .await?;
+
+        let bot_summary = rotated.bot.into_summary(self.host_id());
+        let archived_summary = rotated
+            .archived_topic
+            .map(|task| task.into_summary(self.host_id()));
+
+        if let Some(ref archived) = archived_summary {
+            self.emit_task_changed(archived);
+        }
+        self.broadcast_event(HostEvent::BotChanged {
+            bot: bot_summary.clone(),
+            removed: false,
+        });
+        drop(
+            self.inner
+                .storage
+                .append_bot_audit_event(crate::storage::NewBotAuditEvent {
+                    bot_id: params.bot_id.clone(),
+                    run_id: None,
+                    initiator_kind: InitiatorKind::Person,
+                    initiator_ref: None,
+                    tool_name: "bot.topic.new".to_owned(),
+                    target_summary: Some(format!("homeThreadId={}", rotated.home_thread_id.0)),
+                    decision: "allow".to_owned(),
+                    reason: archived_summary
+                        .as_ref()
+                        .map(|t| format!("archived previous topic {}", t.thread_id.0)),
+                    created_at: None,
+                })
+                .await,
+        );
+
+        Ok(BotTopicNewResult {
+            bot: bot_summary,
+            home_thread_id: rotated.home_thread_id,
+            archived_topic: archived_summary,
+        })
+    }
+
     pub async fn archive_side_task(
         &self,
         bot_id: &BotId,
@@ -13470,6 +13531,7 @@ mod tests {
                 .list_bot_channel_messages(BotChannelMessagesParams {
                     channel_id: ch.id.clone(),
                     limit: Some(20),
+                    before_message_id: None,
                 })
                 .await
                 .expect("list channel messages")
@@ -13541,6 +13603,7 @@ mod tests {
                 .list_bot_channel_messages(BotChannelMessagesParams {
                     channel_id: ch.id.clone(),
                     limit: Some(20),
+                    before_message_id: None,
                 })
                 .await
                 .expect("list channel messages after resume")

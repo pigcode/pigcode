@@ -6,13 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pigcode_protocol::bots::{
     BotChannelCreateParams, BotChannelCreateResult, BotChannelDeleteParams, BotChannelDeleteResult,
-    BotChannelId, BotChannelListParams, BotChannelListResult, BotChannelMessage,
-    BotChannelMessagesParams, BotChannelMessagesResult, BotChannelSendParams, BotChannelSendResult,
-    BotChannelSummary, BotChannelUpdateParams, BotChannelUpdateResult, BotConnectorDeleteParams,
-    BotConnectorDeleteResult, BotConnectorDispatchInboundParams, BotConnectorDispatchInboundResult,
-    BotConnectorEventSummary, BotConnectorEventsParams, BotConnectorEventsResult, BotConnectorId,
-    BotConnectorListParams, BotConnectorListResult, BotConnectorPairingListParams,
-    BotConnectorPairingListResult, BotConnectorPairingResolveParams,
+    BotChannelDispatch, BotChannelDispatchStatus, BotChannelId, BotChannelListParams,
+    BotChannelListResult, BotChannelMessage, BotChannelMessageId, BotChannelMessagesParams,
+    BotChannelMessagesResult, BotChannelRetryParams, BotChannelRetryResult, BotChannelSendParams,
+    BotChannelSendResult, BotChannelSummary, BotChannelUpdateParams, BotChannelUpdateResult,
+    BotConnectorDeleteParams, BotConnectorDeleteResult, BotConnectorDispatchInboundParams,
+    BotConnectorDispatchInboundResult, BotConnectorEventSummary, BotConnectorEventsParams,
+    BotConnectorEventsResult, BotConnectorId, BotConnectorListParams, BotConnectorListResult,
+    BotConnectorPairingListParams, BotConnectorPairingListResult, BotConnectorPairingResolveParams,
     BotConnectorPairingResolveResult, BotConnectorPairingStatus, BotConnectorPairingSummary,
     BotConnectorSummary, BotConnectorTestParams, BotConnectorTestResult, BotConnectorUpsertParams,
     BotConnectorUpsertResult, BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult,
@@ -28,8 +29,8 @@ use pigcode_protocol::bots::{
     BotRoutineToggleResult, BotRoutineUpsertParams, BotRoutineUpsertResult, BotSkillDeleteParams,
     BotSkillDeleteResult, BotSkillListParams, BotSkillListResult, BotSkillSummary, BotSummary,
     BotTaskArchiveParams, BotTaskArchiveResult, BotTaskCreateParams, BotTaskCreateResult,
-    BotTaskListParams, BotTaskListResult, BotTaskSummary, BotUpdateParams, BotUpdateResult,
-    HostDesktopActivityParams, HostDesktopActivityResult,
+    BotTaskListParams, BotTaskListResult, BotTaskSummary, BotTopicNewParams, BotTopicNewResult,
+    BotUpdateParams, BotUpdateResult, HostDesktopActivityParams, HostDesktopActivityResult,
 };
 use pigcode_protocol::methods::{desktop_only, shared};
 use pigcode_protocol::{HostEvent, HostId, ThreadId};
@@ -196,6 +197,9 @@ pub struct BotsState {
     webhook_base_urls: BTreeMap<HostId, String>,
     channels: BTreeMap<(HostId, BotChannelId), BotChannelSummary>,
     channel_messages: BTreeMap<(HostId, BotChannelId), Vec<BotChannelMessage>>,
+    channel_dispatches:
+        BTreeMap<(HostId, BotChannelId, BotChannelMessageId, BotId), BotChannelDispatch>,
+    channel_pagination: BTreeMap<(HostId, BotChannelId), (bool, Option<BotChannelMessageId>)>,
     hydrated_channel_hosts: BTreeSet<HostId>,
     live_channel_upserts: BTreeSet<(HostId, BotChannelId)>,
     deleted_channel_tombstones: BTreeSet<(HostId, BotChannelId)>,
@@ -1198,6 +1202,9 @@ impl BotsState {
         let _ = self.webhook_base_urls.remove(host_id);
         self.channels.retain(|(hid, _), _| hid != host_id);
         self.channel_messages.retain(|(hid, _), _| hid != host_id);
+        self.channel_dispatches
+            .retain(|(hid, _, _, _), _| hid != host_id);
+        self.channel_pagination.retain(|(hid, _), _| hid != host_id);
         let _ = self.hydrated_channel_hosts.remove(host_id);
         self.live_channel_upserts.retain(|(hid, _)| hid != host_id);
         self.deleted_channel_tombstones
@@ -1252,6 +1259,9 @@ impl BotsState {
         let key = (host_id.clone(), channel_id.clone());
         self.channels.remove(&key);
         self.channel_messages.remove(&key);
+        self.channel_pagination.remove(&key);
+        self.channel_dispatches
+            .retain(|(hid, cid, _, _), _| !(hid == host_id && cid == channel_id));
         self.live_channel_upserts.remove(&key);
         if self.deleted_channel_tombstones.len() >= MAX_DELETED_CHANNEL_TOMBSTONES {
             self.deleted_channel_tombstones.pop_first();
@@ -1416,6 +1426,9 @@ impl BotsState {
                 if *removed {
                     self.channels.remove(&key);
                     self.channel_messages.remove(&key);
+                    self.channel_pagination.remove(&key);
+                    self.channel_dispatches
+                        .retain(|(hid, cid, _, _), _| !(hid == host_id && cid == &channel.id));
                     self.live_channel_upserts.remove(&key);
                     if self.deleted_channel_tombstones.len() >= MAX_DELETED_CHANNEL_TOMBSTONES {
                         self.deleted_channel_tombstones.pop_first();
@@ -1443,16 +1456,47 @@ impl BotsState {
                 if self.deleted_channel_tombstones.contains(&key) {
                     return;
                 }
+                for d in &message.dispatches {
+                    self.merge_channel_dispatch(host_id, d.clone());
+                }
                 let entry = self.channel_messages.entry(key.clone()).or_default();
-                if !entry.iter().any(|m| m.id == message.id) {
-                    entry.push(message.clone());
-                    if entry.len() > MAX_CACHED_CHANNEL_MESSAGES {
+                if let Some(existing) = entry.iter_mut().find(|m| m.id == message.id) {
+                    for d in &message.dispatches {
+                        merge_dispatch_into_vec(&mut existing.dispatches, d.clone());
+                    }
+                } else {
+                    let mut hydrated = message.clone();
+                    // Re-attach any early-arriving dispatches already cached for this message.
+                    for ((hid, cid, mid, _), d) in &self.channel_dispatches {
+                        if hid == host_id && cid == &message.channel_id && mid == &message.id {
+                            merge_dispatch_into_vec(&mut hydrated.dispatches, d.clone());
+                        }
+                    }
+                    entry.push(hydrated);
+                    if entry.len() > MAX_CACHED_CHANNEL_MESSAGES
+                        && !self
+                            .channel_pagination
+                            .get(&key)
+                            .is_some_and(|(_, cursor)| cursor.is_some())
+                    {
                         let excess = entry.len() - MAX_CACHED_CHANNEL_MESSAGES;
                         entry.drain(0..excess);
                     }
                 }
                 if pre_hydration {
                     self.live_channel_upserts.insert(key);
+                }
+            }
+            HostEvent::BotChannelDispatchChanged { dispatch } => {
+                let key = (host_id.clone(), dispatch.channel_id.clone());
+                if self.deleted_channel_tombstones.contains(&key) {
+                    return;
+                }
+                self.merge_channel_dispatch(host_id, dispatch.clone());
+                if let Some(msgs) = self.channel_messages.get_mut(&key)
+                    && let Some(msg) = msgs.iter_mut().find(|m| m.id == dispatch.source_message_id)
+                {
+                    merge_dispatch_into_vec(&mut msg.dispatches, dispatch.clone());
                 }
             }
             _ => {}
@@ -1861,6 +1905,40 @@ impl BotsState {
         channel_id: &BotChannelId,
         messages: Vec<BotChannelMessage>,
     ) {
+        self.merge_channel_messages_inner(host_id, channel_id, messages, false, false, None);
+    }
+
+    /// Merges a paginated `bot.channel.messages` response (`append_older == false` for initial/refresh
+    /// tail fetch; `append_older == true` when loading older history upward via `before_message_id`),
+    /// preserving chronological order, avoiding duplicates, and keeping newer dispatch states intact.
+    pub fn merge_channel_messages_page(
+        &mut self,
+        host_id: &HostId,
+        channel_id: &BotChannelId,
+        messages: Vec<BotChannelMessage>,
+        has_more: bool,
+        next_before_message_id: Option<BotChannelMessageId>,
+        is_older_page: bool,
+    ) {
+        self.merge_channel_messages_inner(
+            host_id,
+            channel_id,
+            messages,
+            is_older_page,
+            has_more,
+            next_before_message_id,
+        );
+    }
+
+    fn merge_channel_messages_inner(
+        &mut self,
+        host_id: &HostId,
+        channel_id: &BotChannelId,
+        messages: Vec<BotChannelMessage>,
+        is_older_page: bool,
+        has_more: bool,
+        next_before_message_id: Option<BotChannelMessageId>,
+    ) {
         if self.removed_hosts.contains(host_id) {
             return;
         }
@@ -1868,13 +1946,34 @@ impl BotsState {
         if self.deleted_channel_tombstones.contains(&key) {
             return;
         }
+        for msg in &messages {
+            for d in &msg.dispatches {
+                self.merge_channel_dispatch(host_id, d.clone());
+            }
+        }
         let existing = self.channel_messages.remove(&key).unwrap_or_default();
+        let existing_had_older = !is_older_page
+            && existing
+                .first()
+                .zip(messages.first())
+                .is_some_and(|(old, inc)| {
+                    (old.created_at.as_str(), old.id.0.as_str())
+                        < (inc.created_at.as_str(), inc.id.0.as_str())
+                });
         let mut by_id: BTreeMap<String, BotChannelMessage> = BTreeMap::new();
-        for msg in messages {
+        for mut msg in existing {
+            for d in &msg.dispatches {
+                self.merge_channel_dispatch(host_id, d.clone());
+            }
+            // Keep existing messages in map first; incoming snapshot updates them while merging dispatches.
+            msg.dispatches =
+                self.dispatches_for_message_vec(host_id, channel_id, &msg.id, msg.dispatches);
             by_id.insert(msg.id.0.clone(), msg);
         }
-        for msg in existing {
-            by_id.entry(msg.id.0.clone()).or_insert(msg);
+        for mut msg in messages {
+            msg.dispatches =
+                self.dispatches_for_message_vec(host_id, channel_id, &msg.id, msg.dispatches);
+            by_id.insert(msg.id.0.clone(), msg);
         }
         let mut merged: Vec<BotChannelMessage> = by_id.into_values().collect();
         merged.sort_by(|a, b| {
@@ -1882,11 +1981,101 @@ impl BotsState {
                 .cmp(&b.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        if merged.len() > MAX_CACHED_CHANNEL_MESSAGES {
-            let excess = merged.len() - MAX_CACHED_CHANNEL_MESSAGES;
+        let cap = if is_older_page || existing_had_older {
+            2_500
+        } else {
+            MAX_CACHED_CHANNEL_MESSAGES
+        };
+        if merged.len() > cap {
+            let excess = merged.len() - cap;
             merged.drain(0..excess);
         }
-        self.channel_messages.insert(key, merged);
+        self.channel_messages.insert(key.clone(), merged);
+        if is_older_page || !existing_had_older {
+            self.channel_pagination
+                .insert(key, (has_more, next_before_message_id));
+        }
+    }
+
+    fn merge_channel_dispatch(&mut self, host_id: &HostId, incoming: BotChannelDispatch) {
+        let dkey = (
+            host_id.clone(),
+            incoming.channel_id.clone(),
+            incoming.source_message_id.clone(),
+            incoming.bot_id.clone(),
+        );
+        if let Some(existing) = self.channel_dispatches.get(&dkey)
+            && !should_replace_dispatch(existing, &incoming)
+        {
+            return;
+        }
+        self.channel_dispatches.insert(dkey, incoming);
+    }
+
+    fn dispatches_for_message_vec(
+        &self,
+        host_id: &HostId,
+        channel_id: &BotChannelId,
+        message_id: &BotChannelMessageId,
+        mut seed: Vec<BotChannelDispatch>,
+    ) -> Vec<BotChannelDispatch> {
+        for ((hid, cid, mid, _), d) in &self.channel_dispatches {
+            if hid == host_id && cid == channel_id && mid == message_id {
+                merge_dispatch_into_vec(&mut seed, d.clone());
+            }
+        }
+        seed
+    }
+
+    /// Returns whether older messages exist above the currently cached page for `(host_id, channel_id)`.
+    #[must_use]
+    pub fn channel_has_more(&self, host_id: &HostId, channel_id: &BotChannelId) -> bool {
+        self.channel_pagination
+            .get(&(host_id.clone(), channel_id.clone()))
+            .is_some_and(|(more, _)| *more)
+    }
+
+    /// Returns the `before_message_id` cursor for loading the next older page in `(host_id, channel_id)`.
+    #[must_use]
+    pub fn channel_next_before_message_id(
+        &self,
+        host_id: &HostId,
+        channel_id: &BotChannelId,
+    ) -> Option<&BotChannelMessageId> {
+        self.channel_pagination
+            .get(&(host_id.clone(), channel_id.clone()))
+            .and_then(|(more, cursor)| {
+                if *more {
+                    cursor.as_ref().or_else(|| {
+                        self.channel_messages
+                            .get(&(host_id.clone(), channel_id.clone()))
+                            .and_then(|msgs| msgs.first().map(|m| &m.id))
+                    })
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Returns all currently active (`queued` or `running`) durable dispatches for `(host_id, channel_id)`.
+    #[must_use]
+    pub fn active_channel_dispatches(
+        &self,
+        host_id: &HostId,
+        channel_id: &BotChannelId,
+    ) -> Vec<&BotChannelDispatch> {
+        self.channel_dispatches
+            .iter()
+            .filter_map(|((hid, cid, _, _), d)| {
+                (hid == host_id
+                    && cid == channel_id
+                    && matches!(
+                        d.status,
+                        BotChannelDispatchStatus::Queued | BotChannelDispatchStatus::Running
+                    ))
+                .then_some(d)
+            })
+            .collect()
     }
 
     /// Returns all cached multi-Bot group channels across every connected Host, sorted by recent activity.
@@ -2387,6 +2576,42 @@ pub trait BotRpcExt: HostRpcCaller {
         params: &'a BotChannelSendParams,
     ) -> ClientRpcFuture<'a, Result<BotChannelSendResult, Self::Error>> {
         self.call_bot_typed(shared::BOT_CHANNEL_SEND, params)
+    }
+
+    fn bot_channel_retry<'a>(
+        &'a self,
+        params: &'a BotChannelRetryParams,
+    ) -> ClientRpcFuture<'a, Result<BotChannelRetryResult, Self::Error>> {
+        self.call_bot_typed(shared::BOT_CHANNEL_RETRY, params)
+    }
+
+    fn bot_topic_new<'a>(
+        &'a self,
+        params: &'a BotTopicNewParams,
+    ) -> ClientRpcFuture<'a, Result<BotTopicNewResult, Self::Error>> {
+        self.call_bot_typed(shared::BOT_TOPIC_NEW, params)
+    }
+}
+
+fn should_replace_dispatch(existing: &BotChannelDispatch, incoming: &BotChannelDispatch) -> bool {
+    if existing.run_id.is_some() && existing.run_id == incoming.run_id {
+        if existing.status.is_terminal() && !incoming.status.is_terminal() {
+            return false;
+        }
+        if !existing.status.is_terminal() && incoming.status.is_terminal() {
+            return true;
+        }
+    }
+    !is_timestamp_newer(&existing.updated_at, &incoming.updated_at)
+}
+
+fn merge_dispatch_into_vec(list: &mut Vec<BotChannelDispatch>, incoming: BotChannelDispatch) {
+    if let Some(existing) = list.iter_mut().find(|d| d.bot_id == incoming.bot_id) {
+        if should_replace_dispatch(existing, &incoming) {
+            *existing = incoming;
+        }
+    } else {
+        list.push(incoming);
     }
 }
 
@@ -3527,6 +3752,7 @@ mod tests {
                     mentioned_bot_ids: Vec::new(),
                     handoff_depth: 0,
                     run_id: None,
+                    dispatches: Vec::new(),
                     created_at: "2026-12-07T00:02:00.000Z".into(),
                 },
             },
@@ -3945,6 +4171,7 @@ mod tests {
             mentioned_bot_ids: Vec::new(),
             handoff_depth: 0,
             run_id: None,
+            dispatches: Vec::new(),
             created_at: created_at.into(),
         };
 
@@ -4824,5 +5051,190 @@ mod tests {
             state.has_item(&host, &BotItemId("item_r10_c1".into())),
             "R10-P2-5: merge_hydrated_host_items must NOT drop item_c1 after set_bot_detail pre-inserted bot_c"
         );
+    }
+
+    #[test]
+    fn bot05_and_bot07_dispatch_precedence_and_315_message_backward_pagination() {
+        use pigcode_protocol::{BotChannelAuthorKind, RunId};
+
+        let host = HostId("local".to_owned());
+        let ch_id = BotChannelId("chn_page_01".to_owned());
+        let bot_a = BotId("bot_a".to_owned());
+        let bot_b = BotId("bot_b".to_owned());
+        let mut state = BotsState::new();
+
+        // Seed channel + 315 synthetic messages split into 4 pages (newest 100, then 100, 100, 15).
+        let make_msg = |idx: usize| BotChannelMessage {
+            id: BotChannelMessageId(format!("cmsg_{idx:04}")),
+            channel_id: ch_id.clone(),
+            host_id: host.clone(),
+            author_kind: BotChannelAuthorKind::User,
+            author_bot_id: None,
+            author_name: "你".into(),
+            text: format!("message #{idx}"),
+            mentioned_bot_ids: Vec::new(),
+            handoff_depth: 0,
+            run_id: None,
+            dispatches: Vec::new(),
+            created_at: format!(
+                "2026-12-10T{:02}:{:02}:{:02}.000Z",
+                idx / 3600,
+                (idx % 3600) / 60,
+                idx % 60
+            ),
+        };
+        let all: Vec<BotChannelMessage> = (1..=315).map(make_msg).collect();
+
+        // Page 1 (latest 100: 216..=315)
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all[215..315].to_vec(),
+            true,
+            Some(BotChannelMessageId("cmsg_0216".into())),
+            false,
+        );
+        assert_eq!(state.channel_messages(&host, &ch_id).len(), 100);
+        assert!(state.channel_has_more(&host, &ch_id));
+        assert_eq!(
+            state.channel_next_before_message_id(&host, &ch_id),
+            Some(&BotChannelMessageId("cmsg_0216".into()))
+        );
+
+        // Page 2 (116..=215)
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all[115..215].to_vec(),
+            true,
+            Some(BotChannelMessageId("cmsg_0116".into())),
+            true,
+        );
+        // Page 3 (16..=115)
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all[15..115].to_vec(),
+            true,
+            Some(BotChannelMessageId("cmsg_0016".into())),
+            true,
+        );
+        // Page 4 (1..=15)
+        state.merge_channel_messages_page(&host, &ch_id, all[0..15].to_vec(), false, None, true);
+
+        let loaded = state.channel_messages(&host, &ch_id);
+        assert_eq!(
+            loaded.len(),
+            315,
+            "all 315 paginated messages must be retained"
+        );
+        assert_eq!(loaded.first().unwrap().id.0, "cmsg_0001");
+        assert_eq!(loaded.last().unwrap().id.0, "cmsg_0315");
+        assert!(!state.channel_has_more(&host, &ch_id));
+
+        // Pull-to-refresh latest page must NOT wipe out older loaded messages or cursor state!
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all[215..315].to_vec(),
+            true,
+            Some(BotChannelMessageId("cmsg_0216".into())),
+            false,
+        );
+        assert_eq!(state.channel_messages(&host, &ch_id).len(), 315);
+        assert!(!state.channel_has_more(&host, &ch_id));
+
+        // BOT-05: Dispatch lifecycle precedence via BotChannelDispatchChanged events.
+        let src_id = BotChannelMessageId("cmsg_0315".into());
+        let make_dispatch =
+            |bot: &BotId, status: BotChannelDispatchStatus, ts: &str, reason: Option<&str>| {
+                BotChannelDispatch {
+                    id: format!("disp_{}_{}", src_id.0, bot.0),
+                    host_id: host.clone(),
+                    channel_id: ch_id.clone(),
+                    source_message_id: src_id.clone(),
+                    bot_id: bot.clone(),
+                    bot_name: bot.0.clone(),
+                    run_id: Some(RunId("run_1".into())),
+                    thread_id: Some(ThreadId("th_1".into())),
+                    reply_message_id: None,
+                    status,
+                    reason: reason.map(ToOwned::to_owned),
+                    created_at: "2026-12-10T10:00:00.000Z".into(),
+                    updated_at: ts.into(),
+                }
+            };
+
+        // Bot A queued -> completed; stale running must NOT regress completed.
+        state.apply_event_at(
+            &host,
+            &HostEvent::BotChannelDispatchChanged {
+                dispatch: make_dispatch(
+                    &bot_a,
+                    BotChannelDispatchStatus::Queued,
+                    "2026-12-10T10:00:01Z",
+                    None,
+                ),
+            },
+            1_000,
+        );
+        assert_eq!(state.active_channel_dispatches(&host, &ch_id).len(), 1);
+        state.apply_event_at(
+            &host,
+            &HostEvent::BotChannelDispatchChanged {
+                dispatch: make_dispatch(
+                    &bot_a,
+                    BotChannelDispatchStatus::Completed,
+                    "2026-12-10T10:00:05Z",
+                    None,
+                ),
+            },
+            1_005,
+        );
+        state.apply_event_at(
+            &host,
+            &HostEvent::BotChannelDispatchChanged {
+                dispatch: make_dispatch(
+                    &bot_a,
+                    BotChannelDispatchStatus::Running,
+                    "2026-12-10T10:00:03Z",
+                    None,
+                ),
+            },
+            1_006,
+        );
+        assert!(state.active_channel_dispatches(&host, &ch_id).is_empty());
+
+        // Bot B fails, then user retries with a new run (newer updatedAt -> Queued replaces Failed!).
+        state.apply_event_at(
+            &host,
+            &HostEvent::BotChannelDispatchChanged {
+                dispatch: make_dispatch(
+                    &bot_b,
+                    BotChannelDispatchStatus::Failed,
+                    "2026-12-10T10:00:04Z",
+                    Some("Agent 启动失败"),
+                ),
+            },
+            1_004,
+        );
+        let mut retry_dispatch = make_dispatch(
+            &bot_b,
+            BotChannelDispatchStatus::Queued,
+            "2026-12-10T10:00:10Z",
+            None,
+        );
+        retry_dispatch.run_id = Some(RunId("run_retry_2".into()));
+        state.apply_event_at(
+            &host,
+            &HostEvent::BotChannelDispatchChanged {
+                dispatch: retry_dispatch,
+            },
+            1_010,
+        );
+        let active = state.active_channel_dispatches(&host, &ch_id);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].bot_id, bot_b);
+        assert_eq!(active[0].status, BotChannelDispatchStatus::Queued);
     }
 }

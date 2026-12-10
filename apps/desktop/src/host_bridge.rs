@@ -56,23 +56,23 @@ use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
 use pigcode_protocol::{
     AcpProbeResult, AgentAuthPhase, AgentAuthStatusResult, AgentDefaultsConfig,
     AgentFallbackNotice, AgentInstanceOption, ApprovalDecision, AttachmentId,
-    BotChannelCreateParams, BotChannelId, BotChannelListParams, BotChannelMessage,
-    BotChannelSendParams, BotChannelSendResult, BotChannelSummary, BotChannelUpdateParams,
-    BotConnectorEventSummary, BotConnectorId, BotConnectorListResult,
-    BotConnectorPairingListParams, BotConnectorPairingListResult, BotConnectorPairingResolveResult,
-    BotConnectorPairingSummary, BotConnectorSummary, BotConnectorTestResult,
-    BotConnectorUpsertParams, BotCreateParams, BotDeleteParams, BotDetail, BotDocReadResult,
-    BotDocWriteResult, BotEstopSetParams, BotEstopStatus, BotId, BotItemAnswerParams, BotItemId,
-    BotItemListParams, BotItemSnoozeParams, BotItemSummary, BotLearningClearGuardsResult,
-    BotLearningDecideParams, BotLearningDecideResult, BotLearningId, BotLearningListResult,
-    BotLearningReviewResult, BotListParams, BotListResult, BotRoutineId, BotRoutineListResult,
-    BotRoutineRunSummary, BotRoutineSummary, BotRoutineToggleParams, BotRoutineUpsertParams,
-    BotSkillSummary, BotTaskArchiveParams, BotTaskCreateParams, BotTaskSummary, BotUpdateParams,
-    CheckpointId, CheckpointSummary, CommandId, DelegatedTaskView, DeviceId, DeviceRole,
-    DeviceSummary, HostEvent, HostId, HostSummary, McpProbeSummary, McpServerEntry,
-    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId,
-    SkillDetail, SkillRef, SkillSummary, SubagentProfile, ThreadId, ThreadSummary, WorktreeId,
-    WorktreeSummary,
+    BotChannelCreateParams, BotChannelId, BotChannelListParams, BotChannelMessageId,
+    BotChannelMessagesResult, BotChannelRetryParams, BotChannelRetryResult, BotChannelSendParams,
+    BotChannelSendResult, BotChannelSummary, BotChannelUpdateParams, BotConnectorEventSummary,
+    BotConnectorId, BotConnectorListResult, BotConnectorPairingListParams,
+    BotConnectorPairingListResult, BotConnectorPairingResolveResult, BotConnectorPairingSummary,
+    BotConnectorSummary, BotConnectorTestResult, BotConnectorUpsertParams, BotCreateParams,
+    BotDeleteParams, BotDetail, BotDocReadResult, BotDocWriteResult, BotEstopSetParams,
+    BotEstopStatus, BotId, BotItemAnswerParams, BotItemId, BotItemListParams, BotItemSnoozeParams,
+    BotItemSummary, BotLearningClearGuardsResult, BotLearningDecideParams, BotLearningDecideResult,
+    BotLearningId, BotLearningListResult, BotLearningReviewResult, BotListParams, BotListResult,
+    BotRoutineId, BotRoutineListResult, BotRoutineRunSummary, BotRoutineSummary,
+    BotRoutineToggleParams, BotRoutineUpsertParams, BotSkillSummary, BotTaskArchiveParams,
+    BotTaskCreateParams, BotTaskSummary, BotTopicNewResult, BotUpdateParams, CheckpointId,
+    CheckpointSummary, CommandId, DelegatedTaskView, DeviceId, DeviceRole, DeviceSummary,
+    HostEvent, HostId, HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION,
+    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail,
+    SkillRef, SkillSummary, SubagentProfile, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,6 +130,14 @@ pub struct DesktopUiPrefs {
         deserialize_with = "crate::state::deserialize_optional_workbench_layout"
     )]
     pub workbench_layout: Option<crate::state::PersistedWorkbenchLayout>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub bot_chat_drafts: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub bot_channel_drafts: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub bot_pinned_messages: HashMap<String, Vec<crate::bots_types::BotPinnedMessage>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_welcome_dismissed: Vec<String>,
 }
 
 /// Host M3 capability status surfaced from `host.status` (APNs offline push + remote terminal).
@@ -768,10 +776,20 @@ pub enum BridgeCommand {
     BotChannelMessages {
         host_id: HostId,
         channel_id: BotChannelId,
+        before_message_id: Option<BotChannelMessageId>,
     },
     BotChannelSend {
         host_id: HostId,
         params: BotChannelSendParams,
+    },
+    BotChannelRetry {
+        host_id: HostId,
+        params: BotChannelRetryParams,
+    },
+    BotTopicNew {
+        host_id: HostId,
+        bot_id: BotId,
+        title: Option<String>,
     },
     HostDesktopActivity {
         idle_secs: u64,
@@ -1286,13 +1304,26 @@ pub enum BridgeEvent {
     BotChannelMessagesLoaded {
         host_id: HostId,
         channel_id: BotChannelId,
-        result: Result<Vec<BotChannelMessage>, String>,
+        before_message_id: Option<BotChannelMessageId>,
+        result: Result<BotChannelMessagesResult, String>,
     },
     BotChannelSent {
         host_id: HostId,
         channel_id: BotChannelId,
         text: String,
+        explicit_mention_bot_ids: Vec<BotId>,
         result: Result<BotChannelSendResult, String>,
+    },
+    BotChannelRetried {
+        host_id: HostId,
+        channel_id: BotChannelId,
+        message_id: BotChannelMessageId,
+        result: Result<BotChannelRetryResult, String>,
+    },
+    BotTopicCreated {
+        host_id: HostId,
+        bot_id: BotId,
+        result: Result<BotTopicNewResult, String>,
     },
     Toast(String),
     Error(String),
@@ -4193,6 +4224,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         | BridgeCommand::BotChannelDelete { .. }
         | BridgeCommand::BotChannelMessages { .. }
         | BridgeCommand::BotChannelSend { .. }
+        | BridgeCommand::BotChannelRetry { .. }
+        | BridgeCommand::BotTopicNew { .. }
         | BridgeCommand::HostDesktopActivity { .. }) => {
             crate::bots_bridge::dispatch_bot_command(ctx, cmd);
         }
