@@ -307,11 +307,14 @@ impl StorageHandle {
     }
 
     /// Updates a channel's name, topic, member roster, or default coordinator Bot atomically.
+    /// Updates channel metadata/members/default bot inside an `IMMEDIATE` transaction,
+    /// returning both the updated summary and the authoritative list of `(BotId, ThreadId)` pairs
+    /// whose isolated `bot-channel` threads were purged by this commit.
     pub async fn update_bot_channel(
         &self,
         host_id: &HostId,
         patch: PatchBotChannel,
-    ) -> Result<Option<BotChannelSummary>, StorageError> {
+    ) -> Result<Option<(BotChannelSummary, Vec<(BotId, ThreadId)>)>, StorageError> {
         let host_id = host_id.clone();
         self.run(move |conn| {
             let Some(existing) = load_channel_summary_sync(conn, &host_id, &patch.channel_id.0)?
@@ -326,6 +329,7 @@ impl StorageHandle {
                 Some(explicit) => explicit,
                 None => existing.default_bot_id,
             };
+            let mut purged_member_threads: Vec<(BotId, ThreadId)> = Vec::new();
             let active_members: Vec<BotId> = if let Some(ref members) = patch.member_bot_ids {
                 // Preserve dedicated channel thread bindings for retained members.
                 let mut existing_threads: std::collections::HashMap<String, Option<String>> =
@@ -363,6 +367,7 @@ impl StorageHandle {
                         && let Some(old_tid) = old_tid_opt
                     {
                         let _ = super::bots::purge_bot_channel_thread_in_tx(&tx, &old_tid)?;
+                        purged_member_threads.push((BotId(old_bid), ThreadId(old_tid)));
                     }
                 }
                 members.clone()
@@ -386,8 +391,9 @@ impl StorageHandle {
                     patch.channel_id.0,
                 ],
             )?;
+            let summary = load_channel_summary_sync(&tx, &host_id, &patch.channel_id.0)?;
             tx.commit()?;
-            load_channel_summary_sync(conn, &host_id, &patch.channel_id.0)
+            Ok(summary.map(|ch| (ch, purged_member_threads)))
         })
         .await
     }
@@ -413,43 +419,45 @@ impl StorageHandle {
     }
 
     /// Deletes a multi-Bot channel, cascades its members & messages, AND deletes all isolated
-    /// `bot-channel` Agent threads bound to its members inside the same transaction.
+    /// `bot-channel` Agent threads bound to its members inside the same `IMMEDIATE` transaction,
+    /// returning the authoritative purged `(BotId, ThreadId)` pairs for post-commit run/lease cleanup.
     pub async fn delete_bot_channel(
         &self,
         host_id: &HostId,
         channel_id: BotChannelId,
-    ) -> Result<Option<BotChannelSummary>, StorageError> {
+    ) -> Result<Option<(BotChannelSummary, Vec<(BotId, ThreadId)>)>, StorageError> {
         let host_id = host_id.clone();
         self.run(move |conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let existing = load_channel_summary_sync(&tx, &host_id, &channel_id.0)?;
+            let mut purged_member_threads: Vec<(BotId, ThreadId)> = Vec::new();
             if existing.is_some() {
-                let mut member_tids = Vec::new();
                 {
                     let mut stmt = tx.prepare(
-                        "SELECT thread_id FROM bot_channel_members
+                        "SELECT bot_id, thread_id FROM bot_channel_members
                          WHERE channel_id = ?1 AND thread_id IS NOT NULL",
                     )?;
                     let mut rows = stmt.query(params![channel_id.0])?;
                     while let Some(row) = rows.next()? {
-                        member_tids.push(row.get::<_, String>(0)?);
+                        purged_member_threads.push((BotId(row.get(0)?), ThreadId(row.get(1)?)));
                     }
                 }
                 tx.execute(
                     "DELETE FROM bot_channels WHERE id = ?1",
                     params![channel_id.0],
                 )?;
-                for tid in member_tids {
-                    let _ = super::bots::purge_bot_channel_thread_in_tx(&tx, &tid)?;
+                for (_, tid) in &purged_member_threads {
+                    let _ = super::bots::purge_bot_channel_thread_in_tx(&tx, &tid.0)?;
                 }
             }
             tx.commit()?;
-            Ok(existing)
+            Ok(existing.map(|ch| (ch, purged_member_threads)))
         })
         .await
     }
 
-    /// Appends a message to a channel and updates its `last_message_preview` / `last_message_at`.
+    /// Appends a message to a channel and updates its `last_message_preview` / `last_message_at`
+    /// atomically inside an `IMMEDIATE` transaction.
     pub async fn append_bot_channel_message(
         &self,
         host_id: &HostId,
@@ -457,6 +465,7 @@ impl StorageHandle {
     ) -> Result<(BotChannelMessage, Option<BotChannelSummary>), StorageError> {
         let host_id = host_id.clone();
         self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = now_utc_iso8601();
             let mentions_json =
                 serde_json::to_string(&input.mentioned_bot_ids).unwrap_or_else(|_| "[]".into());
@@ -465,7 +474,7 @@ impl StorageHandle {
                 input.author_name,
                 truncate_preview(&input.text, 96)
             );
-            conn.execute(
+            tx.execute(
                 "INSERT INTO bot_channel_messages (
                     id, channel_id, author_kind, author_bot_id, author_name, text,
                     mentioned_bot_ids_json, handoff_depth, run_id, created_at
@@ -483,13 +492,14 @@ impl StorageHandle {
                     now,
                 ],
             )?;
-            conn.execute(
+            tx.execute(
                 "UPDATE bot_channels
                  SET last_message_preview = ?1, last_message_at = ?2, updated_at = ?2
                  WHERE id = ?3",
                 params![preview, now, input.channel_id.0],
             )?;
-            let summary = load_channel_summary_sync(conn, &host_id, &input.channel_id.0)?;
+            let summary = load_channel_summary_sync(&tx, &host_id, &input.channel_id.0)?;
+            tx.commit()?;
             let msg = BotChannelMessage {
                 id: input.id,
                 channel_id: input.channel_id,

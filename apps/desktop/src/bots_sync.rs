@@ -966,24 +966,13 @@ impl DesktopState {
             .saturating_add(pending_pairings)
     }
 
-    /// Unified per-Bot pending attention count matching `bots_badge_count()` (unsnoozed `NeedsYou`
-    /// items + pending approvals/questions on this Bot's threads + pending Auto-Learning proposals
-    /// + unexpired 8-digit DM pairings). Used consistently by the left Bot list filter & row badge.
+    /// Returns only blocking approval / `NeedsYou` work-item counts for a Bot (excluding passive
+    /// `MEMORY.md` learning proposals and connector pairing codes). Used by Group Channels to warn
+    /// when a Bot's channel reply is genuinely waiting on an owner approval without mislabeling
+    /// background memory proposals or hiding the live working indicator.
     #[must_use]
-    pub fn bot_attention_count(&self, host_id: &HostId, bot_id: &BotId) -> u32 {
+    pub fn bot_blocking_approval_count(&self, host_id: &HostId, bot_id: &BotId) -> u32 {
         let needs_you = self.store.bots().bot_needs_you_count(host_id, bot_id);
-        let pending_learnings = self
-            .store
-            .bots()
-            .learnings_for_bot(host_id, bot_id)
-            .iter()
-            .filter(|p| p.status == pigcode_protocol::BotLearningStatus::Pending)
-            .count() as u32;
-        let pending_pairings = self
-            .store
-            .bots()
-            .pending_pairings_for_bot(host_id, bot_id)
-            .len() as u32;
         let mut bot_threads: HashSet<ThreadId> = HashSet::new();
         if let Some(bot) = self.store.bots().bot(host_id, bot_id)
             && let Some(tid) = &bot.home_thread_id
@@ -1013,10 +1002,88 @@ impl DesktopState {
                 pending_requests = pending_requests.saturating_add(1);
             }
         }
-        needs_you
-            .saturating_add(pending_requests)
+        needs_you.saturating_add(pending_requests)
+    }
+
+    /// Unified per-Bot pending attention count matching `bots_badge_count()` (unsnoozed `NeedsYou`
+    /// items + pending approvals/questions on this Bot's threads + pending Auto-Learning proposals
+    /// + unexpired 8-digit DM pairings). Used consistently by the left Bot list filter & row badge.
+    #[must_use]
+    pub fn bot_attention_count(&self, host_id: &HostId, bot_id: &BotId) -> u32 {
+        let blocking = self.bot_blocking_approval_count(host_id, bot_id);
+        let pending_learnings = self
+            .store
+            .bots()
+            .learnings_for_bot(host_id, bot_id)
+            .iter()
+            .filter(|p| p.status == pigcode_protocol::BotLearningStatus::Pending)
+            .count() as u32;
+        let pending_pairings = self
+            .store
+            .bots()
+            .pending_pairings_for_bot(host_id, bot_id)
+            .len() as u32;
+        blocking
             .saturating_add(pending_learnings)
             .saturating_add(pending_pairings)
+    }
+
+    /// Clears a pending Bot entry from `channel_pending_bots` when its isolated `#<channel>`
+    /// thread reaches a terminal run state (`Idle` / `Error` / `RunCompleted` / `RunFailed` /
+    /// `RunInterrupted`) without emitting a channel message.
+    pub(crate) fn clear_pending_channel_bot_for_thread(
+        &mut self,
+        host_id: &HostId,
+        thread: &pigcode_protocol::ThreadSummary,
+    ) {
+        if self.bots.channel_pending_bots.is_empty() || !thread.title.starts_with('#') {
+            return;
+        }
+        let matching_bot_ids: Vec<BotId> = self
+            .store
+            .bots()
+            .bots_for_host(host_id)
+            .into_iter()
+            .filter(|bot| {
+                bot.home_thread_id
+                    .as_ref()
+                    .and_then(|htid| self.store.thread(htid))
+                    .is_some_and(|home| home.project_id == thread.project_id)
+            })
+            .map(|bot| bot.id.clone())
+            .collect();
+        let matching_channels: Vec<BotChannelId> = self
+            .bots
+            .channel_pending_bots
+            .keys()
+            .filter(|(hid, cid)| {
+                hid == host_id
+                    && self
+                        .store
+                        .bots()
+                        .channel(hid, cid)
+                        .is_some_and(|ch| format!("#{}", ch.name) == thread.title)
+            })
+            .map(|(_, cid)| cid.clone())
+            .collect();
+        for cid in matching_channels {
+            if let Some(pending) = self
+                .bots
+                .channel_pending_bots
+                .get_mut(&(host_id.clone(), cid.clone()))
+            {
+                if !matching_bot_ids.is_empty() {
+                    pending.retain(|bid| !matching_bot_ids.contains(bid));
+                } else if pending.len() == 1 {
+                    pending.clear();
+                }
+                if pending.is_empty() {
+                    self.bots
+                        .channel_pending_bots
+                        .remove(&(host_id.clone(), cid));
+                }
+            }
+        }
     }
 
     /// Cleans up all Bots UI state scoped to a removed remote host.
@@ -1074,6 +1141,9 @@ impl DesktopState {
             .resolving_pairing_codes
             .retain(|(hid, _)| hid != host_id);
         self.bots.channel_sending.retain(|(hid, _)| hid != host_id);
+        self.bots
+            .channel_pending_bots
+            .retain(|(hid, _), _| hid != host_id);
         self.bots
             .expanded_bot_skill_slugs
             .retain(|(hid, _, _)| hid != host_id);
@@ -1328,34 +1398,40 @@ impl DesktopState {
         entries
     }
 
-    /// Finds the dedicated Home schedule assistant Bot on `host_id`, checking the local
+    /// Reads `<local_profile_dir>/schedules.json.migrated` once off the UI render pass and caches
+    /// the migrated `botId` in memory so `find_preferred_home_schedule_bot` performs zero disk I/O
+    /// during Rune `view()`.
+    pub(crate) fn refresh_migrated_home_schedule_bot_cache(&mut self) {
+        self.bots.migrated_home_schedule_bot_id = self
+            .local_profile_dir
+            .as_ref()
+            .and_then(|profile| {
+                let path = profile.join("schedules.json.migrated");
+                if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .ok()?
+                    .take(4096)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                Some(bytes)
+            })
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|marker| marker.get("botId")?.as_str().map(str::to_owned))
+            .map(BotId);
+    }
+
+    /// Finds the dedicated Home schedule assistant Bot on `host_id`, checking the cached local
     /// `schedules.json.migrated` marker first and then `slug == "scheduled-assistant"`.
     #[must_use]
     pub(crate) fn find_preferred_home_schedule_bot(&self, host_id: &HostId) -> Option<BotId> {
         if Some(host_id) == self.local_host_id.as_ref()
-            && let Some(migrated_id) = self
-                .local_profile_dir
-                .as_ref()
-                .and_then(|profile| {
-                    let path = profile.join("schedules.json.migrated");
-                    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
-                        return None;
-                    }
-                    let mut bytes = Vec::new();
-                    std::fs::File::open(path)
-                        .ok()?
-                        .take(4096)
-                        .read_to_end(&mut bytes)
-                        .ok()?;
-                    Some(bytes)
-                })
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .and_then(|marker| marker.get("botId")?.as_str().map(str::to_owned))
+            && let Some(ref migrated_id) = self.bots.migrated_home_schedule_bot_id
+            && self.store.bots().bot(host_id, migrated_id).is_some()
         {
-            let candidate = BotId(migrated_id);
-            if self.store.bots().bot(host_id, &candidate).is_some() {
-                return Some(candidate);
-            }
+            return Some(migrated_id.clone());
         }
         self.store
             .bots()
@@ -2585,6 +2661,35 @@ impl DesktopState {
             let bid = first.id.clone();
             self.select_bot(hid, bid);
         }
+    }
+
+    /// Resolves a user-friendly display name for a Bot's Agent instance (e.g. `Claude Code` or
+    /// `OpenCode`) instead of raw IDs like `claude` / `opencode-acp`.
+    #[must_use]
+    pub fn resolve_bot_agent_display_name(
+        &self,
+        host_id: &HostId,
+        agent_id: &str,
+        instance_id: Option<&str>,
+    ) -> String {
+        let agents = self
+            .store
+            .host_slot(host_id)
+            .map_or(&[][..], |slot| slot.agents.as_slice());
+        let inst = instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|iid| agents.iter().find(|a| a.id == iid))
+            .or_else(|| agents.iter().find(|a| a.agent_id == agent_id && a.enabled))
+            .or_else(|| agents.iter().find(|a| a.agent_id == agent_id));
+        if let Some(inst) = inst {
+            return inst.display_name.clone();
+        }
+        instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(agent_id)
+            .to_owned()
     }
 
     /// Resolves a user-friendly display name for a Bot's configured model (preferring the live
@@ -3866,7 +3971,11 @@ impl DesktopState {
             self.show_toast("正在加载 Bot 详情，请稍候…");
             return;
         };
-        if detail.backup_models.iter().any(|b| b == &backup) {
+        if detail.backup_models.iter().any(|b| {
+            b.agent_id == backup.agent_id
+                && b.instance_id == backup.instance_id
+                && b.model_id == backup.model_id
+        }) {
             return;
         }
         detail.backup_models.push(backup);
@@ -4477,7 +4586,7 @@ impl DesktopState {
     /// `enabled`, `target_project_id`, `unattended_override`, `skill_refs`, and `missed_run_policy`.
     pub fn edit_bot_routine(&mut self, routine: &BotRoutineSummary) {
         self.bots.confirm_delete_routine = None;
-        let spec_str = routine.schedule_spec.as_deref().unwrap_or("30m").trim();
+        let spec_str = routine.schedule_spec.as_deref().unwrap_or("1800").trim();
         let mut interval_minutes = 30u32;
         let mut hour = 9u8;
         let mut minute = 0u8;
@@ -4556,7 +4665,7 @@ impl DesktopState {
         draft.name_edit.replace_text(&routine.name);
         draft
             .schedule_edit
-            .replace_text(routine.schedule_spec.as_deref().unwrap_or("30m"));
+            .replace_text(routine.schedule_spec.as_deref().unwrap_or("1800"));
         draft.timezone_edit.replace_text(&routine.timezone);
         draft
             .precheck_edit
@@ -4575,11 +4684,23 @@ impl DesktopState {
         };
         let name = self.bots.routine_draft.name_edit.text.trim().to_owned();
         let prompt = self.bots.routine_draft.prompt_edit.text.trim().to_owned();
-        let schedule = self.bots.routine_draft.schedule_edit.text.trim().to_owned();
-        if name.is_empty() || prompt.is_empty() || schedule.is_empty() {
+        let raw_schedule = self.bots.routine_draft.schedule_edit.text.trim().to_owned();
+        if name.is_empty() || prompt.is_empty() || raw_schedule.is_empty() {
             self.bots.routine_draft.error = Some("请完整填写例程名称、调度表达式与指令".into());
             return;
         }
+        let schedule = if self.bots.routine_draft.trigger_kind == BotRoutineTriggerKind::Interval {
+            match parse_interval_seconds_spec(&raw_schedule) {
+                Some(secs) => secs.to_string(),
+                None => {
+                    self.bots.routine_draft.error =
+                        Some("执行间隔需为有效时长（例如 1800、30m 或 1h）".into());
+                    return;
+                }
+            }
+        } else {
+            raw_schedule
+        };
         let raw_tz = self.bots.routine_draft.timezone_edit.text.trim();
         let timezone = if raw_tz.is_empty() {
             default_local_timezone_spec()
@@ -5031,7 +5152,7 @@ impl DesktopState {
                         name: "每小时静态检查预检".into(),
                         enabled: true,
                         trigger_kind: BotRoutineTriggerKind::Interval,
-                        schedule_spec: Some("1h".into()),
+                        schedule_spec: Some("3600".into()),
                         timezone: "Asia/Shanghai".into(),
                         precheck_cmd: Some("git status --porcelain | grep -q .".into()),
                         session_mode: BotRoutineSessionMode::Isolated,

@@ -5244,3 +5244,263 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
         "Group Channel must display ESTOP banner when host ESTOP is engaged"
     );
 }
+
+#[test]
+fn code_review_connector_secret_clearing_backup_dedup_approval_expand_and_schedule_paste() {
+    use crate::host_bridge::{BridgeCommand, HostBridge};
+    use pigcode_protocol::{
+        ApprovalPayload, BotBackupModel, BotConnectorConnectionState, BotConnectorId,
+        BotConnectorKind, BotConnectorSummary, BotConnectorTransport, HostEvent,
+        PendingRequestKind, PendingRequestView, RequestId, RunId, ThreadId,
+    };
+
+    // 1. Editing a Telegram connector and switching kind -> Webhook must explicitly clear the old
+    //    `bot_token` (preventing cross-endpoint Bearer leakage).
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.nav = PrimaryNav::Bots;
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    state.host_bridge = Some(bridge);
+    let (hid, bid) = state.bots.selected_bot.clone().expect("selected bot");
+    let existing_tg = BotConnectorSummary {
+        id: BotConnectorId("conn_tg_1".into()),
+        bot_id: bid.clone(),
+        host_id: hid.clone(),
+        kind: BotConnectorKind::Telegram,
+        transport: BotConnectorTransport::Outbound,
+        name: "TG".into(),
+        enabled: true,
+        route_token: Some("rt_1".into()),
+        inbound_url: None,
+        outbound_url_preview: None,
+        app_id: None,
+        has_app_secret: false,
+        has_app_token: false,
+        chat_target: None,
+        allowed_senders: Vec::new(),
+        group_mention_only: true,
+        has_signing_secret: false,
+        has_bot_token: true,
+        mcp_command: None,
+        mcp_args: Vec::new(),
+        auto_reply: true,
+        connection_state: BotConnectorConnectionState::Idle,
+        connection_error: None,
+        pending_pairing_count: 0,
+        last_event_at: None,
+        last_error: None,
+        created_at: "2026-12-10T00:00:00Z".into(),
+        updated_at: "2026-12-10T00:00:00Z".into(),
+    };
+    state.edit_bot_connector(&existing_tg);
+    state
+        .bots
+        .connector_draft
+        .set_kind(BotConnectorKind::Webhook);
+    state
+        .bots
+        .connector_draft
+        .outbound_url_edit
+        .replace_text("https://hooks.example.com/x");
+    state.submit_bot_connector_draft();
+    let cmd = rx.try_recv().expect("expected BotConnectorUpsert");
+    match cmd {
+        BridgeCommand::BotConnectorUpsert { params, .. } => {
+            assert_eq!(params.kind, BotConnectorKind::Webhook);
+            assert!(
+                params.clear_bot_token,
+                "switching kind Telegram -> Webhook during edit must set clear_bot_token = true"
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Backup model dedup must match (agent_id, instance_id, model_id) ignoring `effort`.
+    let mut detail = state
+        .store
+        .bots()
+        .bot_detail(&hid, &bid)
+        .cloned()
+        .expect("bot detail");
+    detail.backup_models = vec![BotBackupModel {
+        agent_id: "codex".into(),
+        instance_id: Some("codex".into()),
+        model_id: Some("gpt-5.3-codex".into()),
+        effort: Some("high".into()),
+    }];
+    state.store.bots_mut().set_bot_detail(&hid, detail);
+    state.add_bot_backup_model(BotBackupModel {
+        agent_id: "codex".into(),
+        instance_id: Some("codex".into()),
+        model_id: Some("gpt-5.3-codex".into()),
+        effort: None,
+    });
+    assert_eq!(
+        state
+            .store
+            .bots()
+            .bot_detail(&hid, &bid)
+            .expect("detail")
+            .backup_models
+            .len(),
+        1,
+        "backup model with same (agent, instance, model) and effort: None must not duplicate effort: Some entry"
+    );
+
+    // 3. Long interactive approval (>2,000 chars) must require explicit expansion before exposing
+    //    "允许一次" (anti-truncation safeguard).
+    let mut ui_state = DesktopState::default();
+    ui_state.populate_sample_bots();
+    ui_state.nav = PrimaryNav::Bots;
+    let mut rt = Runtime::new(ui_state, view, (1360.0, 860.0), Env::default());
+    let (rt_hid, rt_bid) = rt.state.bots.selected_bot.clone().expect("bot");
+    let home_tid = rt
+        .state
+        .store
+        .bots()
+        .bot(&rt_hid, &rt_bid)
+        .and_then(|b| b.home_thread_id.clone())
+        .unwrap_or_else(|| ThreadId("th_long_appr".into()));
+    let long_cmd = format!("echo {}", "x".repeat(2_500));
+    rt.update(|s, _| {
+        s.store.apply_event_for_host(
+            &rt_hid,
+            HostEvent::RequestPending {
+                request: PendingRequestView {
+                    id: RequestId("req_long_1".into()),
+                    thread_id: home_tid.clone(),
+                    run_id: RunId("run_long_1".into()),
+                    kind: PendingRequestKind::Approval,
+                    created_at: "2026-12-10T10:00:00Z".into(),
+                    approval: Some(ApprovalPayload {
+                        tool_name: "Bash".into(),
+                        summary: Some("执行长脚本".into()),
+                        command: Some(long_cmd),
+                        input: None,
+                        risk_level: Some("high".into()),
+                        allows_session_grant: true,
+                    }),
+                    questions: None,
+                },
+            },
+        );
+    });
+    rt.frame(1.0);
+    assert!(
+        rt.find("bot-approval-expand-req_long_1").is_some(),
+        "approval payload >2,000 chars must render an expand toggle"
+    );
+    assert!(
+        rt.find("bot-approval-once-req_long_1").is_none(),
+        "approval payload >2,000 chars must withhold 允许一次 until explicitly expanded"
+    );
+    assert!(
+        rt.find("bot-approval-deny-req_long_1").is_some(),
+        "拒绝 must stay clickable even before expansion"
+    );
+    rt.click("bot-approval-expand-req_long_1");
+    rt.frame(1.0);
+    assert!(
+        rt.find("bot-approval-once-req_long_1").is_some(),
+        "允许一次 must become available once user expands full approval payload"
+    );
+
+    // 4. HomeView::Schedules must ignore clipboard image paste and file drops.
+    let mut sched_state = DesktopState {
+        nav: PrimaryNav::Home,
+        home_view: crate::state::HomeView::Schedules,
+        ..Default::default()
+    };
+    sched_state.set_composer_drop_hover(true);
+    assert!(
+        !sched_state.composer.image_drop_hover,
+        "HomeView::Schedules must not show hidden thread composer drop hover"
+    );
+    sched_state.attach_dropped_files(&[std::path::PathBuf::from("/tmp/nonexistent.png")]);
+    assert!(
+        sched_state.composer.pending_images.is_empty(),
+        "HomeView::Schedules must ignore dropped files"
+    );
+}
+
+#[test]
+fn bots_round2_qa_regressions_routine_interval_seconds_and_drawer_items_reviewable() {
+    use crate::state::{BotDrawerPage, BotRoutineDraft, BotRoutineSchedulePreset};
+    use pigcode_protocol::{
+        BotItemId, BotItemQuestion, BotItemStatus, BotItemSummary, BotRoutineTriggerKind,
+    };
+
+    // 1. BotRoutineDraft emits canonical unsigned integer seconds matching Host `parse_interval_secs`.
+    let mut draft = BotRoutineDraft::default();
+    assert_eq!(draft.trigger_kind, BotRoutineTriggerKind::Interval);
+    assert_eq!(draft.schedule_edit.text, "1800");
+
+    draft.interval_minutes = 15;
+    draft.sync_schedule_from_visual();
+    assert_eq!(draft.schedule_edit.text, "900");
+
+    draft.interval_minutes = 60;
+    draft.sync_schedule_from_visual();
+    assert_eq!(draft.schedule_edit.text, "3600");
+
+    draft.schedule_preset = BotRoutineSchedulePreset::CustomCron;
+    draft.sync_schedule_from_visual();
+    assert_eq!(draft.trigger_kind, BotRoutineTriggerKind::Cron);
+    assert_eq!(draft.schedule_edit.text, "0 9 * * 1-5");
+
+    // 2. Bot Settings -> Items drawer renders full `question.prompt` and ALL options (never hiding 拒绝).
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let (hid, bid) = state.bots.selected_bot.clone().expect("selected bot");
+    let item_id = BotItemId("item_policy_r2".into());
+    state.store.bots_mut().set_host_items(
+        &hid,
+        Some(&bid),
+        vec![BotItemSummary {
+            id: item_id.clone(),
+            bot_id: bid.clone(),
+            host_id: hid.clone(),
+            number: 99,
+            title: "确认工具操作 · shell".into(),
+            description: String::new(),
+            status: BotItemStatus::NeedsYou,
+            source: "host-policy".into(),
+            thread_id: None,
+            question: Some(BotItemQuestion {
+                prompt: "允许工具 shell：\ncargo test 2>&1".into(),
+                options: vec!["仅允许本次".into(), "拒绝".into()],
+                recommended_index: None,
+                allow_free_text: false,
+            }),
+            wait_reason: None,
+            snoozed_until: None,
+            close_note: None,
+            version: 1,
+            created_at: "2026-12-10T12:00:00Z".into(),
+            updated_at: "2026-12-10T12:00:00Z".into(),
+        }],
+    );
+    state.bots.drawer_open = true;
+    state.bots.drawer_page = BotDrawerPage::Items;
+
+    let mut rt = Runtime::new(state, view, (1366.0, 864.0), Env::default());
+    rt.frame(0.0);
+    assert!(
+        rt.find("bot-drawer-item-prompt-item_policy_r2").is_some(),
+        "Items drawer must render reviewable question.prompt before approval"
+    );
+    assert!(
+        rt.find("bot-drawer-item-opt-item_policy_r2-0").is_some(),
+        "Items drawer must render option 0 (仅允许本次)"
+    );
+    assert!(
+        rt.find("bot-drawer-item-opt-item_policy_r2-1").is_some(),
+        "Items drawer must render option 1 (拒绝)"
+    );
+    assert!(
+        rt.find("bot-needs-you-prompt-local-item_policy_r2")
+            .is_some(),
+        "Inline NeedsYou card must wrap prompt in bounded scrollable container"
+    );
+}

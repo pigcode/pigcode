@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use pigcode_protocol::bots::BotRoutineRunStatus;
 use pigcode_protocol::domain::{
     HostEvent, PendingRequestKind, RequestId, RunId, ThreadEventPayload, ThreadId,
 };
@@ -469,6 +470,26 @@ pub fn spawn_offline_apns_dispatcher_with_options(
                     )),
                     _ => None,
                 },
+                HostEvent::BotRoutineRunChanged { bot_id, run }
+                    if run.status == BotRoutineRunStatus::Failed && run.run_id.is_none() =>
+                {
+                    // Fatigue Rule: emit the 1st-failure push even when a routine fails during
+                    // precheck/startup before spawning an Agent run (suppressing failures 2..9).
+                    let is_first_failure = storage
+                        .get_bot_routine(&run.routine_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|routine| routine.consecutive_failures == 1);
+                    if is_first_failure
+                        && let Ok(Some(bot)) = storage.get_bot(&bot_id).await
+                        && let Some(home_tid) = bot.home_thread_id
+                    {
+                        Some((ApnsPushEvent::RunFailed, home_tid, None, None))
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
 
@@ -548,6 +569,28 @@ pub fn spawn_offline_apns_dispatcher_with_options(
                                 "suppressed Bot RunFailed push per bot.notify_policy.failures=false"
                             );
                             continue;
+                        }
+                        // Fatigue Rule: for Routine runs, notify only on the 1st consecutive
+                        // failure; suppress failures 2..9 (the threshold failure emits a dedicated
+                        // NeedsYou auto-pause card via `bot_reminders`).
+                        if let Some(ref rid) = run_id
+                            && let Ok(Some((rr_status, consecutive_failures))) =
+                                storage.get_routine_failure_state_for_run(rid).await
+                        {
+                            let effective_failures = if rr_status == BotRoutineRunStatus::Running {
+                                consecutive_failures.saturating_add(1)
+                            } else {
+                                consecutive_failures
+                            };
+                            if effective_failures > 1 {
+                                debug!(
+                                    bot_id = %bot.id.0,
+                                    thread_id = %thread_id.0,
+                                    effective_failures,
+                                    "suppressed repeated Routine RunFailed push per Fatigue Rule"
+                                );
+                                continue;
+                            }
                         }
                     }
                     ApnsPushEvent::ApprovalRequired | ApnsPushEvent::QuestionRequired => {

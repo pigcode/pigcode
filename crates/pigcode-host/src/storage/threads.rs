@@ -796,7 +796,12 @@ pub(crate) fn fork_thread_in_tx(
         )
         .map_err(|err| map_sqlite_err(err, "thread"))?;
 
-    if matches!(source_thread_kind.as_str(), "bot-channel" | "bot-routine") {
+    let bot_channel_kind =
+        super::bots::bot_thread_kind_to_str(pigcode_protocol::BotThreadKind::BotChannel);
+    let bot_routine_kind =
+        super::bots::bot_thread_kind_to_str(pigcode_protocol::BotThreadKind::BotRoutine);
+    let user_kind = super::bots::bot_thread_kind_to_str(pigcode_protocol::BotThreadKind::User);
+    if source_thread_kind == bot_channel_kind || source_thread_kind == bot_routine_kind {
         return Err(StorageError::Conflict {
             entity: "thread",
             message: format!(
@@ -825,10 +830,16 @@ pub(crate) fn fork_thread_in_tx(
         }
     }
     let (fork_bot_id, fork_thread_kind, fork_task_state) =
-        if source_bot_id.is_some() || source_thread_kind != "user" {
-            (source_bot_id, "bot-side-task", Some("idle"))
+        if source_bot_id.is_some() || source_thread_kind != user_kind {
+            (
+                source_bot_id,
+                super::bots::bot_thread_kind_to_str(pigcode_protocol::BotThreadKind::BotSideTask),
+                Some(super::bots::bot_task_state_to_str(
+                    pigcode_protocol::BotTaskState::Idle,
+                )),
+            )
         } else {
-            (None, "user", None)
+            (None, user_kind, None)
         };
     // Never share a Bot side task's isolated Git worktree with a forked child thread.
     let fork_worktree_id = if fork_bot_id.is_some() {

@@ -37,6 +37,10 @@ pub struct CodexTurnNormalizer {
     streamed_reasoning_items: HashSet<String>,
     /// Tracks active tool names by `item_id` so `item/completed` uses matching names.
     tool_names: HashMap<String, String>,
+    /// Tracks target file paths announced by `item/started` for `fileChange` items so Codex v2
+    /// `item/fileChange/requestApproval` (which carries only `itemId` / optional `grantRoot`)
+    /// can be enriched with exact file paths before Host policy evaluation.
+    file_change_paths: HashMap<String, Vec<String>>,
     /// Tracks collab subagent thread IDs spawned by the active turn so child lifecycle
     /// notifications don't prematurely complete or pollute the parent turn.
     child_thread_ids: HashSet<String>,
@@ -90,6 +94,12 @@ impl CodexTurnNormalizer {
     #[must_use]
     pub fn saw_compaction(&self) -> bool {
         self.saw_compaction
+    }
+
+    /// Returns file paths announced on `item/started` for a Codex v2 `fileChange` item.
+    #[must_use]
+    pub fn file_change_paths(&self, item_id: &str) -> Option<&[String]> {
+        self.file_change_paths.get(item_id).map(Vec::as_slice)
     }
 
     pub fn set_active_turn_id(&mut self, turn_id: String) {
@@ -361,6 +371,10 @@ impl CodexTurnNormalizer {
             }
             "fileChange" => {
                 let paths = extract_file_change_paths(item);
+                if !paths.is_empty() {
+                    self.file_change_paths
+                        .insert(item_id.clone(), paths.clone());
+                }
                 let summary = if paths.is_empty() {
                     Some("修改文件".to_owned())
                 } else {

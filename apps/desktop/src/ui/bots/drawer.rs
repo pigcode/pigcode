@@ -20,6 +20,7 @@ use rune_kit::{Placement, Switch, TextArea, TextInput, popover, scrim};
 use crate::state::{
     BOT_AVATAR_COLORS, BOT_AVATAR_EMOJIS, BOT_CHAT_COLORS, BOT_DRAWER_W, BotDrawerPage,
     BotItemFilter, BotRoutineSchedulePreset, DesktopState, RunningSendMode,
+    format_routine_schedule_label,
 };
 use crate::ui::bots::{
     bot_col_field_input, bot_col_secret_input, build_bot_avatar, format_short_bot_time,
@@ -1041,13 +1042,13 @@ fn build_subpage_backup_models(
                 bm.instance_id.as_deref(),
                 bm.model_id.as_deref(),
             );
-            let subtitle = bm
-                .instance_id
-                .as_deref()
-                .unwrap_or(bm.agent_id.as_str())
-                .to_owned();
+            let subtitle = state.resolve_bot_agent_display_name(
+                &bot.host_id,
+                &bm.agent_id,
+                bm.instance_id.as_deref(),
+            );
             let stable_key = format!(
-                "{}-{}-{}",
+                "{idx}-{}-{}-{}",
                 bm.agent_id,
                 bm.instance_id.as_deref().unwrap_or("default"),
                 bm.model_id.as_deref().unwrap_or("default")
@@ -1815,16 +1816,20 @@ fn build_subpage_routines(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
             .px(14.0)
             .py(12.0)
             .gap(10.0)
-            .child(bot_col_field_input(
-                10.0,
-                &draft.name_edit,
-                "例程名称",
-                "例程名称（如：每小时 clippy 巡检）",
-                t,
-                |s| &mut s.bots.routine_draft.name_edit,
-            ))
+            .child(
+                bot_col_field_input(
+                    10.0,
+                    &draft.name_edit,
+                    "例程名称",
+                    "例程名称（如：每小时 clippy 巡检）",
+                    t,
+                    |s| &mut s.bots.routine_draft.name_edit,
+                )
+                .key("bot-routine-form-name"),
+            )
             .child(
                 col()
+                    .key("bot-routine-form-preset")
                     .w_full()
                     .gap(4.0)
                     .child(text("调度周期").font(t.ty_caption).color(t.text_muted))
@@ -1833,6 +1838,7 @@ fn build_subpage_routines(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
             .child(visual_schedule_block)
             .child(
                 col()
+                    .key("bot-routine-form-tz")
                     .w_full()
                     .gap(4.0)
                     .child(text("时区").font(t.ty_caption).color(t.text_muted))
@@ -1845,16 +1851,20 @@ fn build_subpage_routines(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                         |s| &mut s.bots.routine_draft.timezone_edit,
                     )),
             )
-            .child(bot_col_field_input(
-                10.0,
-                &draft.precheck_edit,
-                "预检命令（可选）",
-                "预检命令（零成本门禁，非零退出跳过）",
-                t,
-                |s| &mut s.bots.routine_draft.precheck_edit,
-            ))
+            .child(
+                bot_col_field_input(
+                    10.0,
+                    &draft.precheck_edit,
+                    "预检命令（可选）",
+                    "预检命令（零成本门禁，非零退出跳过）",
+                    t,
+                    |s| &mut s.bots.routine_draft.precheck_edit,
+                )
+                .key("bot-routine-form-precheck"),
+            )
             .child(
                 col()
+                    .key("bot-routine-form-session")
                     .w_full()
                     .gap(4.0)
                     .child(text("会话模式").font(t.ty_caption).color(t.text_muted))
@@ -1926,6 +1936,7 @@ fn build_subpage_routines(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                     proj_row = proj_row.child(instant_interactive(p_pill));
                 }
                 col()
+                    .key("bot-routine-form-project")
                     .w_full()
                     .gap(4.0)
                     .child(
@@ -1936,7 +1947,8 @@ fn build_subpage_routines(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                     .child(proj_row)
             })
             .child(
-                el().w_full()
+                el().key("bot-routine-form-prompt")
+                    .w_full()
                     .h(80.0)
                     .px(10.0)
                     .py(6.0)
@@ -1955,10 +1967,17 @@ fn build_subpage_routines(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                     ),
             );
         if let Some(err) = &draft.error {
-            form = form.child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
+            form = form.child(
+                text(err.clone())
+                    .key("bot-routine-form-error")
+                    .font(t.ty_caption)
+                    .color(t.danger)
+                    .wrap(),
+            );
         }
         form = form.child(
             row()
+                .key("bot-routine-form-actions")
                 .w_full()
                 .justify_end()
                 .gap(8.0)
@@ -2008,7 +2027,8 @@ fn build_subpage_routines(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
             let rid_run = rtn.id.clone();
             let rid_del = rtn.id.clone();
             let rtn_for_edit = rtn.clone();
-            let sched_str = rtn.schedule_spec.as_deref().unwrap_or("手动");
+            let sched_str =
+                format_routine_schedule_label(rtn.trigger_kind, rtn.schedule_spec.as_deref());
             let next_str = rtn
                 .next_run_at
                 .as_deref()
@@ -2277,9 +2297,10 @@ fn build_subpage_items(bot: &BotSummary, state: &DesktopState, t: &PigcodeTheme)
                 .w_full()
                 .px(14.0)
                 .py(11.0)
-                .gap(4.0)
+                .gap(6.0)
                 .child(
                     row()
+                        .key(format!("bot-drawer-item-hdr-{item_id_key}"))
                         .w_full()
                         .gap(6.0)
                         .center_y()
@@ -2313,32 +2334,89 @@ fn build_subpage_items(bot: &BotSummary, state: &DesktopState, t: &PigcodeTheme)
             {
                 item_col = item_col.child(
                     text(note.to_owned())
+                        .key(format!("bot-drawer-item-note-{item_id_key}"))
                         .font(t.ty_caption)
                         .color(t.text_muted)
                         .wrap(),
                 );
             }
-            if item.status == BotItemStatus::NeedsYou
-                && let Some(q) = &item.question
-                && !q.options.is_empty()
-            {
-                let rec = q.recommended_index.unwrap_or(0);
-                let opt_text = q
-                    .options
-                    .get(rec as usize)
-                    .cloned()
-                    .unwrap_or_else(|| "确认推荐方案".into());
-                let hid = item.host_id.clone();
-                let iid = item.id.clone();
-                let ver = item.version;
-                item_col = item_col.child(row().pt(4.0).child(pill_primary_btn(
-                    format!("bot-drawer-item-quick-{item_id_key}"),
-                    opt_text,
-                    t,
-                    move |s| {
-                        s.answer_bot_item(hid.clone(), iid.clone(), ver, Some(rec), None);
-                    },
-                )));
+            if item.status == BotItemStatus::NeedsYou {
+                let prompt_text = item
+                    .question
+                    .as_ref()
+                    .map(|q| q.prompt.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(item.description.as_str());
+                if !prompt_text.trim().is_empty() {
+                    item_col = item_col.child(
+                        col()
+                            .key(format!("bot-drawer-item-prompt-{item_id_key}"))
+                            .w_full()
+                            .max_h(140.0)
+                            .px(9.0)
+                            .py(7.0)
+                            .radius(8.0)
+                            .fill(t.field_bg)
+                            .border(0.5, t.hairline)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .child(
+                                text(prompt_text.to_owned())
+                                    .font(t.ty_cv_mono_sm)
+                                    .color(t.text_body)
+                                    .selectable(true)
+                                    .wrap(),
+                            ),
+                    );
+                }
+                if let Some(q) = &item.question
+                    && !q.options.is_empty()
+                {
+                    let mut opts_row = row()
+                        .key(format!("bot-drawer-item-opts-{item_id_key}"))
+                        .w_full()
+                        .pt(2.0)
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap();
+                    for (opt_idx, opt_label) in q.options.iter().enumerate() {
+                        let idx_u32 = opt_idx as u32;
+                        let is_rec = q.recommended_index == Some(idx_u32);
+                        let hid = item.host_id.clone();
+                        let iid = item.id.clone();
+                        let ver = item.version;
+                        let display_label = if is_rec {
+                            format!("{opt_label}（推荐）")
+                        } else {
+                            opt_label.clone()
+                        };
+                        let btn_key = format!("bot-drawer-item-opt-{item_id_key}-{opt_idx}");
+                        let btn = if is_rec {
+                            pill_primary_btn(btn_key, display_label, t, move |s| {
+                                s.answer_bot_item(
+                                    hid.clone(),
+                                    iid.clone(),
+                                    ver,
+                                    Some(idx_u32),
+                                    None,
+                                );
+                            })
+                        } else {
+                            pill_secondary_btn(btn_key, display_label, None, false, t, move |s| {
+                                s.answer_bot_item(
+                                    hid.clone(),
+                                    iid.clone(),
+                                    ver,
+                                    Some(idx_u32),
+                                    None,
+                                );
+                            })
+                        };
+                        opts_row = opts_row.child(btn);
+                    }
+                    item_col = item_col.child(opts_row);
+                }
             }
             body = body.child(item_col);
         }
@@ -4111,10 +4189,12 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
 
             let (conn_state_label, conn_state_color) =
                 connector_connection_state_meta(conn.connection_state, t);
-            let mut meta_parts: Vec<String> = vec![
-                connector_kind_label(conn.kind).to_owned(),
-                connector_transport_label(conn.transport).to_owned(),
-            ];
+            let kind_label = connector_kind_label(conn.kind);
+            let transport_label = connector_transport_label(conn.transport);
+            let mut meta_parts: Vec<String> = vec![kind_label.to_owned()];
+            if transport_label != kind_label {
+                meta_parts.push(transport_label.to_owned());
+            }
             if conn.group_mention_only {
                 meta_parts.push("群仅 @Bot".into());
             }
@@ -4143,6 +4223,7 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
                 .gap(6.0)
                 .child(
                     row()
+                        .key(format!("bot-connector-header-{}", conn.id.0))
                         .w_full()
                         .gap(8.0)
                         .center_y()
@@ -4214,6 +4295,7 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
                 );
                 item = item.child(
                     row()
+                        .key(format!("bot-connector-inbound-{}", conn.id.0))
                         .w_full()
                         .gap(6.0)
                         .center_y()
@@ -4233,6 +4315,7 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
             if let Some(ref err) = conn.connection_error {
                 item = item.child(
                     text(format!("连接状态异常：{err}"))
+                        .key(format!("bot-connector-conn-err-{}", conn.id.0))
                         .font(t.ty_small)
                         .color(t.danger)
                         .wrap(),
@@ -4241,6 +4324,7 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
             if let Some(ref err) = conn.last_error {
                 item = item.child(
                     text(format!("最近异常：{err}"))
+                        .key(format!("bot-connector-last-err-{}", conn.id.0))
                         .font(t.ty_small)
                         .color(t.danger)
                         .wrap(),
@@ -4280,6 +4364,7 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
             } else {
                 item = item.child(
                     row()
+                        .key(format!("bot-connector-actions-{}", conn.id.0))
                         .w_full()
                         .justify_end()
                         .gap(10.0)

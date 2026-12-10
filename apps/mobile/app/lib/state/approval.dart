@@ -369,6 +369,25 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
         case ThreadEventPayloadQuestionAnswered(:final requestId):
           unresolved.remove(requestId);
           resolvedIds.add(requestId);
+        case ThreadEventPayloadRunCompleted() ||
+            ThreadEventPayloadRunFailed() ||
+            ThreadEventPayloadRunInterrupted():
+          // Terminal run events implicitly expire any pending approval/question for that run
+          // (Host intentionally omits ApprovalResolved/QuestionAnswered on crash/interrupt/timeout).
+          final evicted = <RequestId>[];
+          for (final entry in unresolved.entries) {
+            if (entry.value.threadId == event.threadId &&
+                (event.runId == null ||
+                    event.runId!.isEmpty ||
+                    entry.value.runId.isEmpty ||
+                    entry.value.runId == event.runId)) {
+              evicted.add(entry.key);
+            }
+          }
+          for (final id in evicted) {
+            unresolved.remove(id);
+            resolvedIds.add(id);
+          }
         default:
           break;
       }
@@ -637,6 +656,10 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
             _removePending(requestId);
           case ThreadEventPayloadQuestionAnswered(:final requestId):
             _removePending(requestId);
+          case ThreadEventPayloadRunCompleted() ||
+              ThreadEventPayloadRunFailed() ||
+              ThreadEventPayloadRunInterrupted():
+            _removePendingForRun(event.threadId, event.runId);
           default:
             break;
         }
@@ -680,6 +703,31 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       pendingById: Map<RequestId, PendingRequestView>.unmodifiable(next),
       lastFeedback: feedback,
       clearErrorMessage: true,
+    );
+  }
+
+  void _removePendingForRun(ThreadId threadId, RunId? runId) {
+    final evicted = <RequestId>[];
+    for (final entry in state.pendingById.entries) {
+      if (entry.value.threadId == threadId &&
+          (runId == null ||
+              runId.isEmpty ||
+              entry.value.runId.isEmpty ||
+              entry.value.runId == runId)) {
+        evicted.add(entry.key);
+      }
+    }
+    if (evicted.isEmpty) {
+      return;
+    }
+    _livePendingEventGen += 1;
+    final next = Map<RequestId, PendingRequestView>.of(state.pendingById);
+    for (final id in evicted) {
+      _recordResolvedRequestId(id);
+      next.remove(id);
+    }
+    state = state.copyWith(
+      pendingById: Map<RequestId, PendingRequestView>.unmodifiable(next),
     );
   }
 

@@ -539,6 +539,9 @@ impl DesktopState {
                             .bots_mut()
                             .mark_channel_deleted(&host_id, &channel_id);
                     }
+                    self.bots
+                        .channel_pending_bots
+                        .remove(&(host_id.clone(), channel_id.clone()));
                     if self.bots.selected_channel.as_ref()
                         == Some(&(host_id.clone(), channel_id.clone()))
                     {
@@ -579,6 +582,8 @@ impl DesktopState {
                     .remove(&(host_id.clone(), channel_id.clone()));
                 match result {
                     Ok(res) => {
+                        let sent_msg_id = res.message.id.clone();
+                        let sent_created_at = res.message.created_at.clone();
                         self.store.bots_mut().apply_event(
                             &host_id,
                             &HostEvent::BotChannelMessageAppended {
@@ -586,15 +591,37 @@ impl DesktopState {
                             },
                         );
                         if !res.dispatched_bot_ids.is_empty() {
+                            // Guard against response/notification ordering races where a fast Bot
+                            // reply already arrived via `BotChannelMessageAppended` before this
+                            // `BotChannelSent` RPC response was processed on the UI thread.
+                            let existing_msgs =
+                                self.store.bots().channel_messages(&host_id, &channel_id);
+                            let already_replied: Vec<BotId> = res
+                                .dispatched_bot_ids
+                                .iter()
+                                .filter(|bid| {
+                                    existing_msgs.iter().any(|m| {
+                                        m.id != sent_msg_id
+                                            && m.author_bot_id.as_ref() == Some(*bid)
+                                            && m.created_at >= sent_created_at
+                                    })
+                                })
+                                .cloned()
+                                .collect();
                             let entry = self
                                 .bots
                                 .channel_pending_bots
                                 .entry((host_id.clone(), channel_id.clone()))
                                 .or_default();
                             for bid in &res.dispatched_bot_ids {
-                                if !entry.contains(bid) {
+                                if !already_replied.contains(bid) && !entry.contains(bid) {
                                     entry.push(bid.clone());
                                 }
+                            }
+                            if entry.is_empty() {
+                                self.bots
+                                    .channel_pending_bots
+                                    .remove(&(host_id.clone(), channel_id.clone()));
                             }
                         }
                         if !res.skipped_reasons.is_empty() && res.dispatched_bot_ids.is_empty() {
@@ -1258,6 +1285,12 @@ impl DesktopState {
             existing_has_bot_token: connector.has_bot_token,
             existing_has_app_secret: connector.has_app_secret,
             existing_has_app_token: connector.has_app_token,
+            original_kind: Some(connector.kind),
+            original_has_outbound_url: connector.outbound_url_preview.is_some(),
+            original_has_signing_secret: connector.has_signing_secret,
+            original_has_bot_token: connector.has_bot_token,
+            original_has_app_secret: connector.has_app_secret,
+            original_has_app_token: connector.has_app_token,
             auto_reply: connector.auto_reply,
             submitting: false,
             error: None,
@@ -1306,11 +1339,54 @@ impl DesktopState {
                 .cloned()
         });
         let enabled = existing.as_ref().is_none_or(|e| e.enabled);
-        let outbound_url = {
+        let kind = self.bots.connector_draft.kind;
+        let transport = self.bots.connector_draft.transport;
+        let kind_changed = editing_id.is_some()
+            && self
+                .bots
+                .connector_draft
+                .original_kind
+                .is_some_and(|orig| orig != kind);
+        let uses_outbound_url = transport == BotConnectorTransport::Webhook;
+        let uses_signing_secret = transport == BotConnectorTransport::Webhook;
+        let uses_bot_token = (transport == BotConnectorTransport::Webhook
+            && kind != pigcode_protocol::BotConnectorKind::McpChannel)
+            || matches!(
+                (kind, transport),
+                (
+                    pigcode_protocol::BotConnectorKind::Telegram
+                        | pigcode_protocol::BotConnectorKind::Slack
+                        | pigcode_protocol::BotConnectorKind::Discord,
+                    BotConnectorTransport::Outbound
+                )
+            );
+        let uses_app_id = matches!(
+            (kind, transport),
+            (
+                pigcode_protocol::BotConnectorKind::Feishu,
+                BotConnectorTransport::Outbound
+            )
+        );
+        let uses_app_secret = uses_app_id;
+        let uses_app_token = matches!(
+            (kind, transport),
+            (
+                pigcode_protocol::BotConnectorKind::Slack,
+                BotConnectorTransport::Outbound
+            )
+        );
+        let uses_mcp = kind == pigcode_protocol::BotConnectorKind::McpChannel
+            || transport == BotConnectorTransport::McpPlugin;
+
+        let outbound_url = if uses_outbound_url {
             let raw = self.bots.connector_draft.outbound_url_edit.text.trim();
             (!raw.is_empty()).then(|| raw.to_owned())
+        } else {
+            None
         };
-        let app_id = {
+        let app_id = if !uses_app_id {
+            editing_id.is_some().then(String::new)
+        } else {
             let raw = self.bots.connector_draft.app_id_edit.text.trim();
             if editing_id.is_some() {
                 Some(raw.to_owned())
@@ -1318,13 +1394,17 @@ impl DesktopState {
                 (!raw.is_empty()).then(|| raw.to_owned())
             }
         };
-        let app_secret = {
+        let app_secret = if uses_app_secret {
             let raw = self.bots.connector_draft.app_secret_edit.text.trim();
             (!raw.is_empty()).then(|| raw.to_owned())
+        } else {
+            None
         };
-        let app_token = {
+        let app_token = if uses_app_token {
             let raw = self.bots.connector_draft.app_token_edit.text.trim();
             (!raw.is_empty()).then(|| raw.to_owned())
+        } else {
+            None
         };
         let chat_target = {
             let raw = self.bots.connector_draft.chat_target_edit.text.trim();
@@ -1337,15 +1417,21 @@ impl DesktopState {
         };
         let allowed_senders =
             parse_allowed_senders_input(&self.bots.connector_draft.allowed_senders_edit.text);
-        let signing_secret = {
+        let signing_secret = if uses_signing_secret {
             let raw = self.bots.connector_draft.signing_secret_edit.text.trim();
             (!raw.is_empty()).then(|| raw.to_owned())
+        } else {
+            None
         };
-        let bot_token = {
+        let bot_token = if uses_bot_token {
             let raw = self.bots.connector_draft.bot_token_edit.text.trim();
             (!raw.is_empty()).then(|| raw.to_owned())
+        } else {
+            None
         };
-        let mcp_command = {
+        let mcp_command = if !uses_mcp {
+            editing_id.is_some().then(String::new)
+        } else {
             let raw = self.bots.connector_draft.mcp_command_edit.text.trim();
             if editing_id.is_some() {
                 // P1 #25: Explicit `Some("")` tells Host to clear `mcp_command` when emptied.
@@ -1354,18 +1440,49 @@ impl DesktopState {
                 (!raw.is_empty()).then(|| raw.to_owned())
             }
         };
-        let mcp_args: Vec<String> =
-            crate::state::split_shell_args(&self.bots.connector_draft.mcp_args_edit.text);
-        let kind = self.bots.connector_draft.kind;
-        let transport = self.bots.connector_draft.transport;
+        let mcp_args: Vec<String> = if uses_mcp {
+            crate::state::split_shell_args(&self.bots.connector_draft.mcp_args_edit.text)
+        } else {
+            Vec::new()
+        };
         let group_mention_only = self.bots.connector_draft.group_mention_only;
-        let clear_outbound_url =
-            self.bots.connector_draft.clear_outbound_url && outbound_url.is_none();
-        let clear_signing_secret =
-            self.bots.connector_draft.clear_signing_secret && signing_secret.is_none();
-        let clear_bot_token = self.bots.connector_draft.clear_bot_token && bot_token.is_none();
-        let clear_app_secret = self.bots.connector_draft.clear_app_secret && app_secret.is_none();
-        let clear_app_token = self.bots.connector_draft.clear_app_token && app_token.is_none();
+        let orig_has_outbound = self.bots.connector_draft.original_has_outbound_url
+            || existing
+                .as_ref()
+                .is_some_and(|e| e.outbound_url_preview.is_some());
+        let orig_has_signing = self.bots.connector_draft.original_has_signing_secret
+            || existing.as_ref().is_some_and(|e| e.has_signing_secret);
+        let orig_has_bot_token = self.bots.connector_draft.original_has_bot_token
+            || existing.as_ref().is_some_and(|e| e.has_bot_token);
+        let orig_has_app_secret = self.bots.connector_draft.original_has_app_secret
+            || existing.as_ref().is_some_and(|e| e.has_app_secret);
+        let orig_has_app_token = self.bots.connector_draft.original_has_app_token
+            || existing.as_ref().is_some_and(|e| e.has_app_token);
+        let clear_outbound_url = outbound_url.is_none()
+            && (self.bots.connector_draft.clear_outbound_url
+                || (editing_id.is_some()
+                    && orig_has_outbound
+                    && (kind_changed || !uses_outbound_url)));
+        let clear_signing_secret = signing_secret.is_none()
+            && (self.bots.connector_draft.clear_signing_secret
+                || (editing_id.is_some()
+                    && orig_has_signing
+                    && (kind_changed || !uses_signing_secret)));
+        let clear_bot_token = bot_token.is_none()
+            && (self.bots.connector_draft.clear_bot_token
+                || (editing_id.is_some()
+                    && orig_has_bot_token
+                    && (kind_changed || !uses_bot_token)));
+        let clear_app_secret = app_secret.is_none()
+            && (self.bots.connector_draft.clear_app_secret
+                || (editing_id.is_some()
+                    && orig_has_app_secret
+                    && (kind_changed || !uses_app_secret)));
+        let clear_app_token = app_token.is_none()
+            && (self.bots.connector_draft.clear_app_token
+                || (editing_id.is_some()
+                    && orig_has_app_token
+                    && (kind_changed || !uses_app_token)));
         let auto_reply = self.bots.connector_draft.auto_reply;
 
         // P1 #25: Validate required fields per kind/transport upfront so errors surface inline.

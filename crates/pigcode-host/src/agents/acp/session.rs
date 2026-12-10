@@ -4,7 +4,7 @@
 //! `session/prompt`, `session/cancel` (5s fallback process-tree kill), and `session/close` (3s
 //! timeout) (RFC 02 §5.3).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -679,7 +679,7 @@ impl AcpSession {
             program: params.launch.program.clone(),
             args: params.launch.args.clone(),
             cwd: params.cwd.clone(),
-            env: params.launch.env.clone(),
+            env: prepare_acp_spawn_env(&params.launch),
             env_remove: params.launch.env_remove.clone(),
             effective_path: params.launch.effective_path.clone(),
             profile_dir: params.profile_dir.clone(),
@@ -1107,6 +1107,8 @@ impl AcpSession {
             Some(prev) => {
                 prev.permission_mode != effective_policy.permission_mode
                     || prev.plan_mode != effective_policy.plan_mode
+                    || prev.enforce_host_approval_hooks
+                        != effective_policy.enforce_host_approval_hooks
             }
         };
         let model_changed = effective_policy.model_id.is_some()
@@ -2831,6 +2833,104 @@ fn resolve_target_mode_id(
         }
     };
     (config_id, canonical.to_owned())
+}
+
+/// Returns `true` when `launch` targets OpenCode (`opencode acp` / `opencode2 acp`).
+fn is_opencode_acp_launch(launch: &ResolvedAcpLaunch) -> bool {
+    let preset_matches = launch.preset_id.as_deref().is_some_and(|p| {
+        let lower = p.trim().to_ascii_lowercase();
+        lower == "opencode"
+            || lower == "opencode2"
+            || lower.starts_with("opencode-")
+            || lower.starts_with("opencode2-")
+    });
+    if preset_matches {
+        return true;
+    }
+    launch
+        .program
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            let lower = stem.trim().to_ascii_lowercase();
+            lower == "opencode" || lower == "opencode2"
+        })
+}
+
+/// Prepares the subprocess environment for an ACP session.
+///
+/// OpenCode's ACP server (`opencode acp`) exposes only `build` and `plan` session modes and
+/// executes tools locally without invoking `session/request_permission` unless its config
+/// permission rules resolve to `"ask"`. Setting `OPENCODE_CONFIG_CONTENT` with
+/// `{"permission": {"*": "ask"}}` (merged non-destructively into any existing JSON object)
+/// ensures every tool call routes through Pigcode Host's `session/request_permission` gate
+/// (`RunApprovalPolicy` / `BotRunApprovalPolicy` / `PermissionMode`), where safe or
+/// `FullAccess` calls are still auto-approved immediately in-process while `excluded_folders`,
+/// `Workspace` boundaries, `Ask` interactive approvals, and audit logging are strictly enforced.
+fn prepare_acp_spawn_env(launch: &ResolvedAcpLaunch) -> BTreeMap<String, String> {
+    let mut env = launch.env.clone();
+    if is_opencode_acp_launch(launch) {
+        let inherited = env
+            .get("OPENCODE_CONFIG_CONTENT")
+            .cloned()
+            .or_else(|| std::env::var("OPENCODE_CONFIG_CONTENT").ok());
+        let mut root = inherited
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        root.insert("permission".to_owned(), json!({ "*": "ask" }));
+        if let Ok(serialized) = serde_json::to_string(&Value::Object(root)) {
+            env.insert("OPENCODE_CONFIG_CONTENT".to_owned(), serialized);
+        }
+    }
+    env
+}
+
+#[cfg(test)]
+mod opencode_spawn_env_tests {
+    use super::*;
+    use crate::agents::acp::catalog::ResolvedAcpLaunch;
+
+    fn mock_launch(preset: Option<&str>, program: &str) -> ResolvedAcpLaunch {
+        ResolvedAcpLaunch {
+            preset_id: preset.map(ToOwned::to_owned),
+            display_name: "Test".to_owned(),
+            program: PathBuf::from(program),
+            args: vec!["acp".to_owned()],
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            effective_path: None,
+            auth_method_id: None,
+            live_only_override: None,
+            mcp_stdio_fallback: None,
+            static_models: Vec::new(),
+            static_commands: Vec::new(),
+            extra_mcp_servers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn opencode_acp_injects_ask_permission_and_preserves_existing_config_keys() {
+        let mut oc = mock_launch(Some("opencode-acp"), "/usr/local/bin/opencode");
+        oc.env.insert(
+            "OPENCODE_CONFIG_CONTENT".to_owned(),
+            r#"{"compaction":{"auto":true},"permission":{"bash":"allow"}}"#.to_owned(),
+        );
+        let env = prepare_acp_spawn_env(&oc);
+        let cfg: Value = serde_json::from_str(
+            env.get("OPENCODE_CONFIG_CONTENT")
+                .expect("OPENCODE_CONFIG_CONTENT must be injected"),
+        )
+        .expect("valid JSON");
+        assert_eq!(cfg.pointer("/compaction/auto"), Some(&json!(true)));
+        assert_eq!(cfg.pointer("/permission/*"), Some(&json!("ask")));
+        assert!(cfg.pointer("/permission/bash").is_none());
+
+        let agy = mock_launch(Some("antigravity-acp"), "/usr/local/bin/agy");
+        let agy_env = prepare_acp_spawn_env(&agy);
+        assert!(!agy_env.contains_key("OPENCODE_CONFIG_CONTENT"));
+    }
 }
 
 #[cfg(test)]

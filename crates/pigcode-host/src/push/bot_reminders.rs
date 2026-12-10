@@ -22,9 +22,15 @@ use super::{OfflinePushOptions, build_offline_push_notification, offline_push_ta
 const REMINDER_SCAN_LIMIT: u32 = 32;
 const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+const MAX_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_REJECTED_RETRIES: u32 = 6;
 
 type RejectionCounter = HashMap<(BotItemId, i64, DeviceId), u32>;
+
+enum DispatchOutcome {
+    Done,
+    Unavailable,
+}
 
 pub(super) async fn run(
     transport: Arc<TransportService>,
@@ -34,8 +40,17 @@ pub(super) async fn run(
     options: OfflinePushOptions,
 ) {
     let mut rejections = RejectionCounter::new();
+    let mut unavailable_streak: u32 = 0;
     while !*shutdown.borrow() {
-        let delay = match scan(&transport, &storage, &options, &mut rejections).await {
+        let delay = match scan(
+            &transport,
+            &storage,
+            &options,
+            &mut rejections,
+            &mut unavailable_streak,
+        )
+        .await
+        {
             Ok(delay) => delay,
             Err(error) => {
                 warn!(%error, "could not scan persisted Bot reminders");
@@ -49,10 +64,19 @@ pub(super) async fn run(
                     break;
                 }
             }
-            () = changed.notified() => {}
+            () = changed.notified() => {
+                unavailable_streak = 0;
+            }
             () = tokio::time::sleep(delay) => {}
         }
     }
+}
+
+fn unavailable_backoff_delay(streak: u32) -> Duration {
+    let shift = streak.saturating_sub(1).min(5);
+    RETRY_DELAY
+        .saturating_mul(1u32 << shift)
+        .min(MAX_UNAVAILABLE_BACKOFF)
 }
 
 async fn scan(
@@ -60,13 +84,37 @@ async fn scan(
     storage: &StorageHandle,
     options: &OfflinePushOptions,
     rejections: &mut RejectionCounter,
+    unavailable_streak: &mut u32,
 ) -> Result<Duration, StorageError> {
+    let (apns_enabled, _) = transport.negotiated_apns_info();
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    for reminder in storage
+    let due = storage
         .list_due_bot_reminders(now, REMINDER_SCAN_LIMIT)
-        .await?
-    {
-        dispatch(transport, storage, options, reminder, rejections).await?;
+        .await?;
+    if due.is_empty() {
+        *unavailable_streak = 0;
+    } else if !apns_enabled {
+        // Avoid mutating `bot_reminders` in SQLite while Relay/APNs is disconnected; back off in
+        // memory instead (still clean up reminders that have no eligible targets or closed items
+        // when Relay comes back or on `changed.notified()`).
+        *unavailable_streak = unavailable_streak.saturating_add(1);
+        return Ok(unavailable_backoff_delay(*unavailable_streak));
+    } else {
+        let mut saw_unavailable = false;
+        for reminder in due {
+            if matches!(
+                dispatch(transport, storage, options, reminder, rejections).await?,
+                DispatchOutcome::Unavailable
+            ) {
+                saw_unavailable = true;
+                break;
+            }
+        }
+        if saw_unavailable {
+            *unavailable_streak = unavailable_streak.saturating_add(1);
+            return Ok(unavailable_backoff_delay(*unavailable_streak));
+        }
+        *unavailable_streak = 0;
     }
     if rejections.len() > 256 {
         rejections.clear();
@@ -89,18 +137,20 @@ async fn dispatch(
     options: &OfflinePushOptions,
     reminder: DueBotReminder,
     rejections: &mut RejectionCounter,
-) -> Result<(), StorageError> {
+) -> Result<DispatchOutcome, StorageError> {
     let Some(item) = storage
         .get_bot_item(&reminder.item_id)
         .await?
         .filter(|item| item.status == BotItemStatus::NeedsYou)
     else {
-        return storage.finish_bot_reminder(&reminder).await;
+        storage.finish_bot_reminder(&reminder).await?;
+        return Ok(DispatchOutcome::Done);
     };
     if let Some(ref tid) = item.thread_id
         && !storage.is_mobile_visible_thread(tid).await.unwrap_or(false)
     {
-        return storage.finish_bot_reminder(&reminder).await;
+        storage.finish_bot_reminder(&reminder).await?;
+        return Ok(DispatchOutcome::Done);
     }
     // R9-P2-3: Fail-closed suppression for Desktop-only Routine `precheck` approval items so
     // pre-existing or migrated reminder rows can never push phantom APNs alerts to Mobile.
@@ -109,17 +159,20 @@ async fn dispatch(
         .await
         .unwrap_or(true)
     {
-        return storage.finish_bot_reminder(&reminder).await;
+        storage.finish_bot_reminder(&reminder).await?;
+        return Ok(DispatchOutcome::Done);
     }
     let Some(bot) = storage
         .get_bot(&item.bot_id)
         .await?
         .filter(|bot| bot.archived_at.is_none() && bot.notify_policy.needs_you)
     else {
-        return storage.finish_bot_reminder(&reminder).await;
+        storage.finish_bot_reminder(&reminder).await?;
+        return Ok(DispatchOutcome::Done);
     };
     let Some(thread_id) = item.thread_id.or(bot.home_thread_id) else {
-        return storage.finish_bot_reminder(&reminder).await;
+        storage.finish_bot_reminder(&reminder).await?;
+        return Ok(DispatchOutcome::Done);
     };
 
     if !reminder.desktop_checked
@@ -132,9 +185,10 @@ async fn dispatch(
         let delay = options
             .bot_cascade_delay_override
             .unwrap_or_else(|| Duration::from_secs(bot.notify_policy.mobile_cascade_secs));
-        return storage
+        storage
             .defer_bot_reminder(&reminder, deadline_after(delay))
-            .await;
+            .await?;
+        return Ok(DispatchOutcome::Done);
     }
 
     let event = ApnsPushEvent::QuestionRequired;
@@ -145,12 +199,11 @@ async fn dispatch(
         .filter(|(id, _)| !reminder.delivered_to.contains(id))
         .peekable();
     if pending.peek().is_none() {
-        return storage.finish_bot_reminder(&reminder).await;
+        storage.finish_bot_reminder(&reminder).await?;
+        return Ok(DispatchOutcome::Done);
     }
     if !apns_enabled {
-        return storage
-            .defer_bot_reminder(&reminder, deadline_after(RETRY_DELAY))
-            .await;
+        return Ok(DispatchOutcome::Unavailable);
     }
 
     let notification = build_offline_push_notification(
@@ -161,11 +214,12 @@ async fn dispatch(
         Some(item.id.0.clone()),
     );
     let mut retry = false;
+    let mut unavailable = false;
     let mut retry_delay = RETRY_DELAY;
     for (device, registration) in pending {
         // A concurrent answer, snooze or new question may supersede this generation.
         if !storage.bot_reminder_is_current(&reminder).await? {
-            return Ok(());
+            return Ok(DispatchOutcome::Done);
         }
         let digest = Sha256::digest(format!(
             "bot-reminder:{}:{}:{}",
@@ -214,21 +268,28 @@ async fn dispatch(
                     retry = true;
                 }
             }
-            Ok(RelayPushStatus::Disabled) => retry = true,
+            Ok(RelayPushStatus::Disabled) => {
+                unavailable = true;
+                break;
+            }
             Err(error) => {
                 warn!(item_id = %item.id.0, %error, "Relay did not confirm Bot reminder");
-                retry = true;
+                unavailable = true;
                 break;
             }
         }
     }
+    if unavailable {
+        return Ok(DispatchOutcome::Unavailable);
+    }
     if retry {
         storage
             .defer_bot_reminder(&reminder, deadline_after(retry_delay))
-            .await
+            .await?;
     } else {
-        storage.finish_bot_reminder(&reminder).await
+        storage.finish_bot_reminder(&reminder).await?;
     }
+    Ok(DispatchOutcome::Done)
 }
 
 fn deadline_after(delay: Duration) -> String {

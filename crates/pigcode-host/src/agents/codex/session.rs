@@ -715,6 +715,7 @@ impl CodexSession {
                             }
                         }
                         Some(InboundCodexEvent::ServerRequest { id, method, params }) => {
+                            let enriched_paths = lookup_file_change_paths(&normalizer, &method, &params);
                             let proc_ref = Arc::clone(&process);
                             let active_turn_ref = Arc::clone(&self.active_turn);
                             let interactions = Arc::clone(&request.interactions);
@@ -728,6 +729,7 @@ impl CodexSession {
                                     &id,
                                     &method,
                                     &params,
+                                    enriched_paths,
                                     enforce_hooks,
                                     plan_mode,
                                     interactions,
@@ -1036,6 +1038,7 @@ impl CodexSession {
                             }
                         }
                         Some(InboundCodexEvent::ServerRequest { id, method, params }) => {
+                            let enriched_paths = lookup_file_change_paths(&normalizer, &method, &params);
                             let proc_ref = Arc::clone(&process);
                             let active_turn_ref = Arc::clone(&self.active_turn);
                             let interactions = Arc::clone(&request.interactions);
@@ -1049,6 +1052,7 @@ impl CodexSession {
                                     &id,
                                     &method,
                                     &params,
+                                    enriched_paths,
                                     enforce_hooks,
                                     plan_mode,
                                     interactions,
@@ -1163,6 +1167,23 @@ async fn open_codex_thread(
     Ok((thread_id, effective_model))
 }
 
+fn lookup_file_change_paths(
+    normalizer: &CodexTurnNormalizer,
+    method: &str,
+    params: &Value,
+) -> Vec<String> {
+    if method != "item/fileChange/requestApproval" {
+        return Vec::new();
+    }
+    params
+        .get("itemId")
+        .or_else(|| params.get("item_id"))
+        .and_then(Value::as_str)
+        .and_then(|item_id| normalizer.file_change_paths(item_id))
+        .map(<[String]>::to_vec)
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_codex_server_request(
     process: &CodexProcess,
@@ -1170,12 +1191,39 @@ async fn handle_codex_server_request(
     id: &Value,
     method: &str,
     params: &Value,
+    enriched_file_change_paths: Vec<String>,
     enforce_host_approval_hooks: bool,
     plan_mode: bool,
     interactions: Arc<dyn crate::agents::adapter::AgentInteractionHandler>,
     cancel: crate::agents::adapter::CancelSignal,
 ) {
-    let parsed = parse_server_request(id, method, params);
+    let mut parsed = parse_server_request(id, method, params);
+    if !enriched_file_change_paths.is_empty()
+        && let InboundCodexServerRequest::FileChangeApproval {
+            ref mut request, ..
+        } = parsed
+    {
+        let input_obj = request
+            .payload
+            .input
+            .get_or_insert_with(|| serde_json::json!({}));
+        if let Some(obj) = input_obj.as_object_mut()
+            && !obj.contains_key("paths")
+            && !obj.contains_key("changes")
+            && !obj.contains_key("fileChanges")
+        {
+            obj.insert(
+                "paths".to_owned(),
+                serde_json::json!(enriched_file_change_paths),
+            );
+        }
+        if request.payload.summary.as_deref() == Some("修改工作区文件") {
+            request.payload.summary = Some(format!(
+                "修改文件: {}",
+                enriched_file_change_paths.join(", ")
+            ));
+        }
+    }
     let mut deny_feedback: Option<String> = None;
     let downgrade_session_grant = |mut res: ApprovalResolution| {
         if (enforce_host_approval_hooks || plan_mode)

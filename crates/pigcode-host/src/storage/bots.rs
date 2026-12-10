@@ -488,7 +488,7 @@ fn memory_mode_from_str(raw: &str) -> Result<BotMemoryMode, StorageError> {
     }
 }
 
-const fn bot_thread_kind_to_str(kind: BotThreadKind) -> &'static str {
+pub(super) const fn bot_thread_kind_to_str(kind: BotThreadKind) -> &'static str {
     match kind {
         BotThreadKind::User => "user",
         BotThreadKind::BotHome => "bot-home",
@@ -511,7 +511,7 @@ fn bot_thread_kind_from_str(raw: &str) -> Result<BotThreadKind, StorageError> {
     }
 }
 
-const fn bot_task_state_to_str(state: BotTaskState) -> &'static str {
+pub(super) const fn bot_task_state_to_str(state: BotTaskState) -> &'static str {
     match state {
         BotTaskState::Running => "running",
         BotTaskState::Queued => "queued",
@@ -1867,7 +1867,10 @@ pub(crate) fn update_bot_in_tx(
     get_bot_conn(tx, bot_id)
 }
 
-pub(crate) fn delete_bot_in_tx(tx: &Transaction<'_>, bot_id: &BotId) -> Result<bool, StorageError> {
+pub(crate) fn delete_bot_in_tx(
+    tx: &Transaction<'_>,
+    bot_id: &BotId,
+) -> Result<Option<Vec<ThreadId>>, StorageError> {
     let row: Option<(Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT home_project_id, home_thread_id FROM bots WHERE id = ?1",
@@ -1877,7 +1880,7 @@ pub(crate) fn delete_bot_in_tx(tx: &Transaction<'_>, bot_id: &BotId) -> Result<b
         .optional()?;
 
     let Some((home_project_id, home_thread_id)) = row else {
-        return Ok(false);
+        return Ok(None);
     };
 
     // Collect every thread owned by this bot or living under its hidden home project.
@@ -1897,7 +1900,12 @@ pub(crate) fn delete_bot_in_tx(tx: &Transaction<'_>, bot_id: &BotId) -> Result<b
 
     // 1. Delete bots row first: cascades `bot_items` -> `bot_item_events` and
     //    `bot_routines` -> `bot_routine_runs`, and drops `bots.home_thread_id` /
-    //    `bots.home_project_id` references.
+    //    `bots.home_project_id` references. Also clean non-FK `bot_audit_events`.
+    tx.execute(
+        "DELETE FROM bot_audit_events WHERE bot_id = ?1",
+        params![bot_id.0],
+    )
+    .map_err(|err| map_sqlite_err(err, "bot_audit_event"))?;
     tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id.0])
         .map_err(|err| map_sqlite_err(err, "bot"))?;
 
@@ -1961,7 +1969,7 @@ pub(crate) fn delete_bot_in_tx(tx: &Transaction<'_>, bot_id: &BotId) -> Result<b
         .map_err(|err| map_sqlite_err(err, "project"))?;
     }
 
-    Ok(true)
+    Ok(Some(thread_ids.into_iter().map(ThreadId).collect()))
 }
 
 /// Deletes an isolated `BotThreadKind::BotChannel` thread and all of its dependent non-cascading
@@ -3447,6 +3455,28 @@ pub(crate) fn try_claim_routine_slot_in_tx(
         .map_err(|err| map_sqlite_err(err, "bot_routine_run"))?;
 
     if inserted == 0 {
+        // If a non-manual scheduled slot already exists in `bot_routine_runs` (e.g. NTP backward
+        // step or re-enabled `once` routine with the same timestamp) while `bot_routines.next_run_at`
+        // is still pinned to this exact slot, advance `next_run_at` so `tick_at` does not spin
+        // retrying the duplicate slot until `grace_secs` expires. Guarded by `next_run_at = ?1` so a
+        // concurrent duplicate claim after an already-advanced slot never clobbers the newer value.
+        if !canonical_slot.starts_with("manual:") {
+            tx.execute(
+                "UPDATE bot_routines
+                 SET enabled = CASE
+                         WHEN trigger_kind = 'once' THEN 0
+                         ELSE enabled
+                     END,
+                     next_run_at = CASE
+                         WHEN trigger_kind = 'once' THEN NULL
+                         ELSE ?2
+                     END,
+                     updated_at = ?3
+                 WHERE id = ?4 AND next_run_at = ?1",
+                params![canonical_slot, canonical_next_run_at, now, routine_id.0],
+            )
+            .map_err(|err| map_sqlite_err(err, "bot_routine"))?;
+        }
         return Ok(None);
     }
 
@@ -3458,7 +3488,8 @@ pub(crate) fn try_claim_routine_slot_in_tx(
                  ELSE enabled
              END,
              next_run_at = CASE
-                 WHEN trigger_kind = 'once' AND ?1 NOT LIKE 'manual:%' THEN NULL
+                 WHEN ?1 LIKE 'manual:%' THEN next_run_at
+                 WHEN trigger_kind = 'once' THEN NULL
                  ELSE ?2
              END,
              updated_at = ?3
@@ -3938,17 +3969,30 @@ impl StorageHandle {
         .await
     }
 
-    /// Atomically removes a Bot along with its hidden home project, Bot threads, items, and
-    /// routines in FK-safe order.
-    pub async fn delete_bot(&self, bot_id: &BotId) -> Result<bool, StorageError> {
+    /// Atomically removes a Bot along with its hidden home project, Bot threads, items, audit
+    /// events, and routines in FK-safe order, returning the authoritative list of purged threads
+    /// when the Bot existed so callers can interrupt runs & revoke leases post-commit.
+    pub async fn delete_bot_returning_purged_threads(
+        &self,
+        bot_id: &BotId,
+    ) -> Result<Option<Vec<ThreadId>>, StorageError> {
         let id = bot_id.clone();
         self.run(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let deleted = delete_bot_in_tx(&tx, &id)?;
+            let purged = delete_bot_in_tx(&tx, &id)?;
             tx.commit()?;
-            Ok(deleted)
+            Ok(purged)
         })
         .await
+    }
+
+    /// Atomically removes a Bot along with its hidden home project, Bot threads, items, audit
+    /// events, and routines in FK-safe order.
+    pub async fn delete_bot(&self, bot_id: &BotId) -> Result<bool, StorageError> {
+        Ok(self
+            .delete_bot_returning_purged_threads(bot_id)
+            .await?
+            .is_some())
     }
 
     /// Counts enabled routines currently registered for `bot_id`.
@@ -4591,6 +4635,38 @@ impl StorageHandle {
             let claimed = try_claim_routine_slot_in_tx(&tx, &id, &slot, next.as_deref())?;
             tx.commit()?;
             Ok(claimed)
+        })
+        .await
+    }
+
+    /// Looks up the owning routine run status and parent routine `consecutive_failures` for an
+    /// Agent `run_id`, used by the offline APNs dispatcher to enforce the Fatigue Rule (notify on
+    /// first failure, suppress failures 2..9, auto-pause card at threshold).
+    pub async fn get_routine_failure_state_for_run(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<(BotRoutineRunStatus, u32)>, StorageError> {
+        let rid = run_id.clone();
+        self.run(move |conn| {
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT rr.status, r.consecutive_failures
+                     FROM bot_routine_runs rr
+                     JOIN bot_routines r ON r.id = rr.routine_id
+                     WHERE rr.run_id = ?1
+                     ORDER BY rr.started_at DESC
+                     LIMIT 1",
+                    params![rid.0],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((status_str, failures)) => {
+                    let status = routine_run_status_from_str(&status_str)?;
+                    Ok(Some((status, u32::try_from(failures).unwrap_or(0))))
+                }
+                None => Ok(None),
+            }
         })
         .await
     }
@@ -7046,6 +7122,169 @@ mod tests {
         assert_eq!(
             updated.quota_hold_until, None,
             "switching a routine's model MUST clear stale quota_hold_until"
+        );
+
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn code_review_manual_slot_preserves_next_run_duplicate_advances_and_delete_cleans_audit()
+    {
+        let dir = tempdir().expect("tempdir");
+        let storage = StorageHandle::open(":memory:").expect("open memory db");
+
+        let bot = storage
+            .create_bot_with_home(sample_new_bot(
+                dir.path().join("bots/ops").to_string_lossy().into_owned(),
+                "ops",
+                "Ops Bot",
+            ))
+            .await
+            .expect("create bot");
+
+        let rtn = storage
+            .upsert_bot_routine(UpsertBotRoutine {
+                id: None,
+                bot_id: bot.id.clone(),
+                name: "每小时巡检".to_owned(),
+                enabled: true,
+                created_by: "owner".to_owned(),
+                trigger_kind: BotRoutineTriggerKind::Interval,
+                schedule_spec: Some("3600".to_owned()),
+                timezone: "UTC".to_owned(),
+                precheck_cmd: None,
+                session_mode: BotRoutineSessionMode::Isolated,
+                target_project_id: None,
+                unattended_override: None,
+                agent_id: None,
+                instance_id: None,
+                model_id: None,
+                effort: None,
+                prompt: "检查状态".to_owned(),
+                skill_refs: vec![],
+                missed_run_policy: BotRoutineMissedPolicy::Skip,
+                next_run_at: Some("2026-12-10T10:00:00.000Z".to_owned()),
+            })
+            .await
+            .expect("create routine");
+
+        // 1. Manual slot claim MUST preserve DB `next_run_at` even when caller passes a stale or
+        //    empty `next_run_at` snapshot.
+        let manual = storage
+            .try_claim_routine_slot(
+                &rtn.id,
+                "manual:test-preserve-1",
+                Some("2020-01-01T00:00:00.000Z"),
+            )
+            .await
+            .expect("claim manual slot")
+            .expect("manual slot succeeds");
+        assert_eq!(manual.status, BotRoutineRunStatus::Running);
+        let after_manual = storage
+            .get_bot_routine(&rtn.id)
+            .await
+            .expect("get routine")
+            .expect("exists");
+        assert_eq!(
+            after_manual.next_run_at.as_deref(),
+            Some("2026-12-10T10:00:00.000Z"),
+            "manual slot claim must never clobber bot_routines.next_run_at"
+        );
+
+        // 2. If `next_run_at` is stuck on an already-claimed scheduled slot (e.g. NTP step-back),
+        //    retrying `try_claim_routine_slot` returns `Ok(None)` AND advances `next_run_at` so
+        //    the scheduler does not spin retrying it until `grace_secs` expires.
+        let _ = storage
+            .try_claim_routine_slot(
+                &rtn.id,
+                "2026-12-10T10:00:00.000Z",
+                Some("2026-12-10T11:00:00.000Z"),
+            )
+            .await
+            .expect("initial slot claim")
+            .expect("initial slot succeeds");
+        // Simulate routine `next_run_at` getting reset back to the already-claimed instant.
+        let _ = storage
+            .upsert_bot_routine(UpsertBotRoutine {
+                id: Some(rtn.id.clone()),
+                bot_id: bot.id.clone(),
+                name: "每小时巡检".to_owned(),
+                enabled: true,
+                created_by: "owner".to_owned(),
+                trigger_kind: BotRoutineTriggerKind::Interval,
+                schedule_spec: Some("3600".to_owned()),
+                timezone: "UTC".to_owned(),
+                precheck_cmd: None,
+                session_mode: BotRoutineSessionMode::Isolated,
+                target_project_id: None,
+                unattended_override: None,
+                agent_id: None,
+                instance_id: None,
+                model_id: None,
+                effort: None,
+                prompt: "检查状态".to_owned(),
+                skill_refs: vec![],
+                missed_run_policy: BotRoutineMissedPolicy::Skip,
+                next_run_at: Some("2026-12-10T10:00:00.000Z".to_owned()),
+            })
+            .await
+            .expect("reset next_run_at");
+        let dup = storage
+            .try_claim_routine_slot(
+                &rtn.id,
+                "2026-12-10T10:00:00.000Z",
+                Some("2026-12-10T12:00:00.000Z"),
+            )
+            .await
+            .expect("duplicate slot claim");
+        assert!(dup.is_none());
+        let after_dup = storage
+            .get_bot_routine(&rtn.id)
+            .await
+            .expect("get routine after dup")
+            .expect("exists");
+        assert_eq!(
+            after_dup.next_run_at.as_deref(),
+            Some("2026-12-10T12:00:00.000Z"),
+            "duplicate scheduled slot stuck on next_run_at must advance next_run_at"
+        );
+
+        // 3. Deleting a Bot must clean up its `bot_audit_events` rows.
+        storage
+            .append_bot_audit_event(NewBotAuditEvent {
+                bot_id: bot.id.clone(),
+                run_id: None,
+                initiator_kind: InitiatorKind::Person,
+                initiator_ref: None,
+                tool_name: "test.audit".into(),
+                target_summary: None,
+                decision: "allow".into(),
+                reason: None,
+                created_at: None,
+            })
+            .await
+            .expect("append audit");
+        assert_eq!(
+            storage
+                .list_bot_audit_events(&bot.id, 10)
+                .await
+                .expect("list audit")
+                .len(),
+            1
+        );
+        let purged = storage
+            .delete_bot_returning_purged_threads(&bot.id)
+            .await
+            .expect("delete bot")
+            .expect("bot existed");
+        assert!(!purged.is_empty());
+        assert!(
+            storage
+                .list_bot_audit_events(&bot.id, 10)
+                .await
+                .expect("list audit after delete")
+                .is_empty(),
+            "deleting a Bot must remove orphaned bot_audit_events rows"
         );
 
         storage.shutdown().await.expect("shutdown");

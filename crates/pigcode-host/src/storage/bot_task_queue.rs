@@ -227,6 +227,32 @@ impl StorageHandle {
         .await
     }
 
+    /// Atomically unbinds a freshly allocated worktree from a claimed side-task thread before
+    /// deleting that worktree on rollback, preventing a dangling deleted `threads.worktree_id`
+    /// that would permanently brick retries and subsequent runs on the thread.
+    pub(crate) async fn unbind_claimed_side_task_worktree(
+        &self,
+        thread_id: &ThreadId,
+        worktree_id: &pigcode_protocol::WorktreeId,
+    ) -> Result<(), StorageError> {
+        let tid = thread_id.clone();
+        let wid = worktree_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE threads SET worktree_id = NULL WHERE id = ?1 AND worktree_id = ?2",
+                params![tid.0, wid.0],
+            )?;
+            tx.execute(
+                "UPDATE worktrees SET thread_id = NULL WHERE id = ?1",
+                params![wid.0],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn finish_side_task_claim(
         &self,
         thread_id: &ThreadId,

@@ -1161,6 +1161,11 @@ fn extract_candidate_paths(value: &Value, skip_regex_pattern: bool, out: &mut Ve
                         | "paths"
                         | "filepath"
                         | "filepaths"
+                        | "uri"
+                        | "uris"
+                        | "fileuri"
+                        | "fileuris"
+                        | "resourceuri"
                         | "notebookpath"
                         | "targetfile"
                         | "targetpath"
@@ -1185,6 +1190,7 @@ fn extract_candidate_paths(value: &Value, skip_regex_pattern: bool, out: &mut Ve
                         | "writable"
                         | "readable"
                 );
+                let is_patch_key = matches!(norm.as_str(), "patch" | "diff" | "unifieddiff");
                 let is_search_pattern_key =
                     norm == "glob" || (norm == "pattern" && !skip_regex_pattern);
                 if matches!(norm.as_str(), "changes" | "filechanges")
@@ -1216,6 +1222,12 @@ fn extract_candidate_paths(value: &Value, skip_regex_pattern: bool, out: &mut Ve
                                 extract_candidate_paths(item, skip_regex_pattern, out);
                             }
                         }
+                    } else {
+                        extract_candidate_paths(v, skip_regex_pattern, out);
+                    }
+                } else if is_patch_key {
+                    if let Some(s) = v.as_str() {
+                        extract_patch_paths(s, out);
                     } else {
                         extract_candidate_paths(v, skip_regex_pattern, out);
                     }
@@ -1297,16 +1309,60 @@ fn is_readonly_agent_tool(tool_name: &str) -> bool {
         || lower.ends_with("__glob")
 }
 
+fn extract_patch_paths(patch: &str, out: &mut Vec<PathBuf>) {
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let candidate = rest.trim();
+                if !candidate.is_empty() {
+                    out.push(PathBuf::from(candidate));
+                }
+            }
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("+++ ")
+            .or_else(|| trimmed.strip_prefix("--- "))
+        {
+            let token = rest.split('\t').next().unwrap_or(rest).trim();
+            if token.is_empty() || token == "/dev/null" {
+                continue;
+            }
+            let normalized = token
+                .strip_prefix("a/")
+                .or_else(|| token.strip_prefix("b/"))
+                .unwrap_or(token);
+            if !normalized.is_empty() {
+                out.push(PathBuf::from(normalized));
+            }
+        }
+    }
+}
+
 fn expand_tilde_and_resolve(path: PathBuf, base_cwd: &Path) -> Result<PathBuf, &'static str> {
-    if let Some(s) = path.to_str()
+    let mut effective = path;
+    if let Some(s) = effective.to_str() {
+        let trimmed = s.trim();
+        if super::policy::has_file_uri_scheme(trimmed) {
+            let decoded = super::policy::strip_file_uri_to_path(trimmed)
+                .ok_or("无法安全解析 `file://` URI 路径，已按安全策略拒绝")?;
+            effective = PathBuf::from(decoded);
+        }
+    }
+    if let Some(s) = effective.to_str()
         && let Some(expanded) = super::policy::expand_tilde_prefix(s)?
     {
         return Ok(expanded);
     }
-    if super::policy::is_absolute_or_rooted(&path) {
-        Ok(path)
+    if super::policy::is_absolute_or_rooted(&effective) {
+        Ok(effective)
     } else {
-        Ok(base_cwd.join(&path))
+        Ok(base_cwd.join(&effective))
     }
 }
 
@@ -1411,7 +1467,15 @@ fn is_shell_tool_name(tool_name: &str) -> bool {
     let lower = tool_name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "bash" | "sh" | "zsh" | "shell" | "exec" | "command" | "run_command" | "execute_command"
+        "bash"
+            | "sh"
+            | "zsh"
+            | "shell"
+            | "exec"
+            | "execute"
+            | "command"
+            | "run_command"
+            | "execute_command"
     ) || lower.ends_with("__bash")
         || lower.ends_with("__shell")
         || lower.ends_with("__run_command")
@@ -1731,6 +1795,22 @@ impl RunApprovalPolicy for BotRunApprovalPolicy {
                             .await;
                     }
                     BotUnattendedPolicy::Auto => {
+                        // Never fail open on a non-read-only tool with no verifiable paths when
+                        // workspace boundaries (`allowed_roots`) or `excluded_folders` are active:
+                        // e.g. Codex v2 `item/fileChange/requestApproval` without path metadata or
+                        // an edit/patch tool with unrecognized keys could otherwise mutate excluded
+                        // folders unchecked.
+                        if evaluated_action.is_none()
+                            && !readonly_tool
+                            && !had_workspace_write_paths
+                            && (policy.restrict_to_allowed_roots
+                                || !policy.excluded_folders.is_empty())
+                        {
+                            return ApprovalPolicyDecision::Deny(
+                                "无人值守策略无法校验目标文件路径（缺少可核验路径），拒绝自动批准"
+                                    .to_owned(),
+                            );
+                        }
                         return ApprovalPolicyDecision::AutoAllow;
                     }
                 }
@@ -1861,5 +1941,18 @@ impl BotRunApprovalPolicy {
                 ApprovalPolicyDecision::Deny(format!("无法创建待你处理审批卡：{err}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod acp_shell_classification_tests {
+    use super::is_shell_tool_name;
+
+    #[test]
+    fn acp_execute_kind_is_classified_as_shell_tool() {
+        assert!(is_shell_tool_name("execute"));
+        assert!(is_shell_tool_name("shell"));
+        assert!(is_shell_tool_name("Bash"));
+        assert!(!is_shell_tool_name("read"));
     }
 }

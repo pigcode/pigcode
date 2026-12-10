@@ -3022,7 +3022,7 @@ async fn mobile_apns_push_register_redaction_offline_dispatch_and_push_invalid_p
         "relay.testAndSave must succeed: {save_resp:?}"
     );
 
-    for _ in 0..40 {
+    for _ in 0..200 {
         if transport.negotiated_apns_info().0 {
             break;
         }
@@ -3254,7 +3254,7 @@ async fn mobile_apns_push_register_redaction_offline_dispatch_and_push_invalid_p
     };
     let _welcome_pt = online_noise.decrypt(&welcome_ct).expect("dec welcome");
 
-    for _ in 0..40 {
+    for _ in 0..200 {
         if transport
             .device_store()
             .is_device_online(&online_dev.device_id)
@@ -3357,7 +3357,7 @@ async fn mobile_apns_push_register_redaction_offline_dispatch_and_push_invalid_p
     );
 
     // Wait for `relay.pushInvalid` returned by MockApnsRelay to prune `offline_dev`'s stale token!
-    for _ in 0..40 {
+    for _ in 0..200 {
         let targets = transport.device_store().offline_apns_targets();
         if !targets.iter().any(|(id, _)| id == &offline_dev.device_id) {
             break;

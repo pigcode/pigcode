@@ -129,10 +129,12 @@ pub fn build_bot_im_transcript(
                 ));
             }
 
-            // 2. Left-aligned Bot Assistant Bubble (or live running activity bubble)
+            // 2. Left-aligned Bot Assistant Bubble (or live running activity / failure error row)
             let has_bot_content = turn.answer.is_some()
                 || !turn.work.is_empty()
                 || !turn.notices.is_empty()
+                || turn.error.is_some()
+                || matches!(turn.status, TurnStatus::Failed | TurnStatus::Interrupted)
                 || !turn.status.is_ended();
             if has_bot_content {
                 column = column.child(build_bot_assistant_row(
@@ -720,11 +722,15 @@ fn build_bot_assistant_row(
             bubble = bubble.border(0.5, b);
         }
         Some(bubble)
-    } else if turn.status == TurnStatus::Failed || turn.status == TurnStatus::Interrupted {
+    } else if turn.status == TurnStatus::Interrupted
+        || (turn.status == TurnStatus::Failed && turn.error.is_none())
+    {
         let label = if turn.status == TurnStatus::Interrupted {
             "已停止本次回复。"
-        } else {
+        } else if step_count > 0 {
             "本次运行未生成回复，请展开步骤查看详情。"
+        } else {
+            "本次运行失败，未返回更多详情。"
         };
         let mut bubble = el()
             .key(format!("bot-msg-bubble-{}", turn.key))
@@ -983,21 +989,32 @@ fn build_bot_assistant_row(
     }
 
     // 4. Compact file-change summary strip when the Bot edited files in this turn.
-    if !turn.files.is_empty() {
-        let total_added: usize = turn.files.iter().map(|f| f.added).sum();
-        let total_removed: usize = turn.files.iter().map(|f| f.removed).sum();
-        container = container.child(
-            row()
-                .key(format!("bot-im-files-wrap-{}", turn.key))
-                .pl(6.0)
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::FILE_CODE, 12.0).color(t.text_muted))
-                .child(
-                    text(format!("已修改 {} 个文件", turn.files.len()))
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                )
+    let file_summary_stats = turn
+        .checkpoint_pair()
+        .and_then(|(a, b)| state.turn_checkpoint_diffs.get(&(a.0.clone(), b.0.clone())))
+        .filter(|cached| !cached.files.is_empty())
+        .map(|cached| (cached.files.len(), cached.added, cached.removed))
+        .or_else(|| {
+            (!turn.files.is_empty()).then(|| {
+                let total_added: usize = turn.files.iter().map(|f| f.added).sum();
+                let total_removed: usize = turn.files.iter().map(|f| f.removed).sum();
+                (turn.files.len(), total_added, total_removed)
+            })
+        });
+    if let Some((file_count, total_added, total_removed)) = file_summary_stats {
+        let mut files_row = row()
+            .key(format!("bot-im-files-wrap-{}", turn.key))
+            .pl(6.0)
+            .gap(6.0)
+            .center_y()
+            .child(icon(&icons::FILE_CODE, 12.0).color(t.text_muted))
+            .child(
+                text(format!("已修改 {file_count} 个文件"))
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            );
+        if total_added > 0 || total_removed > 0 {
+            files_row = files_row
                 .child(
                     text(format!("+{total_added}"))
                         .font(t.ty_cv_mono_sm)
@@ -1007,11 +1024,47 @@ fn build_bot_assistant_row(
                     text(format!("-{total_removed}"))
                         .font(t.ty_cv_mono_sm)
                         .color(t.danger),
+                );
+        }
+        container = container.child(files_row);
+    }
+
+    // 5. Turn failure error card (when `RunFailed` carries an error message, e.g. startup/protocol error).
+    if let Some(err) = turn
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        container = container.child(
+            row()
+                .key(format!("bot-turn-error-{}", turn.key))
+                .max_w(bubble_max_w)
+                .px(12.0)
+                .py(8.5)
+                .gap(7.0)
+                .items_start()
+                .radius(12.0)
+                .fill(t.danger.alpha(if t.dark { 0.16 } else { 0.08 }))
+                .border(0.5, t.danger.alpha(0.32))
+                .child(
+                    el().pt(2.0)
+                        .child(icon(&icons::SHIELD_ALERT, 13.0).color(t.danger)),
+                )
+                .child(
+                    text(format!("运行失败：{err}"))
+                        .font(t.ty_caption)
+                        .color(t.danger)
+                        .wrap()
+                        .selectable(true)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
                 ),
         );
     }
 
-    // 5. Turn notices (warnings/errors) kept visible cleanly below the bubble.
+    // 6. Turn notices (warnings/errors) kept visible cleanly below the bubble.
     for notice in &turn.notices {
         let accent = match notice.level {
             NoticeLevel::Error => t.danger,

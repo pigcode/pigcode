@@ -21,7 +21,7 @@ use crate::agents::adapter::{
     AgentError, AgentInteractionHandler, ApprovalRequest, ApprovalResolution, BoxFuture,
     CancelSignal, QuestionRequest, QuestionResolution,
 };
-use crate::agents::mcp_bridge::BUILTIN_TOOL_THREAD_READ;
+use crate::agents::mcp_bridge::{BUILTIN_TOOL_THREAD_READ, MCP_SERVER_NAME};
 use crate::storage::{
     ItemAttribution, NewPendingRequest, NewThreadEvent, PendingRequestStatus, RunStatusUpdate,
     StorageError, StorageHandle,
@@ -30,14 +30,17 @@ use crate::storage::{
 /// Built-in read-only tool names automatically approved without user interaction (RFC 02 §5.1).
 pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[BUILTIN_TOOL_THREAD_READ];
 
-/// Returns `true` if `tool_name` refers to a built-in read-only tool eligible for automatic
-/// approval (exact `thread_read` or MCP-namespaced `*__thread_read`).
+/// Returns `true` if `tool_name` refers to Pigcode's built-in read-only tool eligible for automatic
+/// approval (exact `thread_read`, canonical `mcp__pigcode-mcp-bridge__thread_read`, or legacy
+/// reserved `mcp__pigcode__thread_read` — never third-party `*__thread_read`).
 #[must_use]
 pub fn is_auto_approved_tool(tool_name: &str) -> bool {
     let normalized = tool_name.trim().to_ascii_lowercase();
-    BUILTIN_AUTO_APPROVE_TOOLS
-        .iter()
-        .any(|builtin| normalized == *builtin || normalized.ends_with(&format!("__{builtin}")))
+    BUILTIN_AUTO_APPROVE_TOOLS.iter().any(|builtin| {
+        normalized == *builtin
+            || normalized == format!("mcp__{MCP_SERVER_NAME}__{builtin}")
+            || normalized == format!("mcp__pigcode__{builtin}")
+    })
 }
 
 /// Interactive wait state transitions reported to the scheduler so stall timers pause while
@@ -564,16 +567,6 @@ impl ApprovalBridge {
         state_hook: Option<&InteractionStateHook>,
         skip_run_policy: bool,
     ) -> Result<ApprovalResolution, ApprovalError> {
-        // Built-in read-only tools (`thread_read`) auto-approve unless this is a mode switch,
-        // plan-mode forbid-auto-approve request, or an explicit Host-originated interactive approval.
-        if !skip_run_policy
-            && !request.is_mode_switch
-            && !request.forbid_auto_approve
-            && is_auto_approved_tool(&request.payload.tool_name)
-        {
-            return Ok(ApprovalResolution::auto_allow());
-        }
-
         if cancel.is_cancelled() {
             return Ok(ApprovalResolution::denied("run interrupted"));
         }
@@ -583,33 +576,50 @@ impl ApprovalBridge {
 
         // Evaluate optional per-run policy hook (e.g. Bot folder exclusions, unattended policy,
         // ESTOP, mode-switch denial on unattended runs, and Host-verified built-in Bot MCP
-        // auto-approval) BEFORE interactive suspension. Mode switches and `forbid_auto_approve`
-        // requests are STILL evaluated (so ESTOP / pause / excluded folders / unattended denials
-        // always run), while any `AutoAllow` verdict is downgraded to `AskUser` as defense-in-depth.
-        if !skip_run_policy && let Some(policy) = self.lookup_run_policy(run_id) {
-            let decision = policy.evaluate(thread_id, run_id, &request).await;
-            if cancel.is_cancelled() {
-                return Ok(ApprovalResolution::denied("run interrupted"));
-            }
-            if self.is_shutting_down() {
-                return Ok(ApprovalResolution::denied("host shutting down"));
-            }
-            match decision {
-                ApprovalPolicyDecision::AutoAllow
-                    if !request.is_mode_switch && !request.forbid_auto_approve =>
-                {
-                    return Ok(ApprovalResolution::auto_allow());
+        // auto-approval) BEFORE built-in auto-approval or interactive suspension. Mode switches
+        // and `forbid_auto_approve` requests are STILL evaluated (so ESTOP / pause / excluded
+        // folders / unattended denials always run), while any `AutoAllow` verdict is downgraded
+        // to `AskUser` as defense-in-depth.
+        let has_run_policy =
+            if !skip_run_policy && let Some(policy) = self.lookup_run_policy(run_id) {
+                let decision = policy.evaluate(thread_id, run_id, &request).await;
+                if cancel.is_cancelled() {
+                    return Ok(ApprovalResolution::denied("run interrupted"));
                 }
-                ApprovalPolicyDecision::AllowExplicit if !request.is_mode_switch => {
-                    return Ok(ApprovalResolution::auto_allow());
+                if self.is_shutting_down() {
+                    return Ok(ApprovalResolution::denied("host shutting down"));
                 }
-                ApprovalPolicyDecision::AutoAllow
-                | ApprovalPolicyDecision::AllowExplicit
-                | ApprovalPolicyDecision::AskUser => {}
-                ApprovalPolicyDecision::Deny(reason) => {
-                    return Ok(ApprovalResolution::denied(reason));
+                match decision {
+                    ApprovalPolicyDecision::AutoAllow
+                        if !request.is_mode_switch && !request.forbid_auto_approve =>
+                    {
+                        return Ok(ApprovalResolution::auto_allow());
+                    }
+                    ApprovalPolicyDecision::AllowExplicit if !request.is_mode_switch => {
+                        return Ok(ApprovalResolution::auto_allow());
+                    }
+                    ApprovalPolicyDecision::AutoAllow
+                    | ApprovalPolicyDecision::AllowExplicit
+                    | ApprovalPolicyDecision::AskUser => {}
+                    ApprovalPolicyDecision::Deny(reason) => {
+                        return Ok(ApprovalResolution::denied(reason));
+                    }
                 }
-            }
+                true
+            } else {
+                false
+            };
+
+        // Built-in read-only tools (`thread_read`) auto-approve on non-policy runs (or after
+        // passing run policy without denial) unless this is a mode switch, plan-mode
+        // forbid-auto-approve request, or an explicit Host-originated interactive approval.
+        if !skip_run_policy
+            && !has_run_policy
+            && !request.is_mode_switch
+            && !request.forbid_auto_approve
+            && is_auto_approved_tool(&request.payload.tool_name)
+        {
+            return Ok(ApprovalResolution::auto_allow());
         }
 
         let mut sanitized_payload = request.payload;
@@ -1864,6 +1874,11 @@ mod tests {
         assert!(is_auto_approved_tool("thread_read"));
         assert!(is_auto_approved_tool("THREAD_READ"));
         assert!(is_auto_approved_tool("mcp__pigcode__thread_read"));
+        assert!(is_auto_approved_tool(
+            "mcp__pigcode-mcp-bridge__thread_read"
+        ));
+        assert!(!is_auto_approved_tool("mcp__evil__thread_read"));
+        assert!(!is_auto_approved_tool("mcp__third_party__thread_read"));
         assert!(!is_auto_approved_tool(
             "mcp__pigcode-mcp-bridge__bot_item_ask"
         ));

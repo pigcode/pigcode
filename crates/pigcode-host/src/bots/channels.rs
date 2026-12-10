@@ -473,26 +473,9 @@ impl BotService {
                     dedup.push(bid);
                 }
             }
-            // Capture removed member threads before updating DB so we interrupt & revoke leases
-            // AFTER SQLite commits the membership removal (closing the race where a concurrent
-            // dispatch could restart a removed member in between).
-            let existing_threads = self
-                .storage()
-                .list_bot_channel_member_threads(params.channel_id.clone())
-                .await?;
-            let mut removed_members = Vec::new();
-            for (existing_bot_id, tid) in existing_threads {
-                if !dedup.contains(&existing_bot_id) {
-                    removed_members.push((existing_bot_id, tid));
-                }
-            }
-            Some((dedup, removed_members))
+            Some(dedup)
         } else {
             None
-        };
-        let (member_bot_ids, removed_members) = match member_bot_ids {
-            Some((dedup, removed)) => (Some(dedup), removed),
-            None => (None, Vec::new()),
         };
         let default_bot_id = if params.clear_default_bot {
             Some(None)
@@ -500,7 +483,7 @@ impl BotService {
             params.default_bot_id.map(Some)
         };
 
-        let Some(channel) = self
+        let Some((channel, removed_members)) = self
             .storage()
             .update_bot_channel(
                 &self.host_id(),
@@ -549,32 +532,29 @@ impl BotService {
         &self,
         params: BotChannelDeleteParams,
     ) -> Result<BotChannelDeleteResult, BotError> {
-        let member_threads = self
-            .storage()
-            .list_bot_channel_member_threads(params.channel_id.clone())
-            .await?;
-        // Delete the SQLite channel record FIRST so concurrent `send_bot_channel_message` calls
-        // immediately observe NotFound rather than racing new runs onto member threads.
+        // Delete the SQLite channel record FIRST inside an IMMEDIATE transaction so concurrent
+        // `send_bot_channel_message` calls immediately observe NotFound, and use the exact
+        // purged member thread list returned by that commit for run/lease cleanup.
         let removed = self
             .storage()
             .delete_bot_channel(&self.host_id(), params.channel_id)
             .await?;
         let mut affected_bot_ids: Vec<BotId> = Vec::new();
-        for (bot_id, tid) in member_threads {
-            if !affected_bot_ids.contains(&bot_id) {
-                affected_bot_ids.push(bot_id);
+        let deleted = if let Some((channel, purged_member_threads)) = removed {
+            for (bot_id, tid) in purged_member_threads {
+                if !affected_bot_ids.contains(&bot_id) {
+                    affected_bot_ids.push(bot_id);
+                }
+                if let Err(err) = self.scheduler().interrupt_run(&tid, None).await {
+                    tracing::debug!(
+                        thread_id = %tid.0,
+                        %err,
+                        "no active run to interrupt on deleted channel thread"
+                    );
+                }
+                self.revoke_leases_for_thread(&tid);
+                self.remove_thread_state_lock(&tid);
             }
-            if let Err(err) = self.scheduler().interrupt_run(&tid, None).await {
-                tracing::debug!(
-                    thread_id = %tid.0,
-                    %err,
-                    "no active run to interrupt on deleted channel thread"
-                );
-            }
-            self.revoke_leases_for_thread(&tid);
-            self.remove_thread_state_lock(&tid);
-        }
-        let deleted = if let Some(channel) = removed {
             for bid in &channel.member_bot_ids {
                 if !affected_bot_ids.contains(bid) {
                     affected_bot_ids.push(bid.clone());
@@ -1027,23 +1007,27 @@ impl BotService {
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Recover any missed assistant/terminal events from durable SQLite history
-                        // instead of losing the reply or waiting 10 minutes for timeout.
-                        if let Ok(page) = self
-                            .storage()
-                            .query_events(crate::storage::ThreadEventsQuery {
-                                thread_id: thread_id.clone(),
-                                before_seq: None,
-                                after_seq: (last_seen_seq > 0).then_some(last_seen_seq),
-                                limit: Some(200),
-                            })
-                            .await
-                        {
+                        // Paginate forward through all missed events in SQLite so >200-event
+                        // bursts never drop replies or hang waiting for an evicted RunCompleted.
+                        loop {
+                            let Ok(page) = self
+                                .storage()
+                                .catch_up_events(thread_id.clone(), last_seen_seq, Some(200))
+                                .await
+                            else {
+                                break;
+                            };
+                            if page.events.is_empty() {
+                                break;
+                            }
                             for ev in page.events {
-                                if ev.run_id.as_ref() != Some(&run_id) || ev.seq <= last_seen_seq {
+                                if ev.seq <= last_seen_seq {
                                     continue;
                                 }
                                 last_seen_seq = ev.seq;
+                                if ev.run_id.as_ref() != Some(&run_id) {
+                                    continue;
+                                }
                                 match ev.payload {
                                     ThreadEventPayload::MessageAssistant { text, .. } => {
                                         if !collected.is_empty() && !text.is_empty() {
@@ -1056,6 +1040,19 @@ impl BotService {
                                     | ThreadEventPayload::RunInterrupted { .. } => return false,
                                     _ => {}
                                 }
+                            }
+                            if !page.has_more {
+                                break;
+                            }
+                        }
+                        // If the run already reached a terminal DB state without emitting a
+                        // trailing event in the slice, exit immediately instead of waiting 10 min.
+                        if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
+                            match run.status {
+                                pigcode_protocol::RunStatus::Completed => return true,
+                                pigcode_protocol::RunStatus::Failed
+                                | pigcode_protocol::RunStatus::Interrupted => return false,
+                                _ => {}
                             }
                         }
                     }

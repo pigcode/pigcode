@@ -2126,7 +2126,28 @@ fn build_live_pending_request_card(
             }
             let title = approval
                 .and_then(|a| a.summary.as_deref())
-                .filter(|s| !s.trim().is_empty())
+                .and_then(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let first_line = trimmed
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or(trimmed);
+                    let has_more_lines = trimmed.lines().count() > 1;
+                    const MAX_TITLE_SUMMARY_CHARS: usize = 72;
+                    if first_line.chars().count() > MAX_TITLE_SUMMARY_CHARS {
+                        let clipped: String =
+                            first_line.chars().take(MAX_TITLE_SUMMARY_CHARS).collect();
+                        Some(format!("{clipped}…"))
+                    } else if has_more_lines {
+                        Some(format!("{first_line}…"))
+                    } else {
+                        Some(first_line.to_owned())
+                    }
+                })
                 .map(|s| format!("允许 {tool_name}：{s}？"))
                 .unwrap_or_else(|| format!("允许执行 {tool_name}？"));
             let command_text = approval
@@ -2152,18 +2173,28 @@ fn build_live_pending_request_card(
                     .px(12.0)
                     .py(8.0)
                     .gap(8.0)
-                    .center_y()
+                    .items_start()
                     .radius(8.0)
                     .fill(t.field_bg)
                     .border(1.0, t.hairline)
                     .child(
-                        text(command_text)
-                            .font(t.ty_cv_mono)
-                            .color(t.text_primary)
-                            .wrap()
-                            .selectable(true)
-                            .selection_color(t.selection_bg)
-                            .grow(1.0),
+                        col()
+                            .key(format!("approval-cmd-scroll-{}", req.id.0))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .max_h(220.0)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .child(
+                                text(command_text)
+                                    .font(t.ty_cv_mono)
+                                    .color(t.text_primary)
+                                    .wrap()
+                                    .selectable(true)
+                                    .selection_color(t.selection_bg),
+                            ),
                     )
                     .child(
                         el().key("approval-copy-btn")

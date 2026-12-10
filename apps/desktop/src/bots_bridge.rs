@@ -541,7 +541,28 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                 drop(tokio::spawn(async move {
                     let mut bot_detail: Option<Box<pigcode_protocol::BotDetail>> = None;
                     let client_assumed_new_sched_bot = target_bot_id.is_none();
-                    let existing_bot_id = match target_bot_id {
+                    let pin_previewed_model_if_needed =
+                        |params: &mut pigcode_protocol::BotRoutineUpsertParams,
+                         existing_bot: &pigcode_protocol::BotSummary| {
+                            // If the client had not yet hydrated an existing remote
+                            // `scheduled-assistant` while creating a new schedule, ensure
+                            // the persisted routine honors the model previewed in the UI
+                            // instead of silently inheriting a different remote default.
+                            if client_assumed_new_sched_bot
+                                && params.agent_id.is_none()
+                                && params.instance_id.is_none()
+                                && params.model_id.is_none()
+                                && (existing_bot.default_agent_id != default_agent_id
+                                    || existing_bot.default_instance_id != default_instance_id
+                                    || existing_bot.default_model_id != default_model_id)
+                            {
+                                params.agent_id = Some(default_agent_id.clone());
+                                params.instance_id = default_instance_id.clone();
+                                params.model_id = default_model_id.clone();
+                            }
+                        };
+
+                    let mut resolved_existing_bot_id = match target_bot_id {
                         Some(bid) => Some(bid),
                         None => match target.bot_list(&BotListParams::default()).await {
                             Ok(res) => res
@@ -549,22 +570,7 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                                 .into_iter()
                                 .find(|b| crate::state::is_scheduled_assistant_slug(&b.slug))
                                 .map(|b| {
-                                    // If the client had not yet hydrated an existing remote
-                                    // `scheduled-assistant` while creating a new schedule, ensure
-                                    // the persisted routine honors the model previewed in the UI
-                                    // instead of silently inheriting a different remote default.
-                                    if client_assumed_new_sched_bot
-                                        && params.agent_id.is_none()
-                                        && params.instance_id.is_none()
-                                        && params.model_id.is_none()
-                                        && (b.default_agent_id != default_agent_id
-                                            || b.default_instance_id != default_instance_id
-                                            || b.default_model_id != default_model_id)
-                                    {
-                                        params.agent_id = Some(default_agent_id.clone());
-                                        params.instance_id = default_instance_id.clone();
-                                        params.model_id = default_model_id.clone();
-                                    }
+                                    pin_previewed_model_if_needed(&mut params, &b);
                                     b.id
                                 }),
                             Err(err) => {
@@ -580,7 +586,86 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                             }
                         },
                     };
-                    let resolved_bot_id = if let Some(bid) = existing_bot_id {
+                    let mut newly_created_bot_id: Option<pigcode_protocol::BotId> = None;
+                    if resolved_existing_bot_id.is_none() {
+                        let base_create = pigcode_protocol::BotCreateParams {
+                            name: "定时助手".to_owned(),
+                            slug: Some("scheduled-assistant".to_owned()),
+                            title: "定时任务助手".to_owned(),
+                            description: "负责执行首页定时任务的本地助手".to_owned(),
+                            avatar: pigcode_protocol::BotAvatarConfig::default(),
+                            default_agent_id: default_agent_id.clone(),
+                            default_instance_id: default_instance_id.clone(),
+                            default_model_id: default_model_id.clone(),
+                            permission_level: pigcode_protocol::BotPermissionLevel::Workspace,
+                            linked_project_ids: params
+                                .target_project_id
+                                .clone()
+                                .into_iter()
+                                .collect(),
+                        };
+                        match target.bot_create(&base_create).await {
+                            Ok(res) => {
+                                newly_created_bot_id = Some(res.bot.summary.id.clone());
+                                bot_detail = Some(Box::new(res.bot));
+                            }
+                            Err(first_err) => {
+                                let err_text = first_err.to_string();
+                                let lower = err_text.to_ascii_lowercase();
+                                let is_conflict = lower.contains("conflict")
+                                    || lower.contains("already")
+                                    || lower.contains("slug")
+                                    || err_text.contains("冲突")
+                                    || err_text.contains("已存在")
+                                    || err_text.contains("占用");
+                                if !is_conflict {
+                                    emitter.send(BridgeEvent::HomeScheduleSaved {
+                                        host_id: hid,
+                                        bot_id: None,
+                                        submit_gen,
+                                        bot_detail_gen,
+                                        bot_detail: None,
+                                        result: Err(err_text),
+                                    });
+                                    return;
+                                } else if let Ok(list) =
+                                    target.bot_list(&BotListParams::default()).await
+                                    && let Some(existing) = list.bots.into_iter().find(|b| {
+                                        crate::state::is_scheduled_assistant_slug(&b.slug)
+                                    })
+                                {
+                                    // Unify with the existing-bot path so conflict-discovered
+                                    // `scheduled-assistant` also pins previewed model & auto-links
+                                    // `target_project_id` in `Workspace` mode.
+                                    pin_previewed_model_if_needed(&mut params, &existing);
+                                    resolved_existing_bot_id = Some(existing.id);
+                                } else {
+                                    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
+                                    let mut fallback = base_create;
+                                    fallback.slug = Some(format!("scheduled-assistant-{suffix}"));
+                                    match target.bot_create(&fallback).await {
+                                        Ok(res) => {
+                                            newly_created_bot_id = Some(res.bot.summary.id.clone());
+                                            bot_detail = Some(Box::new(res.bot));
+                                        }
+                                        Err(_) => {
+                                            emitter.send(BridgeEvent::HomeScheduleSaved {
+                                                host_id: hid,
+                                                bot_id: None,
+                                                submit_gen,
+                                                bot_detail_gen,
+                                                bot_detail: None,
+                                                result: Err(err_text),
+                                            });
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let resolved_bot_id = if let Some(bid) = resolved_existing_bot_id {
                         if let Some(ref pid) = params.target_project_id
                             && let Ok(get_res) = target
                                 .bot_get(&BotGetParams {
@@ -639,79 +724,7 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                         }
                         bid
                     } else {
-                        let base_create = pigcode_protocol::BotCreateParams {
-                            name: "定时助手".to_owned(),
-                            slug: Some("scheduled-assistant".to_owned()),
-                            title: "定时任务助手".to_owned(),
-                            description: "负责执行首页定时任务的本地助手".to_owned(),
-                            avatar: pigcode_protocol::BotAvatarConfig::default(),
-                            default_agent_id,
-                            default_instance_id,
-                            default_model_id,
-                            permission_level: pigcode_protocol::BotPermissionLevel::Workspace,
-                            linked_project_ids: params
-                                .target_project_id
-                                .clone()
-                                .into_iter()
-                                .collect(),
-                        };
-                        let created: Result<
-                            (
-                                pigcode_protocol::BotId,
-                                Option<Box<pigcode_protocol::BotDetail>>,
-                            ),
-                            String,
-                        > = match target.bot_create(&base_create).await {
-                            Ok(res) => Ok((res.bot.summary.id.clone(), Some(Box::new(res.bot)))),
-                            Err(first_err) => {
-                                let err_text = first_err.to_string();
-                                let lower = err_text.to_ascii_lowercase();
-                                let is_conflict = lower.contains("conflict")
-                                    || lower.contains("already")
-                                    || lower.contains("slug")
-                                    || err_text.contains("冲突")
-                                    || err_text.contains("已存在")
-                                    || err_text.contains("占用");
-                                if !is_conflict {
-                                    Err(err_text)
-                                } else if let Ok(list) =
-                                    target.bot_list(&BotListParams::default()).await
-                                    && let Some(existing) = list.bots.into_iter().find(|b| {
-                                        crate::state::is_scheduled_assistant_slug(&b.slug)
-                                    })
-                                {
-                                    Ok((existing.id, None))
-                                } else {
-                                    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
-                                    let mut fallback = base_create;
-                                    fallback.slug = Some(format!("scheduled-assistant-{suffix}"));
-                                    target
-                                        .bot_create(&fallback)
-                                        .await
-                                        .map(|res| {
-                                            (res.bot.summary.id.clone(), Some(Box::new(res.bot)))
-                                        })
-                                        .map_err(|_| err_text)
-                                }
-                            }
-                        };
-                        match created {
-                            Ok((bid, maybe_detail)) => {
-                                bot_detail = maybe_detail;
-                                bid
-                            }
-                            Err(err) => {
-                                emitter.send(BridgeEvent::HomeScheduleSaved {
-                                    host_id: hid,
-                                    bot_id: None,
-                                    submit_gen,
-                                    bot_detail_gen,
-                                    bot_detail: None,
-                                    result: Err(err),
-                                });
-                                return;
-                            }
-                        }
+                        newly_created_bot_id.expect("bot created when existing is None")
                     };
                     params.bot_id = resolved_bot_id.clone();
                     let result = target

@@ -367,7 +367,10 @@ void main() {
         expect(answered?.status, equals(BotItemStatus.working));
         expect(capturedAnswer?.expectedVersion, equals(2));
         expect(capturedAnswer?.selectedOptionIndex, equals(0));
-        expect(container.read(botsProvider).needsYouCount(currentNow), equals(0));
+        expect(
+          container.read(botsProvider).needsYouCount(currentNow),
+          equals(0),
+        );
 
         // 3. Stale out-of-order BotItemChanged (version 2 < 3) MUST be ignored!
         transport.deliverNotification(
@@ -379,16 +382,25 @@ void main() {
           container.read(botsProvider).findItem('item_active')?.version,
           equals(3),
         );
-        expect(container.read(botsProvider).needsYouCount(currentNow), equals(0));
+        expect(
+          container.read(botsProvider).needsYouCount(currentNow),
+          equals(0),
+        );
 
         // 4. Snooze item when clock advances -> snoozes again cleanly.
         currentNow = afterSnooze;
-        expect(container.read(botsProvider).needsYouCount(currentNow), equals(1));
+        expect(
+          container.read(botsProvider).needsYouCount(currentNow),
+          equals(1),
+        );
         await container
             .read(botsProvider.notifier)
             .snoozeItem(itemId: 'item_snoozed', snoozeMinutes: 60);
         expect(capturedSnooze?.snoozeMinutes, equals(60));
-        expect(container.read(botsProvider).needsYouCount(currentNow), equals(0));
+        expect(
+          container.read(botsProvider).needsYouCount(currentNow),
+          equals(0),
+        );
 
         // 5. Load bot details, toggle routine, trigger manual quiet run -> ZERO badge inflation!
         await container.read(botsProvider.notifier).loadBotDetails('bot_1');
@@ -431,7 +443,10 @@ void main() {
           container.read(botsProvider).routinesForBot('bot_1')?.recentRuns,
           hasLength(2),
         );
-        expect(container.read(botsProvider).needsYouCount(currentNow), equals(0));
+        expect(
+          container.read(botsProvider).needsYouCount(currentNow),
+          equals(0),
+        );
 
         // 6. Create & archive side task + live bot.task.changed notification.
         final createdTask = await container
@@ -797,7 +812,9 @@ void main() {
             );
 
         container.read(botsProvider);
-        await container.read(connectionProvider.notifier).connectToHost(hostIdA);
+        await container
+            .read(connectionProvider.notifier)
+            .connectToHost(hostIdA);
         await Future<void>.delayed(const Duration(milliseconds: 20));
         container.read(botsProvider.notifier).focusItem('item_a');
 
@@ -829,7 +846,9 @@ void main() {
         expect(afterDisconnect.errorMessage, isNull);
 
         // Reconnect SAME host A (Session 2) and start a new answerItem in Session 2.
-        await container.read(connectionProvider.notifier).connectToHost(hostIdA);
+        await container
+            .read(connectionProvider.notifier)
+            .connectToHost(hostIdA);
         await Future<void>.delayed(const Duration(milliseconds: 20));
         final answerFuture2 = container
             .read(botsProvider.notifier)
@@ -864,16 +883,24 @@ void main() {
           ).toJson(),
         );
         expect((await answerFuture2)?.status, equals(BotItemStatus.working));
-        expect(container.read(botsProvider).isSubmittingItem('item_a'), isFalse);
+        expect(
+          container.read(botsProvider).isSubmittingItem('item_a'),
+          isFalse,
+        );
 
         // Switch to Host B -> focusedItemId MUST be cleared (no cross-host leak).
         container.read(botsProvider.notifier).focusItem('item_a');
         expect(container.read(botsProvider).focusedItemId, equals('item_a'));
-        await container.read(connectionProvider.notifier).connectToHost(hostIdB);
+        await container
+            .read(connectionProvider.notifier)
+            .connectToHost(hostIdB);
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(container.read(botsProvider).hostId, equals(hostIdB));
         expect(container.read(botsProvider).focusedItemId, isNull);
-        expect(container.read(botsProvider).cachedByHost.containsKey(hostIdA), isTrue);
+        expect(
+          container.read(botsProvider).cachedByHost.containsKey(hostIdA),
+          isTrue,
+        );
 
         // Removing Host A from hostProfilesProvider prunes cachedByHost[hostIdA].
         await container.read(hostProfilesProvider.notifier).removeHost(hostIdA);
@@ -1041,8 +1068,12 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 20));
 
         // Fire two overlapping loadBotDetails calls.
-        final load1 = container.read(botsProvider.notifier).loadBotDetails(bot.id);
-        final load2 = container.read(botsProvider.notifier).loadBotDetails(bot.id);
+        final load1 = container
+            .read(botsProvider.notifier)
+            .loadBotDetails(bot.id);
+        final load2 = container
+            .read(botsProvider.notifier)
+            .loadBotDetails(bot.id);
         await Future<void>.delayed(const Duration(milliseconds: 10));
         expect(taskReqIds, hasLength(2));
         expect(routineReqIds, hasLength(2));
@@ -1110,7 +1141,9 @@ void main() {
         );
 
         // Fire load #3, delete the Bot mid-flight, then resolve load #3 -> MUST NOT resurrect!
-        final load3 = container.read(botsProvider.notifier).loadBotDetails(bot.id);
+        final load3 = container
+            .read(botsProvider.notifier)
+            .loadBotDetails(bot.id);
         await Future<void>.delayed(const Duration(milliseconds: 10));
         expect(container.read(botsProvider).isLoadingBot(bot.id), isTrue);
 
@@ -1146,7 +1179,10 @@ void main() {
           ).toJson(),
         );
         await load3;
-        expect(container.read(botsProvider).tasksByBot.containsKey(bot.id), isFalse);
+        expect(
+          container.read(botsProvider).tasksByBot.containsKey(bot.id),
+          isFalse,
+        );
         expect(
           container.read(botsProvider).routinesByBot.containsKey(bot.id),
           isFalse,
@@ -1161,7 +1197,11 @@ void main() {
         final hostKey = await testHostKeyPair(seedByte: 99);
         final hostId = await hostKey.fingerprintHex();
         final transport = FakeRpcTransport();
-        final bot = _buildBot(id: 'bot_snooze', hostId: hostId, name: 'Timer Bot');
+        final bot = _buildBot(
+          id: 'bot_snooze',
+          hostId: hostId,
+          name: 'Timer Bot',
+        );
         late DateTime startWall;
         late BotItemSummary snoozedItem;
 
@@ -1190,7 +1230,9 @@ void main() {
             case RpcMethods.botItemList:
               t.respondSuccess(
                 req.id,
-                BotItemListResult(items: <BotItemSummary>[snoozedItem]).toJson(),
+                BotItemListResult(
+                  items: <BotItemSummary>[snoozedItem],
+                ).toJson(),
               );
           }
         };
@@ -1246,7 +1288,10 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 220));
         final afterNow = DateTime.now().toUtc();
         expect(ticks, isNotEmpty);
-        expect(container.read(botsProvider).snoozeTick, greaterThanOrEqualTo(1));
+        expect(
+          container.read(botsProvider).snoozeTick,
+          greaterThanOrEqualTo(1),
+        );
         expect(container.read(botsProvider).needsYouCount(afterNow), equals(1));
         expect(
           container.read(botsProvider).activeNeedsYouItems(afterNow).single.id,
@@ -1322,7 +1367,11 @@ void main() {
         final hostKey = await testHostKeyPair(seedByte: 106);
         final hostId = await hostKey.fingerprintHex();
         final transport = FakeRpcTransport();
-        final bot1 = _buildBot(id: 'bot_sync', hostId: hostId, name: 'Sync Bot');
+        final bot1 = _buildBot(
+          id: 'bot_sync',
+          hostId: hostId,
+          name: 'Sync Bot',
+        );
 
         final pendingProposal = BotLearningProposal(
           id: 'lrn_1',
@@ -1445,18 +1494,20 @@ void main() {
                 ).toJson(),
               );
             case RpcMethods.botConnectorPairingResolve:
-              capturedPairingResolve = BotConnectorPairingResolveParams.fromJson(
-                req.params! as Map<String, Object?>,
-              );
+              capturedPairingResolve =
+                  BotConnectorPairingResolveParams.fromJson(
+                    req.params! as Map<String, Object?>,
+                  );
               t.respondSuccess(
                 req.id,
                 BotConnectorPairingResolveResult(
-                  request: BotConnectorPairingSummary.fromJson(<String, Object?>{
-                    ...pendingPairing.toJson(),
-                    'status': capturedPairingResolve!.approve
-                        ? 'approved'
-                        : 'rejected',
-                  }),
+                  request:
+                      BotConnectorPairingSummary.fromJson(<String, Object?>{
+                        ...pendingPairing.toJson(),
+                        'status': capturedPairingResolve!.approve
+                            ? 'approved'
+                            : 'rejected',
+                      }),
                 ).toJson(),
               );
             case RpcMethods.botChannelMessages:
@@ -1561,7 +1612,10 @@ void main() {
               text: '@sync-bot 检查健康',
               explicitMentionBotIds: <BotId>[bot1.id],
             );
-        expect(capturedChannelSend?.explicitMentionBotIds, equals(<BotId>[bot1.id]));
+        expect(
+          capturedChannelSend?.explicitMentionBotIds,
+          equals(<BotId>[bot1.id]),
+        );
         expect(
           container.read(botsProvider).channelMessages(channel1.id),
           hasLength(2),
@@ -1807,6 +1861,101 @@ void main() {
         expect(auxEntry.bots.estop.engaged, isTrue);
         expect(auxEntry.botRequests, hasLength(1));
         expect(auxEntry.botRequests.single.id, equals('req-aux-1'));
+      },
+    );
+
+    test(
+      'ApprovalNotifier evicts expired/interrupted/failed approvals on hydration and live terminal run events',
+      () {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        final notifier = container.read(approvalProvider.notifier);
+        // 1. Historical hydration must not resurrect an approval whose run ended with RunInterrupted
+        //    or RunFailed without a trailing ApprovalResolved event.
+        notifier.hydrateFromThreadEvents('th-bot-1', const <ThreadEvent>[
+          ThreadEvent(
+            seq: 1,
+            threadId: 'th-bot-1',
+            runId: 'run-dead-1',
+            createdAt: '2026-12-10T10:00:00Z',
+            payload: ThreadEventPayloadApprovalRequested(
+              requestId: 'req-dead-1',
+              approval: ApprovalPayload(
+                toolName: 'Bash',
+                summary: 'stale interrupted approval',
+                allowsSessionGrant: false,
+              ),
+            ),
+          ),
+          ThreadEvent(
+            seq: 2,
+            threadId: 'th-bot-1',
+            runId: 'run-dead-1',
+            createdAt: '2026-12-10T10:00:05Z',
+            payload: ThreadEventPayloadRunInterrupted(reason: 'ESTOP'),
+          ),
+          ThreadEvent(
+            seq: 3,
+            threadId: 'th-bot-1',
+            runId: 'run-live-2',
+            createdAt: '2026-12-10T10:01:00Z',
+            payload: ThreadEventPayloadApprovalRequested(
+              requestId: 'req-live-2',
+              approval: ApprovalPayload(
+                toolName: 'Bash',
+                summary: 'active approval',
+                allowsSessionGrant: false,
+              ),
+            ),
+          ),
+        ]);
+
+        final afterHydrate = container.read(approvalProvider);
+        expect(
+          afterHydrate.pendingById.containsKey('req-dead-1'),
+          isFalse,
+          reason:
+              'interrupted run approval must not be resurrected as phantom pending card',
+        );
+        expect(afterHydrate.pendingById.containsKey('req-live-2'), isTrue);
+
+        // 2. Subsequent hydration with RunFailed evicts req-live-2 as well.
+        notifier.hydrateFromThreadEvents('th-bot-1', const <ThreadEvent>[
+          ThreadEvent(
+            seq: 3,
+            threadId: 'th-bot-1',
+            runId: 'run-live-2',
+            createdAt: '2026-12-10T10:01:00Z',
+            payload: ThreadEventPayloadApprovalRequested(
+              requestId: 'req-live-2',
+              approval: ApprovalPayload(
+                toolName: 'Bash',
+                summary: 'active approval',
+                allowsSessionGrant: false,
+              ),
+            ),
+          ),
+          ThreadEvent(
+            seq: 4,
+            threadId: 'th-bot-1',
+            runId: 'run-live-2',
+            createdAt: '2026-12-10T10:01:10Z',
+            payload: ThreadEventPayloadRunFailed(
+              errorCode: ErrorCode.internalError,
+              message: 'crashed',
+            ),
+          ),
+        ]);
+
+        expect(
+          container
+              .read(approvalProvider)
+              .pendingById
+              .containsKey('req-live-2'),
+          isFalse,
+          reason: 'failed run must clear pending approval on re-hydration',
+        );
       },
     );
   });
