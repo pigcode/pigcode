@@ -28,6 +28,7 @@ pub struct RecoveryReport {
     pub orphaned_sessions: Vec<String>,
     pub appended_event_seqs: Vec<u64>,
     pub interrupted_routine_runs: Vec<BotRoutineRunId>,
+    pub interrupted_delegated_tasks: Vec<String>,
 }
 
 impl RecoveryReport {
@@ -38,6 +39,7 @@ impl RecoveryReport {
             && self.interrupted_runs.is_empty()
             && self.orphaned_sessions.is_empty()
             && self.interrupted_routine_runs.is_empty()
+            && self.interrupted_delegated_tasks.is_empty()
     }
 }
 
@@ -231,6 +233,81 @@ pub(crate) fn recover_in_tx(
             )
             .map_err(|err| map_sqlite_err(err, "bot_routine"))?;
         }
+    }
+
+    // 5. Recover any non-terminal `delegated_tasks` left active across a host restart so
+    //    cohort barriers never deadlock and parent timelines close cleanly, and release any
+    //    already-terminal rows stuck in `delivery_state = 'claimed'` back to `'pending'`.
+    let has_delegated_tasks: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_tasks'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+    if has_delegated_tasks {
+        let mut stale_tasks: Vec<(String, ThreadId, RunId, ThreadId, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, parent_thread_id, parent_run_id, child_thread_id, tool_call_id
+                 FROM delegated_tasks
+                 WHERE status IN ('queued', 'starting', 'running', 'waiting')
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                stale_tasks.push((
+                    row.get(0)?,
+                    ThreadId(row.get(1)?),
+                    RunId(row.get(2)?),
+                    ThreadId(row.get(3)?),
+                    row.get(4)?,
+                ));
+            }
+        }
+        if !stale_tasks.is_empty() {
+            const SUBAGENT_RESTART_MSG: &str = "宿主重启，子代理运行已中断";
+            tx.execute(
+                "UPDATE delegated_tasks
+                 SET status = 'interrupted',
+                     delivery_state = 'disposed',
+                     error_message = COALESCE(error_message, ?2),
+                     completed_at = COALESCE(completed_at, ?1),
+                     updated_at = ?1
+                 WHERE status IN ('queued', 'starting', 'running', 'waiting')",
+                params![now, SUBAGENT_RESTART_MSG],
+            )
+            .map_err(|err| map_sqlite_err(err, "delegated_task"))?;
+
+            for (task_id, parent_tid, parent_rid, child_tid, tool_call_id) in stale_tasks {
+                report.interrupted_delegated_tasks.push(task_id);
+                let completed_ev = append_event_in_tx(
+                    tx,
+                    &NewThreadEvent::new(
+                        parent_tid,
+                        Some(parent_rid),
+                        ThreadEventPayload::SubagentCompleted {
+                            tool_id: tool_call_id,
+                            is_error: true,
+                            summary: Some(SUBAGENT_RESTART_MSG.to_owned()),
+                            child_thread_id: Some(child_tid),
+                        },
+                    )
+                    .with_created_at(now),
+                )?;
+                report.appended_event_seqs.push(completed_ev.event.seq);
+            }
+        }
+        tx.execute(
+            "UPDATE delegated_tasks
+             SET delivery_state = 'pending',
+                 updated_at = ?1
+             WHERE delivery_state = 'claimed'
+               AND status IN ('completed', 'failed', 'cancelled', 'interrupted')",
+            params![now],
+        )
+        .map_err(|err| map_sqlite_err(err, "delegated_task"))?;
     }
 
     super::bot_task_queue::recover_side_task_queue(tx)?;

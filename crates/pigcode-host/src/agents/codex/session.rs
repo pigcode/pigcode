@@ -27,12 +27,13 @@ use crate::agents::codex::detect::{build_codex_command, resolve_codex_binary};
 use crate::agents::codex::normalize::{CodexTurnNormalizer, CodexTurnStatus};
 use crate::agents::codex::protocol::{
     CodexWireMessage, InboundCodexServerRequest, MAX_CODEX_LINE_BYTES,
-    build_approval_result_payload, build_codex_app_server_args, build_initialize_request,
-    build_initialized_notification, build_permissions_approval_result_payload,
-    build_rpc_error_response, build_rpc_request, build_rpc_response, build_thread_mcp_config,
-    build_thread_open_params, build_turn_interrupt_params, build_turn_start_params,
-    build_turn_steer_params, build_user_input_result_payload, is_codex_session_not_found_error,
-    parse_server_request, parse_wire_message, rpc_id_key,
+    build_approval_result_payload, build_codex_app_server_args, build_dynamic_tool_call_result,
+    build_initialize_request, build_initialized_notification,
+    build_permissions_approval_result_payload, build_rpc_error_response, build_rpc_request,
+    build_rpc_response, build_thread_mcp_config, build_thread_open_params_with_dynamic_tools,
+    build_turn_interrupt_params, build_turn_start_params_with_context, build_turn_steer_params,
+    build_user_input_result_payload, is_codex_session_not_found_error, parse_server_request,
+    parse_wire_message, rpc_id_key,
 };
 use crate::agents::process_tree::{
     ProcessTreeRegistry, TrackedProcessRecord, capture_process_record, terminate_process_tree,
@@ -494,6 +495,7 @@ impl CodexSession {
             request.resume_native_session_id.as_deref(),
             request.fork_session,
             mcp_config,
+            &request.launch_config.codex_dynamic_tools,
         )
         .await;
 
@@ -562,6 +564,7 @@ impl CodexSession {
                 resume_id.as_deref(),
                 false,
                 mcp_config,
+                &self.launch_config.codex_dynamic_tools,
             )
             .await
             {
@@ -604,7 +607,7 @@ impl CodexSession {
         })
         .await?;
 
-        let turn_params = build_turn_start_params(
+        let turn_params = build_turn_start_params_with_context(
             &thread_id,
             &request.cwd,
             &request.prompt,
@@ -612,6 +615,7 @@ impl CodexSession {
             &request.skill_refs,
             &request.policy,
             effective_model.as_deref(),
+            &self.launch_config.codex_additional_context,
         );
         let turn_start_res = match process
             .call_rpc("turn/start", turn_params, HANDSHAKE_TIMEOUT)
@@ -868,6 +872,7 @@ impl CodexSession {
                 resume_id.as_deref(),
                 false,
                 mcp_config,
+                &self.launch_config.codex_dynamic_tools,
             )
             .await
             {
@@ -1096,6 +1101,48 @@ impl CodexSession {
         turn_result
     }
 
+    /// Returns the warm native Codex thread ID if this session's resident `codex app-server`
+    /// process can be reused directly for `request` without spawning a second writer process.
+    pub async fn warm_native_thread_id_if_reusable(
+        &self,
+        request: &CreateSessionRequest,
+    ) -> Option<String> {
+        if request.fork_session
+            || self.host_session_id != request.host_session_id
+            || self.cwd != request.cwd
+            || self.launch_config.account_fingerprint != request.launch_config.account_fingerprint
+            || self.launch_config.binary_path != request.launch_config.binary_path
+            || self.launch_config.env != request.launch_config.env
+            || self.launch_config.codex_dynamic_tools != request.launch_config.codex_dynamic_tools
+            || self.launch_config.codex_additional_context
+                != request.launch_config.codex_additional_context
+        {
+            return None;
+        }
+        let inner = self.state.lock().await;
+        if inner.process.is_none()
+            || inner.capabilities_fingerprint != request.capabilities_fingerprint
+        {
+            return None;
+        }
+        let native_id = inner.native_thread_id.as_ref()?;
+        if let Some(expected) = request
+            .resume_native_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            && native_id != expected
+        {
+            return None;
+        }
+        Some(native_id.clone())
+    }
+
+    /// Returns `true` if this session currently owns the given native Codex thread ID.
+    pub async fn owns_native_thread(&self, native_id: &str) -> bool {
+        let inner = self.state.lock().await;
+        inner.native_thread_id.as_deref() == Some(native_id)
+    }
+
     /// Disposes the underlying `codex app-server` child process and clears tracking.
     pub async fn dispose(&self) {
         let mut inner = self.state.lock().await;
@@ -1112,6 +1159,7 @@ async fn open_codex_thread(
     resume_id: Option<&str>,
     fork_session: bool,
     mcp_config: Option<Value>,
+    dynamic_tools: &[Value],
 ) -> Result<(String, Option<String>), AgentError> {
     let _init = process
         .call_rpc("initialize", Value::Null, HANDSHAKE_TIMEOUT)
@@ -1121,15 +1169,33 @@ async fn open_codex_thread(
     let (method, params) = match (resume_id.filter(|s| !s.trim().is_empty()), fork_session) {
         (Some(tid), true) => (
             "thread/fork",
-            build_thread_open_params(cwd, policy, Some(tid), mcp_config),
+            build_thread_open_params_with_dynamic_tools(
+                cwd,
+                policy,
+                Some(tid),
+                mcp_config,
+                dynamic_tools,
+            ),
         ),
         (Some(tid), false) => (
             "thread/resume",
-            build_thread_open_params(cwd, policy, Some(tid), mcp_config),
+            build_thread_open_params_with_dynamic_tools(
+                cwd,
+                policy,
+                Some(tid),
+                mcp_config,
+                dynamic_tools,
+            ),
         ),
         (None, _) => (
             "thread/start",
-            build_thread_open_params(cwd, policy, None, mcp_config),
+            build_thread_open_params_with_dynamic_tools(
+                cwd,
+                policy,
+                None,
+                mcp_config,
+                dynamic_tools,
+            ),
         ),
     };
 
@@ -1300,6 +1366,25 @@ async fn handle_codex_server_request(
                 }
             };
             build_rpc_response(id, build_user_input_result_payload(&resolution))
+        }
+        InboundCodexServerRequest::DynamicToolCall {
+            call_id: _,
+            tool,
+            arguments,
+        } => {
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => Some(("运行已中断".to_owned(), true)),
+                res = interactions.call_dynamic_tool(&tool, arguments) => res,
+            };
+            match outcome {
+                Some((text, is_error)) => {
+                    build_rpc_response(id, build_dynamic_tool_call_result(&text, !is_error))
+                }
+                None => build_rpc_response(
+                    id,
+                    build_dynamic_tool_call_result(&format!("unknown dynamic tool: {tool}"), false),
+                ),
+            }
         }
         InboundCodexServerRequest::Unsupported { method } => build_rpc_error_response(
             id,

@@ -7942,6 +7942,172 @@ final class SkillUpsertResult {
   String toString() => 'SkillUpsertResult(skill: $skill)';
 }
 
+final class SubagentDeleteParams {
+  const SubagentDeleteParams({
+    required this.id,
+  });
+
+  factory SubagentDeleteParams.fromJson(Map<String, Object?> json) {
+    return SubagentDeleteParams(
+      id: readJsonString(json, 'id'),
+    );
+  }
+
+  final String id;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SubagentDeleteParams &&
+          id == other.id);
+
+  @override
+  int get hashCode => id.hashCode;
+
+  @override
+  String toString() => 'SubagentDeleteParams(id: $id)';
+}
+
+final class SubagentDeleteResult {
+  const SubagentDeleteResult({
+    required this.profiles,
+    required this.removed,
+  });
+
+  factory SubagentDeleteResult.fromJson(Map<String, Object?> json) {
+    return SubagentDeleteResult(
+      profiles: readJsonList<SubagentProfile>(json, 'profiles', (item) => SubagentProfile.fromJson(coerceJsonObject(item, 'profiles'))),
+      removed: readJsonBool(json, 'removed'),
+    );
+  }
+
+  final List<SubagentProfile> profiles;
+  final bool removed;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'profiles': profiles.map((item) => item.toJson()).toList(),
+        'removed': removed,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SubagentDeleteResult &&
+          jsonDeepEquals(profiles, other.profiles) &&
+          removed == other.removed);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(profiles),
+        removed.hashCode,
+      );
+
+  @override
+  String toString() => 'SubagentDeleteResult(profiles: $profiles, removed: $removed)';
+}
+
+final class SubagentListResult {
+  const SubagentListResult({
+    required this.profiles,
+  });
+
+  factory SubagentListResult.fromJson(Map<String, Object?> json) {
+    return SubagentListResult(
+      profiles: readJsonList<SubagentProfile>(json, 'profiles', (item) => SubagentProfile.fromJson(coerceJsonObject(item, 'profiles'))),
+    );
+  }
+
+  final List<SubagentProfile> profiles;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'profiles': profiles.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SubagentListResult &&
+          jsonDeepEquals(profiles, other.profiles));
+
+  @override
+  int get hashCode => jsonDeepHash(profiles);
+
+  @override
+  String toString() => 'SubagentListResult(profiles: $profiles)';
+}
+
+final class SubagentUpsertParams {
+  const SubagentUpsertParams({
+    required this.profile,
+  });
+
+  factory SubagentUpsertParams.fromJson(Map<String, Object?> json) {
+    return SubagentUpsertParams(
+      profile: SubagentProfile.fromJson(readJsonObject(json, 'profile')),
+    );
+  }
+
+  final SubagentProfile profile;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'profile': profile.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SubagentUpsertParams &&
+          profile == other.profile);
+
+  @override
+  int get hashCode => profile.hashCode;
+
+  @override
+  String toString() => 'SubagentUpsertParams(profile: $profile)';
+}
+
+final class SubagentUpsertResult {
+  const SubagentUpsertResult({
+    required this.profile,
+    required this.profiles,
+  });
+
+  factory SubagentUpsertResult.fromJson(Map<String, Object?> json) {
+    return SubagentUpsertResult(
+      profile: SubagentProfile.fromJson(readJsonObject(json, 'profile')),
+      profiles: readJsonList<SubagentProfile>(json, 'profiles', (item) => SubagentProfile.fromJson(coerceJsonObject(item, 'profiles'))),
+    );
+  }
+
+  final SubagentProfile profile;
+  final List<SubagentProfile> profiles;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'profile': profile.toJson(),
+        'profiles': profiles.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SubagentUpsertResult &&
+          profile == other.profile &&
+          jsonDeepEquals(profiles, other.profiles));
+
+  @override
+  int get hashCode => Object.hash(
+        profile.hashCode,
+        jsonDeepHash(profiles),
+      );
+
+  @override
+  String toString() => 'SubagentUpsertResult(profile: $profile, profiles: $profiles)';
+}
+
 final class TerminalCloseParams {
   const TerminalCloseParams({
     required this.sessionId,
@@ -9072,6 +9238,66 @@ final class ThreadListResult {
 
   @override
   String toString() => 'ThreadListResult(nextCursor: $nextCursor, threads: $threads)';
+}
+
+final class ThreadListSubagentsParams {
+  const ThreadListSubagentsParams({
+    required this.threadId,
+  });
+
+  factory ThreadListSubagentsParams.fromJson(Map<String, Object?> json) {
+    return ThreadListSubagentsParams(
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  final ThreadId threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadListSubagentsParams &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => threadId.hashCode;
+
+  @override
+  String toString() => 'ThreadListSubagentsParams(threadId: $threadId)';
+}
+
+final class ThreadListSubagentsResult {
+  const ThreadListSubagentsResult({
+    required this.tasks,
+  });
+
+  factory ThreadListSubagentsResult.fromJson(Map<String, Object?> json) {
+    return ThreadListSubagentsResult(
+      tasks: readJsonList<DelegatedTaskView>(json, 'tasks', (item) => DelegatedTaskView.fromJson(coerceJsonObject(item, 'tasks'))),
+    );
+  }
+
+  final List<DelegatedTaskView> tasks;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'tasks': tasks.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadListSubagentsResult &&
+          jsonDeepEquals(tasks, other.tasks));
+
+  @override
+  int get hashCode => jsonDeepHash(tasks);
+
+  @override
+  String toString() => 'ThreadListSubagentsResult(tasks: $tasks)';
 }
 
 final class ThreadRewindParams {

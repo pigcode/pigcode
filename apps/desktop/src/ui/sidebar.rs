@@ -146,7 +146,8 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
     let visible_threads = filtered_sorted_threads(state);
     let mut list_groups = col().key("sidebar-project-groups").w_full().gap(14.0);
 
-    // Pinned threads float in their own top section (matching legacy `workspace-sidebar.tsx`).
+    // Pinned threads float in their own top section (matching legacy `workspace-sidebar.tsx` and
+    // ZCode's `pinned` list: capped at 20 with toggleable 「显示更多」 / 「显示更少」).
     let pinned_threads: Vec<&ThreadDisplay> = visible_threads
         .iter()
         .copied()
@@ -162,8 +163,58 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                 .child(icon(&icons::PIN, 10.5).color(t.text_muted))
                 .child(text("置顶").font(t.ty_small).color(t.text_muted)),
         );
-        for th in pinned_threads {
+        let pinned_active_beyond = matches!(
+            &state.home_view,
+            HomeView::Thread(active_id)
+                if pinned_threads
+                    .iter()
+                    .position(|th| &th.id == active_id)
+                    .is_some_and(|idx| idx >= DesktopState::SIDEBAR_PINNED_LIMIT)
+        ) && !state.sidebar_group_user_folded.contains("pinned");
+        let pinned_expanded = state.sidebar_pinned_expanded || pinned_active_beyond;
+        let pinned_slice = if pinned_expanded {
+            &pinned_threads[..]
+        } else {
+            &pinned_threads[..pinned_threads.len().min(DesktopState::SIDEBAR_PINNED_LIMIT)]
+        };
+        for th in pinned_slice {
             pinned_group = pinned_group.child(build_thread_row(th, true, state, t));
+        }
+        if pinned_threads.len() > DesktopState::SIDEBAR_PINNED_LIMIT {
+            let (btn_key, label) = if pinned_expanded {
+                ("sidebar-show-less-pinned", "显示更少")
+            } else {
+                ("sidebar-show-more-pinned", "显示更多")
+            };
+            pinned_group = pinned_group.child(
+                row().w_full().pl(20.0).pt(1.0).child(
+                    row()
+                        .key(btn_key)
+                        .role("button")
+                        .label(label)
+                        .h(22.0)
+                        .px(6.0)
+                        .radius(5.0)
+                        .center_y()
+                        .cursor(t.interactive_cursor())
+                        .fill(Color::TRANSPARENT)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            tx.instant();
+                            if pinned_expanded {
+                                s.sidebar_pinned_expanded = false;
+                                s.sidebar_group_user_folded.insert("pinned".into());
+                            } else {
+                                s.sidebar_pinned_expanded = true;
+                                s.sidebar_group_user_folded.remove("pinned");
+                            }
+                        })
+                        .child(text(label).font(t.ty_caption).color(t.text_muted)),
+                ),
+            );
         }
         list_groups = list_groups.child(pinned_group);
     }
@@ -228,9 +279,23 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                                 .child(text("还没有会话").font(t.ty_small).color(t.text_muted)),
                         );
                     } else {
+                        let bucket_key = format!("proj::{}", proj.id);
+                        let step = DesktopState::SIDEBAR_GROUP_PAGE_SIZE;
+                        let limit = compute_visible_limit(state, &bucket_key, step, &proj_threads);
+                        let shown = proj_threads.len().min(limit);
                         let mut threads_col = col().w_full().pl(10.0).gap(2.0);
-                        for th in proj_threads {
+                        for th in &proj_threads[..shown] {
                             threads_col = threads_col.child(build_compact_thread_row(th, state, t));
+                        }
+                        if let Some(pager) = build_sidebar_pagination_row(
+                            &bucket_key,
+                            step,
+                            shown,
+                            proj_threads.len(),
+                            37.0,
+                            t,
+                        ) {
+                            threads_col = threads_col.child(pager);
                         }
                         group = group.child(threads_col);
                     }
@@ -248,9 +313,23 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                     ),
                 );
             } else {
+                let bucket_key = "flat::updated";
+                let step = DesktopState::SIDEBAR_FLAT_PAGE_SIZE;
+                let limit = compute_visible_limit(state, bucket_key, step, &unpinned);
+                let shown = unpinned.len().min(limit);
                 let mut flat = col().w_full().gap(2.0);
-                for th in unpinned {
+                for th in &unpinned[..shown] {
                     flat = flat.child(build_thread_row(th, true, state, t));
+                }
+                if let Some(pager) = build_sidebar_pagination_row(
+                    bucket_key,
+                    step,
+                    shown,
+                    unpinned.len(),
+                    26.0,
+                    t,
+                ) {
+                    flat = flat.child(pager);
                 }
                 list_groups = list_groups.child(flat);
             }
@@ -274,13 +353,27 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                     continue;
                 }
                 any = true;
+                let bucket_key = format!("status::{label}");
+                let step = DesktopState::SIDEBAR_FLAT_PAGE_SIZE;
+                let limit = compute_visible_limit(state, &bucket_key, step, &matching);
+                let shown = matching.len().min(limit);
                 let mut sec = col().w_full().gap(2.0).child(
                     el().px(8.0)
                         .py(2.0)
                         .child(text(label).font(t.ty_small).color(t.text_muted)),
                 );
-                for th in matching {
+                for th in &matching[..shown] {
                     sec = sec.child(build_thread_row(th, true, state, t));
+                }
+                if let Some(pager) = build_sidebar_pagination_row(
+                    &bucket_key,
+                    step,
+                    shown,
+                    matching.len(),
+                    26.0,
+                    t,
+                ) {
+                    sec = sec.child(pager);
                 }
                 list_groups = list_groups.child(sec);
             }
@@ -330,6 +423,12 @@ fn filtered_sorted_threads(state: &DesktopState) -> Vec<&ThreadDisplay> {
         .threads
         .iter()
         .filter(|th| {
+            // Tuck delegated cross-agent child threads out of top-level sidebar clutter unless
+            // currently opened directly in the main view.
+            let is_open_in_main = matches!(&state.home_view, HomeView::Thread(id) if id == &th.id);
+            if !is_open_in_main && state.is_delegated_child_thread(&th.id) {
+                return false;
+            }
             if !state.sidebar_show_archived && th.archived {
                 return false;
             }
@@ -368,6 +467,95 @@ fn status_priority(status: ThreadStatus) -> u8 {
         ThreadStatus::Completed => 4,
         _ => 5,
     }
+}
+
+/// Computes the visible thread count for a sidebar group (matching ZCode `TaskList` pagination):
+/// defaults to `step` (5 per project/worktree bucket, 20 per flat/status list) and automatically
+/// rounds up to reveal the active thread unless the user explicitly clicked 「显示更少」.
+fn compute_visible_limit(
+    state: &DesktopState,
+    bucket_key: &str,
+    step: usize,
+    threads: &[&ThreadDisplay],
+) -> usize {
+    let stored = state.sidebar_group_visible_limit(bucket_key, step);
+    let active_idx = match &state.home_view {
+        HomeView::Thread(active_id) => threads.iter().position(|th| &th.id == active_id),
+        _ => None,
+    };
+    if let Some(idx) = active_idx
+        && idx >= stored
+        && !state.sidebar_group_user_folded.contains(bucket_key)
+    {
+        ((idx / step) + 1) * step
+    } else {
+        stored
+    }
+}
+
+/// Quiet borderless 「显示更多」 / 「显示更少」 trigger aligned directly beneath thread titles.
+fn build_sidebar_pagination_row(
+    bucket_key: &str,
+    step: usize,
+    shown_count: usize,
+    total_count: usize,
+    align_left_px: f32,
+    t: &PigcodeTheme,
+) -> Option<El> {
+    if total_count <= step {
+        return None;
+    }
+    let remaining = total_count.saturating_sub(shown_count);
+    let key_owned = bucket_key.to_owned();
+    let (btn_key, label, tooltip, on_expand) = if remaining > 0 {
+        let next_batch = remaining.min(step);
+        (
+            format!("sidebar-show-more-{bucket_key}"),
+            "显示更多",
+            format!("再显示 {next_batch} 个会话（还有 {remaining} 个）"),
+            true,
+        )
+    } else {
+        (
+            format!("sidebar-show-less-{bucket_key}"),
+            "显示更少",
+            format!("收起至最近 {step} 个会话"),
+            false,
+        )
+    };
+
+    let btn = row()
+        .key(btn_key)
+        .role("button")
+        .label(label)
+        .help(tooltip)
+        .h(22.0)
+        .px(6.0)
+        .radius(5.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .fill(Color::TRANSPARENT)
+        .hover(t.hover)
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            tx.instant();
+            if on_expand {
+                s.expand_sidebar_group_more(&key_owned, step, shown_count);
+            } else {
+                s.collapse_sidebar_group(&key_owned);
+            }
+        })
+        .child(text(label).font(t.ty_caption).color(t.text_muted));
+
+    Some(
+        row()
+            .w_full()
+            .pl((align_left_px - 6.0).max(0.0))
+            .pt(1.0)
+            .child(btn),
+    )
 }
 
 /// Orca-inspired Project / Repo header row (`stablyai/orca` `SectionHeader.tsx`):
@@ -610,6 +798,14 @@ fn build_git_project_worktrees(
             .copied()
             .filter(|th| th.worktree_id.as_deref() == Some(wt.id.0.as_str()))
             .collect();
+        if wt_threads.is_empty()
+            && wt
+                .branch
+                .as_deref()
+                .is_some_and(|b| b.starts_with("subagent/"))
+        {
+            continue;
+        }
         buckets.push(WorktreeBucket {
             worktree_id: Some(wt.id.0.clone()),
             label,
@@ -702,9 +898,23 @@ fn build_git_project_worktrees(
                         .child(text("暂无会话").font(t.ty_small).color(t.text_muted)),
                 );
             } else {
+                let bucket_key = format!("wt::{}::{wt_suffix}", proj.id);
+                let step = DesktopState::SIDEBAR_GROUP_PAGE_SIZE;
+                let limit = compute_visible_limit(state, &bucket_key, step, &bucket.threads);
+                let shown = bucket.threads.len().min(limit);
                 let mut threads_col = col().w_full().min_w(0.0).pl(12.0).gap(1.0);
-                for th in bucket.threads {
+                for th in &bucket.threads[..shown] {
                     threads_col = threads_col.child(build_compact_thread_row(th, state, t));
+                }
+                if let Some(pager) = build_sidebar_pagination_row(
+                    &bucket_key,
+                    step,
+                    shown,
+                    bucket.threads.len(),
+                    37.0,
+                    t,
+                ) {
+                    threads_col = threads_col.child(pager);
                 }
                 wt_card = wt_card.child(threads_col);
             }
@@ -924,7 +1134,9 @@ fn build_compact_thread_row(th: &ThreadDisplay, state: &DesktopState, t: &Pigcod
         .child(pin_btn)
         .child(archive_btn);
 
-    let mut trailing_slot = el().min_w(38.0).h(18.0);
+    let mut trailing_slot = el()
+        .min_w(if state.sidebar_show_time { 50.0 } else { 38.0 })
+        .h(18.0);
     if state.sidebar_show_time {
         trailing_slot = trailing_slot.child(
             row()
@@ -996,8 +1208,28 @@ fn build_compact_thread_row(th: &ThreadDisplay, state: &DesktopState, t: &Pigcod
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
-        )
-        .child(trailing_slot);
+        );
+
+    let active_subagents = state.active_delegated_subagent_count(&th.id);
+    if active_subagents > 0 {
+        thread_row = thread_row.child(
+            row()
+                .key(format!("thread-subagent-badge-{}", th.id))
+                .px(4.5)
+                .py(1.0)
+                .gap(2.5)
+                .center_y()
+                .radius(999.0)
+                .fill(t.hover)
+                .child(icon(&icons::BOT, 9.5).color(t.text_secondary))
+                .child(
+                    text(active_subagents.to_string())
+                        .font(t.ty_small)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    thread_row = thread_row.child(trailing_slot);
 
     if !active {
         thread_row = thread_row.hover(t.hover).press(t.selected);
@@ -1109,7 +1341,9 @@ fn build_thread_row(
         .child(pin_btn)
         .child(archive_btn);
 
-    let mut trailing_slot = el().min_w(42.0).h(20.0);
+    let mut trailing_slot = el()
+        .min_w(if state.sidebar_show_time { 50.0 } else { 42.0 })
+        .h(20.0);
     if state.sidebar_show_time {
         trailing_slot = trailing_slot.child(
             row()
@@ -1128,7 +1362,7 @@ fn build_thread_row(
     }
     trailing_slot = trailing_slot.child(hover_actions);
 
-    let line1 = row()
+    let mut line1 = row()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
@@ -1143,8 +1377,27 @@ fn build_thread_row(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
-        )
-        .child(trailing_slot);
+        );
+    let active_subagents = state.active_delegated_subagent_count(&th.id);
+    if active_subagents > 0 {
+        line1 = line1.child(
+            row()
+                .key(format!("thread-subagent-badge-{}", th.id))
+                .px(4.5)
+                .py(1.0)
+                .gap(2.5)
+                .center_y()
+                .radius(999.0)
+                .fill(t.hover)
+                .child(icon(&icons::BOT, 9.5).color(t.text_secondary))
+                .child(
+                    text(active_subagents.to_string())
+                        .font(t.ty_small)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    let line1 = line1.child(trailing_slot);
 
     let mut line2 = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
     if is_remote && let Some(h) = host {
@@ -1641,6 +1894,7 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(host_picker)
         .child(el().h(4.0))
         .child(sec_row(SettingsSection::Agents, &icons::BOT))
+        .child(sec_row(SettingsSection::Subagents, &icons::FORK))
         .child(sec_row(SettingsSection::Mcp, &icons::PLUG))
         .child(sec_row(SettingsSection::Skills, &icons::SPARK))
         .child(sec_row(SettingsSection::BrowserUse, &icons::GLOBE))

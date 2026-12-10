@@ -67,13 +67,13 @@ pub use remote::{
     RemoteSessionWelcome, current_desktop_platform, notification_to_host_event,
 };
 pub use timeline::{
-    ProjectedTurn, RUN_STALLED_NOTICE_KEY, SummaryCategory, SummaryCounts, SummaryIconKind,
-    ThreadTimeline, TimelineItem, ToolFamily, ToolScreenshotAttachment, ToolStatus, ToolTraceItem,
-    TurnAnswer, TurnCheckpoint, TurnFileChange, TurnNotice, TurnQuestionItem, TurnStatus,
-    TurnSubagentCall, TurnToolCall, TurnWorkItem, WorkEntry, active_summary_item,
-    classify_tool_family, extract_tool_screenshot_attachments, group_summaries,
-    is_empty_streaming_shell, is_hidden_tool, joins_summary, parse_leading_json, summary_category,
-    summary_counts, summary_icon_kind, turn_elapsed_secs,
+    ProjectedTurn, RUN_STALLED_NOTICE_KEY, SubagentWakeupInfo, SummaryCategory, SummaryCounts,
+    SummaryIconKind, ThreadTimeline, TimelineItem, ToolFamily, ToolScreenshotAttachment,
+    ToolStatus, ToolTraceItem, TurnAnswer, TurnCheckpoint, TurnFileChange, TurnNotice,
+    TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall, TurnWorkItem, WorkEntry,
+    active_summary_item, classify_tool_family, extract_tool_screenshot_attachments,
+    group_summaries, is_empty_streaming_shell, is_hidden_tool, joins_summary, parse_leading_json,
+    summary_category, summary_counts, summary_icon_kind, turn_elapsed_secs,
 };
 
 /// Dyn-compatible boxed future returned by [`HostRpcCaller`] and [`CapabilityRpcExt`].
@@ -1000,6 +1000,7 @@ mod tests {
                 id: thread_id.clone(),
                 host_id: host_id.clone(),
                 project_id,
+                parent_thread_id: None,
                 title: "验证多主机状态归约".into(),
                 status: ThreadStatus::Queued,
                 pinned: false,
@@ -1056,6 +1057,7 @@ mod tests {
                     id: thread_id.clone(),
                     host_id: host_id.clone(),
                     project_id: ProjectId("proj_1".into()),
+                    parent_thread_id: None,
                     title: "Streaming".into(),
                     status: ThreadStatus::Running,
                     pinned: false,
@@ -1574,6 +1576,7 @@ mod tests {
                     plan_mode: false,
                     last_run_id: None,
                     worktree_id: None,
+                    parent_thread_id: None,
                     pending_kind: None,
                     updated_at: "2026-12-10T12:52:00Z".into(),
                 },

@@ -7,7 +7,8 @@ use pigcode_protocol::PROTOCOL_VERSION;
 use pigcode_protocol::domain::{AgentInstanceOption, DeviceRole};
 use pigcode_protocol::methods::{
     HostStatusResult, ProjectListParams, ProjectListResult, RelayAcknowledgeParams,
-    ThreadDraftOptionsResult, ThreadListParams, ThreadListResult,
+    ThreadDraftOptionsResult, ThreadListParams, ThreadListResult, ThreadListSubagentsParams,
+    ThreadListSubagentsResult,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError, RpcMessage};
 use serde_json::Value;
@@ -175,6 +176,30 @@ pub(crate) async fn handle_thread_list(
         next_cursor: page.next_cursor,
     };
     rpc_ok(id, &result)
+}
+
+/// Handles `thread.listSubagents`, listing host-orchestrated cross-agent delegated tasks.
+pub(crate) async fn handle_thread_list_subagents(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: ThreadListSubagentsParams = match parse_required_params(&id, params) {
+        Ok(p) => p,
+        Err(err_msg) => return err_msg,
+    };
+    if parsed.thread_id.0.trim().is_empty() {
+        return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
+    }
+    match dispatcher
+        .inner()
+        .storage
+        .list_delegated_task_views_for_parent(parsed.thread_id)
+        .await
+    {
+        Ok(tasks) => rpc_ok(id, &ThreadListSubagentsResult { tasks }),
+        Err(err) => map_storage_error(id, err),
+    }
 }
 
 /// Handles `thread.draftOptions`, projecting configured/registered Agent instances without

@@ -11,7 +11,8 @@ use pigcode_protocol::domain::{
 use pigcode_protocol::methods::{
     self, ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsParams,
     ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadForkParams,
-    ThreadListParams, ThreadListResult, ThreadRewindParams, ThreadSubscribeParams,
+    ThreadListParams, ThreadListResult, ThreadListSubagentsParams, ThreadListSubagentsResult,
+    ThreadRewindParams, ThreadSubscribeParams,
     ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams,
     ThreadUpdateResult,
 };
@@ -64,6 +65,27 @@ pub(crate) async fn thread_list(inner: &DesktopRpcInner, params: Option<Value>) 
         threads: page.threads,
         next_cursor: page.next_cursor,
     })
+}
+
+/// `thread.listSubagents` — lists host-orchestrated cross-agent delegated tasks owned by `threadId`.
+pub(crate) async fn thread_list_subagents(
+    inner: &DesktopRpcInner,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: ThreadListSubagentsParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+    let tasks = inner
+        .deps
+        .storage
+        .list_delegated_task_views_for_parent(parsed.thread_id)
+        .await
+        .map_err(map_storage_error)?;
+    encode_result(&ThreadListSubagentsResult { tasks })
 }
 
 /// `thread.draftOptions` — returns available Agent instances, models, and resolved default

@@ -123,6 +123,7 @@ abstract final class RpcMethods {
     'relay.acknowledge',
     'project.list',
     'thread.list',
+    'thread.listSubagents',
     'thread.draftOptions',
     'thread.create',
     'thread.update',
@@ -357,6 +358,9 @@ abstract final class DesktopOnlyRpcMethods {
     'bot.channel.create',
     'bot.channel.update',
     'bot.channel.delete',
+    'subagent.list',
+    'subagent.upsert',
+    'subagent.delete',
   ];
 }
 

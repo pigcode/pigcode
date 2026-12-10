@@ -89,6 +89,12 @@ pub struct ClaudeLaunchSpec<'a> {
     /// Optional `0o600` ephemeral `--settings <path>` file generated under
     /// `<profileDir>/runtime/claude-settings-*.json` (e.g. disabled Claude-native `skillOverrides`).
     pub settings_path: Option<&'a Path>,
+    /// Optional host-supplied `--append-system-prompt` text (merged cleanly with any user-supplied
+    /// `--append-system-prompt` flag in `user_launch_args`).
+    pub append_system_prompt: Option<&'a str>,
+    /// Optional built-in tool names denied via `--disallowedTools <csv>` (used to hard-enforce
+    /// `SubagentProfile.allowed_tools` and read-only subagent guardrails).
+    pub disallowed_tools: &'a [String],
     pub user_launch_args: &'a [String],
 }
 
@@ -291,10 +297,12 @@ pub fn build_launch_args(spec: &ClaudeLaunchSpec<'_>) -> Result<Vec<String>, Age
             "filtered user launchArgs conflicting with managed Claude Code CLI flags"
         );
     }
-    if spec.settings_path.is_some() {
-        let mut idx = 0usize;
-        while idx < filtered.kept.len() {
-            let tok = filtered.kept[idx].trim();
+
+    let mut user_append_prompts: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < filtered.kept.len() {
+        let tok = filtered.kept[idx].trim();
+        if spec.settings_path.is_some() {
             if tok == "--settings" {
                 idx += 1;
                 if idx < filtered.kept.len() && !filtered.kept[idx].starts_with('-') {
@@ -306,11 +314,49 @@ pub fn build_launch_args(spec: &ClaudeLaunchSpec<'_>) -> Result<Vec<String>, Age
                 idx += 1;
                 continue;
             }
-            args.push(filtered.kept[idx].clone());
-            idx += 1;
         }
-    } else {
-        args.extend(filtered.kept);
+        if spec.append_system_prompt.is_some() {
+            if tok == "--append-system-prompt" {
+                idx += 1;
+                if idx < filtered.kept.len() {
+                    user_append_prompts.push(filtered.kept[idx].clone());
+                    idx += 1;
+                }
+                continue;
+            }
+            if let Some(val) = tok.strip_prefix("--append-system-prompt=") {
+                user_append_prompts.push(val.to_owned());
+                idx += 1;
+                continue;
+            }
+        }
+        args.push(filtered.kept[idx].clone());
+        idx += 1;
+    }
+
+    if let Some(host_prompt) = spec
+        .append_system_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let merged = if user_append_prompts.is_empty() {
+            host_prompt.to_owned()
+        } else {
+            format!("{}\n\n{host_prompt}", user_append_prompts.join("\n\n"))
+        };
+        args.push("--append-system-prompt".to_owned());
+        args.push(merged);
+    }
+
+    let disallowed: Vec<&str> = spec
+        .disallowed_tools
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !disallowed.is_empty() {
+        args.push("--disallowedTools".to_owned());
+        args.push(disallowed.join(","));
     }
 
     Ok(args)
@@ -610,6 +656,8 @@ mod tests {
             mcp_config_path: None,
             strict_mcp_config: false,
             settings_path: None,
+            append_system_prompt: None,
+            disallowed_tools: &[],
             user_launch_args: &["--add-dir".to_owned(), "/work".to_owned()],
         })
         .expect("build args");

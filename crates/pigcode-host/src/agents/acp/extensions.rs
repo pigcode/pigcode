@@ -608,6 +608,7 @@ fn thread_payload_to_agent_event(
             tool_id,
             name,
             prompt,
+            ..
         } => Ok(AgentEvent::SubagentStarted {
             tool_id,
             name,
@@ -617,6 +618,7 @@ fn thread_payload_to_agent_event(
             tool_id,
             is_error,
             summary,
+            ..
         } => Ok(AgentEvent::SubagentCompleted {
             tool_id,
             is_error,

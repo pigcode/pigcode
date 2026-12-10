@@ -31,6 +31,61 @@ pub const KEY_RELAY_CONNECTION: &str = "relay.connection";
 /// Top-level `settings.json` key for paired device records.
 pub const KEY_DEVICES: &str = "devices";
 
+/// Top-level `settings.json` key for configured cross-agent subagent role presets (`Settings -> 子代理`).
+pub const KEY_SUBAGENT_PROFILES: &str = "delegation.subagents";
+
+/// Built-in ZCode-aligned subagent role presets shipped out of the box.
+#[must_use]
+pub fn builtin_subagent_profiles() -> Vec<pigcode_protocol::SubagentProfile> {
+    vec![
+        pigcode_protocol::SubagentProfile {
+            id: "explore".to_owned(),
+            name: "Explore".to_owned(),
+            description: "只读代码探索：快速搜索目录结构、追踪调用链、梳理上下文与风险，绝不修改文件。".to_owned(),
+            system_prompt: "You are a read-only Explore subagent. Rapidly inspect files, trace call graphs, and gather concrete code evidence with file paths and line numbers. NEVER modify, create, or delete files, and NEVER call ExitPlanMode or write plan files; return a concise, structured summary directly in your final response.".to_owned(),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: "shared".to_owned(),
+            read_only: true,
+            permission_mode: Some("plan".to_owned()),
+            allowed_tools: vec!["Read".to_owned(), "Grep".to_owned(), "Glob".to_owned()],
+            enabled: true,
+            builtin: true,
+        },
+        pigcode_protocol::SubagentProfile {
+            id: "reviewer".to_owned(),
+            name: "Reviewer".to_owned(),
+            description: "只读代码审查：检查正确性、边界条件、并发安全、性能与可维护性，按严重度分级给出修复建议。".to_owned(),
+            system_prompt: "You are a read-only code Reviewer subagent. Audit correctness, edge cases, concurrency/security bugs, performance bottlenecks, and missing tests. NEVER modify files, and NEVER call ExitPlanMode or write plan files; report findings ordered by severity with exact line numbers and concise fix suggestions directly in your final response.".to_owned(),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: "shared".to_owned(),
+            read_only: true,
+            permission_mode: Some("plan".to_owned()),
+            allowed_tools: vec!["Read".to_owned(), "Grep".to_owned(), "Glob".to_owned()],
+            enabled: true,
+            builtin: true,
+        },
+        pigcode_protocol::SubagentProfile {
+            id: "general".to_owned(),
+            name: "General".to_owned(),
+            description: "通用执行子代理：独立完成功能实现、重构、测试补全与问题修复，默认使用隔离 Git Worktree。".to_owned(),
+            system_prompt: "You are an autonomous General subagent. Implement the assigned subtask cleanly, run relevant verification tests, keep changes focused on your scope, and return a clear summary of edits and verification results.".to_owned(),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: "worktree".to_owned(),
+            read_only: false,
+            permission_mode: None,
+            allowed_tools: Vec::new(),
+            enabled: true,
+            builtin: true,
+        },
+    ]
+}
+
 /// Relay connection configuration stored under `settings.json["relay.connection"]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -181,6 +236,49 @@ impl SettingsDocument {
     /// Removes `settings.json["relay.connection"]`.
     pub fn clear_relay_connection(&mut self) {
         self.remove(KEY_RELAY_CONNECTION);
+    }
+
+    /// Reads merged subagent role presets (built-in presets overlaid with any saved customizations
+    /// plus user-created custom subagent profiles).
+    pub fn subagent_profiles(&self) -> Result<Vec<pigcode_protocol::SubagentProfile>, SettingsError> {
+        let saved: Vec<pigcode_protocol::SubagentProfile> = self
+            .get_typed(KEY_SUBAGENT_PROFILES)?
+            .unwrap_or_default();
+        let mut by_id: std::collections::HashMap<String, pigcode_protocol::SubagentProfile> = saved
+            .into_iter()
+            .map(|p| (p.id.to_ascii_lowercase(), p))
+            .collect();
+
+        let mut merged = Vec::new();
+        for mut builtin in builtin_subagent_profiles() {
+            let key = builtin.id.to_ascii_lowercase();
+            if let Some(mut custom) = by_id.remove(&key) {
+                custom.id = builtin.id;
+                custom.builtin = true;
+                merged.push(custom);
+            } else {
+                builtin.builtin = true;
+                merged.push(builtin);
+            }
+        }
+        let mut extras: Vec<pigcode_protocol::SubagentProfile> = by_id
+            .into_values()
+            .map(|mut p| {
+                p.builtin = false;
+                p
+            })
+            .collect();
+        extras.sort_by_key(|a| a.name.to_ascii_lowercase());
+        merged.extend(extras);
+        Ok(merged)
+    }
+
+    /// Persists the explicit list of customized/user-defined subagent profiles.
+    pub fn set_subagent_profiles(
+        &mut self,
+        profiles: &[pigcode_protocol::SubagentProfile],
+    ) -> Result<(), SettingsError> {
+        self.set_typed(KEY_SUBAGENT_PROFILES, &profiles)
     }
 }
 

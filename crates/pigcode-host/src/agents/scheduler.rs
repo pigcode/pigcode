@@ -26,13 +26,20 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agents::adapter::{
-    AgentAdapter, AgentError, AgentEvent, AgentLaunchConfig, AgentRegistry, BoxFuture,
-    CancelController, CancelSignal, CompactTurnRequest, CreateSessionRequest,
-    ExecutionPolicySnapshot, RunEventSink, SendTurnRequest, SteerTurnRequest, TurnImageAttachment,
+    AgentAdapter, AgentError, AgentEvent, AgentInteractionHandler, AgentLaunchConfig,
+    AgentRegistry, ApprovalRequest, ApprovalResolution, BoxFuture, CancelController, CancelSignal,
+    CompactTurnRequest, CreateSessionRequest, ExecutionPolicySnapshot, QuestionRequest,
+    QuestionResolution, RunEventSink, SendTurnRequest, SteerTurnRequest, TurnImageAttachment,
     TurnOutcome, format_compact_command_text, format_prompt_with_attachment_fallback,
 };
 use crate::agents::approval::{
     ApprovalBridge, InteractionStateHook, InteractionWaitState, RunApprovalPolicy,
+};
+use crate::agents::delegation::{
+    DELEGATION_SUBROUTE_ALL, DelegationService, ORCHESTRATOR_MCP_SERVER_NAME,
+    build_codex_dynamic_tool_specs, claude_orchestration_system_prompt_with_directory,
+    codex_orchestration_context_entries_with_directory, dispatch_delegation_tool,
+    tool_matches_disallowed,
 };
 use crate::agents::handoff::{
     DEFAULT_HANDOFF_TOKEN_BUDGET, FreshSessionHandoffRequest, HandoffConfig,
@@ -56,6 +63,10 @@ use crate::storage::{
 
 /// Default maximum number of concurrently executing runs across distinct threads (RFC 02 §5.1).
 pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
+
+/// Default maximum number of concurrently executing delegated child runs (isolated from the root
+/// run concurrency pool so waiting parents never deadlock child execution).
+pub const DEFAULT_MAX_DELEGATED_CONCURRENT_RUNS: usize = 8;
 
 /// Default maximum number of queued runs waiting for a concurrency slot or busy thread (RFC 02 §5.1).
 pub const DEFAULT_MAX_QUEUED_RUNS: usize = 32;
@@ -88,6 +99,7 @@ pub enum SameThreadPolicy {
 pub struct SchedulerConfig {
     pub host_id: HostId,
     pub max_concurrent_runs: usize,
+    pub max_delegated_concurrent_runs: usize,
     pub max_queued_runs: usize,
     pub stall_timeout: Duration,
     pub handoff_token_budget: usize,
@@ -102,6 +114,7 @@ impl Default for SchedulerConfig {
         Self {
             host_id: HostId("local".to_owned()),
             max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
+            max_delegated_concurrent_runs: DEFAULT_MAX_DELEGATED_CONCURRENT_RUNS,
             max_queued_runs: DEFAULT_MAX_QUEUED_RUNS,
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             handoff_token_budget: DEFAULT_HANDOFF_TOKEN_BUDGET,
@@ -215,6 +228,13 @@ pub struct StartRunRequest {
     /// Optional per-run live `plan_mode` atomic updated directly by `SchedulerEventSink` whenever
     /// `AgentEvent::PolicyModeChanged { plan_mode: Some(p), .. }` fires mid-turn.
     pub live_plan_mode: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Optional explicit delegation nesting depth (defaults to walking `delegated_tasks`).
+    pub handoff_depth: Option<u8>,
+    /// When `true`, schedules this run inside the dedicated delegated child concurrency pool so
+    /// parent runs awaiting `delegate_task(mode="wait")` cannot starve or deadlock children.
+    pub is_delegated_child: bool,
+    /// Optional root run ID propagated across nested delegation hops.
+    pub root_run_id: Option<RunId>,
 }
 
 /// Pluggable per-run rewriter transforming compiled third-party MCP servers before adapter launch.
@@ -253,6 +273,9 @@ impl StartRunRequest {
             approval_policy: None,
             compiled_mcp_rewriter: None,
             live_plan_mode: None,
+            handoff_depth: None,
+            is_delegated_child: false,
+            root_run_id: None,
         }
     }
 }
@@ -406,6 +429,9 @@ struct PreparedRunJob {
     approval_policy: Option<Arc<dyn RunApprovalPolicy>>,
     compiled_mcp_rewriter: Option<Arc<dyn CompiledMcpRewriter>>,
     live_plan_mode: Option<Arc<std::sync::atomic::AtomicBool>>,
+    handoff_depth: u8,
+    is_delegated_child: bool,
+    root_run_id: Option<RunId>,
     cancel: CancelSignal,
     cancel_controller: CancelController,
     was_queued: bool,
@@ -419,6 +445,7 @@ struct ActiveRunEntry {
     adapter: Arc<dyn AgentAdapter>,
     cancel: CancelController,
     adapter_session_id: Option<String>,
+    is_delegated_child: bool,
 }
 
 struct QueuedRunEntry {
@@ -433,6 +460,7 @@ struct PoolState {
     queued: VecDeque<QueuedRunEntry>,
     /// In-flight admission reservations while DB rows are being inserted (prevents TOCTOU races).
     reserved_running: usize,
+    reserved_delegated_running: usize,
     reserved_queued: usize,
     reserved_threads: HashMap<ThreadId, RunId>,
     completions: HashMap<RunId, watch::Sender<Option<RunCompletionReport>>>,
@@ -446,6 +474,22 @@ type UserMcpLeaseCache = (
     u64,
     HashMap<ThreadId, (crate::agents::mcp_bridge::McpSessionLease, u64)>,
 );
+
+impl PoolState {
+    fn running_count_for(&self, is_delegated_child: bool) -> usize {
+        let active = self
+            .running_runs
+            .values()
+            .filter(|e| e.is_delegated_child == is_delegated_child)
+            .count();
+        let reserved = if is_delegated_child {
+            self.reserved_delegated_running
+        } else {
+            self.reserved_running
+        };
+        active + reserved
+    }
+}
 
 struct SchedulerInner {
     config: SchedulerConfig,
@@ -464,6 +508,7 @@ struct SchedulerInner {
     skills_manager: Mutex<Option<SkillsManager>>,
     agent_usage: Mutex<Option<AgentUsageManager>>,
     cua_visual_bus: Mutex<Option<Arc<pigcode_computer_use::CuaVisualEventBus>>>,
+    delegation_service: Mutex<Option<Arc<DelegationService>>>,
     process_tree: Option<ProcessTreeRegistry>,
     pool: Mutex<PoolState>,
 }
@@ -500,6 +545,9 @@ impl RunScheduler {
         if normalized.max_concurrent_runs == 0 {
             normalized.max_concurrent_runs = 1;
         }
+        if normalized.max_delegated_concurrent_runs == 0 {
+            normalized.max_delegated_concurrent_runs = 1;
+        }
         if normalized.event_bus_capacity == 0 {
             normalized.event_bus_capacity = DEFAULT_EVENT_BUS_CAPACITY;
         }
@@ -520,6 +568,7 @@ impl RunScheduler {
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
                 cua_visual_bus: Mutex::new(None),
+                delegation_service: Mutex::new(None),
                 process_tree: None,
                 pool: Mutex::new(PoolState::default()),
             }),
@@ -541,6 +590,9 @@ impl RunScheduler {
         if normalized.max_concurrent_runs == 0 {
             normalized.max_concurrent_runs = 1;
         }
+        if normalized.max_delegated_concurrent_runs == 0 {
+            normalized.max_delegated_concurrent_runs = 1;
+        }
         if normalized.event_bus_capacity == 0 {
             normalized.event_bus_capacity = DEFAULT_EVENT_BUS_CAPACITY;
         }
@@ -561,6 +613,7 @@ impl RunScheduler {
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
                 cua_visual_bus: Mutex::new(None),
+                delegation_service: Mutex::new(None),
                 process_tree,
                 pool: Mutex::new(PoolState::default()),
             }),
@@ -578,7 +631,7 @@ impl RunScheduler {
     }
 
     /// Attaches or replaces the Host's [`McpBridgeHandle`] so both built-in subroutes (e.g.
-    /// browser/computer-use) and non-Bot `/s/<session_token>` leases share the same bridge.
+    /// browser/computer-use/delegation) and non-Bot `/s/<session_token>` leases share the same bridge.
     pub fn set_mcp_bridge(&self, handle: impl Into<Option<McpBridgeHandle>>) {
         let handle = handle.into();
         let endpoint = handle.as_ref().map(|h| h.endpoint());
@@ -764,6 +817,27 @@ impl RunScheduler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = bus;
+    }
+
+    /// Attaches or clears the cross-agent [`DelegationService`] used for per-turn MCP orchestration
+    /// subroute mounting and parent-stop cascade cancellation.
+    pub fn set_delegation_service(&self, service: Option<Arc<DelegationService>>) {
+        let mut guard = self
+            .inner
+            .delegation_service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = service;
+    }
+
+    /// Returns the attached [`DelegationService`], if configured.
+    #[must_use]
+    pub fn delegation_service(&self) -> Option<Arc<DelegationService>> {
+        self.inner
+            .delegation_service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Emits [`pigcode_computer_use::CuaVisualEvent::SessionClosed`] for an archived or deleted
@@ -1031,8 +1105,26 @@ impl RunScheduler {
             .enable_checkpoints
             .unwrap_or(self.inner.config.enable_checkpoints_by_default);
 
+        let handoff_depth = match request.handoff_depth {
+            Some(depth) => depth,
+            None => self
+                .inner
+                .storage
+                .compute_thread_delegation_depth(thread.id.clone())
+                .await
+                .unwrap_or(0),
+        };
+        let existing_delegated_task = self
+            .inner
+            .storage
+            .get_delegated_task_by_child_thread(thread.id.clone())
+            .await
+            .ok()
+            .flatten();
+        let is_delegated_child = request.is_delegated_child || existing_delegated_task.is_some();
+
         // Phase 1: Atomically reserve either a running slot or a queue slot under the pool mutex.
-        let reservation = self.reserve_admission(&thread.id, &run_id)?;
+        let reservation = self.reserve_admission(&thread.id, &run_id, is_delegated_child)?;
         let initial_status = if reservation.reserved_as_running {
             RunStatus::Running
         } else {
@@ -1155,6 +1247,28 @@ impl RunScheduler {
         if launch_config.instance_id.is_none() {
             launch_config.instance_id = instance_id.clone();
         }
+        // Preserve subagent role `allowed_tools` / read-only `plan_mode` tool restrictions even
+        // when a run starts directly on a delegated child thread (human retry/follow-up or
+        // grandchild wakeup) rather than via `delegate_task` / `task_message`.
+        if let Some(ref existing_task) = existing_delegated_task
+            && launch_config.disallowed_tools.is_empty()
+        {
+            launch_config.disallowed_tools = if let Some(delegation) = self.delegation_service() {
+                delegation
+                    .compute_disallowed_tools_for_child_role(
+                        &agent_id,
+                        existing_task.role.as_deref(),
+                        policy.plan_mode,
+                    )
+                    .await
+            } else {
+                crate::agents::delegation::compute_disallowed_builtin_tools_for_agent(
+                    &agent_id,
+                    &[],
+                    policy.plan_mode,
+                )
+            };
+        }
         let job = PreparedRunJob {
             run_id: run_id.clone(),
             thread_id: thread.id.clone(),
@@ -1179,12 +1293,38 @@ impl RunScheduler {
             approval_policy: request.approval_policy,
             compiled_mcp_rewriter: request.compiled_mcp_rewriter,
             live_plan_mode: request.live_plan_mode,
+            handoff_depth,
+            is_delegated_child,
+            root_run_id: request.root_run_id,
             cancel,
             cancel_controller,
             was_queued: initial_status == RunStatus::Queued,
         };
 
         let actual_status = self.commit_admission(reservation, job).await?;
+
+        // When a user retries or sends a direct follow-up to a delegated child thread (outside
+        // `delegate_task` / `task_message`), reactivate the `delegated_tasks` row so the reactor
+        // tracks the new run and updates UI status & summary cleanly on completion.
+        if !request.is_delegated_child
+            && let Some(existing_task) = existing_delegated_task
+        {
+            let task_status = match actual_status {
+                RunStatus::Queued => pigcode_protocol::DelegatedTaskStatus::Queued,
+                _ => pigcode_protocol::DelegatedTaskStatus::Running,
+            };
+            let _ignored = self
+                .inner
+                .storage
+                .reactivate_delegated_task_for_direct_run(
+                    thread.id.clone(),
+                    run_id.clone(),
+                    task_status,
+                )
+                .await;
+            self.emit_thread_changed(&existing_task.parent_thread_id)
+                .await;
+        }
 
         Ok(StartedRun {
             run_id,
@@ -1215,8 +1355,54 @@ impl RunScheduler {
         }
     }
 
-    /// Interrupts a queued or actively running turn on `thread_id` (optionally matching `run_id`).
+    /// Interrupts a queued or actively running turn on `thread_id` (optionally matching `run_id`),
+    /// cascading cancellation to any active delegated subagents owned by `thread_id`.
     pub async fn interrupt_run(
+        &self,
+        thread_id: &ThreadId,
+        target_run_id: Option<&RunId>,
+    ) -> Result<RunInterruptResult, SchedulerError> {
+        let result = self
+            .interrupt_run_without_cascade(thread_id, target_run_id)
+            .await?;
+        if let Some(delegation) = self.delegation_service() {
+            delegation
+                .cascade_cancel_for_parent(thread_id, "父会话已停止运行")
+                .await;
+        }
+        Ok(result)
+    }
+
+    /// Cancels a queued run ONLY (does not interrupt an already-running turn).
+    pub(crate) async fn cancel_queued_run(
+        &self,
+        thread_id: &ThreadId,
+        target_run_id: Option<&RunId>,
+    ) -> Result<bool, SchedulerError> {
+        let removed_queued = {
+            let mut guard = self
+                .inner
+                .pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let idx = guard.queued.iter().position(|entry| {
+                entry.job.thread_id == *thread_id
+                    && target_run_id.is_none_or(|rid| entry.job.run_id == *rid)
+            });
+            idx.and_then(|i| guard.queued.remove(i))
+        };
+        if let Some(entry) = removed_queued {
+            entry.job.cancel_controller.cancel();
+            self.finish_cancelled_queued_run(entry.job, "superseded")
+                .await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Internal interrupt without parent->child cascade (used by `DelegationService` to avoid
+    /// recursive re-entry while cascading).
+    pub(crate) async fn interrupt_run_without_cascade(
         &self,
         thread_id: &ThreadId,
         target_run_id: Option<&RunId>,
@@ -1801,7 +1987,7 @@ impl RunScheduler {
         let run_id = request
             .run_id
             .unwrap_or_else(|| RunId(format!("run_compact_{}", Uuid::new_v4())));
-        let reservation = self.reserve_admission(&thread.id, &run_id)?;
+        let reservation = self.reserve_admission(&thread.id, &run_id, false)?;
         let initial_status = if reservation.reserved_as_running {
             RunStatus::Running
         } else {
@@ -1882,6 +2068,14 @@ impl RunScheduler {
             approval_policy: request.approval_policy,
             compiled_mcp_rewriter: request.compiled_mcp_rewriter,
             live_plan_mode: request.live_plan_mode,
+            handoff_depth: self
+                .inner
+                .storage
+                .compute_thread_delegation_depth(thread.id.clone())
+                .await
+                .unwrap_or(0),
+            is_delegated_child: false,
+            root_run_id: None,
             cancel,
             cancel_controller,
             was_queued: initial_status == RunStatus::Queued,
@@ -2104,6 +2298,7 @@ impl RunScheduler {
         &self,
         thread_id: &ThreadId,
         run_id: &RunId,
+        is_delegated_child: bool,
     ) -> Result<AdmissionReservation, SchedulerError> {
         let mut guard = self
             .inner
@@ -2139,13 +2334,21 @@ impl RunScheduler {
         let thread_currently_running = guard.busy_threads.contains_key(thread_id)
             || guard.reserved_threads.contains_key(thread_id);
         let thread_has_queued = guard.queued.iter().any(|q| q.job.thread_id == *thread_id);
-        let total_running = guard.running_runs.len() + guard.reserved_running;
-        let can_run_now = total_running < self.inner.config.max_concurrent_runs
-            && !thread_currently_running
-            && !thread_has_queued;
+        let pool_limit = if is_delegated_child {
+            self.inner.config.max_delegated_concurrent_runs
+        } else {
+            self.inner.config.max_concurrent_runs
+        };
+        let total_running = guard.running_count_for(is_delegated_child);
+        let can_run_now =
+            total_running < pool_limit && !thread_currently_running && !thread_has_queued;
 
         if can_run_now {
-            guard.reserved_running += 1;
+            if is_delegated_child {
+                guard.reserved_delegated_running += 1;
+            } else {
+                guard.reserved_running += 1;
+            }
             guard
                 .reserved_threads
                 .insert(thread_id.clone(), run_id.clone());
@@ -2167,6 +2370,7 @@ impl RunScheduler {
             thread_id: thread_id.clone(),
             run_id: run_id.clone(),
             reserved_as_running: can_run_now,
+            is_delegated_child,
             active: true,
         })
     }
@@ -2185,7 +2389,12 @@ impl RunScheduler {
 
             reservation.active = false;
             if reservation.reserved_as_running {
-                guard.reserved_running = guard.reserved_running.saturating_sub(1);
+                if reservation.is_delegated_child {
+                    guard.reserved_delegated_running =
+                        guard.reserved_delegated_running.saturating_sub(1);
+                } else {
+                    guard.reserved_running = guard.reserved_running.saturating_sub(1);
+                }
                 if guard.reserved_threads.get(&reservation.thread_id) == Some(&reservation.run_id) {
                     guard.reserved_threads.remove(&reservation.thread_id);
                 }
@@ -2201,14 +2410,19 @@ impl RunScheduler {
             let can_start_now = if reservation.reserved_as_running {
                 true
             } else {
-                let total_running = guard.running_runs.len() + guard.reserved_running;
+                let pool_limit = if job.is_delegated_child {
+                    self.inner.config.max_delegated_concurrent_runs
+                } else {
+                    self.inner.config.max_concurrent_runs
+                };
+                let total_running = guard.running_count_for(job.is_delegated_child);
                 let thread_free = !guard.busy_threads.contains_key(&job.thread_id)
                     && !guard.reserved_threads.contains_key(&job.thread_id)
                     && !guard
                         .queued
                         .iter()
                         .any(|q| q.job.thread_id == job.thread_id);
-                total_running < self.inner.config.max_concurrent_runs && thread_free
+                total_running < pool_limit && thread_free
             };
 
             if can_start_now {
@@ -2225,6 +2439,7 @@ impl RunScheduler {
                         adapter: Arc::clone(&job.adapter),
                         cancel: job.cancel_controller.clone(),
                         adapter_session_id: None,
+                        is_delegated_child: job.is_delegated_child,
                     },
                 );
                 Some(job)
@@ -2267,14 +2482,21 @@ impl RunScheduler {
             }
 
             let mut ready = Vec::new();
-            while guard.running_runs.len() + guard.reserved_running
-                < self.inner.config.max_concurrent_runs
-            {
+            loop {
                 // Work-conserving scan: find the oldest queued run whose thread is currently idle
-                // so a busy thread NEVER head-of-line blocks unrelated threads!
+                // AND whose concurrency pool (root vs delegated child) has capacity!
                 let next_idx = guard.queued.iter().position(|entry| {
-                    !guard.busy_threads.contains_key(&entry.job.thread_id)
-                        && !guard.reserved_threads.contains_key(&entry.job.thread_id)
+                    let thread_idle = !guard.busy_threads.contains_key(&entry.job.thread_id)
+                        && !guard.reserved_threads.contains_key(&entry.job.thread_id);
+                    if !thread_idle {
+                        return false;
+                    }
+                    let pool_limit = if entry.job.is_delegated_child {
+                        self.inner.config.max_delegated_concurrent_runs
+                    } else {
+                        self.inner.config.max_concurrent_runs
+                    };
+                    guard.running_count_for(entry.job.is_delegated_child) < pool_limit
                 });
                 let Some(idx) = next_idx else {
                     break;
@@ -2293,6 +2515,7 @@ impl RunScheduler {
                             adapter: Arc::clone(&entry.job.adapter),
                             cancel: entry.job.cancel_controller.clone(),
                             adapter_session_id: None,
+                            is_delegated_child: entry.job.is_delegated_child,
                         },
                     );
                     ready.push(entry.job);
@@ -3000,8 +3223,8 @@ impl RunScheduler {
                         run_id: job.run_id.clone(),
                         bot_id: None,
                         initiator_kind: "agent".into(),
-                        root_run_id: None,
-                        handoff_depth: 0,
+                        root_run_id: job.root_run_id.clone(),
+                        handoff_depth: job.handoff_depth,
                         permission_mode: Some(job.policy.permission_mode),
                         plan_mode: job.policy.plan_mode,
                         workspace_path: Some(job.workspace_path.clone()),
@@ -3023,6 +3246,85 @@ impl RunScheduler {
                 headers: Default::default(),
             };
             _surface_guards.push(guard);
+        }
+
+        // Bind cross-agent delegation tools + agent-specific orchestration instructions.
+        // Policy-governed runs (e.g. Bot runs enforcing `BotRunApprovalPolicy`, folder exclusions,
+        // `BotToolRelay`, and ESTOP) MUST NOT mount delegation tools so Bots cannot spawn
+        // ungoverned child runs outside their security boundary.
+        let mut effective_launch_config = job.launch_config.clone();
+        let mut delegation_dynamic_binding: Option<(Arc<DelegationService>, ToolCallContext)> =
+            None;
+        if job.approval_policy.is_none()
+            && let Some(delegation) = self.delegation_service()
+        {
+            let can_delegate = job.handoff_depth < delegation.max_depth();
+            let make_delegation_ctx = || {
+                let hb_tx = stall_tx.clone();
+                ToolCallContext {
+                    host_id: self.inner.config.host_id.clone(),
+                    thread_id: job.thread_id.clone(),
+                    run_id: job.run_id.clone(),
+                    bot_id: None,
+                    initiator_kind: "agent".into(),
+                    root_run_id: job.root_run_id.clone(),
+                    handoff_depth: job.handoff_depth,
+                    permission_mode: Some(job.policy.permission_mode),
+                    plan_mode: job.policy.plan_mode,
+                    workspace_path: Some(job.workspace_path.clone()),
+                    cancel: job.cancel.clone(),
+                    activity_heartbeat: Some(Arc::new(move || {
+                        hb_tx.send_modify(|state| {
+                            state.activity_seq = state.activity_seq.wrapping_add(1);
+                        });
+                    })),
+                }
+            };
+
+            let live_dir = if can_delegate {
+                delegation.live_directory_prompt_section().await
+            } else {
+                None
+            };
+
+            if job.agent_id == "codex" {
+                // Expose the cross-agent orchestration tools to Codex as native top-level
+                // `dynamicTools` (`type: "function"`) so they bypass Code Mode, tool search, and
+                // `type: "namespace"` MCP wrappers across both official OpenAI & proxy gateways.
+                effective_launch_config.codex_dynamic_tools =
+                    build_codex_dynamic_tool_specs(can_delegate);
+                effective_launch_config.codex_additional_context =
+                    codex_orchestration_context_entries_with_directory(
+                        can_delegate,
+                        live_dir.as_deref(),
+                    );
+                delegation_dynamic_binding = Some((delegation, make_delegation_ctx()));
+            } else {
+                if let Some(bridge_ref) = bridge.as_ref()
+                    && let Ok(all_guard) = bridge_ref
+                        .activate_thread_subroute(make_delegation_ctx(), DELEGATION_SUBROUTE_ALL)
+                {
+                    compiled_mcp.push(crate::capabilities::CompiledMcpServer {
+                        id: "builtin:delegation".to_owned(),
+                        name: ORCHESTRATOR_MCP_SERVER_NAME.to_owned(),
+                        transport: crate::capabilities::CompiledMcpTransport::Http {
+                            url: all_guard.endpoint().url.clone(),
+                            headers: Default::default(),
+                        },
+                    });
+                    _surface_guards.push(all_guard);
+                }
+                if job.agent_id == "claude" {
+                    effective_launch_config.append_system_prompt =
+                        Some(claude_orchestration_system_prompt_with_directory(
+                            can_delegate,
+                            live_dir.as_deref(),
+                        ));
+                }
+                // ACP agents receive orchestration instructions directly through the mounted
+                // `pigcode-orchestrator` MCP server's `initialize.result.instructions` and tool
+                // descriptions without mutating the user's raw prompt text.
+            }
         }
 
         let (claude_settings_json, claude_skills_fp) = if job.agent_id == "claude" {
@@ -3116,7 +3418,7 @@ impl RunScheduler {
                 resume_native_session_id: current_session.native_session_id.clone(),
                 fork_session: false,
                 policy: job.policy.clone(),
-                launch_config: job.launch_config.clone(),
+                launch_config: effective_launch_config.clone(),
                 mcp_endpoint: mcp_endpoint.clone(),
                 compiled_mcp: compiled_mcp.clone(),
                 claude_settings_json: claude_settings_json.clone(),
@@ -3153,14 +3455,27 @@ impl RunScheduler {
                         current_session = updated;
                     }
 
-                    let interactions = self.inner.approvals.for_run_with_policy(
-                        job.thread_id.clone(),
-                        job.run_id.clone(),
-                        attribution.clone(),
-                        job.cancel.clone(),
-                        Some(Arc::clone(interaction_hook)),
-                        job.approval_policy.clone(),
-                    );
+                    let base_interactions: Arc<dyn AgentInteractionHandler> =
+                        self.inner.approvals.for_run_with_policy(
+                            job.thread_id.clone(),
+                            job.run_id.clone(),
+                            attribution.clone(),
+                            job.cancel.clone(),
+                            Some(Arc::clone(interaction_hook)),
+                            job.approval_policy.clone(),
+                        );
+                    let interactions: Arc<dyn AgentInteractionHandler> =
+                        if delegation_dynamic_binding.is_some()
+                            || !effective_launch_config.disallowed_tools.is_empty()
+                        {
+                            Arc::new(DelegationInteractionHandler {
+                                inner: base_interactions,
+                                delegation_binding: delegation_dynamic_binding.clone(),
+                                disallowed_tools: effective_launch_config.disallowed_tools.clone(),
+                            })
+                        } else {
+                            base_interactions
+                        };
 
                     let prior_context_usage = self
                         .inner
@@ -3957,7 +4272,7 @@ impl RunScheduler {
         }
     }
 
-    async fn emit_thread_changed(&self, thread_id: &ThreadId) {
+    pub(crate) async fn emit_thread_changed(&self, thread_id: &ThreadId) {
         if self
             .inner
             .storage
@@ -3977,7 +4292,7 @@ impl RunScheduler {
         }
     }
 
-    fn broadcast_event(&self, event: HostEvent) {
+    pub(crate) fn broadcast_event(&self, event: HostEvent) {
         if let HostEvent::ThreadEvent { event: ref te } = event
             && matches!(
                 te.payload,
@@ -3999,6 +4314,7 @@ struct AdmissionReservation {
     thread_id: ThreadId,
     run_id: RunId,
     reserved_as_running: bool,
+    is_delegated_child: bool,
     active: bool,
 }
 
@@ -4013,7 +4329,12 @@ impl Drop for AdmissionReservation {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.reserved_as_running {
-            guard.reserved_running = guard.reserved_running.saturating_sub(1);
+            if self.is_delegated_child {
+                guard.reserved_delegated_running =
+                    guard.reserved_delegated_running.saturating_sub(1);
+            } else {
+                guard.reserved_running = guard.reserved_running.saturating_sub(1);
+            }
             if guard.reserved_threads.get(&self.thread_id) == Some(&self.run_id) {
                 guard.reserved_threads.remove(&self.thread_id);
             }
@@ -4385,6 +4706,10 @@ impl RunEventSink for SchedulerEventSink {
                         tool_id,
                         name,
                         prompt,
+                        child_thread_id: None,
+                        target_agent_id: None,
+                        target_model_id: None,
+                        isolation: None,
                     })
                     .await
                 }
@@ -4397,6 +4722,7 @@ impl RunEventSink for SchedulerEventSink {
                         tool_id,
                         is_error,
                         summary,
+                        child_thread_id: None,
                     })
                     .await
                 }
@@ -4781,5 +5107,58 @@ fn format_context_compacted_notice(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| "已压缩上下文".to_owned()),
+    }
+}
+
+struct DelegationInteractionHandler {
+    inner: Arc<dyn AgentInteractionHandler>,
+    delegation_binding: Option<(Arc<DelegationService>, ToolCallContext)>,
+    disallowed_tools: Vec<String>,
+}
+
+impl AgentInteractionHandler for DelegationInteractionHandler {
+    fn request_approval<'a>(
+        &'a self,
+        request: ApprovalRequest,
+    ) -> BoxFuture<'a, Result<ApprovalResolution, AgentError>> {
+        if tool_matches_disallowed(&request.payload.tool_name, &self.disallowed_tools) {
+            let tool = request.payload.tool_name;
+            return Box::pin(async move {
+                Ok(ApprovalResolution {
+                    decision: pigcode_protocol::ApprovalDecision::Deny,
+                    reason: Some(format!(
+                        "Tool `{tool}` is blocked by this subagent's read-only / allowed_tools policy."
+                    )),
+                    updated_permissions: None,
+                    updated_input: None,
+                    auto_approved: false,
+                })
+            });
+        }
+        self.inner.request_approval(request)
+    }
+
+    fn request_question<'a>(
+        &'a self,
+        request: QuestionRequest,
+    ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>> {
+        self.inner.request_question(request)
+    }
+
+    fn call_dynamic_tool<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments: serde_json::Value,
+    ) -> BoxFuture<'a, Option<(String, bool)>> {
+        Box::pin(async move {
+            let (delegation, ctx) = self.delegation_binding.as_ref()?;
+            if !crate::agents::delegation::ALL_DELEGATION_TOOLS.contains(&tool_name) {
+                return None;
+            }
+            ctx.touch_activity();
+            let outcome = dispatch_delegation_tool(delegation, ctx, tool_name, arguments).await;
+            ctx.touch_activity();
+            Some(outcome)
+        })
     }
 }

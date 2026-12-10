@@ -344,6 +344,8 @@ impl ClaudeAdapter {
                     mcp_config_path: mcp_config_file.as_ref().map(RuntimeTempFile::path),
                     strict_mcp_config: mcp_config_file.is_some(),
                     settings_path: claude_settings_file.as_ref().map(RuntimeTempFile::path),
+                    append_system_prompt: session.launch_config.append_system_prompt.as_deref(),
+                    disallowed_tools: &session.launch_config.disallowed_tools,
                     user_launch_args: &session.launch_config.launch_args,
                 })?;
 

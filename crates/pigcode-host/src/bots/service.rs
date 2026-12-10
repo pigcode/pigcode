@@ -8285,6 +8285,8 @@ mod tests {
             strict_mcp_config: false,
             settings_path: None,
             user_launch_args: &[],
+            append_system_prompt: None,
+            disallowed_tools: &[],
         })
         .expect("build claude args");
         assert!(

@@ -19,6 +19,7 @@ pub mod settings_agents;
 pub mod settings_computer_use;
 pub mod settings_mcp;
 pub mod settings_skills;
+pub mod settings_subagents;
 pub mod shell;
 pub mod sidebar;
 pub mod theme;
@@ -864,12 +865,20 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.user_message_menu = None;
             return true;
         }
+        if state.workbench_subagent_model_picker_open.is_some() {
+            state.workbench_subagent_model_picker_open = None;
+            return true;
+        }
         if state.thread_details_popover_open {
             state.thread_details_popover_open = false;
             return true;
         }
         if state.composer_context_popover_open {
             state.composer_context_popover_open = false;
+            return true;
+        }
+        if state.composer_subagent_popover_open {
+            state.composer_subagent_popover_open = false;
             return true;
         }
         if state.onboarding.open {
@@ -915,6 +924,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.agent_picker_open
             || state.composer_attach_menu_open
             || state.composer_context_popover_open
+            || state.composer_subagent_popover_open
             || state.settings.appearance_open_menu.is_some()
             || state.settings.add_agent_menu_open
             || state.settings.default_host_menu_open
@@ -924,6 +934,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.usage.ring_menu_open
             || state.usage.open_dropdown.is_some()
             || state.general_defaults_menu.is_some()
+            || state.subagent_editor.open_menu.is_some()
         {
             state.project_picker_open = false;
             state.host_picker_open = false;
@@ -932,6 +943,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.agent_picker_open = false;
             state.composer_attach_menu_open = false;
             state.composer_context_popover_open = false;
+            state.composer_subagent_popover_open = false;
             state.model_picker_permission_open = false;
             state.settings.appearance_open_menu = None;
             state.settings.add_agent_menu_open = false;
@@ -942,6 +954,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.usage.ring_menu_open = false;
             state.usage.open_dropdown = None;
             state.general_defaults_menu = None;
+            state.subagent_editor.open_menu = None;
             return true;
         }
         if state.nav == PrimaryNav::Home

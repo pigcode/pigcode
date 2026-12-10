@@ -351,6 +351,8 @@ pub struct ThreadSummary {
     pub id: ThreadId,
     pub host_id: HostId,
     pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<ThreadId>,
     pub title: String,
     pub status: ThreadStatus,
     pub pinned: bool,
@@ -551,12 +553,22 @@ pub enum ThreadEventPayload {
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation: Option<String>,
     },
     SubagentCompleted {
         tool_id: String,
         is_error: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_thread_id: Option<ThreadId>,
     },
     PlanUpdated {
         steps: Vec<PlanStep>,
@@ -593,6 +605,129 @@ pub enum ThreadEventPayload {
     /// Forward-compatible fallback for unrecognized event kinds sent by newer hosts.
     #[serde(other)]
     Unknown,
+}
+
+/// Lifecycle state of a cross-agent delegated child task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DelegatedTaskStatus {
+    Queued,
+    Starting,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl DelegatedTaskStatus {
+    /// Returns `true` when this task has settled into a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+        )
+    }
+}
+
+/// Live progress phase returned by `task_status` and Desktop subagent views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegatedTaskWorkState {
+    Working,
+    WaitingForChildren,
+    ResultAvailable,
+}
+
+/// Summary view of one host-orchestrated cross-agent delegated child task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedTaskView {
+    pub id: String,
+    pub parent_thread_id: ThreadId,
+    pub parent_run_id: RunId,
+    pub child_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run_id: Option<RunId>,
+    pub tool_call_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub target_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_model_id: Option<String>,
+    pub isolation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<WorktreeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    pub depth: u32,
+    pub status: DelegatedTaskStatus,
+    pub work_state: DelegatedTaskWorkState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_kind: Option<PendingRequestKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+}
+
+/// Reusable built-in or user-defined subagent role preset configured under `Settings -> 子代理`
+/// and invokable directly via `@Subagent` or `delegate_task(profile=...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentProfile {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_model_id: Option<String>,
+    #[serde(default = "default_subagent_isolation")]
+    pub isolation: String,
+    #[serde(default)]
+    pub read_only: bool,
+    /// Optional explicit permission mode (`"inherit"` / `None`, `"approval-required"`,
+    /// `"auto-accept-edits"`, `"full-access"`, or `"plan"`). Always clamped against parent ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// Optional ZCode-aligned allowlist of permitted tools (empty = inherit all / 默认所有权限).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    #[serde(default = "default_subagent_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+fn default_subagent_isolation() -> String {
+    "shared".to_owned()
+}
+
+const fn default_subagent_enabled() -> bool {
+    true
 }
 
 /// Selectable reasoning effort level supported by a specific model.

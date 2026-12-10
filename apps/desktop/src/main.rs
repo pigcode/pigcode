@@ -2935,6 +2935,7 @@ fn seed_p0_1_live_thread(
                 id: tid.clone(),
                 host_id: host_id.clone(),
                 project_id: pid,
+                parent_thread_id: None,
                 title: "重构运行时交互内循环".into(),
                 status,
                 pinned: false,
@@ -3135,6 +3136,41 @@ fn scene_p0_1_diff_approval_light(s: &mut DesktopState) {
         .replace_text("请同时把默认序列化值设为 kebab-case");
     s.toast_message = None;
     s.toast_expires_at = None;
+}
+
+fn configure_settings_subagents_editor_scene(
+    s: &mut DesktopState,
+    dark: bool,
+    open_model_picker: bool,
+) {
+    s.theme_mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    enrich_model_picker_sample(s);
+    s.open_settings(SettingsSection::Subagents);
+    s.open_subagent_editor_existing("builtin:explore");
+    if open_model_picker {
+        s.subagent_editor.open_menu = Some(state::SubagentEditorMenu::ModelPicker);
+        s.subagent_editor.model_picker_tab = "opencode".into();
+    }
+}
+
+fn scene_settings_subagents_editor_light(s: &mut DesktopState) {
+    configure_settings_subagents_editor_scene(s, false, false);
+}
+
+fn scene_settings_subagents_editor_dark(s: &mut DesktopState) {
+    configure_settings_subagents_editor_scene(s, true, false);
+}
+
+fn scene_settings_subagents_model_picker_light(s: &mut DesktopState) {
+    configure_settings_subagents_editor_scene(s, false, true);
+}
+
+fn scene_settings_subagents_model_picker_dark(s: &mut DesktopState) {
+    configure_settings_subagents_editor_scene(s, true, true);
 }
 
 const BASE_SINGLE_INSTANCE_ID: &str = "dev.pigcode.desktop";
@@ -3829,6 +3865,22 @@ fn main() {
             "home-schedules-history-dark",
             scene_home_schedules_history_dark,
         ),
+        (
+            "settings-subagents-editor-light",
+            scene_settings_subagents_editor_light,
+        ),
+        (
+            "settings-subagents-editor-dark",
+            scene_settings_subagents_editor_dark,
+        ),
+        (
+            "settings-subagents-model-picker-light",
+            scene_settings_subagents_model_picker_light,
+        ),
+        (
+            "settings-subagents-model-picker-dark",
+            scene_settings_subagents_model_picker_dark,
+        ),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());
@@ -4518,6 +4570,10 @@ mod tests {
         assert_eq!(light_glass.pane_bg.a, 0.0);
         assert!(light_glass.container_bg.a > 0.35 && light_glass.container_bg.a < 0.75);
         assert!(light_glass.settings_card_bg.a > 0.45 && light_glass.settings_card_bg.a < 0.80);
+        assert!(
+            light_glass.composer_tray_bg.a > 0.03 && light_glass.composer_tray_bg.a < 0.15,
+            "light glass new-thread composer outer tray must use a subtle translucent tint so it stays visible over frosted light container_bg"
+        );
         assert_eq!(light_glass.content_bg.a, 1.0);
         assert_eq!(light_glass.elevated_bg.a, 1.0);
 
@@ -7711,6 +7767,7 @@ mod tests {
                     id: ThreadId(tid.into()),
                     host_id: host.clone(),
                     project_id: ProjectId(project_id_str.clone()),
+                    parent_thread_id: None,
                     title: "飞入动画回归测试".into(),
                     status: ThreadStatus::Idle,
                     pinned: false,
@@ -7917,6 +7974,7 @@ mod tests {
                     id: ThreadId(new_tid.into()),
                     host_id: host.clone(),
                     project_id: ProjectId("proj_pigcode".into()),
+                    parent_thread_id: None,
                     title: "帮我分析一下当前项目".into(),
                     status: ThreadStatus::Running,
                     pinned: false,
@@ -21206,4 +21264,209 @@ new file mode 100644
     }
 
     mod bots_ui_tests;
+
+    #[test]
+    fn thread_header_multi_tab_hosts_subagents_and_isolates_per_parent() {
+        let mut s = DesktopState {
+            home_view: HomeView::Thread("th_showcase".into()),
+            ..DesktopState::default()
+        };
+        let c1 = "th_sub_claude_1".to_owned();
+        let c2 = "th_sub_codex_2".to_owned();
+        s.delegated_tasks_by_thread.insert(
+            "th_showcase".into(),
+            vec![
+                pigcode_protocol::DelegatedTaskView {
+                    id: "task-sub-1".into(),
+                    parent_thread_id: pigcode_protocol::ThreadId("th_showcase".into()),
+                    parent_run_id: pigcode_protocol::RunId("run-1".into()),
+                    child_thread_id: pigcode_protocol::ThreadId(c1.clone()),
+                    child_run_id: None,
+                    tool_call_id: "call-sub-1".into(),
+                    title: "梳理目录结构".into(),
+                    role: Some("Explore".into()),
+                    target_agent_id: "claude".into(),
+                    target_instance_id: Some("claude".into()),
+                    target_model_id: Some("deepseek-v4.1-flash".into()),
+                    isolation: "shared".into(),
+                    worktree_id: None,
+                    worktree_branch: None,
+                    parent_task_id: None,
+                    depth: 1,
+                    status: pigcode_protocol::DelegatedTaskStatus::Running,
+                    work_state: pigcode_protocol::DelegatedTaskWorkState::Working,
+                    pending_kind: None,
+                    current_activity: None,
+                    step_count: Some(1),
+                    duration_ms: Some(12_000),
+                    total_tokens: None,
+                    result_summary: None,
+                    error_message: None,
+                    created_at: "2026-12-10T10:00:00Z".into(),
+                    updated_at: "2026-12-10T10:00:12Z".into(),
+                    completed_at: None,
+                },
+                pigcode_protocol::DelegatedTaskView {
+                    id: "task-sub-2".into(),
+                    parent_thread_id: pigcode_protocol::ThreadId("th_showcase".into()),
+                    parent_run_id: pigcode_protocol::RunId("run-1".into()),
+                    child_thread_id: pigcode_protocol::ThreadId(c2.clone()),
+                    child_run_id: None,
+                    tool_call_id: "call-sub-2".into(),
+                    title: "审查计费边界".into(),
+                    role: Some("Reviewer".into()),
+                    target_agent_id: "codex".into(),
+                    target_instance_id: Some("codex".into()),
+                    target_model_id: Some("deepseek-v4.1-flash".into()),
+                    isolation: "shared".into(),
+                    worktree_id: None,
+                    worktree_branch: None,
+                    parent_task_id: None,
+                    depth: 1,
+                    status: pigcode_protocol::DelegatedTaskStatus::Completed,
+                    work_state: pigcode_protocol::DelegatedTaskWorkState::ResultAvailable,
+                    pending_kind: None,
+                    current_activity: None,
+                    step_count: Some(2),
+                    duration_ms: Some(18_000),
+                    total_tokens: None,
+                    result_summary: Some("已发现 2 处溢出".into()),
+                    error_message: None,
+                    created_at: "2026-12-10T10:00:00Z".into(),
+                    updated_at: "2026-12-10T10:00:18Z".into(),
+                    completed_at: Some("2026-12-10T10:00:18Z".into()),
+                },
+            ],
+        );
+
+        let mut rt = Runtime::new(s, view, (1360.0, 860.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let tab1_key = format!("thread-tab-subagent-{c1}");
+        let tab2_key = format!("thread-tab-subagent-{c2}");
+        let close1_key = format!("thread-tab-close-subagent-{c1}");
+
+        assert!(rt.find("thread-tab-main").is_some());
+        assert!(rt.find(&tab1_key).is_some());
+        assert!(rt.find(&tab2_key).is_some());
+        assert_eq!(rt.state.active_thread_tab, "main");
+
+        // Clicking subagent 1 tab switches the main conversation column to that subagent's view.
+        let (x1, y1) = rt.find(&tab1_key).expect("subagent 1 tab");
+        rt.pointer_down(x1, y1);
+        rt.pointer_up(x1, y1);
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_thread_tab, format!("subagent:{c1}"));
+        assert!(rt.find(&format!("wb-subagent-root-{c1}")).is_some());
+
+        // Closing subagent 1 tab removes it from the header and falls back cleanly to `"main"`.
+        let (cx, cy) = rt.find(&close1_key).expect("close subagent 1 tab");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_thread_tab, "main");
+        assert!(rt.find(&tab1_key).is_none());
+        assert!(rt.find(&tab2_key).is_some());
+
+        // Re-opening subagent 1 restores and focuses its tab in the main header.
+        rt.update(|st, _| st.open_subagent_tab(&c1, Some("梳理目录结构")));
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_thread_tab, format!("subagent:{c1}"));
+        assert!(rt.find(&tab1_key).is_some());
+
+        // Switching to another parent thread isolates subagent tabs strictly to their parent.
+        rt.update(|st, _| st.open_thread("th_approve"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_thread_tab, "main");
+        assert!(rt.find(&tab1_key).is_none());
+        assert!(rt.find(&tab2_key).is_none());
+    }
+
+    #[test]
+    fn sidebar_limits_bucket_to_5_threads_with_show_more_show_less_and_auto_reveal() {
+        let mut s = DesktopState::default();
+        let host_id = s.selected_host_id.clone();
+        s.threads.clear();
+        for i in 0..11usize {
+            s.threads.push(crate::state::ThreadDisplay {
+                id: format!("th_p_{i:02}"),
+                title: format!("分页测试会话 #{i:02}"),
+                subtitle: String::new(),
+                project_id: "proj_pigcode".into(),
+                host_id: host_id.clone(),
+                worktree_id: None,
+                worktree_branch: None,
+                agent_name: "Claude Code".into(),
+                agent_id: "claude".into(),
+                instance_id: Some("claude".into()),
+                time_label: format!("13:{:02}", 59 - i),
+                updated_rank: (1000 - i) as u32,
+                status: pigcode_protocol::ThreadStatus::Idle,
+                unread: false,
+                pinned: false,
+                archived: false,
+            });
+        }
+        s.home_view = HomeView::Thread("th_p_00".into());
+
+        let mut rt = Runtime::new(s, view, (1360.0, 860.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let more_key = "sidebar-show-more-wt::proj_pigcode::main";
+        let less_key = "sidebar-show-less-wt::proj_pigcode::main";
+
+        // Initially capped at 5 threads + 「显示更多」 visible.
+        for i in 0..5 {
+            assert!(
+                rt.find(&format!("thread-row-th_p_{i:02}")).is_some(),
+                "top-5 thread th_p_{i:02} must be visible"
+            );
+        }
+        assert!(
+            rt.find("thread-row-th_p_05").is_none(),
+            "6th thread must be hidden behind 「显示更多」"
+        );
+        let (x1, y1) = rt.find(more_key).expect("显示更多 button should appear");
+        assert!(rt.find(less_key).is_none());
+
+        // Click 「显示更多」 once: expands 5 -> 10 (+5 step like ZCode), still has 1 remaining.
+        rt.pointer_down(x1, y1);
+        rt.pointer_up(x1, y1);
+        rt.frame(0.0);
+        for i in 0..10 {
+            assert!(rt.find(&format!("thread-row-th_p_{i:02}")).is_some());
+        }
+        assert!(rt.find("thread-row-th_p_10").is_none());
+        let (x2, y2) = rt
+            .find(more_key)
+            .expect("显示更多 button should remain while 11th thread is hidden");
+
+        // Click 「显示更多」 second time: reveals all 11 threads and switches trigger to 「显示更少」.
+        rt.pointer_down(x2, y2);
+        rt.pointer_up(x2, y2);
+        rt.frame(0.0);
+        assert!(rt.find("thread-row-th_p_10").is_some());
+        assert!(rt.find(more_key).is_none());
+        let (lx, ly) = rt.find(less_key).expect("显示更少 button should appear");
+
+        // Click 「显示更少」: folds cleanly back to 5 threads.
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert!(rt.find("thread-row-th_p_04").is_some());
+        assert!(rt.find("thread-row-th_p_05").is_none());
+        assert!(rt.find(more_key).is_some());
+
+        // Opening thread #8 (index 7) automatically reveals up to 10 (ceil(8/5)*5) like ZCode.
+        rt.update(|st, _| st.open_thread("th_p_07"));
+        rt.frame(0.0);
+        assert!(
+            rt.find("thread-row-th_p_07").is_some(),
+            "active thread beyond top-5 must auto-reveal"
+        );
+        assert!(rt.find("thread-row-th_p_09").is_some());
+        assert!(rt.find("thread-row-th_p_10").is_none());
+    }
 }

@@ -40,9 +40,12 @@ use pigcode_protocol::methods::{
     RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams, SkillDeleteResult,
     SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
     SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
-    ThreadCompactParams, ThreadCompactResult, ThreadCreateParams, ThreadCreateResult,
+    SubagentDeleteParams, SubagentDeleteResult, SubagentListResult, SubagentUpsertParams,
+    SubagentUpsertResult, ThreadCompactParams, ThreadCompactResult, ThreadCreateParams,
+    ThreadCreateResult,
     ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult,
-    ThreadForkParams, ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindParams,
+    ThreadForkParams, ThreadForkResult, ThreadListParams, ThreadListResult,
+    ThreadListSubagentsParams, ThreadListSubagentsResult, ThreadRewindParams,
     ThreadRewindResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
     UsageSummaryParams, UsageSummaryResult, WorktreeCreateParams, WorktreeCreateResult,
     WorktreeListParams, WorktreeListResult, desktop_only, shared,
@@ -66,10 +69,11 @@ use pigcode_protocol::{
     BotLearningReviewResult, BotListParams, BotListResult, BotRoutineId, BotRoutineListResult,
     BotRoutineRunSummary, BotRoutineSummary, BotRoutineToggleParams, BotRoutineUpsertParams,
     BotSkillSummary, BotTaskArchiveParams, BotTaskCreateParams, BotTaskSummary, BotUpdateParams,
-    CheckpointId, CheckpointSummary, CommandId, DeviceId, DeviceRole, DeviceSummary, HostEvent,
-    HostId, HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION, PermissionMode,
-    ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef,
-    SkillSummary, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    CheckpointId, CheckpointSummary, CommandId, DelegatedTaskView, DeviceId, DeviceRole,
+    DeviceSummary, HostEvent, HostId, HostSummary, McpProbeSummary, McpServerEntry,
+    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId,
+    SkillDetail, SkillRef, SkillSummary, SubagentProfile, ThreadId, ThreadSummary, WorktreeId,
+    WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -220,6 +224,14 @@ pub enum BridgeCommand {
         host_id: HostId,
         thread_id: ThreadId,
         after_seq: Option<u64>,
+    },
+    ThreadListSubagents {
+        host_id: HostId,
+        thread_id: ThreadId,
+    },
+    SubagentSubscribe {
+        host_id: HostId,
+        thread_id: ThreadId,
     },
     ThreadLoadOlder {
         host_id: HostId,
@@ -478,6 +490,17 @@ pub enum BridgeCommand {
         list_project_id: Option<ProjectId>,
     },
     PickSkillImportFolder,
+    SubagentList {
+        host_id: HostId,
+    },
+    SubagentUpsert {
+        host_id: HostId,
+        params: SubagentUpsertParams,
+    },
+    SubagentDelete {
+        host_id: HostId,
+        params: SubagentDeleteParams,
+    },
     HostSetName {
         host_id: HostId,
         host_name: String,
@@ -799,6 +822,10 @@ pub enum BridgeEvent {
         thread_id: ThreadId,
         snapshot: ThreadSubscribeResult,
     },
+    ThreadSubagentsLoaded {
+        thread_id: ThreadId,
+        tasks: Vec<DelegatedTaskView>,
+    },
     ThreadEventsLoaded {
         thread_id: ThreadId,
         page: ThreadEventsResult,
@@ -969,6 +996,16 @@ pub enum BridgeEvent {
         skill: SkillSummary,
     },
     SkillImportFolderPicked(String),
+    SubagentsLoaded {
+        host_id: HostId,
+        profiles: Vec<SubagentProfile>,
+    },
+    SubagentSaved {
+        profile: SubagentProfile,
+    },
+    SubagentDeleted {
+        reset_to_default: bool,
+    },
     HostNameUpdated {
         host_id: HostId,
         host_name: String,
@@ -1920,15 +1957,66 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .await
                     {
                         ctx.emitter.send(BridgeEvent::CheckpointsLoaded {
-                            host_id,
+                            host_id: host_id.clone(),
                             thread_id: thread_id.clone(),
                             checkpoints: cps.checkpoints,
+                        });
+                    }
+                    if let Ok(subagents) = dispatch_typed::<_, ThreadListSubagentsResult>(
+                        ctx,
+                        &host_id,
+                        shared::THREAD_LIST_SUBAGENTS,
+                        Some(&ThreadListSubagentsParams {
+                            thread_id: thread_id.clone(),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::ThreadSubagentsLoaded {
+                            thread_id: thread_id.clone(),
+                            tasks: subagents.tasks,
                         });
                     }
                 }
                 Err(err) => ctx
                     .emitter
                     .send(BridgeEvent::Error(format!("加载会话失败: {err}"))),
+            }
+        }
+        BridgeCommand::ThreadListSubagents { host_id, thread_id } => {
+            if let Ok(subagents) = dispatch_typed::<_, ThreadListSubagentsResult>(
+                ctx,
+                &host_id,
+                shared::THREAD_LIST_SUBAGENTS,
+                Some(&ThreadListSubagentsParams {
+                    thread_id: thread_id.clone(),
+                }),
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::ThreadSubagentsLoaded {
+                    thread_id,
+                    tasks: subagents.tasks,
+                });
+            }
+        }
+        BridgeCommand::SubagentSubscribe { host_id, thread_id } => {
+            if let Ok(snapshot) = dispatch_typed::<_, ThreadSubscribeResult>(
+                ctx,
+                &host_id,
+                shared::THREAD_SUBSCRIBE,
+                Some(&ThreadSubscribeParams {
+                    thread_id: thread_id.clone(),
+                    after_seq: None,
+                    limit: Some(200),
+                }),
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::ThreadSubscribed {
+                    thread_id,
+                    snapshot,
+                });
             }
         }
         BridgeCommand::ThreadLoadOlder {
@@ -3526,6 +3614,64 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     ));
                 }
             }));
+        }
+        BridgeCommand::SubagentList { host_id } => {
+            let res: Result<SubagentListResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::SUBAGENT_LIST, None::<&Value>).await;
+            if let Ok(list) = res {
+                ctx.emitter.send(BridgeEvent::SubagentsLoaded {
+                    host_id,
+                    profiles: list.profiles,
+                });
+            }
+        }
+        BridgeCommand::SubagentUpsert { host_id, params } => {
+            let res: Result<SubagentUpsertResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::SUBAGENT_UPSERT, Some(&params)).await;
+            match res {
+                Ok(saved) => {
+                    ctx.emitter.send(BridgeEvent::SubagentSaved {
+                        profile: saved.profile,
+                    });
+                    if let Ok(list) = dispatch_typed::<Value, SubagentListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::SUBAGENT_LIST,
+                        None,
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::SubagentsLoaded {
+                            host_id,
+                            profiles: list.profiles,
+                        });
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("保存子代理配置失败: {err}"))),
+            }
+        }
+        BridgeCommand::SubagentDelete { host_id, params } => {
+            let id = params.id.clone();
+            let res: Result<SubagentDeleteResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::SUBAGENT_DELETE, Some(&params)).await;
+            match res {
+                Ok(deleted) => {
+                    let is_builtin_reset = id.starts_with("builtin:")
+                        || matches!(id.as_str(), "explore" | "reviewer" | "general");
+                    ctx.emitter.send(BridgeEvent::SubagentDeleted {
+                        reset_to_default: is_builtin_reset,
+                    });
+                    ctx.emitter.send(BridgeEvent::SubagentsLoaded {
+                        host_id,
+                        profiles: deleted.profiles,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("删除子代理配置失败: {err}"))),
+            }
         }
         BridgeCommand::HostSetName { host_id, host_name } => {
             let res: Result<HostSetNameResult, String> = dispatch_typed(

@@ -306,6 +306,9 @@ pub(crate) async fn handle_thread_create(
             approval_policy: None,
             compiled_mcp_rewriter: None,
             live_plan_mode: None,
+            handoff_depth: None,
+            is_delegated_child: false,
+            root_run_id: None,
         })
         .await
     {

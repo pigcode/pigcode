@@ -41,9 +41,9 @@ use crate::agents::acp::AcpAdapter;
 use crate::agents::claude::ClaudeAdapter;
 use crate::agents::codex::CodexAdapter;
 use crate::agents::{
-    AgentAdapter, AgentRegistry, DEFAULT_TERMINATE_GRACE, McpBridge, McpBridgeEndpoint,
-    McpBridgeError, McpBridgeHandle, ProcessTreeError, ProcessTreeRegistry, RunScheduler,
-    SchedulerConfig, SweepReport, sweep_orphaned_processes_with_grace,
+    AgentAdapter, AgentRegistry, DEFAULT_TERMINATE_GRACE, DelegationSubsystem, McpBridge,
+    McpBridgeEndpoint, McpBridgeError, McpBridgeHandle, ProcessTreeError, ProcessTreeRegistry,
+    RunScheduler, SchedulerConfig, SweepReport, sweep_orphaned_processes_with_grace,
 };
 use crate::bots::{
     BotRoutineScheduler, BotService, BotWebhookServer, RoutineSchedulerConfig,
@@ -319,6 +319,7 @@ struct RunningHost {
     skills_manager: SkillsManager,
     acp_registry: AcpRegistryManager,
     computer_use: ComputerUseSubsystem,
+    delegation: DelegationSubsystem,
     mcp_bridge: McpBridge,
     storage: StorageHandle,
     git_cli: GitCli,
@@ -726,6 +727,30 @@ impl HostRuntime {
         let desktop_rpc = DesktopRpcDispatcher::new(desktop_deps);
         desktop_rpc.set_bot_service(Some(bot_service.clone()));
         desktop_rpc.set_desktop_activity(Some(desktop_activity.clone()));
+        let delegation_resolver = desktop_rpc.delegation_resolver();
+        let delegation = match DelegationSubsystem::mount(
+            host_id.clone(),
+            storage.clone(),
+            scheduler.clone(),
+            git_cli.clone(),
+            mcp_bridge.handle(),
+            delegation_resolver,
+        ) {
+            Ok(sub) => sub,
+            Err(err) => {
+                transport.shutdown(None).await;
+                bot_service.shutdown_connectors().await;
+                scheduler.shutdown().await;
+                acp_adapter.dispose_all().await;
+                computer_use.shutdown().await;
+                unregister_builtin_bot_tools(&mcp_bridge.handle());
+                mcp_bridge.shutdown().await;
+                if let Err(shut_err) = storage.shutdown().await {
+                    debug!(error = %shut_err, "storage shutdown failed after DelegationSubsystem mount error");
+                }
+                return Err(HostRuntimeError::McpBridge(err));
+            }
+        };
 
         let instance_sync = InstanceSyncConfig {
             settings_store: settings_store.clone(),
@@ -885,6 +910,7 @@ impl HostRuntime {
                 skills_manager,
                 acp_registry,
                 computer_use,
+                delegation,
                 mcp_bridge,
                 storage,
                 git_cli,
@@ -1180,6 +1206,7 @@ impl HostRuntime {
         }
         running.routine_scheduler.shutdown().await;
         running.scheduler.shutdown().await;
+        running.delegation.shutdown().await;
         running.acp_adapter.dispose_all().await;
 
         // Step 3: Stop browser sidecar, unregister built-in Bot MCP tools to break

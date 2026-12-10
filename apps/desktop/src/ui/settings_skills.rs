@@ -21,8 +21,8 @@ use crate::state::{DesktopState, ProjectUiItem, SkillsFilter};
 use crate::ui::icons;
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, mount_settings_modal, pill_primary_btn,
-    pill_secondary_btn, quiet_badge, quiet_text_btn, section_header, settings_field_input,
-    settings_flat_row, settings_group_section,
+    pill_secondary_btn, quiet_badge, quiet_text_btn, section_header, settings_back_btn,
+    settings_field_input, settings_flat_row, settings_group_section,
 };
 use crate::ui::settings_mcp::mount_project_picker_popover;
 use crate::ui::theme::PigcodeTheme;
@@ -524,20 +524,16 @@ fn build_skill_editor_view(
     let top_bar = row()
         .w_full()
         .center_y()
-        .gap(10.0)
-        .child(pill_secondary_btn(
-            "skill-editor-back",
-            "返回列表",
-            Some(&icons::UNDO),
-            false,
-            t,
-            |s| s.close_skill_editor(),
-        ))
+        .gap(6.0)
+        .child(settings_back_btn("skill-editor-back", "返回列表", t, |s| {
+            s.close_skill_editor();
+        }))
         .child(
             text(heading)
-                .font(t.ty_heading)
+                .font(t.ty_page_title)
                 .color(t.text_primary)
-                .grow(1.0),
+                .grow(1.0)
+                .truncate(),
         )
         .child(top_actions);
 
@@ -703,27 +699,22 @@ fn build_skill_editor_view(
             .selection_group(true)
             .child(md)
     } else {
-        el().w_full().padding(12.0).child(
-            el().key("skill-markdown-editor")
-                .w_full()
-                .h(280.0)
-                .px(12.0)
-                .py(10.0)
-                .radius(10.0)
-                .fill(t.settings_input_bg)
-                .border(0.5, t.control_border)
-                .child(
-                    TextArea::new(&draft.body_edit)
-                        .plain()
-                        .label("SKILL.md 正文")
-                        .placeholder("编写 Markdown 技能指令正文…")
-                        .width(None)
-                        .rows(12)
-                        .line_home_end(true)
-                        .on_edit(|s: &mut DesktopState| &mut s.settings.skill_editor.body_edit)
-                        .build(&t.kit),
-                ),
-        )
+        el().key("skill-markdown-editor")
+            .w_full()
+            .h(280.0)
+            .px(16.0)
+            .py(12.0)
+            .child(
+                TextArea::new(&draft.body_edit)
+                    .plain()
+                    .label("SKILL.md 正文")
+                    .placeholder("编写 Markdown 技能指令正文…")
+                    .width(None)
+                    .rows(12)
+                    .line_home_end(true)
+                    .on_edit(|s: &mut DesktopState| &mut s.settings.skill_editor.body_edit)
+                    .build(&t.kit),
+            )
     };
 
     let body_group = settings_group_section("SKILL.md 正文", mode_toggle, body_content, t);

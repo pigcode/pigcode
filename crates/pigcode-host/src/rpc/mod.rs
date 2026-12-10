@@ -244,6 +244,7 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             profile_dir: Some(sync.profile_dir.clone()),
             account_fingerprint: Some(resolved_auth.auth_fingerprint),
             extra: entry.extra,
+            ..AgentLaunchConfig::default()
         };
 
         instances.push(AgentInstanceConfig {
@@ -310,6 +311,7 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
                     profile_dir: Some(sync.profile_dir.clone()),
                     account_fingerprint: resolved_auth.map(|r| r.auth_fingerprint),
                     extra: empty_extra,
+                    ..AgentLaunchConfig::default()
                 },
             },
         );
@@ -386,6 +388,7 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
                 profile_dir: Some(sync.profile_dir.clone()),
                 account_fingerprint: resolved_auth.map(|r| r.auth_fingerprint),
                 extra: transient.extra,
+                ..AgentLaunchConfig::default()
             },
         });
     }

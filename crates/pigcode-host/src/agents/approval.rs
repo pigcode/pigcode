@@ -21,26 +21,75 @@ use crate::agents::adapter::{
     AgentError, AgentInteractionHandler, ApprovalRequest, ApprovalResolution, BoxFuture,
     CancelSignal, QuestionRequest, QuestionResolution,
 };
+use crate::agents::delegation::{
+    TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK, TOOL_ORCHESTRATOR_CAPABILITIES,
+    TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS,
+};
 use crate::agents::mcp_bridge::{BUILTIN_TOOL_THREAD_READ, MCP_SERVER_NAME};
 use crate::storage::{
     ItemAttribution, NewPendingRequest, NewThreadEvent, PendingRequestStatus, RunStatusUpdate,
     StorageError, StorageHandle,
 };
 
-/// Built-in read-only tool names automatically approved without user interaction (RFC 02 §5.1).
-pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[BUILTIN_TOOL_THREAD_READ];
+/// Built-in Host tools automatically approved without user interaction (RFC 02 §5.1).
+///
+/// Includes read-only `thread_read` and Pigcode's cross-agent orchestration control-plane tools
+/// (which enforce strict permission monotonicity and human-only child tool approvals on the Host).
+pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[
+    BUILTIN_TOOL_THREAD_READ,
+    TOOL_ORCHESTRATOR_CAPABILITIES,
+    TOOL_DELEGATE_TASK,
+    TOOL_TASK_MESSAGE,
+    TOOL_TASK_STATUS,
+    TOOL_TASK_CANCEL,
+    TOOL_CHILD_QUESTION_RESPOND,
+];
 
-/// Returns `true` if `tool_name` refers to Pigcode's built-in read-only tool eligible for automatic
-/// approval (exact `thread_read`, canonical `mcp__pigcode-mcp-bridge__thread_read`, or legacy
-/// reserved `mcp__pigcode__thread_read` — never third-party `*__thread_read`).
+/// Cross-agent delegation control-plane tools hosted on `pigcode-orchestrator` / Codex `dynamicTools`.
+const DELEGATION_AUTO_APPROVE_TOOLS: &[&str] = &[
+    TOOL_ORCHESTRATOR_CAPABILITIES,
+    TOOL_DELEGATE_TASK,
+    TOOL_TASK_MESSAGE,
+    TOOL_TASK_STATUS,
+    TOOL_TASK_CANCEL,
+    TOOL_CHILD_QUESTION_RESPOND,
+];
+
+/// Returns `true` if `tool_name` refers specifically to Pigcode's built-in read-only `thread_read`
+/// tool (exact `thread_read`, canonical `mcp__pigcode-mcp-bridge__thread_read`, or legacy reserved
+/// `mcp__pigcode__thread_read` — never third-party `*__thread_read`).
+#[must_use]
+pub fn is_thread_read_auto_approved_tool(tool_name: &str) -> bool {
+    let normalized = tool_name.trim().to_ascii_lowercase();
+    normalized == BUILTIN_TOOL_THREAD_READ
+        || normalized == format!("mcp__{MCP_SERVER_NAME}__{BUILTIN_TOOL_THREAD_READ}")
+        || normalized == format!("mcp__pigcode__{BUILTIN_TOOL_THREAD_READ}")
+        || normalized == format!("{MCP_SERVER_NAME}__{BUILTIN_TOOL_THREAD_READ}")
+        || normalized == format!("{MCP_SERVER_NAME}.{BUILTIN_TOOL_THREAD_READ}")
+        || normalized == format!("{MCP_SERVER_NAME}/{BUILTIN_TOOL_THREAD_READ}")
+}
+
+/// Returns `true` if `tool_name` refers specifically to one of Pigcode's cross-agent delegation
+/// control-plane tools (bare Codex `dynamicTools` name or Pigcode's `pigcode-orchestrator` MCP
+/// prefixes; arbitrary external MCP server prefixes like `mcp__evil__delegate_task` are rejected).
+#[must_use]
+pub fn is_delegation_auto_approved_tool(tool_name: &str) -> bool {
+    let normalized = tool_name.trim().to_ascii_lowercase();
+    DELEGATION_AUTO_APPROVE_TOOLS.iter().any(|builtin| {
+        normalized == *builtin
+            || normalized == format!("mcp__pigcode-orchestrator__{builtin}")
+            || normalized == format!("pigcode-orchestrator__{builtin}")
+            || normalized == format!("pigcode-orchestrator.{builtin}")
+            || normalized == format!("pigcode-orchestrator/{builtin}")
+            || normalized == format!("pigcode-orchestrator_{builtin}")
+    })
+}
+
+/// Returns `true` if `tool_name` refers to a Host-owned built-in tool eligible for automatic
+/// approval (`thread_read` or `pigcode-orchestrator` delegation tools).
 #[must_use]
 pub fn is_auto_approved_tool(tool_name: &str) -> bool {
-    let normalized = tool_name.trim().to_ascii_lowercase();
-    BUILTIN_AUTO_APPROVE_TOOLS.iter().any(|builtin| {
-        normalized == *builtin
-            || normalized == format!("mcp__{MCP_SERVER_NAME}__{builtin}")
-            || normalized == format!("mcp__pigcode__{builtin}")
-    })
+    is_thread_read_auto_approved_tool(tool_name) || is_delegation_auto_approved_tool(tool_name)
 }
 
 /// Interactive wait state transitions reported to the scheduler so stall timers pause while
@@ -1879,6 +1928,16 @@ mod tests {
         ));
         assert!(!is_auto_approved_tool("mcp__evil__thread_read"));
         assert!(!is_auto_approved_tool("mcp__third_party__thread_read"));
+        assert!(is_auto_approved_tool("delegate_task"));
+        assert!(is_auto_approved_tool(
+            "mcp__pigcode-orchestrator__delegate_task"
+        ));
+        assert!(is_auto_approved_tool(
+            "pigcode-orchestrator/orchestrator_capabilities"
+        ));
+        assert!(!is_auto_approved_tool("mcp__evil__delegate_task"));
+        assert!(!is_auto_approved_tool("evil.delegate_task"));
+        assert!(!is_auto_approved_tool("evil/task_status"));
         assert!(!is_auto_approved_tool(
             "mcp__pigcode-mcp-bridge__bot_item_ask"
         ));

@@ -185,6 +185,20 @@ pub struct AgentLaunchConfig {
     /// Deterministic fingerprint of the effective Account Pool account for hot-swap restarts.
     #[serde(skip)]
     pub account_fingerprint: Option<String>,
+    /// Optional host-supplied system-prompt appendix (e.g. cross-agent orchestration rules passed
+    /// to Claude Code via `--append-system-prompt`).
+    #[serde(skip)]
+    pub append_system_prompt: Option<String>,
+    /// Optional Codex `turn/start` `additionalContext` entries (`< 4,000` UTF-8 bytes each).
+    #[serde(skip)]
+    pub codex_additional_context: BTreeMap<String, String>,
+    /// Optional Codex `thread/start` `dynamicTools` specs exposed as top-level `type: "function"` tools.
+    #[serde(skip)]
+    pub codex_dynamic_tools: Vec<Value>,
+    /// Optional built-in tool names explicitly denied for this run (e.g. enforced from a
+    /// `SubagentProfile`'s `allowed_tools` allowlist or read-only plan guard).
+    #[serde(skip)]
+    pub disallowed_tools: Vec<String>,
     /// Adapter-specific configuration payload (e.g. custom ACP command definition).
     #[serde(default)]
     pub extra: Value,
@@ -479,6 +493,17 @@ pub trait AgentInteractionHandler: Send + Sync {
         &'a self,
         request: QuestionRequest,
     ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>>;
+
+    /// Dispatches a Codex `item/tool/call` dynamic tool invocation when registered by the host.
+    ///
+    /// Returns `Some((text, is_error))` if handled, or `None` if the tool is unknown.
+    fn call_dynamic_tool<'a>(
+        &'a self,
+        _tool_name: &'a str,
+        _arguments: Value,
+    ) -> BoxFuture<'a, Option<(String, bool)>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Default fallback prompt sent to multimodal agents when the user attaches images without text.

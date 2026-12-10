@@ -62,6 +62,29 @@ pub struct McpChipRef {
 #[allow(dead_code)]
 pub type McpCapabilityRef = McpChipRef;
 
+/// Subagent preset or target Agent candidate selectable via `@` MentionPanel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentMentionCandidate {
+    /// Stable candidate key (e.g. `"profile:reviewer"` or `"agent:claude"`).
+    pub id: String,
+    /// Display & trigger name (e.g. `"Reviewer"`, `"Explore"`, `"Claude Code"`, `"Codex"`).
+    pub name: String,
+    /// Concise Chinese description shown in the MentionPanel row.
+    pub description: String,
+    /// When backed by a `SubagentProfile`, its preset name (`profile` arg to `delegate_task`).
+    pub profile_name: Option<String>,
+    /// Target Agent family ID (`claude`, `codex`, `opencode`, `antigravity`, ...).
+    pub target_agent_id: Option<String>,
+    /// Target Agent instance ID.
+    pub target_instance_id: Option<String>,
+    /// Optional target model ID override.
+    pub target_model_id: Option<String>,
+    /// Isolation mode (`"shared"` or `"worktree"`).
+    pub isolation: Option<String>,
+    /// Whether read-only (`plan_mode = true`) is enforced.
+    pub read_only: bool,
+}
+
 /// Lossless snapshot of a composer draft (including inline Rune pills and metadata)
 /// used to restore the editor cleanly if a confirmation bar is cancelled.
 #[derive(Debug, Clone)]
@@ -72,6 +95,7 @@ pub struct ComposerDraftSnapshot {
     pub pending_mcps: Vec<McpChipRef>,
     pub inline_skill_meta: HashMap<String, SkillRef>,
     pub inline_mcp_meta: HashMap<String, McpChipRef>,
+    pub inline_subagent_meta: HashMap<String, SubagentMentionCandidate>,
     pub wrapped: bool,
 }
 
@@ -83,6 +107,7 @@ pub struct ComposerSubmissionPayload {
     pub mention_pills: Vec<String>,
     pub skill_refs: Vec<SkillRef>,
     pub mcp_refs: Vec<McpChipRef>,
+    pub subagent_refs: Vec<SubagentMentionCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,6 +485,10 @@ pub struct ComposerState {
     pub inline_mcp_meta: HashMap<String, McpChipRef>,
     /// Available MCP servers hydrated for the active host/project.
     pub available_mcps: Vec<McpServerEntry>,
+    /// Metadata for inline `subagent:<id>` pills embedded directly inside `self.edit`.
+    pub inline_subagent_meta: HashMap<String, SubagentMentionCandidate>,
+    /// Available `@Subagent` candidates (enabled presets + available target Agents).
+    pub available_subagents: Vec<SubagentMentionCandidate>,
     /// Whether the user is actively hovering dragged files over the composer drop target.
     pub image_drop_hover: bool,
     /// Dynamic `@` mention candidates synced from the active workspace's real file index.
@@ -504,6 +533,8 @@ impl Default for ComposerState {
             pending_mcps: Vec::new(),
             inline_mcp_meta: HashMap::new(),
             available_mcps: Vec::new(),
+            inline_subagent_meta: HashMap::new(),
+            available_subagents: default_subagent_mention_candidates(),
             image_drop_hover: false,
             workspace_files: Vec::new(),
             project_threads: Vec::new(),
@@ -657,6 +688,7 @@ impl ComposerState {
             pending_mcps: self.pending_mcps.clone(),
             inline_skill_meta: self.inline_skill_meta.clone(),
             inline_mcp_meta: self.inline_mcp_meta.clone(),
+            inline_subagent_meta: self.inline_subagent_meta.clone(),
             wrapped: self.wrapped,
         }
     }
@@ -669,6 +701,7 @@ impl ComposerState {
         self.pending_mcps = snapshot.pending_mcps;
         self.inline_skill_meta = snapshot.inline_skill_meta;
         self.inline_mcp_meta = snapshot.inline_mcp_meta;
+        self.inline_subagent_meta = snapshot.inline_subagent_meta;
         self.wrapped = snapshot.wrapped;
         self.popup_active = 0;
         self.popup_dismissed_at = None;
@@ -683,6 +716,7 @@ impl ComposerState {
         self.pending_mcps.clear();
         self.inline_skill_meta.clear();
         self.inline_mcp_meta.clear();
+        self.inline_subagent_meta.clear();
         self.wrapped = false;
         self.popup_active = 0;
         self.popup_dismissed_at = None;
@@ -697,6 +731,7 @@ impl ComposerState {
         self.inline_skill_meta.clear();
         self.pending_mcps.clear();
         self.inline_mcp_meta.clear();
+        self.inline_subagent_meta.clear();
         self.popup_active = 0;
         self.popup_dismissed_at = None;
 
@@ -747,6 +782,8 @@ impl ComposerState {
         let mut seen_skill_ids: HashSet<String> = HashSet::new();
         let mut mcp_refs: Vec<McpChipRef> = Vec::new();
         let mut seen_mcp_ids: HashSet<String> = HashSet::new();
+        let mut subagent_refs: Vec<SubagentMentionCandidate> = Vec::new();
+        let mut seen_subagent_ids: HashSet<String> = HashSet::new();
         let mut cursor = 0usize;
 
         for (range, id) in self.edit.pills() {
@@ -800,6 +837,33 @@ impl ComposerState {
                 {
                     mcp_refs.push(mcp_ref);
                 }
+            } else if let Some(raw_id) = id.strip_prefix("subagent:") {
+                let sub_ref = self
+                    .inline_subagent_meta
+                    .get(id)
+                    .cloned()
+                    .or_else(|| {
+                        self.available_subagents
+                            .iter()
+                            .find(|c| c.id == raw_id)
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| SubagentMentionCandidate {
+                        id: raw_id.to_owned(),
+                        name: pill_label.trim_start_matches('@').to_owned(),
+                        description: String::new(),
+                        profile_name: Some(pill_label.trim_start_matches('@').to_owned()),
+                        target_agent_id: None,
+                        target_instance_id: None,
+                        target_model_id: None,
+                        isolation: None,
+                        read_only: false,
+                    });
+                serialized.push_str(pill_label);
+                mention_pills.push(id.to_owned());
+                if seen_subagent_ids.insert(sub_ref.id.clone()) {
+                    subagent_refs.push(sub_ref);
+                }
             } else {
                 serialized.push_str(pill_label);
                 mention_pills.push(id.to_owned());
@@ -835,13 +899,20 @@ impl ComposerState {
         }
 
         let mcp_prefix = format_mcp_instruction_prefix(&mcp_refs);
-        let body = if mcp_prefix.is_empty() {
+        let subagent_suffix = format_subagent_instruction_suffix(&subagent_refs);
+        let mut body = if mcp_prefix.is_empty() {
             raw_body.clone()
         } else if raw_body.is_empty() {
             mcp_prefix.trim_end().to_owned()
         } else {
             format!("{mcp_prefix}{raw_body}")
         };
+        if !subagent_suffix.is_empty() {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&subagent_suffix);
+        }
 
         Some(ComposerSubmissionPayload {
             raw_body,
@@ -849,6 +920,7 @@ impl ComposerState {
             mention_pills,
             skill_refs,
             mcp_refs,
+            subagent_refs,
         })
     }
 
@@ -944,7 +1016,13 @@ impl ComposerState {
         let token_start = prefix
             .char_indices()
             .rev()
-            .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '，' | '。' | '：' | '（' | '('))
+            .find(|(_, ch)| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '，' | '。' | '：' | '（' | '）' | '(' | ')' | '、' | '；' | ';' | '【' | '】' | '[' | ']'
+                    )
+            })
             .map(|(idx, ch)| idx + ch.len_utf8())
             .unwrap_or(0);
         let token = &prefix[token_start..];
@@ -1005,36 +1083,59 @@ impl ComposerState {
         let q = trigger.query.to_lowercase();
         match trigger.kind {
             TriggerKind::Mention => {
-                let mut out: Vec<CandidateItem> = if !self.workspace_files.is_empty() {
-                    self.workspace_files
-                        .iter()
-                        .filter(|p| q.is_empty() || p.to_lowercase().contains(&q))
-                        .take(24)
-                        .map(|path| CandidateItem {
-                            id: format!("file:{path}"),
-                            label: format!("@{path}"),
-                            prefix: None,
-                            display_body: format!("@{path}"),
-                            insert_text: format!("@{path}"),
-                            description: "工作区文件".into(),
-                            badge: Some("文件".into()),
-                            kind: TriggerKind::Mention,
-                            section_id: "files",
-                            section_title: "文件",
-                            disabled_hint: None,
-                        })
-                        .collect()
+                let mut out: Vec<CandidateItem> = Vec::new();
+                for sub in self.available_subagents.iter().filter(|sub| {
+                    q.is_empty()
+                        || sub.name.to_lowercase().contains(&q)
+                        || sub.id.to_lowercase().contains(&q)
+                        || sub.description.to_lowercase().contains(&q)
+                }) {
+                    out.push(CandidateItem {
+                        id: format!("subagent:{}", sub.id),
+                        label: format!("@{}", sub.name),
+                        prefix: None,
+                        display_body: format!("@{}", sub.name),
+                        insert_text: format!("@{}", sub.name),
+                        description: sub.description.clone(),
+                        badge: Some("子代理".into()),
+                        kind: TriggerKind::Mention,
+                        section_id: "subagents",
+                        section_title: "子代理",
+                        disabled_hint: None,
+                    });
+                }
+                if !self.workspace_files.is_empty() {
+                    out.extend(
+                        self.workspace_files
+                            .iter()
+                            .filter(|p| q.is_empty() || p.to_lowercase().contains(&q))
+                            .take(24)
+                            .map(|path| CandidateItem {
+                                id: format!("file:{path}"),
+                                label: format!("@{path}"),
+                                prefix: None,
+                                display_body: format!("@{path}"),
+                                insert_text: format!("@{path}"),
+                                description: "工作区文件".into(),
+                                badge: Some("文件".into()),
+                                kind: TriggerKind::Mention,
+                                section_id: "files",
+                                section_title: "文件",
+                                disabled_hint: None,
+                            }),
+                    );
                 } else {
-                    FILE_CANDIDATES
-                        .iter()
-                        .filter(|item| {
-                            q.is_empty()
-                                || item.label.to_lowercase().contains(&q)
-                                || item.description.to_lowercase().contains(&q)
-                        })
-                        .map(StaticCandidate::to_item)
-                        .collect()
-                };
+                    out.extend(
+                        FILE_CANDIDATES
+                            .iter()
+                            .filter(|item| {
+                                q.is_empty()
+                                    || item.label.to_lowercase().contains(&q)
+                                    || item.description.to_lowercase().contains(&q)
+                            })
+                            .map(StaticCandidate::to_item),
+                    );
+                }
                 for th in self
                     .project_threads
                     .iter()
@@ -1045,12 +1146,13 @@ impl ComposerState {
                     })
                     .take(8)
                 {
+                    let clean_title = th.title.trim_start_matches('@');
                     out.push(CandidateItem {
                         id: format!("thread:{}", th.id),
-                        label: format!("@{}", th.title),
+                        label: format!("@{clean_title}"),
                         prefix: None,
-                        display_body: format!("@{}", th.title),
-                        insert_text: format!("@{}", th.title),
+                        display_body: format!("@{clean_title}"),
+                        insert_text: format!("@{clean_title}"),
                         description: "引用会话".into(),
                         badge: Some("会话".into()),
                         kind: TriggerKind::Mention,
@@ -1094,6 +1196,28 @@ impl ComposerState {
                     100usize.saturating_sub(out.len()),
                 );
                 out.append(&mut cap_items);
+                // ZCode alignment (`chat.slash.subagents.title`): `/` also exposes Subagents so
+                // users can summon `@Reviewer` / `@Explore` / `@Claude Code` via either `@` or `/`.
+                for sub in self.available_subagents.iter().filter(|sub| {
+                    q.is_empty()
+                        || sub.name.to_lowercase().contains(&q)
+                        || sub.id.to_lowercase().contains(&q)
+                        || sub.description.to_lowercase().contains(&q)
+                }) {
+                    out.push(CandidateItem {
+                        id: format!("subagent:{}", sub.id),
+                        label: format!("@{}", sub.name),
+                        prefix: None,
+                        display_body: format!("@{}", sub.name),
+                        insert_text: format!("@{}", sub.name),
+                        description: sub.description.clone(),
+                        badge: Some("子代理".into()),
+                        kind: TriggerKind::Mention,
+                        section_id: "subagents",
+                        section_title: "子代理",
+                        disabled_hint: None,
+                    });
+                }
                 out
             }
             TriggerKind::Skill => rank_capability_candidates(
@@ -1145,10 +1269,27 @@ impl ComposerState {
 
         let dismiss_at = match item.kind {
             TriggerKind::Mention => {
+                if let Some(raw_id) = item.id.strip_prefix("subagent:")
+                    && let Some(cand) = self
+                        .available_subagents
+                        .iter()
+                        .find(|s| s.id == raw_id)
+                        .cloned()
+                {
+                    self.inline_subagent_meta.insert(item.id.clone(), cand);
+                }
                 self.edit
                     .replace_with_pill(trigger.range, &item.id, &item.insert_text);
                 self.edit.insert(" ");
-                self.push_log(format!("插入文件引用 Pill：{}", item.insert_text));
+                self.push_log(format!(
+                    "插入{} Pill：{}",
+                    if item.section_id == "subagents" {
+                        "子代理"
+                    } else {
+                        "文件引用"
+                    },
+                    item.insert_text
+                ));
                 None
             }
             TriggerKind::Command => {
@@ -1724,6 +1865,98 @@ pub fn format_mcp_instruction_prefix(mcps: &[McpChipRef]) -> String {
         "[MCP: {}] 请优先使用上述 MCP 服务器提供的工具。\n",
         names.join(", ")
     )
+}
+
+/// Marker prefix for structured `@Subagent` routing hints appended to outgoing prompts (hidden
+/// cleanly from the human chat bubble in `ui/transcript.rs` while guiding the primary Agent).
+pub const SUBAGENT_ROUTING_MARKER: &str = "[子代理委派指令]";
+
+/// Default built-in `@Subagent` mention candidates before live host hydration completes.
+#[must_use]
+pub fn default_subagent_mention_candidates() -> Vec<SubagentMentionCandidate> {
+    vec![
+        SubagentMentionCandidate {
+            id: "profile:explore".into(),
+            name: "Explore".into(),
+            description: "只读快速检索与代码库探索".into(),
+            profile_name: Some("Explore".into()),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: Some("shared".into()),
+            read_only: true,
+        },
+        SubagentMentionCandidate {
+            id: "profile:reviewer".into(),
+            name: "Reviewer".into(),
+            description: "只读代码审查、缺陷排查与风险分析".into(),
+            profile_name: Some("Reviewer".into()),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: Some("shared".into()),
+            read_only: true,
+        },
+        SubagentMentionCandidate {
+            id: "profile:general".into(),
+            name: "General".into(),
+            description: "通用工程子代理，默认在独立 Worktree 并行开发".into(),
+            profile_name: Some("General".into()),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: Some("worktree".into()),
+            read_only: false,
+        },
+    ]
+}
+
+/// Formats a concise machine-actionable routing suffix when the user invoked one or more
+/// `@Subagent` pills, enabling zero-probe direct `delegate_task` dispatch.
+#[must_use]
+pub fn format_subagent_instruction_suffix(subagents: &[SubagentMentionCandidate]) -> String {
+    if subagents.is_empty() {
+        return String::new();
+    }
+    let directives: Vec<String> = subagents
+        .iter()
+        .map(|s| {
+            let mut args = Vec::new();
+            if let Some(ref profile) = s.profile_name {
+                args.push(format!("profile=\"{profile}\""));
+            }
+            if let Some(ref inst) = s.target_instance_id {
+                args.push(format!("target_instance_id=\"{inst}\""));
+            } else if let Some(ref agent) = s.target_agent_id {
+                args.push(format!("target_agent_id=\"{agent}\""));
+            }
+            if let Some(ref model) = s.target_model_id {
+                args.push(format!("model_id=\"{model}\""));
+            }
+            if let Some(ref iso) = s.isolation {
+                args.push(format!("isolation=\"{iso}\""));
+            }
+            if s.read_only {
+                args.push("plan_mode=true".into());
+            }
+            format!("@{} -> delegate_task({}, mode=\"async\")", s.name, args.join(", "))
+        })
+        .collect();
+    format!(
+        "{SUBAGENT_ROUTING_MARKER} 请直接调用委派工具执行（无需先调用 orchestrator_capabilities），随后立即结束本回合等待自动唤醒：{}",
+        directives.join("；")
+    )
+}
+
+/// Strips the hidden `[子代理委派指令]` routing suffix when displaying a user message bubble
+/// so the human sees only what they actually typed.
+#[must_use]
+pub fn strip_subagent_routing_suffix(body: &str) -> &str {
+    if let Some(idx) = body.find(SUBAGENT_ROUTING_MARKER) {
+        body[..idx].trim_end()
+    } else {
+        body
+    }
 }
 
 /// Returns a concise Chinese badge label for an MCP server's source.
@@ -2767,7 +3000,7 @@ mod tests {
             }
             v
         };
-        assert_eq!(slash_sections, vec!["commands", "skills", "mcps"]);
+        assert_eq!(slash_sections, vec!["commands", "skills", "mcps", "subagents"]);
         let slash_cu = slash_cands
             .iter()
             .find(|i| i.id == "skill:managed-global:computer-use")
@@ -2812,7 +3045,7 @@ mod tests {
         let enabled_cands = c.filtered_candidates();
         assert!(enabled_cands.iter().all(|i| i.disabled_hint.is_none()));
 
-        // 3. `@` section ordering: files -> sessions.
+        // 3. `@` section ordering: subagents -> files -> sessions.
         c.edit.replace_text("@");
         let mention_sections: Vec<&str> = {
             let mut v = Vec::new();
@@ -2823,7 +3056,7 @@ mod tests {
             }
             v
         };
-        assert_eq!(mention_sections, vec!["files", "sessions"]);
+        assert_eq!(mention_sections, vec!["subagents", "files", "sessions"]);
     }
 
     #[test]

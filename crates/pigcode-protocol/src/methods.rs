@@ -10,11 +10,13 @@ use crate::domain::{
     AcpProbeResult, AcpRegistryEntry, AgentAuthState, AgentAuthStatusResult, AgentDefaultsConfig,
     AgentFallbackNotice, AgentInstanceOption, AgentInstanceUsageSnapshot, AgentModelSelection,
     AgentVersionInfo, ApprovalDecision, AttachmentId, CapabilityChangeKind, CheckpointId,
-    CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary,
+    CheckpointSummary, CommandId, CommandReceipt, DelegatedTaskView, DeltaKind, DeviceId,
+    DeviceRole, DeviceSummary,
     HostId, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
     McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary, QuestionAnswer,
     RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope,
-    SkillSummary, ThreadContextUsage, ThreadEvent, ThreadId, ThreadSummary, UsageInstanceBreakdown,
+    SkillSummary, SubagentProfile, ThreadContextUsage, ThreadEvent, ThreadId, ThreadSummary,
+    UsageInstanceBreakdown,
     UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange,
     UsageTimeBucket, WorktreeId, WorktreeSummary,
 };
@@ -28,6 +30,7 @@ pub mod shared {
     pub const RELAY_ACKNOWLEDGE: &str = "relay.acknowledge";
     pub const PROJECT_LIST: &str = "project.list";
     pub const THREAD_LIST: &str = "thread.list";
+    pub const THREAD_LIST_SUBAGENTS: &str = "thread.listSubagents";
     pub const THREAD_DRAFT_OPTIONS: &str = "thread.draftOptions";
     pub const THREAD_CREATE: &str = "thread.create";
     pub const THREAD_UPDATE: &str = "thread.update";
@@ -173,6 +176,9 @@ pub mod desktop_only {
     pub const BOT_CHANNEL_CREATE: &str = "bot.channel.create";
     pub const BOT_CHANNEL_UPDATE: &str = "bot.channel.update";
     pub const BOT_CHANNEL_DELETE: &str = "bot.channel.delete";
+    pub const SUBAGENT_LIST: &str = "subagent.list";
+    pub const SUBAGENT_UPSERT: &str = "subagent.upsert";
+    pub const SUBAGENT_DELETE: &str = "subagent.delete";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -181,6 +187,7 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::RELAY_ACKNOWLEDGE,
     shared::PROJECT_LIST,
     shared::THREAD_LIST,
+    shared::THREAD_LIST_SUBAGENTS,
     shared::THREAD_DRAFT_OPTIONS,
     shared::THREAD_CREATE,
     shared::THREAD_UPDATE,
@@ -301,6 +308,9 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::BOT_CHANNEL_CREATE,
     desktop_only::BOT_CHANNEL_UPDATE,
     desktop_only::BOT_CHANNEL_DELETE,
+    desktop_only::SUBAGENT_LIST,
+    desktop_only::SUBAGENT_UPSERT,
+    desktop_only::SUBAGENT_DELETE,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
@@ -410,6 +420,18 @@ pub struct ThreadListResult {
     pub threads: Vec<ThreadSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListSubagentsParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListSubagentsResult {
+    pub tasks: Vec<DelegatedTaskView>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1706,6 +1728,38 @@ pub struct TerminalOutputNotification {
     pub session_id: String,
     pub data: String,
     pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentListResult {
+    pub profiles: Vec<SubagentProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentUpsertParams {
+    pub profile: SubagentProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentUpsertResult {
+    pub profile: SubagentProfile,
+    pub profiles: Vec<SubagentProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentDeleteParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentDeleteResult {
+    pub removed: bool,
+    pub profiles: Vec<SubagentProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

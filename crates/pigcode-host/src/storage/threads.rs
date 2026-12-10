@@ -32,6 +32,9 @@ pub struct ThreadRecord {
     pub id: ThreadId,
     pub project_id: ProjectId,
     pub parent_thread_id: Option<ThreadId>,
+    /// Populated ONLY when this thread is a host-delegated subagent child recorded in
+    /// `delegated_tasks` (never set for `thread.fork` branches or Bot child threads).
+    pub delegated_parent_thread_id: Option<ThreadId>,
     pub worktree_id: Option<WorktreeId>,
     pub title: String,
     pub default_agent_id: String,
@@ -75,6 +78,7 @@ impl ThreadRecord {
             id: self.id,
             host_id,
             project_id: self.project_id,
+            parent_thread_id: self.delegated_parent_thread_id,
             title: self.title,
             status: self.status,
             pinned: self.pinned,
@@ -191,7 +195,8 @@ const THREAD_SELECT_COLUMNS: &str = "
         (SELECT r.status FROM runs r WHERE r.id = t.last_run_id),
         (SELECT r.status FROM runs r WHERE r.thread_id = t.id ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1)
     ) AS latest_run_status,
-    (SELECT p.kind FROM pending_requests p WHERE p.thread_id = t.id AND p.status = 'pending' ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1) AS pending_kind
+    (SELECT p.kind FROM pending_requests p WHERE p.thread_id = t.id AND p.status = 'pending' ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1) AS pending_kind,
+    (SELECT dt.parent_thread_id FROM delegated_tasks dt WHERE dt.child_thread_id = t.id LIMIT 1) AS delegated_parent_thread_id
 ";
 
 fn row_to_thread_record(row: &Row<'_>) -> Result<ThreadRecord, StorageError> {
@@ -202,6 +207,7 @@ fn row_to_thread_record(row: &Row<'_>) -> Result<ThreadRecord, StorageError> {
     let latest_seq_raw: i64 = row.get(19)?;
     let latest_run_status_raw: Option<String> = row.get(20)?;
     let pending_kind_raw: Option<String> = row.get(21)?;
+    let delegated_parent_thread_id = row.get::<_, Option<String>>(22)?.map(ThreadId);
 
     let status = match latest_run_status_raw {
         Some(raw) => run_status_from_str(&raw)?.to_thread_status(),
@@ -216,6 +222,7 @@ fn row_to_thread_record(row: &Row<'_>) -> Result<ThreadRecord, StorageError> {
         id: ThreadId(row.get(0)?),
         project_id: ProjectId(row.get(1)?),
         parent_thread_id: row.get::<_, Option<String>>(2)?.map(ThreadId),
+        delegated_parent_thread_id,
         worktree_id: row.get::<_, Option<String>>(3)?.map(WorktreeId),
         title: row.get(4)?,
         default_agent_id: row.get(5)?,

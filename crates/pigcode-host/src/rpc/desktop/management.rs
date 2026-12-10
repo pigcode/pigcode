@@ -46,7 +46,10 @@ use crate::agents::codex::detect::{
     CodexProbeCache, DEFAULT_CODEX_DETECT_TIMEOUT, DEFAULT_CODEX_PROBE_TIMEOUT, detect_codex,
     probe_codex_app_server,
 };
-use crate::agents::{AgentAdapter, AgentDetection, AgentLaunchConfig, build_instance_option};
+use crate::agents::delegation::{
+    AgentInstanceResolver, DelegatedAgentTarget, match_target_by_query,
+};
+use crate::agents::{AgentAdapter, AgentDetection, AgentLaunchConfig, BoxFuture, build_instance_option};
 use crate::capabilities::instance_auth::find_executable_in_path;
 use crate::capabilities::{
     AgentInstallDetectInput, AgentUsageProbeTarget, AgentVersionError, AgentVersionManager,
@@ -125,6 +128,114 @@ pub struct StoredAgentInstanceConfig {
     pub secret_env_keys: Vec<String>,
     #[serde(default)]
     pub extra: Value,
+}
+
+/// Host [`AgentInstanceResolver`] backed by `DesktopRpcInner`, reusing the exact same
+/// configured-instance, credential, and ACP-preset resolution path as `thread.create`.
+pub(crate) struct DesktopDelegationResolver {
+    inner: Arc<DesktopRpcInner>,
+}
+
+impl DesktopDelegationResolver {
+    pub(crate) fn new(inner: Arc<DesktopRpcInner>) -> Self {
+        Self { inner }
+    }
+}
+
+impl AgentInstanceResolver for DesktopDelegationResolver {
+    fn list_targets<'a>(&'a self) -> BoxFuture<'a, Vec<DelegatedAgentTarget>> {
+        Box::pin(async move {
+            let options = collect_agent_instances(&self.inner)
+                .await
+                .unwrap_or_default();
+            let mut targets = Vec::with_capacity(options.len());
+            for opt in options {
+                let launch_config = resolve_agent_instance(&self.inner, &opt.id)
+                    .map(|r| r.launch_config)
+                    .unwrap_or_else(|_| default_launch_config(&self.inner, &opt.agent_id));
+                let models = opt.models.into_iter().map(|m| m.id).collect();
+                targets.push(DelegatedAgentTarget {
+                    instance_id: opt.id,
+                    agent_id: opt.agent_id,
+                    display_name: opt.display_name,
+                    enabled: opt.enabled,
+                    available: opt.available,
+                    default_model_id: opt.default_model_id,
+                    models,
+                    supported_permission_modes: opt.supported_permission_modes,
+                    launch_config,
+                });
+            }
+            targets
+        })
+    }
+
+    fn resolve_target<'a>(
+        &'a self,
+        requested: &'a str,
+    ) -> BoxFuture<'a, Result<DelegatedAgentTarget, String>> {
+        let query = requested.trim().to_owned();
+        Box::pin(async move {
+            // Fast path: direct instance / preset / native adapter resolution (zero probe latency).
+            let canonical_fast = match query.to_ascii_lowercase().as_str() {
+                "claude-code" | "claudecode" | "claude code" => "claude",
+                "codex-cli" | "openai-codex" => "codex",
+                _ => query.as_str(),
+            };
+            if let Ok(resolved) = resolve_agent_instance(&self.inner, canonical_fast) {
+                if !resolved.enabled {
+                    return Err(format!(
+                        "Target agent instance `{}` is disabled in Pigcode Settings -> Agent.",
+                        resolved.instance_id
+                    ));
+                }
+                let registry = self.inner.deps.scheduler.registry();
+                let adapter = registry.get(&resolved.agent_id);
+                let (display_name, supported_permission_modes) = adapter
+                    .as_ref()
+                    .map(|a| (a.display_name().to_owned(), a.execution_modes()))
+                    .unwrap_or_else(|| {
+                        (
+                            resolved.instance_id.clone(),
+                            crate::agents::ALL_PERMISSION_MODES.to_vec(),
+                        )
+                    });
+                let default_model_id = if resolved.default_model_id.is_some() {
+                    resolved.default_model_id
+                } else if let Some(adapter) = adapter {
+                    adapter
+                        .list_models(&resolved.launch_config)
+                        .await
+                        .ok()
+                        .and_then(|models| models.first().map(|m| m.id.clone()))
+                } else {
+                    None
+                };
+                return Ok(DelegatedAgentTarget {
+                    instance_id: resolved.instance_id,
+                    agent_id: resolved.agent_id,
+                    display_name,
+                    enabled: resolved.enabled,
+                    available: true,
+                    default_model_id,
+                    models: Vec::new(),
+                    supported_permission_modes,
+                    launch_config: resolved.launch_config,
+                });
+            }
+
+            // Fallback: scan discovered/configured instances by display name or fuzzy match.
+            let targets = self.list_targets().await;
+            match_target_by_query(&targets, &query)
+        })
+    }
+
+    fn list_subagent_profiles<'a>(&'a self) -> BoxFuture<'a, Vec<pigcode_protocol::SubagentProfile>> {
+        Box::pin(async move {
+            load_subagent_profiles(&self.inner)
+                .unwrap_or_else(|_| crate::settings::builtin_subagent_profiles())
+        })
+    }
 }
 
 /// Resolved Agent launch parameters for `thread.create` and `run.start`.
@@ -2099,6 +2210,212 @@ pub(crate) fn agent_defaults_set(inner: &DesktopRpcInner, params: Option<Value>)
     encode_result(&AgentDefaultsSetResult { defaults })
 }
 
+/// Loads merged subagent role presets (built-in + custom) from `settings.json`.
+pub(crate) fn load_subagent_profiles(
+    inner: &DesktopRpcInner,
+) -> Result<Vec<pigcode_protocol::SubagentProfile>, RpcError> {
+    let loaded = inner
+        .deps
+        .settings_store
+        .load()
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+    loaded
+        .document
+        .subagent_profiles()
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))
+}
+
+/// `subagent.list` — lists all built-in and custom subagent role presets.
+pub(crate) fn subagent_list(inner: &DesktopRpcInner) -> RpcResult {
+    let profiles = load_subagent_profiles(inner)?;
+    encode_result(&pigcode_protocol::methods::SubagentListResult { profiles })
+}
+
+/// `subagent.upsert` — creates or updates a custom or built-in subagent role preset.
+pub(crate) fn subagent_upsert(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: pigcode_protocol::methods::SubagentUpsertParams = decode_required_params(params)?;
+    let mut profile = parsed.profile;
+    profile.name = profile.name.trim().to_owned();
+    profile.description = profile.description.trim().to_owned();
+    profile.system_prompt = profile.system_prompt.trim().to_owned();
+    if profile.name.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "子代理名称不能为空",
+        ));
+    }
+    let slug = sanitize_subagent_profile_id(&profile.id, &profile.name);
+    profile.id = slug;
+    profile.isolation = match profile.isolation.trim().to_ascii_lowercase().as_str() {
+        "worktree" => "worktree".to_owned(),
+        _ => "shared".to_owned(),
+    };
+    profile.target_agent_id = profile
+        .target_agent_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    profile.target_instance_id = profile
+        .target_instance_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    profile.target_model_id = profile
+        .target_model_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    profile.permission_mode = profile
+        .permission_mode
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "approval-required" | "auto-accept-edits" | "auto" | "full-access" | "plan"
+            )
+        });
+    if profile.permission_mode.as_deref() == Some("plan") {
+        profile.read_only = true;
+    } else if profile.read_only && profile.permission_mode.is_none() {
+        profile.permission_mode = Some("plan".to_owned());
+    }
+    let mut dedup_tools = Vec::new();
+    for tool in profile.allowed_tools {
+        let trimmed = tool.trim();
+        if !trimmed.is_empty() && !dedup_tools.iter().any(|t: &String| t.eq_ignore_ascii_case(trimmed)) {
+            dedup_tools.push(trimmed.to_owned());
+        }
+    }
+    profile.allowed_tools = dedup_tools;
+
+    let (saved_profile, profiles) = {
+        let _lock = inner
+            .agent_config_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut loaded = inner
+            .deps
+            .settings_store
+            .load()
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        let builtins = crate::settings::builtin_subagent_profiles();
+        let is_builtin = builtins
+            .iter()
+            .any(|b| b.id.eq_ignore_ascii_case(&profile.id));
+        profile.builtin = is_builtin;
+
+        let mut list = loaded
+            .document
+            .subagent_profiles()
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|p| p.id.eq_ignore_ascii_case(&profile.id))
+        {
+            *existing = profile.clone();
+        } else {
+            list.push(profile.clone());
+        }
+        loaded
+            .document
+            .set_subagent_profiles(&list)
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        inner
+            .deps
+            .settings_store
+            .save(&loaded.document)
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        let merged = loaded
+            .document
+            .subagent_profiles()
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        (profile, merged)
+    };
+
+    inner.emit_host_event(HostEvent::CapabilitiesChanged {
+        kind: CapabilityChangeKind::Agents,
+        project_id: None,
+    });
+    encode_result(&pigcode_protocol::methods::SubagentUpsertResult {
+        profile: saved_profile,
+        profiles,
+    })
+}
+
+/// `subagent.delete` — removes a custom subagent profile (or resets a built-in override to default).
+pub(crate) fn subagent_delete(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: pigcode_protocol::methods::SubagentDeleteParams = decode_required_params(params)?;
+    let target_id = parsed.id.trim().to_owned();
+    if target_id.is_empty() {
+        return Err(RpcError::new(ErrorCode::InvalidParams, "id must not be empty"));
+    }
+
+    let (removed, profiles) = {
+        let _lock = inner
+            .agent_config_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut loaded = inner
+            .deps
+            .settings_store
+            .load()
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        let mut raw: Vec<pigcode_protocol::SubagentProfile> = loaded
+            .document
+            .get_typed(crate::settings::KEY_SUBAGENT_PROFILES)
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+            .unwrap_or_default();
+        let before = raw.len();
+        raw.retain(|p| !p.id.eq_ignore_ascii_case(&target_id));
+        let removed = raw.len() != before;
+        loaded
+            .document
+            .set_subagent_profiles(&raw)
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        inner
+            .deps
+            .settings_store
+            .save(&loaded.document)
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        let merged = loaded
+            .document
+            .subagent_profiles()
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        (removed, merged)
+    };
+
+    inner.emit_host_event(HostEvent::CapabilitiesChanged {
+        kind: CapabilityChangeKind::Agents,
+        project_id: None,
+    });
+    encode_result(&pigcode_protocol::methods::SubagentDeleteResult { removed, profiles })
+}
+
+fn sanitize_subagent_profile_id(raw_id: &str, name: &str) -> String {
+    let src = if raw_id.trim().is_empty() {
+        name.trim()
+    } else {
+        raw_id.trim()
+    };
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in src.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        format!(
+            "subagent-{}",
+            uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()
+        )
+    } else {
+        trimmed
+    }
+}
+
 /// Output of [`resolve_new_thread_selection`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedDraftSelection {
@@ -2455,6 +2772,7 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             profile_dir: Some(inner.deps.profile_dir.clone()),
             account_fingerprint: Some(resolved_auth.auth_fingerprint),
             extra: extra_value,
+            ..AgentLaunchConfig::default()
         };
         (target_agent, cfg)
     } else if let Some(ref inst_id) = requested_instance_id {
@@ -3774,6 +4092,7 @@ fn default_launch_config(inner: &DesktopRpcInner, instance_id: &str) -> AgentLau
         profile_dir: Some(inner.deps.profile_dir.clone()),
         account_fingerprint: None,
         extra: Value::Object(Map::new()),
+        ..AgentLaunchConfig::default()
     }
 }
 
@@ -3844,6 +4163,7 @@ fn build_launch_config_with_auth(
         profile_dir: Some(inner.deps.profile_dir.clone()),
         account_fingerprint: Some(resolved.auth_fingerprint.clone()),
         extra: stored.extra.clone(),
+        ..AgentLaunchConfig::default()
     };
     Ok((cfg, resolved))
 }
