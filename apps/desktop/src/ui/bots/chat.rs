@@ -569,11 +569,16 @@ fn mount_archived_tasks_popover(
     ));
 }
 
-fn build_estop_banner(host_id: &HostId, reason: Option<&str>, t: &PigcodeTheme) -> El {
+pub(super) fn build_estop_banner(host_id: &HostId, reason: Option<&str>, t: &PigcodeTheme) -> El {
     let hid = host_id.clone();
     let msg = match reason.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => format!("全局急停 (ESTOP) 已启动：{r}"),
-        None => "全局急停 (ESTOP) 已启动，该主机所有 Bot 后台执行与例程已冻结".into(),
+        Some(r) => format!(
+            "全局急停 (ESTOP) 已启动：{r} · 已冻结全部后台/定时/群聊/连接器运行（仅保留主人直聊）"
+        ),
+        None => {
+            "全局急停 (ESTOP) 已启动，该主机全部后台/定时/群聊/连接器运行已冻结（仅保留主人直聊）"
+                .into()
+        }
     };
     col()
         .key("bot-estop-banner")

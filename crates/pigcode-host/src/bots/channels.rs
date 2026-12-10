@@ -987,7 +987,7 @@ impl BotService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn watch_channel_bot_reply(
+    pub(super) async fn watch_channel_bot_reply(
         self,
         mut events_rx: tokio::sync::broadcast::Receiver<HostEvent>,
         channel_id: BotChannelId,

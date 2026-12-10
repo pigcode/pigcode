@@ -4903,3 +4903,344 @@ fn home_schedules_round11_state_machine_and_picker_invariants() {
     assert_eq!(state.home_schedules.mode, HomeSchedulesViewMode::List);
     assert!(state.home_schedules.open_popover.is_none());
 }
+
+#[test]
+fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_worktree_refresh() {
+    use crate::host_bridge::BridgeEvent;
+    use crate::state::{BotDrawerPage, HostUiMeta, ProjectUiItem};
+    use pigcode_protocol::methods::ThreadDraftOptionsResult;
+    use pigcode_protocol::{
+        AgentInstanceOption, AgentModelOption, BotAvatarConfig, BotChannelAuthorKind, BotChannelId,
+        BotChannelMessage, BotChannelMessageId, BotChannelSendResult, BotChannelSummary,
+        BotEstopStatus, BotId, BotItemId, BotItemStatus, BotItemSummary, BotListResult,
+        BotPermissionLevel, BotSummary, HostEvent, HostId, HostSummary, PermissionMode, ProjectId,
+        ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
+    };
+
+    let mut state = DesktopState::default();
+    let hid = HostId("host_qa".into());
+    let pid = ProjectId("proj_qa".into());
+    state.live_mode = true;
+    state.local_host_id = Some(hid.clone());
+    state.selected_host_id = hid.0.clone();
+    state.selected_project_id = Some(pid.0.clone());
+    state.home_view = HomeView::NewThread;
+    state.hosts = vec![HostUiMeta {
+        id: hid.0.clone(),
+        name: "QA Mac".into(),
+        dot: crate::ui::theme::HostDotColor::Blue,
+        online: true,
+        is_local: true,
+        channel_label: "本机".into(),
+    }];
+    state.projects = vec![ProjectUiItem {
+        id: pid.0.clone(),
+        host_id: hid.0.clone(),
+        name: "order-service".into(),
+        root_path: Some("/tmp/order-service".into()),
+        is_git: true,
+        default_branch: Some("main".into()),
+    }];
+    state.store.register_host(HostSummary {
+        id: hid.clone(),
+        name: "QA Mac".into(),
+        is_local: true,
+        protocol_version: 1,
+    });
+    let claude_inst = AgentInstanceOption {
+        id: "claude".into(),
+        agent_id: "claude".into(),
+        display_name: "Claude Code".into(),
+        available: true,
+        enabled: true,
+        origin: None,
+        version: None,
+        status_message: None,
+        auth_state: None,
+        auth_summary: None,
+        can_sign_in: false,
+        can_sign_out: false,
+        accent_color: None,
+        preset_id: None,
+        registry_id: None,
+        registry_version: None,
+        models: vec![
+            AgentModelOption {
+                id: "opencode-go/big-pickle".into(),
+                display_name: "Big Pickle".into(),
+                context_window: Some(200_000),
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+            AgentModelOption {
+                id: "opencode-go/deepseek-v4.1-flash".into(),
+                display_name: "DeepSeek V4.1 Flash 1017".into(),
+                context_window: Some(200_000),
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+        ],
+        default_model_id: Some("opencode-go/big-pickle".into()),
+        custom_models: Vec::new(),
+        hidden_models: Vec::new(),
+        customized: false,
+        supported_permission_modes: Vec::new(),
+        supports_plan_mode: false,
+        config_summary: None,
+        version_info: None,
+        usage_limits: None,
+    };
+    state
+        .store
+        .set_host_agents(&hid, vec![claude_inst.clone()], Some("claude".into()));
+
+    // 1. Bug #4: Explicit Composer model selection must survive `DraftOptionsLoaded` (e.g. after
+    //    adding/selecting a project on the same host).
+    state.select_composer_agent_keep_open("claude", Some("opencode-go/deepseek-v4.1-flash".into()));
+    assert!(state.draft_model_explicitly_chosen);
+    assert_eq!(
+        state.selected_model_id.as_deref(),
+        Some("opencode-go/deepseek-v4.1-flash")
+    );
+    state.apply_bridge_event(BridgeEvent::DraftOptionsLoaded {
+        host_id: hid.clone(),
+        project_id: Some(pid.clone()),
+        result: Ok(ThreadDraftOptionsResult {
+            instances: vec![claude_inst],
+            default_instance_id: Some("claude".into()),
+            default_model_id: Some("opencode-go/big-pickle".into()),
+            fallback_notice: None,
+        }),
+    });
+    assert_eq!(
+        state.selected_model_id.as_deref(),
+        Some("opencode-go/deepseek-v4.1-flash"),
+        "DraftOptionsLoaded must NOT clobber user's explicit model selection on the same host"
+    );
+
+    // 2. Bug #3: Friendly Bot model display name & two-pane searchable Bot model picker.
+    let bid = BotId("bot_reviewer".into());
+    let home_tid = ThreadId("th_bot_reviewer_home".into());
+    state.store.bots_mut().set_host_bots(
+        &hid,
+        BotListResult {
+            bots: vec![BotSummary {
+                id: bid.clone(),
+                host_id: hid.clone(),
+                slug: "code-reviewer".into(),
+                name: "代码巡检官".into(),
+                title: "Rust 质量审查".into(),
+                description: String::new(),
+                avatar: BotAvatarConfig::default(),
+                default_agent_id: "claude".into(),
+                default_instance_id: Some("claude".into()),
+                default_model_id: Some("opencode-go/deepseek-v4.1-flash".into()),
+                home_thread_id: Some(home_tid.clone()),
+                permission_level: BotPermissionLevel::Workspace,
+                paused: false,
+                needs_you_count: 0,
+                active_task_count: 0,
+                main_unread: false,
+                side_unread_dot: false,
+                last_preview: None,
+                updated_at: "2026-12-10T12:52:00Z".into(),
+            }],
+            estop: BotEstopStatus::default(),
+        },
+    );
+    assert_eq!(
+        state.resolve_bot_model_display_name(
+            &hid,
+            "claude",
+            Some("claude"),
+            Some("opencode-go/deepseek-v4.1-flash"),
+        ),
+        "DeepSeek V4.1 Flash 1017"
+    );
+
+    // 3. Bug #6: `HostEvent::ThreadChanged` with an unknown dynamic worktree records a deduplicated
+    //    `WorktreeList` refresh request (cleared once `WorktreesLoaded` arrives).
+    let wt_id = WorktreeId("wt_dynamic_routine_01".into());
+    state.apply_bridge_event(BridgeEvent::HostEvent {
+        host_id: hid.clone(),
+        event: HostEvent::ThreadChanged {
+            thread: ThreadSummary {
+                id: ThreadId("th_rtn_01".into()),
+                host_id: hid.clone(),
+                project_id: pid.clone(),
+                title: "找问题".into(),
+                status: ThreadStatus::Running,
+                pinned: false,
+                archived: false,
+                unread: false,
+                read_seq: 0,
+                latest_seq: 1,
+                default_agent_id: "claude".into(),
+                default_instance_id: Some("claude".into()),
+                last_agent_id: None,
+                last_model_id: None,
+                permission_mode: PermissionMode::ApprovalRequired,
+                plan_mode: false,
+                last_run_id: None,
+                worktree_id: Some(wt_id.clone()),
+                pending_kind: None,
+                updated_at: "2026-12-10T13:05:00Z".into(),
+            },
+        },
+    });
+    assert!(
+        state
+            .worktree_refresh_inflight
+            .contains(&(hid.clone(), pid.clone(), wt_id.clone())),
+        "unknown worktree_id on ThreadChanged must enqueue WorktreeList refresh"
+    );
+    state.apply_bridge_event(BridgeEvent::WorktreesLoaded {
+        project_id: pid.clone(),
+        worktrees: Vec::new(),
+    });
+    assert!(
+        state.worktree_refresh_inflight.is_empty(),
+        "WorktreesLoaded must clear inflight refresh markers for that project"
+    );
+
+    // 4. Bug #2b & #3 UI tree verification via Rune TestRuntime:
+    //    - Bot primary model picker renders searchable two-pane popover (`bot-model-opt-search-input`)
+    //      and filters to DeepSeek 1017.
+    //    - Group Channel renders live working strip after `BotChannelSent`, amber pending-approval
+    //      banner with `前往审批` when member has `NeedsYou`, and `bot-estop-banner` on ESTOP.
+    let ch_id = BotChannelId("ch_release".into());
+    state.store.bots_mut().apply_event(
+        &hid,
+        &HostEvent::BotChannelChanged {
+            channel: BotChannelSummary {
+                id: ch_id.clone(),
+                host_id: hid.clone(),
+                name: "发布协同".into(),
+                topic: "多 Bot 协同".into(),
+                member_bot_ids: vec![bid.clone()],
+                default_bot_id: Some(bid.clone()),
+                message_count: 0,
+                last_message_preview: None,
+                last_message_at: None,
+                created_at: "2026-12-10T12:55:00Z".into(),
+                updated_at: "2026-12-10T12:55:00Z".into(),
+            },
+            removed: false,
+        },
+    );
+    state.nav = PrimaryNav::Bots;
+    state.bots.selected_bot = Some((hid.clone(), bid.clone()));
+    state.bots.drawer_open = true;
+    state.bots.drawer_page = BotDrawerPage::Root;
+
+    let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
+    rt.update(|_, tx| tx.scroll_key_to("bot-drawer-model-trigger", 40.0));
+    rt.click("bot-drawer-model-trigger");
+    rt.frame(1.0);
+    assert!(
+        rt.state.bots.model_menu_open,
+        "clicking bot-drawer-model-trigger must open the primary model picker"
+    );
+    assert!(
+        rt.find("bot-model-menu-popover").is_some(),
+        "Bot primary model picker popover must mount"
+    );
+    assert!(
+        rt.find("bot-model-opt-search-input").is_some(),
+        "Bot primary model picker must render searchable two-pane popover"
+    );
+    rt.update(|s, _| {
+        s.bots.model_picker_search.replace_text("1017");
+    });
+    rt.frame(1.0);
+    assert!(
+        rt.find("bot-model-opt-claude-opencode-go/deepseek-v4.1-flash")
+            .is_some(),
+        "search query `1017` must match DeepSeek V4.1 Flash 1017"
+    );
+    assert!(
+        rt.find("bot-model-opt-claude-opencode-go/big-pickle")
+            .is_none(),
+        "search query `1017` must filter out non-matching Big Pickle"
+    );
+
+    // Switch to Group Channel, verify live working strip, then NeedsYou amber strip + ESTOP banner.
+    rt.update(|s, _| {
+        s.close_all_bot_popovers();
+        s.bots.selected_channel = Some((hid.clone(), ch_id.clone()));
+        s.apply_bridge_event(BridgeEvent::BotChannelSent {
+            host_id: hid.clone(),
+            channel_id: ch_id.clone(),
+            text: "@代码巡检官 请检查".into(),
+            result: Ok(BotChannelSendResult {
+                message: BotChannelMessage {
+                    id: BotChannelMessageId("cmsg_1".into()),
+                    host_id: hid.clone(),
+                    channel_id: ch_id.clone(),
+                    author_kind: BotChannelAuthorKind::User,
+                    author_bot_id: None,
+                    author_name: "你".into(),
+                    text: "@代码巡检官 请检查".into(),
+                    mentioned_bot_ids: vec![bid.clone()],
+                    handoff_depth: 0,
+                    run_id: None,
+                    created_at: "2026-12-10T13:00:00Z".into(),
+                },
+                dispatched_bot_ids: vec![bid.clone()],
+                skipped_reasons: Vec::new(),
+            }),
+        });
+    });
+    rt.frame(1.0);
+    assert!(
+        rt.find("bot-channel-working-strip").is_some(),
+        "Group Channel must show live working strip after dispatching a member Bot"
+    );
+
+    rt.update(|s, _| {
+        s.apply_bridge_event(BridgeEvent::HostEvent {
+            host_id: hid.clone(),
+            event: HostEvent::BotItemChanged {
+                item: BotItemSummary {
+                    id: BotItemId("item_ch_1".into()),
+                    host_id: hid.clone(),
+                    bot_id: bid.clone(),
+                    number: 1,
+                    title: "需要确认工具执行".into(),
+                    description: "Bash: cargo test".into(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "channel".into(),
+                    thread_id: Some(ThreadId("th_ch_1".into())),
+                    question: None,
+                    wait_reason: None,
+                    close_note: None,
+                    snoozed_until: None,
+                    version: 1,
+                    created_at: "2026-12-10T13:00:05Z".into(),
+                    updated_at: "2026-12-10T13:00:05Z".into(),
+                },
+            },
+        });
+        s.apply_bridge_event(BridgeEvent::BotEstopUpdated {
+            host_id: hid.clone(),
+            estop: BotEstopStatus {
+                engaged: true,
+                reason: Some("桌面端手动触发急停".into()),
+                updated_at: Some("2026-12-10T13:00:10Z".into()),
+            },
+        });
+    });
+    rt.frame(1.0);
+    assert!(
+        rt.find("bot-channel-attention-bot_reviewer").is_some(),
+        "Group Channel must surface member Bot NeedsYou approval banner"
+    );
+    assert!(
+        rt.find("bot-channel-goto-approve-bot_reviewer").is_some(),
+        "Group Channel must provide one-click jump button to approve"
+    );
+    assert!(
+        rt.find("bot-estop-banner").is_some(),
+        "Group Channel must display ESTOP banner when host ESTOP is engaged"
+    );
+}

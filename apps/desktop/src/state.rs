@@ -6220,6 +6220,14 @@ pub struct DesktopState {
     pub draft_default_model_by_host: HashMap<String, Option<String>>,
     pub draft_fallback_notice: Option<AgentFallbackNotice>,
     pub draft_fallback_dismissed_key: Option<String>,
+    /// True once the user explicitly chooses an Agent/Model in the Home Composer on the current
+    /// host so asynchronous `DraftOptionsLoaded` refreshes (e.g. after adding/switching a project)
+    /// do not overwrite their deliberate selection back to the host default.
+    pub draft_model_explicitly_chosen: bool,
+    /// Deduplication set for automatic `WorktreeList` refreshes triggered when a `ThreadChanged`
+    /// event references a dynamically created Git worktree (e.g. from a Bot routine) not yet in
+    /// the local client cache.
+    pub worktree_refresh_inflight: HashSet<(HostId, ProjectId, WorktreeId)>,
     pub general_defaults_menu: Option<GeneralDefaultsMenu>,
     pub sidebar_project_defaults_submenu_open: bool,
     pub settings: SettingsState,
@@ -6720,6 +6728,8 @@ impl Default for DesktopState {
             draft_default_model_by_host: HashMap::new(),
             draft_fallback_notice: None,
             draft_fallback_dismissed_key: None,
+            draft_model_explicitly_chosen: false,
+            worktree_refresh_inflight: HashSet::new(),
             general_defaults_menu: None,
             sidebar_project_defaults_submenu_open: false,
             settings,
@@ -6961,6 +6971,8 @@ impl DesktopState {
             draft_default_model_by_host: HashMap::new(),
             draft_fallback_notice: None,
             draft_fallback_dismissed_key: None,
+            draft_model_explicitly_chosen: false,
+            worktree_refresh_inflight: HashSet::new(),
             general_defaults_menu: None,
             sidebar_project_defaults_submenu_open: false,
             settings,

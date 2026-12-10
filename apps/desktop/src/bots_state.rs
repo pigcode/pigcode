@@ -585,6 +585,18 @@ impl DesktopState {
                                 message: res.message,
                             },
                         );
+                        if !res.dispatched_bot_ids.is_empty() {
+                            let entry = self
+                                .bots
+                                .channel_pending_bots
+                                .entry((host_id.clone(), channel_id.clone()))
+                                .or_default();
+                            for bid in &res.dispatched_bot_ids {
+                                if !entry.contains(bid) {
+                                    entry.push(bid.clone());
+                                }
+                            }
+                        }
                         if !res.skipped_reasons.is_empty() && res.dispatched_bot_ids.is_empty() {
                             self.show_toast(res.skipped_reasons[0].clone());
                         }

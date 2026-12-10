@@ -8,7 +8,7 @@
 
 use pigcode_client::is_item_snoozed_at;
 use pigcode_protocol::{
-    BotBackupModel, BotCodeWorktreeMode, BotConnectorConnectionState, BotConnectorDirection,
+    BotCodeWorktreeMode, BotConnectorConnectionState, BotConnectorDirection,
     BotConnectorEventStatus, BotConnectorKind, BotConnectorTransport, BotDetail,
     BotExternalActionPolicy, BotItemStatus, BotLearningKind, BotLearningStatus, BotMemoryMode,
     BotPermissionLevel, BotRoutineRunStatus, BotRoutineSessionMode, BotSummary,
@@ -421,12 +421,12 @@ fn build_drawer_root(
         .key("bot-drawer-identity");
 
     // 3. Group `核心`: primary model selector, backup models drill-down, chat color, pause flat switch.
-    let model_display = bot
-        .default_model_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(bot.default_agent_id.as_str())
-        .to_owned();
+    let model_display = state.resolve_bot_model_display_name(
+        &bot.host_id,
+        &bot.default_agent_id,
+        bot.default_instance_id.as_deref(),
+        bot.default_model_id.as_deref(),
+    );
     let model_menu_open = state.bots.model_menu_open;
     let mut model_trigger = row()
         .key("bot-drawer-model-trigger")
@@ -454,14 +454,22 @@ fn build_drawer_root(
                 .font(t.ty_caption)
                 .color(t.text_primary)
                 .truncate()
-                .max_w(130.0),
+                .max_w(165.0),
         )
         .child(icon(&icons::CHEVRON_DOWN, 11.0).color(t.text_muted));
     if !model_menu_open {
         model_trigger = model_trigger.hover(t.hover).press(t.selected);
     }
     if model_menu_open {
-        mount_primary_model_popover(bot, state, t, layer);
+        crate::ui::model_picker::mount_bot_model_picker_popover(
+            crate::ui::model_picker::BotModelPickerMode::Primary {
+                bot,
+                anchor_key: "bot-drawer-model-trigger",
+            },
+            state,
+            t,
+            layer,
+        );
     }
 
     let chat_color_open = state.bots.chat_color_popover_open;
@@ -837,12 +845,15 @@ fn build_drawer_root(
                         ))
                         .child(
                             text(if estop_engaged {
-                                "当前已冻结本主机全部 Bot"
+                                "已冻结本主机全部后台/定时/群聊/连接器运行（仅保留主人直聊）"
                             } else {
-                                "紧急停止该主机全部 Bot 运行"
+                                "立即冻结例程、群聊、连接器等全部后台自主运行（仅保留主人直聊）"
                             })
                             .font(t.ty_caption)
-                            .color(t.text_muted),
+                            .color(t.text_muted)
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap(),
                         ),
                 )
                 .child(pill_secondary_btn(
@@ -960,145 +971,6 @@ fn build_drawer_root(
         .child(danger_group)
 }
 
-fn mount_primary_model_popover(
-    bot: &BotSummary,
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) {
-    layer.push(scrim::<DesktopState>("bot-model-menu-scrim", |s| {
-        s.bots.model_menu_open = false;
-    }));
-
-    let mut menu = col()
-        .w(300.0)
-        .max_h(280.0)
-        .padding(5.0)
-        .gap(2.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-
-    let agents: Vec<_> = state
-        .store
-        .host_slot(&bot.host_id)
-        .map(|slot| slot.agents.iter().filter(|a| a.enabled).collect())
-        .unwrap_or_default();
-
-    if agents.is_empty() {
-        menu = menu.child(
-            el().px(8.0).py(6.0).child(
-                text("当前主机暂无可用模型")
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            ),
-        );
-    } else {
-        for inst in agents {
-            let visible_models: Vec<_> = inst
-                .models
-                .iter()
-                .filter(|m| !inst.hidden_models.iter().any(|h| h == &m.id))
-                .collect();
-            if visible_models.is_empty() {
-                let default_mid = inst
-                    .default_model_id
-                    .clone()
-                    .filter(|m| !inst.hidden_models.iter().any(|h| h == m));
-                let active = bot.default_instance_id.as_deref() == Some(inst.id.as_str())
-                    && bot.default_model_id == default_mid;
-                let aid = inst.agent_id.clone();
-                let iid = Some(inst.id.clone());
-                let label = match default_mid.as_deref() {
-                    Some(m) => format!("{} · {m}", inst.display_name),
-                    None => inst.display_name.clone(),
-                };
-                let mut opt = row()
-                    .key(format!("bot-model-opt-{}", inst.id))
-                    .role("button")
-                    .cursor(t.interactive_cursor())
-                    .w_full()
-                    .h(30.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(if active {
-                        t.selected
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .on_press(move |s: &mut DesktopState| {
-                        s.set_bot_primary_model(aid.clone(), iid.clone(), default_mid.clone());
-                    })
-                    .child(
-                        text(label)
-                            .font(t.ty_caption)
-                            .color(t.text_primary)
-                            .truncate()
-                            .grow(1.0),
-                    );
-                if active {
-                    opt = opt.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
-                } else {
-                    opt = opt.hover(t.hover).press(t.selected);
-                }
-                menu = menu.child(instant_interactive(opt));
-            } else {
-                for model in visible_models {
-                    let active = bot.default_instance_id.as_deref() == Some(inst.id.as_str())
-                        && bot.default_model_id.as_deref() == Some(model.id.as_str());
-                    let aid = inst.agent_id.clone();
-                    let iid = Some(inst.id.clone());
-                    let mid = Some(model.id.clone());
-                    let mut opt = row()
-                        .key(format!("bot-model-opt-{}-{}", inst.id, model.id))
-                        .role("button")
-                        .cursor(t.interactive_cursor())
-                        .w_full()
-                        .h(30.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(if active {
-                            t.selected
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .on_press(move |s: &mut DesktopState| {
-                            s.set_bot_primary_model(aid.clone(), iid.clone(), mid.clone());
-                        })
-                        .child(
-                            text(format!("{} · {}", inst.display_name, model.display_name))
-                                .font(t.ty_caption)
-                                .color(t.text_primary)
-                                .truncate()
-                                .grow(1.0),
-                        );
-                    if active {
-                        opt = opt.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
-                    } else {
-                        opt = opt.hover(t.hover).press(t.selected);
-                    }
-                    menu = menu.child(instant_interactive(opt));
-                }
-            }
-        }
-    }
-
-    let surface = popover::raised(&t.kit, menu, 10.0)
-        .key("bot-model-menu-popover")
-        .on_press(|_: &mut DesktopState| {});
-    layer.push(popover::anchored(
-        &t.kit,
-        surface,
-        "bot-drawer-model-trigger",
-        Placement::BottomEnd,
-        6.0,
-    ));
-}
-
 fn build_subpage_backup_models(
     bot: &BotSummary,
     detail: Option<&BotDetail>,
@@ -1123,161 +995,52 @@ fn build_subpage_backup_models(
     );
 
     if menu_open {
-        layer.push(scrim::<DesktopState>("bot-backup-menu-scrim", |s| {
-            s.bots.backup_model_menu_open = false;
-        }));
-        let mut menu = col()
-            .w(240.0)
-            .max_h(260.0)
-            .padding(5.0)
-            .gap(2.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            });
-        let agents: Vec<_> = state
-            .store
-            .host_slot(&bot.host_id)
-            .map(|slot| slot.agents.iter().filter(|a| a.enabled).collect())
-            .unwrap_or_default();
-        if agents.is_empty() {
-            menu = menu.child(
-                el().px(8.0).py(6.0).child(
-                    text("当前主机暂无可用模型")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                ),
-            );
-        } else {
-            for inst in agents {
-                let visible_models: Vec<_> = inst
-                    .models
-                    .iter()
-                    .filter(|m| !inst.hidden_models.iter().any(|h| h == &m.id))
-                    .collect();
-                if visible_models.is_empty() {
-                    let default_mid = inst
-                        .default_model_id
-                        .clone()
-                        .filter(|m| !inst.hidden_models.iter().any(|h| h == m));
-                    let backup = BotBackupModel {
-                        agent_id: inst.agent_id.clone(),
-                        instance_id: Some(inst.id.clone()),
-                        model_id: default_mid.clone(),
-                        effort: None,
-                    };
-                    let exists = backups.contains(&backup);
-                    let label = match default_mid.as_deref() {
-                        Some(m) => format!("{} · {m}", inst.display_name),
-                        None => inst.display_name.clone(),
-                    };
-                    let mut opt = row()
-                        .key(format!("bot-backup-pick-{}", inst.id))
-                        .role("button")
-                        .cursor(t.interactive_cursor())
-                        .w_full()
-                        .h(30.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(if exists {
-                            t.selected
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .on_press(move |s: &mut DesktopState| {
-                            s.add_bot_backup_model(backup.clone())
-                        })
-                        .child(
-                            text(label)
-                                .font(t.ty_caption)
-                                .color(t.text_primary)
-                                .truncate()
-                                .grow(1.0),
-                        );
-                    if exists {
-                        opt = opt.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
-                    } else {
-                        opt = opt.hover(t.hover).press(t.selected);
-                    }
-                    menu = menu.child(instant_interactive(opt));
-                } else {
-                    for model in visible_models {
-                        let backup = BotBackupModel {
-                            agent_id: inst.agent_id.clone(),
-                            instance_id: Some(inst.id.clone()),
-                            model_id: Some(model.id.clone()),
-                            effort: None,
-                        };
-                        let exists = backups.contains(&backup);
-                        let mut opt = row()
-                            .key(format!("bot-backup-pick-{}-{}", inst.id, model.id))
-                            .role("button")
-                            .cursor(t.interactive_cursor())
-                            .w_full()
-                            .h(30.0)
-                            .px(8.0)
-                            .gap(6.0)
-                            .center_y()
-                            .radius(6.0)
-                            .fill(if exists {
-                                t.selected
-                            } else {
-                                Color::TRANSPARENT
-                            })
-                            .on_press(move |s: &mut DesktopState| {
-                                s.add_bot_backup_model(backup.clone())
-                            })
-                            .child(
-                                text(format!("{} · {}", inst.display_name, model.display_name))
-                                    .font(t.ty_caption)
-                                    .color(t.text_primary)
-                                    .truncate()
-                                    .grow(1.0),
-                            );
-                        if exists {
-                            opt = opt.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
-                        } else {
-                            opt = opt.hover(t.hover).press(t.selected);
-                        }
-                        menu = menu.child(instant_interactive(opt));
-                    }
-                }
-            }
-        }
-        let surface = popover::raised(&t.kit, menu, 10.0)
-            .key("bot-backup-menu-popover")
-            .on_press(|_: &mut DesktopState| {});
-        layer.push(popover::anchored(
-            &t.kit,
-            surface,
-            "bot-backup-add-btn",
-            Placement::BottomEnd,
-            6.0,
-        ));
+        crate::ui::model_picker::mount_bot_model_picker_popover(
+            crate::ui::model_picker::BotModelPickerMode::Backup {
+                bot,
+                backups,
+                anchor_key: "bot-backup-add-btn",
+            },
+            state,
+            t,
+            layer,
+        );
     }
 
-    let mut body = col().w_full();
+    let mut body = col().w_full().min_w(0.0);
 
     if backups.is_empty() {
         body = body.child(
-            el().w_full().px(14.0).py(14.0).child(
-                text("主模型触发限流或配额不足时，主机将按顺序自动切换至备用模型。")
-                    .font(t.ty_caption)
-                    .color(t.text_muted)
-                    .wrap(),
-            ),
+            col()
+                .key("bot-backup-empty")
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(14.0)
+                .child(
+                    text("主模型触发限流或配额不足时，主机将按顺序自动切换至备用模型。")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
         );
     } else {
         for (idx, bm) in backups.iter().enumerate() {
             if idx > 0 {
-                body = body.child(hairline(t.hairline).w_full());
+                body = body.child(
+                    hairline(t.hairline)
+                        .key(format!("bot-backup-sep-{idx}"))
+                        .w_full(),
+                );
             }
-            let title = bm
-                .model_id
-                .as_deref()
-                .unwrap_or(bm.agent_id.as_str())
-                .to_owned();
+            let title = state.resolve_bot_model_display_name(
+                &bot.host_id,
+                &bm.agent_id,
+                bm.instance_id.as_deref(),
+                bm.model_id.as_deref(),
+            );
             let subtitle = bm
                 .instance_id
                 .as_deref()
@@ -1484,10 +1247,12 @@ fn build_subpage_memory(
             }
         };
         review_body = review_body.child(
-            el().w_full().px(14.0).py(12.0).child(
+            col().w_full().min_w(0.0).px(14.0).py(12.0).child(
                 text(empty_hint)
                     .font(t.ty_caption)
                     .color(t.text_muted)
+                    .w_full()
+                    .min_w(0.0)
                     .wrap(),
             ),
         );
@@ -2224,10 +1989,12 @@ fn build_subpage_routines(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
 
     if routines.is_empty() {
         routines_body = routines_body.child(
-            el().w_full().px(14.0).py(14.0).child(
+            col().w_full().min_w(0.0).px(14.0).py(14.0).child(
                 text("暂无定时例程，点击「新建例程」创建主机定时例程。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
+                    .w_full()
+                    .min_w(0.0)
                     .wrap(),
             ),
         );
@@ -2649,21 +2416,33 @@ fn build_subpage_permissions(
     let proj_group =
         settings_group_section("关联项目", None, proj_body, t).key("bot-subpage-linked-projects");
 
-    let mut excl_body = col().w_full();
+    let mut excl_body = col().w_full().min_w(0.0);
 
     if excluded.is_empty() {
         excl_body = excl_body.child(
-            el().w_full().px(14.0).py(12.0).child(
-                text("未配置排除路径，可添加如 `.env`、`secrets/` 或敏感绝对路径。")
-                    .font(t.ty_caption)
-                    .color(t.text_muted)
-                    .wrap(),
-            ),
+            col()
+                .key("bot-excl-empty")
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(12.0)
+                .child(
+                    text("未配置排除路径，可添加如 `.env`、`secrets/` 或敏感绝对路径。")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
         );
     } else {
         for (idx, folder) in excluded.iter().enumerate() {
             if idx > 0 {
-                excl_body = excl_body.child(hairline(t.hairline).w_full());
+                excl_body = excl_body.child(
+                    hairline(t.hairline)
+                        .key(format!("bot-excl-sep-{idx}"))
+                        .w_full(),
+                );
             }
             excl_body = excl_body.child(
                 row()
@@ -2694,31 +2473,34 @@ fn build_subpage_permissions(
         }
     }
 
-    excl_body = excl_body.child(hairline(t.hairline).w_full()).child(
-        row()
-            .w_full()
-            .px(14.0)
-            .py(11.0)
-            .gap(8.0)
-            .center_y()
-            .child(settings_field_input(
-                None,
-                10.0,
-                &state.bots.excluded_folder_edit,
-                "新增排除目录",
-                "例如：.env 或 secrets/",
-                t,
-                |s| &mut s.bots.excluded_folder_edit,
-            ))
-            .child(pill_secondary_btn(
-                "bot-excl-add-btn",
-                "添加",
-                None,
-                false,
-                t,
-                |s| s.add_bot_excluded_folder(),
-            )),
-    );
+    excl_body = excl_body
+        .child(hairline(t.hairline).key("bot-excl-add-sep").w_full())
+        .child(
+            row()
+                .key("bot-excl-add-row")
+                .w_full()
+                .px(14.0)
+                .py(11.0)
+                .gap(8.0)
+                .center_y()
+                .child(settings_field_input(
+                    None,
+                    10.0,
+                    &state.bots.excluded_folder_edit,
+                    "新增排除目录",
+                    "例如：.env 或 secrets/",
+                    t,
+                    |s| &mut s.bots.excluded_folder_edit,
+                ))
+                .child(pill_secondary_btn(
+                    "bot-excl-add-btn",
+                    "添加",
+                    None,
+                    false,
+                    t,
+                    |s| s.add_bot_excluded_folder(),
+                )),
+        );
     let excl_group = settings_group_section("排除目录（始终拒绝）", None, excl_body, t)
         .key("bot-subpage-excluded-folders");
 
@@ -3401,15 +3183,23 @@ fn build_subpage_skills(bot: &BotSummary, state: &DesktopState, t: &PigcodeTheme
     }
 
     // 2. Bot-scoped learned skills (`<bot_home>/skills/<slug>/SKILL.md`).
-    let mut learned_body = col().w_full();
+    let mut learned_body = col().w_full().min_w(0.0);
     if bot_skills.is_empty() {
         learned_body = learned_body.child(
-            el().w_full().px(14.0).py(12.0).child(
-                text("尚未沉淀 Bot 专属技能。对话中跑通的多步骤流程可通过右上角「提炼技能」生成 SKILL.md。")
-                    .font(t.ty_caption)
-                    .color(t.text_muted)
-                    .wrap(),
-            ),
+            col()
+                .key("bot-skills-learned-empty")
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(12.0)
+                .child(
+                    text("尚未沉淀 Bot 专属技能。对话中跑通的多步骤流程可通过右上角「提炼技能」生成 SKILL.md。")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
         );
     } else {
         for (idx, bsk) in bot_skills.iter().enumerate() {
@@ -3577,10 +3367,12 @@ fn build_subpage_skills(bot: &BotSummary, state: &DesktopState, t: &PigcodeTheme
 
     if filtered.is_empty() {
         global_body = global_body.child(
-            el().w_full().px(14.0).py(12.0).child(
+            col().w_full().min_w(0.0).px(14.0).py(12.0).child(
                 text("当前暂无匹配的全局技能，可在左侧「设置 → Skills」中导入或创建。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
+                    .w_full()
+                    .min_w(0.0)
                     .wrap(),
             ),
         );
@@ -4283,10 +4075,12 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
 
     if connectors.is_empty() {
         connectors_body = connectors_body.child(
-            el().w_full().px(14.0).py(14.0).child(
+            col().w_full().min_w(0.0).px(14.0).py(14.0).child(
                 text("尚未配置外部连接器。支持飞书、Telegram、Slack、Discord 出站长连接（零公网端口）、MCP 推送插件与通用 HMAC Webhook。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
+                    .w_full()
+                    .min_w(0.0)
                     .wrap(),
             ),
         );
@@ -4637,10 +4431,12 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
     let mut ledger_body = col().w_full();
     if events.is_empty() {
         ledger_body = ledger_body.child(
-            el().w_full().px(14.0).py(12.0).child(
+            col().w_full().min_w(0.0).px(14.0).py(12.0).child(
                 text("暂无收发记录。外部触发或点击「测试连接」后将在此记录审计摘要。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
+                    .w_full()
+                    .min_w(0.0)
                     .wrap(),
             ),
         );

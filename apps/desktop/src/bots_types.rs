@@ -655,6 +655,8 @@ pub struct BotsUiState {
     pub routine_draft: BotRoutineDraft,
     pub model_menu_open: bool,
     pub backup_model_menu_open: bool,
+    pub model_picker_tab: String,
+    pub model_picker_search: TextEdit,
     pub avatar_popover_open: bool,
     pub chat_color_popover_open: bool,
     pub chat_stick_bottom: bool,
@@ -704,6 +706,7 @@ pub struct BotsUiState {
     pub channel_topic_edit: TextEdit,
     pub channel_create_draft: BotChannelCreateDraft,
     pub channel_sending: HashSet<(HostId, BotChannelId)>,
+    pub channel_pending_bots: HashMap<(HostId, BotChannelId), Vec<BotId>>,
     pub channel_delete_confirm_open: bool,
 }
 
@@ -776,6 +779,8 @@ impl Default for BotsUiState {
             routine_draft: BotRoutineDraft::default(),
             model_menu_open: false,
             backup_model_menu_open: false,
+            model_picker_tab: String::new(),
+            model_picker_search: TextEdit::new(""),
             avatar_popover_open: false,
             chat_color_popover_open: false,
             chat_stick_bottom: true,
@@ -820,6 +825,7 @@ impl Default for BotsUiState {
             channel_topic_edit: TextEdit::new(""),
             channel_create_draft: BotChannelCreateDraft::default(),
             channel_sending: HashSet::new(),
+            channel_pending_bots: HashMap::new(),
             channel_delete_confirm_open: false,
         }
     }

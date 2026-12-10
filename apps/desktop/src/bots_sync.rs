@@ -839,6 +839,11 @@ impl DesktopState {
             }
             BridgeEvent::BotEstopUpdated { host_id, estop } => {
                 let engaged = estop.engaged;
+                if engaged {
+                    self.bots
+                        .channel_pending_bots
+                        .retain(|(hid, _), _| hid != &host_id);
+                }
                 self.store.bots_mut().set_host_estop(&host_id, estop);
                 self.show_toast(if engaged {
                     "已启动全局急停 (ESTOP)"
@@ -2582,12 +2587,59 @@ impl DesktopState {
         }
     }
 
+    /// Resolves a user-friendly display name for a Bot's configured model (preferring the live
+    /// `AgentModelOption.display_name` over raw model IDs like `opencode-go/deepseek-v4.1-flash`).
+    #[must_use]
+    pub fn resolve_bot_model_display_name(
+        &self,
+        host_id: &HostId,
+        agent_id: &str,
+        instance_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> String {
+        let agents = self
+            .store
+            .host_slot(host_id)
+            .map_or(&[][..], |slot| slot.agents.as_slice());
+        let inst = instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|iid| agents.iter().find(|a| a.id == iid))
+            .or_else(|| agents.iter().find(|a| a.agent_id == agent_id && a.enabled))
+            .or_else(|| agents.iter().find(|a| a.agent_id == agent_id));
+
+        if let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(model) = inst.and_then(|a| a.models.iter().find(|m| m.id == mid)) {
+                return model.display_name.clone();
+            }
+            if let Some(model) = agents
+                .iter()
+                .flat_map(|a| a.models.iter())
+                .find(|m| m.id == mid)
+            {
+                return model.display_name.clone();
+            }
+            return mid.to_owned();
+        }
+        if let Some(inst) = inst {
+            if let Some(def_mid) = inst.default_model_id.as_deref()
+                && let Some(model) = inst.models.iter().find(|m| m.id == def_mid)
+            {
+                return model.display_name.clone();
+            }
+            return inst.display_name.clone();
+        }
+        agent_id.to_owned()
+    }
+
     /// Closes every mutually-exclusive Bot popover (archived threads, snooze menu, model pickers).
     pub fn close_all_bot_popovers(&mut self) {
         self.bots.archived_popover_open = false;
         self.bots.snooze_menu_item_id = None;
         self.bots.model_menu_open = false;
         self.bots.backup_model_menu_open = false;
+        self.bots.model_picker_tab.clear();
+        self.bots.model_picker_search.replace_text("");
         self.bots.avatar_popover_open = false;
         self.bots.chat_color_popover_open = false;
         self.bots.pinned_popover_open = false;

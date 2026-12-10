@@ -1183,7 +1183,7 @@ const BOT_SELECT_COLUMNS: &str = "
     b.notify_policy_json,
     b.paused,
     b.created_at,
-    b.updated_at,
+    MAX(b.updated_at, COALESCE((SELECT ht.updated_at FROM threads ht WHERE ht.id = b.home_thread_id), b.updated_at)) AS updated_at,
     b.archived_at,
     (SELECT COUNT(*) FROM bot_items bi
      WHERE bi.bot_id = b.id
@@ -1549,14 +1549,14 @@ pub(crate) fn list_bots_conn(
         format!(
             "SELECT {BOT_SELECT_COLUMNS}
              FROM bots b
-             ORDER BY b.updated_at DESC, b.id DESC"
+             ORDER BY updated_at DESC, b.id DESC"
         )
     } else {
         format!(
             "SELECT {BOT_SELECT_COLUMNS}
              FROM bots b
              WHERE b.archived_at IS NULL
-             ORDER BY b.updated_at DESC, b.id DESC"
+             ORDER BY updated_at DESC, b.id DESC"
         )
     };
     let mut stmt = conn.prepare(&sql)?;

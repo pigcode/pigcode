@@ -2,8 +2,8 @@
 use std::path::{Path, PathBuf};
 
 use pigcode_protocol::{
-    BotExternalActionPolicy, BotId, BotItemId, BotItemQuestion, BotItemStatus, BotPermissionLevel,
-    BotRoutineId, BotUnattendedPolicy, InitiatorKind, RunId, ThreadId,
+    BotChannelId, BotExternalActionPolicy, BotId, BotItemId, BotItemQuestion, BotItemStatus,
+    BotPermissionLevel, BotRoutineId, BotUnattendedPolicy, InitiatorKind, RunId, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -308,6 +308,12 @@ impl BotService {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
+        let origin_thread_id = origin.thread_id.clone();
+        let watch_root_run_id = initiator
+            .root_run_id
+            .clone()
+            .or_else(|| Some(origin_run_id.clone()));
+        let handoff_depth = initiator.handoff_depth;
         let mut request = BotRunRequest::new(
             answer.bot_id.clone(),
             origin.thread_id,
@@ -317,8 +323,8 @@ impl BotService {
         );
         request.initiator_kind = initiator.initiator_kind;
         request.initiator_ref = initiator.initiator_ref;
-        request.root_run_id = initiator.root_run_id.or(Some(origin_run_id));
-        request.handoff_depth = initiator.handoff_depth;
+        request.root_run_id = watch_root_run_id.clone();
+        request.handoff_depth = handoff_depth;
         request.agent_id = Some(session.agent_id);
         request.instance_id = session.instance_id;
         // Restore persisted handoff privilege cap (falling back fail-closed if a legacy handoff
@@ -336,19 +342,72 @@ impl BotService {
                 None
             }
         });
+        let target_bot = storage.get_bot(&answer.bot_id).await?;
+        let target_mode = target_bot
+            .as_ref()
+            .map(|b| crate::storage::bots::permission_level_to_thread_mode(b.permission_level))
+            .unwrap_or(pigcode_protocol::PermissionMode::ApprovalRequired);
         if let Some(cap) = effective_cap {
             request.handoff_policy_cap = Some(cap);
             let cap_mode =
                 crate::storage::bots::permission_level_to_thread_mode(cap.max_permission_level);
-            let target_mode = storage
-                .get_bot(&answer.bot_id)
-                .await?
-                .map(|b| crate::storage::bots::permission_level_to_thread_mode(b.permission_level))
-                .unwrap_or(cap_mode);
             request.permission_mode_override =
                 Some(super::channels::min_permission_mode(cap_mode, target_mode));
         }
-        self.start_bot_run_with_id(request, Some(resume_id)).await?;
+        let watch_effective_mode = request.permission_mode_override.unwrap_or(target_mode);
+        let target_policy_cap = target_bot
+            .as_ref()
+            .map(HandoffPolicyCap::from_bot)
+            .unwrap_or(HandoffPolicyCap {
+                max_permission_level: BotPermissionLevel::Ask,
+                max_external_action_policy: BotExternalActionPolicy::Ask,
+                max_unattended_policy: BotUnattendedPolicy::FailClosed,
+                restrict_to_allowed_roots: true,
+            });
+        let watch_effective_cap = match request.handoff_policy_cap {
+            Some(cap) => HandoffPolicyCap::strictest(cap, target_policy_cap),
+            None => target_policy_cap,
+        };
+        // Subscribe BEFORE launching the resumed run so fast adapters never race past the channel
+        // reply watcher (otherwise approving a parked NeedsYou tool card would drop the final
+        // channel reply instead of relaying it back to `bot_channel_messages`).
+        let channel_watch = request
+            .initiator_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("channel:"))
+            .map(|cid| {
+                (
+                    BotChannelId(cid.to_owned()),
+                    self.scheduler().subscribe_events(),
+                )
+            });
+        let started = self.start_bot_run_with_id(request, Some(resume_id)).await?;
+        if let Some((ch_id, events_rx)) = channel_watch {
+            let svc_clone = self.clone();
+            let bot_id_watch = answer.bot_id.clone();
+            let bot_name_watch = target_bot
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_default();
+            let run_id_watch = started.run_id.clone();
+            let root_id_for_handoff = watch_root_run_id.unwrap_or(started.run_id);
+            drop(tokio::spawn(async move {
+                svc_clone
+                    .watch_channel_bot_reply(
+                        events_rx,
+                        ch_id,
+                        origin_thread_id,
+                        bot_id_watch,
+                        bot_name_watch,
+                        run_id_watch,
+                        root_id_for_handoff,
+                        handoff_depth,
+                        watch_effective_mode,
+                        watch_effective_cap,
+                    )
+                    .await;
+            }));
+        }
         Ok(())
     }
 

@@ -32,7 +32,7 @@ use pigcode_protocol::bots::{
     HostDesktopActivityParams, HostDesktopActivityResult,
 };
 use pigcode_protocol::methods::{desktop_only, shared};
-use pigcode_protocol::{HostEvent, HostId};
+use pigcode_protocol::{HostEvent, HostId, ThreadId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -209,6 +209,61 @@ impl BotsState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears `main_unread` on any cached Bot whose `home_thread_id` matches `thread_id`, keeping
+    /// the Bot sidebar unread indicator strictly synchronized when the owner reads the active
+    /// home thread.
+    pub fn mark_home_thread_read(&mut self, host_id: Option<&HostId>, thread_id: &ThreadId) {
+        for ((hid, _), bot) in &mut self.bots {
+            if host_id.is_some_and(|h| h != hid) {
+                continue;
+            }
+            if bot.home_thread_id.as_ref() == Some(thread_id) {
+                bot.main_unread = false;
+            }
+        }
+        for ((hid, _), detail) in &mut self.details {
+            if host_id.is_some_and(|h| h != hid) {
+                continue;
+            }
+            if detail.summary.home_thread_id.as_ref() == Some(thread_id) {
+                detail.summary.main_unread = false;
+            }
+        }
+    }
+
+    /// Advances `updated_at` on any cached Bot whose `home_thread_id` matches `thread_id` when a
+    /// newer home-thread event arrives before the corresponding `HostEvent::BotChanged` refresh.
+    pub fn bump_home_thread_activity(
+        &mut self,
+        host_id: Option<&HostId>,
+        thread_id: &ThreadId,
+        timestamp: &str,
+    ) {
+        if timestamp.trim().is_empty() {
+            return;
+        }
+        for ((hid, _), bot) in &mut self.bots {
+            if host_id.is_some_and(|h| h != hid) {
+                continue;
+            }
+            if bot.home_thread_id.as_ref() == Some(thread_id)
+                && is_timestamp_newer(timestamp, &bot.updated_at)
+            {
+                bot.updated_at = timestamp.to_owned();
+            }
+        }
+        for ((hid, _), detail) in &mut self.details {
+            if host_id.is_some_and(|h| h != hid) {
+                continue;
+            }
+            if detail.summary.home_thread_id.as_ref() == Some(thread_id)
+                && is_timestamp_newer(timestamp, &detail.summary.updated_at)
+            {
+                detail.summary.updated_at = timestamp.to_owned();
+            }
+        }
     }
 
     /// Prunes every per-Bot cached collection for `(host_id, bot_id)`.

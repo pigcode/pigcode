@@ -342,7 +342,9 @@ fn build_bot_list_row(
                 .fill(t.settings_badge_bg)
                 .child(text("已暂停").font(t.ty_small).color(t.text_muted)),
         )
-    } else if bot.side_unread_dot || bot.main_unread {
+    } else if bot.side_unread_dot
+        || (bot.main_unread && !(selected && state.bots.active_side_thread_id.is_none()))
+    {
         Some(
             el().size(6.5, 6.5)
                 .radius(3.25)
