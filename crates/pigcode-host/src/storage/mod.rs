@@ -12,6 +12,7 @@ pub(crate) mod bot_task_queue;
 pub mod bots;
 pub mod checkpoints;
 pub mod db;
+pub mod delegation;
 pub mod events;
 pub mod items;
 pub mod model_limits;
@@ -62,6 +63,11 @@ pub use db::{
     CURRENT_SCHEMA_VERSION, DEFAULT_ACTOR_CHANNEL_CAPACITY, DbPragmaInfo, SCHEMA_V1_SQL,
     StorageHandle, apply_additive_schema_hooks, ensure_columns_exist, ensure_table_ddl,
     open_connection, open_connection_with_hooks, open_read_only,
+};
+pub use delegation::{
+    CompletionWakePolicy, DELEGATED_TASKS_TABLE_SQL, DelegatedTaskPatch, DelegatedTaskRecord,
+    DelegationDeliveryState, NewDelegatedTask, delegated_task_status_from_str,
+    delegated_task_status_to_str,
 };
 pub use events::{
     AppendedEvent, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, NewThreadEvent, ThreadEventsPage,

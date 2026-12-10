@@ -64,6 +64,9 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::Mobile => build_mobile_section(state, t),
         SettingsSection::RemoteHosts => build_remote_hosts_section(state, t, layer),
         SettingsSection::Agents => unreachable!(),
+        SettingsSection::Subagents => {
+            super::settings_subagents::build_subagents_section(state, t, layer)
+        }
         SettingsSection::Mcp => super::settings_mcp::build_mcp_section(state, t, layer),
         SettingsSection::Skills => super::settings_skills::build_skills_section(state, t, layer),
         SettingsSection::BrowserUse => {
@@ -159,6 +162,30 @@ pub(crate) fn settings_group_card(body: El, t: &PigcodeTheme) -> El {
                 .border(1.0, t.settings_card_border)
                 .a11y_hidden(),
         )
+}
+
+/// Quiet borderless icon back button for Settings sub-views (`Subagents` editor, `Skills` editor),
+/// keeping the sub-page title clean and aligned without a clunky bordered pill next to the heading.
+pub(crate) fn settings_back_btn(
+    key: impl Into<String>,
+    label: &'static str,
+    t: &PigcodeTheme,
+    on_press: impl Fn(&mut DesktopState) + 'static,
+) -> El {
+    instant_interactive(
+        el().key(key.into())
+            .role("button")
+            .label(label)
+            .help(label)
+            .cursor(t.interactive_cursor())
+            .size(28.0, 28.0)
+            .radius(8.0)
+            .center()
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(on_press)
+            .child(icon(&icons::CHEVRON_LEFT, 16.0).color(t.text_secondary)),
+    )
 }
 
 /// Shared macOS System Settings grouped section: quiet header above a rounded `1px` bordered card.

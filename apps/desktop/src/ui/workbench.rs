@@ -28,13 +28,18 @@ use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{Placement, TextInput, popover, scrim};
 
 use crate::state::{
-    CheckpointItem, CheckpointPhase, DesktopState, FullViewSurface, LocalPreviewProbeStatus,
-    PrimaryNav, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, normalize_checkpoint_label,
+    CheckpointItem, CheckpointPhase, DesktopState, FullViewSurface, HomeView,
+    LocalPreviewProbeStatus, PrimaryNav, SettingsSection, WorkbenchDiffScope, WorkbenchTab,
+    WorkbenchTabKind, normalize_checkpoint_label,
 };
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
 use crate::ui::file_viewer;
 use crate::ui::icons;
 use crate::ui::theme::PigcodeTheme;
+use crate::ui::transcript::{
+    compact_model_label, display_agent_name, format_duration_compact_ms,
+    strip_subagent_brand_prefix,
+};
 
 pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let tab_bar = build_workbench_tab_bar(state, t);
@@ -359,8 +364,12 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(trailing_controls)
 }
 
-fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &PigcodeTheme) -> El {
-    let glyph = tab_icon(&tab.kind);
+fn build_panel_tab_pill(
+    tab: &WorkbenchTab,
+    active: bool,
+    dirty: bool,
+    t: &PigcodeTheme,
+) -> El {
     let select_id = tab.id.clone();
     let pin_id = tab.id.clone();
     let mid_id = tab.id.clone();
@@ -372,6 +381,10 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &Pigco
         t.text_secondary
     };
 
+    let leading_icon = icon(tab_icon(&tab.kind), 13.0).color(icon_color);
+    let display_title = tab.title.clone();
+    let max_tab_w = 168.0;
+
     // Unified tab style matching the bottom terminal drawer:
     // leading icon stays fixed on the left; trailing `×` close sits on the right (always visible
     // on active tab, smoothly revealed on hover for inactive tabs; zero active hover darkening).
@@ -380,7 +393,7 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &Pigco
         .role("tab")
         .h(26.0)
         .min_w(64.0)
-        .max_w(168.0)
+        .max_w(max_tab_w)
         .pl(8.0)
         .pr(if tab.closable { 4.0 } else { 8.0 })
         .gap(5.0)
@@ -407,9 +420,9 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &Pigco
                 s.request_close_workbench_tab(&mid_id);
             }
         })
-        .child(icon(glyph, 13.0).color(icon_color))
+        .child(leading_icon)
         .child(
-            text(tab.title.clone())
+            text(display_title)
                 .font(t.ty_ui)
                 .color(if active {
                     t.text_primary
@@ -3174,9 +3187,1000 @@ fn checkpoint_card(
         .child(actions)
 }
 
+/// ZCode-aligned `子代理目录` tab body rendered inside the main conversation multi-tab strip:
+/// groups the active thread's delegated subagents into `正在运行 · N` (with inline 停止 control)
+/// and `已结束 · N` (with summary, model, duration/steps/tokens, and one-click jump to its
+/// main-header subagent tab), plus a shortcut to `设置 → 子代理`.
+pub(crate) fn build_subagent_directory_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let cursor = t.interactive_cursor();
+    let tasks: Vec<pigcode_protocol::DelegatedTaskView> = if let HomeView::Thread(tid) =
+        &state.home_view
+    {
+        state.delegated_tasks_for_thread(tid).to_vec()
+    } else {
+        let mut all: Vec<pigcode_protocol::DelegatedTaskView> = state
+            .delegated_tasks_by_thread
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        all
+    };
+
+    let active_tasks: Vec<&pigcode_protocol::DelegatedTaskView> = tasks
+        .iter()
+        .filter(|d| !d.status.is_terminal())
+        .collect();
+    let ended_tasks: Vec<&pigcode_protocol::DelegatedTaskView> = tasks
+        .iter()
+        .filter(|d| d.status.is_terminal())
+        .collect();
+
+    let header = row()
+        .key("wb-subagent-dir-header")
+        .w_full()
+        .h(40.0)
+        .px(14.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::FORK, 14.0).color(t.text_secondary))
+        .child(
+            text("子代理目录")
+                .font(t.ty_ui_medium)
+                .color(t.text_primary),
+        )
+        .child(
+            text(format!(
+                "正在运行 {} · 已结束 {}",
+                active_tasks.len(),
+                ended_tasks.len()
+            ))
+            .font(t.ty_small)
+            .color(t.text_muted),
+        )
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("wb-subagent-dir-manage-btn")
+                .role("button")
+                .label("管理子代理预设")
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .border(0.5, t.control_border)
+                .cursor(cursor)
+                .hover(t.hover)
+                .press(t.selected)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    s.open_settings(SettingsSection::Subagents);
+                })
+                .child(icon(&icons::SETTINGS, 12.0).color(t.text_secondary))
+                .child(text("管理预设").font(t.ty_small).color(t.text_primary)),
+        );
+
+    let mut content = col().w_full().min_w(0.0).px(8.0).py(10.0).gap(14.0);
+
+    if tasks.is_empty() {
+        content = content.child(
+            col()
+                .key("wb-subagent-dir-empty")
+                .w_full()
+                .py(36.0)
+                .gap(8.0)
+                .items_center()
+                .child(icon(&icons::FORK, 22.0).color(t.text_muted))
+                .child(
+                    text("当前会话暂无子代理任务")
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary),
+                )
+                .child(
+                    text("在输入框输入 @ 或 / 可随时呼出内置或跨 Agent 子代理并行执行。")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .wrap(),
+                ),
+        );
+    } else {
+        if !active_tasks.is_empty() {
+            let mut group = col().w_full().min_w(0.0).gap(2.0);
+            for task in &active_tasks {
+                let cid = task.child_thread_id.0.clone();
+                let stop_cid = cid.clone();
+                let clean_title = strip_subagent_brand_prefix(&task.title).to_owned();
+                let open_title = clean_title.clone();
+                let agent_label = display_agent_name(&task.target_agent_id);
+                let depth_prefix = if task.depth > 1 { "↳ " } else { "" };
+
+                let subtitle = if let Some(pending) = task.pending_kind {
+                    match pending {
+                        pigcode_protocol::PendingRequestKind::Approval => "等待审批".to_owned(),
+                        pigcode_protocol::PendingRequestKind::Question => "等待回答".to_owned(),
+                    }
+                } else if let Some(ref act) = task.current_activity
+                    && !act.trim().is_empty()
+                {
+                    act.trim().to_owned()
+                } else {
+                    let mut parts = vec![agent_label.to_owned()];
+                    if let Some(ref model) = task.target_model_id
+                        && !model.trim().is_empty()
+                    {
+                        parts.push(compact_model_label(model).to_owned());
+                    }
+                    if task.isolation == "worktree" {
+                        parts.push("Worktree".to_owned());
+                    }
+                    parts.join(" · ")
+                };
+
+                let right_time = task
+                    .duration_ms
+                    .map(format_duration_compact_ms)
+                    .unwrap_or_else(|| "运行中".to_owned());
+
+                group = group.child(
+                    row()
+                        .key(format!("wb-subagent-dir-active-{}", task.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(7.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .hover(t.hover)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .child(
+                            row()
+                                .role("button")
+                                .label(format!("打开运行中的子代理 {clean_title}"))
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .center_y()
+                                .cursor(cursor)
+                                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                                    tx.instant();
+                                    s.open_subagent_tab(&cid, Some(&open_title));
+                                })
+                                .child(icons::agent_brand_icon(
+                                    &task.target_agent_id,
+                                    task.target_instance_id.as_deref(),
+                                    agent_label,
+                                    15.0,
+                                    t,
+                                ))
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            row()
+                                                .w_full()
+                                                .min_w(0.0)
+                                                .gap(6.0)
+                                                .center_y()
+                                                .child(
+                                                    text(format!("{depth_prefix}{clean_title}"))
+                                                        .font(t.ty_ui_medium)
+                                                        .color(t.text_primary)
+                                                        .truncate()
+                                                        .grow(1.0)
+                                                        .shrink()
+                                                        .min_w(0.0),
+                                                )
+                                                .child(
+                                                    text(right_time)
+                                                        .font(t.ty_small)
+                                                        .color(t.warning),
+                                                ),
+                                        )
+                                        .child(
+                                            text(subtitle)
+                                                .font(t.ty_small)
+                                                .color(if task.pending_kind.is_some() {
+                                                    t.warning
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            el().key(format!("wb-subagent-dir-stop-{}", task.id))
+                                .role("button")
+                                .label(format!("停止子代理 {clean_title}"))
+                                .h(22.0)
+                                .px(6.0)
+                                .radius(6.0)
+                                .center()
+                                .cursor(cursor)
+                                .hover(t.hover)
+                                .press(t.selected)
+                                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.interrupt_subagent(&stop_cid);
+                                })
+                                .child(text("停止").font(t.ty_small).color(t.danger)),
+                        ),
+                );
+            }
+            content = content.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        el().px(8.0).child(
+                            text(format!("正在运行 · {}", active_tasks.len()))
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        ),
+                    )
+                    .child(group),
+            );
+        }
+
+        if !ended_tasks.is_empty() {
+            let mut group = col().w_full().min_w(0.0).gap(2.0);
+            for task in &ended_tasks {
+                let cid = task.child_thread_id.0.clone();
+                let clean_title = strip_subagent_brand_prefix(&task.title).to_owned();
+                let open_title = clean_title.clone();
+                let agent_label = display_agent_name(&task.target_agent_id);
+                let depth_prefix = if task.depth > 1 { "↳ " } else { "" };
+                let is_failed = task.status == pigcode_protocol::DelegatedTaskStatus::Failed;
+
+                let right_meta = if is_failed {
+                    "失败".to_owned()
+                } else if let Some(ms) = task.duration_ms {
+                    format_duration_compact_ms(ms)
+                } else {
+                    match task.status {
+                        pigcode_protocol::DelegatedTaskStatus::Completed => "已完成",
+                        pigcode_protocol::DelegatedTaskStatus::Interrupted => "已停止",
+                        pigcode_protocol::DelegatedTaskStatus::Cancelled => "已取消",
+                        _ => "已结束",
+                    }
+                    .to_owned()
+                };
+
+                let subtitle = task
+                    .result_summary
+                    .as_deref()
+                    .or(task.error_message.as_deref())
+                    .map(|s| s.trim().replace('\n', " "))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        let mut parts = vec![agent_label.to_owned()];
+                        if let Some(ref model) = task.target_model_id
+                            && !model.trim().is_empty()
+                        {
+                            parts.push(compact_model_label(model).to_owned());
+                        }
+                        if task.isolation == "worktree" {
+                            parts.push("Worktree".to_owned());
+                        }
+                        parts.join(" · ")
+                    });
+
+                group = group.child(
+                    row()
+                        .key(format!("wb-subagent-dir-ended-{}", task.id))
+                        .role("button")
+                        .label(format!("查看子代理 {clean_title}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(7.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .cursor(cursor)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            tx.instant();
+                            s.open_subagent_tab(&cid, Some(&open_title));
+                        })
+                        .child(icons::agent_brand_icon(
+                            &task.target_agent_id,
+                            task.target_instance_id.as_deref(),
+                            agent_label,
+                            15.0,
+                            t,
+                        ))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .gap(6.0)
+                                        .center_y()
+                                        .child(
+                                            text(format!("{depth_prefix}{clean_title}"))
+                                                .font(t.ty_ui_medium)
+                                                .color(t.text_primary)
+                                                .truncate()
+                                                .grow(1.0)
+                                                .shrink()
+                                                .min_w(0.0),
+                                        )
+                                        .child(
+                                            text(right_meta)
+                                                .font(t.ty_small)
+                                                .color(if is_failed { t.danger } else { t.text_muted }),
+                                        ),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .font(t.ty_small)
+                                        .color(if is_failed { t.danger } else { t.text_muted })
+                                        .truncate(),
+                                ),
+                        ),
+                );
+            }
+            content = content.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        el().px(8.0).child(
+                            text(format!("已结束 · {}", ended_tasks.len()))
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        ),
+                    )
+                    .child(group),
+            );
+        }
+    }
+
+    if !state.appearance.full_width_page {
+        content = content.max_w(crate::ui::transcript::TRANSCRIPT_DOCK_W);
+    }
+
+    col()
+        .key("wb-subagent-directory-root")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(header)
+        .child(hairline(t.hairline).w_full())
+        .child(
+            col()
+                .key("wb-subagent-dir-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .min_h(0.0)
+                .items_center()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content),
+        )
+}
+
+/// Main conversation subagent tab showing a delegated cross-agent child thread live:
+/// straight from the top multi-tab bar into the centered scrolling transcript + human-only
+/// approval/question card + failed retry bar + floating r=20 follow-up composer.
+pub(crate) fn build_subagent_tab_body(
+    child_thread_id: &str,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let tid = pigcode_protocol::ThreadId(child_thread_id.to_owned());
+    let summary = state.store.thread(&tid);
+    let delegated_meta = state
+        .delegated_tasks_by_thread
+        .values()
+        .flatten()
+        .find(|task| task.child_thread_id.0 == child_thread_id);
+
+    let raw_agent = delegated_meta
+        .map(|d| d.target_agent_id.as_str())
+        .or_else(|| summary.map(|s| s.default_agent_id.as_str()))
+        .unwrap_or("agent");
+    let target_instance_id = delegated_meta
+        .and_then(|d| d.target_instance_id.as_deref())
+        .or_else(|| summary.and_then(|s| s.default_instance_id.as_deref()));
+    let agent_display = display_agent_name(raw_agent);
+
+    let override_model = state
+        .workbench_subagent_model_overrides
+        .get(child_thread_id)
+        .map(String::as_str);
+    let model_label = override_model
+        .or_else(|| delegated_meta.and_then(|d| d.target_model_id.as_deref()))
+        .or_else(|| summary.and_then(|s| s.last_model_id.as_deref()));
+
+    let status = summary
+        .map(|s| s.status)
+        .unwrap_or(pigcode_protocol::ThreadStatus::Idle);
+    let is_running = matches!(
+        status,
+        pigcode_protocol::ThreadStatus::Running
+            | pigcode_protocol::ThreadStatus::Queued
+            | pigcode_protocol::ThreadStatus::WaitingApproval
+    ) || delegated_meta.is_some_and(|d| !d.status.is_terminal());
+    let is_failed = status == pigcode_protocol::ThreadStatus::Failed
+        || delegated_meta.is_some_and(|d| {
+            d.status == pigcode_protocol::DelegatedTaskStatus::Failed
+        });
+    let has_worktree =
+        delegated_meta.is_some_and(|d| d.isolation == "worktree" || d.worktree_id.is_some());
+
+    let transcript = col()
+        .key(format!("wb-subagent-scroll-{child_thread_id}"))
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: true })
+        .child(crate::ui::transcript::build_subagent_workbench_transcript(
+            child_thread_id,
+            state,
+            t,
+        ));
+
+    // Pending human approval / question card for this child thread (human-only approval boundary!).
+    let pending_banner = state
+        .store
+        .timeline(&tid)
+        .and_then(|tl| tl.pending_requests.first())
+        .map(|req| build_subagent_pending_request_card(child_thread_id, req, t));
+
+    // Quick failure retry bar when the child failed (e.g. rate-limit / quota), pairing cleanly
+    // with the inline model selector below so users can switch model and retry in 1 click.
+    let retry_banner = if is_failed && !is_running {
+        let retry_cid = child_thread_id.to_owned();
+        Some(
+            row()
+                .key(format!("wb-subagent-retry-bar-{child_thread_id}"))
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .radius(12.0)
+                .fill(t.danger.alpha(0.08))
+                .border(0.5, t.danger.alpha(0.28))
+                .child(icon(&icons::INFO_CIRCLE, 13.0).color(t.danger))
+                .child(
+                    text("运行失败，可切换下方模型后一键重试")
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .key(format!("wb-subagent-retry-btn-{child_thread_id}"))
+                        .role("button")
+                        .label("重试子代理任务")
+                        .px(10.0)
+                        .h(24.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(999.0)
+                        .fill(t.primary_bg)
+                        .cursor(t.interactive_cursor())
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press(move |s: &mut DesktopState| s.retry_subagent_task(&retry_cid))
+                        .child(icon(&icons::REFRESH, 11.0).color(t.primary_fg))
+                        .child(text("重试").font(t.ty_small).color(t.primary_fg)),
+                ),
+        )
+    } else {
+        None
+    };
+
+    // Available models for this child Agent's instance so the user can override model directly
+    // from the Workbench composer.
+    let host_id = summary
+        .map(|s| s.host_id.clone())
+        .unwrap_or_else(|| state.active_thread_host_id());
+    let agent_models: Vec<String> = state
+        .store
+        .host_slot(&host_id)
+        .and_then(|slot| {
+            slot.agents
+                .iter()
+                .find(|a| {
+                    target_instance_id.is_some_and(|id| a.id == id)
+                        || a.agent_id.eq_ignore_ascii_case(raw_agent)
+                })
+                .map(|a| a.models.iter().map(|m| m.id.clone()).collect())
+        })
+        .unwrap_or_default();
+
+    let model_picker_anchor = format!("wb-subagent-model-btn-{child_thread_id}");
+    let picker_open = state.workbench_subagent_model_picker_open.as_deref()
+        == Some(child_thread_id);
+    if picker_open && !agent_models.is_empty() {
+        let mut menu = col()
+            .key(format!("wb-subagent-model-menu-{child_thread_id}"))
+            .w(240.0)
+            .max_h(220.0)
+            .padding(4.0)
+            .gap(1.0)
+            .radius(10.0)
+            .fill(t.elevated_bg)
+            .border(1.0, t.hairline)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for m_id in &agent_models {
+            let selected = model_label == Some(m_id.as_str());
+            let set_cid = child_thread_id.to_owned();
+            let set_model = m_id.clone();
+            let mut item = row()
+                .key(format!("wb-subagent-model-opt-{m_id}"))
+                .role("option")
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .cursor(t.interactive_cursor())
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    s.workbench_subagent_model_overrides
+                        .insert(set_cid.clone(), set_model.clone());
+                    s.workbench_subagent_model_picker_open = None;
+                })
+                .child(
+                    text(compact_model_label(m_id).to_owned())
+                        .font(t.ty_small)
+                        .color(t.text_primary)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                );
+            if selected {
+                item = item.child(icon(&icons::CHECK, 11.5).color(t.text_primary));
+            } else {
+                item = item.hover(t.hover).press(t.selected);
+            }
+            menu = menu.child(item);
+        }
+        layer.push(scrim("wb-subagent-model-scrim", |s: &mut DesktopState| {
+            s.workbench_subagent_model_picker_open = None;
+        }));
+        layer.push(popover::anchored(
+            &t.kit,
+            menu,
+            &model_picker_anchor,
+            Placement::TopEnd,
+            6.0,
+        ));
+    }
+
+    // Unified r=20 floating capsule composer matching the main conversation composer 1:1
+    // (`t.composer_bg`, `0.5px t.control_border`, borderless inline text input on the left,
+    // quiet Agent+Model selector pill + 24px circular Send/Stop action on the right).
+    let fallback_edit = rune::TextEdit::new("");
+    let draft_ref = state
+        .workbench_subagent_drafts
+        .get(child_thread_id)
+        .unwrap_or(&fallback_edit);
+    let can_send = !draft_ref.text.trim().is_empty();
+    let edit_cid = child_thread_id.to_owned();
+    let submit_cid = child_thread_id.to_owned();
+    let btn_cid = child_thread_id.to_owned();
+    let stop_btn_cid = child_thread_id.to_owned();
+    let toggle_picker_cid = child_thread_id.to_owned();
+
+    let mut right_cluster = row().gap(6.0).center_y();
+    if has_worktree {
+        let diff_cid = child_thread_id.to_owned();
+        right_cluster = right_cluster.child(
+            row()
+                .key(format!("wb-subagent-diff-{child_thread_id}"))
+                .role("button")
+                .label("查看 Worktree 改动")
+                .help("在右侧工作台查看 Worktree 改动")
+                .help_above()
+                .h(26.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(13.0)
+                .fill(Color::TRANSPARENT)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| s.open_subagent_worktree_diff(&diff_cid))
+                .child(icon(&icons::DIFF_PM, 12.5).color(t.text_secondary))
+                .child(text("改动").font(t.ty_small).color(t.text_secondary)),
+        );
+    }
+    if !agent_models.is_empty() {
+        let active_model_short = model_label
+            .map(compact_model_label)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(agent_display);
+        let mut model_pill = row()
+            .key(model_picker_anchor)
+            .role("button")
+            .label("切换子代理模型")
+            .help("切换子代理模型")
+            .help_above()
+            .h(26.0)
+            .px(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(13.0)
+            .fill(if picker_open {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                if s.workbench_subagent_model_picker_open.as_deref()
+                    == Some(toggle_picker_cid.as_str())
+                {
+                    s.workbench_subagent_model_picker_open = None;
+                } else {
+                    s.workbench_subagent_model_picker_open = Some(toggle_picker_cid.clone());
+                }
+            })
+            .child(icons::agent_brand_icon(
+                raw_agent,
+                target_instance_id,
+                agent_display,
+                14.0,
+                t,
+            ))
+            .child(
+                text(active_model_short.to_owned())
+                    .font(t.ty_ui_medium)
+                    .color(t.text_primary)
+                    .truncate()
+                    .max_w(168.0),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 10.5).color(t.text_muted));
+        if !picker_open {
+            model_pill = model_pill.hover(t.hover).press(t.selected);
+        }
+        right_cluster = right_cluster.child(model_pill);
+    }
+
+    let action_btn = if is_running && !can_send {
+        el().key(format!("wb-subagent-send-{child_thread_id}"))
+            .role("button")
+            .label("停止子代理")
+            .help("停止子代理")
+            .help_above()
+            .size(24.0, 24.0)
+            .radius(12.0)
+            .center()
+            .fill(t.primary_bg)
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                s.interrupt_subagent(&stop_btn_cid);
+            })
+            .child(el().size(8.0, 8.0).radius(1.5).fill(t.primary_fg))
+    } else if can_send {
+        el().key(format!("wb-subagent-send-{child_thread_id}"))
+            .role("button")
+            .label("发送给子代理")
+            .help("发送")
+            .help_above()
+            .size(24.0, 24.0)
+            .radius(12.0)
+            .center()
+            .fill(t.primary_bg)
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                s.send_message_to_subagent(&btn_cid);
+            })
+            .child(icon(&icons::ARROW_UP, 13.0).color(t.primary_fg))
+    } else {
+        el().key(format!("wb-subagent-send-{child_thread_id}"))
+            .role("button")
+            .label("发送给子代理")
+            .help("发送")
+            .help_above()
+            .size(24.0, 24.0)
+            .radius(12.0)
+            .center()
+            .fill(t.selected)
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                s.send_message_to_subagent(&btn_cid);
+            })
+            .child(icon(&icons::ARROW_UP, 13.0).color(t.text_muted))
+    };
+    right_cluster = right_cluster.child(action_btn);
+
+    let composer_card = row()
+        .key(format!("wb-subagent-composer-{child_thread_id}"))
+        .w_full()
+        .min_w(0.0)
+        .min_h(42.0)
+        .pl(14.0)
+        .pr(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(20.0)
+        .fill(t.composer_bg)
+        .border(0.5, t.control_border)
+        .child(
+            el().grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    TextInput::new(draft_ref)
+                        .plain()
+                        .label("向子代理发送消息")
+                        .placeholder("向此子代理发送补充指令…")
+                        .width(None)
+                        .on_edit(move |s: &mut DesktopState| {
+                            s.workbench_subagent_drafts
+                                .entry(edit_cid.clone())
+                                .or_insert_with(|| rune::TextEdit::new(""))
+                        })
+                        .on_submit(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.send_message_to_subagent(&submit_cid);
+                        })
+                        .build(&t.kit)
+                        .key(format!("wb-subagent-input-{child_thread_id}")),
+                ),
+        )
+        .child(right_cluster);
+
+    let mut dock_inner = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .children(pending_banner)
+        .children(retry_banner)
+        .child(composer_card);
+    if !state.appearance.full_width_page {
+        dock_inner = dock_inner.max_w(crate::ui::transcript::TRANSCRIPT_DOCK_W);
+    }
+
+    let bottom_dock = col()
+        .w_full()
+        .px(24.0)
+        .pt(8.0)
+        .pb(12.0)
+        .items_center()
+        .child(dock_inner);
+
+    col()
+        .key(format!("wb-subagent-root-{child_thread_id}"))
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(transcript)
+        .child(bottom_dock)
+}
+
+fn build_subagent_pending_request_card(
+    child_thread_id: &str,
+    req: &pigcode_protocol::PendingRequestView,
+    t: &PigcodeTheme,
+) -> El {
+    let mut card = col()
+        .key(format!("wb-subagent-req-{}", req.id.0))
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .radius(14.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border);
+
+    match req.kind {
+        pigcode_protocol::PendingRequestKind::Approval => {
+            let tool_name = req
+                .approval
+                .as_ref()
+                .map(|a| a.tool_name.as_str())
+                .unwrap_or("工具调用");
+            let detail = req
+                .approval
+                .as_ref()
+                .and_then(|a| a.command.as_deref().or(a.summary.as_deref()))
+                .unwrap_or("");
+            let cid_once = child_thread_id.to_owned();
+            let rid_once = req.id.clone();
+            let cid_sess = child_thread_id.to_owned();
+            let rid_sess = req.id.clone();
+            let cid_deny = child_thread_id.to_owned();
+            let rid_deny = req.id.clone();
+
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.warning))
+                    .child(
+                        text(format!("子代理请求人工审批：{tool_name}"))
+                            .font(t.ty_caption)
+                            .color(t.text_primary)
+                            .truncate(),
+                    ),
+            );
+            if !detail.is_empty() {
+                card = card.child(
+                    text(detail.to_owned())
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+            }
+            let mut btns = row().gap(6.0).center_y().child(
+                el().key(format!("wb-sub-allow-once-{}", req.id.0))
+                    .role("button")
+                    .h(24.0)
+                    .px(9.0)
+                    .radius(5.0)
+                    .center()
+                    .fill(t.text_primary)
+                    .cursor(t.interactive_cursor())
+                    .on_press(move |s: &mut DesktopState| {
+                        s.respond_subagent_approval(
+                            &cid_once,
+                            rid_once.clone(),
+                            pigcode_protocol::ApprovalDecision::AllowOnce,
+                        );
+                    })
+                    .child(text("允许一次").font(t.ty_small).color(t.content_bg)),
+            );
+            if req.approval.as_ref().is_some_and(|a| a.allows_session_grant) {
+                btns = btns.child(
+                    el().key(format!("wb-sub-allow-sess-{}", req.id.0))
+                        .role("button")
+                        .h(24.0)
+                        .px(9.0)
+                        .radius(5.0)
+                        .center()
+                        .border(0.5, t.control_border)
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.respond_subagent_approval(
+                                &cid_sess,
+                                rid_sess.clone(),
+                                pigcode_protocol::ApprovalDecision::AllowForSession,
+                            );
+                        })
+                        .child(text("本会话允许").font(t.ty_small).color(t.text_primary)),
+                );
+            }
+            btns = btns.child(
+                el().key(format!("wb-sub-deny-{}", req.id.0))
+                    .role("button")
+                    .h(24.0)
+                    .px(9.0)
+                    .radius(5.0)
+                    .center()
+                    .border(0.5, t.control_border)
+                    .cursor(t.interactive_cursor())
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.respond_subagent_approval(
+                            &cid_deny,
+                            rid_deny.clone(),
+                            pigcode_protocol::ApprovalDecision::Deny,
+                        );
+                    })
+                    .child(text("拒绝").font(t.ty_small).color(t.danger)),
+            );
+            card.child(btns)
+        }
+        pigcode_protocol::PendingRequestKind::Question => {
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.warning))
+                    .child(
+                        text("子代理等待确认问题")
+                            .font(t.ty_caption)
+                            .color(t.text_primary),
+                    ),
+            );
+            if let Some(q) = req.questions.as_ref().and_then(|list| list.first()) {
+                card = card.child(
+                    text(q.question.clone())
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+                let mut opts_row = row().gap(6.0).wrap();
+                for opt in &q.options {
+                    let cid_q = child_thread_id.to_owned();
+                    let rid_q = req.id.clone();
+                    let qid = q.id.clone();
+                    let label = opt.label.clone();
+                    let btn_label = opt.label.clone();
+                    opts_row = opts_row.child(
+                        el().key(format!("wb-sub-qopt-{}-{}", req.id.0, label))
+                            .role("button")
+                            .h(24.0)
+                            .px(9.0)
+                            .radius(5.0)
+                            .center()
+                            .border(0.5, t.control_border)
+                            .cursor(t.interactive_cursor())
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.answer_subagent_question(
+                                    &cid_q,
+                                    rid_q.clone(),
+                                    qid.clone(),
+                                    label.clone(),
+                                );
+                            })
+                            .child(text(btn_label).font(t.ty_small).color(t.text_primary)),
+                    );
+                }
+                card = card.child(opts_row);
+            }
+            card
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{looks_like_url, normalize_browser_url};
+    use crate::state::DesktopState;
+    use pigcode_protocol::{
+        DelegatedTaskStatus, DelegatedTaskView, DelegatedTaskWorkState, HostId, ThreadId,
+    };
 
     #[test]
     fn bare_domains_normalize_to_https_while_code_paths_stay_file_queries() {
@@ -3200,6 +4204,395 @@ mod tests {
         assert_eq!(
             normalize_browser_url("https://www.baidu.com/"),
             "https://www.baidu.com/"
+        );
+    }
+
+    #[test]
+    fn subagent_workbench_tab_opens_counts_active_and_renders_cleanly() {
+        use pigcode_protocol::{RunId, WorktreeId};
+
+        let mut state = DesktopState::default();
+        let parent_id = state
+            .active_thread()
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| "parent-thread".to_owned());
+        let child_id = "sub-child-1".to_owned();
+
+        state.delegated_tasks_by_thread.insert(
+            parent_id.clone(),
+            vec![
+                DelegatedTaskView {
+                    id: "task-1".to_owned(),
+                    parent_thread_id: ThreadId(parent_id.clone()),
+                    parent_run_id: RunId("run-parent-1".to_owned()),
+                    child_thread_id: ThreadId(child_id.clone()),
+                    child_run_id: Some(RunId("run-child-1".to_owned())),
+                    tool_call_id: "call-1".to_owned(),
+                    title: "审查代码".to_owned(),
+                    role: Some("reviewer".to_owned()),
+                    target_agent_id: "claude".to_owned(),
+                    target_instance_id: Some("claude:default".to_owned()),
+                    target_model_id: Some("claude-sonnet-4-5".to_owned()),
+                    isolation: "worktree".to_owned(),
+                    worktree_id: Some(WorktreeId("wt-demo".to_owned())),
+                    worktree_branch: Some("pigcode/subagent-review".to_owned()),
+                    parent_task_id: None,
+                    depth: 1,
+                    status: DelegatedTaskStatus::Running,
+                    work_state: DelegatedTaskWorkState::Working,
+                    pending_kind: None,
+                    current_activity: Some("Read src/lib.rs".to_owned()),
+                    step_count: Some(3),
+                    duration_ms: Some(12_000),
+                    total_tokens: Some(4_200),
+                    result_summary: None,
+                    error_message: None,
+                    created_at: "2026-12-09T10:00:00Z".to_owned(),
+                    updated_at: "2026-12-09T10:00:10Z".to_owned(),
+                    completed_at: None,
+                },
+                DelegatedTaskView {
+                    id: "task-2".to_owned(),
+                    parent_thread_id: ThreadId(parent_id.clone()),
+                    parent_run_id: RunId("run-parent-1".to_owned()),
+                    child_thread_id: ThreadId("sub-child-2".to_owned()),
+                    child_run_id: Some(RunId("run-child-2".to_owned())),
+                    tool_call_id: "call-2".to_owned(),
+                    title: "已完成子任务".to_owned(),
+                    role: None,
+                    target_agent_id: "codex".to_owned(),
+                    target_instance_id: None,
+                    target_model_id: None,
+                    isolation: "shared".to_owned(),
+                    worktree_id: None,
+                    worktree_branch: None,
+                    parent_task_id: None,
+                    depth: 1,
+                    status: DelegatedTaskStatus::Completed,
+                    work_state: DelegatedTaskWorkState::ResultAvailable,
+                    pending_kind: None,
+                    current_activity: None,
+                    step_count: Some(2),
+                    duration_ms: Some(4_500),
+                    total_tokens: Some(1_100),
+                    result_summary: Some("全部通过".to_owned()),
+                    error_message: None,
+                    created_at: "2026-12-09T09:50:00Z".to_owned(),
+                    updated_at: "2026-12-09T09:55:00Z".to_owned(),
+                    completed_at: Some("2026-12-09T09:55:00Z".to_owned()),
+                },
+            ],
+        );
+
+        assert_eq!(state.active_delegated_subagent_count(&parent_id), 1);
+        assert!(state.is_delegated_child_thread(&child_id));
+        assert!(!state.is_delegated_child_thread(&parent_id));
+
+        state.local_host_id = Some(HostId("local".to_owned()));
+        state.open_subagent_tab(&child_id, Some("Claude Code · 审查代码"));
+
+        assert_eq!(state.active_thread_tab, format!("subagent:{child_id}"));
+        assert!(state.workbench_subagent_drafts.contains_key(&child_id));
+
+        let env = rune::Env::new(true, 2.0);
+        let mut rt = rune::Runtime::new(state, crate::view, (1360.0, 820.0), env);
+        rt.state.thread_details_open = true;
+        rt.frame(0.0);
+        assert!(
+            rt.find("thread-tab-main").is_some(),
+            "main conversation tab must stay visible in thread header"
+        );
+        assert!(
+            rt.find(&format!("thread-tab-subagent-{child_id}")).is_some(),
+            "active subagent must render as a tab directly in the main conversation header"
+        );
+        assert!(
+            rt.find(&format!("wb-subagent-diff-{child_id}")).is_some(),
+            "worktree-isolated subagent header must expose 查看改动 button"
+        );
+
+        // Switch back to main conversation tab to verify ZCode Status Capsule + Activity Popover.
+        rt.click("thread-tab-main");
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_thread_tab, "main");
+        assert!(
+            rt.find("composer-subagent-status-bar").is_some(),
+            "active thread with delegated tasks must render ZCode status capsule above composer"
+        );
+        assert!(
+            rt.find("composer-subagent-capsule-btn").is_some(),
+            "status bar must render compact ZCode Status Capsule button"
+        );
+
+        // Clicking the ZCode Status Capsule opens the anchored Activity Popover with Directory link.
+        rt.click("composer-subagent-capsule-btn");
+        rt.frame(0.0);
+        assert!(
+            rt.state.composer_subagent_popover_open,
+            "clicking ZCode Status Capsule must open Activity Popover"
+        );
+        assert!(
+            rt.find("composer-subagent-activity-popover").is_some(),
+            "opening capsule must mount ZCode Activity Popover"
+        );
+        assert!(
+            rt.find("composer-subagent-dir-btn").is_some(),
+            "Activity Popover must expose bottom Subagent Directory button"
+        );
+
+        // Clicking the bottom Subagent Directory entry opens the Directory tab in the main header.
+        rt.click("composer-subagent-dir-btn");
+        rt.frame(0.0);
+        assert!(
+            !rt.state.composer_subagent_popover_open,
+            "opening Subagent Directory must dismiss the activity popover"
+        );
+        assert_eq!(rt.state.active_thread_tab, "subagent-directory");
+        assert!(
+            rt.find("thread-tab-subagent-directory").is_some(),
+            "Subagent Directory must render as a tab in the main conversation header"
+        );
+        assert!(
+            rt.find("wb-subagent-directory-root").is_some(),
+            "main pane must render ZCode Subagent Directory tab body"
+        );
+        assert!(rt.find("wb-subagent-dir-active-task-1").is_some());
+        assert!(rt.find("wb-subagent-dir-ended-task-2").is_some());
+
+        // Switch back to main conversation tab and verify pending child approval surfaces above
+        // the main composer.
+        rt.click("thread-tab-main");
+        rt.frame(0.0);
+        let req_id = pigcode_protocol::RequestId("req-sub-approval-1".to_owned());
+        rt.state.store.apply_event_for_host(
+            &HostId("local".to_owned()),
+            pigcode_protocol::HostEvent::RequestPending {
+                request: pigcode_protocol::PendingRequestView {
+                    id: req_id.clone(),
+                    thread_id: ThreadId(child_id.clone()),
+                    run_id: RunId("run-child".to_owned()),
+                    kind: pigcode_protocol::PendingRequestKind::Approval,
+                    approval: Some(pigcode_protocol::ApprovalPayload {
+                        tool_name: "Bash".to_owned(),
+                        summary: Some("运行单元测试".to_owned()),
+                        command: Some("cargo test".to_owned()),
+                        input: None,
+                        risk_level: None,
+                        allows_session_grant: true,
+                    }),
+                    questions: None,
+                    created_at: "2026-12-10T01:00:00Z".to_owned(),
+                },
+            },
+        );
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.find(&format!("main-subagent-pending-card-{}", req_id.0))
+                .is_some(),
+            "child pending approval must surface directly above the main chat composer"
+        );
+        assert!(
+            rt.find(&format!("main-subagent-allow-once-{}", req_id.0))
+                .is_some()
+        );
+        assert!(
+            rt.find(&format!("main-subagent-deny-{}", req_id.0))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn subagent_mention_and_slash_triggers_handle_cjk_delimiters_and_routing_suffix() {
+        let mut state = DesktopState::default();
+        // Verify Chinese punctuation before `@` (`1）@Rev`) opens MentionPanel cleanly.
+        state.composer.edit.replace_text("1）@Rev");
+        state
+            .composer
+            .edit
+            .set_caret(state.composer.edit.text.len());
+        state.composer.sync_after_change();
+
+        let cands = state.composer.filtered_candidates();
+        let reviewer = cands
+            .iter()
+            .find(|c| c.section_id == "subagents" && c.label == "@Reviewer")
+            .expect("@Reviewer subagent candidate must appear after CJK punctuation delimiter");
+
+        state
+            .composer
+            .apply_candidate_detail(&reviewer.id)
+            .expect("apply @Reviewer pill");
+        state.composer.edit.insert("审查 src/lib.rs");
+        let payload = state
+            .composer
+            .build_submission_payload()
+            .expect("submission payload");
+        assert_eq!(payload.subagent_refs.len(), 1);
+        assert_eq!(payload.subagent_refs[0].name, "Reviewer");
+        assert!(
+            payload
+                .body
+                .contains(crate::composer::SUBAGENT_ROUTING_MARKER),
+            "outgoing prompt must include machine-actionable routing hint"
+        );
+        assert!(payload.body.contains("profile=\"Reviewer\""));
+        assert_eq!(
+            crate::composer::strip_subagent_routing_suffix(&payload.body),
+            "1）@Reviewer 审查 src/lib.rs"
+        );
+
+        // Verify `/` slash trigger also surfaces Subagents (ZCode parity) and inserts atomic pill.
+        state.composer.edit.replace_text("/Exp");
+        state
+            .composer
+            .edit
+            .set_caret(state.composer.edit.text.len());
+        state.composer.sync_after_change();
+        let slash_cands = state.composer.filtered_candidates();
+        let explore_slash = slash_cands
+            .iter()
+            .find(|c| c.section_id == "subagents" && c.label == "@Explore")
+            .expect("@Explore subagent candidate must appear under slash subagents section");
+        state
+            .composer
+            .apply_candidate_detail(&explore_slash.id)
+            .expect("apply /Explore pill");
+        state.composer.edit.insert("梳理代码结构");
+        let slash_payload = state
+            .composer
+            .build_submission_payload()
+            .expect("slash subagent payload");
+        assert_eq!(slash_payload.subagent_refs.len(), 1);
+        assert_eq!(slash_payload.subagent_refs[0].name, "Explore");
+        assert_eq!(
+            crate::composer::strip_subagent_routing_suffix(&slash_payload.body),
+            "@Explore 梳理代码结构"
+        );
+    }
+
+    #[test]
+    fn settings_subagents_page_crud_permissions_and_light_dark_headless_render() {
+        use crate::state::SettingsSection;
+
+        for dark in [false, true] {
+            let mut state = DesktopState::default();
+            state.open_settings(SettingsSection::Subagents);
+            let env = rune::Env::new(dark, 2.0);
+            let mut rt = rune::Runtime::new(state, crate::view, (1280.0, 820.0), env);
+            rt.frame(0.0);
+            assert!(rt.find("settings-subagents-page").is_some());
+            assert!(rt.find("settings-subagent-row-builtin:explore").is_some());
+            assert!(rt.find("settings-subagent-row-builtin:reviewer").is_some());
+            assert!(rt.find("settings-subagent-row-builtin:general").is_some());
+        }
+
+        // Open simplified single-screen editor: advanced tool grid is collapsed by default,
+        // and expands cleanly on clicking `高级选项`.
+        let mut state = DesktopState::default();
+        state.open_settings(SettingsSection::Subagents);
+        state.open_subagent_editor_new();
+        let env = rune::Env::new(false, 2.0);
+        let mut rt = rune::Runtime::new(state, crate::view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("settings-subagents-editor").is_some());
+        assert!(rt.find("settings-subagent-editor-back").is_some());
+        assert!(rt.find("settings-subagent-model-picker-btn").is_some());
+        assert!(rt.find("settings-subagent-perm-dd").is_some());
+        assert!(
+            rt.find("settings-subagent-tools-grid").is_none(),
+            "advanced 9-tool allowlist must be collapsed by default to keep editor concise"
+        );
+
+        // Open the unified two-column Model Picker popover and verify `自动继承` option renders.
+        rt.click("settings-subagent-model-picker-btn");
+        rt.frame(0.0);
+        assert!(
+            rt.find("settings-subagent-model-picker-popover").is_some(),
+            "clicking 模型 trigger must open the two-column subagent model picker popover"
+        );
+        assert!(
+            rt.find("settings-subagent-mp-auto").is_some(),
+            "subagent model picker popover must include one-click 自动继承"
+        );
+        rt.click("settings-subagent-mp-auto");
+        rt.frame(0.0);
+        assert!(
+            rt.find("settings-subagent-model-picker-popover").is_none(),
+            "selecting 自动继承 must close the model picker popover"
+        );
+
+        rt.click("settings-subagent-advanced-toggle");
+        rt.state.subagent_editor.tools_mode_custom = true;
+        rt.state.subagent_editor.allowed_tools = vec!["Read".into(), "Grep".into(), "Glob".into()];
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.find("settings-subagent-tools-grid").is_some(),
+            "expanding 高级选项 with custom tools must render the 9-tool allowlist grid"
+        );
+
+        rt.state.subagent_editor.name.replace_text("Security");
+        rt.state
+            .subagent_editor
+            .description
+            .replace_text("专注安全审计与权限检查");
+        rt.state.subagent_editor.target_agent_id = "claude".to_owned();
+        rt.state
+            .subagent_editor
+            .target_model_id
+            .replace_text("opencode-go/deepseek-v4.1-flash");
+        rt.state.subagent_editor.isolation = "worktree".to_owned();
+        rt.state.subagent_editor.permission_mode = "plan".to_owned();
+        rt.state.subagent_editor.read_only = true;
+        rt.state.toggle_subagent_editor_tool("WebSearch");
+        rt.state
+            .subagent_editor
+            .system_prompt
+            .replace_text("Audit auth boundaries and SQL injection.");
+        rt.state.save_subagent_editor();
+
+        assert!(rt.state.subagent_editor.editing_id.is_none());
+        let created = rt
+            .state
+            .subagent_profiles
+            .iter()
+            .find(|p| p.name == "Security")
+            .expect("custom Security profile saved");
+        let created_id = created.id.clone();
+        assert_eq!(created.target_agent_id.as_deref(), Some("claude"));
+        assert_eq!(
+            created.target_model_id.as_deref(),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
+        assert!(created.read_only);
+        assert_eq!(created.permission_mode.as_deref(), Some("plan"));
+        assert_eq!(
+            created.allowed_tools,
+            vec!["Read", "Grep", "Glob", "WebSearch"]
+        );
+        assert!(
+            rt.state
+                .composer
+                .available_subagents
+                .iter()
+                .any(|c| c.name == "Security"),
+            "saved custom subagent must immediately sync to @Subagent composer candidates"
+        );
+
+        // Verify search query filtering activates cleanly when non-empty.
+        rt.state.subagent_search.replace_text("Security");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find(&format!("settings-subagent-row-{created_id}")).is_some());
+        assert!(rt.find("settings-subagent-row-builtin:explore").is_none());
+
+        rt.state.delete_or_reset_subagent_profile(&created_id);
+        assert!(
+            !rt.state
+                .subagent_profiles
+                .iter()
+                .any(|p| p.id == created_id)
         );
     }
 }

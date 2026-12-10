@@ -46,6 +46,7 @@
       "relay.acknowledge",
       "project.list",
       "thread.list",
+      "thread.listSubagents",
       "thread.draftOptions",
       "thread.create",
       "thread.update",
@@ -186,7 +187,10 @@
       "bot.connector.dispatchInbound",
       "bot.channel.create",
       "bot.channel.update",
-      "bot.channel.delete"
+      "bot.channel.delete",
+      "subagent.list",
+      "subagent.upsert",
+      "subagent.delete"
     ],
     "admin": [
       "host.status",

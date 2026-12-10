@@ -21,18 +21,32 @@ use crate::agents::adapter::{
     AgentError, AgentInteractionHandler, ApprovalRequest, ApprovalResolution, BoxFuture,
     CancelSignal, QuestionRequest, QuestionResolution,
 };
+use crate::agents::delegation::{
+    TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK, TOOL_ORCHESTRATOR_CAPABILITIES,
+    TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS,
+};
 use crate::agents::mcp_bridge::{BUILTIN_TOOL_THREAD_READ, MCP_SERVER_NAME};
 use crate::storage::{
     ItemAttribution, NewPendingRequest, NewThreadEvent, PendingRequestStatus, RunStatusUpdate,
     StorageError, StorageHandle,
 };
 
-/// Built-in read-only tool names automatically approved without user interaction (RFC 02 §5.1).
-pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[BUILTIN_TOOL_THREAD_READ];
+/// Built-in Host tools automatically approved without user interaction (RFC 02 §5.1).
+///
+/// Includes read-only `thread_read` and Pigcode's cross-agent orchestration control-plane tools
+/// (which enforce strict permission monotonicity and human-only child tool approvals on the Host).
+pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[
+    BUILTIN_TOOL_THREAD_READ,
+    TOOL_ORCHESTRATOR_CAPABILITIES,
+    TOOL_DELEGATE_TASK,
+    TOOL_TASK_MESSAGE,
+    TOOL_TASK_STATUS,
+    TOOL_TASK_CANCEL,
+    TOOL_CHILD_QUESTION_RESPOND,
+];
 
-/// Returns `true` if `tool_name` refers to Pigcode's built-in read-only tool eligible for automatic
-/// approval (exact `thread_read`, canonical `mcp__pigcode-mcp-bridge__thread_read`, or legacy
-/// reserved `mcp__pigcode__thread_read` — never third-party `*__thread_read`).
+/// Returns `true` if `tool_name` refers to Pigcode's built-in Host tools eligible for automatic
+/// approval (exact name or Pigcode-owned MCP prefixes — never third-party external MCP servers).
 #[must_use]
 pub fn is_auto_approved_tool(tool_name: &str) -> bool {
     let normalized = tool_name.trim().to_ascii_lowercase();
@@ -40,6 +54,11 @@ pub fn is_auto_approved_tool(tool_name: &str) -> bool {
         normalized == *builtin
             || normalized == format!("mcp__{MCP_SERVER_NAME}__{builtin}")
             || normalized == format!("mcp__pigcode__{builtin}")
+            || normalized == format!("mcp__pigcode-orchestrator__{builtin}")
+            || normalized == format!("pigcode-orchestrator__{builtin}")
+            || normalized == format!("pigcode-orchestrator.{builtin}")
+            || normalized == format!("pigcode-orchestrator/{builtin}")
+            || normalized == format!("pigcode-orchestrator_{builtin}")
     })
 }
 

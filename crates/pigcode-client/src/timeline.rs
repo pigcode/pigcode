@@ -8,6 +8,7 @@ use pigcode_protocol::{
     CheckpointId, CheckpointPhase, CheckpointSummary, DeltaKind, ImageAttachmentRef, NoticeLevel,
     PendingRequestKind, PendingRequestView, PlanStep, QuestionAnswer, QuestionItem, RequestId,
     RunId, RunStatus, RunSummary, SkillRef, ThreadContextUsage, ThreadEvent, ThreadEventPayload,
+    ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -103,6 +104,10 @@ pub struct TurnSubagentCall {
     pub prompt: Option<String>,
     pub summary: Option<String>,
     pub status: ToolStatus,
+    pub child_thread_id: Option<ThreadId>,
+    pub target_agent_id: Option<String>,
+    pub target_model_id: Option<String>,
+    pub isolation: Option<String>,
 }
 
 /// Interactive question request/answer pair projected into a [`ProjectedTurn`].
@@ -205,6 +210,18 @@ pub struct TurnFileChange {
     pub removed: usize,
 }
 
+/// Metadata extracted when a turn's `user_text` is an internal system wakeup prompt
+/// synthesized by Pigcode's cross-agent delegation reactor (`[子代理完成通知]` / `[子代理提问通知]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentWakeupInfo {
+    /// Concise Chinese one-line label for the quiet transition strip and turn navigator.
+    pub label: String,
+    /// `true` when woken by a child subagent's pending `AskUserQuestion`.
+    pub is_question: bool,
+    /// Number of subagents referenced in this wakeup notification.
+    pub task_count: usize,
+}
+
 /// Electron-faithful two-layer turn projection: user message + collapsible `work` + final `answer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectedTurn {
@@ -291,6 +308,128 @@ impl ProjectedTurn {
     pub fn grouped_work(&self) -> Vec<WorkEntry> {
         group_summaries(&self.work)
     }
+
+    /// Groups work items while optionally excluding promoted cross-agent delegated subagent cards
+    /// (`child_thread_id.is_some()`) that render permanently outside the collapsible work region.
+    #[must_use]
+    pub fn grouped_work_excluding_promoted_subagents(&self) -> Vec<WorkEntry> {
+        let filtered: Vec<TurnWorkItem> = self
+            .work
+            .iter()
+            .filter(|item| {
+                !matches!(
+                    item,
+                    TurnWorkItem::Subagent { subagent, .. } if subagent.child_thread_id.is_some()
+                )
+            })
+            .cloned()
+            .collect();
+        group_summaries(&filtered)
+    }
+
+    /// Returns all cross-agent delegated subagent calls (`child_thread_id.is_some()`) in this turn
+    /// so UI layers can render them as first-class persistent cards outside the collapsed trace.
+    #[must_use]
+    pub fn delegated_subagents(&self) -> Vec<&TurnSubagentCall> {
+        self.work
+            .iter()
+            .filter_map(|item| match item {
+                TurnWorkItem::Subagent { subagent, .. } if subagent.child_thread_id.is_some() => {
+                    Some(subagent)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns `true` when this turn contains work items beyond promoted cross-agent subagent cards.
+    #[must_use]
+    pub fn has_non_promoted_work(&self) -> bool {
+        self.work.iter().any(|item| {
+            !matches!(
+                item,
+                TurnWorkItem::Subagent { subagent, .. } if subagent.child_thread_id.is_some()
+            )
+        })
+    }
+
+    /// Detects whether this turn was triggered by Pigcode's automatic cross-agent subagent
+    /// completion or question wakeup reactor rather than direct user input.
+    #[must_use]
+    pub fn subagent_wakeup_info(&self) -> Option<SubagentWakeupInfo> {
+        let raw = self.user_text.as_deref()?.trim();
+        if raw.starts_with("[子代理完成通知]") {
+            let titles = extract_wakeup_titles(raw);
+            let count = titles.len().max(1);
+            let label = match titles.as_slice() {
+                [single] => format!("子代理「{single}」已完成 · 自动唤醒继续处理"),
+                many if many.len() > 1 => {
+                    format!("{} 个子代理已完成 · 自动唤醒继续处理", many.len())
+                }
+                _ => "子代理已完成 · 自动唤醒继续处理".to_owned(),
+            };
+            return Some(SubagentWakeupInfo {
+                label,
+                is_question: false,
+                task_count: count,
+            });
+        }
+        if raw.starts_with("[子代理提问通知]") {
+            let title = extract_wakeup_question_title(raw);
+            let label = match title {
+                Some(t) => format!("子代理「{t}」提出待确认问题 · 自动唤醒"),
+                None => "子代理提出待确认问题 · 自动唤醒".to_owned(),
+            };
+            return Some(SubagentWakeupInfo {
+                label,
+                is_question: true,
+                task_count: 1,
+            });
+        }
+        None
+    }
+}
+
+fn extract_wakeup_titles(raw: &str) -> Vec<String> {
+    let mut titles = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        // New inline format: `<subagent_result task_id="..." title="..." ...>`
+        if let Some(rest) = trimmed.strip_prefix("<subagent_result")
+            && let Some(title) = extract_quoted_attr(rest, "title=\"")
+        {
+            titles.push(title);
+            continue;
+        }
+        // Legacy format: `- task_id=... title="..."`
+        if trimmed.starts_with("- task_id=")
+            && let Some(title) = extract_quoted_attr(trimmed, "title=\"")
+        {
+            titles.push(title);
+        }
+    }
+    titles
+}
+
+fn extract_wakeup_question_title(raw: &str) -> Option<String> {
+    if let Some(start) = raw.find('「') {
+        let rest = &raw[start + '「'.len_utf8()..];
+        if let Some(end) = rest.find('」') {
+            let title = rest[..end].trim();
+            if !title.is_empty() {
+                return Some(title.to_owned());
+            }
+        }
+    }
+    extract_quoted_attr(raw, "title=\"")
+}
+
+fn extract_quoted_attr(haystack: &str, key: &str) -> Option<String> {
+    let idx = haystack.find(key)?;
+    let rest = &haystack[idx + key.len()..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_owned())
 }
 
 /// Entry inside a turn's Layer 2 work list after [`group_summaries`] folding.
@@ -802,6 +941,7 @@ impl ThreadTimeline {
                     tool_id,
                     name,
                     prompt,
+                    ..
                 } => {
                     let idx = out.len();
                     out.push(TimelineItem::Subagent {
@@ -818,6 +958,7 @@ impl ThreadTimeline {
                     tool_id,
                     is_error,
                     summary,
+                    ..
                 } => {
                     if let Some(&idx) = subagent_positions.get(tool_id)
                         && let Some(TimelineItem::Subagent {
@@ -1122,6 +1263,10 @@ impl ThreadTimeline {
                     tool_id,
                     name,
                     prompt,
+                    child_thread_id,
+                    target_agent_id,
+                    target_model_id,
+                    isolation,
                 } => {
                     let idx = ensure_turn_for_event(
                         &mut builders,
@@ -1138,6 +1283,10 @@ impl ThreadTimeline {
                         prompt: prompt.clone(),
                         summary: None,
                         status: ToolStatus::Running,
+                        child_thread_id: child_thread_id.clone(),
+                        target_agent_id: target_agent_id.clone(),
+                        target_model_id: target_model_id.clone(),
+                        isolation: isolation.clone(),
                     };
                     if let Some(&pos) = builder.subagent_positions.get(tool_id) {
                         if let Some(TurnWorkItem::Subagent {
@@ -1159,6 +1308,7 @@ impl ThreadTimeline {
                     tool_id,
                     is_error,
                     summary,
+                    child_thread_id,
                 } => {
                     let idx = ensure_turn_for_event(
                         &mut builders,
@@ -1179,6 +1329,9 @@ impl ThreadTimeline {
                             ToolStatus::Completed
                         };
                         subagent.summary = summary.clone();
+                        if child_thread_id.is_some() {
+                            subagent.child_thread_id = child_thread_id.clone();
+                        }
                     }
                 }
                 ThreadEventPayload::ApprovalRequested {
@@ -3942,5 +4095,98 @@ mod tests {
         let bu_counts = summary_counts(&bu_items);
         assert_eq!(bu_counts.browser, 2);
         assert_eq!(summary_icon_kind(&bu_items), SummaryIconKind::Browser);
+    }
+
+    #[test]
+    fn subagent_wakeup_info_and_delegated_subagents_classification() {
+        let mut tl = ThreadTimeline::default();
+        tl.apply_event(mk_event(
+            1,
+            Some("run_1"),
+            "2026-12-10T01:00:00Z",
+            ThreadEventPayload::MessageUser {
+                text: "请审查 src/lib.rs".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+        ));
+        tl.apply_event(mk_event(
+            2,
+            Some("run_1"),
+            "2026-12-10T01:00:01Z",
+            ThreadEventPayload::SubagentStarted {
+                tool_id: "delegate_task_1".into(),
+                name: Some("Claude Code · 只读代码审查".into()),
+                prompt: Some("审查 src/lib.rs".into()),
+                child_thread_id: Some(ThreadId("th_child_1".into())),
+                target_agent_id: Some("claude".into()),
+                target_model_id: Some("opencode-go/glm-5.4".into()),
+                isolation: Some("shared".into()),
+            },
+        ));
+        tl.apply_event(mk_event(
+            3,
+            Some("run_1"),
+            "2026-12-10T01:00:02Z",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+
+        // Wakeup Turn 2 (inline `<subagent_result>` format).
+        tl.apply_event(mk_event(
+            4,
+            Some("run_2"),
+            "2026-12-10T01:00:15Z",
+            ThreadEventPayload::MessageUser {
+                text: "[子代理完成通知]\n以下委派子代理已完成运行：\n\n<subagent_result task_id=\"task_1\" title=\"只读代码审查\" agent=\"claude\" status=\"completed\">\n发现 3 个问题\n</subagent_result>".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+        ));
+        tl.apply_event(mk_event(
+            5,
+            Some("run_2"),
+            "2026-12-10T01:00:16Z",
+            ThreadEventPayload::MessageAssistant {
+                text: "汇总完成".into(),
+                parent_tool_use_id: None,
+            },
+        ));
+        tl.apply_event(mk_event(
+            6,
+            Some("run_2"),
+            "2026-12-10T01:00:17Z",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+
+        // Wakeup Turn 3 (question wakeup).
+        tl.apply_event(mk_event(
+            7,
+            Some("run_3"),
+            "2026-12-10T01:01:00Z",
+            ThreadEventPayload::MessageUser {
+                text: "[子代理提问通知]\n委派子代理「架构方案」向你提出问题".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+        ));
+
+        let turns = tl.projected_turns();
+        assert_eq!(turns.len(), 3);
+        assert!(turns[0].subagent_wakeup_info().is_none());
+        assert_eq!(turns[0].delegated_subagents().len(), 1);
+        assert!(!turns[0].has_non_promoted_work());
+
+        let w1 = turns[1].subagent_wakeup_info().expect("wakeup turn");
+        assert!(!w1.is_question);
+        assert_eq!(w1.task_count, 1);
+        assert_eq!(w1.label, "子代理「只读代码审查」已完成 · 自动唤醒继续处理");
+
+        let w2 = turns[2].subagent_wakeup_info().expect("question wakeup");
+        assert!(w2.is_question);
+        assert_eq!(w2.label, "子代理「架构方案」提出待确认问题 · 自动唤醒");
     }
 }

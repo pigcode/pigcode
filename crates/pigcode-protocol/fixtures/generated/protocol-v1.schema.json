@@ -5349,6 +5349,199 @@
       },
       "type": "object"
     },
+    "DelegatedTaskStatus": {
+      "description": "Lifecycle state of a cross-agent delegated child task.",
+      "enum": [
+        "queued",
+        "starting",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ],
+      "type": "string"
+    },
+    "DelegatedTaskView": {
+      "description": "Summary view of one host-orchestrated cross-agent delegated child task.",
+      "properties": {
+        "childRunId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "childThreadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "completedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "currentActivity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depth": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "durationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "errorMessage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "isolation": {
+          "type": "string"
+        },
+        "parentRunId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "parentTaskId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentThreadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "pendingKind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PendingRequestKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resultSummary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/DelegatedTaskStatus"
+        },
+        "stepCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "targetAgentId": {
+          "type": "string"
+        },
+        "targetInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "toolCallId": {
+          "type": "string"
+        },
+        "totalTokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "workState": {
+          "$ref": "#/$defs/DelegatedTaskWorkState"
+        },
+        "worktreeBranch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktreeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorktreeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "childThreadId",
+        "createdAt",
+        "depth",
+        "id",
+        "isolation",
+        "parentRunId",
+        "parentThreadId",
+        "status",
+        "targetAgentId",
+        "title",
+        "toolCallId",
+        "updatedAt",
+        "workState"
+      ],
+      "type": "object"
+    },
+    "DelegatedTaskWorkState": {
+      "description": "Live progress phase returned by `task_status` and Desktop subagent views.",
+      "enum": [
+        "working",
+        "waiting_for_children",
+        "result_available"
+      ],
+      "type": "string"
+    },
     "DeltaKind": {
       "description": "Stream delta category carried by `thread.delta` notifications.",
       "enum": [
@@ -9322,6 +9515,150 @@
       ],
       "type": "object"
     },
+    "SubagentDeleteParams": {
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "SubagentDeleteResult": {
+      "properties": {
+        "profiles": {
+          "items": {
+            "$ref": "#/$defs/SubagentProfile"
+          },
+          "type": "array"
+        },
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "profiles",
+        "removed"
+      ],
+      "type": "object"
+    },
+    "SubagentListResult": {
+      "properties": {
+        "profiles": {
+          "items": {
+            "$ref": "#/$defs/SubagentProfile"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "profiles"
+      ],
+      "type": "object"
+    },
+    "SubagentProfile": {
+      "description": "Reusable built-in or user-defined subagent role preset configured under `Settings -> 子代理`\nand invokable directly via `@Subagent` or `delegate_task(profile=...)`.",
+      "properties": {
+        "allowedTools": {
+          "description": "Optional ZCode-aligned allowlist of permitted tools (empty = inherit all / 默认所有权限).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "builtin": {
+          "default": false,
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "isolation": {
+          "default": "shared",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "permissionMode": {
+          "description": "Optional explicit permission mode (`\"inherit\"` / `None`, `\"approval-required\"`,\n`\"auto-accept-edits\"`, `\"full-access\"`, or `\"plan\"`). Always clamped against parent ceiling.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "readOnly": {
+          "default": false,
+          "type": "boolean"
+        },
+        "systemPrompt": {
+          "type": "string"
+        },
+        "targetAgentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "description",
+        "id",
+        "name",
+        "systemPrompt"
+      ],
+      "type": "object"
+    },
+    "SubagentUpsertParams": {
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/SubagentProfile"
+        }
+      },
+      "required": [
+        "profile"
+      ],
+      "type": "object"
+    },
+    "SubagentUpsertResult": {
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/SubagentProfile"
+        },
+        "profiles": {
+          "items": {
+            "$ref": "#/$defs/SubagentProfile"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "profile",
+        "profiles"
+      ],
+      "type": "object"
+    },
     "TerminalCloseParams": {
       "properties": {
         "sessionId": {
@@ -10220,6 +10557,22 @@
         },
         {
           "properties": {
+            "childThreadId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ThreadId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "isolation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "subagent-started",
               "type": "string"
@@ -10231,6 +10584,18 @@
               ]
             },
             "prompt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "targetAgentId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "targetModelId": {
               "type": [
                 "string",
                 "null"
@@ -10248,6 +10613,16 @@
         },
         {
           "properties": {
+            "childThreadId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ThreadId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "isError": {
               "type": "boolean"
             },
@@ -10610,6 +10985,31 @@
       ],
       "type": "object"
     },
+    "ThreadListSubagentsParams": {
+      "properties": {
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadListSubagentsResult": {
+      "properties": {
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/DelegatedTaskView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "type": "object"
+    },
     "ThreadRewindParams": {
       "properties": {
         "beforeSeq": {
@@ -10832,6 +11232,16 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "parentThreadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "pendingKind": {
           "anyOf": [
@@ -12460,6 +12870,15 @@
     "commandReceiptResult": {
       "$ref": "#/$defs/CommandReceiptResult"
     },
+    "delegatedTaskStatus": {
+      "$ref": "#/$defs/DelegatedTaskStatus"
+    },
+    "delegatedTaskView": {
+      "$ref": "#/$defs/DelegatedTaskView"
+    },
+    "delegatedTaskWorkState": {
+      "$ref": "#/$defs/DelegatedTaskWorkState"
+    },
     "deltaKind": {
       "$ref": "#/$defs/DeltaKind"
     },
@@ -12865,6 +13284,24 @@
     "skillUpsertResult": {
       "$ref": "#/$defs/SkillUpsertResult"
     },
+    "subagentDeleteParams": {
+      "$ref": "#/$defs/SubagentDeleteParams"
+    },
+    "subagentDeleteResult": {
+      "$ref": "#/$defs/SubagentDeleteResult"
+    },
+    "subagentListResult": {
+      "$ref": "#/$defs/SubagentListResult"
+    },
+    "subagentProfile": {
+      "$ref": "#/$defs/SubagentProfile"
+    },
+    "subagentUpsertParams": {
+      "$ref": "#/$defs/SubagentUpsertParams"
+    },
+    "subagentUpsertResult": {
+      "$ref": "#/$defs/SubagentUpsertResult"
+    },
     "terminalCloseParams": {
       "$ref": "#/$defs/TerminalCloseParams"
     },
@@ -12957,6 +13394,12 @@
     },
     "threadListResult": {
       "$ref": "#/$defs/ThreadListResult"
+    },
+    "threadListSubagentsParams": {
+      "$ref": "#/$defs/ThreadListSubagentsParams"
+    },
+    "threadListSubagentsResult": {
+      "$ref": "#/$defs/ThreadListSubagentsResult"
     },
     "threadRewindParams": {
       "$ref": "#/$defs/ThreadRewindParams"
@@ -13270,6 +13713,9 @@
     "commandReceipt",
     "commandReceiptParams",
     "commandReceiptResult",
+    "delegatedTaskStatus",
+    "delegatedTaskView",
+    "delegatedTaskWorkState",
     "deltaKind",
     "desktopPairPayload",
     "deviceId",
@@ -13405,6 +13851,12 @@
     "skillToggleResult",
     "skillUpsertParams",
     "skillUpsertResult",
+    "subagentDeleteParams",
+    "subagentDeleteResult",
+    "subagentListResult",
+    "subagentProfile",
+    "subagentUpsertParams",
+    "subagentUpsertResult",
     "terminalCloseParams",
     "terminalCloseResult",
     "terminalExitNotification",
@@ -13436,6 +13888,8 @@
     "threadId",
     "threadListParams",
     "threadListResult",
+    "threadListSubagentsParams",
+    "threadListSubagentsResult",
     "threadRewindParams",
     "threadRewindResult",
     "threadRewoundParams",

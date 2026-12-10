@@ -62,14 +62,16 @@ use crate::domain::{
     AgentModelSelection, AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason,
     AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, ApprovalDecision,
     ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase,
-    CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId,
+    CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DelegatedTaskStatus,
+    DelegatedTaskView, DelegatedTaskWorkState, DeltaKind, DeviceId,
     DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
     MAX_MESSAGE_ATTACHMENTS, MOBILE_MAX_IMAGE_BYTES, McpDiscoveredFile, McpProbeSummary,
     McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
     ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
     PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
     QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
-    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadContextUsage, ThreadContextUsageSource,
+    SkillRef, SkillScope, SkillSource, SkillSummary, SubagentProfile, ThreadContextUsage,
+    ThreadContextUsageSource,
     ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, UsageBucketSlice,
     UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown,
     UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus, WorktreeSummary,
@@ -103,13 +105,16 @@ use crate::methods::{
     RunStartParams, RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams,
     SkillDeleteResult, SkillImportParams, SkillImportResult, SkillListParams, SkillListResult,
     SkillReadParams, SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams,
-    SkillUpsertResult, TerminalCloseParams, TerminalCloseResult, TerminalExitNotification,
+    SkillUpsertResult, SubagentDeleteParams, SubagentDeleteResult, SubagentListResult,
+    SubagentUpsertParams, SubagentUpsertResult, TerminalCloseParams, TerminalCloseResult,
+    TerminalExitNotification,
     TerminalOpenParams, TerminalOpenResult, TerminalOutputNotification, TerminalResizeParams,
     TerminalResizeResult, TerminalWriteParams, TerminalWriteResult, ThreadChangedParams,
     ThreadCompactParams, ThreadCompactResult, ThreadContextUsageParams, ThreadCreateParams,
     ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsParams, ThreadDraftOptionsResult,
     ThreadEventParams, ThreadEventsParams, ThreadEventsResult, ThreadForkParams, ThreadForkResult,
-    ThreadListParams, ThreadListResult, ThreadRewindParams, ThreadRewindResult,
+    ThreadListParams, ThreadListResult, ThreadListSubagentsParams, ThreadListSubagentsResult,
+    ThreadRewindParams, ThreadRewindResult,
     ThreadRewoundParams, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams,
     ThreadUnsubscribeResult, ThreadUpdateParams, ThreadUpdateResult, UsageSummaryParams,
     UsageSummaryResult, WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams,
@@ -269,6 +274,10 @@ struct ProtocolV1Schema {
     pending_request_view: PendingRequestView,
     thread_event: ThreadEvent,
     thread_event_payload: ThreadEventPayload,
+    delegated_task_status: DelegatedTaskStatus,
+    delegated_task_work_state: DelegatedTaskWorkState,
+    delegated_task_view: DelegatedTaskView,
+    subagent_profile: SubagentProfile,
     model_effort_option: ModelEffortOption,
     agent_model_option: AgentModelOption,
     agent_instance_origin: AgentInstanceOrigin,
@@ -331,6 +340,8 @@ struct ProtocolV1Schema {
     project_list_result: ProjectListResult,
     thread_list_params: ThreadListParams,
     thread_list_result: ThreadListResult,
+    thread_list_subagents_params: ThreadListSubagentsParams,
+    thread_list_subagents_result: ThreadListSubagentsResult,
     thread_draft_options_params: ThreadDraftOptionsParams,
     thread_draft_options_result: ThreadDraftOptionsResult,
     thread_create_params: ThreadCreateParams,
@@ -483,6 +494,11 @@ struct ProtocolV1Schema {
     agent_defaults_get_result: AgentDefaultsGetResult,
     agent_defaults_set_params: AgentDefaultsSetParams,
     agent_defaults_set_result: AgentDefaultsSetResult,
+    subagent_list_result: SubagentListResult,
+    subagent_upsert_params: SubagentUpsertParams,
+    subagent_upsert_result: SubagentUpsertResult,
+    subagent_delete_params: SubagentDeleteParams,
+    subagent_delete_result: SubagentDeleteResult,
 
     // --- relay.rs ---
     relay_health_response: RelayHealthResponse,
@@ -972,6 +988,10 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "PendingRequestView"
         | "ThreadEvent"
         | "ThreadEventPayload"
+        | "DelegatedTaskStatus"
+        | "DelegatedTaskWorkState"
+        | "DelegatedTaskView"
+        | "SubagentProfile"
         | "ModelEffortOption"
         | "AgentModelOption"
         | "AgentInstanceOrigin"
@@ -1083,6 +1103,8 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "ProjectListResult"
         | "ThreadListParams"
         | "ThreadListResult"
+        | "ThreadListSubagentsParams"
+        | "ThreadListSubagentsResult"
         | "ThreadDraftOptionsParams"
         | "ThreadDraftOptionsResult"
         | "ThreadCreateParams"
@@ -1217,6 +1239,11 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentDefaultsGetResult"
         | "AgentDefaultsSetParams"
         | "AgentDefaultsSetResult"
+        | "SubagentListResult"
+        | "SubagentUpsertParams"
+        | "SubagentUpsertResult"
+        | "SubagentDeleteParams"
+        | "SubagentDeleteResult"
         | "PushRegisterParams"
         | "PushRegisterResult"
         | "PushUnregisterParams"

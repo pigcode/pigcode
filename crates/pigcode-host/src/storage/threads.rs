@@ -75,6 +75,7 @@ impl ThreadRecord {
             id: self.id,
             host_id,
             project_id: self.project_id,
+            parent_thread_id: self.parent_thread_id,
             title: self.title,
             status: self.status,
             pinned: self.pinned,

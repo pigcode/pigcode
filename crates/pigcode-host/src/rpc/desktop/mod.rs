@@ -497,6 +497,15 @@ impl DesktopRpcDispatcher {
         self.inner.events_tx.subscribe()
     }
 
+    /// Returns an [`crate::agents::AgentInstanceResolver`] backed by this dispatcher's live
+    /// settings, credentials, and Agent registry for cross-agent subagent delegation.
+    #[must_use]
+    pub fn delegation_resolver(&self) -> Arc<dyn crate::agents::AgentInstanceResolver> {
+        Arc::new(management::DesktopDelegationResolver::new(Arc::clone(
+            &self.inner,
+        )))
+    }
+
     /// Stops the background event-bridge task, closes remote terminals, and detaches connected peer
     /// and Bot subsystem references.
     pub fn shutdown(&self) {
@@ -600,6 +609,9 @@ impl DesktopRpcDispatcher {
             shared::RELAY_ACKNOWLEDGE => management::relay_acknowledge(&self.inner, &ctx, params),
             shared::PROJECT_LIST => projects::project_list(&self.inner, params).await,
             shared::THREAD_LIST => threads::thread_list(&self.inner, params).await,
+            shared::THREAD_LIST_SUBAGENTS => {
+                threads::thread_list_subagents(&self.inner, params).await
+            }
             shared::THREAD_DRAFT_OPTIONS => {
                 threads::thread_draft_options(&self.inner, params).await
             }
@@ -709,6 +721,9 @@ impl DesktopRpcDispatcher {
             desktop_only::USAGE_SUMMARY => management::usage_summary(&self.inner, params).await,
             desktop_only::AGENT_DEFAULTS_GET => management::agent_defaults_get(&self.inner),
             desktop_only::AGENT_DEFAULTS_SET => management::agent_defaults_set(&self.inner, params),
+            desktop_only::SUBAGENT_LIST => management::subagent_list(&self.inner),
+            desktop_only::SUBAGENT_UPSERT => management::subagent_upsert(&self.inner, params),
+            desktop_only::SUBAGENT_DELETE => management::subagent_delete(&self.inner, params),
 
             // --- Bots & Desktop Activity (shared + desktop-only methods) ---
             other => {

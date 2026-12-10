@@ -931,6 +931,63 @@ enum CheckpointPhase {
   String toJson() => wireValue;
 }
 
+/// Lifecycle state of a cross-agent delegated child task.
+enum DelegatedTaskStatus {
+  queued('queued'),
+  starting('starting'),
+  running('running'),
+  waiting('waiting'),
+  completed('completed'),
+  failed('failed'),
+  cancelled('cancelled'),
+  interrupted('interrupted'),
+  unknown('unknown');
+
+  const DelegatedTaskStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static DelegatedTaskStatus fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Live progress phase returned by `task_status` and Desktop subagent views.
+enum DelegatedTaskWorkState {
+  working('working'),
+  waitingForChildren('waiting_for_children'),
+  resultAvailable('result_available'),
+  unknown('unknown');
+
+  const DelegatedTaskWorkState(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static DelegatedTaskWorkState fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Stream delta category carried by `thread.delta` notifications.
 enum DeltaKind {
   text('text'),
@@ -4576,6 +4633,201 @@ final class CommandReceipt {
   String toString() => 'CommandReceipt(commandId: $commandId, createdAt: $createdAt, result: $result)';
 }
 
+/// Summary view of one host-orchestrated cross-agent delegated child task.
+final class DelegatedTaskView {
+  const DelegatedTaskView({
+    this.childRunId,
+    required this.childThreadId,
+    this.completedAt,
+    required this.createdAt,
+    this.currentActivity,
+    required this.depth,
+    this.durationMs,
+    this.errorMessage,
+    required this.id,
+    required this.isolation,
+    required this.parentRunId,
+    this.parentTaskId,
+    required this.parentThreadId,
+    this.pendingKind,
+    this.resultSummary,
+    this.role,
+    required this.status,
+    this.stepCount,
+    required this.targetAgentId,
+    this.targetInstanceId,
+    this.targetModelId,
+    required this.title,
+    required this.toolCallId,
+    this.totalTokens,
+    required this.updatedAt,
+    required this.workState,
+    this.worktreeBranch,
+    this.worktreeId,
+  });
+
+  factory DelegatedTaskView.fromJson(Map<String, Object?> json) {
+    return DelegatedTaskView(
+      childRunId: readOptionalJsonString(json, 'childRunId'),
+      childThreadId: readJsonString(json, 'childThreadId'),
+      completedAt: readOptionalJsonString(json, 'completedAt'),
+      createdAt: readJsonString(json, 'createdAt'),
+      currentActivity: readOptionalJsonString(json, 'currentActivity'),
+      depth: readJsonInt(json, 'depth'),
+      durationMs: readOptionalJsonInt(json, 'durationMs'),
+      errorMessage: readOptionalJsonString(json, 'errorMessage'),
+      id: readJsonString(json, 'id'),
+      isolation: readJsonString(json, 'isolation'),
+      parentRunId: readJsonString(json, 'parentRunId'),
+      parentTaskId: readOptionalJsonString(json, 'parentTaskId'),
+      parentThreadId: readJsonString(json, 'parentThreadId'),
+      pendingKind: readOptionalJsonEnum(json, 'pendingKind', PendingRequestKind.fromJson),
+      resultSummary: readOptionalJsonString(json, 'resultSummary'),
+      role: readOptionalJsonString(json, 'role'),
+      status: DelegatedTaskStatus.fromJson(readJsonString(json, 'status')),
+      stepCount: readOptionalJsonInt(json, 'stepCount'),
+      targetAgentId: readJsonString(json, 'targetAgentId'),
+      targetInstanceId: readOptionalJsonString(json, 'targetInstanceId'),
+      targetModelId: readOptionalJsonString(json, 'targetModelId'),
+      title: readJsonString(json, 'title'),
+      toolCallId: readJsonString(json, 'toolCallId'),
+      totalTokens: readOptionalJsonInt(json, 'totalTokens'),
+      updatedAt: readJsonString(json, 'updatedAt'),
+      workState: DelegatedTaskWorkState.fromJson(readJsonString(json, 'workState')),
+      worktreeBranch: readOptionalJsonString(json, 'worktreeBranch'),
+      worktreeId: readOptionalJsonString(json, 'worktreeId'),
+    );
+  }
+
+  final RunId? childRunId;
+  final ThreadId childThreadId;
+  final String? completedAt;
+  final String createdAt;
+  final String? currentActivity;
+  final int depth;
+  final int? durationMs;
+  final String? errorMessage;
+  final String id;
+  final String isolation;
+  final RunId parentRunId;
+  final String? parentTaskId;
+  final ThreadId parentThreadId;
+  final PendingRequestKind? pendingKind;
+  final String? resultSummary;
+  final String? role;
+  final DelegatedTaskStatus status;
+  final int? stepCount;
+  final String targetAgentId;
+  final String? targetInstanceId;
+  final String? targetModelId;
+  final String title;
+  final String toolCallId;
+  final int? totalTokens;
+  final String updatedAt;
+  final DelegatedTaskWorkState workState;
+  final String? worktreeBranch;
+  final WorktreeId? worktreeId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (childRunId != null) 'childRunId': childRunId,
+        'childThreadId': childThreadId,
+        if (completedAt != null) 'completedAt': completedAt,
+        'createdAt': createdAt,
+        if (currentActivity != null) 'currentActivity': currentActivity,
+        'depth': depth,
+        if (durationMs != null) 'durationMs': durationMs,
+        if (errorMessage != null) 'errorMessage': errorMessage,
+        'id': id,
+        'isolation': isolation,
+        'parentRunId': parentRunId,
+        if (parentTaskId != null) 'parentTaskId': parentTaskId,
+        'parentThreadId': parentThreadId,
+        if (pendingKind case final value?) 'pendingKind': value.toJson(),
+        if (resultSummary != null) 'resultSummary': resultSummary,
+        if (role != null) 'role': role,
+        'status': status.toJson(),
+        if (stepCount != null) 'stepCount': stepCount,
+        'targetAgentId': targetAgentId,
+        if (targetInstanceId != null) 'targetInstanceId': targetInstanceId,
+        if (targetModelId != null) 'targetModelId': targetModelId,
+        'title': title,
+        'toolCallId': toolCallId,
+        if (totalTokens != null) 'totalTokens': totalTokens,
+        'updatedAt': updatedAt,
+        'workState': workState.toJson(),
+        if (worktreeBranch != null) 'worktreeBranch': worktreeBranch,
+        if (worktreeId != null) 'worktreeId': worktreeId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is DelegatedTaskView &&
+          childRunId == other.childRunId &&
+          childThreadId == other.childThreadId &&
+          completedAt == other.completedAt &&
+          createdAt == other.createdAt &&
+          currentActivity == other.currentActivity &&
+          depth == other.depth &&
+          durationMs == other.durationMs &&
+          errorMessage == other.errorMessage &&
+          id == other.id &&
+          isolation == other.isolation &&
+          parentRunId == other.parentRunId &&
+          parentTaskId == other.parentTaskId &&
+          parentThreadId == other.parentThreadId &&
+          pendingKind == other.pendingKind &&
+          resultSummary == other.resultSummary &&
+          role == other.role &&
+          status == other.status &&
+          stepCount == other.stepCount &&
+          targetAgentId == other.targetAgentId &&
+          targetInstanceId == other.targetInstanceId &&
+          targetModelId == other.targetModelId &&
+          title == other.title &&
+          toolCallId == other.toolCallId &&
+          totalTokens == other.totalTokens &&
+          updatedAt == other.updatedAt &&
+          workState == other.workState &&
+          worktreeBranch == other.worktreeBranch &&
+          worktreeId == other.worktreeId);
+
+  @override
+  int get hashCode => Object.hashAll(<Object?>[
+        childRunId.hashCode,
+        childThreadId.hashCode,
+        completedAt.hashCode,
+        createdAt.hashCode,
+        currentActivity.hashCode,
+        depth.hashCode,
+        durationMs.hashCode,
+        errorMessage.hashCode,
+        id.hashCode,
+        isolation.hashCode,
+        parentRunId.hashCode,
+        parentTaskId.hashCode,
+        parentThreadId.hashCode,
+        pendingKind.hashCode,
+        resultSummary.hashCode,
+        role.hashCode,
+        status.hashCode,
+        stepCount.hashCode,
+        targetAgentId.hashCode,
+        targetInstanceId.hashCode,
+        targetModelId.hashCode,
+        title.hashCode,
+        toolCallId.hashCode,
+        totalTokens.hashCode,
+        updatedAt.hashCode,
+        workState.hashCode,
+        worktreeBranch.hashCode,
+        worktreeId.hashCode,
+      ]);
+
+  @override
+  String toString() => 'DelegatedTaskView(childRunId: $childRunId, childThreadId: $childThreadId, completedAt: $completedAt, createdAt: $createdAt, currentActivity: $currentActivity, depth: $depth, durationMs: $durationMs, errorMessage: $errorMessage, id: $id, isolation: $isolation, parentRunId: $parentRunId, parentTaskId: $parentTaskId, parentThreadId: $parentThreadId, pendingKind: $pendingKind, resultSummary: $resultSummary, role: $role, status: $status, stepCount: $stepCount, targetAgentId: $targetAgentId, targetInstanceId: $targetInstanceId, targetModelId: $targetModelId, title: $title, toolCallId: $toolCallId, totalTokens: $totalTokens, updatedAt: $updatedAt, workState: $workState, worktreeBranch: $worktreeBranch, worktreeId: $worktreeId)';
+}
+
 /// Paired device record returned by `devices.list`.
 final class DeviceSummary {
   const DeviceSummary({
@@ -5671,6 +5923,112 @@ final class SkillSummary {
   String toString() => 'SkillSummary(description: $description, diagnostic: $diagnostic, editable: $editable, enabled: $enabled, fileCount: $fileCount, id: $id, name: $name, pack: $pack, scope: $scope, shadowedBy: $shadowedBy, slug: $slug, source: $source)';
 }
 
+/// Reusable built-in or user-defined subagent role preset configured under `Settings -> 子代理`
+/// and invokable directly via `@Subagent` or `delegate_task(profile=...)`.
+final class SubagentProfile {
+  const SubagentProfile({
+    this.allowedTools = const <String>[],
+    this.builtin = false,
+    required this.description,
+    this.enabled = true,
+    required this.id,
+    this.isolation = 'shared',
+    required this.name,
+    this.permissionMode,
+    this.readOnly = false,
+    required this.systemPrompt,
+    this.targetAgentId,
+    this.targetInstanceId,
+    this.targetModelId,
+  });
+
+  factory SubagentProfile.fromJson(Map<String, Object?> json) {
+    return SubagentProfile(
+      allowedTools: readOptionalJsonList<String>(json, 'allowedTools', (item) => coerceJsonString(item, 'allowedTools')) ?? const <String>[],
+      builtin: readOptionalJsonBool(json, 'builtin') ?? false,
+      description: readJsonString(json, 'description'),
+      enabled: readOptionalJsonBool(json, 'enabled') ?? true,
+      id: readJsonString(json, 'id'),
+      isolation: readOptionalJsonString(json, 'isolation') ?? 'shared',
+      name: readJsonString(json, 'name'),
+      permissionMode: readOptionalJsonString(json, 'permissionMode'),
+      readOnly: readOptionalJsonBool(json, 'readOnly') ?? false,
+      systemPrompt: readJsonString(json, 'systemPrompt'),
+      targetAgentId: readOptionalJsonString(json, 'targetAgentId'),
+      targetInstanceId: readOptionalJsonString(json, 'targetInstanceId'),
+      targetModelId: readOptionalJsonString(json, 'targetModelId'),
+    );
+  }
+
+  final List<String> allowedTools;
+  final bool builtin;
+  final String description;
+  final bool enabled;
+  final String id;
+  final String isolation;
+  final String name;
+  final String? permissionMode;
+  final bool readOnly;
+  final String systemPrompt;
+  final String? targetAgentId;
+  final String? targetInstanceId;
+  final String? targetModelId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (allowedTools.isNotEmpty) 'allowedTools': allowedTools,
+        'builtin': builtin,
+        'description': description,
+        'enabled': enabled,
+        'id': id,
+        'isolation': isolation,
+        'name': name,
+        if (permissionMode != null) 'permissionMode': permissionMode,
+        'readOnly': readOnly,
+        'systemPrompt': systemPrompt,
+        if (targetAgentId != null) 'targetAgentId': targetAgentId,
+        if (targetInstanceId != null) 'targetInstanceId': targetInstanceId,
+        if (targetModelId != null) 'targetModelId': targetModelId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SubagentProfile &&
+          jsonDeepEquals(allowedTools, other.allowedTools) &&
+          builtin == other.builtin &&
+          description == other.description &&
+          enabled == other.enabled &&
+          id == other.id &&
+          isolation == other.isolation &&
+          name == other.name &&
+          permissionMode == other.permissionMode &&
+          readOnly == other.readOnly &&
+          systemPrompt == other.systemPrompt &&
+          targetAgentId == other.targetAgentId &&
+          targetInstanceId == other.targetInstanceId &&
+          targetModelId == other.targetModelId);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(allowedTools),
+        builtin.hashCode,
+        description.hashCode,
+        enabled.hashCode,
+        id.hashCode,
+        isolation.hashCode,
+        name.hashCode,
+        permissionMode.hashCode,
+        readOnly.hashCode,
+        systemPrompt.hashCode,
+        targetAgentId.hashCode,
+        targetInstanceId.hashCode,
+        targetModelId.hashCode,
+      );
+
+  @override
+  String toString() => 'SubagentProfile(allowedTools: $allowedTools, builtin: $builtin, description: $description, enabled: $enabled, id: $id, isolation: $isolation, name: $name, permissionMode: $permissionMode, readOnly: $readOnly, systemPrompt: $systemPrompt, targetAgentId: $targetAgentId, targetInstanceId: $targetInstanceId, targetModelId: $targetModelId)';
+}
+
 /// Real-time and cumulative context window telemetry for a conversation thread.
 final class ThreadContextUsage {
   const ThreadContextUsage({
@@ -5851,6 +6209,7 @@ final class ThreadSummary {
     this.lastModelId,
     this.lastRunId,
     required this.latestSeq,
+    this.parentThreadId,
     this.pendingKind,
     required this.permissionMode,
     required this.pinned,
@@ -5875,6 +6234,7 @@ final class ThreadSummary {
       lastModelId: readOptionalJsonString(json, 'lastModelId'),
       lastRunId: readOptionalJsonString(json, 'lastRunId'),
       latestSeq: readJsonInt(json, 'latestSeq'),
+      parentThreadId: readOptionalJsonString(json, 'parentThreadId'),
       pendingKind: readOptionalJsonEnum(json, 'pendingKind', PendingRequestKind.fromJson),
       permissionMode: PermissionMode.fromJson(readJsonString(json, 'permissionMode')),
       pinned: readJsonBool(json, 'pinned'),
@@ -5898,6 +6258,7 @@ final class ThreadSummary {
   final String? lastModelId;
   final RunId? lastRunId;
   final int latestSeq;
+  final ThreadId? parentThreadId;
   final PendingRequestKind? pendingKind;
   final PermissionMode permissionMode;
   final bool pinned;
@@ -5920,6 +6281,7 @@ final class ThreadSummary {
         if (lastModelId != null) 'lastModelId': lastModelId,
         if (lastRunId != null) 'lastRunId': lastRunId,
         'latestSeq': latestSeq,
+        if (parentThreadId != null) 'parentThreadId': parentThreadId,
         if (pendingKind case final value?) 'pendingKind': value.toJson(),
         'permissionMode': permissionMode.toJson(),
         'pinned': pinned,
@@ -5946,6 +6308,7 @@ final class ThreadSummary {
           lastModelId == other.lastModelId &&
           lastRunId == other.lastRunId &&
           latestSeq == other.latestSeq &&
+          parentThreadId == other.parentThreadId &&
           pendingKind == other.pendingKind &&
           permissionMode == other.permissionMode &&
           pinned == other.pinned &&
@@ -5959,7 +6322,7 @@ final class ThreadSummary {
           worktreeId == other.worktreeId);
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll(<Object?>[
         archived.hashCode,
         defaultAgentId.hashCode,
         defaultInstanceId.hashCode,
@@ -5969,6 +6332,7 @@ final class ThreadSummary {
         lastModelId.hashCode,
         lastRunId.hashCode,
         latestSeq.hashCode,
+        parentThreadId.hashCode,
         pendingKind.hashCode,
         permissionMode.hashCode,
         pinned.hashCode,
@@ -5980,10 +6344,10 @@ final class ThreadSummary {
         unread.hashCode,
         updatedAt.hashCode,
         worktreeId.hashCode,
-      );
+      ]);
 
   @override
-  String toString() => 'ThreadSummary(archived: $archived, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, hostId: $hostId, id: $id, lastAgentId: $lastAgentId, lastModelId: $lastModelId, lastRunId: $lastRunId, latestSeq: $latestSeq, pendingKind: $pendingKind, permissionMode: $permissionMode, pinned: $pinned, planMode: $planMode, projectId: $projectId, readSeq: $readSeq, status: $status, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
+  String toString() => 'ThreadSummary(archived: $archived, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, hostId: $hostId, id: $id, lastAgentId: $lastAgentId, lastModelId: $lastModelId, lastRunId: $lastRunId, latestSeq: $latestSeq, parentThreadId: $parentThreadId, pendingKind: $pendingKind, permissionMode: $permissionMode, pinned: $pinned, planMode: $planMode, projectId: $projectId, readSeq: $readSeq, status: $status, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
 }
 
 /// Per-instance contribution slice inside a `UsageTimeBucket`.
@@ -8856,30 +9220,46 @@ final class ThreadEventPayloadToolCompleted extends ThreadEventPayload {
 
 final class ThreadEventPayloadSubagentStarted extends ThreadEventPayload {
   const ThreadEventPayloadSubagentStarted({
+    this.childThreadId,
+    this.isolation,
     this.name,
     this.prompt,
+    this.targetAgentId,
+    this.targetModelId,
     required this.toolId,
   });
 
   factory ThreadEventPayloadSubagentStarted.fromJson(Map<String, Object?> json) {
     return ThreadEventPayloadSubagentStarted(
+      childThreadId: readOptionalJsonString(json, 'childThreadId'),
+      isolation: readOptionalJsonString(json, 'isolation'),
       name: readOptionalJsonString(json, 'name'),
       prompt: readOptionalJsonString(json, 'prompt'),
+      targetAgentId: readOptionalJsonString(json, 'targetAgentId'),
+      targetModelId: readOptionalJsonString(json, 'targetModelId'),
       toolId: readJsonString(json, 'toolId'),
     );
   }
 
   @override
   String get kind => 'subagent-started';
+  final ThreadId? childThreadId;
+  final String? isolation;
   final String? name;
   final String? prompt;
+  final String? targetAgentId;
+  final String? targetModelId;
   final String toolId;
 
   @override
   Map<String, Object?> toJson() => <String, Object?>{
         'kind': 'subagent-started',
+        if (childThreadId != null) 'childThreadId': childThreadId,
+        if (isolation != null) 'isolation': isolation,
         if (name != null) 'name': name,
         if (prompt != null) 'prompt': prompt,
+        if (targetAgentId != null) 'targetAgentId': targetAgentId,
+        if (targetModelId != null) 'targetModelId': targetModelId,
         'toolId': toolId,
       };
 
@@ -8887,23 +9267,32 @@ final class ThreadEventPayloadSubagentStarted extends ThreadEventPayload {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is ThreadEventPayloadSubagentStarted &&
+          childThreadId == other.childThreadId &&
+          isolation == other.isolation &&
           name == other.name &&
           prompt == other.prompt &&
+          targetAgentId == other.targetAgentId &&
+          targetModelId == other.targetModelId &&
           toolId == other.toolId);
 
   @override
   int get hashCode => Object.hash(
+        childThreadId.hashCode,
+        isolation.hashCode,
         name.hashCode,
         prompt.hashCode,
+        targetAgentId.hashCode,
+        targetModelId.hashCode,
         toolId.hashCode,
       );
 
   @override
-  String toString() => 'ThreadEventPayloadSubagentStarted(name: $name, prompt: $prompt, toolId: $toolId)';
+  String toString() => 'ThreadEventPayloadSubagentStarted(childThreadId: $childThreadId, isolation: $isolation, name: $name, prompt: $prompt, targetAgentId: $targetAgentId, targetModelId: $targetModelId, toolId: $toolId)';
 }
 
 final class ThreadEventPayloadSubagentCompleted extends ThreadEventPayload {
   const ThreadEventPayloadSubagentCompleted({
+    this.childThreadId,
     required this.isError,
     this.summary,
     required this.toolId,
@@ -8911,6 +9300,7 @@ final class ThreadEventPayloadSubagentCompleted extends ThreadEventPayload {
 
   factory ThreadEventPayloadSubagentCompleted.fromJson(Map<String, Object?> json) {
     return ThreadEventPayloadSubagentCompleted(
+      childThreadId: readOptionalJsonString(json, 'childThreadId'),
       isError: readJsonBool(json, 'isError'),
       summary: readOptionalJsonString(json, 'summary'),
       toolId: readJsonString(json, 'toolId'),
@@ -8919,6 +9309,7 @@ final class ThreadEventPayloadSubagentCompleted extends ThreadEventPayload {
 
   @override
   String get kind => 'subagent-completed';
+  final ThreadId? childThreadId;
   final bool isError;
   final String? summary;
   final String toolId;
@@ -8926,6 +9317,7 @@ final class ThreadEventPayloadSubagentCompleted extends ThreadEventPayload {
   @override
   Map<String, Object?> toJson() => <String, Object?>{
         'kind': 'subagent-completed',
+        if (childThreadId != null) 'childThreadId': childThreadId,
         'isError': isError,
         if (summary != null) 'summary': summary,
         'toolId': toolId,
@@ -8935,19 +9327,21 @@ final class ThreadEventPayloadSubagentCompleted extends ThreadEventPayload {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is ThreadEventPayloadSubagentCompleted &&
+          childThreadId == other.childThreadId &&
           isError == other.isError &&
           summary == other.summary &&
           toolId == other.toolId);
 
   @override
   int get hashCode => Object.hash(
+        childThreadId.hashCode,
         isError.hashCode,
         summary.hashCode,
         toolId.hashCode,
       );
 
   @override
-  String toString() => 'ThreadEventPayloadSubagentCompleted(isError: $isError, summary: $summary, toolId: $toolId)';
+  String toString() => 'ThreadEventPayloadSubagentCompleted(childThreadId: $childThreadId, isError: $isError, summary: $summary, toolId: $toolId)';
 }
 
 final class ThreadEventPayloadPlanUpdated extends ThreadEventPayload {

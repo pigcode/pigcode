@@ -30,6 +30,15 @@ pub const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 /// Maximum accepted JSON-RPC stdout line size (`16 MiB`, matching `claude/normalize.rs`).
 pub const MAX_CODEX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Built-in MCP server ID for Codex's main delegation endpoint (`disabled_tools: ["delegate_task"]`).
+pub const BUILTIN_DELEGATION_CODEX_MCP_ID: &str = "builtin:delegation-codex";
+
+/// Built-in MCP server ID for Codex's direct `delegate_task` endpoint (`omit_tools_from: ["code_mode", "deferred"]`).
+pub const BUILTIN_DELEGATION_DIRECT_MCP_ID: &str = "builtin:delegation-direct";
+
+/// Codex MCP tool timeout ceiling (`3900s`) so long-running host orchestration tools never time out prematurely.
+const CODEX_DELEGATION_MCP_TOOL_TIMEOUT_SEC: u64 = 3_900;
+
 /// Plan-mode developer instructions injected when `policy.plan_mode == true`.
 const CODEX_PLAN_MODE_INSTRUCTIONS: &str = "You are in Plan Mode. Inspect the codebase, ask clarifying questions if needed, and propose a concrete, step-by-step implementation plan before making any file edits or running mutating commands.";
 
@@ -321,6 +330,29 @@ pub fn build_thread_mcp_config(
                 if !headers.is_empty() {
                     m.insert("http_headers".to_owned(), json!(headers));
                 }
+                if srv.id == BUILTIN_DELEGATION_CODEX_MCP_ID {
+                    m.insert(
+                        "disabled_tools".to_owned(),
+                        json!([crate::agents::delegation::TOOL_DELEGATE_TASK]),
+                    );
+                    m.insert(
+                        "tool_timeout_sec".to_owned(),
+                        json!(CODEX_DELEGATION_MCP_TOOL_TIMEOUT_SEC),
+                    );
+                } else if srv.id == BUILTIN_DELEGATION_DIRECT_MCP_ID {
+                    m.insert(
+                        "enabled_tools".to_owned(),
+                        json!([crate::agents::delegation::TOOL_DELEGATE_TASK]),
+                    );
+                    m.insert(
+                        "omit_tools_from".to_owned(),
+                        json!(["code_mode", "deferred"]),
+                    );
+                    m.insert(
+                        "tool_timeout_sec".to_owned(),
+                        json!(CODEX_DELEGATION_MCP_TOOL_TIMEOUT_SEC),
+                    );
+                }
                 Value::Object(m)
             }
         };
@@ -355,14 +387,32 @@ pub fn build_thread_open_params(
     thread_id: Option<&str>,
     mcp_config: Option<Value>,
 ) -> Value {
+    build_thread_open_params_with_dynamic_tools(cwd, policy, thread_id, mcp_config, &[])
+}
+
+/// Builds `thread/start`, `thread/resume`, or `thread/fork` params, attaching top-level
+/// `dynamicTools` when starting a new thread (`thread_id.is_none()`).
+#[must_use]
+pub fn build_thread_open_params_with_dynamic_tools(
+    cwd: &Path,
+    policy: &ExecutionPolicySnapshot,
+    thread_id: Option<&str>,
+    mcp_config: Option<Value>,
+    dynamic_tools: &[Value],
+) -> Value {
     let mapped = map_permission_policy_for_snapshot(policy);
     let mut obj = Map::new();
     if let Some(tid) = thread_id {
         obj.insert("threadId".to_owned(), json!(tid));
     }
     obj.insert("cwd".to_owned(), json!(cwd.to_string_lossy()));
+    let effective_sandbox = if policy.plan_mode {
+        "read-only"
+    } else {
+        mapped.sandbox
+    };
     obj.insert("approvalPolicy".to_owned(), json!(mapped.approval_policy));
-    obj.insert("sandbox".to_owned(), json!(mapped.sandbox));
+    obj.insert("sandbox".to_owned(), json!(effective_sandbox));
     obj.insert(
         "approvalsReviewer".to_owned(),
         json!(mapped.approvals_reviewer),
@@ -377,6 +427,12 @@ pub fn build_thread_open_params(
     }
     if let Some(cfg) = mcp_config {
         obj.insert("config".to_owned(), cfg);
+    }
+    if thread_id.is_none() && !dynamic_tools.is_empty() {
+        obj.insert(
+            "dynamicTools".to_owned(),
+            Value::Array(dynamic_tools.to_vec()),
+        );
     }
     Value::Object(obj)
 }
@@ -437,9 +493,35 @@ pub fn build_turn_start_params(
     cwd: &Path,
     prompt: &str,
     attachments: &[TurnImageAttachment],
+    skill_refs: &[SkillRef],
+    policy: &ExecutionPolicySnapshot,
+    effective_model: Option<&str>,
+) -> Value {
+    build_turn_start_params_with_context(
+        thread_id,
+        cwd,
+        prompt,
+        attachments,
+        skill_refs,
+        policy,
+        effective_model,
+        &BTreeMap::new(),
+    )
+}
+
+/// Builds `turn/start` params with optional Codex experimental `additionalContext` entries
+/// (`{ kind: "application", value }`, each strictly `< 4,000` UTF-8 bytes).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_turn_start_params_with_context(
+    thread_id: &str,
+    cwd: &Path,
+    prompt: &str,
+    attachments: &[TurnImageAttachment],
     _skill_refs: &[SkillRef],
     policy: &ExecutionPolicySnapshot,
     effective_model: Option<&str>,
+    additional_context: &BTreeMap<String, String>,
 ) -> Value {
     let inputs = build_turn_input_items(prompt, attachments);
 
@@ -447,15 +529,37 @@ pub fn build_turn_start_params(
     let mut obj = Map::new();
     obj.insert("threadId".to_owned(), json!(thread_id));
     obj.insert("input".to_owned(), Value::Array(inputs));
+    if !additional_context.is_empty() {
+        let mut ctx_map = Map::new();
+        for (k, v) in additional_context {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                ctx_map.insert(
+                    k.clone(),
+                    json!({
+                        "kind": "application",
+                        "value": v,
+                    }),
+                );
+            }
+        }
+        if !ctx_map.is_empty() {
+            obj.insert("additionalContext".to_owned(), Value::Object(ctx_map));
+        }
+    }
     obj.insert("cwd".to_owned(), json!(cwd.to_string_lossy()));
     obj.insert("approvalPolicy".to_owned(), json!(mapped.approval_policy));
     obj.insert(
         "approvalsReviewer".to_owned(),
         json!(mapped.approvals_reviewer),
     );
+    let effective_turn_sandbox = if policy.plan_mode {
+        "readOnly"
+    } else {
+        mapped.turn_sandbox_policy_type
+    };
     obj.insert(
         "sandboxPolicy".to_owned(),
-        json!({ "type": mapped.turn_sandbox_policy_type }),
+        json!({ "type": effective_turn_sandbox }),
     );
     obj.insert("summary".to_owned(), json!("auto"));
 
@@ -577,6 +681,11 @@ pub enum InboundCodexServerRequest {
     },
     UserInput {
         request: QuestionRequest,
+    },
+    DynamicToolCall {
+        call_id: String,
+        tool: String,
+        arguments: Value,
     },
     Unsupported {
         method: String,
@@ -764,6 +873,27 @@ pub fn parse_server_request(id: &Value, method: &str, params: &Value) -> Inbound
                 },
             }
         }
+        "item/tool/call" => {
+            let call_id = params
+                .get("callId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let tool = params
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            InboundCodexServerRequest::DynamicToolCall {
+                call_id,
+                tool,
+                arguments,
+            }
+        }
         other => InboundCodexServerRequest::Unsupported {
             method: other.to_owned(),
         },
@@ -869,6 +999,18 @@ pub fn build_permissions_approval_result_payload(
             "scope": "turn",
         }),
     }
+}
+
+/// Formats the JSON-RPC `result` payload responding to `item/tool/call`.
+#[must_use]
+pub fn build_dynamic_tool_call_result(text: &str, success: bool) -> Value {
+    json!({
+        "success": success,
+        "contentItems": [{
+            "type": "inputText",
+            "text": text,
+        }],
+    })
 }
 
 /// Formats the JSON-RPC `result` payload responding to `item/tool/requestUserInput`.
@@ -993,6 +1135,7 @@ mod tests {
         );
         assert_eq!(params["threadId"], "th_1");
         assert_eq!(params["effort"], "high");
+        assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
         assert_eq!(params["collaborationMode"]["mode"], "plan");
         assert_eq!(params["collaborationMode"]["settings"]["model"], "gpt-5.4");
         let input = params["input"].as_array().unwrap();

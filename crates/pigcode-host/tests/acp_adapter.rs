@@ -806,6 +806,7 @@ impl MockAcpFixture {
             profile_dir: Some(self.profile_dir.clone()),
             extra: Value::Null,
             account_fingerprint: None,
+            ..AgentLaunchConfig::default()
         }
     }
 

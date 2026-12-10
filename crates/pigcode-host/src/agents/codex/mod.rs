@@ -200,6 +200,67 @@ impl AgentAdapter for CodexAdapter {
     ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
         Box::pin(async move {
             let host_session_id = request.host_session_id.clone();
+
+            // 1. Reuse an already-warm `codex app-server` session for the same host session when
+            //    not forking, avoiding both cold-start latency and Codex's single-writer lock
+            //    (`thread <id> already has an active writer`).
+            if !request.fork_session {
+                let candidates: Vec<(String, Arc<CodexSession>)> = {
+                    let guard = self
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                        .collect()
+                };
+
+                let mut stale_ids: Vec<(String, Arc<CodexSession>)> = Vec::new();
+                for (existing_id, existing_session) in candidates {
+                    if let Some(native_id) =
+                        existing_session.warm_native_thread_id_if_reusable(&request).await
+                    {
+                        return Ok(AdapterSessionHandle {
+                            session_id: existing_id,
+                            native_session_id: Some(native_id),
+                            live_only: false,
+                        });
+                    }
+                    let same_host = existing_session.host_session_id == request.host_session_id;
+                    let matches_native = if same_host {
+                        true
+                    } else if let Some(expected) = request
+                        .resume_native_session_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        existing_session.owns_native_thread(expected).await
+                    } else {
+                        false
+                    };
+                    if matches_native {
+                        stale_ids.push((existing_id, existing_session));
+                    }
+                }
+
+                // Dispose any prior resident `codex app-server` holding this thread's writer lock
+                // before spawning a fresh process.
+                if !stale_ids.is_empty() {
+                    {
+                        let mut guard = self
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        for (old_id, _) in &stale_ids {
+                            guard.remove(old_id);
+                        }
+                    }
+                    for (_, old_session) in stale_ids {
+                        old_session.dispose().await;
+                    }
+                }
+            }
             let session_id = format!("codex_{}", Uuid::new_v4().simple());
             let (session, native_thread_id) = CodexSession::create(
                 session_id.clone(),

@@ -12,7 +12,8 @@ use pigcode_client::{HostChannel, ThreadTimeline};
 use pigcode_protocol::methods::{
     AcpRegistryInstallParams, AcpRegistryUninstallParams, AgentDefaultsSetParams, AgentProbeParams,
     McpImportParams, McpToggleParams, McpUpsertParams, SkillDeleteParams, SkillImportParams,
-    SkillToggleParams, SkillUpsertParams, UsageSummaryParams,
+    SkillToggleParams, SkillUpsertParams, SubagentDeleteParams, SubagentUpsertParams,
+    UsageSummaryParams,
 };
 use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
@@ -25,16 +26,16 @@ use pigcode_protocol::{
     DeviceRole, HostEvent, HostId, McpProbeSummary, McpServerEntry, McpServerScope,
     McpServerSource, McpToolSummary, McpTransport, PendingRequestKind, PermissionMode, ProjectId,
     QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadEventPayload, ThreadId, ThreadStatus, UsageLogSortBy, UsageRange, WorktreeId,
-    WorktreeStatus,
+    SubagentProfile, ThreadEventPayload, ThreadId, ThreadStatus, UsageLogSortBy, UsageRange,
+    WorktreeId, WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
 use crate::app_update::{self, AppUpdateCheckOutcome};
 use crate::composer::{
-    ComposerDraftSnapshot, ComposerImageDraft, McpChipRef, SentMessage, ThreadMentionRef,
-    TriggerKind, format_mcp_instruction_prefix, parse_slash_command, path_looks_like_image,
-    required_builtin_mcp_for_skill,
+    ComposerDraftSnapshot, ComposerImageDraft, McpChipRef, SentMessage, SubagentMentionCandidate,
+    ThreadMentionRef, TriggerKind, format_mcp_instruction_prefix, parse_slash_command,
+    path_looks_like_image, required_builtin_mcp_for_skill,
 };
 use crate::host_bridge::{
     BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, HostM3Status, UploadImagePayload,
@@ -97,6 +98,8 @@ impl DesktopState {
         self.pending_scroll_transcript_bottom = false;
         self.pending_live_sends.clear();
         self.user_message_menu = None;
+        self.delegated_tasks_by_thread.clear();
+        self.workbench_subagent_drafts.clear();
         self.copied_feedback_key = None;
         self.copied_feedback_expires_at = None;
         self.home_view = HomeView::NewThread;
@@ -434,6 +437,8 @@ impl DesktopState {
                 self.ensure_initial_selections();
                 self.refresh_composer_skills();
                 self.refresh_composer_mcps();
+                self.refresh_subagent_profiles();
+                self.sync_composer_subagents();
                 if self.nav == PrimaryNav::Settings && self.settings.active_host_id == host_id.0 {
                     let sec = self.settings.section;
                     self.refresh_settings_section_data(sec);
@@ -558,6 +563,7 @@ impl DesktopState {
                     None;
                 let mut bot_thread_accepted: Option<(HostId, ThreadId)> = None;
                 let mut missing_worktree_ref: Option<(HostId, ProjectId, WorktreeId)> = None;
+                let mut refresh_subagents_parent: Option<(HostId, ThreadId)> = None;
                 match &event {
                     HostEvent::ProjectChanged { project, removed } if !removed => {
                         self.expanded_projects.insert(project.id.0.clone());
@@ -582,6 +588,28 @@ impl DesktopState {
                                 missing_worktree_ref =
                                     Some((host_id.clone(), thread.project_id.clone(), wid.clone()));
                             }
+                        }
+                        if let Some(ref parent_tid) = thread.parent_thread_id {
+                            refresh_subagents_parent =
+                                Some((host_id.clone(), parent_tid.clone()));
+                        }
+                    }
+                    HostEvent::RequestPending { request } => {
+                        if let Some(parent_tid) = self
+                            .store
+                            .thread(&request.thread_id)
+                            .and_then(|t| t.parent_thread_id.clone())
+                        {
+                            refresh_subagents_parent = Some((host_id.clone(), parent_tid));
+                        }
+                    }
+                    HostEvent::RequestResolved { thread_id, .. } => {
+                        if let Some(parent_tid) = self
+                            .store
+                            .thread(thread_id)
+                            .and_then(|t| t.parent_thread_id.clone())
+                        {
+                            refresh_subagents_parent = Some((host_id.clone(), parent_tid));
                         }
                     }
                     HostEvent::CapabilitiesChanged { kind, .. } => {
@@ -693,6 +721,30 @@ impl DesktopState {
                     }
                     HostEvent::ThreadEvent { event: tev } => {
                         self.observe_automation_thread_event_for_host(&host_id, tev);
+                        if matches!(
+                            tev.payload,
+                            ThreadEventPayload::SubagentStarted { .. }
+                                | ThreadEventPayload::SubagentCompleted { .. }
+                        ) {
+                            refresh_subagents_parent =
+                                Some((host_id.clone(), tev.thread_id.clone()));
+                        }
+                        if let Some(parent_tid) = self
+                            .store
+                            .thread(&tev.thread_id)
+                            .and_then(|t| t.parent_thread_id.clone())
+                            && matches!(
+                                tev.payload,
+                                ThreadEventPayload::RunStarted { .. }
+                                    | ThreadEventPayload::RunCompleted { .. }
+                                    | ThreadEventPayload::RunFailed { .. }
+                                    | ThreadEventPayload::RunInterrupted { .. }
+                                    | ThreadEventPayload::ToolStarted { .. }
+                                    | ThreadEventPayload::ToolCompleted { .. }
+                            )
+                        {
+                            refresh_subagents_parent = Some((host_id.clone(), parent_tid));
+                        }
                         match &tev.payload {
                             ThreadEventPayload::RunCompleted { .. } => {
                                 terminal_run_thread = Some((tev.thread_id.0.clone(), true));
@@ -883,6 +935,9 @@ impl DesktopState {
                     });
                 }
                 self.sync_from_store();
+                if let Some((hid, parent_tid)) = refresh_subagents_parent {
+                    self.refresh_thread_subagents(hid, parent_tid);
+                }
 
                 if let Some(kind) = cap_changed {
                     match kind {
@@ -913,6 +968,9 @@ impl DesktopState {
                         }
                         CapabilityChangeKind::Agents => {
                             self.send_bridge(BridgeCommand::AgentRefresh {
+                                host_id: host_id.clone(),
+                            });
+                            self.send_bridge(BridgeCommand::SubagentList {
                                 host_id: host_id.clone(),
                             });
                             if self.settings.active_host_id == host_id.0 {
@@ -1034,6 +1092,66 @@ impl DesktopState {
                 self.fetch_missing_turn_checkpoint_diffs(&thread_id);
                 self.ensure_thread_attachments_loaded(&thread_id);
             }
+            BridgeEvent::ThreadSubagentsLoaded { thread_id, tasks } => {
+                // Ensure any delegated child awaiting human approval/question has its timeline
+                // hydrated immediately so the ZCode-style main-chat subagent approval card can
+                // appear above the parent composer without requiring the user to open the tab.
+                let need_sub_children: Vec<(HostId, ThreadId)> = if self.live_mode {
+                    let fallback_host = self
+                        .store
+                        .thread(&thread_id)
+                        .map(|th| th.host_id.clone())
+                        .or_else(|| self.local_host_id.clone())
+                        .unwrap_or_else(|| HostId("local".to_owned()));
+                    tasks
+                        .iter()
+                        .filter(|task| task.pending_kind.is_some())
+                        .filter(|task| {
+                            self.store
+                                .timeline(&task.child_thread_id)
+                                .is_none_or(|tl| tl.pending_requests.is_empty())
+                        })
+                        .map(|task| {
+                            let hid = self
+                                .store
+                                .thread(&task.child_thread_id)
+                                .map(|th| th.host_id.clone())
+                                .unwrap_or_else(|| fallback_host.clone());
+                            (hid, task.child_thread_id.clone())
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.delegated_tasks_by_thread.insert(thread_id.0, tasks);
+                for (hid, child_tid) in need_sub_children {
+                    self.send_bridge(BridgeCommand::SubagentSubscribe {
+                        host_id: hid,
+                        thread_id: child_tid,
+                    });
+                }
+            }
+            BridgeEvent::SubagentsLoaded { host_id, profiles } => {
+                if self.active_thread_host_id() == host_id
+                    || self.settings_target_host_id() == host_id
+                    || self.subagent_profiles.is_empty()
+                {
+                    self.subagent_profiles = profiles;
+                    self.sync_composer_subagents();
+                }
+            }
+            BridgeEvent::SubagentSaved { profile } => {
+                self.subagent_editor.editing_id = None;
+                self.show_toast(format!("已保存子代理「{}」", profile.name));
+            }
+            BridgeEvent::SubagentDeleted { reset_to_default } => {
+                self.subagent_editor.editing_id = None;
+                self.show_toast(if reset_to_default {
+                    "已恢复内置子代理默认配置"
+                } else {
+                    "已删除自定义子代理"
+                });
+            }
             BridgeEvent::ThreadEventsLoaded { thread_id, page } => {
                 self.store.apply_thread_events(&thread_id, page);
                 self.sync_from_store();
@@ -1058,8 +1176,10 @@ impl DesktopState {
                 self.sync_from_store();
                 self.home_view = HomeView::Thread(tid.clone());
                 self.active_thread_tab = "main".into();
+                self.sidebar_group_user_folded.clear();
                 self.thread_details_popover_open = false;
                 self.composer_context_popover_open = false;
+                self.composer_subagent_popover_open = false;
                 self.sync_workspace_for_thread(&tid);
                 self.ensure_thread_attachments_loaded(&tid_typed);
                 self.persist_ui_prefs();
@@ -1267,6 +1387,7 @@ impl DesktopState {
             BridgeEvent::AgentsUpdated { host_id, instances } => {
                 self.store.set_host_agents(&host_id, instances, None);
                 self.sync_from_store();
+                self.sync_composer_subagents();
                 self.ensure_selected_agent_valid();
                 if self.settings.active_host_id == host_id.0
                     && let Some(probe_id) = self.settings.pending_probe_agent_id.take()
@@ -6949,6 +7070,7 @@ impl DesktopState {
                 self.send_bridge(BridgeCommand::RefreshHostStatus { host_id });
             }
             SettingsSection::Mcp => self.refresh_settings_mcp(),
+            SettingsSection::Subagents => self.refresh_subagent_profiles(),
             SettingsSection::Skills => self.refresh_settings_skills(),
             SettingsSection::BrowserUse => {
                 self.load_computer_use_settings_from_disk();
@@ -15817,3 +15939,715 @@ pub(crate) fn validate_kill_switch_hotkey(hotkey: &str) -> Result<(), String> {
 
 /// Interval for `host.desktopActivity` heartbeats powering Desktop-suppression cascade.
 pub const DESKTOP_ACTIVITY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+impl DesktopState {
+    /// Returns `true` when `thread_id` is a host-delegated child thread (`parent_thread_id.is_some()`).
+    #[must_use]
+    pub fn is_delegated_child_thread(&self, thread_id: &str) -> bool {
+        if self
+            .store
+            .thread(&ThreadId(thread_id.to_owned()))
+            .and_then(|t| t.parent_thread_id.as_ref())
+            .is_some()
+        {
+            return true;
+        }
+        self.delegated_tasks_by_thread
+            .values()
+            .any(|tasks| tasks.iter().any(|t| t.child_thread_id.0 == thread_id))
+    }
+
+    /// Returns cached cross-agent delegated tasks owned by `thread_id`.
+    #[must_use]
+    pub fn delegated_tasks_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> &[pigcode_protocol::DelegatedTaskView] {
+        self.delegated_tasks_by_thread
+            .get(thread_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Counts currently active (non-terminal) delegated subagent tasks belonging to `thread_id`.
+    #[must_use]
+    pub fn active_delegated_subagent_count(&self, thread_id: &str) -> usize {
+        if let Some(tasks) = self.delegated_tasks_by_thread.get(thread_id) {
+            return tasks.iter().filter(|t| !t.status.is_terminal()).count();
+        }
+        // Fallback before `thread.listSubagents` finishes hydrating: count live child threads in store.
+        self.store
+            .threads()
+            .filter(|th| {
+                th.parent_thread_id.as_ref().is_some_and(|p| p.0 == thread_id)
+                    && matches!(
+                        th.status,
+                        ThreadStatus::Queued
+                            | ThreadStatus::Running
+                            | ThreadStatus::WaitingApproval
+                    )
+            })
+            .count()
+    }
+
+    /// Triggers an async `thread.listSubagents` refresh for `thread_id`.
+    pub fn refresh_thread_subagents(&self, host_id: HostId, thread_id: ThreadId) {
+        self.send_bridge(BridgeCommand::ThreadListSubagents { host_id, thread_id });
+    }
+
+    /// Returns the first delegated subagent of the currently active thread that has a live pending
+    /// approval or interactive question ready to surface directly above the main chat composer
+    /// (ZCode `chat.interactionOrigin.subagent` parity).
+    #[must_use]
+    pub fn active_thread_subagent_pending_request(
+        &self,
+    ) -> Option<(
+        &pigcode_protocol::DelegatedTaskView,
+        &pigcode_protocol::PendingRequestView,
+    )> {
+        let HomeView::Thread(tid) = &self.home_view else {
+            return None;
+        };
+        let tasks = self.delegated_tasks_for_thread(tid);
+        // Prioritize tasks explicitly marked with `pending_kind`, then any non-terminal child.
+        tasks
+            .iter()
+            .filter(|task| task.pending_kind.is_some())
+            .chain(tasks.iter().filter(|task| task.pending_kind.is_none()))
+            .find_map(|task| {
+                self.store
+                    .timeline(&task.child_thread_id)
+                    .and_then(|tl| tl.first_pending_request())
+                    .map(|req| (task, req))
+            })
+    }
+
+    /// Opens `子代理目录` as a tab directly inside the main conversation header multi-tab strip.
+    pub fn open_subagent_directory_tab(&mut self) {
+        self.composer_subagent_popover_open = false;
+        self.thread_details_popover_open = false;
+        self.workbench_subagent_model_picker_open = None;
+        if self.workbench.maximized {
+            self.workbench.full_view_chat.surface = crate::state::FullViewSurface::Conversation;
+        }
+        if let HomeView::Thread(tid) = &self.home_view {
+            let tid = tid.clone();
+            self.thread_subagent_directory_open.insert(tid.clone());
+            self.active_thread_tab = "subagent-directory".into();
+            if self.live_mode {
+                let host_id = self.active_thread_host_id();
+                self.refresh_thread_subagents(host_id, ThreadId(tid));
+            }
+        }
+    }
+
+    /// Closes the `子代理目录` tab inside the main conversation header and returns to `"main"`.
+    pub fn close_subagent_directory_tab(&mut self) {
+        if let HomeView::Thread(tid) = &self.home_view {
+            self.thread_subagent_directory_open.remove(tid);
+        }
+        if self.active_thread_tab == "subagent-directory" {
+            self.active_thread_tab = "main".into();
+        }
+    }
+
+    /// Opens (or focuses) a delegated child thread as a tab directly inside the main conversation
+    /// header multi-tab strip, subscribing to its live timeline stream without leaving the parent
+    /// conversation context.
+    pub fn open_subagent_tab(&mut self, child_thread_id: &str, title_hint: Option<&str>) {
+        self.composer_subagent_popover_open = false;
+        self.thread_details_popover_open = false;
+        self.workbench_subagent_model_picker_open = None;
+        let cid = child_thread_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        let resolved_title = title_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::ui::transcript::strip_subagent_brand_prefix(s).to_owned())
+            .or_else(|| {
+                self.store
+                    .thread(&ThreadId(cid.to_owned()))
+                    .map(|th| {
+                        crate::ui::transcript::strip_subagent_brand_prefix(&th.title).to_owned()
+                    })
+                    .filter(|t| !t.trim().is_empty())
+            })
+            .unwrap_or_else(|| "子代理".to_owned());
+
+        if self.workbench.maximized {
+            self.workbench.full_view_chat.surface = crate::state::FullViewSurface::Conversation;
+        }
+        self.dismissed_thread_subagent_tabs.remove(cid);
+        if let HomeView::Thread(parent_tid) = &self.home_view {
+            let entries = self
+                .pinned_thread_subagent_tabs
+                .entry(parent_tid.clone())
+                .or_default();
+            if let Some(existing) = entries.iter_mut().find(|(id, _)| id == cid) {
+                if !resolved_title.is_empty() {
+                    existing.1 = resolved_title;
+                }
+            } else {
+                entries.push((cid.to_owned(), resolved_title));
+            }
+        }
+        self.active_thread_tab = format!("subagent:{cid}");
+        self.workbench_subagent_drafts
+            .entry(cid.to_owned())
+            .or_insert_with(|| rune::TextEdit::new(""));
+
+        let host_id = self
+            .store
+            .thread(&ThreadId(cid.to_owned()))
+            .map(|th| th.host_id.clone())
+            .or_else(|| self.active_thread().map(|th| HostId(th.host_id.clone())))
+            .unwrap_or_else(|| {
+                self.local_host_id
+                    .clone()
+                    .unwrap_or_else(|| HostId("local".to_owned()))
+            });
+
+        self.send_bridge(BridgeCommand::SubagentSubscribe {
+            host_id,
+            thread_id: ThreadId(cid.to_owned()),
+        });
+    }
+
+    /// Closes a subagent tab in the main conversation header; if active, falls back cleanly to `"main"`.
+    pub fn close_thread_subagent_tab(&mut self, child_thread_id: &str) {
+        let cid = child_thread_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        self.dismissed_thread_subagent_tabs.insert(cid.to_owned());
+        if let HomeView::Thread(parent_tid) = &self.home_view
+            && let Some(entries) = self.pinned_thread_subagent_tabs.get_mut(parent_tid)
+        {
+            entries.retain(|(id, _)| id != cid);
+        }
+        if self.workbench_subagent_model_picker_open.as_deref() == Some(cid) {
+            self.workbench_subagent_model_picker_open = None;
+        }
+        if self.active_thread_tab == format!("subagent:{cid}") {
+            self.active_thread_tab = "main".into();
+        }
+    }
+
+    /// Sends a direct human follow-up prompt to a delegated child thread from the Workbench composer.
+    pub fn send_message_to_subagent(&mut self, child_thread_id: &str) {
+        let prompt = self
+            .workbench_subagent_drafts
+            .get_mut(child_thread_id)
+            .map(|edit| {
+                let text = edit.text.trim().to_owned();
+                if !text.is_empty() {
+                    edit.clear();
+                }
+                text
+            })
+            .unwrap_or_default();
+        if prompt.is_empty() {
+            return;
+        }
+        let Some(child_summary) = self
+            .store
+            .thread(&ThreadId(child_thread_id.to_owned()))
+            .cloned()
+        else {
+            self.show_toast("未找到对应子代理会话");
+            return;
+        };
+        let send_id = self.next_local_send_id;
+        self.next_local_send_id = self.next_local_send_id.wrapping_add(1);
+        let chosen_model = self
+            .workbench_subagent_model_overrides
+            .get(child_thread_id)
+            .cloned()
+            .or(child_summary.last_model_id);
+        self.send_bridge(BridgeCommand::RunStart {
+            local_send_id: send_id,
+            host_id: child_summary.host_id,
+            thread_id: child_summary.id,
+            text: prompt,
+            instance_id: child_summary.default_instance_id,
+            model_id: chosen_model,
+            effort: None,
+            permission_mode: Some(child_summary.permission_mode),
+            plan_mode: Some(child_summary.plan_mode),
+            images: Vec::new(),
+            skill_refs: Vec::new(),
+        });
+    }
+
+    /// Re-runs a failed or completed delegated subagent using its original initial prompt and the
+    /// currently selected Workbench model override (one-click recovery from rate-limit / quota errors).
+    pub fn retry_subagent_task(&mut self, child_thread_id: &str) {
+        let Some(child_summary) = self
+            .store
+            .thread(&ThreadId(child_thread_id.to_owned()))
+            .cloned()
+        else {
+            self.show_toast("未找到对应子代理会话");
+            return;
+        };
+        let original_prompt = self
+            .store
+            .timeline(&child_summary.id)
+            .and_then(|tl| {
+                tl.projected_turns()
+                    .into_iter()
+                    .find_map(|turn| turn.user_text)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "请重新执行上一项子代理委派任务并输出最终结论。".to_owned());
+        let chosen_model = self
+            .workbench_subagent_model_overrides
+            .get(child_thread_id)
+            .cloned()
+            .or(child_summary.last_model_id);
+        let send_id = self.next_local_send_id;
+        self.next_local_send_id = self.next_local_send_id.wrapping_add(1);
+        self.send_bridge(BridgeCommand::RunStart {
+            local_send_id: send_id,
+            host_id: child_summary.host_id,
+            thread_id: child_summary.id,
+            text: original_prompt,
+            instance_id: child_summary.default_instance_id,
+            model_id: chosen_model,
+            effort: None,
+            permission_mode: Some(child_summary.permission_mode),
+            plan_mode: Some(child_summary.plan_mode),
+            images: Vec::new(),
+            skill_refs: Vec::new(),
+        });
+        self.show_toast("已重新派发子代理任务");
+    }
+
+    /// Opens the right-hand Workbench Diff tab loaded with the live git diff of a Worktree-isolated
+    /// delegated child thread.
+    pub fn open_subagent_worktree_diff(&mut self, child_thread_id: &str) {
+        let Some(child_summary) = self
+            .store
+            .thread(&ThreadId(child_thread_id.to_owned()))
+            .cloned()
+        else {
+            self.show_toast("未找到对应子代理会话");
+            return;
+        };
+        self.workbench.open = true;
+        self.workbench.diff_scope = WorkbenchDiffScope::Workspace;
+        self.workbench.diff_base_checkpoint_id = None;
+        self.workbench.diff_to_checkpoint_id = None;
+        self.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: "tab:diff".into(),
+            kind: WorkbenchTabKind::Diff,
+            title: "改动".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::CheckpointDiff {
+                host_id: child_summary.host_id,
+                thread_id: child_summary.id,
+                from_checkpoint_id: None,
+                to_checkpoint_id: None,
+                request_id: None,
+            });
+        } else {
+            self.workbench.refresh_diff();
+        }
+    }
+
+    /// Fetches `subagent.list` for the active/settings host so `@Subagent` and `Settings -> 子代理`
+    /// stay synchronized with `settings.json["delegation.subagents"]`.
+    pub fn refresh_subagent_profiles(&self) {
+        if !self.live_mode {
+            return;
+        }
+        let host_id = if self.nav == PrimaryNav::Settings {
+            self.settings_target_host_id()
+        } else {
+            self.active_thread_host_id()
+        };
+        self.send_bridge(BridgeCommand::SubagentList { host_id });
+    }
+
+    /// Rebuilds `composer.available_subagents` from enabled [`SubagentProfile`] presets followed by
+    /// enabled & available target Agent instances on the active host.
+    pub fn sync_composer_subagents(&mut self) {
+        let mut out: Vec<SubagentMentionCandidate> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+
+        for profile in &self.subagent_profiles {
+            if !profile.enabled {
+                continue;
+            }
+            let key = profile.name.trim().to_ascii_lowercase();
+            if key.is_empty() || !seen_names.insert(key) {
+                continue;
+            }
+            let desc = if profile.description.trim().is_empty() {
+                if profile.read_only {
+                    "只读预设子代理".to_owned()
+                } else {
+                    "自定义子代理预设".to_owned()
+                }
+            } else {
+                profile.description.clone()
+            };
+            out.push(SubagentMentionCandidate {
+                id: format!("profile:{}", profile.id),
+                name: profile.name.clone(),
+                description: desc,
+                profile_name: Some(profile.name.clone()),
+                target_agent_id: profile.target_agent_id.clone(),
+                target_instance_id: profile.target_instance_id.clone(),
+                target_model_id: profile.target_model_id.clone(),
+                isolation: Some(profile.isolation.clone()),
+                read_only: profile.read_only,
+            });
+        }
+
+        let host_id = self.active_thread_host_id();
+        if let Some(slot) = self.store.host_slot(&host_id) {
+            for agent in &slot.agents {
+                if !agent.enabled || !agent.available {
+                    continue;
+                }
+                let display = agent.display_name.trim();
+                let key = display.to_ascii_lowercase();
+                if key.is_empty() || !seen_names.insert(key) {
+                    continue;
+                }
+                let desc = format!("跨 Agent 委派至 {} 执行", display);
+                out.push(SubagentMentionCandidate {
+                    id: format!("agent:{}", agent.id),
+                    name: display.to_owned(),
+                    description: desc,
+                    profile_name: None,
+                    target_agent_id: Some(agent.agent_id.clone()),
+                    target_instance_id: Some(agent.id.clone()),
+                    target_model_id: None,
+                    isolation: Some("shared".into()),
+                    read_only: false,
+                });
+            }
+        }
+
+        if out.is_empty() {
+            out = crate::composer::default_subagent_mention_candidates();
+        }
+        self.composer.available_subagents = out;
+    }
+
+    /// Toggles `enabled` on a [`SubagentProfile`] and persists via `subagent.upsert`.
+    pub fn toggle_subagent_profile_enabled(&mut self, profile_id: &str) {
+        let Some(idx) = self
+            .subagent_profiles
+            .iter()
+            .position(|p| p.id == profile_id)
+        else {
+            return;
+        };
+        self.subagent_profiles[idx].enabled = !self.subagent_profiles[idx].enabled;
+        let updated = self.subagent_profiles[idx].clone();
+        self.sync_composer_subagents();
+        if self.live_mode {
+            let host_id = self.settings_target_host_id();
+            self.send_bridge(BridgeCommand::SubagentUpsert {
+                host_id,
+                params: SubagentUpsertParams { profile: updated },
+            });
+        }
+    }
+
+    /// Opens the inline editor in `Settings -> 子代理` for creating a brand-new custom Subagent.
+    pub fn open_subagent_editor_new(&mut self) {
+        let ed = &mut self.subagent_editor;
+        ed.editing_id = Some(String::new());
+        ed.is_builtin = false;
+        ed.name.replace_text("");
+        ed.description.replace_text("");
+        ed.target_agent_id.clear();
+        ed.target_instance_id.clear();
+        ed.target_model_id.replace_text("");
+        ed.isolation = "shared".to_owned();
+        ed.read_only = false;
+        ed.permission_mode.clear();
+        ed.tools_mode_custom = false;
+        ed.allowed_tools.clear();
+        ed.enabled = true;
+        ed.system_prompt.replace_text("");
+        ed.advanced_open = false;
+        ed.open_menu = None;
+        ed.model_picker_tab.clear();
+        ed.model_search.replace_text("");
+    }
+
+    /// Opens the inline editor in `Settings -> 子代理` populated with an existing profile.
+    pub fn open_subagent_editor_existing(&mut self, profile_id: &str) {
+        let Some(profile) = self
+            .subagent_profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            return;
+        };
+        let ed = &mut self.subagent_editor;
+        ed.editing_id = Some(profile.id);
+        ed.is_builtin = profile.builtin;
+        ed.name.replace_text(&profile.name);
+        ed.description.replace_text(&profile.description);
+        ed.target_agent_id = profile.target_agent_id.unwrap_or_default();
+        ed.target_instance_id = profile.target_instance_id.unwrap_or_default();
+        ed.target_model_id
+            .replace_text(profile.target_model_id.as_deref().unwrap_or(""));
+        ed.isolation = profile.isolation;
+        let perm_mode = profile
+            .permission_mode
+            .unwrap_or_else(|| {
+                if profile.read_only {
+                    "plan".to_owned()
+                } else {
+                    String::new()
+                }
+            });
+        ed.read_only = profile.read_only || perm_mode == "plan";
+        ed.permission_mode = perm_mode;
+        ed.tools_mode_custom = !profile.allowed_tools.is_empty();
+        ed.allowed_tools = profile.allowed_tools;
+        ed.enabled = profile.enabled;
+        ed.system_prompt.replace_text(&profile.system_prompt);
+        ed.advanced_open = false;
+        ed.open_menu = None;
+        ed.model_picker_tab = ed.target_instance_id.clone();
+        ed.model_search.replace_text("");
+    }
+
+    /// Toggles one tool name in `subagent_editor.allowed_tools` (ZCode 9-tool custom matrix).
+    pub fn toggle_subagent_editor_tool(&mut self, tool_name: &str) {
+        if let Some(pos) = self
+            .subagent_editor
+            .allowed_tools
+            .iter()
+            .position(|t| t == tool_name)
+        {
+            self.subagent_editor.allowed_tools.remove(pos);
+        } else {
+            self.subagent_editor.allowed_tools.push(tool_name.to_owned());
+        }
+    }
+
+    /// Closes the inline editor in `Settings -> 子代理` without saving.
+    pub fn close_subagent_editor(&mut self) {
+        self.subagent_editor.editing_id = None;
+        self.subagent_editor.open_menu = None;
+        self.subagent_editor.model_search.replace_text("");
+    }
+
+    /// Validates and persists the current [`SubagentEditorDraft`] via `subagent.upsert`.
+    pub fn save_subagent_editor(&mut self) {
+        let Some(editing_id) = self.subagent_editor.editing_id.clone() else {
+            return;
+        };
+        let name = self.subagent_editor.name.text.trim().to_owned();
+        if name.is_empty() {
+            self.show_toast("请填写子代理名称");
+            return;
+        }
+        let description = self.subagent_editor.description.text.trim().to_owned();
+        let system_prompt = self.subagent_editor.system_prompt.text.trim().to_owned();
+        let target_agent_id = (!self.subagent_editor.target_agent_id.trim().is_empty())
+            .then(|| self.subagent_editor.target_agent_id.trim().to_owned());
+        let target_instance_id = (!self.subagent_editor.target_instance_id.trim().is_empty())
+            .then(|| self.subagent_editor.target_instance_id.trim().to_owned());
+        let target_model_id = (!self.subagent_editor.target_model_id.text.trim().is_empty())
+            .then(|| self.subagent_editor.target_model_id.text.trim().to_owned());
+        let isolation = if self.subagent_editor.isolation == "worktree" {
+            "worktree".to_owned()
+        } else {
+            "shared".to_owned()
+        };
+        let permission_mode = if !self.subagent_editor.permission_mode.trim().is_empty() {
+            Some(self.subagent_editor.permission_mode.trim().to_owned())
+        } else if self.subagent_editor.read_only {
+            Some("plan".to_owned())
+        } else {
+            None
+        };
+        let read_only = permission_mode.as_deref() == Some("plan");
+        let allowed_tools = if self.subagent_editor.tools_mode_custom {
+            let mut dedup = Vec::new();
+            for tool in &self.subagent_editor.allowed_tools {
+                let trimmed = tool.trim();
+                if !trimmed.is_empty() && !dedup.iter().any(|existing: &String| existing == trimmed) {
+                    dedup.push(trimmed.to_owned());
+                }
+            }
+            dedup
+        } else {
+            Vec::new()
+        };
+        let enabled = self.subagent_editor.enabled;
+        let profile_id = if editing_id.is_empty() {
+            let slug: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            format!(
+                "custom:{}",
+                if slug.is_empty() {
+                    format!("profile-{}", self.subagent_profiles.len() + 1)
+                } else {
+                    slug.to_ascii_lowercase()
+                }
+            )
+        } else {
+            editing_id
+        };
+        let profile = SubagentProfile {
+            id: profile_id.clone(),
+            name: name.clone(),
+            description,
+            system_prompt,
+            target_agent_id,
+            target_instance_id,
+            target_model_id,
+            isolation,
+            read_only,
+            permission_mode,
+            allowed_tools,
+            enabled,
+            builtin: self.subagent_editor.is_builtin,
+        };
+
+        if self.live_mode {
+            let host_id = self.settings_target_host_id();
+            self.send_bridge(BridgeCommand::SubagentUpsert {
+                host_id,
+                params: SubagentUpsertParams { profile },
+            });
+        } else {
+            if let Some(existing) = self
+                .subagent_profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+            {
+                *existing = profile;
+            } else {
+                self.subagent_profiles.push(profile);
+            }
+            self.subagent_editor.editing_id = None;
+            self.sync_composer_subagents();
+            self.show_toast(format!("已保存子代理「{name}」"));
+        }
+    }
+
+    /// Deletes a custom Subagent profile (or resets a built-in override to defaults).
+    pub fn delete_or_reset_subagent_profile(&mut self, profile_id: &str) {
+        if self.live_mode {
+            let host_id = self.settings_target_host_id();
+            self.send_bridge(BridgeCommand::SubagentDelete {
+                host_id,
+                params: SubagentDeleteParams {
+                    id: profile_id.to_owned(),
+                },
+            });
+        } else {
+            let is_builtin = self
+                .subagent_profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .is_some_and(|p| p.builtin);
+            if is_builtin {
+                if let Some(def) = crate::state::default_sample_subagent_profiles()
+                    .into_iter()
+                    .find(|p| p.id == profile_id)
+                    && let Some(slot) = self.subagent_profiles.iter_mut().find(|p| p.id == profile_id)
+                {
+                    *slot = def;
+                }
+                self.show_toast("已恢复内置子代理默认配置");
+            } else {
+                self.subagent_profiles.retain(|p| p.id != profile_id);
+                self.show_toast("已删除自定义子代理");
+            }
+            self.subagent_editor.editing_id = None;
+            self.sync_composer_subagents();
+        }
+    }
+
+    /// Interrupts an actively running delegated child thread from the Workbench Subagent header.
+    pub fn interrupt_subagent(&mut self, child_thread_id: &str) {
+        let Some(child_summary) = self
+            .store
+            .thread(&ThreadId(child_thread_id.to_owned()))
+            .cloned()
+        else {
+            return;
+        };
+        self.send_bridge(BridgeCommand::RunInterrupt {
+            host_id: child_summary.host_id,
+            thread_id: child_summary.id,
+            run_id: child_summary.last_run_id,
+        });
+    }
+
+    /// Submits a human approval decision for a delegated child thread's pending tool call directly
+    /// from the Workbench Subagent tab (strictly enforcing the human-only approval boundary).
+    pub fn respond_subagent_approval(
+        &mut self,
+        child_thread_id: &str,
+        request_id: pigcode_protocol::RequestId,
+        decision: ProtoApprovalDecision,
+    ) {
+        let host_id = self
+            .store
+            .thread(&ThreadId(child_thread_id.to_owned()))
+            .map(|th| th.host_id.clone())
+            .unwrap_or_else(|| {
+                self.local_host_id
+                    .clone()
+                    .unwrap_or_else(|| HostId("local".to_owned()))
+            });
+        self.send_bridge(BridgeCommand::RespondApproval {
+            host_id,
+            request_id,
+            decision,
+            reason: None,
+        });
+    }
+
+    /// Submits a human answer for a delegated child thread's pending interactive question directly
+    /// from the Workbench Subagent tab.
+    pub fn answer_subagent_question(
+        &mut self,
+        child_thread_id: &str,
+        request_id: pigcode_protocol::RequestId,
+        question_id: String,
+        option_label: String,
+    ) {
+        let host_id = self
+            .store
+            .thread(&ThreadId(child_thread_id.to_owned()))
+            .map(|th| th.host_id.clone())
+            .unwrap_or_else(|| {
+                self.local_host_id
+                    .clone()
+                    .unwrap_or_else(|| HostId("local".to_owned()))
+            });
+        self.send_bridge(BridgeCommand::AnswerQuestion {
+            host_id,
+            request_id,
+            answers: vec![QuestionAnswer {
+                question_id,
+                selected: vec![option_label],
+                custom_text: None,
+            }],
+        });
+    }
+}

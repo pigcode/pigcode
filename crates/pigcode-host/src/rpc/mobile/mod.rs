@@ -773,6 +773,9 @@ impl MobileRpcDispatcher {
             }
             shared::PROJECT_LIST => sidebar::handle_project_list(self, id, params).await,
             shared::THREAD_LIST => sidebar::handle_thread_list(self, id, params).await,
+            shared::THREAD_LIST_SUBAGENTS => {
+                sidebar::handle_thread_list_subagents(self, id, params).await
+            }
             shared::THREAD_DRAFT_OPTIONS => sidebar::handle_thread_draft_options(self, id).await,
             shared::THREAD_CREATE => thread::handle_thread_create(self, peer, id, params).await,
             shared::THREAD_UPDATE => thread::handle_thread_update(self, id, params).await,

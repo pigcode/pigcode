@@ -198,6 +198,9 @@ pub(crate) async fn handle_run_start(
         approval_policy: None,
         compiled_mcp_rewriter: None,
         live_plan_mode: None,
+        handoff_depth: None,
+        is_delegated_child: false,
+        root_run_id: None,
     };
 
     let started = if let Some(bot_service) = dispatcher.bot_service() {

@@ -23,13 +23,14 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use pigcode_client::{
-    ProjectedTurn, SummaryCounts, SummaryIconKind, ThreadTimeline, ToolFamily, ToolStatus,
-    TurnNotice, TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall, TurnWorkItem,
-    WorkEntry, active_summary_item, classify_tool_family, summary_counts, summary_icon_kind,
+    ProjectedTurn, SummaryCounts, SummaryIconKind, ThreadTimeline, ToolFamily,
+    ToolStatus, TurnNotice, TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall,
+    TurnWorkItem, WorkEntry, active_summary_item, classify_tool_family, summary_counts,
+    summary_icon_kind,
 };
 use pigcode_protocol::{
-    CheckpointId, CheckpointPhase, NoticeLevel, RunId, SkillRef, ThreadEvent, ThreadEventPayload,
-    ThreadId,
+    CheckpointId, CheckpointPhase, DelegatedTaskStatus, NoticeLevel, PendingRequestKind, RunId,
+    SkillRef, ThreadEvent, ThreadEventPayload, ThreadId,
 };
 use rune::{
     Anim, Color, Easing, El, Icon, Image, LoopSpec, ScrollPos, ScrollSpec, Spring, SurfaceFit,
@@ -1066,6 +1067,84 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
     )
 }
 
+/// Renders a live streaming transcript column for a delegated child thread inside the right-hand
+/// Workbench (`WorkbenchTabKind::Subagent`), reusing the exact same projected turn pipeline.
+pub fn build_subagent_workbench_transcript(
+    child_thread_id: &str,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let tid = pigcode_protocol::ThreadId(child_thread_id.to_owned());
+    let mut column = col()
+        .key(format!("wb-subagent-column-{child_thread_id}"))
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .pt(8.0)
+        .pb(20.0)
+        .gap(0.0);
+    if !state.appearance.full_width_page {
+        column = column.max_w(TRANSCRIPT_DOCK_W);
+    }
+
+    let Some(tl) = state.store.timeline(&tid) else {
+        return column.child(
+            row().w_full().py(28.0).justify_center().child(
+                text("正在加载子代理运行记录…")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            ),
+        );
+    };
+
+    let is_running = state.store.thread(&tid).is_some_and(|th| {
+        matches!(
+            th.status,
+            pigcode_protocol::ThreadStatus::Running | pigcode_protocol::ThreadStatus::Queued
+        )
+    });
+    let turns = tl.projected_turns();
+    if turns.is_empty() && !is_running {
+        return column.child(
+            row().w_full().py(28.0).justify_center().child(
+                text("等待子代理输出…")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            ),
+        );
+    }
+
+    let scope = format!("wb-sub-{child_thread_id}");
+    let mut dummy_nav = Vec::new();
+    for (idx, turn) in turns.iter().enumerate() {
+        let timestamp_label = resolve_turn_user_timestamp(tl, turn);
+        column = append_projected_turn(
+            column,
+            &scope,
+            idx == 0,
+            turn,
+            timestamp_label,
+            None,
+            None,
+            &mut dummy_nav,
+            state,
+            t,
+        );
+    }
+
+    let any_turn_active = turns.iter().any(|turn| !turn.status.is_ended());
+    if is_running && !any_turn_active {
+        column = column.child(el().w_full().pt(16.0).child(render_active_turn_status(
+            TurnStatus::Running,
+            None,
+            false,
+            t,
+        )));
+    }
+
+    column.child(el().w_full().h(20.0).a11y_hidden())
+}
+
 /// Showcase / headless snapshot transcript built from canonical [`ThreadEvent`]s through the
 /// exact same [`ThreadTimeline::projected_turns()`] + two-layer `WorkHeader` / `SummaryGroup`
 /// pipeline used in live mode.
@@ -1411,6 +1490,10 @@ pub fn sample_showcase_timeline() -> ThreadTimeline {
             tool_id: "sample-subagent-t1-explore".into(),
             name: Some("Explore".into()),
             prompt: Some("扫描 README.md 与 Cargo.toml，确认新特性说明是否完整。".into()),
+            child_thread_id: None,
+            target_agent_id: None,
+            target_model_id: None,
+            isolation: None,
         },
     );
     push(
@@ -1420,6 +1503,7 @@ pub fn sample_showcase_timeline() -> ThreadTimeline {
             tool_id: "sample-subagent-t1-explore".into(),
             is_error: false,
             summary: Some("检查 README 是否需要更新".into()),
+            child_thread_id: None,
         },
     );
 
@@ -1656,6 +1740,10 @@ pub fn build_client() -> Result<Client, ProtocolError> {
             tool_id: "sample-subagent-explore-1".into(),
             name: Some("Explore".into()),
             prompt: Some("扫描 README.md 与 Cargo.toml，确认新特性说明是否完整。".into()),
+            child_thread_id: None,
+            target_agent_id: None,
+            target_model_id: None,
+            isolation: None,
         },
     );
     push(
@@ -1665,6 +1753,7 @@ pub fn build_client() -> Result<Client, ProtocolError> {
             tool_id: "sample-subagent-explore-1".into(),
             is_error: false,
             summary: Some("检查 README 是否需要更新".into()),
+            child_thread_id: None,
         },
     );
 
@@ -1738,12 +1827,12 @@ fn append_projected_turn(
     t: &PigcodeTheme,
 ) -> El {
     let has_user = turn.has_user_message();
+    let is_model_only_wakeup = turn.subagent_wakeup_info().is_some();
 
-    // 1. User prompt bubble mounted DIRECTLY under `thread-transcript-column` (NEVER wrapped inside
-    //    `turn-{key}`), adopting `u-local-{id}` when matched to an optimistic send so its full
-    //    Rune `NodeId` and `bubble.local` remain 100% invariant across `PendingThread` ->
-    //    `ThreadCreated` -> `MessageUser` -> `RunStarted` mid-flight poll echoes.
-    if has_user {
+    // 1. User prompt bubble. Synthetic `<subagent_result>` wakeup messages are strictly model-only
+    //    (matching ZCode's `visibility: "model-only"`), so they are hidden from both the transcript
+    //    and the turn navigator while the parent assistant's continuation renders seamlessly below.
+    if has_user && !is_model_only_wakeup {
         let body = turn.user_text.as_deref().unwrap_or("");
         let matched_opt = turn.user_seq.and_then(|seq| {
             state
@@ -1757,6 +1846,19 @@ fn append_projected_turn(
             (None, Some(seq)) => format!("turn-user-{seq}"),
             (None, None) => format!("turn-user-{}", turn.key),
         };
+        let assistant_preview = turn
+            .answer
+            .as_ref()
+            .map(|a| plain_preview(&a.text))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if !turn.status.is_ended() {
+                    "正在回复…".into()
+                } else {
+                    "暂无回复".into()
+                }
+            });
+        let pt = if is_first_turn { 12.0 } else { 32.0 };
         let bubble_imgs: Vec<BubbleImageItem> = turn
             .user_attachments
             .iter()
@@ -1776,18 +1878,6 @@ fn append_projected_turn(
                 }
             })
             .collect();
-        let assistant_preview = turn
-            .answer
-            .as_ref()
-            .map(|a| plain_preview(&a.text))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if !turn.status.is_ended() {
-                    "正在回复…".into()
-                } else {
-                    "暂无回复".into()
-                }
-            });
         let skill_refs: &[SkillRef] = if !turn.user_skill_refs.is_empty() {
             &turn.user_skill_refs
         } else if let Some(opt) = matched_opt {
@@ -1795,15 +1885,15 @@ fn append_projected_turn(
         } else {
             &[]
         };
+        let display_body = crate::composer::strip_subagent_routing_suffix(body);
         let nav_idx = nav_items.len();
         nav_items.push(TurnNavItem {
             scope: scope.to_owned(),
             turn_key: turn.key.clone(),
             user_key: user_key.clone(),
-            user_prompt: turn_nav_prompt_label(body, turn.user_attachments.len(), skill_refs),
+            user_prompt: turn_nav_prompt_label(display_body, turn.user_attachments.len(), skill_refs),
             assistant_preview,
         });
-        let pt = if is_first_turn { 12.0 } else { 32.0 };
         let baseline_cp = rewind_baseline_cp.or_else(|| {
             turn.checkpoints
                 .iter()
@@ -1813,7 +1903,7 @@ fn append_projected_turn(
         column = column.child(render_user_turn(
             user_key,
             Some(nav_idx),
-            body,
+            display_body,
             &[],
             skill_refs,
             &bubble_imgs,
@@ -1834,13 +1924,22 @@ fn append_projected_turn(
         .key(format!("turn-{}", turn.key))
         .w_full()
         .min_w(0.0)
-        .pt(if has_user { 20.0 } else { 0.0 })
+        .pt(if has_user && !is_model_only_wakeup {
+            20.0
+        } else if is_model_only_wakeup {
+            12.0
+        } else {
+            0.0
+        })
         .pb(16.0)
         .gap(20.0);
     let mut has_body = false;
 
+    let promoted_subagents = turn.delegated_subagents();
+    let has_promoted_subagents = !promoted_subagents.is_empty();
+
     // 2. Layer 1: Outer `WorkHeader` + Layer 2: `WorkList` (direct children of `.turn`, `gap: 20px`)
-    if !turn.work.is_empty() {
+    if turn.has_non_promoted_work() {
         has_body = true;
         let forced = turn.is_work_forced_open();
         let can_toggle = turn.can_toggle_work();
@@ -1863,7 +1962,13 @@ fn append_projected_turn(
         }
 
         if work_open {
-            work_section = work_section.child(render_work_list(scope, turn, state, t));
+            work_section = work_section.child(render_work_list(
+                scope,
+                turn,
+                has_promoted_subagents,
+                state,
+                t,
+            ));
         } else if let Some(thumb) = render_latest_group_screenshot_thumbnail(
             &turn.key,
             "turn-collapsed",
@@ -1875,6 +1980,22 @@ fn append_projected_turn(
         }
 
         turn_col = turn_col.child(work_section);
+    }
+
+    // 2b. First-class persistent cross-agent Subagent cards (ZCode style: NEVER hidden inside
+    //     the collapsed `用时 N 秒 >` trace; stay visible with live brand icon, telemetry &
+    //     one-click Workbench jump).
+    if has_promoted_subagents {
+        has_body = true;
+        let mut cards = col()
+            .key(format!("turn-subagents-{}", turn.key))
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0);
+        for subagent in promoted_subagents {
+            cards = cards.child(render_promoted_subagent_card(scope, subagent, state, t));
+        }
+        turn_col = turn_col.child(cards);
     }
 
     // 3. Pre-answer notices (always outside `work` so they stay visible when work is collapsed).
@@ -1891,11 +2012,11 @@ fn append_projected_turn(
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|n_seq| n_seq > ans_seq)
     };
-    for notice in turn
-        .notices
-        .iter()
-        .filter(|n| !is_archived_stall_notice(n, turn) && !is_post_answer_notice(n))
-    {
+    for notice in turn.notices.iter().filter(|n| {
+        !is_archived_stall_notice(n, turn)
+            && !is_post_answer_notice(n)
+            && !is_redundant_error_notice(n, turn)
+    }) {
         has_body = true;
         let (level, display_msg) = format_notice_display(notice, turn.status);
         turn_col = turn_col.child(render_notice_banner(
@@ -1981,11 +2102,11 @@ fn append_projected_turn(
     }
 
     // 9. Post-answer notices (e.g. `/compact` triggered after the reply finished)
-    for notice in turn
-        .notices
-        .iter()
-        .filter(|n| !is_archived_stall_notice(n, turn) && is_post_answer_notice(n))
-    {
+    for notice in turn.notices.iter().filter(|n| {
+        !is_archived_stall_notice(n, turn)
+            && is_post_answer_notice(n)
+            && !is_redundant_error_notice(n, turn)
+    }) {
         has_body = true;
         let (level, display_msg) = format_notice_display(notice, turn.status);
         turn_col = turn_col.child(render_notice_banner(
@@ -2518,10 +2639,15 @@ fn split_file_path(path: &str) -> (&str, Option<&str>) {
 fn render_work_list(
     scope: &str,
     turn: &ProjectedTurn,
+    skip_promoted_subagents: bool,
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
-    let entries = turn.grouped_work();
+    let entries = if skip_promoted_subagents {
+        turn.grouped_work_excluding_promoted_subagents()
+    } else {
+        turn.grouped_work()
+    };
     let is_turn_active = !turn.status.is_ended();
     let has_streaming_answer = turn
         .answer
@@ -5924,8 +6050,333 @@ fn render_inline_diff_preview(tool_id: &str, lines: &[&str], t: &PigcodeTheme) -
 }
 
 // ---------------------------------------------------------------------------
-// Subagent, Question, Notice, Error, Interrupted
+// Subagent, Wakeup Strip, Question, Notice, Error, Interrupted
 // ---------------------------------------------------------------------------
+
+/// Suppresses redundant terse adapter notices (`unknown`, `rate_limit`, or messages already
+/// surfaced verbatim in `turn.error`) when a formal error banner is rendered for the same turn.
+fn is_redundant_error_notice(notice: &TurnNotice, turn: &ProjectedTurn) -> bool {
+    let Some(err) = turn.error.as_deref() else {
+        return false;
+    };
+    let msg = notice.message.trim();
+    if msg.is_empty() {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "unknown" | "rate_limit" | "error" | "api_error" | "overloaded_error"
+    ) {
+        return true;
+    }
+    notice.level == NoticeLevel::Error
+        && (err.contains(msg) || msg.contains(err.trim()))
+}
+
+pub(crate) fn strip_subagent_brand_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(" · ") {
+        let lower = prefix.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "claude" | "claude code" | "codex" | "opencode" | "antigravity" | "gemini" | "gemini cli"
+        ) {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    trimmed
+}
+
+pub(crate) fn display_agent_name(agent_id: &str) -> &'static str {
+    match agent_id.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "antigravity" => "Antigravity",
+        "gemini" => "Gemini CLI",
+        _ => "Agent",
+    }
+}
+
+pub(crate) fn compact_model_label(model: &str) -> &str {
+    let trimmed = model.trim();
+    trimmed
+        .rsplit_once('/')
+        .map(|(_, tail)| tail)
+        .filter(|tail| !tail.is_empty())
+        .unwrap_or(trimmed)
+}
+
+pub(crate) fn format_duration_compact_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs == 0 {
+        "<1s".to_owned()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    }
+}
+
+/// Minimalist ZCode-aligned inline Subagent row (`aEn` + `TT` parity) mounted directly in the turn
+/// flow: zero outer card box, zero nested bordered buttons — just official Agent brand icon, crisp
+/// title, subtle inline live activity / model context, quiet right-aligned duration or attention
+/// status, and one-click jump directly into the right-hand Workbench tab.
+fn render_promoted_subagent_card(
+    scope: &str,
+    subagent: &TurnSubagentCall,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let live_task = subagent.child_thread_id.as_ref().and_then(|cid| {
+        state
+            .delegated_tasks_by_thread
+            .values()
+            .flatten()
+            .find(|task| task.child_thread_id == *cid)
+    });
+
+    let agent_id = live_task
+        .map(|d| d.target_agent_id.as_str())
+        .or(subagent.target_agent_id.as_deref())
+        .unwrap_or("");
+    let instance_id = live_task.and_then(|d| d.target_instance_id.as_deref());
+    let agent_label = display_agent_name(agent_id);
+    let raw_title = live_task
+        .map(|d| d.title.as_str())
+        .or(subagent.name.as_deref())
+        .unwrap_or("子代理任务");
+    let clean_title = strip_subagent_brand_prefix(raw_title).to_owned();
+    let model_id = live_task
+        .and_then(|d| d.target_model_id.as_deref())
+        .or(subagent.target_model_id.as_deref())
+        .filter(|m| !m.trim().is_empty());
+    let isolation = live_task
+        .map(|d| d.isolation.as_str())
+        .or(subagent.isolation.as_deref())
+        .unwrap_or("shared");
+
+    let summary_text = live_task
+        .and_then(|d| d.result_summary.as_deref())
+        .or(subagent.summary.as_deref())
+        .filter(|s| !s.trim().is_empty());
+    let error_text = live_task
+        .and_then(|d| d.error_message.as_deref())
+        .filter(|s| !s.trim().is_empty());
+
+    let (is_running, is_attention, is_failed, trailing_label, trailing_color) =
+        if let Some(task) = live_task {
+            match task.pending_kind {
+                Some(PendingRequestKind::Approval) => (true, true, false, "等待审批".to_owned(), t.warning),
+                Some(PendingRequestKind::Question) => (true, true, false, "等待回答".to_owned(), t.warning),
+                None => match task.status {
+                    DelegatedTaskStatus::Starting
+                    | DelegatedTaskStatus::Queued
+                    | DelegatedTaskStatus::Running
+                    | DelegatedTaskStatus::Waiting => {
+                        let elapsed = task
+                            .duration_ms
+                            .map(format_duration_compact_ms)
+                            .unwrap_or_else(|| "运行中".to_owned());
+                        (true, false, false, elapsed, t.warning)
+                    }
+                    DelegatedTaskStatus::Completed => {
+                        let elapsed = task
+                            .duration_ms
+                            .map(format_duration_compact_ms)
+                            .unwrap_or_default();
+                        (false, false, false, elapsed, t.cv_subtlest)
+                    }
+                    DelegatedTaskStatus::Failed => (false, false, true, "失败".to_owned(), t.danger),
+                    DelegatedTaskStatus::Cancelled | DelegatedTaskStatus::Interrupted => {
+                        (false, false, false, "已停止".to_owned(), t.cv_subtlest)
+                    }
+                },
+            }
+        } else {
+            match subagent.status {
+                ToolStatus::Running => (true, false, false, "运行中".to_owned(), t.warning),
+                ToolStatus::Completed => (false, false, false, String::new(), t.cv_subtlest),
+                ToolStatus::Error => (false, false, true, "失败".to_owned(), t.danger),
+                ToolStatus::Stopped => (false, false, false, "已停止".to_owned(), t.cv_subtlest),
+            }
+        };
+
+    // Quiet single-line secondary context: live activity while running, otherwise compact Agent/model.
+    let live_activity = live_task
+        .filter(|d| !d.status.is_terminal())
+        .and_then(|d| d.current_activity.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let secondary_text = if let Some(act) = live_activity {
+        act.to_owned()
+    } else if is_failed {
+        error_text
+            .and_then(|e| e.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or(agent_label)
+            .to_owned()
+    } else {
+        let mut parts = vec![agent_label.to_owned()];
+        if let Some(m) = model_id {
+            parts.push(compact_model_label(m).to_owned());
+        }
+        if isolation == "worktree" {
+            parts.push("Worktree".to_owned());
+        }
+        parts.join(" · ")
+    };
+
+    let block_key = subagent_block_key(scope, &subagent.tool_id);
+    let expanded = state.is_transcript_block_expanded(&block_key, false);
+    let has_detail = subagent.prompt.is_some() || summary_text.is_some() || error_text.is_some();
+    let toggle_key = block_key.clone();
+    let child_tid_for_click = subagent.child_thread_id.as_ref().map(|c| c.0.clone());
+    let title_for_click = clean_title.clone();
+    let can_interact = child_tid_for_click.is_some() || has_detail;
+
+    let mut line = row()
+        .key(format!("live-subagent-open-wb-{}", subagent.tool_id))
+        .role("button")
+        .label(if child_tid_for_click.is_some() {
+            format!("查看子代理标签页：{clean_title}")
+        } else {
+            clean_title.clone()
+        })
+        .w_full()
+        .min_w(0.0)
+        .h(32.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if is_attention {
+            t.warning.alpha(0.08)
+        } else {
+            Color::TRANSPARENT
+        })
+        .cursor(if can_interact {
+            t.interactive_cursor()
+        } else {
+            rune::Cursor::Default
+        })
+        .hover(if is_attention {
+            t.warning.alpha(0.14)
+        } else {
+            t.hover
+        })
+        .press(t.selected)
+        .hover_group_pointer()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            if let Some(ref cid) = child_tid_for_click {
+                tx.instant();
+                s.open_subagent_tab(cid, Some(&title_for_click));
+            } else if has_detail {
+                s.toggle_transcript_block(&toggle_key, false);
+            }
+        })
+        .child(icons::agent_brand_icon(
+            agent_id,
+            instance_id,
+            agent_label,
+            15.0,
+            t,
+        ))
+        .child(
+            text(clean_title)
+                .font(t.ty_cv_ui_medium)
+                .color(t.text_primary)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(secondary_text)
+                .font(t.ty_cv_sm)
+                .color(if is_failed { t.danger } else { t.cv_subtlest })
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+
+    if is_running && !is_attention {
+        line = line.child(el().size(5.5, 5.5).radius(2.75).fill(t.warning));
+    }
+
+    if !trailing_label.is_empty() {
+        line = line.child(
+            text(trailing_label)
+                .font(t.ty_small)
+                .color(trailing_color),
+        );
+    }
+
+    if can_interact {
+        line = line.child(
+            icon(&icons::CHEVRON_RIGHT, 12.0)
+                .color(t.cv_subtlest)
+                .group_color(t.text_secondary),
+        );
+    }
+
+    // Fallback inline expansion only when there is no linked Workbench child thread.
+    if subagent.child_thread_id.is_none() && expanded && has_detail {
+        let mut detail = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .pl(12.0)
+            .py(4.0)
+            .gap(6.0);
+        if let Some(p) = subagent.prompt.as_deref() {
+            detail = detail.child(
+                text(p.to_owned())
+                    .font(t.ty_cv_sm)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        }
+        if let Some(sum) = error_text.or(summary_text) {
+            detail = detail.child(
+                text(sum.to_owned())
+                    .font(t.ty_cv_sm)
+                    .color(if is_failed { t.danger } else { t.text_primary })
+                    .wrap(),
+            );
+        }
+        let guided_detail = row()
+            .w_full()
+            .min_w(0.0)
+            .pl(15.0)
+            .child(el().w(1.0).fill(t.cv_hairline).a11y_hidden())
+            .child(detail);
+        return col()
+            .key(format!("live-subagent-{}", subagent.tool_id))
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(line)
+            .child(guided_detail);
+    }
+
+    el().key(format!("live-subagent-{}", subagent.tool_id))
+        .w_full()
+        .min_w(0.0)
+        .child(line)
+}
 
 /// Subagent row matched 1:1 to `pigcode-electron` `subagent-card.tsx` & `timeline-work-middle-light.png`:
 /// quiet inline `15/24` `ToolRow` (`BOT` 15px + `"子 Agent"` + olive-green `subagent.name` + task summary);
@@ -5996,6 +6447,17 @@ fn render_subagent_block(
         );
     }
 
+    if subagent.isolation.as_deref() == Some("worktree") {
+        line = line.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .child(text("Worktree").font(t.ty_small).color(t.text_muted)),
+        );
+    }
+
     match subagent.status {
         ToolStatus::Error => {
             line = line.child(text("执行失败").font(t.ty_cv_ui).color(t.danger));
@@ -6007,6 +6469,34 @@ fn render_subagent_block(
             line = line.child(el().size(6.0, 6.0).radius(3.0).fill(t.warning));
         }
         ToolStatus::Completed => {}
+    }
+
+    if let Some(child_tid) = subagent.child_thread_id.as_ref() {
+        let open_cid = child_tid.0.clone();
+        let open_title = role_name.to_owned();
+        line = line.child(
+            row()
+                .key(format!("live-subagent-open-wb-{}", subagent.tool_id))
+                .role("button")
+                .label("查看子代理标签页")
+                .px(7.0)
+                .py(2.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.hairline)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.instant();
+                    s.open_subagent_tab(&open_cid, Some(&open_title));
+                })
+                .child(icon(&icons::BOT, 11.5).color(t.text_secondary))
+                .child(text("查看详情").font(t.ty_small).color(t.text_secondary)),
+        );
     }
 
     if has_detail && expanded {

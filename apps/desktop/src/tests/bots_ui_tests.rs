@@ -5083,6 +5083,7 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
                 plan_mode: false,
                 last_run_id: None,
                 worktree_id: Some(wt_id.clone()),
+                parent_thread_id: None,
                 pending_kind: None,
                 updated_at: "2026-12-10T13:05:00Z".into(),
             },

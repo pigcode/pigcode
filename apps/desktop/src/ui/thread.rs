@@ -8,8 +8,9 @@
 
 use chrono::Timelike;
 use pigcode_protocol::{
-    ApprovalDecision as ProtoApprovalDecision, PendingRequestKind, PendingRequestView,
-    PlanStepStatus, ProjectId, QuestionItem, ThreadContextUsage, ThreadContextUsageSource,
+    ApprovalDecision as ProtoApprovalDecision, DelegatedTaskStatus, PendingRequestKind,
+    PendingRequestView, PlanStepStatus, ProjectId, QuestionItem, ThreadContextUsage,
+    ThreadContextUsageSource,
 };
 use rune::{
     Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, LineCap, Phase, ScrollSpec, Shape,
@@ -27,7 +28,10 @@ use crate::ui::model_picker::build_composer_agent_selector;
 use crate::ui::settings::{instant_interactive, status_dot_label};
 use crate::ui::settings_agents::{format_remaining_percent, format_reset_countdown};
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
-use crate::ui::transcript::{TRANSCRIPT_DOCK_W, build_transcript_stage, render_styled_markdown};
+use crate::ui::transcript::{
+    TRANSCRIPT_DOCK_W, build_transcript_stage, display_agent_name, format_duration_compact_ms,
+    render_styled_markdown, strip_subagent_brand_prefix,
+};
 use serde_json::Value;
 
 /// Critically damped panel motion shared by the center column, composer dock, and terminal drawer
@@ -382,7 +386,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .w_full()
         .min_w(0.0)
         .radius(18.0)
-        .fill(t.field_bg)
+        .fill(t.composer_tray_bg)
         .px(2.0)
         .pb(2.0)
         .pt(0.0)
@@ -610,9 +614,10 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .unwrap_or(state.selected_host_name.as_str());
     let offline_host = state.active_thread_offline_host();
 
-    // Legacy Electron `.panel-top` (`chat-view.tsx` + `thread-tabs.tsx` + `thread-details.tsx`):
-    // Left: compact thread tab pill (`main` + optional subagent tabs); Right: `ThreadDetailsToggle`
-    // opening the workspace + plan details popover (zero invented subtitle or "已就绪" status text).
+    // Main conversation multi-tab strip (`thread-header`):
+    // Left: scrollable tab strip holding `thread-tab-main` + closable subagent tabs belonging to
+    // the current parent thread (+ optional `子代理目录` tab); Right: `ThreadDetailsToggle` +
+    // bottom terminal / right workbench controls.
     let main_tab_active = state.active_thread_tab == "main";
     let mut main_tab = row()
         .key("thread-tab-main")
@@ -623,6 +628,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .gap(6.0)
         .center_y()
         .radius(6.0)
+        .cursor(t.interactive_cursor())
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .press_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(if main_tab_active {
@@ -649,6 +655,298 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     if !main_tab_active {
         main_tab = main_tab.hover(t.hover).press(t.selected);
     }
+
+    let mut tab_list = row()
+        .key("thread-tab-list")
+        .h_full()
+        .gap(4.0)
+        .center_y()
+        .child(main_tab);
+
+    // Collect delegated + explicitly opened subagent tabs scoped strictly to this parent thread.
+    struct HeaderSubagentTab {
+        cid: String,
+        title: String,
+        raw_agent: String,
+        inst_id: Option<String>,
+        status_dot: Option<Color>,
+    }
+    let mut seen_subagent_cids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut subagent_tabs: Vec<HeaderSubagentTab> = Vec::new();
+    if let Some(parent_tid) = active_thread.map(|th| th.id.as_str()) {
+        for task in state.delegated_tasks_for_thread(parent_tid) {
+            let cid = task.child_thread_id.0.clone();
+            if state.dismissed_thread_subagent_tabs.contains(&cid)
+                || !seen_subagent_cids.insert(cid.clone())
+            {
+                continue;
+            }
+            let summary = state
+                .store
+                .thread(&pigcode_protocol::ThreadId(cid.clone()));
+            let raw_title = if task.title.trim().is_empty() {
+                summary
+                    .map(|s| s.title.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("子代理")
+            } else {
+                task.title.as_str()
+            };
+            let clean_title = strip_subagent_brand_prefix(raw_title).to_owned();
+            let status_dot = match (
+                task.pending_kind,
+                summary.map(|s| s.status),
+                task.status,
+            ) {
+                (Some(_), _, _)
+                | (_, Some(pigcode_protocol::ThreadStatus::WaitingApproval), _)
+                | (_, _, DelegatedTaskStatus::Waiting) => Some(t.warning),
+                (
+                    _,
+                    Some(
+                        pigcode_protocol::ThreadStatus::Running
+                        | pigcode_protocol::ThreadStatus::Queued,
+                    ),
+                    _,
+                )
+                | (
+                    _,
+                    _,
+                    DelegatedTaskStatus::Queued
+                    | DelegatedTaskStatus::Starting
+                    | DelegatedTaskStatus::Running,
+                ) => Some(t.success),
+                (_, Some(pigcode_protocol::ThreadStatus::Failed), _)
+                | (_, _, DelegatedTaskStatus::Failed) => Some(t.danger),
+                _ => None,
+            };
+            subagent_tabs.push(HeaderSubagentTab {
+                cid,
+                title: clean_title,
+                raw_agent: task.target_agent_id.clone(),
+                inst_id: task.target_instance_id.clone(),
+                status_dot,
+            });
+        }
+
+        if let Some(pinned) = state.pinned_thread_subagent_tabs.get(parent_tid) {
+            for (cid, hint_title) in pinned {
+                if state.dismissed_thread_subagent_tabs.contains(cid)
+                    || !seen_subagent_cids.insert(cid.clone())
+                {
+                    continue;
+                }
+                let summary = state
+                    .store
+                    .thread(&pigcode_protocol::ThreadId(cid.clone()));
+                let raw_agent = summary
+                    .map(|s| s.default_agent_id.clone())
+                    .unwrap_or_else(|| "agent".into());
+                let inst_id = summary.and_then(|s| s.default_instance_id.clone());
+                let clean_title = if hint_title.trim().is_empty() {
+                    summary
+                        .map(|s| strip_subagent_brand_prefix(&s.title).to_owned())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "子代理".into())
+                } else {
+                    strip_subagent_brand_prefix(hint_title).to_owned()
+                };
+                let status_dot = match summary.map(|s| s.status) {
+                    Some(pigcode_protocol::ThreadStatus::WaitingApproval) => Some(t.warning),
+                    Some(
+                        pigcode_protocol::ThreadStatus::Running
+                        | pigcode_protocol::ThreadStatus::Queued,
+                    ) => Some(t.success),
+                    Some(pigcode_protocol::ThreadStatus::Failed) => Some(t.danger),
+                    _ => None,
+                };
+                subagent_tabs.push(HeaderSubagentTab {
+                    cid: cid.clone(),
+                    title: clean_title,
+                    raw_agent,
+                    inst_id,
+                    status_dot,
+                });
+            }
+        }
+    }
+
+    for HeaderSubagentTab {
+        cid,
+        title: clean_title,
+        raw_agent,
+        inst_id,
+        status_dot,
+    } in subagent_tabs
+    {
+        let tab_id = format!("subagent:{cid}");
+        let active = state.active_thread_tab == tab_id;
+        let open_cid = cid.clone();
+        let open_title = clean_title.clone();
+        let close_cid = cid.clone();
+        let mid_cid = cid.clone();
+        let agent_label = display_agent_name(&raw_agent);
+
+        let mut close_btn = el()
+            .key(format!("thread-tab-close-subagent-{cid}"))
+            .role("button")
+            .label(format!("关闭 {clean_title}"))
+            .size(16.0, 16.0)
+            .radius(4.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                tx.instant();
+                s.close_thread_subagent_tab(&close_cid);
+            })
+            .child(icon(&icons::CLOSE, 9.5).color(t.text_muted));
+        if !active {
+            close_btn = close_btn.group_opacity(0.0, 1.0);
+        }
+
+        let mut sub_tab = row()
+            .key(format!("thread-tab-subagent-{cid}"))
+            .role("tab")
+            .h(26.0)
+            .min_w(64.0)
+            .max_w(176.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(t.interactive_cursor())
+            .hover_group_pointer()
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .fill(if active {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                tx.instant();
+                s.open_subagent_tab(&open_cid, Some(&open_title));
+            })
+            .on_middle_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                tx.instant();
+                s.close_thread_subagent_tab(&mid_cid);
+            })
+            .child(icons::agent_brand_icon(
+                &raw_agent,
+                inst_id.as_deref(),
+                agent_label,
+                13.0,
+                t,
+            ))
+            .child(
+                text(clean_title)
+                    .font(t.ty_ui)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        if let Some(dot) = status_dot {
+            sub_tab = sub_tab.child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(dot)
+                    .a11y_hidden(),
+            );
+        }
+        sub_tab = sub_tab.child(close_btn);
+        if !active {
+            sub_tab = sub_tab.hover(t.hover).press(t.selected);
+        }
+        tab_list = tab_list.child(sub_tab);
+    }
+
+    let show_dir_tab = state.active_thread_tab == "subagent-directory"
+        || active_thread.is_some_and(|th| state.thread_subagent_directory_open.contains(&th.id));
+    if show_dir_tab {
+        let dir_active = state.active_thread_tab == "subagent-directory";
+        let mut dir_close = el()
+            .key("thread-tab-close-subagent-directory")
+            .role("button")
+            .label("关闭 子代理目录")
+            .size(16.0, 16.0)
+            .radius(4.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                tx.instant();
+                s.close_subagent_directory_tab();
+            })
+            .child(icon(&icons::CLOSE, 9.5).color(t.text_muted));
+        if !dir_active {
+            dir_close = dir_close.group_opacity(0.0, 1.0);
+        }
+        let mut dir_tab = row()
+            .key("thread-tab-subagent-directory")
+            .role("tab")
+            .h(26.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(t.interactive_cursor())
+            .hover_group_pointer()
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .fill(if dir_active {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                tx.instant();
+                s.open_subagent_directory_tab();
+            })
+            .on_middle_press(|s: &mut DesktopState, tx: &mut Tx| {
+                tx.instant();
+                s.close_subagent_directory_tab();
+            })
+            .child(icon(&icons::FORK, 12.5).color(if dir_active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }))
+            .child(text("子代理目录").font(t.ty_ui).color(if dir_active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }))
+            .child(dir_close);
+        if !dir_active {
+            dir_tab = dir_tab.hover(t.hover).press(t.selected);
+        }
+        tab_list = tab_list.child(dir_tab);
+    }
+
+    let tab_strip = row()
+        .key("thread-tab-strip")
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .center_y()
+        .scroll_x()
+        .scroll_edge_fade(12.0)
+        .child(tab_list);
 
     let can_dock_details = state.can_dock_thread_details();
     let details_visible = state.is_thread_details_visible();
@@ -780,7 +1078,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .px(12.0)
         .gap(4.0)
         .center_y()
-        .child(main_tab)
+        .child(tab_strip)
         .child(el().grow(1.0))
         .child(details_toggle)
         .child(build_main_layout_controls(state, t));
@@ -891,6 +1189,13 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .active_timeline()
                 .and_then(|tl| tl.first_pending_request())
                 .map(|req| build_live_pending_request_card(req, state, t))
+                .or_else(|| {
+                    state
+                        .active_thread_subagent_pending_request()
+                        .map(|(task, req)| build_main_subagent_pending_card(task, req, t))
+                })
+        } else if let Some((task, req)) = state.active_thread_subagent_pending_request() {
+            Some(build_main_subagent_pending_card(task, req, t))
         } else if state.approval_decision == ApprovalDecision::Pending {
             Some(build_approval_card(state, t))
         } else {
@@ -1045,6 +1350,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
 
         let sticky_plan_bar = build_sticky_plan_progress_bar(state, t);
         let plan_execute_bar = build_plan_execute_bar(state, t);
+        let subagent_capsule = build_composer_subagent_capsule(state, t, layer);
         let follow_up_queue = build_composer_follow_up_queue_strip(state, t);
         let quota_banner = build_composer_quota_banner(state, t);
         let capability_enable_bar = build_capability_enable_bar(state, t);
@@ -1055,6 +1361,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             .children(pending_card)
             .children(sticky_plan_bar)
             .children(plan_execute_bar)
+            .children(subagent_capsule)
             .children(follow_up_queue)
             .children(quota_banner)
             .children(capability_enable_bar)
@@ -1094,6 +1401,14 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .child(transcript)
         .child(bottom_dock);
 
+    let active_tab_col = if state.active_thread_tab == "subagent-directory" {
+        crate::ui::workbench::build_subagent_directory_tab_body(state, t)
+    } else if let Some(cid) = state.active_thread_tab.strip_prefix("subagent:") {
+        crate::ui::workbench::build_subagent_tab_body(cid, state, t, layer)
+    } else {
+        conversation_col
+    };
+
     let body_content = if let Some(docked) = docked_details_panel {
         row()
             .key("thread-body-split")
@@ -1102,10 +1417,10 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             .shrink()
             .min_w(0.0)
             .min_h(0.0)
-            .child(conversation_col)
+            .child(active_tab_col)
             .child(docked)
     } else {
-        conversation_col
+        active_tab_col
     };
 
     col()
@@ -1209,6 +1524,13 @@ pub fn build_full_view_floating_chat(
             .active_timeline()
             .and_then(|tl| tl.first_pending_request())
             .map(|req| build_live_pending_request_card(req, state, t))
+            .or_else(|| {
+                state
+                    .active_thread_subagent_pending_request()
+                    .map(|(task, req)| build_main_subagent_pending_card(task, req, t))
+            })
+    } else if let Some((task, req)) = state.active_thread_subagent_pending_request() {
+        Some(build_main_subagent_pending_card(task, req, t))
     } else if state.approval_decision == ApprovalDecision::Pending
         && !matches!(state.home_view, HomeView::NewThread | HomeView::Schedules)
     {
@@ -1815,6 +2137,12 @@ fn build_thread_details_body(
         .child(hairline(t.hairline).w_full())
         .child(build_details_plan_section(state, t));
 
+    if let Some(subagents_sec) = build_details_subagents_section(state, t) {
+        card = card
+            .child(hairline(t.hairline).w_full())
+            .child(subagents_sec);
+    }
+
     if let Some(running_sec) = build_details_running_section(state, t) {
         card = card.child(hairline(t.hairline).w_full()).child(running_sec);
     }
@@ -1824,6 +2152,178 @@ fn build_thread_details_body(
     }
 
     card
+}
+
+/// Hairline-flat「子代理」section inside `ThreadDetails` (ZCode-inspired): lists cross-agent
+/// delegated child tasks owned by the active thread; clicking any entry opens the live child
+/// thread in the right-hand Workbench (`WorkbenchTabKind::Subagent`).
+fn build_details_subagents_section(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    let active_tid = state.active_thread().map(|th| th.id.as_str())?;
+    let tasks = state.delegated_tasks_for_thread(active_tid);
+    if tasks.is_empty() {
+        return None;
+    }
+
+    let active_count = tasks.iter().filter(|task| !task.status.is_terminal()).count();
+    let header_summary = if active_count > 0 {
+        format!("{active_count} 运行中 / 共 {}", tasks.len())
+    } else {
+        format!("共 {}", tasks.len())
+    };
+
+    let mut list = col()
+        .key("details-subagents-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(text("子代理").font(t.ty_small).color(t.text_muted))
+                .child(el().grow(1.0))
+                .child(text(header_summary).font(t.ty_small).color(t.text_muted))
+                .child(
+                    row()
+                        .key("details-subagents-open-dir")
+                        .role("button")
+                        .label("打开子代理目录")
+                        .px(5.0)
+                        .py(2.0)
+                        .gap(2.0)
+                        .center_y()
+                        .radius(4.0)
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                            tx.instant();
+                            s.open_subagent_directory_tab();
+                        })
+                        .child(text("目录").font(t.ty_small).color(t.text_secondary))
+                        .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(t.text_muted)),
+                ),
+        );
+
+    for task in tasks {
+        let dot_color = match (task.pending_kind, task.status) {
+            (Some(_), _) | (_, pigcode_protocol::DelegatedTaskStatus::Waiting) => t.warning,
+            (
+                _,
+                pigcode_protocol::DelegatedTaskStatus::Queued
+                | pigcode_protocol::DelegatedTaskStatus::Starting
+                | pigcode_protocol::DelegatedTaskStatus::Running,
+            ) => t.success,
+            (
+                _,
+                pigcode_protocol::DelegatedTaskStatus::Failed
+                | pigcode_protocol::DelegatedTaskStatus::Cancelled
+                | pigcode_protocol::DelegatedTaskStatus::Interrupted,
+            ) => t.danger,
+            (_, pigcode_protocol::DelegatedTaskStatus::Completed) => t.text_muted.alpha(0.55),
+        };
+
+        let status_label = match (task.pending_kind, task.status) {
+            (Some(PendingRequestKind::Approval), _) => "待审批",
+            (Some(PendingRequestKind::Question), _) => "待回答",
+            (_, pigcode_protocol::DelegatedTaskStatus::Queued) => "排队中",
+            (_, pigcode_protocol::DelegatedTaskStatus::Starting) => "启动中",
+            (_, pigcode_protocol::DelegatedTaskStatus::Running) => "运行中",
+            (_, pigcode_protocol::DelegatedTaskStatus::Waiting) => "等待中",
+            (_, pigcode_protocol::DelegatedTaskStatus::Completed) => "已完成",
+            (_, pigcode_protocol::DelegatedTaskStatus::Failed) => "失败",
+            (_, pigcode_protocol::DelegatedTaskStatus::Cancelled) => "已取消",
+            (_, pigcode_protocol::DelegatedTaskStatus::Interrupted) => "已停止",
+        };
+
+        let agent_label = match task.target_agent_id.as_str() {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            other => other,
+        };
+
+        let child_id = task.child_thread_id.0.clone();
+        let tab_title = format!("{agent_label} · {}", task.title);
+
+        let mut meta_row = row().w_full().min_w(0.0).gap(5.0).center_y().child(
+            text(agent_label)
+                .font(t.ty_small)
+                .color(t.text_secondary),
+        );
+        if let Some(model) = task
+            .target_model_id
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+        {
+            meta_row = meta_row.child(
+                text(format!("· {model}"))
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        }
+        if task.isolation == "worktree" {
+            meta_row = meta_row.child(
+                el().px(4.0)
+                    .py(0.5)
+                    .radius(4.0)
+                    .fill(t.field_bg)
+                    .border(0.5, t.hairline)
+                    .child(text("Worktree").font(t.ty_small).color(t.text_muted)),
+            );
+        }
+        meta_row = meta_row
+            .child(el().grow(1.0))
+            .child(text(status_label).font(t.ty_small).color(t.text_muted));
+
+        let item_btn = row()
+            .key(format!("details-subagent-row-{}", task.id))
+            .role("button")
+            .label(format!("打开子代理标签页 {}", task.title))
+            .w_full()
+            .min_w(0.0)
+            .px(6.0)
+            .py(5.0)
+            .gap(7.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .press(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                tx.instant();
+                s.thread_details_popover_open = false;
+                s.open_subagent_tab(&child_id, Some(&tab_title));
+            })
+            .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(task.title.clone())
+                            .font(t.ty_caption)
+                            .color(t.text_primary)
+                            .truncate(),
+                    )
+                    .child(meta_row),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(t.text_muted));
+
+        list = list.child(item_btn);
+    }
+
+    Some(list)
 }
 
 /// Compact T3-style「账号剩余额度」section inside `ThreadDetails`:
@@ -3880,6 +4380,7 @@ fn composer_pill_style(t: &PigcodeTheme) -> impl Fn(&str) -> rune::PillStyle + '
     let mcp_fg = t.mcp_mention_fg;
     let file_fg = t.file_mention_fg;
     let cmd_fg = t.command_mention_fg;
+    let subagent_fg = t.cv_subagent_fg;
     move |id: &str| {
         if id.starts_with("skill:") {
             rune::PillStyle::new()
@@ -3893,6 +4394,13 @@ fn composer_pill_style(t: &PigcodeTheme) -> impl Fn(&str) -> rune::PillStyle + '
                 .bg(Color::TRANSPARENT)
                 .fg(mcp_fg)
                 .icon(&icons::PLUG)
+                .pad_x(2.0)
+                .margin_x(2.0)
+        } else if id.starts_with("subagent:") {
+            rune::PillStyle::new()
+                .bg(Color::TRANSPARENT)
+                .fg(subagent_fg)
+                .icon(&icons::BOT)
                 .pad_x(2.0)
                 .margin_x(2.0)
         } else if id.starts_with("cmd:") {
@@ -3918,6 +4426,652 @@ fn composer_pill_style(t: &PigcodeTheme) -> impl Fn(&str) -> rune::PillStyle + '
                 .margin_x(2.0)
         }
     }
+}
+
+/// ZCode-aligned main-chat Subagent permission/approval escalation card
+/// (`chat.interactionOrigin.subagent`): surfaces a delegated child's pending human approval or
+/// interactive question directly above the main thread composer so users can approve/deny/answer
+/// in-place without hunting inside the right Workbench.
+fn build_main_subagent_pending_card(
+    task: &pigcode_protocol::DelegatedTaskView,
+    req: &PendingRequestView,
+    t: &PigcodeTheme,
+) -> El {
+    let cursor = t.interactive_cursor();
+    let cid = task.child_thread_id.0.clone();
+    let agent_label = display_agent_name(&task.target_agent_id);
+    let clean_title = strip_subagent_brand_prefix(&task.title).to_owned();
+    let jump_cid = cid.clone();
+    let jump_title = clean_title.clone();
+
+    let origin_header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(icons::agent_brand_icon(
+            &task.target_agent_id,
+            task.target_instance_id.as_deref(),
+            agent_label,
+            13.0,
+            t,
+        ))
+        .child(
+            text(format!("子代理 · {clean_title}"))
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            row()
+                .key(format!("main-subagent-pending-jump-{}", req.id.0))
+                .role("button")
+                .label("查看子代理")
+                .px(5.0)
+                .py(2.0)
+                .gap(2.0)
+                .center_y()
+                .radius(5.0)
+                .cursor(cursor)
+                .hover(t.hover)
+                .press(t.selected)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.instant();
+                    s.open_subagent_tab(&jump_cid, Some(&jump_title));
+                })
+                .child(text("查看").font(t.ty_small).color(t.text_muted))
+                .child(icon(&icons::CHEVRON_RIGHT, 10.5).color(t.text_muted)),
+        );
+
+    let mut card = col()
+        .key(format!("main-subagent-pending-card-{}", req.id.0))
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .radius(14.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .child(origin_header);
+
+    match req.kind {
+        PendingRequestKind::Approval => {
+            let approval = req.approval.as_ref();
+            let tool_name = approval.map_or("工具调用", |a| a.tool_name.as_str());
+            let title = approval
+                .and_then(|a| a.summary.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!("允许 {tool_name}：{s}？"))
+                .unwrap_or_else(|| format!("允许执行 {tool_name}？"));
+            let detail = approval
+                .and_then(|a| a.command.clone())
+                .or_else(|| {
+                    approval
+                        .and_then(|a| a.input.as_ref())
+                        .and_then(|v| serde_json::to_string_pretty(v).ok())
+                })
+                .unwrap_or_default();
+
+            card = card.child(
+                text(title)
+                    .font(t.ty_ui_medium)
+                    .color(t.text_primary)
+                    .wrap(),
+            );
+            if !detail.trim().is_empty() {
+                card = card.child(
+                    el().w_full()
+                        .px(10.0)
+                        .py(7.0)
+                        .radius(8.0)
+                        .fill(t.field_bg)
+                        .border(0.5, t.hairline)
+                        .child(
+                            text(detail)
+                                .font(t.ty_cv_mono)
+                                .color(t.text_primary)
+                                .wrap(),
+                        ),
+                );
+            }
+
+            let cid_once = cid.clone();
+            let rid_once = req.id.clone();
+            let cid_sess = cid.clone();
+            let rid_sess = req.id.clone();
+            let cid_deny = cid;
+            let rid_deny = req.id.clone();
+
+            let mut buttons = row().gap(6.0).center_y().child(
+                el().key(format!("main-subagent-allow-once-{}", req.id.0))
+                    .role("button")
+                    .h(24.0)
+                    .px(12.0)
+                    .radius(12.0)
+                    .center()
+                    .cursor(cursor)
+                    .fill(t.primary_bg)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.respond_subagent_approval(
+                            &cid_once,
+                            rid_once.clone(),
+                            ProtoApprovalDecision::AllowOnce,
+                        );
+                    })
+                    .child(text("允许一次").font(t.ty_caption).color(t.primary_fg)),
+            );
+            if approval.is_some_and(|a| a.allows_session_grant) {
+                buttons = buttons.child(
+                    el().key(format!("main-subagent-allow-sess-{}", req.id.0))
+                        .role("button")
+                        .h(24.0)
+                        .px(12.0)
+                        .radius(12.0)
+                        .center()
+                        .cursor(cursor)
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.respond_subagent_approval(
+                                &cid_sess,
+                                rid_sess.clone(),
+                                ProtoApprovalDecision::AllowForSession,
+                            );
+                        })
+                        .child(
+                            text("这个会话都允许")
+                                .font(t.ty_caption)
+                                .color(t.text_primary),
+                        ),
+                );
+            }
+            buttons = buttons.child(
+                el().key(format!("main-subagent-deny-{}", req.id.0))
+                    .role("button")
+                    .h(24.0)
+                    .px(10.0)
+                    .radius(12.0)
+                    .center()
+                    .cursor(cursor)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .press_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.respond_subagent_approval(
+                            &cid_deny,
+                            rid_deny.clone(),
+                            ProtoApprovalDecision::Deny,
+                        );
+                    })
+                    .child(text("拒绝").font(t.ty_caption).color(t.danger)),
+            );
+            card.child(buttons)
+        }
+        PendingRequestKind::Question => {
+            if let Some(q) = req.questions.as_deref().and_then(|qs| qs.first()) {
+                card = card.child(
+                    text(q.question.clone())
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary)
+                        .wrap(),
+                );
+                let mut opts = row().gap(6.0).flex_wrap();
+                for (idx, opt) in q.options.iter().enumerate() {
+                    let cid_q = cid.clone();
+                    let rid_q = req.id.clone();
+                    let qid = q.id.clone();
+                    let label = opt.label.clone();
+                    let label_display = opt.label.clone();
+                    opts = opts.child(
+                        el().key(format!("main-subagent-qopt-{}-{idx}", req.id.0))
+                            .role("button")
+                            .h(26.0)
+                            .px(11.0)
+                            .radius(13.0)
+                            .center()
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .cursor(cursor)
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                            .press_motion(Anim::INSTANT, Anim::INSTANT)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.answer_subagent_question(
+                                    &cid_q,
+                                    rid_q.clone(),
+                                    qid.clone(),
+                                    label.clone(),
+                                );
+                            })
+                            .child(
+                                text(label_display)
+                                    .font(t.ty_caption)
+                                    .color(t.text_primary),
+                            ),
+                    );
+                }
+                card = card.child(opts);
+            }
+            card
+        }
+    }
+}
+
+/// ZCode-aligned compact Subagent Activity Status Capsule + anchored Activity Popover
+/// (`id="activity"` + `subagent-directory` footer) mounted directly above the active composer
+/// whenever the current thread owns cross-agent delegated subagents.
+fn build_composer_subagent_capsule(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let HomeView::Thread(tid) = &state.home_view else {
+        return None;
+    };
+    let tasks = state.delegated_tasks_for_thread(tid);
+    if tasks.is_empty() {
+        return None;
+    }
+
+    let cursor = t.interactive_cursor();
+    let attention_approval = tasks
+        .iter()
+        .filter(|d| d.pending_kind == Some(PendingRequestKind::Approval))
+        .count();
+    let attention_question = tasks
+        .iter()
+        .filter(|d| d.pending_kind == Some(PendingRequestKind::Question))
+        .count();
+    let attention_count = attention_approval + attention_question;
+    let active_tasks: Vec<&pigcode_protocol::DelegatedTaskView> = tasks
+        .iter()
+        .filter(|d| !d.status.is_terminal())
+        .collect();
+    let ended_tasks: Vec<&pigcode_protocol::DelegatedTaskView> = tasks
+        .iter()
+        .filter(|d| d.status.is_terminal())
+        .collect();
+    let active_count = active_tasks.len();
+    let failed_count = ended_tasks
+        .iter()
+        .filter(|d| d.status == DelegatedTaskStatus::Failed)
+        .count();
+    let total_count = tasks.len();
+
+    let (primary_label, count_label, label_color) = if attention_approval > 0 {
+        ("等待审批", format!("{attention_approval}"), t.warning)
+    } else if attention_question > 0 {
+        ("等待回答", format!("{attention_question}"), t.warning)
+    } else if active_count > 0 {
+        ("活跃中", format!("{active_count}"), t.text_primary)
+    } else if failed_count > 0 {
+        ("已结束", format!("{total_count} · 失败 {failed_count}"), t.danger)
+    } else {
+        ("已结束", format!("{total_count}"), t.text_primary)
+    };
+
+    // Up to 3 distinct target Agent brand icons inside the compact ZCode `KU` capsule.
+    let mut seen_agents: Vec<String> = Vec::new();
+    let mut avatar_strip = row().gap(3.0).center_y();
+    for task in tasks {
+        let key = task
+            .target_instance_id
+            .as_deref()
+            .unwrap_or(&task.target_agent_id)
+            .to_ascii_lowercase();
+        if !seen_agents.contains(&key) {
+            seen_agents.push(key);
+            avatar_strip = avatar_strip.child(icons::agent_brand_icon(
+                &task.target_agent_id,
+                task.target_instance_id.as_deref(),
+                display_agent_name(&task.target_agent_id),
+                13.5,
+                t,
+            ));
+            if seen_agents.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    let is_open = state.composer_subagent_popover_open;
+    let capsule_anchor_key = "composer-subagent-capsule-btn";
+
+    let mut capsule_btn = row()
+        .key(capsule_anchor_key)
+        .role("button")
+        .label(format!("展开子代理活动面板（{primary_label} {count_label}）"))
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(999.0)
+        .fill(if attention_count > 0 {
+            t.warning.alpha(0.10)
+        } else if is_open {
+            t.selected
+        } else {
+            t.elevated_bg
+        })
+        .border(
+            0.5,
+            if attention_count > 0 {
+                t.warning.alpha(0.45)
+            } else {
+                t.hairline
+            },
+        )
+        .cursor(cursor)
+        .hover(if attention_count > 0 {
+            t.warning.alpha(0.16)
+        } else {
+            t.hover
+        })
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.composer_subagent_popover_open;
+            s.composer_context_popover_open = false;
+            s.composer_attach_menu_open = false;
+            s.composer_subagent_popover_open = next;
+        })
+        .child(avatar_strip)
+        .child(text(primary_label).font(t.ty_small).color(label_color))
+        .child(
+            text(count_label)
+                .font(t.ty_small)
+                .color(if attention_count > 0 {
+                    t.warning
+                } else {
+                    t.text_muted
+                }),
+        );
+    if active_count > 0 && attention_count == 0 {
+        capsule_btn = capsule_btn.child(el().size(5.0, 5.0).radius(2.5).fill(t.warning));
+    }
+
+    if is_open {
+        let mut list_body = col().w_full().min_w(0.0).px(6.0).py(6.0).gap(4.0);
+
+        if !active_tasks.is_empty() {
+            list_body = list_body.child(
+                el().px(6.0).py(2.0).child(
+                    text(format!("正在运行 · {}", active_tasks.len()))
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+            );
+            for task in &active_tasks {
+                let cid = task.child_thread_id.0.clone();
+                let stop_cid = cid.clone();
+                let clean_title = strip_subagent_brand_prefix(&task.title).to_owned();
+                let open_title = clean_title.clone();
+                let agent_label = display_agent_name(&task.target_agent_id);
+                let depth_prefix = if task.depth > 1 { "↳ " } else { "" };
+
+                let mut meta = agent_label.to_owned();
+                if let Some(pending) = task.pending_kind {
+                    meta.push_str(match pending {
+                        PendingRequestKind::Approval => " · 等待审批",
+                        PendingRequestKind::Question => " · 等待回答",
+                    });
+                } else if let Some(ref act) = task.current_activity
+                    && !act.trim().is_empty()
+                {
+                    meta.push_str(" · ");
+                    meta.push_str(act.trim());
+                } else if let Some(ms) = task.duration_ms {
+                    meta.push_str(" · ");
+                    meta.push_str(&format_duration_compact_ms(ms));
+                }
+
+                let row_el = row()
+                    .key(format!("composer-subagent-pop-row-{}", task.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(8.0)
+                    .hover(t.hover)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .child(
+                        row()
+                            .role("button")
+                            .label(format!("打开子代理：{clean_title}"))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(7.0)
+                            .center_y()
+                            .cursor(cursor)
+                            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                                tx.instant();
+                                s.open_subagent_tab(&cid, Some(&open_title));
+                            })
+                            .child(icons::agent_brand_icon(
+                                &task.target_agent_id,
+                                task.target_instance_id.as_deref(),
+                                agent_label,
+                                14.0,
+                                t,
+                            ))
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(
+                                        text(format!("{depth_prefix}{clean_title}"))
+                                            .font(t.ty_caption)
+                                            .color(t.text_primary)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(meta)
+                                            .font(t.ty_small)
+                                            .color(if task.pending_kind.is_some() {
+                                                t.warning
+                                            } else {
+                                                t.text_muted
+                                            })
+                                            .truncate(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("composer-subagent-pop-stop-{}", task.id))
+                            .role("button")
+                            .label(format!("停止子代理 {clean_title}"))
+                            .h(22.0)
+                            .px(6.0)
+                            .radius(6.0)
+                            .center()
+                            .cursor(cursor)
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                            .press_motion(Anim::INSTANT, Anim::INSTANT)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.interrupt_subagent(&stop_cid);
+                            })
+                            .child(text("停止").font(t.ty_small).color(t.danger)),
+                    );
+                list_body = list_body.child(row_el);
+            }
+        }
+
+        if !ended_tasks.is_empty() {
+            if !active_tasks.is_empty() {
+                list_body = list_body.child(hairline(t.hairline).w_full().my(2.0));
+            }
+            list_body = list_body.child(
+                el().px(6.0).py(2.0).child(
+                    text(format!("已结束 · {}", ended_tasks.len()))
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+            );
+            for task in &ended_tasks {
+                let cid = task.child_thread_id.0.clone();
+                let clean_title = strip_subagent_brand_prefix(&task.title).to_owned();
+                let open_title = clean_title.clone();
+                let agent_label = display_agent_name(&task.target_agent_id);
+                let depth_prefix = if task.depth > 1 { "↳ " } else { "" };
+                let row_dot = match task.status {
+                    DelegatedTaskStatus::Completed => t.success,
+                    DelegatedTaskStatus::Failed => t.danger,
+                    _ => t.text_muted,
+                };
+                let mut meta = agent_label.to_owned();
+                if task.status == DelegatedTaskStatus::Failed {
+                    meta.push_str(" · 失败");
+                } else if let Some(ms) = task.duration_ms {
+                    meta.push_str(" · ");
+                    meta.push_str(&format_duration_compact_ms(ms));
+                } else {
+                    meta.push_str(" · 已完成");
+                }
+
+                list_body = list_body.child(
+                    row()
+                        .key(format!("composer-subagent-pop-ended-{}", task.id))
+                        .role("button")
+                        .label(format!("查看子代理：{clean_title}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(7.0)
+                        .center_y()
+                        .radius(8.0)
+                        .cursor(cursor)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            tx.instant();
+                            s.open_subagent_tab(&cid, Some(&open_title));
+                        })
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(row_dot))
+                        .child(icons::agent_brand_icon(
+                            &task.target_agent_id,
+                            task.target_instance_id.as_deref(),
+                            agent_label,
+                            13.5,
+                            t,
+                        ))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(1.5)
+                                .child(
+                                    text(format!("{depth_prefix}{clean_title}"))
+                                        .font(t.ty_caption)
+                                        .color(t.text_primary)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(meta)
+                                        .font(t.ty_small)
+                                        .color(if task.status == DelegatedTaskStatus::Failed {
+                                            t.danger
+                                        } else {
+                                            t.text_muted
+                                        })
+                                        .truncate(),
+                                ),
+                        )
+                        .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(t.text_muted)),
+                );
+            }
+        }
+
+        let directory_footer = row()
+            .key("composer-subagent-dir-btn")
+            .role("button")
+            .label("打开子代理目录")
+            .w_full()
+            .h(34.0)
+            .px(12.0)
+            .gap(7.0)
+            .center_y()
+            .cursor(cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                tx.instant();
+                s.open_subagent_directory_tab();
+            })
+            .child(icon(&icons::FORK, 13.0).color(t.text_secondary))
+            .child(
+                text(format!("子代理目录 · 共 {total_count} 个"))
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .grow(1.0),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(t.text_muted));
+
+        let popover_body = col()
+            .key("composer-subagent-activity-popover")
+            .w(344.0)
+            .child(
+                col()
+                    .w_full()
+                    .max_h(268.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list_body),
+            )
+            .child(hairline(t.hairline).w_full())
+            .child(directory_footer);
+
+        layer.push(
+            scrim::<DesktopState>("composer-subagent-popover-scrim", |s| {
+                s.composer_subagent_popover_open = false;
+            })
+            .fill(Color::TRANSPARENT),
+        );
+        let surface = popover::raised(&t.kit, popover_body, 12.0).on_press(|_: &mut DesktopState| {});
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            capsule_anchor_key,
+            Placement::TopStart,
+            6.0,
+        ));
+    }
+
+    Some(
+        row()
+            .key("composer-subagent-status-bar")
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(capsule_btn),
+    )
 }
 
 /// Non-modal enablement confirmation bar mounted directly above the composer when a submission
@@ -5624,11 +6778,17 @@ fn mount_composer_popup(
             let is_active = idx == active_idx;
             let cand_id = item.id.clone();
             let row_icon: &'static Icon = match item.section_id {
+                "subagents" => &icons::BOT,
                 "skills" => &icons::WAND_SPARKLES,
                 "commands" => &icons::TERMINAL,
                 "mcps" => &icons::PLUG,
                 "sessions" => &icons::MESSAGE_SQUARE,
                 _ => &icons::FILE_TEXT,
+            };
+            let row_icon_color = if item.section_id == "subagents" {
+                t.cv_subagent_fg
+            } else {
+                t.text_secondary
             };
 
             let mut row_el = row()
@@ -5654,7 +6814,7 @@ fn mount_composer_popup(
                 .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.choose_composer_candidate_tx(&cand_id, tx);
                 })
-                .child(icon(row_icon, 14.0).color(t.text_secondary))
+                .child(icon(row_icon, 14.0).color(row_icon_color))
                 .child(
                     text(item.display_body.clone())
                         .font(t.ty_ui_medium)

@@ -27,11 +27,13 @@ use pigcode_protocol::{
     AgentInstanceOrigin, AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary,
     AgentUsageLimits, AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
     AgentVersionInfo, AgentVersionStatus, BotId, BotRoutineId, BotRoutineSessionMode,
-    BotRoutineTriggerKind, BotTaskSummary, CheckpointId, DeviceSummary, HostEvent, HostId,
+    BotRoutineTriggerKind, BotTaskSummary, CheckpointId, DelegatedTaskView, DeviceSummary,
+    HostEvent, HostId,
     HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
     McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION,
     PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadId, ThreadStatus, ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown,
+    SubagentProfile, ThreadId, ThreadStatus, ThreadSummary, UsageBucketSlice,
+    UsageInstanceBreakdown,
     UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange,
     UsageTimeBucket, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
@@ -1025,6 +1027,7 @@ pub enum SettingsSection {
     RemoteHosts,
     #[default]
     Agents,
+    Subagents,
     Mcp,
     Skills,
     BrowserUse,
@@ -1041,6 +1044,7 @@ impl SettingsSection {
             Self::Mobile => "手机端",
             Self::RemoteHosts => "远程主机",
             Self::Agents => "Agent",
+            Self::Subagents => "子代理",
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
             Self::BrowserUse => "浏览器控制",
@@ -1048,6 +1052,138 @@ impl SettingsSection {
             Self::Daemon => "守护进程与中继",
         }
     }
+}
+
+/// ZCode-aligned built-in tool choices configurable per Subagent profile.
+pub const SUBAGENT_TOOL_OPTIONS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "Bash",
+    "Edit",
+    "Write",
+    "WebFetch",
+    "WebSearch",
+    "TodoWrite",
+];
+
+/// Which capsule dropdown popover is currently open in the Subagent editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentEditorMenu {
+    ModelPicker,
+    PermissionMode,
+}
+
+/// Inline form draft for creating or editing a [`SubagentProfile`] in `Settings -> 子代理`.
+#[derive(Debug, Clone)]
+pub struct SubagentEditorDraft {
+    /// `None` when editor is closed; `Some("")` when creating a new custom profile;
+    /// `Some(profile_id)` when editing an existing built-in or custom profile.
+    pub editing_id: Option<String>,
+    pub is_builtin: bool,
+    pub name: TextEdit,
+    pub description: TextEdit,
+    /// `""` means inherit parent / auto-select; otherwise `"claude"`, `"codex"`, `"opencode"`, etc.
+    pub target_agent_id: String,
+    pub target_instance_id: String,
+    pub target_model_id: TextEdit,
+    /// `"shared"` or `"worktree"`.
+    pub isolation: String,
+    pub read_only: bool,
+    /// Explicit permission mode (`""` = inherit parent, `"approval-required"`,
+    /// `"auto-accept-edits"`, `"full-access"`, `"plan"`).
+    pub permission_mode: String,
+    /// `false` = default all tools; `true` = restrict to `allowed_tools`.
+    pub tools_mode_custom: bool,
+    /// Selected tools when `tools_mode_custom` is true (subset of [`SUBAGENT_TOOL_OPTIONS`]).
+    pub allowed_tools: Vec<String>,
+    pub enabled: bool,
+    pub system_prompt: TextEdit,
+    /// Whether the optional `高级选项` (custom tool allowlist & enable toggle) disclosure is open.
+    pub advanced_open: bool,
+    /// Active capsule dropdown popover inside the Subagent editor.
+    pub open_menu: Option<SubagentEditorMenu>,
+    /// Active left-rail Agent instance tab inside the Subagent editor's two-column model picker.
+    pub model_picker_tab: String,
+    /// Live search input inside the Subagent editor's two-column model picker.
+    pub model_search: TextEdit,
+}
+
+impl Default for SubagentEditorDraft {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            is_builtin: false,
+            name: TextEdit::new(""),
+            description: TextEdit::new(""),
+            target_agent_id: String::new(),
+            target_instance_id: String::new(),
+            target_model_id: TextEdit::new(""),
+            isolation: "shared".to_owned(),
+            read_only: false,
+            permission_mode: String::new(),
+            tools_mode_custom: false,
+            allowed_tools: Vec::new(),
+            enabled: true,
+            system_prompt: TextEdit::new(""),
+            advanced_open: false,
+            open_menu: None,
+            model_picker_tab: String::new(),
+            model_search: TextEdit::new(""),
+        }
+    }
+}
+
+/// Sample / fallback built-in [`SubagentProfile`] presets used in non-live showcase mode.
+#[must_use]
+pub fn default_sample_subagent_profiles() -> Vec<SubagentProfile> {
+    vec![
+        SubagentProfile {
+            id: "builtin:explore".into(),
+            name: "Explore".into(),
+            description: "只读快速检索与代码库探索，适合追踪调用链与定位关键实现".into(),
+            system_prompt: "You are a fast, read-only codebase exploration specialist. Locate exact files, symbols, and call paths concisely without modifying any files. NEVER write plan files and NEVER call ExitPlanMode; return your findings directly as your final message.".into(),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: "shared".into(),
+            read_only: true,
+            permission_mode: Some("plan".into()),
+            allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
+            enabled: true,
+            builtin: true,
+        },
+        SubagentProfile {
+            id: "builtin:reviewer".into(),
+            name: "Reviewer".into(),
+            description: "只读代码审查与缺陷排查，给出具体文件、行号与修复建议".into(),
+            system_prompt: "You are a rigorous read-only code reviewer. Audit correctness, edge cases, concurrency, and security; cite exact file paths and line numbers without modifying files. NEVER write plan files and NEVER call ExitPlanMode; return your complete review directly as your final message.".into(),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: "shared".into(),
+            read_only: true,
+            permission_mode: Some("plan".into()),
+            allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
+            enabled: true,
+            builtin: true,
+        },
+        SubagentProfile {
+            id: "builtin:general".into(),
+            name: "General".into(),
+            description: "通用工程子代理，默认在独立 Git Worktree 中并行实现与验证".into(),
+            system_prompt: "You are an autonomous software engineering subagent. Implement the assigned task cleanly, run targeted verification, and report concrete outcomes.".into(),
+            target_agent_id: None,
+            target_instance_id: None,
+            target_model_id: None,
+            isolation: "worktree".into(),
+            read_only: false,
+            permission_mode: None,
+            allowed_tools: Vec::new(),
+            enabled: true,
+            builtin: true,
+        },
+    ]
 }
 
 /// Host connection presentation metadata (used for mixed-host sidebar & settings).
@@ -6035,6 +6171,15 @@ pub struct DesktopState {
     /// Collapsed worktree keys (`"{project_id}::main"` or `"{project_id}::{worktree_id}"`);
     /// worktree rows default to expanded so newly hydrated worktrees are visible immediately.
     pub collapsed_worktrees: HashSet<String>,
+    /// Per-bucket visible thread limits in the sidebar (`wt::{project_id}::{wt_suffix}`,
+    /// `proj::{project_id}`, `flat::updated`, `status::{label}`). Buckets default to 5 (project /
+    /// worktree) or 20 (flat / status) and expand incrementally on 「显示更多」.
+    pub sidebar_group_visible_limits: HashMap<String, usize>,
+    /// Sidebar buckets the user explicitly folded via 「显示更少」; cleared on thread switches
+    /// or clicking 「显示更多」 so auto-reveal does not fight an explicit collapse.
+    pub sidebar_group_user_folded: HashSet<String>,
+    /// Whether the pinned sidebar section (> 20 items) is currently expanded.
+    pub sidebar_pinned_expanded: bool,
     /// Probed Git repository status & main working directory branch per project ID.
     pub project_git_info: HashMap<String, (bool, Option<String>)>,
     pub sidebar_menu_open: bool,
@@ -6159,7 +6304,33 @@ pub struct DesktopState {
     pub user_interrupted_threads: HashSet<String>,
     pub question_draft_selected: HashMap<String, Vec<String>>,
     pub question_draft_custom: HashMap<String, TextEdit>,
+    /// Active tab inside the center conversation header: `"main"`, `"subagent:<child_thread_id>"`,
+    /// or `"subagent-directory"`.
     pub active_thread_tab: String,
+    /// Explicitly opened subagent tabs per parent `thread_id` (`(child_thread_id, title_hint)`),
+    /// merged with `delegated_tasks_by_thread` in the main conversation multi-tab strip.
+    pub pinned_thread_subagent_tabs: HashMap<String, Vec<(String, String)>>,
+    /// Delegated child thread IDs explicitly dismissed (`×`) from the main conversation header
+    /// multi-tab strip; re-clicking a subagent row/item removes its ID here and re-focuses it.
+    pub dismissed_thread_subagent_tabs: HashSet<String>,
+    /// Parent `thread_id`s that currently have the `子代理目录` tab open in the main header.
+    pub thread_subagent_directory_open: HashSet<String>,
+    /// Cached host-orchestrated cross-agent delegated tasks keyed by parent `thread_id`.
+    pub delegated_tasks_by_thread: HashMap<String, Vec<DelegatedTaskView>>,
+    /// Compact bottom composer draft text per child `thread_id` opened in the right Workbench.
+    pub workbench_subagent_drafts: HashMap<String, TextEdit>,
+    /// Optional model override selected in the Workbench Subagent composer keyed by child `thread_id`.
+    pub workbench_subagent_model_overrides: HashMap<String, String>,
+    /// Child `thread_id` whose inline model picker popover is currently open in the Workbench.
+    pub workbench_subagent_model_picker_open: Option<String>,
+    /// Configured built-in and custom Subagent profiles hydrated from the active host.
+    pub subagent_profiles: Vec<SubagentProfile>,
+    /// Inline editor state for `Settings -> 子代理`.
+    pub subagent_editor: SubagentEditorDraft,
+    /// Search input in `Settings -> 子代理` list view (shown when > 6 profiles).
+    pub subagent_search: TextEdit,
+    /// Whether the ZCode-style above-composer Subagent Activity Popover is currently open.
+    pub composer_subagent_popover_open: bool,
     /// Persistent docked `ThreadDetails` open state (preserved across thread switches and saved
     /// in `DesktopUiPrefs`; rendered docked when `main_col_width >= THREAD_DETAILS_DOCK_MIN_W`).
     pub thread_details_open: bool,
@@ -6493,6 +6664,7 @@ impl Default for DesktopState {
                     id: ThreadId(th.id.clone()),
                     host_id: HostId(th.host_id.clone()),
                     project_id: ProjectId(th.project_id.clone()),
+                    parent_thread_id: None,
                     title: th.title.clone(),
                     status: th.status,
                     pinned: th.pinned,
@@ -6605,6 +6777,9 @@ impl Default for DesktopState {
             projects,
             expanded_projects,
             collapsed_worktrees: HashSet::new(),
+            sidebar_group_visible_limits: HashMap::new(),
+            sidebar_group_user_folded: HashSet::new(),
+            sidebar_pinned_expanded: false,
             project_git_info,
             sidebar_menu_open: false,
             sidebar_grouping: SidebarGrouping::Project,
@@ -6688,6 +6863,17 @@ impl Default for DesktopState {
             question_draft_selected: HashMap::new(),
             question_draft_custom: HashMap::new(),
             active_thread_tab: "main".into(),
+            pinned_thread_subagent_tabs: HashMap::new(),
+            dismissed_thread_subagent_tabs: HashSet::new(),
+            thread_subagent_directory_open: HashSet::new(),
+            delegated_tasks_by_thread: HashMap::new(),
+            workbench_subagent_drafts: HashMap::new(),
+            workbench_subagent_model_overrides: HashMap::new(),
+            workbench_subagent_model_picker_open: None,
+            subagent_profiles: default_sample_subagent_profiles(),
+            subagent_editor: SubagentEditorDraft::default(),
+            subagent_search: TextEdit::new(""),
+            composer_subagent_popover_open: false,
             thread_details_open: false,
             thread_details_popover_open: false,
             composer_context_popover_open: false,
@@ -6851,6 +7037,9 @@ impl DesktopState {
             projects: Vec::new(),
             expanded_projects: HashSet::new(),
             collapsed_worktrees: HashSet::new(),
+            sidebar_group_visible_limits: HashMap::new(),
+            sidebar_group_user_folded: HashSet::new(),
+            sidebar_pinned_expanded: false,
             project_git_info: HashMap::new(),
             sidebar_menu_open: false,
             sidebar_grouping: SidebarGrouping::Project,
@@ -6931,6 +7120,17 @@ impl DesktopState {
             question_draft_selected: HashMap::new(),
             question_draft_custom: HashMap::new(),
             active_thread_tab: "main".into(),
+            pinned_thread_subagent_tabs: HashMap::new(),
+            dismissed_thread_subagent_tabs: HashSet::new(),
+            thread_subagent_directory_open: HashSet::new(),
+            delegated_tasks_by_thread: HashMap::new(),
+            workbench_subagent_drafts: HashMap::new(),
+            workbench_subagent_model_overrides: HashMap::new(),
+            workbench_subagent_model_picker_open: None,
+            subagent_profiles: Vec::new(),
+            subagent_editor: SubagentEditorDraft::default(),
+            subagent_search: TextEdit::new(""),
+            composer_subagent_popover_open: false,
             thread_details_open: false,
             thread_details_popover_open: false,
             composer_context_popover_open: false,
@@ -7237,6 +7437,7 @@ impl DesktopState {
         self.nav = PrimaryNav::Home;
         self.bots.clear_confirmations();
         self.home_view = HomeView::NewThread;
+        self.active_thread_tab = "main".into();
         self.thread_details_popover_open = false;
         self.user_message_menu = None;
         self.project_picker_open = false;
@@ -7246,6 +7447,7 @@ impl DesktopState {
         self.agent_picker_open = false;
         self.composer_attach_menu_open = false;
         self.composer_context_popover_open = false;
+        self.composer_subagent_popover_open = false;
         self.pending_capability_enable = None;
         self.usage.ring_menu_open = false;
         self.workbench.browser_pane.handle_focus_change(false);
@@ -7385,7 +7587,39 @@ impl DesktopState {
         let key = Self::worktree_collapse_key(project_id, worktree_id);
         if !self.collapsed_worktrees.remove(&key) {
             self.collapsed_worktrees.insert(key);
+            let bucket_key = format!("wt::{project_id}::{}", worktree_id.unwrap_or("main"));
+            self.sidebar_group_visible_limits.remove(&bucket_key);
+            self.sidebar_group_user_folded.remove(&bucket_key);
         }
+    }
+
+    pub const SIDEBAR_GROUP_PAGE_SIZE: usize = 5;
+    pub const SIDEBAR_FLAT_PAGE_SIZE: usize = 20;
+    pub const SIDEBAR_PINNED_LIMIT: usize = 20;
+
+    #[must_use]
+    pub fn sidebar_group_visible_limit(&self, bucket_key: &str, default_step: usize) -> usize {
+        self.sidebar_group_visible_limits
+            .get(bucket_key)
+            .copied()
+            .unwrap_or(default_step)
+    }
+
+    pub fn expand_sidebar_group_more(&mut self, bucket_key: &str, step: usize, shown_now: usize) {
+        self.sidebar_group_user_folded.remove(bucket_key);
+        let base = self
+            .sidebar_group_visible_limits
+            .get(bucket_key)
+            .copied()
+            .unwrap_or(step)
+            .max(shown_now);
+        self.sidebar_group_visible_limits
+            .insert(bucket_key.to_owned(), base.saturating_add(step));
+    }
+
+    pub fn collapse_sidebar_group(&mut self, bucket_key: &str) {
+        self.sidebar_group_visible_limits.remove(bucket_key);
+        self.sidebar_group_user_folded.insert(bucket_key.to_owned());
     }
 
     pub fn open_schedules(&mut self) {
@@ -7409,8 +7643,10 @@ impl DesktopState {
         {
             self.close_home_schedule_form();
         }
+        self.active_thread_tab = "main".into();
         self.thread_details_popover_open = false;
         self.composer_context_popover_open = false;
+        self.composer_subagent_popover_open = false;
         self.user_message_menu = None;
         self.pending_capability_enable = None;
         self.workbench.browser_pane.handle_focus_change(false);
@@ -7525,6 +7761,7 @@ impl DesktopState {
         self.bots.clear_confirmations();
         self.home_view = HomeView::Thread(thread_id.to_owned());
         self.active_thread_tab = "main".into();
+        self.sidebar_group_user_folded.clear();
         // Preserve docked `thread_details_open` across thread switches; only dismiss narrow popover.
         self.thread_details_popover_open = false;
         self.user_message_menu = None;
@@ -7535,6 +7772,7 @@ impl DesktopState {
         self.agent_picker_open = false;
         self.composer_attach_menu_open = false;
         self.composer_context_popover_open = false;
+        self.composer_subagent_popover_open = false;
         self.pending_capability_enable = None;
         self.usage.ring_menu_open = false;
         self.workbench.diff_base_checkpoint_id = None;
@@ -7589,6 +7827,12 @@ impl DesktopState {
     pub fn toggle_project_expanded(&mut self, project_id: &str) {
         if self.expanded_projects.contains(project_id) {
             self.expanded_projects.remove(project_id);
+            let proj_key = format!("proj::{project_id}");
+            let wt_prefix = format!("wt::{project_id}::");
+            self.sidebar_group_visible_limits
+                .retain(|k, _| k != &proj_key && !k.starts_with(&wt_prefix));
+            self.sidebar_group_user_folded
+                .retain(|k| k != &proj_key && !k.starts_with(&wt_prefix));
         } else {
             self.expanded_projects.insert(project_id.to_owned());
         }

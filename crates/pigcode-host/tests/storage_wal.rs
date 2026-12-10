@@ -137,6 +137,7 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "bots",
         "checkpoints",
         "command_receipts",
+        "delegated_tasks",
         "external_usage_records",
         "pending_requests",
         "projects",
@@ -642,6 +643,10 @@ async fn atomic_dual_write_event_and_item_projection_consistency() {
                     tool_id: "sub-1".to_owned(),
                     name: Some("scout".to_owned()),
                     prompt: Some("inspect crate".to_owned()),
+                    child_thread_id: None,
+                    target_agent_id: None,
+                    target_model_id: None,
+                    isolation: None,
                 },
             ),
             NewThreadEvent::new(
@@ -651,6 +656,7 @@ async fn atomic_dual_write_event_and_item_projection_consistency() {
                     tool_id: "sub-1".to_owned(),
                     is_error: false,
                     summary: Some("scout done".to_owned()),
+                    child_thread_id: None,
                 },
             ),
             NewThreadEvent::new(

@@ -818,6 +818,8 @@ pub struct PigcodeTheme {
     pub settings_badge_bg: Color,
     /// Chat composer pill fill (solid `#212121` / `#FFFFFF`, or translucent glass in glass mode).
     pub composer_bg: Color,
+    /// Outer recessed tray fill behind the New Thread composer header + inner card.
+    pub composer_tray_bg: Color,
     pub elevated_bg: Color,
     pub field_bg: Color,
     pub code_inset_bg: Color,
@@ -1126,9 +1128,21 @@ impl PigcodeTheme {
                 field_bg
             }
         } else if window_glass {
-            hex_rgba(0xFF, 0xFF, 0xFF, 0.68)
+            hex_rgba(0xFF, 0xFF, 0xFF, 0.78)
         } else {
             content_bg
+        };
+        // Outer recessed tray behind the New Thread composer trigger strip and `composer_box`.
+        // In Light glass mode, `container_bg` already composites to ~`#F5F5F5` over the frosted
+        // backdrop, so opaque `field_bg` (`#F5F5F5`) would vanish with zero contrast; a subtle
+        // translucent ink tint (`rgba(20, 20, 20, 0.055)`) keeps the tray cleanly recessed over
+        // any desktop wallpaper while preserving solid `#F5F5F5` when glass is off.
+        let composer_tray_bg = if dark {
+            field_bg
+        } else if window_glass {
+            hex_rgba(0x14, 0x14, 0x14, 0.055)
+        } else {
+            field_bg
         };
 
         let code_inset_rgb = if is_default_surfaces {
@@ -1577,6 +1591,7 @@ impl PigcodeTheme {
             settings_input_bg,
             settings_badge_bg,
             composer_bg,
+            composer_tray_bg,
             elevated_bg,
             field_bg,
             code_inset_bg,

@@ -369,6 +369,7 @@ pub(crate) fn project_event_in_tx(
             tool_id,
             name,
             prompt,
+            ..
         } => {
             let id = subagent_item_id(&event.thread_id, tool_id);
             let existing = get_item_conn(tx, &id)?;
@@ -401,6 +402,7 @@ pub(crate) fn project_event_in_tx(
             tool_id,
             is_error,
             summary,
+            ..
         } => {
             let id = subagent_item_id(&event.thread_id, tool_id);
             let existing = get_item_conn(tx, &id)?;

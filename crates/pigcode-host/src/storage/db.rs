@@ -67,6 +67,10 @@ pub const BUILTIN_ADDITIVE_SCHEMA_HOOKS: &[AdditiveSchemaHook] = &[
         apply: ensure_external_usage_tables,
     },
     super::bots::BOTS_ADDITIVE_SCHEMA_HOOK,
+    AdditiveSchemaHook {
+        name: "delegated_tasks",
+        apply: ensure_delegated_tasks_table,
+    },
 ];
 
 /// Idempotently executes `ddl_sql` inside an `IMMEDIATE` transaction whenever `table_name` does
@@ -408,6 +412,15 @@ fn ensure_external_usage_tables(conn: &mut Connection) -> Result<(), StorageErro
         }
         tx.commit()?;
     }
+    Ok(())
+}
+
+fn ensure_delegated_tasks_table(conn: &mut Connection) -> Result<(), StorageError> {
+    ensure_table_ddl(
+        conn,
+        "delegated_tasks",
+        super::delegation::DELEGATED_TASKS_TABLE_SQL,
+    )?;
     Ok(())
 }
 

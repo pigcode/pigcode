@@ -7,6 +7,7 @@ pub mod adapter;
 pub mod approval;
 pub mod claude;
 pub mod codex;
+pub mod delegation;
 pub mod handoff;
 pub mod mcp_bridge;
 pub mod process_tree;
@@ -25,6 +26,12 @@ pub use adapter::{
 pub use approval::{
     ApprovalBridge, ApprovalError, ApprovalPolicyDecision, BUILTIN_AUTO_APPROVE_TOOLS,
     InteractionStateHook, InteractionWaitState, RunApprovalPolicy, is_auto_approved_tool,
+};
+pub use delegation::{
+    AgentInstanceResolver, CODEX_DIRECT_MCP_SERVER_NAME, DEFAULT_MAX_DELEGATION_DEPTH,
+    DELEGATION_SUBROUTE_ALL, DELEGATION_SUBROUTE_CODEX_DIRECT, DELEGATION_SUBROUTE_CODEX_MAIN,
+    DelegatedAgentTarget, DelegationService, DelegationSubsystem, ORCHESTRATOR_MCP_SERVER_NAME,
+    RegistryFallbackResolver,
 };
 pub use handoff::{
     DEFAULT_HANDOFF_TOKEN_BUDGET, FreshSessionHandoffRequest, HandoffBundle, HandoffConfig,
