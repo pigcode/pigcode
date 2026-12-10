@@ -6235,12 +6235,27 @@ mod tests {
             PathBuf::from(wt.cwd.clone().unwrap_or_else(|| wt.path.clone()))
         );
 
-        let events = drain_events(&mut rx);
-        assert!(events.iter().any(|e| matches!(
-            e,
-            HostEvent::BotTaskChanged { task: t }
-                if t.thread_id == task.thread_id && t.state == BotTaskState::Idle
-        )));
+        // Wait for the watcher's `BotTaskChanged(Idle)` broadcast (don't race `try_recv()`
+        // right after the SQLite update finishes before `emit_task_changed` fires).
+        let saw_idle_event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(HostEvent::BotTaskChanged { task: t })
+                        if t.thread_id == task.thread_id && t.state == BotTaskState::Idle =>
+                    {
+                        break true;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_idle_event,
+            "expected BotTaskChanged(Idle) event for completed side task"
+        );
 
         // Non-Git project: `use_worktree = Some(true)` fails with InvalidInput, while Auto succeeds with worktree_id = None.
         let plain_dir = tempdir().expect("plain tempdir");
