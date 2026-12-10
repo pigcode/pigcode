@@ -321,14 +321,9 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                 for th in &unpinned[..shown] {
                     flat = flat.child(build_thread_row(th, true, state, t));
                 }
-                if let Some(pager) = build_sidebar_pagination_row(
-                    bucket_key,
-                    step,
-                    shown,
-                    unpinned.len(),
-                    26.0,
-                    t,
-                ) {
+                if let Some(pager) =
+                    build_sidebar_pagination_row(bucket_key, step, shown, unpinned.len(), 26.0, t)
+                {
                     flat = flat.child(pager);
                 }
                 list_groups = list_groups.child(flat);
@@ -365,14 +360,9 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                 for th in &matching[..shown] {
                     sec = sec.child(build_thread_row(th, true, state, t));
                 }
-                if let Some(pager) = build_sidebar_pagination_row(
-                    &bucket_key,
-                    step,
-                    shown,
-                    matching.len(),
-                    26.0,
-                    t,
-                ) {
+                if let Some(pager) =
+                    build_sidebar_pagination_row(&bucket_key, step, shown, matching.len(), 26.0, t)
+                {
                     sec = sec.child(pager);
                 }
                 list_groups = list_groups.child(sec);

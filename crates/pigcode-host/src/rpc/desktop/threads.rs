@@ -12,9 +12,8 @@ use pigcode_protocol::methods::{
     self, ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsParams,
     ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadForkParams,
     ThreadListParams, ThreadListResult, ThreadListSubagentsParams, ThreadListSubagentsResult,
-    ThreadRewindParams, ThreadSubscribeParams,
-    ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams,
-    ThreadUpdateResult,
+    ThreadRewindParams, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams,
+    ThreadUnsubscribeResult, ThreadUpdateParams, ThreadUpdateResult,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Value, json};

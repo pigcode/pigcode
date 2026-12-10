@@ -589,9 +589,9 @@ impl DesktopState {
                                     Some((host_id.clone(), thread.project_id.clone(), wid.clone()));
                             }
                         }
-                        if let Some(root_parent) =
-                            self.root_delegation_parent_for_thread(&thread.id)
-                                .or_else(|| thread.parent_thread_id.clone())
+                        if let Some(root_parent) = self
+                            .root_delegation_parent_for_thread(&thread.id)
+                            .or_else(|| thread.parent_thread_id.clone())
                         {
                             refresh_subagents_parent = Some((host_id.clone(), root_parent));
                         }
@@ -609,8 +609,7 @@ impl DesktopState {
                         ..
                     } => {
                         self.bots.expanded_approval_ids.remove(request_id);
-                        if let Some(root_parent) =
-                            self.root_delegation_parent_for_thread(thread_id)
+                        if let Some(root_parent) = self.root_delegation_parent_for_thread(thread_id)
                         {
                             refresh_subagents_parent = Some((host_id.clone(), root_parent));
                         }
@@ -15979,7 +15978,9 @@ impl DesktopState {
         self.store
             .threads()
             .filter(|th| {
-                th.parent_thread_id.as_ref().is_some_and(|p| p.0 == thread_id)
+                th.parent_thread_id
+                    .as_ref()
+                    .is_some_and(|p| p.0 == thread_id)
                     && matches!(
                         th.status,
                         ThreadStatus::Queued
@@ -16407,15 +16408,13 @@ impl DesktopState {
         ed.target_model_id
             .replace_text(profile.target_model_id.as_deref().unwrap_or(""));
         ed.isolation = profile.isolation;
-        let perm_mode = profile
-            .permission_mode
-            .unwrap_or_else(|| {
-                if profile.read_only {
-                    "plan".to_owned()
-                } else {
-                    String::new()
-                }
-            });
+        let perm_mode = profile.permission_mode.unwrap_or_else(|| {
+            if profile.read_only {
+                "plan".to_owned()
+            } else {
+                String::new()
+            }
+        });
         ed.read_only = profile.read_only || perm_mode == "plan";
         ed.permission_mode = perm_mode;
         ed.tools_mode_custom = !profile.allowed_tools.is_empty();
@@ -16438,7 +16437,9 @@ impl DesktopState {
         {
             self.subagent_editor.allowed_tools.remove(pos);
         } else {
-            self.subagent_editor.allowed_tools.push(tool_name.to_owned());
+            self.subagent_editor
+                .allowed_tools
+                .push(tool_name.to_owned());
         }
     }
 
@@ -16484,7 +16485,8 @@ impl DesktopState {
             let mut dedup = Vec::new();
             for tool in &self.subagent_editor.allowed_tools {
                 let trimmed = tool.trim();
-                if !trimmed.is_empty() && !dedup.iter().any(|existing: &String| existing == trimmed) {
+                if !trimmed.is_empty() && !dedup.iter().any(|existing: &String| existing == trimmed)
+                {
                     dedup.push(trimmed.to_owned());
                 }
             }
@@ -16571,7 +16573,10 @@ impl DesktopState {
                 if let Some(def) = crate::state::default_sample_subagent_profiles()
                     .into_iter()
                     .find(|p| p.id == profile_id)
-                    && let Some(slot) = self.subagent_profiles.iter_mut().find(|p| p.id == profile_id)
+                    && let Some(slot) = self
+                        .subagent_profiles
+                        .iter_mut()
+                        .find(|p| p.id == profile_id)
                 {
                     *slot = def;
                 }

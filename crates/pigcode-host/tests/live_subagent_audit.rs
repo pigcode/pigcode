@@ -146,7 +146,10 @@ fn reset_audit_repo(repo: &Path) {
     }
     let branches = run_git(repo, &["branch", "--list", "subagent/*"]);
     for line in branches.lines() {
-        let br = line.trim().trim_start_matches("* ").trim_start_matches("+ ");
+        let br = line
+            .trim()
+            .trim_start_matches("* ")
+            .trim_start_matches("+ ");
         if !br.is_empty() {
             let _ignored = Command::new("git")
                 .current_dir(repo)
@@ -269,7 +272,10 @@ async fn rpc_call<P: Serialize, R: DeserializeOwned>(
             serde_json::from_value(ok.result).expect("deserialize rpc success")
         }
         RpcMessage::Failure(fail) => {
-            panic!("RPC `{method}` failed: {:?} - {}", fail.error.code, fail.error.message);
+            panic!(
+                "RPC `{method}` failed: {:?} - {}",
+                fail.error.code, fail.error.message
+            );
         }
         other => panic!("unexpected RPC reply for `{method}`: {other:?}"),
     }
@@ -277,11 +283,18 @@ async fn rpc_call<P: Serialize, R: DeserializeOwned>(
 
 async fn rpc_call_value(runtime: &HostRuntime, method: &str, params: Value) -> Value {
     let rpc = runtime.desktop_rpc().expect("desktop rpc");
-    let req = RpcRequest::new(format!("req_{}", Uuid::new_v4().simple()), method, Some(params));
+    let req = RpcRequest::new(
+        format!("req_{}", Uuid::new_v4().simple()),
+        method,
+        Some(params),
+    );
     match rpc.dispatch_local(req).await {
         RpcMessage::Success(ok) => ok.result,
         RpcMessage::Failure(fail) => {
-            panic!("RPC `{method}` failed: {:?} - {}", fail.error.code, fail.error.message);
+            panic!(
+                "RPC `{method}` failed: {:?} - {}",
+                fail.error.code, fail.error.message
+            );
         }
         other => panic!("unexpected RPC reply for `{method}`: {other:?}"),
     }
@@ -370,10 +383,8 @@ async fn wait_for_thread_and_subagents_settled(
             })
         };
 
-        let all_settled = !parent_active
-            && !any_child_active
-            && has_enough_subagents
-            && has_wakeup_completed;
+        let all_settled =
+            !parent_active && !any_child_active && has_enough_subagents && has_wakeup_completed;
 
         if all_settled {
             let now = Instant::now();
@@ -467,7 +478,9 @@ async fn real_world_comprehensive_subagent_audit() {
         let enabled = a.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let avail = a.get("available").and_then(Value::as_bool).unwrap_or(false);
         let def_model = a.get("defaultModelId").and_then(Value::as_str);
-        println!("  - id={id} agentId={aid} enabled={enabled} available={avail} defaultModel={def_model:?}");
+        println!(
+            "  - id={id} agentId={aid} enabled={enabled} available={avail} defaultModel={def_model:?}"
+        );
         if (id.contains("opencode") || aid.contains("opencode")) && enabled && avail {
             has_opencode = true;
         }
@@ -484,7 +497,11 @@ async fn real_world_comprehensive_subagent_audit() {
     )
     .await;
     let project_id: ProjectId = proj_res.project.id;
-    println!("=== PROJECT READY: {} ({}) ===", project_id.0, repo.display());
+    println!(
+        "=== PROJECT READY: {} ({}) ===",
+        project_id.0,
+        repo.display()
+    );
 
     let start_from: u8 = std::env::var("PIGCODE_AUDIT_FROM")
         .ok()
@@ -497,9 +514,11 @@ async fn real_world_comprehensive_subagent_audit() {
     // SCENARIO 1: Plain-language 3-Subagent Parallel Audit (NO @, NO /)
     // =========================================================================
     if start_from <= 1 {
-    println!("\n==================== SCENARIO 1: Plain-Language 3-Subagent Parallel Audit ====================");
-    let s1_start = Instant::now();
-    let s1_thread: ThreadCreateResult = rpc_call(
+        println!(
+            "\n==================== SCENARIO 1: Plain-Language 3-Subagent Parallel Audit ===================="
+        );
+        let s1_start = Instant::now();
+        let s1_thread: ThreadCreateResult = rpc_call(
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
@@ -517,69 +536,93 @@ async fn real_world_comprehensive_subagent_audit() {
         },
     )
     .await;
-    let (s1_tasks, s1_events) = wait_for_thread_and_subagents_settled(
-        &runtime,
-        &s1_thread.thread.id,
-        3,
-        true,
-        Duration::from_secs(240),
-    )
-    .await;
-    let (s1_started, s1_completed) = count_subagent_timeline_pairs(&s1_events);
-    let s1_dirty = git_status_porcelain(&repo);
-    let s1_answer = extract_last_assistant_text(&s1_events);
-    let s1_wakeup_count = s1_events
+        let (s1_tasks, s1_events) = wait_for_thread_and_subagents_settled(
+            &runtime,
+            &s1_thread.thread.id,
+            3,
+            true,
+            Duration::from_secs(240),
+        )
+        .await;
+        let (s1_started, s1_completed) = count_subagent_timeline_pairs(&s1_events);
+        let s1_dirty = git_status_porcelain(&repo);
+        let s1_answer = extract_last_assistant_text(&s1_events);
+        let s1_wakeup_count = s1_events
         .iter()
         .filter(|e| {
             matches!(&e.payload, ThreadEventPayload::MessageUser { text, .. } if text.contains("[子代理完成通知]"))
         })
         .count();
-    println!(
-        "[S1] elapsed={:.1}s tasks={} wakeups={s1_wakeup_count} timeline=({s1_started} started, {s1_completed} completed) repo_dirty={:?}",
-        s1_start.elapsed().as_secs_f32(),
-        s1_tasks.len(),
-        s1_dirty
-    );
-    for t in &s1_tasks {
         println!(
-            "  - task={} title={:?} agent={} model={:?} status={:?} steps={:?} tokens={:?} dur={:?}ms",
-            t.id, t.title, t.target_agent_id, t.target_model_id, t.status, t.step_count, t.total_tokens, t.duration_ms
+            "[S1] elapsed={:.1}s tasks={} wakeups={s1_wakeup_count} timeline=({s1_started} started, {s1_completed} completed) repo_dirty={:?}",
+            s1_start.elapsed().as_secs_f32(),
+            s1_tasks.len(),
+            s1_dirty
         );
-    }
-    println!("[S1] final answer snippet: {}", s1_answer.chars().take(240).collect::<String>());
-    assert!(s1_tasks.len() >= 3, "S1 expected >= 3 parallel subagents, got {}", s1_tasks.len());
-    assert_eq!(
-        s1_wakeup_count, 1,
-        "S1 COHORT BARRIER CHECK: 3 parallel siblings launched in 1 turn must wake parent ONCE (got {s1_wakeup_count})"
-    );
-    assert!(
-        s1_tasks.iter().all(|t| t.status == DelegatedTaskStatus::Completed),
-        "S1 expected all subagents Completed"
-    );
-    if let Some(ref expected_model) = test_model {
+        for t in &s1_tasks {
+            println!(
+                "  - task={} title={:?} agent={} model={:?} status={:?} steps={:?} tokens={:?} dur={:?}ms",
+                t.id,
+                t.title,
+                t.target_agent_id,
+                t.target_model_id,
+                t.status,
+                t.step_count,
+                t.total_tokens,
+                t.duration_ms
+            );
+        }
+        println!(
+            "[S1] final answer snippet: {}",
+            s1_answer.chars().take(240).collect::<String>()
+        );
+        assert!(
+            s1_tasks.len() >= 3,
+            "S1 expected >= 3 parallel subagents, got {}",
+            s1_tasks.len()
+        );
+        assert_eq!(
+            s1_wakeup_count, 1,
+            "S1 COHORT BARRIER CHECK: 3 parallel siblings launched in 1 turn must wake parent ONCE (got {s1_wakeup_count})"
+        );
         assert!(
             s1_tasks
                 .iter()
-                .all(|t| t.target_model_id.as_deref() == Some(expected_model.as_str())),
-            "S1 expected all auto-inherited/profile subagents to use {expected_model}"
+                .all(|t| t.status == DelegatedTaskStatus::Completed),
+            "S1 expected all subagents Completed"
         );
-    }
-    assert_eq!(s1_started, s1_completed, "S1 timeline SubagentStarted/Completed mismatch");
-    assert!(
-        s1_dirty.is_empty(),
-        "S1 HARD READ-ONLY CHECK FAILED: read-only subagents left dirty files in repo: {s1_dirty}"
-    );
-    assert!(!s1_answer.is_empty(), "S1 parent must synthesize final report");
-    println!("[S1] PASS");
+        if let Some(ref expected_model) = test_model {
+            assert!(
+                s1_tasks
+                    .iter()
+                    .all(|t| t.target_model_id.as_deref() == Some(expected_model.as_str())),
+                "S1 expected all auto-inherited/profile subagents to use {expected_model}"
+            );
+        }
+        assert_eq!(
+            s1_started, s1_completed,
+            "S1 timeline SubagentStarted/Completed mismatch"
+        );
+        assert!(
+            s1_dirty.is_empty(),
+            "S1 HARD READ-ONLY CHECK FAILED: read-only subagents left dirty files in repo: {s1_dirty}"
+        );
+        assert!(
+            !s1_answer.is_empty(),
+            "S1 parent must synthesize final report"
+        );
+        println!("[S1] PASS");
     }
 
     // =========================================================================
     // SCENARIO 2A & 3: Cross-Agent Claude -> Codex + Multi-Turn `task_message`
     // =========================================================================
     if start_from <= 3 {
-    println!("\n==================== SCENARIO 2A: Cross-Agent Claude Code -> Codex ====================");
-    let s2a_start = Instant::now();
-    let s2a_thread: ThreadCreateResult = rpc_call(
+        println!(
+            "\n==================== SCENARIO 2A: Cross-Agent Claude Code -> Codex ===================="
+        );
+        let s2a_start = Instant::now();
+        let s2a_thread: ThreadCreateResult = rpc_call(
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
@@ -597,31 +640,39 @@ async fn real_world_comprehensive_subagent_audit() {
         },
     )
     .await;
-    let (s2a_tasks, s2a_events) = wait_for_thread_and_subagents_settled(
-        &runtime,
-        &s2a_thread.thread.id,
-        1,
-        true,
-        Duration::from_secs(200),
-    )
-    .await;
-    println!(
-        "[S2A] elapsed={:.1}s tasks={} answer_snippet={}",
-        s2a_start.elapsed().as_secs_f32(),
-        s2a_tasks.len(),
-        extract_last_assistant_text(&s2a_events).chars().take(200).collect::<String>()
-    );
-    assert_eq!(s2a_tasks.len(), 1, "S2A expected 1 Codex subagent");
-    assert_eq!(s2a_tasks[0].target_agent_id, "codex");
-    assert_eq!(s2a_tasks[0].status, DelegatedTaskStatus::Completed);
-    let s2a_task_id = s2a_tasks[0].id.clone();
-    let s2a_child_tid = s2a_tasks[0].child_thread_id.clone();
-    println!("[S2A] PASS (task_id={s2a_task_id}, child_thread={})", s2a_child_tid.0);
+        let (s2a_tasks, s2a_events) = wait_for_thread_and_subagents_settled(
+            &runtime,
+            &s2a_thread.thread.id,
+            1,
+            true,
+            Duration::from_secs(200),
+        )
+        .await;
+        println!(
+            "[S2A] elapsed={:.1}s tasks={} answer_snippet={}",
+            s2a_start.elapsed().as_secs_f32(),
+            s2a_tasks.len(),
+            extract_last_assistant_text(&s2a_events)
+                .chars()
+                .take(200)
+                .collect::<String>()
+        );
+        assert_eq!(s2a_tasks.len(), 1, "S2A expected 1 Codex subagent");
+        assert_eq!(s2a_tasks[0].target_agent_id, "codex");
+        assert_eq!(s2a_tasks[0].status, DelegatedTaskStatus::Completed);
+        let s2a_task_id = s2a_tasks[0].id.clone();
+        let s2a_child_tid = s2a_tasks[0].child_thread_id.clone();
+        println!(
+            "[S2A] PASS (task_id={s2a_task_id}, child_thread={})",
+            s2a_child_tid.0
+        );
 
-    // Scenario 3: Multi-Turn Follow-up via `task_message` on the SAME Codex subagent in AutoAcceptEdits mode!
-    println!("\n==================== SCENARIO 3: Multi-Turn task_message Follow-Up ====================");
-    let s3_start = Instant::now();
-    let _s3_run: RunStartResult = rpc_call(
+        // Scenario 3: Multi-Turn Follow-up via `task_message` on the SAME Codex subagent in AutoAcceptEdits mode!
+        println!(
+            "\n==================== SCENARIO 3: Multi-Turn task_message Follow-Up ===================="
+        );
+        let s3_start = Instant::now();
+        let _s3_run: RunStartResult = rpc_call(
         &runtime,
         shared::RUN_START,
         &RunStartParams {
@@ -640,60 +691,76 @@ async fn real_world_comprehensive_subagent_audit() {
         },
     )
     .await;
-    // Wait until a SECOND `[子代理完成通知]` wakeup completes on s2a_thread!
-    let s3_deadline = Instant::now() + Duration::from_secs(150);
-    loop {
-        let tasks = list_subagents(&runtime, &s2a_thread.thread.id).await;
-        let events = fetch_all_events(&runtime, &s2a_thread.thread.id).await;
-        let wakeup_seqs: Vec<u64> = events
-            .iter()
-            .filter_map(|e| match &e.payload {
-                ThreadEventPayload::MessageUser { text, .. }
-                    if text.contains("[子代理完成通知]") =>
-                {
-                    Some(e.seq)
-                }
-                _ => None,
-            })
-            .collect();
-        let second_done = wakeup_seqs.len() >= 2
-            && events.iter().any(|e| {
-                e.seq > wakeup_seqs[1] && matches!(e.payload, ThreadEventPayload::RunCompleted { .. })
-            });
-        let idle = !is_thread_active(&runtime, &s2a_thread.thread.id).await
-            && tasks.iter().all(|t| t.status.is_terminal());
-        if second_done && idle {
-            let child_events = fetch_all_events(&runtime, &s2a_child_tid).await;
-            let child_assistant_msgs = child_events
+        // Wait until a SECOND `[子代理完成通知]` wakeup completes on s2a_thread!
+        let s3_deadline = Instant::now() + Duration::from_secs(150);
+        loop {
+            let tasks = list_subagents(&runtime, &s2a_thread.thread.id).await;
+            let events = fetch_all_events(&runtime, &s2a_thread.thread.id).await;
+            let wakeup_seqs: Vec<u64> = events
                 .iter()
-                .filter(|e| matches!(e.payload, ThreadEventPayload::MessageAssistant { .. }))
-                .count();
-            let (started, completed) = count_subagent_timeline_pairs(&events);
-            println!(
-                "[S3] elapsed={:.1}s tasks={} child_assistant_turns={} timeline=({started} started, {completed} completed)",
-                s3_start.elapsed().as_secs_f32(),
-                tasks.len(),
-                child_assistant_msgs
+                .filter_map(|e| match &e.payload {
+                    ThreadEventPayload::MessageUser { text, .. }
+                        if text.contains("[子代理完成通知]") =>
+                    {
+                        Some(e.seq)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let second_done = wakeup_seqs.len() >= 2
+                && events.iter().any(|e| {
+                    e.seq > wakeup_seqs[1]
+                        && matches!(e.payload, ThreadEventPayload::RunCompleted { .. })
+                });
+            let idle = !is_thread_active(&runtime, &s2a_thread.thread.id).await
+                && tasks.iter().all(|t| t.status.is_terminal());
+            if second_done && idle {
+                let child_events = fetch_all_events(&runtime, &s2a_child_tid).await;
+                let child_assistant_msgs = child_events
+                    .iter()
+                    .filter(|e| matches!(e.payload, ThreadEventPayload::MessageAssistant { .. }))
+                    .count();
+                let (started, completed) = count_subagent_timeline_pairs(&events);
+                println!(
+                    "[S3] elapsed={:.1}s tasks={} child_assistant_turns={} timeline=({started} started, {completed} completed)",
+                    s3_start.elapsed().as_secs_f32(),
+                    tasks.len(),
+                    child_assistant_msgs
+                );
+                assert_eq!(
+                    tasks.len(),
+                    1,
+                    "S3 must reuse existing task without spawning a duplicate"
+                );
+                assert!(
+                    child_assistant_msgs >= 2,
+                    "S3 child thread must have >= 2 assistant turns"
+                );
+                assert_eq!(started, completed, "S3 timeline started/completed mismatch");
+                assert!(
+                    started >= 2,
+                    "S3 follow-up task_message must emit a fresh turn-2 SubagentStarted row"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < s3_deadline,
+                "S3 timed out waiting for task_message follow-up"
             );
-            assert_eq!(tasks.len(), 1, "S3 must reuse existing task without spawning a duplicate");
-            assert!(child_assistant_msgs >= 2, "S3 child thread must have >= 2 assistant turns");
-            assert_eq!(started, completed, "S3 timeline started/completed mismatch");
-            assert!(started >= 2, "S3 follow-up task_message must emit a fresh turn-2 SubagentStarted row");
-            break;
+            sleep(Duration::from_millis(400)).await;
         }
-        assert!(Instant::now() < s3_deadline, "S3 timed out waiting for task_message follow-up");
-        sleep(Duration::from_millis(400)).await;
-    }
-    println!("[S3] PASS");
+        println!("[S3] PASS");
     }
 
     // =========================================================================
     // SCENARIO 2B: Cross-Agent Codex -> Claude Code (`Reviewer` profile)
     // =========================================================================
     if start_from <= 2 {
-    println!("\n==================== SCENARIO 2B: Cross-Agent Codex -> Claude Code ====================");
-    let s2b_start = Instant::now();
-    let s2b_thread: ThreadCreateResult = rpc_call(
+        println!(
+            "\n==================== SCENARIO 2B: Cross-Agent Codex -> Claude Code ===================="
+        );
+        let s2b_start = Instant::now();
+        let s2b_thread: ThreadCreateResult = rpc_call(
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
@@ -711,33 +778,41 @@ async fn real_world_comprehensive_subagent_audit() {
         },
     )
     .await;
-    let (s2b_tasks, s2b_events) = wait_for_thread_and_subagents_settled(
-        &runtime,
-        &s2b_thread.thread.id,
-        1,
-        true,
-        Duration::from_secs(200),
-    )
-    .await;
-    println!(
-        "[S2B] elapsed={:.1}s tasks={} answer_snippet={}",
-        s2b_start.elapsed().as_secs_f32(),
-        s2b_tasks.len(),
-        extract_last_assistant_text(&s2b_events).chars().take(200).collect::<String>()
-    );
-    assert!(!s2b_tasks.is_empty(), "S2B expected Codex parent to spawn Claude Code child");
-    assert_eq!(s2b_tasks[0].target_agent_id, "claude");
-    assert_eq!(s2b_tasks[0].status, DelegatedTaskStatus::Completed);
-    println!("[S2B] PASS");
+        let (s2b_tasks, s2b_events) = wait_for_thread_and_subagents_settled(
+            &runtime,
+            &s2b_thread.thread.id,
+            1,
+            true,
+            Duration::from_secs(200),
+        )
+        .await;
+        println!(
+            "[S2B] elapsed={:.1}s tasks={} answer_snippet={}",
+            s2b_start.elapsed().as_secs_f32(),
+            s2b_tasks.len(),
+            extract_last_assistant_text(&s2b_events)
+                .chars()
+                .take(200)
+                .collect::<String>()
+        );
+        assert!(
+            !s2b_tasks.is_empty(),
+            "S2B expected Codex parent to spawn Claude Code child"
+        );
+        assert_eq!(s2b_tasks[0].target_agent_id, "claude");
+        assert_eq!(s2b_tasks[0].status, DelegatedTaskStatus::Completed);
+        println!("[S2B] PASS");
     }
 
     // =========================================================================
     // SCENARIO 4: Isolated Git Worktree Real Code Fix + `cargo test`
     // =========================================================================
     if start_from <= 4 {
-    println!("\n==================== SCENARIO 4: Isolated Git Worktree Bugfix & cargo test ====================");
-    let s4_start = Instant::now();
-    let s4_thread: ThreadCreateResult = rpc_call(
+        println!(
+            "\n==================== SCENARIO 4: Isolated Git Worktree Bugfix & cargo test ===================="
+        );
+        let s4_start = Instant::now();
+        let s4_thread: ThreadCreateResult = rpc_call(
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
@@ -755,76 +830,86 @@ async fn real_world_comprehensive_subagent_audit() {
         },
     )
     .await;
-    let (s4_tasks, s4_events) = wait_for_thread_and_subagents_settled(
-        &runtime,
-        &s4_thread.thread.id,
-        1,
-        true,
-        Duration::from_secs(240),
-    )
-    .await;
-    assert_eq!(s4_tasks.len(), 1, "S4 expected 1 worktree subagent");
-    let wt_task = &s4_tasks[0];
-    assert_eq!(wt_task.status, DelegatedTaskStatus::Completed);
-    assert_eq!(wt_task.isolation, "worktree");
-    let wt_branch = wt_task
-        .worktree_branch
-        .as_deref()
-        .expect("S4 worktree_branch must be populated");
-    assert!(wt_branch.starts_with("subagent/"), "expected subagent/* branch, got {wt_branch}");
-    let wt_id = wt_task.worktree_id.clone().expect("S4 worktree_id");
-    let wt_rec = storage
-        .get_worktree(wt_id)
-        .await
-        .expect("get_worktree")
-        .expect("worktree row");
-    let wt_dir = PathBuf::from(wt_rec.cwd.unwrap_or(wt_rec.path));
-    // Verify main repo stayed 100% CLEAN!
-    let main_dirty = git_status_porcelain(&repo);
-    assert!(
-        main_dirty.is_empty(),
-        "S4 ISOLATION VIOLATION: main repo was modified by worktree subagent: {main_dirty}"
-    );
-    // Verify real code edits + passing `cargo test` inside the isolated worktree!
-    let wt_diff = run_git(&wt_dir, &["diff", "--stat"]);
-    let wt_log = run_git(&wt_dir, &["log", "-1", "--oneline"]);
-    let cargo_test = Command::new("cargo")
-        .current_dir(&wt_dir)
-        .args(["test", "--", "--nocapture"])
-        .output()
-        .expect("run cargo test in worktree");
-    let wakeup_has_wt_meta = s4_events.iter().any(|e| match &e.payload {
-        ThreadEventPayload::MessageUser { text, .. } => {
-            text.contains("worktree_branch=\"subagent/") && text.contains("worktree_path=\"")
-        }
-        _ => false,
-    });
-    println!(
-        "[S4] elapsed={:.1}s branch={wt_branch} dir={} wakeup_has_wt_meta={wakeup_has_wt_meta}\n  diff:\n{wt_diff}  last_commit={wt_log}  cargo_test_ok={}",
-        s4_start.elapsed().as_secs_f32(),
-        wt_dir.display(),
-        cargo_test.status.success()
-    );
-    assert!(wakeup_has_wt_meta, "S4 wakeup XML must include worktree_branch and worktree_path");
-    assert!(
-        !wt_diff.trim().is_empty() || wt_log.contains("fix") || !git_status_porcelain(&wt_dir).is_empty(),
-        "S4 expected real code changes inside isolated worktree"
-    );
-    assert!(
-        cargo_test.status.success(),
-        "S4 cargo test in isolated worktree failed:\n{}",
-        String::from_utf8_lossy(&cargo_test.stderr)
-    );
-    println!("[S4] PASS");
+        let (s4_tasks, s4_events) = wait_for_thread_and_subagents_settled(
+            &runtime,
+            &s4_thread.thread.id,
+            1,
+            true,
+            Duration::from_secs(240),
+        )
+        .await;
+        assert_eq!(s4_tasks.len(), 1, "S4 expected 1 worktree subagent");
+        let wt_task = &s4_tasks[0];
+        assert_eq!(wt_task.status, DelegatedTaskStatus::Completed);
+        assert_eq!(wt_task.isolation, "worktree");
+        let wt_branch = wt_task
+            .worktree_branch
+            .as_deref()
+            .expect("S4 worktree_branch must be populated");
+        assert!(
+            wt_branch.starts_with("subagent/"),
+            "expected subagent/* branch, got {wt_branch}"
+        );
+        let wt_id = wt_task.worktree_id.clone().expect("S4 worktree_id");
+        let wt_rec = storage
+            .get_worktree(wt_id)
+            .await
+            .expect("get_worktree")
+            .expect("worktree row");
+        let wt_dir = PathBuf::from(wt_rec.cwd.unwrap_or(wt_rec.path));
+        // Verify main repo stayed 100% CLEAN!
+        let main_dirty = git_status_porcelain(&repo);
+        assert!(
+            main_dirty.is_empty(),
+            "S4 ISOLATION VIOLATION: main repo was modified by worktree subagent: {main_dirty}"
+        );
+        // Verify real code edits + passing `cargo test` inside the isolated worktree!
+        let wt_diff = run_git(&wt_dir, &["diff", "--stat"]);
+        let wt_log = run_git(&wt_dir, &["log", "-1", "--oneline"]);
+        let cargo_test = Command::new("cargo")
+            .current_dir(&wt_dir)
+            .args(["test", "--", "--nocapture"])
+            .output()
+            .expect("run cargo test in worktree");
+        let wakeup_has_wt_meta = s4_events.iter().any(|e| match &e.payload {
+            ThreadEventPayload::MessageUser { text, .. } => {
+                text.contains("worktree_branch=\"subagent/") && text.contains("worktree_path=\"")
+            }
+            _ => false,
+        });
+        println!(
+            "[S4] elapsed={:.1}s branch={wt_branch} dir={} wakeup_has_wt_meta={wakeup_has_wt_meta}\n  diff:\n{wt_diff}  last_commit={wt_log}  cargo_test_ok={}",
+            s4_start.elapsed().as_secs_f32(),
+            wt_dir.display(),
+            cargo_test.status.success()
+        );
+        assert!(
+            wakeup_has_wt_meta,
+            "S4 wakeup XML must include worktree_branch and worktree_path"
+        );
+        assert!(
+            !wt_diff.trim().is_empty()
+                || wt_log.contains("fix")
+                || !git_status_porcelain(&wt_dir).is_empty(),
+            "S4 expected real code changes inside isolated worktree"
+        );
+        assert!(
+            cargo_test.status.success(),
+            "S4 cargo test in isolated worktree failed:\n{}",
+            String::from_utf8_lossy(&cargo_test.stderr)
+        );
+        println!("[S4] PASS");
     }
 
     // =========================================================================
     // SCENARIO 5: Bounded `mode = "wait"` Inline Settlement & Timeline Integrity
     // =========================================================================
     if start_from <= 5 {
-    println!("\n==================== SCENARIO 5: Bounded Synchronous mode=\"wait\" ====================");
-    let s5_start = Instant::now();
-    let s5_thread: ThreadCreateResult = rpc_call(
+        println!(
+            "\n==================== SCENARIO 5: Bounded Synchronous mode=\"wait\" ===================="
+        );
+        let s5_start = Instant::now();
+        let s5_thread: ThreadCreateResult = rpc_call(
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
@@ -842,37 +927,39 @@ async fn real_world_comprehensive_subagent_audit() {
         },
     )
     .await;
-    let (s5_tasks, s5_events) = wait_for_thread_and_subagents_settled(
-        &runtime,
-        &s5_thread.thread.id,
-        1,
-        false,
-        Duration::from_secs(120),
-    )
-    .await;
-    let (s5_started, s5_completed) = count_subagent_timeline_pairs(&s5_events);
-    let s5_wakeup_count = s5_events
+        let (s5_tasks, s5_events) = wait_for_thread_and_subagents_settled(
+            &runtime,
+            &s5_thread.thread.id,
+            1,
+            false,
+            Duration::from_secs(120),
+        )
+        .await;
+        let (s5_started, s5_completed) = count_subagent_timeline_pairs(&s5_events);
+        let s5_wakeup_count = s5_events
         .iter()
         .filter(|e| matches!(&e.payload, ThreadEventPayload::MessageUser { text, .. } if text.contains("[子代理完成通知]")))
         .count();
-    println!(
-        "[S5] elapsed={:.1}s tasks={} timeline=({s5_started} started, {s5_completed} completed) wakeups={s5_wakeup_count}",
-        s5_start.elapsed().as_secs_f32(),
-        s5_tasks.len()
-    );
-    assert_eq!(s5_tasks.len(), 1);
-    assert_eq!(s5_tasks[0].status, DelegatedTaskStatus::Completed);
-    assert_eq!(
-        s5_started, s5_completed,
-        "S5 FIX #2 CHECK: mode=wait must emit matching SubagentCompleted so timeline never hangs as spinner!"
-    );
-    println!("[S5] PASS");
+        println!(
+            "[S5] elapsed={:.1}s tasks={} timeline=({s5_started} started, {s5_completed} completed) wakeups={s5_wakeup_count}",
+            s5_start.elapsed().as_secs_f32(),
+            s5_tasks.len()
+        );
+        assert_eq!(s5_tasks.len(), 1);
+        assert_eq!(s5_tasks[0].status, DelegatedTaskStatus::Completed);
+        assert_eq!(
+            s5_started, s5_completed,
+            "S5 FIX #2 CHECK: mode=wait must emit matching SubagentCompleted so timeline never hangs as spinner!"
+        );
+        println!("[S5] PASS");
     }
 
     // =========================================================================
     // SCENARIO 6: Permission Clamping & Human-Only Approval Escalation
     // =========================================================================
-    println!("\n==================== SCENARIO 6: Permission Clamping & Approval Escalation ====================");
+    println!(
+        "\n==================== SCENARIO 6: Permission Clamping & Approval Escalation ===================="
+    );
     let s6_start = Instant::now();
     let mut events_rx = runtime.desktop_rpc().expect("rpc").subscribe_events();
     let s6_thread: ThreadCreateResult = rpc_call(
@@ -947,7 +1034,8 @@ async fn real_world_comprehensive_subagent_audit() {
         .await
         .expect("get child thread")
         .expect("child thread exists");
-    let probe_content = std::fs::read_to_string(repo.join("approval_probe.txt")).unwrap_or_default();
+    let probe_content =
+        std::fs::read_to_string(repo.join("approval_probe.txt")).unwrap_or_default();
     println!(
         "[S6] elapsed={:.1}s child_perm={:?} saw_child_approval={saw_child_approval} approved_req={approved_req_id:?} status={:?} probe_written={:?}",
         s6_start.elapsed().as_secs_f32(),
@@ -975,7 +1063,9 @@ async fn real_world_comprehensive_subagent_audit() {
     // =========================================================================
     // SCENARIO 7: Mid-Flight Parent Stop Cascade Cancel
     // =========================================================================
-    println!("\n==================== SCENARIO 7: Mid-Flight Cancellation Cascade ====================");
+    println!(
+        "\n==================== SCENARIO 7: Mid-Flight Cancellation Cascade ===================="
+    );
     let s7_start = Instant::now();
     let s7_thread: ThreadCreateResult = rpc_call(
         &runtime,
@@ -999,11 +1089,15 @@ async fn real_world_comprehensive_subagent_audit() {
     let wait_running_deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let tasks = list_subagents(&runtime, &s7_thread.thread.id).await;
-        if tasks
-            .iter()
-            .any(|t| matches!(t.status, DelegatedTaskStatus::Running | DelegatedTaskStatus::Starting))
-        {
-            println!("[S7] Child task is Running; issuing parent run.interrupt to cascade-cancel...");
+        if tasks.iter().any(|t| {
+            matches!(
+                t.status,
+                DelegatedTaskStatus::Running | DelegatedTaskStatus::Starting
+            )
+        }) {
+            println!(
+                "[S7] Child task is Running; issuing parent run.interrupt to cascade-cancel..."
+            );
             let _: Value = rpc_call_value(
                 &runtime,
                 shared::RUN_INTERRUPT,
@@ -1016,7 +1110,10 @@ async fn real_world_comprehensive_subagent_audit() {
             .await;
             break;
         }
-        assert!(Instant::now() < wait_running_deadline, "S7 child never started running");
+        assert!(
+            Instant::now() < wait_running_deadline,
+            "S7 child never started running"
+        );
         sleep(Duration::from_millis(300)).await;
     }
     sleep(Duration::from_secs(2)).await;
@@ -1031,19 +1128,26 @@ async fn real_world_comprehensive_subagent_audit() {
     );
     assert!(!s7_tasks.is_empty());
     assert!(
-        s7_tasks.iter().all(|t| t.status == DelegatedTaskStatus::Cancelled
-            || t.status == DelegatedTaskStatus::Interrupted),
+        s7_tasks
+            .iter()
+            .all(|t| t.status == DelegatedTaskStatus::Cancelled
+                || t.status == DelegatedTaskStatus::Interrupted),
         "S7 expected cancelled/interrupted child after parent interrupt, got {:?}",
         s7_tasks[0].status
     );
-    assert_eq!(s7_started, s7_completed, "S7 cancelled child must close inline timeline row");
+    assert_eq!(
+        s7_started, s7_completed,
+        "S7 cancelled child must close inline timeline row"
+    );
     println!("[S7] PASS");
 
     // =========================================================================
     // SCENARIO 8 (Optional if OpenCode available): OpenCode ACP Cross-Agent Test
     // =========================================================================
     if has_opencode {
-        println!("\n==================== SCENARIO 8: OpenCode (ACP) Cross-Agent Delegation ====================");
+        println!(
+            "\n==================== SCENARIO 8: OpenCode (ACP) Cross-Agent Delegation ===================="
+        );
         let s8_start = Instant::now();
         let s8_thread: ThreadCreateResult = rpc_call(
             &runtime,
@@ -1081,7 +1185,10 @@ async fn real_world_comprehensive_subagent_audit() {
             s8_start.elapsed().as_secs_f32(),
             s8_tasks.len(),
             s8_tasks.first().map(|t| t.status),
-            extract_last_assistant_text(&s8_events).chars().take(180).collect::<String>()
+            extract_last_assistant_text(&s8_events)
+                .chars()
+                .take(180)
+                .collect::<String>()
         );
         assert_eq!(s8_tasks.len(), 1);
         assert_eq!(s8_tasks[0].status, DelegatedTaskStatus::Completed);

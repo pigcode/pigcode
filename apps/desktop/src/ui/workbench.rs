@@ -364,12 +364,7 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(trailing_controls)
 }
 
-fn build_panel_tab_pill(
-    tab: &WorkbenchTab,
-    active: bool,
-    dirty: bool,
-    t: &PigcodeTheme,
-) -> El {
+fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &PigcodeTheme) -> El {
     let select_id = tab.id.clone();
     let pin_id = tab.id.clone();
     let mid_id = tab.id.clone();
@@ -3193,29 +3188,24 @@ fn checkpoint_card(
 /// main-header subagent tab), plus a shortcut to `设置 → 子代理`.
 pub(crate) fn build_subagent_directory_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
     let cursor = t.interactive_cursor();
-    let tasks: Vec<pigcode_protocol::DelegatedTaskView> = if let HomeView::Thread(tid) =
-        &state.home_view
-    {
-        state.delegated_tasks_for_thread(tid).to_vec()
-    } else {
-        let mut all: Vec<pigcode_protocol::DelegatedTaskView> = state
-            .delegated_tasks_by_thread
-            .values()
-            .flatten()
-            .cloned()
-            .collect();
-        all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        all
-    };
+    let tasks: Vec<pigcode_protocol::DelegatedTaskView> =
+        if let HomeView::Thread(tid) = &state.home_view {
+            state.delegated_tasks_for_thread(tid).to_vec()
+        } else {
+            let mut all: Vec<pigcode_protocol::DelegatedTaskView> = state
+                .delegated_tasks_by_thread
+                .values()
+                .flatten()
+                .cloned()
+                .collect();
+            all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            all
+        };
 
-    let active_tasks: Vec<&pigcode_protocol::DelegatedTaskView> = tasks
-        .iter()
-        .filter(|d| !d.status.is_terminal())
-        .collect();
-    let ended_tasks: Vec<&pigcode_protocol::DelegatedTaskView> = tasks
-        .iter()
-        .filter(|d| d.status.is_terminal())
-        .collect();
+    let active_tasks: Vec<&pigcode_protocol::DelegatedTaskView> =
+        tasks.iter().filter(|d| !d.status.is_terminal()).collect();
+    let ended_tasks: Vec<&pigcode_protocol::DelegatedTaskView> =
+        tasks.iter().filter(|d| d.status.is_terminal()).collect();
 
     let header = row()
         .key("wb-subagent-dir-header")
@@ -3523,11 +3513,9 @@ pub(crate) fn build_subagent_directory_tab_body(state: &DesktopState, t: &Pigcod
                                                 .shrink()
                                                 .min_w(0.0),
                                         )
-                                        .child(
-                                            text(right_meta)
-                                                .font(t.ty_small)
-                                                .color(if is_failed { t.danger } else { t.text_muted }),
-                                        ),
+                                        .child(text(right_meta).font(t.ty_small).color(
+                                            if is_failed { t.danger } else { t.text_muted },
+                                        )),
                                 )
                                 .child(
                                     text(subtitle)
@@ -3627,9 +3615,8 @@ pub(crate) fn build_subagent_tab_body(
             | pigcode_protocol::ThreadStatus::WaitingApproval
     ) || delegated_meta.is_some_and(|d| !d.status.is_terminal());
     let is_failed = status == pigcode_protocol::ThreadStatus::Failed
-        || delegated_meta.is_some_and(|d| {
-            d.status == pigcode_protocol::DelegatedTaskStatus::Failed
-        });
+        || delegated_meta
+            .is_some_and(|d| d.status == pigcode_protocol::DelegatedTaskStatus::Failed);
     let has_worktree =
         delegated_meta.is_some_and(|d| d.isolation == "worktree" || d.worktree_id.is_some());
 
@@ -3723,8 +3710,8 @@ pub(crate) fn build_subagent_tab_body(
         .unwrap_or_default();
 
     let model_picker_anchor = format!("wb-subagent-model-btn-{child_thread_id}");
-    let picker_open = state.workbench_subagent_model_picker_open.as_deref()
-        == Some(child_thread_id);
+    let picker_open =
+        state.workbench_subagent_model_picker_open.as_deref() == Some(child_thread_id);
     if picker_open && !agent_models.is_empty() {
         let mut menu = col()
             .key(format!("wb-subagent-model-menu-{child_thread_id}"))
@@ -3950,26 +3937,23 @@ pub(crate) fn build_subagent_tab_body(
         .fill(t.composer_bg)
         .border(0.5, t.control_border)
         .child(
-            el().grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(
-                    TextInput::new(draft_ref)
-                        .plain()
-                        .label("向子代理发送消息")
-                        .placeholder("向此子代理发送补充指令…")
-                        .width(None)
-                        .on_edit(move |s: &mut DesktopState| {
-                            s.workbench_subagent_drafts
-                                .entry(edit_cid.clone())
-                                .or_insert_with(|| rune::TextEdit::new(""))
-                        })
-                        .on_submit(move |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.send_message_to_subagent(&submit_cid);
-                        })
-                        .build(&t.kit)
-                        .key(format!("wb-subagent-input-{child_thread_id}")),
-                ),
+            el().grow(1.0).shrink().min_w(0.0).child(
+                TextInput::new(draft_ref)
+                    .plain()
+                    .label("向子代理发送消息")
+                    .placeholder("向此子代理发送补充指令…")
+                    .width(None)
+                    .on_edit(move |s: &mut DesktopState| {
+                        s.workbench_subagent_drafts
+                            .entry(edit_cid.clone())
+                            .or_insert_with(|| rune::TextEdit::new(""))
+                    })
+                    .on_submit(move |s: &mut DesktopState, _tx: &mut Tx| {
+                        s.send_message_to_subagent(&submit_cid);
+                    })
+                    .build(&t.kit)
+                    .key(format!("wb-subagent-input-{child_thread_id}")),
+            ),
         )
         .child(right_cluster);
 
@@ -4080,7 +4064,11 @@ fn build_subagent_pending_request_card(
                     })
                     .child(text("允许一次").font(t.ty_small).color(t.content_bg)),
             );
-            if req.approval.as_ref().is_some_and(|a| a.allows_session_grant) {
+            if req
+                .approval
+                .as_ref()
+                .is_some_and(|a| a.allows_session_grant)
+            {
                 btns = btns.child(
                     el().key(format!("wb-sub-allow-sess-{}", req.id.0))
                         .role("button")
@@ -4386,7 +4374,8 @@ mod tests {
             "main conversation tab must stay visible in thread header"
         );
         assert!(
-            rt.find(&format!("thread-tab-subagent-{child_id}")).is_some(),
+            rt.find(&format!("thread-tab-subagent-{child_id}"))
+                .is_some(),
             "active subagent must render as a tab directly in the main conversation header"
         );
         assert!(
@@ -4667,7 +4656,10 @@ mod tests {
         rt.state.subagent_search.replace_text("Security");
         rt.invalidate();
         rt.frame(0.0);
-        assert!(rt.find(&format!("settings-subagent-row-{created_id}")).is_some());
+        assert!(
+            rt.find(&format!("settings-subagent-row-{created_id}"))
+                .is_some()
+        );
         assert!(rt.find("settings-subagent-row-builtin:explore").is_none());
 
         rt.state.delete_or_reset_subagent_profile(&created_id);

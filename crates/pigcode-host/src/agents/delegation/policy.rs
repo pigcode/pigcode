@@ -432,7 +432,10 @@ mod tests {
         assert!(tool_matches_disallowed("exec_command", &denied));
         assert!(tool_matches_disallowed("apply_patch", &denied));
         assert!(!tool_matches_disallowed("Read", &denied));
-        assert!(!tool_matches_disallowed("mcp__pigcode-orchestrator__delegate_task", &denied));
+        assert!(!tool_matches_disallowed(
+            "mcp__pigcode-orchestrator__delegate_task",
+            &denied
+        ));
 
         // Codex reads files via `exec_command` inside its OS read-only sandbox, so read-only
         // profiles MUST keep `exec_command`/`Bash` unblocked while still denying `apply_patch`/writes.

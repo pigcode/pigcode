@@ -49,7 +49,9 @@ use crate::agents::codex::detect::{
 use crate::agents::delegation::{
     AgentInstanceResolver, DelegatedAgentTarget, match_target_by_query,
 };
-use crate::agents::{AgentAdapter, AgentDetection, AgentLaunchConfig, BoxFuture, build_instance_option};
+use crate::agents::{
+    AgentAdapter, AgentDetection, AgentLaunchConfig, BoxFuture, build_instance_option,
+};
 use crate::capabilities::instance_auth::find_executable_in_path;
 use crate::capabilities::{
     AgentInstallDetectInput, AgentUsageProbeTarget, AgentVersionError, AgentVersionManager,
@@ -230,7 +232,9 @@ impl AgentInstanceResolver for DesktopDelegationResolver {
         })
     }
 
-    fn list_subagent_profiles<'a>(&'a self) -> BoxFuture<'a, Vec<pigcode_protocol::SubagentProfile>> {
+    fn list_subagent_profiles<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Vec<pigcode_protocol::SubagentProfile>> {
         Box::pin(async move {
             load_subagent_profiles(&self.inner)
                 .unwrap_or_else(|_| crate::settings::builtin_subagent_profiles())
@@ -2279,7 +2283,11 @@ pub(crate) fn subagent_upsert(inner: &DesktopRpcInner, params: Option<Value>) ->
     let mut dedup_tools = Vec::new();
     for tool in profile.allowed_tools {
         let trimmed = tool.trim();
-        if !trimmed.is_empty() && !dedup_tools.iter().any(|t: &String| t.eq_ignore_ascii_case(trimmed)) {
+        if !trimmed.is_empty()
+            && !dedup_tools
+                .iter()
+                .any(|t: &String| t.eq_ignore_ascii_case(trimmed))
+        {
             dedup_tools.push(trimmed.to_owned());
         }
     }
@@ -2344,7 +2352,10 @@ pub(crate) fn subagent_delete(inner: &DesktopRpcInner, params: Option<Value>) ->
     let parsed: pigcode_protocol::methods::SubagentDeleteParams = decode_required_params(params)?;
     let target_id = parsed.id.trim().to_owned();
     if target_id.is_empty() {
-        return Err(RpcError::new(ErrorCode::InvalidParams, "id must not be empty"));
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "id must not be empty",
+        ));
     }
 
     let (removed, profiles) = {
@@ -2409,7 +2420,12 @@ fn sanitize_subagent_profile_id(raw_id: &str, name: &str) -> String {
     if trimmed.is_empty() {
         format!(
             "subagent-{}",
-            uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .chars()
+                .take(8)
+                .collect::<String>()
         )
     } else {
         trimmed

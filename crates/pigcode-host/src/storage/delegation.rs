@@ -312,7 +312,10 @@ fn get_delegated_task_conn(
     }
 }
 
-fn count_active_children_conn(conn: &Connection, parent_thread_id: &str) -> Result<usize, StorageError> {
+fn count_active_children_conn(
+    conn: &Connection,
+    parent_thread_id: &str,
+) -> Result<usize, StorageError> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM delegated_tasks
          WHERE parent_thread_id = ?1
@@ -422,19 +425,18 @@ pub fn hydrate_delegated_task_view_conn(
         None
     };
 
-    let duration_ms: Option<u64> =
-        chrono::DateTime::parse_from_rfc3339(&record.created_at)
-            .ok()
-            .and_then(|start| {
-                let end = record
-                    .completed_at
-                    .as_deref()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(chrono::Utc::now);
-                let delta = end.signed_duration_since(start.with_timezone(&chrono::Utc));
-                u64::try_from(delta.num_milliseconds().max(0)).ok()
-            });
+    let duration_ms: Option<u64> = chrono::DateTime::parse_from_rfc3339(&record.created_at)
+        .ok()
+        .and_then(|start| {
+            let end = record
+                .completed_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(chrono::Utc::now);
+            let delta = end.signed_duration_since(start.with_timezone(&chrono::Utc));
+            u64::try_from(delta.num_milliseconds().max(0)).ok()
+        });
 
     let total_tokens: Option<u64> = conn
         .query_row(
@@ -1159,7 +1161,10 @@ impl StorageHandle {
 
     /// Returns `true` if `thread_id` is a host-delegated subagent child recorded in
     /// `delegated_tasks` (returns `false` for `thread.fork` branches and Bot child threads).
-    pub async fn is_delegated_child_thread(&self, thread_id: ThreadId) -> Result<bool, StorageError> {
+    pub async fn is_delegated_child_thread(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<bool, StorageError> {
         self.run(move |conn| {
             let found: Option<i64> = conn
                 .query_row(

@@ -525,9 +525,14 @@ fn build_skill_editor_view(
         .w_full()
         .center_y()
         .gap(6.0)
-        .child(settings_back_btn("skill-editor-back", "返回列表", t, |s| {
-            s.close_skill_editor();
-        }))
+        .child(settings_back_btn(
+            "skill-editor-back",
+            "返回列表",
+            t,
+            |s| {
+                s.close_skill_editor();
+            },
+        ))
         .child(
             text(heading)
                 .font(t.ty_page_title)

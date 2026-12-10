@@ -44,18 +44,11 @@ use tokio::time::timeout;
 
 #[derive(Clone)]
 enum MockBehavior {
-    ImmediateReply {
-        text: String,
-        delay_ms: u64,
-    },
-    AskApprovalThenReply {
-        text: String,
-    },
+    ImmediateReply { text: String, delay_ms: u64 },
+    AskApprovalThenReply { text: String },
     AskQuestionThenReply,
     WaitUntilCancelled,
-    Fail {
-        message: String,
-    },
+    Fail { message: String },
 }
 
 type ObservedPromptLog = Arc<Mutex<Vec<(ThreadId, String, PermissionMode, bool)>>>;
@@ -307,7 +300,11 @@ struct TestHarness {
 }
 
 impl TestHarness {
-    async fn setup(max_concurrent_runs: usize, parent_perm: PermissionMode, parent_plan: bool) -> Self {
+    async fn setup(
+        max_concurrent_runs: usize,
+        parent_perm: PermissionMode,
+        parent_plan: bool,
+    ) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let db_path = tmp.path().join("state.sqlite");
         let repo_dir = tmp.path().join("repo");
@@ -1024,7 +1021,11 @@ async fn profile_preset_inline_wakeup_and_task_message_follow_up() {
     let wake_prompts = h.codex.prompts();
     assert!(wake_prompts[0].1.contains("[子代理完成通知]"));
     assert!(wake_prompts[0].1.contains("<subagent_result"));
-    assert!(wake_prompts[0].1.contains("Explore initial finding: auth lives in src/auth.rs"));
+    assert!(
+        wake_prompts[0]
+            .1
+            .contains("Explore initial finding: auth lives in src/auth.rs")
+    );
 
     // 3. Multi-turn follow-up via `task_message` reuses the exact same `child_thread_id`.
     h.claude.set_behavior(MockBehavior::ImmediateReply {
@@ -1102,7 +1103,10 @@ async fn forked_thread_is_not_misclassified_as_delegated_subagent() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(forked_rec.parent_thread_id, Some(h.parent_thread_id.clone()));
+    assert_eq!(
+        forked_rec.parent_thread_id,
+        Some(h.parent_thread_id.clone())
+    );
     assert_eq!(forked_rec.delegated_parent_thread_id, None);
 
     // 2. By contrast, a real delegated child thread DOES populate `ThreadSummary.parent_thread_id`
@@ -1254,7 +1258,10 @@ async fn crash_recovery_interrupts_stale_delegated_tasks_and_resets_claimed_wake
 
     // Run startup crash recovery.
     let report = h.storage.recover().await.unwrap();
-    assert_eq!(report.interrupted_delegated_tasks, vec![active_task.id.clone()]);
+    assert_eq!(
+        report.interrupted_delegated_tasks,
+        vec![active_task.id.clone()]
+    );
 
     // Active task became Interrupted + Disposed, unblocking the cohort barrier.
     let recovered_active = h
@@ -1434,11 +1441,19 @@ async fn direct_retry_on_failed_subagent_reactivates_task_and_settles_to_complet
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let task = h.storage.get_delegated_task(task_id.clone()).await.unwrap().unwrap();
+        let task = h
+            .storage
+            .get_delegated_task(task_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
         if task.status == DelegatedTaskStatus::Failed {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for initial failure");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for initial failure"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
@@ -1456,7 +1471,12 @@ async fn direct_retry_on_failed_subagent_reactivates_task_and_settles_to_complet
 
     let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let task = h.storage.get_delegated_task(task_id.clone()).await.unwrap().unwrap();
+        let task = h
+            .storage
+            .get_delegated_task(task_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
         if task.status == DelegatedTaskStatus::Completed {
             assert_eq!(
                 task.result_summary.as_deref(),

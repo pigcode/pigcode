@@ -240,10 +240,11 @@ impl SettingsDocument {
 
     /// Reads merged subagent role presets (built-in presets overlaid with any saved customizations
     /// plus user-created custom subagent profiles).
-    pub fn subagent_profiles(&self) -> Result<Vec<pigcode_protocol::SubagentProfile>, SettingsError> {
-        let saved: Vec<pigcode_protocol::SubagentProfile> = self
-            .get_typed(KEY_SUBAGENT_PROFILES)?
-            .unwrap_or_default();
+    pub fn subagent_profiles(
+        &self,
+    ) -> Result<Vec<pigcode_protocol::SubagentProfile>, SettingsError> {
+        let saved: Vec<pigcode_protocol::SubagentProfile> =
+            self.get_typed(KEY_SUBAGENT_PROFILES)?.unwrap_or_default();
         let mut by_id: std::collections::HashMap<String, pigcode_protocol::SubagentProfile> = saved
             .into_iter()
             .map(|p| (p.id.to_ascii_lowercase(), p))

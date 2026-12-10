@@ -19,8 +19,8 @@ use tracing::{debug, info, warn};
 use crate::agents::delegation::DelegationService;
 use crate::agents::scheduler::StartRunRequest;
 use crate::storage::{
-    DelegatedTaskPatch, DelegatedTaskRecord, DelegationDeliveryState, NewThreadEvent, StorageHandle,
-    delegated_task_status_to_str,
+    DelegatedTaskPatch, DelegatedTaskRecord, DelegationDeliveryState, NewThreadEvent,
+    StorageHandle, delegated_task_status_to_str,
 };
 
 /// Debounce window used to batch multiple concurrent child completions into a single parent wakeup.
@@ -46,8 +46,7 @@ impl DelegationReactor {
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
         let mut events_rx = service.scheduler().subscribe_events();
-        let scheduled_parents: Arc<Mutex<HashSet<ThreadId>>> =
-            Arc::new(Mutex::new(HashSet::new()));
+        let scheduled_parents: Arc<Mutex<HashSet<ThreadId>>> = Arc::new(Mutex::new(HashSet::new()));
 
         tokio::spawn(async move {
             loop {
@@ -161,8 +160,7 @@ async fn handle_host_event(
         } => {
             // If a human (or parent) already resolved the child's question, cancel any still-queued
             // redundant parent wakeup run.
-            if let Some((parent_tid, wake_run_id)) =
-                service.take_pending_question_wake(&request_id)
+            if let Some((parent_tid, wake_run_id)) = service.take_pending_question_wake(&request_id)
             {
                 let _ignored = service
                     .scheduler()
@@ -374,9 +372,7 @@ fn schedule_cohort_wakeup(
     parent_thread_id: ThreadId,
 ) {
     let inserted = {
-        let mut guard = scheduled_parents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = scheduled_parents.lock().unwrap_or_else(|p| p.into_inner());
         guard.insert(parent_thread_id.clone())
     };
     if !inserted {
@@ -386,9 +382,7 @@ fn schedule_cohort_wakeup(
     tokio::spawn(async move {
         tokio::time::sleep(COHORT_WAKE_DEBOUNCE).await;
         {
-            let mut guard = scheduled_parents
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut guard = scheduled_parents.lock().unwrap_or_else(|p| p.into_inner());
             guard.remove(&parent_thread_id);
         }
         dispatch_cohort_wakeup(service, parent_thread_id).await;
@@ -450,17 +444,10 @@ async fn dispatch_cohort_wakeup_once(
         .into_iter()
         .map(|t| t.title)
         .collect();
-    let prompt = format_cohort_wakeup_prompt_with_worktrees(
-        &claimed,
-        &worktree_meta,
-        &still_active_titles,
-    );
+    let prompt =
+        format_cohort_wakeup_prompt_with_worktrees(&claimed, &worktree_meta, &still_active_titles);
 
-    let parent_thread = match service
-        .storage()
-        .get_thread(parent_thread_id.clone())
-        .await
-    {
+    let parent_thread = match service.storage().get_thread(parent_thread_id.clone()).await {
         Ok(Some(th)) => th,
         _ => {
             let _ignored = service
@@ -600,11 +587,7 @@ async fn handle_child_request_pending(
     req.launch_config = launch_config;
 
     if let Ok(started) = service.scheduler().start_run(req).await {
-        service.record_pending_question_wake(
-            request.id,
-            task.parent_thread_id,
-            started.run_id,
-        );
+        service.record_pending_question_wake(request.id, task.parent_thread_id, started.run_id);
     }
 }
 
@@ -710,7 +693,8 @@ pub fn format_cohort_wakeup_prompt_with_worktrees(
                 t.id
             )
         } else {
-            "完整结果已内联如上，无需再调用 `task_status`，请直接整理并向用户回复最终结论。".to_owned()
+            "完整结果已内联如上，无需再调用 `task_status`，请直接整理并向用户回复最终结论。"
+                .to_owned()
         };
         return format!(
             "[子代理完成通知] 委派任务「{}」(task_id: `{}`, Agent: `{}`, 状态: `{}`) 已结束。\n\n{}\n\n{}",
@@ -776,12 +760,8 @@ pub fn synthesize_child_summary(
     assistant_text: Option<&str>,
     error_message: Option<&str>,
 ) -> String {
-    let clean_text = assistant_text
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let clean_err = error_message
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let clean_text = assistant_text.map(str::trim).filter(|s| !s.is_empty());
+    let clean_err = error_message.map(str::trim).filter(|s| !s.is_empty());
 
     let raw = match status {
         RunStatus::Completed => match clean_text {
@@ -834,8 +814,6 @@ mod tests {
             synthesize_child_summary(RunStatus::Failed, None, Some("CLI exited 1"))
                 .contains("CLI exited 1")
         );
-        assert!(
-            synthesize_child_summary(RunStatus::Interrupted, None, None).contains("已中断")
-        );
+        assert!(synthesize_child_summary(RunStatus::Interrupted, None, None).contains("已中断"));
     }
 }

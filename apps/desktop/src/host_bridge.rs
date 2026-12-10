@@ -42,13 +42,12 @@ use pigcode_protocol::methods::{
     SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
     SubagentDeleteParams, SubagentDeleteResult, SubagentListResult, SubagentUpsertParams,
     SubagentUpsertResult, ThreadCompactParams, ThreadCompactResult, ThreadCreateParams,
-    ThreadCreateResult,
-    ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult,
-    ThreadForkParams, ThreadForkResult, ThreadListParams, ThreadListResult,
-    ThreadListSubagentsParams, ThreadListSubagentsResult, ThreadRewindParams,
-    ThreadRewindResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
-    UsageSummaryParams, UsageSummaryResult, WorktreeCreateParams, WorktreeCreateResult,
-    WorktreeListParams, WorktreeListResult, desktop_only, shared,
+    ThreadCreateResult, ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventsParams,
+    ThreadEventsResult, ThreadForkParams, ThreadForkResult, ThreadListParams, ThreadListResult,
+    ThreadListSubagentsParams, ThreadListSubagentsResult, ThreadRewindParams, ThreadRewindResult,
+    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams, UsageSummaryParams,
+    UsageSummaryResult, WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams,
+    WorktreeListResult, desktop_only, shared,
 };
 use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};

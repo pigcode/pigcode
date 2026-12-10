@@ -23,10 +23,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use pigcode_client::{
-    ProjectedTurn, SummaryCounts, SummaryIconKind, ThreadTimeline, ToolFamily,
-    ToolStatus, TurnNotice, TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall,
-    TurnWorkItem, WorkEntry, active_summary_item, classify_tool_family, summary_counts,
-    summary_icon_kind,
+    ProjectedTurn, SummaryCounts, SummaryIconKind, ThreadTimeline, ToolFamily, ToolStatus,
+    TurnNotice, TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall, TurnWorkItem,
+    WorkEntry, active_summary_item, classify_tool_family, summary_counts, summary_icon_kind,
 };
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, DelegatedTaskStatus, NoticeLevel, PendingRequestKind, RunId,
@@ -1891,7 +1890,11 @@ fn append_projected_turn(
             scope: scope.to_owned(),
             turn_key: turn.key.clone(),
             user_key: user_key.clone(),
-            user_prompt: turn_nav_prompt_label(display_body, turn.user_attachments.len(), skill_refs),
+            user_prompt: turn_nav_prompt_label(
+                display_body,
+                turn.user_attachments.len(),
+                skill_refs,
+            ),
             assistant_preview,
         });
         let baseline_cp = rewind_baseline_cp.or_else(|| {
@@ -6070,8 +6073,7 @@ fn is_redundant_error_notice(notice: &TurnNotice, turn: &ProjectedTurn) -> bool 
     ) {
         return true;
     }
-    notice.level == NoticeLevel::Error
-        && (err.contains(msg) || msg.contains(err.trim()))
+    notice.level == NoticeLevel::Error && (err.contains(msg) || msg.contains(err.trim()))
 }
 
 pub(crate) fn strip_subagent_brand_prefix(raw: &str) -> &str {
@@ -6080,7 +6082,13 @@ pub(crate) fn strip_subagent_brand_prefix(raw: &str) -> &str {
         let lower = prefix.trim().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "claude" | "claude code" | "codex" | "opencode" | "antigravity" | "gemini" | "gemini cli"
+            "claude"
+                | "claude code"
+                | "codex"
+                | "opencode"
+                | "antigravity"
+                | "gemini"
+                | "gemini cli"
         ) {
             let clean = rest.trim();
             if !clean.is_empty() {
@@ -6174,43 +6182,48 @@ fn render_promoted_subagent_card(
         .and_then(|d| d.error_message.as_deref())
         .filter(|s| !s.trim().is_empty());
 
-    let (is_running, is_attention, is_failed, trailing_label, trailing_color) =
-        if let Some(task) = live_task {
-            match task.pending_kind {
-                Some(PendingRequestKind::Approval) => (true, true, false, "等待审批".to_owned(), t.warning),
-                Some(PendingRequestKind::Question) => (true, true, false, "等待回答".to_owned(), t.warning),
-                None => match task.status {
-                    DelegatedTaskStatus::Starting
-                    | DelegatedTaskStatus::Queued
-                    | DelegatedTaskStatus::Running
-                    | DelegatedTaskStatus::Waiting => {
-                        let elapsed = task
-                            .duration_ms
-                            .map(format_duration_compact_ms)
-                            .unwrap_or_else(|| "运行中".to_owned());
-                        (true, false, false, elapsed, t.warning)
-                    }
-                    DelegatedTaskStatus::Completed => {
-                        let elapsed = task
-                            .duration_ms
-                            .map(format_duration_compact_ms)
-                            .unwrap_or_default();
-                        (false, false, false, elapsed, t.cv_subtlest)
-                    }
-                    DelegatedTaskStatus::Failed => (false, false, true, "失败".to_owned(), t.danger),
-                    DelegatedTaskStatus::Cancelled | DelegatedTaskStatus::Interrupted => {
-                        (false, false, false, "已停止".to_owned(), t.cv_subtlest)
-                    }
-                },
+    let (is_running, is_attention, is_failed, trailing_label, trailing_color) = if let Some(task) =
+        live_task
+    {
+        match task.pending_kind {
+            Some(PendingRequestKind::Approval) => {
+                (true, true, false, "等待审批".to_owned(), t.warning)
             }
-        } else {
-            match subagent.status {
-                ToolStatus::Running => (true, false, false, "运行中".to_owned(), t.warning),
-                ToolStatus::Completed => (false, false, false, String::new(), t.cv_subtlest),
-                ToolStatus::Error => (false, false, true, "失败".to_owned(), t.danger),
-                ToolStatus::Stopped => (false, false, false, "已停止".to_owned(), t.cv_subtlest),
+            Some(PendingRequestKind::Question) => {
+                (true, true, false, "等待回答".to_owned(), t.warning)
             }
-        };
+            None => match task.status {
+                DelegatedTaskStatus::Starting
+                | DelegatedTaskStatus::Queued
+                | DelegatedTaskStatus::Running
+                | DelegatedTaskStatus::Waiting => {
+                    let elapsed = task
+                        .duration_ms
+                        .map(format_duration_compact_ms)
+                        .unwrap_or_else(|| "运行中".to_owned());
+                    (true, false, false, elapsed, t.warning)
+                }
+                DelegatedTaskStatus::Completed => {
+                    let elapsed = task
+                        .duration_ms
+                        .map(format_duration_compact_ms)
+                        .unwrap_or_default();
+                    (false, false, false, elapsed, t.cv_subtlest)
+                }
+                DelegatedTaskStatus::Failed => (false, false, true, "失败".to_owned(), t.danger),
+                DelegatedTaskStatus::Cancelled | DelegatedTaskStatus::Interrupted => {
+                    (false, false, false, "已停止".to_owned(), t.cv_subtlest)
+                }
+            },
+        }
+    } else {
+        match subagent.status {
+            ToolStatus::Running => (true, false, false, "运行中".to_owned(), t.warning),
+            ToolStatus::Completed => (false, false, false, String::new(), t.cv_subtlest),
+            ToolStatus::Error => (false, false, true, "失败".to_owned(), t.danger),
+            ToolStatus::Stopped => (false, false, false, "已停止".to_owned(), t.cv_subtlest),
+        }
+    };
 
     // Quiet single-line secondary context: live activity while running, otherwise compact Agent/model.
     let live_activity = live_task
@@ -6317,11 +6330,7 @@ fn render_promoted_subagent_card(
     }
 
     if !trailing_label.is_empty() {
-        line = line.child(
-            text(trailing_label)
-                .font(t.ty_small)
-                .color(trailing_color),
-        );
+        line = line.child(text(trailing_label).font(t.ty_small).color(trailing_color));
     }
 
     if can_interact {

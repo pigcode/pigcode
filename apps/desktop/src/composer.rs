@@ -1020,7 +1020,19 @@ impl ComposerState {
                 ch.is_whitespace()
                     || matches!(
                         ch,
-                        '，' | '。' | '：' | '（' | '）' | '(' | ')' | '、' | '；' | ';' | '【' | '】' | '[' | ']'
+                        '，' | '。'
+                            | '：'
+                            | '（'
+                            | '）'
+                            | '('
+                            | ')'
+                            | '、'
+                            | '；'
+                            | ';'
+                            | '【'
+                            | '】'
+                            | '['
+                            | ']'
                     )
             })
             .map(|(idx, ch)| idx + ch.len_utf8())
@@ -1939,7 +1951,11 @@ pub fn format_subagent_instruction_suffix(subagents: &[SubagentMentionCandidate]
             if s.read_only {
                 args.push("plan_mode=true".into());
             }
-            format!("@{} -> delegate_task({}, mode=\"async\")", s.name, args.join(", "))
+            format!(
+                "@{} -> delegate_task({}, mode=\"async\")",
+                s.name,
+                args.join(", ")
+            )
         })
         .collect();
     format!(
@@ -3000,7 +3016,10 @@ mod tests {
             }
             v
         };
-        assert_eq!(slash_sections, vec!["commands", "skills", "mcps", "subagents"]);
+        assert_eq!(
+            slash_sections,
+            vec!["commands", "skills", "mcps", "subagents"]
+        );
         let slash_cu = slash_cands
             .iter()
             .find(|i| i.id == "skill:managed-global:computer-use")

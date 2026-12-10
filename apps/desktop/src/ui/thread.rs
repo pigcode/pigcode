@@ -682,9 +682,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             {
                 continue;
             }
-            let summary = state
-                .store
-                .thread(&pigcode_protocol::ThreadId(cid.clone()));
+            let summary = state.store.thread(&pigcode_protocol::ThreadId(cid.clone()));
             let raw_title = if task.title.trim().is_empty() {
                 summary
                     .map(|s| s.title.as_str())
@@ -694,11 +692,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 task.title.as_str()
             };
             let clean_title = strip_subagent_brand_prefix(raw_title).to_owned();
-            let status_dot = match (
-                task.pending_kind,
-                summary.map(|s| s.status),
-                task.status,
-            ) {
+            let status_dot = match (task.pending_kind, summary.map(|s| s.status), task.status) {
                 (Some(_), _, _)
                 | (_, Some(pigcode_protocol::ThreadStatus::WaitingApproval), _)
                 | (_, _, DelegatedTaskStatus::Waiting) => Some(t.warning),
@@ -737,9 +731,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 {
                     continue;
                 }
-                let summary = state
-                    .store
-                    .thread(&pigcode_protocol::ThreadId(cid.clone()));
+                let summary = state.store.thread(&pigcode_protocol::ThreadId(cid.clone()));
                 let raw_agent = summary
                     .map(|s| s.default_agent_id.clone())
                     .unwrap_or_else(|| "agent".into());
@@ -857,12 +849,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                     .min_w(0.0),
             );
         if let Some(dot) = status_dot {
-            sub_tab = sub_tab.child(
-                el().size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(dot)
-                    .a11y_hidden(),
-            );
+            sub_tab = sub_tab.child(el().size(6.0, 6.0).radius(3.0).fill(dot).a11y_hidden());
         }
         sub_tab = sub_tab.child(close_btn);
         if !active {
@@ -2164,7 +2151,10 @@ fn build_details_subagents_section(state: &DesktopState, t: &PigcodeTheme) -> Op
         return None;
     }
 
-    let active_count = tasks.iter().filter(|task| !task.status.is_terminal()).count();
+    let active_count = tasks
+        .iter()
+        .filter(|task| !task.status.is_terminal())
+        .count();
     let header_summary = if active_count > 0 {
         format!("{active_count} 运行中 / 共 {}", tasks.len())
     } else {
@@ -2249,11 +2239,12 @@ fn build_details_subagents_section(state: &DesktopState, t: &PigcodeTheme) -> Op
         let child_id = task.child_thread_id.0.clone();
         let tab_title = format!("{agent_label} · {}", task.title);
 
-        let mut meta_row = row().w_full().min_w(0.0).gap(5.0).center_y().child(
-            text(agent_label)
-                .font(t.ty_small)
-                .color(t.text_secondary),
-        );
+        let mut meta_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .center_y()
+            .child(text(agent_label).font(t.ty_small).color(t.text_secondary));
         if let Some(model) = task
             .target_model_id
             .as_deref()
@@ -4532,12 +4523,7 @@ fn build_main_subagent_pending_card(
                         .radius(8.0)
                         .fill(t.field_bg)
                         .border(0.5, t.hairline)
-                        .child(
-                            text(detail)
-                                .font(t.ty_cv_mono)
-                                .color(t.text_primary)
-                                .wrap(),
-                        ),
+                        .child(text(detail).font(t.ty_cv_mono).color(t.text_primary).wrap()),
                 );
             }
 
@@ -4655,11 +4641,7 @@ fn build_main_subagent_pending_card(
                                     label.clone(),
                                 );
                             })
-                            .child(
-                                text(label_display)
-                                    .font(t.ty_caption)
-                                    .color(t.text_primary),
-                            ),
+                            .child(text(label_display).font(t.ty_caption).color(t.text_primary)),
                     );
                 }
                 card = card.child(opts);
@@ -4695,14 +4677,10 @@ fn build_composer_subagent_capsule(
         .filter(|d| d.pending_kind == Some(PendingRequestKind::Question))
         .count();
     let attention_count = attention_approval + attention_question;
-    let active_tasks: Vec<&pigcode_protocol::DelegatedTaskView> = tasks
-        .iter()
-        .filter(|d| !d.status.is_terminal())
-        .collect();
-    let ended_tasks: Vec<&pigcode_protocol::DelegatedTaskView> = tasks
-        .iter()
-        .filter(|d| d.status.is_terminal())
-        .collect();
+    let active_tasks: Vec<&pigcode_protocol::DelegatedTaskView> =
+        tasks.iter().filter(|d| !d.status.is_terminal()).collect();
+    let ended_tasks: Vec<&pigcode_protocol::DelegatedTaskView> =
+        tasks.iter().filter(|d| d.status.is_terminal()).collect();
     let active_count = active_tasks.len();
     let failed_count = ended_tasks
         .iter()
@@ -4717,7 +4695,11 @@ fn build_composer_subagent_capsule(
     } else if active_count > 0 {
         ("活跃中", format!("{active_count}"), t.text_primary)
     } else if failed_count > 0 {
-        ("已结束", format!("{total_count} · 失败 {failed_count}"), t.danger)
+        (
+            "已结束",
+            format!("{total_count} · 失败 {failed_count}"),
+            t.danger,
+        )
     } else {
         ("已结束", format!("{total_count}"), t.text_primary)
     };
@@ -4752,7 +4734,9 @@ fn build_composer_subagent_capsule(
     let mut capsule_btn = row()
         .key(capsule_anchor_key)
         .role("button")
-        .label(format!("展开子代理活动面板（{primary_label} {count_label}）"))
+        .label(format!(
+            "展开子代理活动面板（{primary_label} {count_label}）"
+        ))
         .h(28.0)
         .px(10.0)
         .gap(6.0)
@@ -5055,7 +5039,8 @@ fn build_composer_subagent_capsule(
             })
             .fill(Color::TRANSPARENT),
         );
-        let surface = popover::raised(&t.kit, popover_body, 12.0).on_press(|_: &mut DesktopState| {});
+        let surface =
+            popover::raised(&t.kit, popover_body, 12.0).on_press(|_: &mut DesktopState| {});
         layer.push(popover::anchored(
             &t.kit,
             surface,

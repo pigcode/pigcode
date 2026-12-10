@@ -218,8 +218,9 @@ impl AgentAdapter for CodexAdapter {
 
                 let mut stale_ids: Vec<(String, Arc<CodexSession>)> = Vec::new();
                 for (existing_id, existing_session) in candidates {
-                    if let Some(native_id) =
-                        existing_session.warm_native_thread_id_if_reusable(&request).await
+                    if let Some(native_id) = existing_session
+                        .warm_native_thread_id_if_reusable(&request)
+                        .await
                     {
                         return Ok(AdapterSessionHandle {
                             session_id: existing_id,

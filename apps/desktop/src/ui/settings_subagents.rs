@@ -105,11 +105,7 @@ fn settings_host_enabled_agents(state: &DesktopState) -> Vec<AgentInstanceOption
     if !installed.is_empty() {
         return installed;
     }
-    slot.agents
-        .iter()
-        .filter(|a| a.enabled)
-        .cloned()
-        .collect()
+    slot.agents.iter().filter(|a| a.enabled).cloned().collect()
 }
 
 fn find_host_agent<'a>(
@@ -201,11 +197,7 @@ fn tool_short_hint(tool: &str) -> &'static str {
     }
 }
 
-pub fn build_subagents_section(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+pub fn build_subagents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     if state.subagent_editor.editing_id.is_some() {
         return build_subagent_editor_view(state, t, layer);
     }
@@ -495,12 +487,8 @@ fn mount_editor_dropdown(
                 .truncate(),
         );
         if let Some(sub) = subtitle {
-            text_block = text_block.child(
-                text(sub)
-                    .font(t.ty_small)
-                    .color(t.text_muted)
-                    .truncate(),
-            );
+            text_block =
+                text_block.child(text(sub).font(t.ty_small).color(t.text_muted).truncate());
         }
         let mut item = instant_interactive(
             row()
@@ -720,13 +708,11 @@ fn mount_subagent_model_picker_popover(
             s.subagent_editor.target_model_id.replace_text("");
             s.subagent_editor.open_menu = None;
         })
-        .child(
-            icon(&icons::FORK, 15.0).color(if is_auto_inherit {
-                t.text_primary
-            } else {
-                t.text_secondary
-            }),
-        );
+        .child(icon(&icons::FORK, 15.0).color(if is_auto_inherit {
+            t.text_primary
+        } else {
+            t.text_secondary
+        }));
     if is_auto_inherit {
         auto_rail_btn = auto_rail_btn.child(
             el().size(6.5, 6.5)
@@ -930,13 +916,11 @@ fn mount_subagent_model_picker_popover(
                 s.subagent_editor.target_model_id.replace_text("");
                 s.subagent_editor.open_menu = None;
             })
-            .child(
-                icon(&icons::FORK, 14.5).color(if is_auto_inherit {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }),
-            )
+            .child(icon(&icons::FORK, 14.5).color(if is_auto_inherit {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }))
             .child(
                 col()
                     .grow(1.0)
@@ -1025,16 +1009,11 @@ fn mount_subagent_model_picker_popover(
 
     if options.is_empty() {
         list_col = list_col.child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .center()
-                .px(16.0)
-                .child(
-                    text("当前主机暂无可用 Agent")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                ),
+            col().w_full().grow(1.0).center().px(16.0).child(
+                text("当前主机暂无可用 Agent")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            ),
         );
     } else if rows.is_empty() {
         let empty_msg = if active_tab == FAVORITES_TAB && query.is_empty() {
@@ -1222,11 +1201,7 @@ fn mount_subagent_model_picker_popover(
     ));
 }
 
-fn build_subagent_editor_view(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_subagent_editor_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let ed = &state.subagent_editor;
     let is_new = ed.editing_id.as_deref().is_none_or(str::is_empty);
     let page_title = if is_new {
@@ -1242,7 +1217,11 @@ fn build_subagent_editor_view(
         && !edit_id.is_empty()
     {
         let target_id = edit_id.clone();
-        let reset_label = if ed.is_builtin { "恢复默认" } else { "删除" };
+        let reset_label = if ed.is_builtin {
+            "恢复默认"
+        } else {
+            "删除"
+        };
         header_actions = header_actions.child(pill_secondary_btn(
             "settings-subagent-editor-reset",
             reset_label,
@@ -1360,7 +1339,8 @@ fn build_subagent_editor_view(
             .fill(pill_bg)
             .border(0.5, t.control_border)
             .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                let next_open = s.subagent_editor.open_menu != Some(SubagentEditorMenu::ModelPicker);
+                let next_open =
+                    s.subagent_editor.open_menu != Some(SubagentEditorMenu::ModelPicker);
                 if next_open {
                     s.subagent_editor.open_menu = Some(SubagentEditorMenu::ModelPicker);
                     s.subagent_editor.model_search.replace_text("");
@@ -1603,14 +1583,12 @@ fn build_subagent_editor_view(
             },
         );
 
-        let mut adv_body = col()
-            .w_full()
-            .child(settings_flat_row(
-                "可用工具",
-                "按需限制该子代理可调用的工具白名单",
-                tools_scope_strip,
-                t,
-            ));
+        let mut adv_body = col().w_full().child(settings_flat_row(
+            "可用工具",
+            "按需限制该子代理可调用的工具白名单",
+            tools_scope_strip,
+            t,
+        ));
 
         if ed.tools_mode_custom {
             let grid_header = row()
@@ -1702,9 +1680,9 @@ fn build_subagent_editor_view(
                                         t.control_border
                                     },
                                 )
-                                .children(checked.then(|| {
-                                    icon(&icons::CHECK, 9.0).color(t.content_bg)
-                                })),
+                                .children(
+                                    checked.then(|| icon(&icons::CHECK, 9.0).color(t.content_bg)),
+                                ),
                         )
                         .child(
                             text(*tool_name)
@@ -1740,8 +1718,9 @@ fn build_subagent_editor_view(
             );
         }
 
-        adv_body = adv_body.child(hairline(t.hairline).w_full()).child(
-            settings_flat_row(
+        adv_body = adv_body
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
                 "启用此子代理",
                 "关闭后不再出现在 @ / 菜单与自动调度目录中",
                 Switch::new(ed.enabled)
@@ -1754,8 +1733,7 @@ fn build_subagent_editor_view(
                     .build(&t.kit)
                     .key("settings-subagent-editor-enabled"),
                 t,
-            ),
-        );
+            ));
 
         page = page.child(settings_group_section("工具与启用", None, adv_body, t));
     }

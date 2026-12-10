@@ -93,7 +93,9 @@ pub trait AgentInstanceResolver: Send + Sync {
     ) -> BoxFuture<'a, Result<DelegatedAgentTarget, String>>;
 
     /// Lists configured built-in + custom subagent role presets (`Settings -> 子代理`).
-    fn list_subagent_profiles<'a>(&'a self) -> BoxFuture<'a, Vec<pigcode_protocol::SubagentProfile>> {
+    fn list_subagent_profiles<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Vec<pigcode_protocol::SubagentProfile>> {
         Box::pin(async { crate::settings::builtin_subagent_profiles() })
     }
 }
@@ -191,7 +193,11 @@ pub fn match_target_by_query(
     if let Some(found) = targets
         .iter()
         .find(|t| t.enabled && t.available && t.agent_id.eq_ignore_ascii_case(trimmed))
-        .or_else(|| targets.iter().find(|t| t.agent_id.eq_ignore_ascii_case(trimmed)))
+        .or_else(|| {
+            targets
+                .iter()
+                .find(|t| t.agent_id.eq_ignore_ascii_case(trimmed))
+        })
     {
         return ensure_target_usable(found.clone());
     }
@@ -242,7 +248,12 @@ pub struct DelegateTaskInput {
     pub prompt: String,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default, alias = "subagent", alias = "subagent_profile", alias = "preset")]
+    #[serde(
+        default,
+        alias = "subagent",
+        alias = "subagent_profile",
+        alias = "preset"
+    )]
     pub profile: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
@@ -410,13 +421,11 @@ impl DelegationService {
     /// enabled Subagent role presets so the parent can call `delegate_task` in 1 step without a
     /// redundant `orchestrator_capabilities` discovery round-trip.
     pub async fn live_directory_prompt_section(&self) -> Option<String> {
-        let targets = tokio::time::timeout(
-            Duration::from_millis(800),
-            self.resolver.list_targets(),
-        )
-        .await
-        .ok()
-        .unwrap_or_default();
+        let targets =
+            tokio::time::timeout(Duration::from_millis(800), self.resolver.list_targets())
+                .await
+                .ok()
+                .unwrap_or_default();
         let profiles = self.resolver.list_subagent_profiles().await;
 
         let mut lines = Vec::new();
@@ -604,8 +613,7 @@ impl DelegationService {
                 .await
                 .into_iter()
                 .find(|p| {
-                    p.enabled
-                        && (p.id.eq_ignore_ascii_case(pq) || p.name.eq_ignore_ascii_case(pq))
+                    p.enabled && (p.id.eq_ignore_ascii_case(pq) || p.name.eq_ignore_ascii_case(pq))
                 })
         } else {
             None
@@ -633,16 +641,14 @@ impl DelegationService {
 
         // 4. Enforce strict permission monotonicity & plan_mode monotonicity (honoring ZCode
         //    profile `permission_mode` while strictly clamping `child_perm <= parent_perm`).
-        let parent_perm = ctx
-            .permission_mode
-            .unwrap_or(parent_thread.permission_mode);
+        let parent_perm = ctx.permission_mode.unwrap_or(parent_thread.permission_mode);
         let profile_perm_raw = matched_profile
             .as_ref()
             .and_then(|p| p.permission_mode.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"));
-        let profile_forces_plan = profile_perm_raw
-            .is_some_and(|raw| raw.eq_ignore_ascii_case("plan"));
+        let profile_forces_plan =
+            profile_perm_raw.is_some_and(|raw| raw.eq_ignore_ascii_case("plan"));
         let input_perm_raw = input
             .permission_mode
             .as_deref()
@@ -679,8 +685,10 @@ impl DelegationService {
             (Some(true), _) | (_, true) => Some(true),
             (other, false) => other,
         };
-        let child_plan_mode =
-            clamp_child_plan_mode(ctx.plan_mode || parent_thread.plan_mode, requested_plan_mode);
+        let child_plan_mode = clamp_child_plan_mode(
+            ctx.plan_mode || parent_thread.plan_mode,
+            requested_plan_mode,
+        );
 
         // 5. Parse execution mode & isolation.
         let mode_str = input
@@ -945,10 +953,10 @@ impl DelegationService {
                             || n.eq_ignore_ascii_case("Grep")
                             || n.eq_ignore_ascii_case("Glob")
                     })
-                    && !profile
-                        .allowed_tools
-                        .iter()
-                        .any(|t| t.trim().eq_ignore_ascii_case("Edit") || t.trim().eq_ignore_ascii_case("Write"));
+                    && !profile.allowed_tools.iter().any(|t| {
+                        t.trim().eq_ignore_ascii_case("Edit")
+                            || t.trim().eq_ignore_ascii_case("Write")
+                    });
                 if is_codex_read_only {
                     prompt_sections.push(
                         "[Subagent Tool Scope]\nRead-only inspection scope: inspect files freely via read-only shell commands (`ls`, `rg`, `cat`, `sed`). NEVER modify, create, or delete files."
@@ -1330,9 +1338,7 @@ impl DelegationService {
 
         // Re-enforce monotonic permission & plan ceilings in case the parent thread was downgraded
         // between the initial delegation and this follow-up message.
-        let parent_perm = ctx
-            .permission_mode
-            .unwrap_or(parent_thread.permission_mode);
+        let parent_perm = ctx.permission_mode.unwrap_or(parent_thread.permission_mode);
         let clamped_perm = clamp_child_permission(
             parent_perm,
             Some(child_thread.permission_mode),
@@ -1342,7 +1348,12 @@ impl DelegationService {
             ctx.plan_mode || parent_thread.plan_mode,
             Some(child_thread.plan_mode),
         );
-        let matched_profile = if let Some(role_name) = task.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let matched_profile = if let Some(role_name) = task
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             self.resolver
                 .list_subagent_profiles()
                 .await
@@ -1622,7 +1633,10 @@ impl DelegationService {
         let mut status_json = self.build_task_status_payload(&task.id, false).await?;
         if let Some(obj) = status_json.as_object_mut() {
             obj.insert("still_running".to_owned(), json!(true));
-            obj.insert("hit_pending_interaction".to_owned(), json!(hit_pending_interaction));
+            obj.insert(
+                "hit_pending_interaction".to_owned(),
+                json!(hit_pending_interaction),
+            );
             obj.insert(
                 "next_step".to_owned(),
                 json!("Subagent follow-up is still running; stop polling and end your turn to wait for automatic wakeup."),
@@ -1632,11 +1646,7 @@ impl DelegationService {
     }
 
     /// `task_status` tool implementation.
-    pub async fn task_status(
-        &self,
-        ctx: &ToolCallContext,
-        task_id: &str,
-    ) -> Result<Value, String> {
+    pub async fn task_status(&self, ctx: &ToolCallContext, task_id: &str) -> Result<Value, String> {
         let task = self
             .storage
             .get_delegated_task(task_id.trim().to_owned())
