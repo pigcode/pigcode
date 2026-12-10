@@ -10875,8 +10875,17 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
     assert_eq!(noop_topic.home_thread_id, bot_a_home_v1);
     assert!(noop_topic.archived_topic.is_none());
 
-    // 4b. Send a real message into `bot_a_home_v1`, wait for reply, then rotate via `bot.topic.new`.
-    let _: RunStartResult = call_desktop_ok(
+    // The scheduler publishes completion after releasing the busy slot for this run.
+    let scheduler = runtime.scheduler().expect("Host scheduler");
+    let wait_for_run = async |run_id: &RunId| {
+        timeout(Duration::from_secs(10), scheduler.wait_for_run(run_id))
+            .await
+            .expect("run settles")
+            .expect("known run")
+    };
+
+    // 4b. Send a real message into `bot_a_home_v1`, then rotate after the run settles.
+    let home_run: RunStartResult = call_desktop_ok(
         &runtime,
         shared::RUN_START,
         Some(&RunStartParams {
@@ -10893,23 +10902,10 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         }),
     )
     .await;
-    ok_adapter
-        .wait_for_completed_turns(4, Duration::from_secs(5))
-        .await;
-    // Wait until scheduler finishes recording RunCompleted and clears the thread's busy lock.
-    let idle_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < idle_deadline {
-        let th = runtime
-            .storage()
-            .expect("storage")
-            .get_thread(bot_a_home_v1.clone())
-            .await
-            .expect("get home thread");
-        if th.is_some_and(|t| t.status != pigcode_protocol::ThreadStatus::Running) {
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
+    assert_eq!(
+        wait_for_run(&home_run.run_id).await.status,
+        pigcode_protocol::RunStatus::Completed,
+    );
 
     let rotated: BotTopicNewResult = call_desktop_ok(
         &runtime,
@@ -11032,9 +11028,16 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
     .await;
     assert_eq!(disambig.dispatched_bot_ids, vec![bot_a.clone()]);
     assert_eq!(flaky_attempts.load(Ordering::Acquire), 0);
-    ok_adapter
-        .wait_for_completed_turns(5, Duration::from_secs(5))
-        .await;
+    let first_channel_run = disambig
+        .dispatches
+        .iter()
+        .find(|dispatch| dispatch.bot_id == bot_a)
+        .and_then(|dispatch| dispatch.run_id.as_ref())
+        .expect("Bot A channel run");
+    assert_eq!(
+        wait_for_run(first_channel_run).await.status,
+        pigcode_protocol::RunStatus::Completed,
+    );
 
     // 5b. Two Bots dispatched together: `bot_a` succeeds, `bot_b` fails on attempt #1.
     ok_adapter.push_hook(Box::new(|_req| {
@@ -11104,6 +11107,11 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
     );
 
     // 5c. Retry WITHOUT specifying `bot_id`: MUST retry ONLY failed `bot_b`, NEVER re-dispatch `bot_a`!
+    let failed_run = disp_b.run_id.as_ref().expect("failed Bot B run");
+    assert_eq!(
+        wait_for_run(failed_run).await.status,
+        pigcode_protocol::RunStatus::Failed,
+    );
     let ok_count_before_retry = ok_adapter.count();
     let retry_res: BotChannelRetryResult = call_desktop_ok(
         &runtime,
