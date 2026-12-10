@@ -13337,4 +13337,208 @@ mod tests {
             &resolved_antigravity
         ));
     }
+
+    #[tokio::test]
+    async fn channel_resumed_tool_approval_relays_reply_back_to_channel_and_updates_bot_timestamp()
+    {
+        use crate::bots::approvals::{PolicyApprovalRequest, tool_approval_resume_id};
+        use pigcode_protocol::{
+            BotAvatarConfig, BotChannelAuthorKind, BotChannelCreateParams,
+            BotChannelMessagesParams, BotChannelSendParams, BotItemAnswerParams,
+        };
+
+        let env = TestEnv::new().await;
+        let created = env
+            .service
+            .create_bot(BotCreateParams {
+                name: "频道审批复盘 Bot".into(),
+                slug: None,
+                title: "审核员".into(),
+                description: "测试群聊审批恢复回发".into(),
+                avatar: BotAvatarConfig::default(),
+                default_agent_id: "mock".into(),
+                default_instance_id: None,
+                default_model_id: None,
+                permission_level: BotPermissionLevel::Workspace,
+                linked_project_ids: Vec::new(),
+            })
+            .await
+            .expect("create bot");
+        let bot_id = created.summary.id.clone();
+        let home_tid = created
+            .summary
+            .home_thread_id
+            .clone()
+            .expect("bot home thread");
+
+        // 1. Create a group channel with this Bot and trigger an initial channel run so its
+        //    isolated `BotChannel` thread, session, and `run_initiators` row exist.
+        let ch = env
+            .service
+            .create_bot_channel(BotChannelCreateParams {
+                name: "发布协同".into(),
+                topic: "验证审批恢复回发".into(),
+                member_bot_ids: vec![bot_id.clone()],
+                default_bot_id: Some(bot_id.clone()),
+            })
+            .await
+            .expect("create channel")
+            .channel;
+        let sent = env
+            .service
+            .send_bot_channel_message(BotChannelSendParams {
+                channel_id: ch.id.clone(),
+                text: "@频道审批复盘 Bot 请检查发布清单".into(),
+                explicit_mention_bot_ids: vec![bot_id.clone()],
+            })
+            .await
+            .expect("send channel message");
+        assert_eq!(sent.dispatched_bot_ids, vec![bot_id.clone()]);
+
+        // Wait for the initial mock channel run to finish and post the first Bot reply.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let initial_bot_msg = loop {
+            let msgs = env
+                .service
+                .list_bot_channel_messages(BotChannelMessagesParams {
+                    channel_id: ch.id.clone(),
+                    limit: Some(20),
+                })
+                .await
+                .expect("list channel messages")
+                .messages;
+            if let Some(m) = msgs
+                .into_iter()
+                .find(|m| m.author_kind == BotChannelAuthorKind::Bot && m.run_id.is_some())
+            {
+                break m;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "initial channel run did not post to channel"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let origin_run_id = initial_bot_msg.run_id.clone().expect("origin run_id");
+        let origin_run = env
+            .service
+            .storage()
+            .get_run(origin_run_id.clone())
+            .await
+            .expect("get origin run")
+            .expect("origin run exists");
+        let bot_rec = env
+            .service
+            .storage()
+            .get_bot(&bot_id)
+            .await
+            .expect("get bot")
+            .expect("bot exists");
+
+        // 2. Park a reviewable tool approval against that channel run, then approve it as owner.
+        //    `resume_tool_approval` must spawn `watch_channel_bot_reply` for `resume_run_id` so
+        //    the resumed reply lands back in `bot_channel_messages`.
+        let item_id = env
+            .service
+            .park_policy_action(
+                &bot_rec,
+                Some(origin_run.thread_id.clone()),
+                PolicyApprovalRequest {
+                    kind: "tool",
+                    subject_id: origin_run_id.0.clone(),
+                    key: format!("agent-tool:{}:qa-resume-test", origin_run_id.0),
+                    fingerprint: "qa-resume-fp".into(),
+                    title: "需要确认工具执行".into(),
+                    action: "允许执行工具：cargo test".into(),
+                    handoff_cap: None,
+                },
+            )
+            .await
+            .expect("park tool approval");
+        let resume_run_id = tool_approval_resume_id(&item_id);
+
+        env.service
+            .answer_item(BotItemAnswerParams {
+                item_id: item_id.clone(),
+                text: None,
+                selected_option_index: Some(0),
+                expected_version: None,
+            })
+            .await
+            .expect("approve channel tool item");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let resumed_msg = loop {
+            let msgs = env
+                .service
+                .list_bot_channel_messages(BotChannelMessagesParams {
+                    channel_id: ch.id.clone(),
+                    limit: Some(20),
+                })
+                .await
+                .expect("list channel messages after resume")
+                .messages;
+            if let Some(m) = msgs
+                .into_iter()
+                .find(|m| m.run_id.as_ref() == Some(&resume_run_id))
+            {
+                break m;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "resumed channel tool approval run `{}` never relayed its reply back to channel `{}`",
+                resume_run_id.0,
+                ch.id.0
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(resumed_msg.author_kind, BotChannelAuthorKind::Bot);
+        assert_eq!(resumed_msg.author_bot_id.as_ref(), Some(&bot_id));
+        assert!(
+            !resumed_msg.text.trim().is_empty(),
+            "resumed channel reply text must not be empty"
+        );
+
+        // 3. Verify `BOT_SELECT_COLUMNS` surfaces newer `home_thread` activity in `bot.updated_at`.
+        let before_ts = env
+            .service
+            .storage()
+            .get_bot(&bot_id)
+            .await
+            .expect("get bot before")
+            .expect("bot before")
+            .updated_at;
+        let future_ts = "2099-01-01T00:00:00.000Z";
+        let _ = env
+            .service
+            .storage()
+            .append_event(crate::storage::NewThreadEvent {
+                thread_id: home_tid,
+                run_id: None,
+                payload: ThreadEventPayload::MessageUser {
+                    text: "ping".into(),
+                    attachments: Vec::new(),
+                    skill_refs: Vec::new(),
+                },
+                attribution: crate::storage::ItemAttribution::default(),
+                created_at: Some(future_ts.to_owned()),
+            })
+            .await
+            .expect("append newer home thread event");
+        let after_ts = env
+            .service
+            .storage()
+            .get_bot(&bot_id)
+            .await
+            .expect("get bot after")
+            .expect("bot after")
+            .updated_at;
+        assert!(
+            after_ts > before_ts,
+            "bot.updated_at must track newer home_thread activity (before={before_ts}, after={after_ts})"
+        );
+        assert_eq!(after_ts, future_ts);
+
+        env.shutdown().await;
+    }
 }

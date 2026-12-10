@@ -904,6 +904,7 @@ fn build_bot_assistant_row(
         if compact_plain {
             container = container.child(
                 row()
+                    .key(format!("bot-im-compact-wrap-{}", turn.key))
                     .w_full()
                     .justify_start()
                     .items_center()
@@ -914,11 +915,29 @@ fn build_bot_assistant_row(
             );
         } else {
             container = container
-                .child(row().w_full().justify_start().child(bubble))
-                .child(row().w_full().pl(4.0).child(action_cluster));
+                .child(
+                    row()
+                        .key(format!("bot-im-bubble-wrap-{}", turn.key))
+                        .w_full()
+                        .justify_start()
+                        .child(bubble),
+                )
+                .child(
+                    row()
+                        .key(format!("bot-im-actions-wrap-{}", turn.key))
+                        .w_full()
+                        .pl(4.0)
+                        .child(action_cluster),
+                );
         }
     } else if step_count > 0 || duration_secs.is_some() {
-        container = container.child(row().w_full().pl(4.0).child(action_cluster));
+        container = container.child(
+            row()
+                .key(format!("bot-im-actions-only-{}", turn.key))
+                .w_full()
+                .pl(4.0)
+                .child(action_cluster),
+        );
     }
 
     // 3. Emoji reaction pills tucked neatly below the bubble (if any).
@@ -928,7 +947,11 @@ fn build_bot_assistant_row(
         .get(&(thread_id.clone(), msg_key.clone()))
         && !emojis.is_empty()
     {
-        let mut pills = row().pl(6.0).gap(4.0).flex_wrap();
+        let mut pills = row()
+            .key(format!("bot-im-reactions-wrap-{}", turn.key))
+            .pl(6.0)
+            .gap(4.0)
+            .flex_wrap();
         for (idx, em) in emojis.iter().enumerate() {
             let tid_click = thread_id.clone();
             let mk_click = msg_key.clone();
@@ -965,6 +988,7 @@ fn build_bot_assistant_row(
         let total_removed: usize = turn.files.iter().map(|f| f.removed).sum();
         container = container.child(
             row()
+                .key(format!("bot-im-files-wrap-{}", turn.key))
                 .pl(6.0)
                 .gap(6.0)
                 .center_y()

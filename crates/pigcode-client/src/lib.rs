@@ -551,12 +551,14 @@ impl ClientStore {
 
     /// Marks a thread as read up to `seq` locally so the active open thread never flashes unread.
     pub fn mark_thread_read(&mut self, id: &ThreadId, seq: u64) {
+        let host_id = self.threads.get(&id.0).map(|t| t.host_id.clone());
         if let Some(th) = self.threads.get_mut(&id.0) {
             if seq > th.read_seq {
                 th.read_seq = seq;
             }
             th.unread = false;
         }
+        self.bots.mark_home_thread_read(host_id.as_ref(), id);
     }
 
     #[must_use]
@@ -716,10 +718,28 @@ impl ClientStore {
                 }
             }
             HostEvent::ThreadChanged { thread } => {
+                if !thread.unread && thread.read_seq >= thread.latest_seq {
+                    self.bots
+                        .mark_home_thread_read(Some(&thread.host_id), &thread.id);
+                }
+                self.bots.bump_home_thread_activity(
+                    Some(&thread.host_id),
+                    &thread.id,
+                    &thread.updated_at,
+                );
                 self.threads.insert(thread.id.0.clone(), thread);
             }
             HostEvent::ThreadEvent { event } => {
                 let tid = event.thread_id.clone();
+                if matches!(
+                    event.payload,
+                    ThreadEventPayload::MessageUser { .. }
+                        | ThreadEventPayload::MessageAssistant { .. }
+                        | ThreadEventPayload::RunCompleted { .. }
+                ) {
+                    self.bots
+                        .bump_home_thread_activity(host_id, &tid, &event.created_at);
+                }
                 if let Some(thread) = self.threads.get_mut(&tid.0) {
                     thread.latest_seq = thread.latest_seq.max(event.seq);
                     thread.updated_at.clone_from(&event.created_at);
@@ -1517,6 +1537,105 @@ mod tests {
                 desktop_only::AGENT_VERSION_UPDATE,
                 desktop_only::AGENT_USAGE_CHECK,
             ]
+        );
+    }
+
+    #[test]
+    fn mark_thread_read_and_thread_events_sync_bot_home_thread() {
+        let host_id = HostId("host_bot_sync".into());
+        let bot_id = pigcode_protocol::BotId("bot_1".into());
+        let home_tid = ThreadId("th_bot_home".into());
+        let mut store = ClientStore::new();
+        store.register_host(HostSummary {
+            id: host_id.clone(),
+            name: "Local".into(),
+            is_local: true,
+            protocol_version: 1,
+        });
+        store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadChanged {
+                thread: ThreadSummary {
+                    id: home_tid.clone(),
+                    host_id: host_id.clone(),
+                    project_id: ProjectId("proj_home".into()),
+                    title: "主对话".into(),
+                    status: ThreadStatus::Completed,
+                    pinned: false,
+                    archived: false,
+                    unread: true,
+                    read_seq: 1,
+                    latest_seq: 3,
+                    default_agent_id: "claude".into(),
+                    default_instance_id: None,
+                    last_agent_id: None,
+                    last_model_id: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                    plan_mode: false,
+                    last_run_id: None,
+                    worktree_id: None,
+                    pending_kind: None,
+                    updated_at: "2026-12-10T12:52:00Z".into(),
+                },
+            },
+        );
+        store.bots_mut().set_host_bots(
+            &host_id,
+            pigcode_protocol::BotListResult {
+                bots: vec![pigcode_protocol::BotSummary {
+                    id: bot_id.clone(),
+                    host_id: host_id.clone(),
+                    slug: "reviewer".into(),
+                    name: "代码巡检官".into(),
+                    title: "审核".into(),
+                    description: String::new(),
+                    avatar: pigcode_protocol::BotAvatarConfig::default(),
+                    default_agent_id: "claude".into(),
+                    default_instance_id: Some("claude".into()),
+                    default_model_id: None,
+                    home_thread_id: Some(home_tid.clone()),
+                    permission_level: pigcode_protocol::BotPermissionLevel::Workspace,
+                    paused: false,
+                    needs_you_count: 0,
+                    active_task_count: 0,
+                    main_unread: true,
+                    side_unread_dot: false,
+                    last_preview: None,
+                    updated_at: "2026-12-10T12:52:00Z".into(),
+                }],
+                estop: pigcode_protocol::BotEstopStatus::default(),
+            },
+        );
+
+        assert!(
+            store.bots().bot(&host_id, &bot_id).unwrap().main_unread,
+            "initial state should be unread"
+        );
+        store.mark_thread_read(&home_tid, 3);
+        assert!(
+            !store.bots().bot(&host_id, &bot_id).unwrap().main_unread,
+            "mark_thread_read must clear main_unread on matching Bot home thread"
+        );
+
+        store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq: 4,
+                    thread_id: home_tid.clone(),
+                    run_id: None,
+                    created_at: "2026-12-10T13:15:00Z".into(),
+                    payload: ThreadEventPayload::MessageAssistant {
+                        text: "ok".into(),
+                        parent_tool_use_id: None,
+                    },
+                },
+            },
+        );
+        assert_eq!(
+            store.bots().bot(&host_id, &bot_id).unwrap().updated_at,
+            "2026-12-10T13:15:00Z",
+            "newer home-thread assistant event must advance cached Bot updated_at"
         );
     }
 }

@@ -540,6 +540,7 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                 let hid = host_id.clone();
                 drop(tokio::spawn(async move {
                     let mut bot_detail: Option<Box<pigcode_protocol::BotDetail>> = None;
+                    let client_assumed_new_sched_bot = target_bot_id.is_none();
                     let existing_bot_id = match target_bot_id {
                         Some(bid) => Some(bid),
                         None => match target.bot_list(&BotListParams::default()).await {
@@ -547,7 +548,25 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                                 .bots
                                 .into_iter()
                                 .find(|b| crate::state::is_scheduled_assistant_slug(&b.slug))
-                                .map(|b| b.id),
+                                .map(|b| {
+                                    // If the client had not yet hydrated an existing remote
+                                    // `scheduled-assistant` while creating a new schedule, ensure
+                                    // the persisted routine honors the model previewed in the UI
+                                    // instead of silently inheriting a different remote default.
+                                    if client_assumed_new_sched_bot
+                                        && params.agent_id.is_none()
+                                        && params.instance_id.is_none()
+                                        && params.model_id.is_none()
+                                        && (b.default_agent_id != default_agent_id
+                                            || b.default_instance_id != default_instance_id
+                                            || b.default_model_id != default_model_id)
+                                    {
+                                        params.agent_id = Some(default_agent_id.clone());
+                                        params.instance_id = default_instance_id.clone();
+                                        params.model_id = default_model_id.clone();
+                                    }
+                                    b.id
+                                }),
                             Err(err) => {
                                 emitter.send(BridgeEvent::HomeScheduleSaved {
                                     host_id: hid,

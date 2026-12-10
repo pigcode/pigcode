@@ -549,10 +549,24 @@ impl DesktopState {
                 let mut bot_channel_updated_prev: Option<(HostId, BotChannelId, String, String)> =
                     None;
                 let mut bot_thread_accepted: Option<(HostId, ThreadId)> = None;
+                let mut missing_worktree_ref: Option<(HostId, ProjectId, WorktreeId)> = None;
                 match &event {
                     HostEvent::ProjectChanged { project, removed } if !removed => {
                         self.expanded_projects.insert(project.id.0.clone());
                         newly_added_project = Some(project.id.0.clone());
+                    }
+                    HostEvent::ThreadChanged { thread } => {
+                        if let Some(wid) = &thread.worktree_id {
+                            let known = self
+                                .store
+                                .worktrees_for_project(&thread.project_id)
+                                .iter()
+                                .any(|w| &w.id == wid);
+                            if !known {
+                                missing_worktree_ref =
+                                    Some((host_id.clone(), thread.project_id.clone(), wid.clone()));
+                            }
+                        }
                     }
                     HostEvent::CapabilitiesChanged { kind, .. } => {
                         cap_changed = Some(*kind);
@@ -592,6 +606,9 @@ impl DesktopState {
                     HostEvent::BotChannelChanged { channel, removed } => {
                         self.bump_bot_channel_list_gen(&host_id);
                         if *removed {
+                            self.bots
+                                .channel_pending_bots
+                                .remove(&(host_id.clone(), channel.id.clone()));
                             bot_channel_purged = Some((
                                 host_id.clone(),
                                 channel.id.clone(),
@@ -617,6 +634,13 @@ impl DesktopState {
                                 .cloned()
                                 .collect();
                             if !removed_members.is_empty() {
+                                if let Some(pending) = self
+                                    .bots
+                                    .channel_pending_bots
+                                    .get_mut(&(host_id.clone(), channel.id.clone()))
+                                {
+                                    pending.retain(|bid| !removed_members.contains(bid));
+                                }
                                 bot_channel_purged = Some((
                                     host_id.clone(),
                                     channel.id.clone(),
@@ -624,6 +648,28 @@ impl DesktopState {
                                     removed_members,
                                 ));
                             }
+                        }
+                    }
+                    HostEvent::BotChannelMessageAppended { message } => {
+                        if let Some(ref author_bid) = message.author_bot_id
+                            && let Some(pending) = self
+                                .bots
+                                .channel_pending_bots
+                                .get_mut(&(host_id.clone(), message.channel_id.clone()))
+                        {
+                            pending.retain(|bid| bid != author_bid);
+                            if pending.is_empty() {
+                                self.bots
+                                    .channel_pending_bots
+                                    .remove(&(host_id.clone(), message.channel_id.clone()));
+                            }
+                        }
+                    }
+                    HostEvent::BotEstopChanged { estop } => {
+                        if estop.engaged {
+                            self.bots
+                                .channel_pending_bots
+                                .retain(|(hid, _), _| hid != &host_id);
                         }
                     }
                     HostEvent::ThreadEvent { event: tev } => {
@@ -774,6 +820,17 @@ impl DesktopState {
                 } else if bot_updated_key.is_some() && self.bots.selected_bot == bot_updated_key {
                     self.sync_bot_identity_edits_from_store(false);
                 }
+                if let Some((hid, pid, wid)) = missing_worktree_ref
+                    && self.live_mode
+                    && self
+                        .worktree_refresh_inflight
+                        .insert((hid.clone(), pid.clone(), wid))
+                {
+                    self.send_bridge(BridgeCommand::WorktreeList {
+                        host_id: hid,
+                        project_id: pid,
+                    });
+                }
                 if let Some(tid) = should_fetch_attachments {
                     self.ensure_thread_attachments_loaded(&tid);
                 }
@@ -902,6 +959,8 @@ impl DesktopState {
                         .and_modify(|entry| entry.0 = true)
                         .or_insert((true, None));
                 }
+                self.worktree_refresh_inflight
+                    .retain(|(_, pid, _)| pid != &project_id);
                 self.store.set_project_worktrees(&project_id, worktrees);
                 self.sync_from_store();
             }
@@ -1895,7 +1954,15 @@ impl DesktopState {
                         && matches!(self.home_view, HomeView::NewThread);
                     if matches_active {
                         self.draft_fallback_notice = draft.fallback_notice;
-                        if let Some(default_iid) = draft.default_instance_id {
+                        let current_selection_valid =
+                            self.selected_instance_id.as_deref().is_some_and(|cur_iid| {
+                                self.store.host_slot(&host_id).is_some_and(|slot| {
+                                    slot.agents.iter().any(|a| a.id == cur_iid && a.enabled)
+                                })
+                            });
+                        let preserve_explicit =
+                            self.draft_model_explicitly_chosen && current_selection_valid;
+                        if !preserve_explicit && let Some(default_iid) = draft.default_instance_id {
                             self.apply_resolved_draft_selection(
                                 &default_iid,
                                 draft.default_model_id,
@@ -2870,10 +2937,14 @@ impl DesktopState {
         let Some(proj) = self.project_by_id(project_id).cloned() else {
             return;
         };
+        let host_changed = self.selected_host_id != proj.host_id;
         self.pending_capability_enable = None;
         self.selected_project_id = Some(proj.id.clone());
         self.selected_project_name = proj.name;
         self.selected_host_id = proj.host_id.clone();
+        if host_changed {
+            self.draft_model_explicitly_chosen = false;
+        }
         self.selected_worktree_id = None;
         if let Some(host) = self.host_meta(&proj.host_id) {
             self.selected_host_name = host.name.clone();
@@ -2914,10 +2985,14 @@ impl DesktopState {
             self.show_toast(format!("主机「{}」当前离线", host.name));
             return;
         }
+        let host_changed = self.selected_host_id != host.id;
         self.pending_capability_enable = None;
         self.selected_host_id = host.id.clone();
         self.selected_host_name = host.name;
         self.host_picker_open = false;
+        if host_changed {
+            self.draft_model_explicitly_chosen = false;
+        }
 
         let current_name = self.selected_project_name.clone();
         let matching_project = self
@@ -3318,6 +3393,7 @@ impl DesktopState {
             self.model_effort_prefs.insert(old_key, old_eff);
         }
 
+        self.draft_model_explicitly_chosen = true;
         self.selected_instance_id = Some(instance_id.to_owned());
         self.selected_model_id = model_id.clone();
         let mut normalized_effort: Option<String> = None;

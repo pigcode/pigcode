@@ -297,9 +297,109 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         )
         .child(send_btn);
 
+    let estop_banner = state
+        .store
+        .bots()
+        .estop_for_host(&channel.host_id)
+        .filter(|e| e.engaged)
+        .map(|e| super::chat::build_estop_banner(&channel.host_id, e.reason.as_deref(), t));
+
+    // Live channel status & pending NeedsYou approval strip for member Bots.
+    let attention_members: Vec<(BotSummary, u32)> = member_bots
+        .iter()
+        .filter_map(|mb| {
+            let cnt = state.bot_attention_count(&channel.host_id, &mb.id);
+            (cnt > 0).then(|| (mb.clone(), cnt))
+        })
+        .collect();
+    let pending_ids = state
+        .bots
+        .channel_pending_bots
+        .get(&(channel.host_id.clone(), channel.id.clone()));
+    let working_names: Vec<String> = member_bots
+        .iter()
+        .filter(|mb| {
+            !mb.paused
+                && pending_ids.is_some_and(|ids| ids.contains(&mb.id))
+                && !attention_members.iter().any(|(ab, _)| ab.id == mb.id)
+        })
+        .map(|mb| mb.name.clone())
+        .collect();
+
+    let mut status_strip_rows: Vec<El> = Vec::new();
+    for (mb, cnt) in &attention_members {
+        let hid_jump = channel.host_id.clone();
+        let bid_jump = mb.id.clone();
+        let amber = crate::ui::theme::hex_rgb(0xD9, 0x77, 0x06);
+        status_strip_rows.push(
+            row()
+                .key(format!("bot-channel-attention-{}", mb.id.0))
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(10.0)
+                .center_y()
+                .fill(amber.alpha(if t.dark { 0.16 } else { 0.10 }))
+                .border(0.5, amber.alpha(0.35))
+                .child(icon(&icons::SHIELD_ALERT, 13.5).color(amber))
+                .child(
+                    text(format!(
+                        "{} 有 {cnt} 项待你审批，批准后回复将自动回到本频道",
+                        mb.name
+                    ))
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .wrap(),
+                )
+                .child(pill_secondary_btn(
+                    format!("bot-channel-goto-approve-{}", mb.id.0),
+                    "前往审批",
+                    None,
+                    false,
+                    t,
+                    move |s| s.select_bot(hid_jump.clone(), bid_jump.clone()),
+                )),
+        );
+    }
+    if !working_names.is_empty() {
+        let names = working_names.join("、");
+        status_strip_rows.push(
+            row()
+                .key("bot-channel-working-strip")
+                .w_full()
+                .px(12.0)
+                .py(6.0)
+                .gap(7.0)
+                .radius(10.0)
+                .center_y()
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(t.success)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(format!("{names} 正在处理群聊任务…"))
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .truncate()
+                        .grow(1.0),
+                ),
+        );
+    }
+
     let mut composer_dock = col().w_full().gap(8.0);
     if !full_width {
         composer_dock = composer_dock.max_w(TRANSCRIPT_DOCK_W);
+    }
+    for strip in status_strip_rows {
+        composer_dock = composer_dock.child(strip);
     }
     if !member_bots.is_empty() {
         composer_dock = composer_dock.child(mention_bar);
@@ -315,6 +415,7 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         .fill(t.pane_bg)
         .child(header)
         .child(hairline(t.hairline).w_full())
+        .children(estop_banner)
         .child(scroll_stage)
         .child(
             col()

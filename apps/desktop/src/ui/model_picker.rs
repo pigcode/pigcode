@@ -6,7 +6,7 @@
 //! - Footer: compact reasoning effort selector, Plan mode toggle, and upward inline Permission
 //!   mode switcher (`PermissionSwitch`).
 
-use pigcode_protocol::{AgentInstanceOption, BotSummary, HostId, PermissionMode};
+use pigcode_protocol::{AgentInstanceOption, BotBackupModel, BotSummary, HostId, PermissionMode};
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Placement, TextInput, popover, scrim};
 
@@ -484,9 +484,16 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     .color(if is_fav { fav_gold } else { t.text_muted }),
                 );
 
-            let mut trailing = row().gap(5.0).center_y();
+            let check_key = format!("{row_key}-check");
+            let shortcut_key = format!("{row_key}-shortcut");
+            let trailing_key = format!("{row_key}-trailing");
+            let mut trailing = row().key(trailing_key).gap(5.0).center_y();
             if is_current {
-                trailing = trailing.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
+                trailing = trailing.child(
+                    icon(&icons::CHECK, 12.5)
+                        .key(check_key)
+                        .color(t.text_primary),
+                );
             }
             if idx < 9 {
                 let sc = if cfg!(target_os = "macos") {
@@ -494,7 +501,12 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 } else {
                     format!("^{}", idx + 1)
                 };
-                trailing = trailing.child(text(sc).font(t.ty_small).color(t.text_muted));
+                trailing = trailing.child(
+                    text(sc)
+                        .key(shortcut_key)
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                );
             }
             trailing = trailing.child(star_btn);
 
@@ -1728,9 +1740,15 @@ fn mount_schedule_model_picker_popover(
                     .color(if is_fav { fav_gold } else { t.text_muted }),
                 );
 
+            let check_key = format!("{row_key}-check");
+            let shortcut_key = format!("{row_key}-shortcut");
             let mut trailing = row().key(row_trail_key).gap(5.0).center_y();
             if is_current {
-                trailing = trailing.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
+                trailing = trailing.child(
+                    icon(&icons::CHECK, 12.5)
+                        .key(check_key)
+                        .color(t.text_primary),
+                );
             }
             if idx < 9 {
                 let sc = if cfg!(target_os = "macos") {
@@ -1738,7 +1756,12 @@ fn mount_schedule_model_picker_popover(
                 } else {
                     format!("^{}", idx + 1)
                 };
-                trailing = trailing.child(text(sc).font(t.ty_small).color(t.text_muted));
+                trailing = trailing.child(
+                    text(sc)
+                        .key(shortcut_key)
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                );
             }
             trailing = trailing.child(star_btn);
 
@@ -2129,6 +2152,583 @@ fn select_schedule_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
     };
     state.select_home_schedule_model(&host_id, &chosen.instance_id, chosen.model_id.clone());
     true
+}
+
+/// Target mode for the two-pane searchable Bot Settings model picker popover.
+pub enum BotModelPickerMode<'a> {
+    Primary {
+        bot: &'a BotSummary,
+        anchor_key: &'static str,
+    },
+    Backup {
+        bot: &'a BotSummary,
+        backups: &'a [BotBackupModel],
+        anchor_key: &'static str,
+    },
+}
+
+fn resolve_bot_picker_tab(
+    state: &DesktopState,
+    options: &[AgentInstanceOption],
+    effective_instance_id: Option<&str>,
+) -> String {
+    let tab = state.bots.model_picker_tab.as_str();
+    if tab == FAVORITES_TAB {
+        return FAVORITES_TAB.into();
+    }
+    if !tab.is_empty() && options.iter().any(|a| a.id == tab) {
+        return tab.to_owned();
+    }
+    effective_instance_id
+        .filter(|id| options.iter().any(|a| a.id == *id))
+        .map(str::to_owned)
+        .or_else(|| options.first().map(|a| a.id.clone()))
+        .unwrap_or_else(|| FAVORITES_TAB.into())
+}
+
+/// Mounts a two-pane searchable Agent + Favorites + Model picker popover for Bot primary or backup
+/// model selection, matching the Home Composer & Schedules Model Picker experience.
+pub fn mount_bot_model_picker_popover(
+    mode: BotModelPickerMode<'_>,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let (bot, backups_slice, anchor_key, is_backup, scrim_key, popover_key, key_prefix) = match mode
+    {
+        BotModelPickerMode::Primary { bot, anchor_key } => (
+            bot,
+            &[][..],
+            anchor_key,
+            false,
+            "bot-model-menu-scrim",
+            "bot-model-menu-popover",
+            "bot-model-opt",
+        ),
+        BotModelPickerMode::Backup {
+            bot,
+            backups,
+            anchor_key,
+        } => (
+            bot,
+            backups,
+            anchor_key,
+            true,
+            "bot-backup-menu-scrim",
+            "bot-backup-menu-popover",
+            "bot-backup-pick",
+        ),
+    };
+
+    layer.push(scrim::<DesktopState>(scrim_key, |s| {
+        s.close_all_bot_popovers();
+    }));
+
+    let options = state.home_schedule_agent_options_for_host(&bot.host_id.0);
+    let effective_iid = bot.default_instance_id.as_deref().or_else(|| {
+        options
+            .iter()
+            .find(|a| a.agent_id == bot.default_agent_id)
+            .map(|a| a.id.as_str())
+    });
+    let active_tab = resolve_bot_picker_tab(state, &options, effective_iid);
+
+    let fav_gold = if t.dark {
+        hex_rgb(0xE8, 0xB3, 0x39)
+    } else {
+        hex_rgb(0xC9, 0x8A, 0x18)
+    };
+
+    // --- Left vertical rail: Favorites + Agent brand icon tabs ---
+    let fav_selected = active_tab == FAVORITES_TAB;
+    let mut fav_btn = el()
+        .key(format!("{key_prefix}-rail-favorites"))
+        .role("tab")
+        .label("收藏的模型")
+        .size(32.0, 32.0)
+        .radius(8.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .fill(if fav_selected {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.bots.model_picker_tab = FAVORITES_TAB.into();
+        })
+        .child(
+            icon(
+                if fav_selected {
+                    &icons::STAR_FILLED
+                } else {
+                    &icons::STAR
+                },
+                15.0,
+            )
+            .color(if fav_selected {
+                fav_gold
+            } else {
+                t.text_secondary
+            }),
+        );
+    if !fav_selected {
+        fav_btn = fav_btn.hover(t.hover).press(t.selected);
+    }
+
+    let mut rail = col()
+        .key(format!("{key_prefix}-rail"))
+        .w(46.0)
+        .h_full()
+        .py(8.0)
+        .gap(4.0)
+        .items_center()
+        .fill(t.field_bg)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(fav_btn)
+        .child(el().w(22.0).h(1.0).my(2.0).fill(t.hairline).a11y_hidden());
+
+    for inst in &options {
+        let selected = active_tab == inst.id;
+        let is_current = effective_iid == Some(inst.id.as_str());
+        let tab_id = inst.id.clone();
+        let same_brand_count = icons::count_same_brand(
+            &inst.agent_id,
+            Some(&inst.id),
+            &inst.display_name,
+            options.iter().map(|a| {
+                (
+                    a.agent_id.as_str(),
+                    Some(a.id.as_str()),
+                    a.display_name.as_str(),
+                )
+            }),
+        );
+        let show_badge =
+            icons::should_show_instance_badge(same_brand_count, inst.accent_color.as_deref());
+        let cutout_bg = if selected { t.selected } else { t.field_bg };
+
+        let mut brand_el = icons::agent_instance_icon(
+            &inst.agent_id,
+            Some(&inst.id),
+            &inst.display_name,
+            inst.accent_color.as_deref(),
+            show_badge,
+            19.0,
+            cutout_bg,
+            t,
+        );
+        if show_badge {
+            brand_el = brand_el.key(format!("{key_prefix}-rail-accent-{}", inst.id));
+        }
+        if !inst.available {
+            brand_el = brand_el.opacity(0.48);
+        }
+
+        let mut tab_btn = el()
+            .key(format!("{key_prefix}-rail-agent-{}", inst.id))
+            .role("tab")
+            .label(inst.display_name.clone())
+            .help(inst.display_name.clone())
+            .size(34.0, 34.0)
+            .radius(8.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .fill(if selected {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| {
+                s.bots.model_picker_tab = tab_id.clone();
+            })
+            .child(brand_el);
+        if is_current {
+            tab_btn = tab_btn.child(
+                el().key(format!("{key_prefix}-rail-dot-{}", inst.id))
+                    .size(6.5, 6.5)
+                    .radius(3.25)
+                    .fill(t.success)
+                    .border(1.5, cutout_bg)
+                    .pin(Some(2.0), Some(2.0), None, None)
+                    .a11y_hidden(),
+            );
+        }
+        if !selected {
+            tab_btn = tab_btn.hover(t.hover).press(t.selected);
+        }
+        rail = rail.child(instant_interactive(tab_btn));
+    }
+
+    // --- Right pane: Search header + Agent header + scrollable Model rows ---
+    let query_raw = state.bots.model_picker_search.text.clone();
+    let query = query_raw.trim().to_ascii_lowercase();
+
+    let mut search_bar = row()
+        .key(format!("{key_prefix}-search-bar"))
+        .w_full()
+        .h(38.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::SEARCH, 13.0).color(t.text_muted))
+        .child(
+            el().grow(1.0).shrink().min_w(0.0).child(
+                TextInput::new(&state.bots.model_picker_search)
+                    .plain()
+                    .label("搜索 Bot 模型")
+                    .placeholder("搜索模型…")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopState| &mut s.bots.model_picker_search)
+                    .build(&t.kit)
+                    .key(format!("{key_prefix}-search-input")),
+            ),
+        );
+    if !query_raw.is_empty() {
+        search_bar = search_bar.child(
+            el().key(format!("{key_prefix}-search-clear"))
+                .role("button")
+                .label("清空搜索")
+                .size(20.0, 20.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.bots.model_picker_search.replace_text("");
+                })
+                .child(icon(&icons::CLOSE, 10.5).color(t.text_muted)),
+        );
+    }
+
+    let rows = collect_picker_rows(state, &options, &active_tab, &query);
+    let mut list_col = col()
+        .key(format!("{key_prefix}-list"))
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(8.0)
+        .pt(6.0)
+        .pb(12.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(20.0)
+        .scroll_margin(12.0);
+
+    if options.is_empty() {
+        list_col = list_col.child(
+            col()
+                .key(format!("{key_prefix}-empty-agents"))
+                .w_full()
+                .grow(1.0)
+                .center()
+                .px(16.0)
+                .child(
+                    text("当前主机暂无可用模型")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                ),
+        );
+    } else if rows.is_empty() {
+        let empty_msg = if active_tab == FAVORITES_TAB && query.is_empty() {
+            "暂无收藏模型，点击星标收藏常用模型"
+        } else {
+            "没有匹配的模型"
+        };
+        list_col = list_col.child(
+            col()
+                .key(format!("{key_prefix}-empty-rows"))
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(6.0)
+                .px(16.0)
+                .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
+        );
+    } else {
+        for item in rows {
+            let candidate_backup = BotBackupModel {
+                agent_id: item.agent_id.clone(),
+                instance_id: Some(item.instance_id.clone()),
+                model_id: item.model_id.clone(),
+                effort: None,
+            };
+            let is_current = if is_backup {
+                backups_slice.contains(&candidate_backup)
+            } else {
+                bot.default_instance_id.as_deref() == Some(item.instance_id.as_str())
+                    && bot.default_model_id == item.model_id
+            };
+
+            let fav_model_key = item.model_id.as_deref().unwrap_or(DEFAULT_FAV_MODEL_KEY);
+            let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key)
+                || (item.model_id.is_none()
+                    && state.is_favorite_model(&item.instance_id, &item.instance_name));
+
+            let row_key = match item.model_id.as_deref() {
+                Some(mid) => format!("{key_prefix}-{}-{mid}", item.instance_id),
+                None => format!("{key_prefix}-{}", item.instance_id),
+            };
+            let row_brand_key = format!("{row_key}-brand");
+            let row_meta_key = format!("{row_key}-meta");
+            let row_trail_key = format!("{row_key}-trail");
+            let check_key = format!("{row_key}-check");
+            let star_key = format!("{row_key}-star");
+
+            let iid_fav = item.instance_id.clone();
+            let mid_fav = fav_model_key.to_owned();
+            let aid_choose = item.agent_id.clone();
+            let iid_choose = Some(item.instance_id.clone());
+            let mid_choose = item.model_id.clone();
+
+            let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+                text(item.model_label.clone())
+                    .font(t.ty_ui)
+                    .color(t.text_primary)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+            if item.is_default {
+                line1 = line1.child(text("默认").font(t.ty_small).color(t.text_muted));
+            }
+
+            let mut sub_parts = vec![item.instance_name.clone()];
+            if let Some(ctx) = item.context_window {
+                sub_parts.push(format_context_window(ctx));
+            }
+            if !item.available {
+                sub_parts.push("未安装".into());
+            }
+            let line2 = text(sub_parts.join(" · "))
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate();
+
+            let star_btn = el()
+                .key(star_key)
+                .role("button")
+                .label(if is_fav {
+                    "取消收藏"
+                } else {
+                    "收藏模型"
+                })
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    s.toggle_favorite_model(&iid_fav, &mid_fav);
+                })
+                .child(
+                    icon(
+                        if is_fav {
+                            &icons::STAR_FILLED
+                        } else {
+                            &icons::STAR
+                        },
+                        12.0,
+                    )
+                    .color(if is_fav { fav_gold } else { t.text_muted }),
+                );
+
+            let mut trailing = row().key(row_trail_key).gap(5.0).center_y();
+            if is_current {
+                trailing = trailing.child(
+                    icon(&icons::CHECK, 12.5)
+                        .key(check_key)
+                        .color(t.text_primary),
+                );
+            }
+            trailing = trailing.child(star_btn);
+
+            let mut row_el = row()
+                .key(row_key)
+                .role("option")
+                .label(format!("{} · {}", item.instance_name, item.model_label))
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .cursor(t.interactive_cursor())
+                .fill(if is_current {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    if is_backup {
+                        s.add_bot_backup_model(candidate_backup.clone());
+                    } else {
+                        s.set_bot_primary_model(
+                            aid_choose.clone(),
+                            iid_choose.clone(),
+                            mid_choose.clone(),
+                        );
+                    }
+                    s.bots.model_picker_search.replace_text("");
+                    s.bots.model_picker_tab.clear();
+                });
+
+            if active_tab == FAVORITES_TAB {
+                let fav_inst = options.iter().find(|a| a.id == item.instance_id);
+                let fav_accent = fav_inst.and_then(|a| a.accent_color.as_deref());
+                let fav_same = icons::count_same_brand(
+                    &item.agent_id,
+                    Some(&item.instance_id),
+                    &item.instance_name,
+                    options.iter().map(|a| {
+                        (
+                            a.agent_id.as_str(),
+                            Some(a.id.as_str()),
+                            a.display_name.as_str(),
+                        )
+                    }),
+                );
+                let fav_badge = icons::should_show_instance_badge(fav_same, fav_accent);
+                row_el = row_el.child(
+                    icons::agent_instance_icon(
+                        &item.agent_id,
+                        Some(&item.instance_id),
+                        &item.instance_name,
+                        fav_accent,
+                        fav_badge,
+                        16.0,
+                        if is_current {
+                            t.selected
+                        } else {
+                            t.elevated_bg
+                        },
+                        t,
+                    )
+                    .key(row_brand_key),
+                );
+            }
+
+            row_el = row_el
+                .child(
+                    col()
+                        .key(row_meta_key)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(line1)
+                        .child(line2),
+                )
+                .child(trailing);
+
+            if !is_current {
+                row_el = row_el.hover(t.hover).press(t.selected);
+            }
+            if !item.available {
+                row_el = row_el.opacity(0.65);
+            }
+            list_col = list_col.child(instant_interactive(row_el));
+        }
+    }
+
+    let active_agent_header = if active_tab == FAVORITES_TAB {
+        None
+    } else {
+        options.iter().find(|a| a.id == active_tab).map(|inst| {
+            let accent = inst
+                .accent_color
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .map(|(r, g, b)| hex_rgb(r, g, b));
+            let acct_label = state.resolve_effective_account_label(inst);
+            let mut hdr = row()
+                .key(format!("{key_prefix}-agent-header-{}", inst.id))
+                .w_full()
+                .h(28.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .fill(t.field_bg.alpha(0.55));
+            if let Some(ac) = accent {
+                hdr = hdr.child(el().size(6.0, 6.0).radius(3.0).fill(ac).a11y_hidden());
+            }
+            hdr = hdr.child(
+                text(inst.display_name.clone())
+                    .font(t.ty_small)
+                    .color(t.text_secondary)
+                    .truncate(),
+            );
+            if let Some(lbl) = acct_label {
+                hdr = hdr
+                    .child(text("·").font(t.ty_small).color(t.text_muted))
+                    .child(
+                        el().key(format!("{key_prefix}-account-badge-{}", inst.id))
+                            .px(6.0)
+                            .py(1.0)
+                            .radius(5.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.hairline)
+                            .child(text(lbl).font(t.ty_small).color(t.text_primary).truncate()),
+                    );
+            }
+            hdr
+        })
+    };
+
+    let mut right_pane = col()
+        .key(format!("{key_prefix}-pane"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.elevated_bg)
+        .clip_rounded(0.0)
+        .child(search_bar)
+        .child(
+            el().key(format!("{key_prefix}-search-sep"))
+                .w_full()
+                .h(1.0)
+                .fill(t.hairline)
+                .a11y_hidden(),
+        );
+    if let Some(hdr) = active_agent_header {
+        right_pane = right_pane.child(hdr).child(
+            el().key(format!("{key_prefix}-hdr-sep"))
+                .w_full()
+                .h(1.0)
+                .fill(t.hairline)
+                .a11y_hidden(),
+        );
+    }
+    let right_pane = right_pane.child(list_col);
+
+    let body = row()
+        .key(format!("{key_prefix}-body"))
+        .w(380.0)
+        .h(340.0)
+        .clip_rounded(10.0)
+        .child(rail)
+        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+        .child(right_pane);
+
+    let surface = popover::raised(&t.kit, body, 10.0)
+        .key(popover_key)
+        .on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        anchor_key,
+        Placement::BottomEnd,
+        6.0,
+    ));
 }
 
 #[cfg(test)]
