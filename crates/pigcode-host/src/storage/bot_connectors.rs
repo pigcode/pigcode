@@ -1600,13 +1600,15 @@ impl StorageHandle {
         .await
     }
 
-    /// Deletes a connector and its isolated `bot-channel` thread atomically (returning its prior
-    /// record when it existed).
+    /// Deletes a connector, cancels its pending outbound deliveries & open `NeedsYou` approval
+    /// cards (refreshing `bot_reminders` and draining owed outbox rows), and purges its isolated
+    /// `bot-channel` thread atomically. Returns the deleted connector record and any canceled
+    /// approval items so callers can interrupt runs/leases and broadcast `BotItemChanged`.
     pub async fn delete_bot_connector(
         &self,
         bot_id: BotId,
         connector_id: BotConnectorId,
-    ) -> Result<Option<BotConnectorRecord>, StorageError> {
+    ) -> Result<Option<(BotConnectorRecord, Vec<super::BotItemRecord>)>, StorageError> {
         self.run(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = tx
@@ -1621,7 +1623,53 @@ impl StorageHandle {
                 )
                 .optional()?
                 .transpose()?;
+            let mut canceled_items: Vec<super::BotItemRecord> = Vec::new();
             if let Some(ref rec) = existing {
+                let now = now_utc_iso8601();
+                let mut pending_item_ids: Vec<String> = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT item_id FROM bot_connector_pending_deliveries
+                         WHERE connector_id = ?1 AND status IN ('pending', 'delivering')",
+                    )?;
+                    let mut rows = stmt.query(params![connector_id.0])?;
+                    while let Some(row) = rows.next()? {
+                        pending_item_ids.push(row.get(0)?);
+                    }
+                }
+                tx.execute(
+                    "UPDATE bot_connector_pending_deliveries
+                     SET status = 'canceled', resolved_at = ?1
+                     WHERE connector_id = ?2 AND status IN ('pending', 'delivering')",
+                    params![now, connector_id.0],
+                )?;
+                for item_id_str in pending_item_ids {
+                    tx.execute(
+                        "UPDATE bot_item_events
+                         SET outbox_state = 'sent'
+                         WHERE item_id = ?1 AND outbox_state = 'owed'",
+                        params![item_id_str],
+                    )?;
+                    let typed_id = BotItemId(item_id_str);
+                    if let Some(item) = super::bots::get_bot_item_conn(&tx, &typed_id)?
+                        && !matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled)
+                    {
+                        let canceled = super::bots::update_bot_item_in_tx(
+                            &tx,
+                            &item.id,
+                            super::BotItemPatch {
+                                expected_version: Some(item.version),
+                                status: Some(BotItemStatus::Canceled),
+                                close_note: Some(Some(
+                                    "外部连接器已删除，已取消待发审批消息".to_owned(),
+                                )),
+                                actor: Some("host".to_owned()),
+                                ..super::BotItemPatch::default()
+                            },
+                        )?;
+                        canceled_items.push(canceled);
+                    }
+                }
                 tx.execute(
                     "DELETE FROM bot_connectors WHERE bot_id = ?1 AND id = ?2",
                     params![bot_id.0, connector_id.0],
@@ -1631,7 +1679,7 @@ impl StorageHandle {
                 }
             }
             tx.commit()?;
-            Ok(existing)
+            Ok(existing.map(|rec| (rec, canceled_items)))
         })
         .await
     }

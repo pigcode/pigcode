@@ -555,16 +555,33 @@ impl BotRoutineScheduler {
             .await
             .map_err(|_| BotError::Conflict("例程调度器正在停止".to_owned()))?;
 
-        // Re-check shutdown after awaiting semaphore permit to avoid racing with shutdown().
+        // Re-check shutdown and reload live routine/bot after awaiting semaphore permit so
+        // concurrent edits, pauses, archives, or scheduled ticks cannot be clobbered.
         if *self.inner.shutdown_tx.borrow() {
             drop(permit);
             return Err(BotError::Conflict("例程调度器正在停止".to_owned()));
         }
+        let routine = storage
+            .get_bot_routine(routine_id)
+            .await?
+            .ok_or_else(|| BotError::NotFound(format!("未找到例程 `{}`", routine_id.0)))?;
+        let bot = storage
+            .get_bot(&routine.bot_id)
+            .await?
+            .ok_or_else(|| BotError::NotFound(format!("未找到 Bot `{}`", routine.bot_id.0)))?;
+        if bot.archived_at.is_some() {
+            drop(permit);
+            return Err(BotError::Conflict(format!("Bot `{}` 已归档", bot.id.0)));
+        }
+        if bot.paused {
+            drop(permit);
+            return Err(BotError::Conflict(format!("Bot `{}` 已暂停", bot.id.0)));
+        }
 
         let manual_slot = format!("manual:{}", Uuid::new_v4());
-        // Preserve `routine.next_run_at` untouched so scheduled cadence is never disturbed.
+        // `try_claim_routine_slot_in_tx` leaves `next_run_at` untouched for `manual:*` slots.
         let ledger = storage
-            .try_claim_routine_slot(&routine.id, &manual_slot, routine.next_run_at.as_deref())
+            .try_claim_routine_slot(&routine.id, &manual_slot, None)
             .await?
             .ok_or_else(|| {
                 BotError::Conflict(format!(
@@ -2221,7 +2238,7 @@ async fn monitor_routine_run(
         match storage
             .finish_routine_run(
                 &routine_run_id,
-                BotRoutineRunStatus::SkippedPrecheck,
+                BotRoutineRunStatus::Notified,
                 Some(run_id),
                 Some("工具操作等待人工确认".to_owned()),
                 DEFAULT_FATIGUE_FAILURE_THRESHOLD,

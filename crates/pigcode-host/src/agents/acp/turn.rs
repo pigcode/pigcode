@@ -1938,7 +1938,15 @@ fn extract_tool_content_item(item: &Value) -> Option<String> {
                 .get("path")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            Some(format!("diff: {path}"))
+            let old_text = item
+                .get("oldText")
+                .or_else(|| item.get("old_text"))
+                .and_then(Value::as_str);
+            let new_text = item
+                .get("newText")
+                .or_else(|| item.get("new_text"))
+                .and_then(Value::as_str);
+            Some(format_acp_diff_content(path, old_text, new_text))
         }
         "terminal" => {
             let tid = item
@@ -1952,6 +1960,121 @@ fn extract_tool_content_item(item: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
     }
+}
+
+fn format_acp_diff_content(path: &str, old_text: Option<&str>, new_text: Option<&str>) -> String {
+    const MAX_DIFF_BYTES: usize = 64 * 1024;
+    const MAX_LCS_CELLS: usize = 250_000;
+
+    if old_text.is_none() && new_text.is_none() {
+        return format!("diff: {path}");
+    }
+    let old_lines: Vec<&str> = old_text.unwrap_or("").lines().collect();
+    let new_lines: Vec<&str> = new_text.unwrap_or("").lines().collect();
+
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    if old_mid.is_empty() && new_mid.is_empty() {
+        return format!("diff: {path}");
+    }
+
+    let (old_hdr, new_hdr) = if path.starts_with('/') {
+        (path.to_owned(), path.to_owned())
+    } else {
+        (format!("a/{path}"), format!("b/{path}"))
+    };
+    let mut out = format!(
+        "--- {old_hdr}\n+++ {new_hdr}\n@@ -{},{} +{},{} @@",
+        prefix + 1,
+        old_mid.len(),
+        prefix + 1,
+        new_mid.len()
+    );
+
+    let mut push_line = |sigil: char, line: &str| -> bool {
+        if out.len() + 2 + line.len() > MAX_DIFF_BYTES {
+            return false;
+        }
+        out.push('\n');
+        out.push(sigil);
+        out.push_str(line);
+        true
+    };
+
+    let m = old_mid.len();
+    let n = new_mid.len();
+    if m.saturating_mul(n) <= MAX_LCS_CELLS {
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                if !push_line(' ', old_mid[i]) {
+                    break;
+                }
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                if !push_line('-', old_mid[i]) {
+                    break;
+                }
+                i += 1;
+            } else {
+                if !push_line('+', new_mid[j]) {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        while i < m {
+            if !push_line('-', old_mid[i]) {
+                break;
+            }
+            i += 1;
+        }
+        while j < n {
+            if !push_line('+', new_mid[j]) {
+                break;
+            }
+            j += 1;
+        }
+    } else {
+        for line in old_mid {
+            if !push_line('-', line) {
+                break;
+            }
+        }
+        for line in new_mid {
+            if !push_line('+', line) {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn format_acp_image_placeholder(item: &Value) -> String {
@@ -2196,5 +2319,36 @@ mod context_usage_tests {
                 usage_fresh: false,
             }
         );
+    }
+
+    #[test]
+    fn extract_tool_content_item_formats_acp_diff_with_accurate_line_deltas() {
+        let fallback = extract_tool_content_item(&json!({
+            "type": "diff",
+            "path": "/repo/src/lib.rs"
+        }))
+        .expect("fallback diff output");
+        assert_eq!(fallback, "diff: /repo/src/lib.rs");
+
+        let old_src = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn add_works() {\n        assert_eq!(add(2, 3), 5);\n    }\n}\n";
+        let new_src = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn multiply(a: i32, b: i32) -> i32 {\n    a * b\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn add_works() {\n        assert_eq!(add(2, 3), 5);\n    }\n\n    #[test]\n    fn multiply_works() {\n        assert_eq!(multiply(2, 3), 6);\n    }\n}\n";
+        let rendered = extract_tool_content_item(&json!({
+            "type": "diff",
+            "path": "/repo/src/lib.rs",
+            "oldText": old_src,
+            "newText": new_src
+        }))
+        .expect("unified diff output");
+        assert!(rendered.starts_with("--- /repo/src/lib.rs\n+++ /repo/src/lib.rs\n@@ "));
+        let added = rendered
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+            .count();
+        let removed = rendered
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+            .count();
+        assert_eq!(added, 9);
+        assert_eq!(removed, 0);
     }
 }

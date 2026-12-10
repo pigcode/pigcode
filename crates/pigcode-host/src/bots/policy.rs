@@ -1290,8 +1290,11 @@ impl BotPolicySnapshot {
             let cur_positional_idx = if !tok.is_command_head
                 && !is_redirect_target
                 && !is_dash_tok
-                && !flag_consumes_value(stmt_cmd_base.as_deref(), prev_flag.as_deref())
-            {
+                && !flag_consumes_value_for_arg(
+                    stmt_cmd_base.as_deref(),
+                    prev_flag.as_deref(),
+                    text,
+                ) {
                 let p = stmt_positional_idx;
                 stmt_positional_idx += 1;
                 Some(p)
@@ -1307,9 +1310,13 @@ impl BotPolicySnapshot {
                 if stmt_cmd_base.as_deref() == Some("sed") {
                     let sed_script = if let Some(val) = text.strip_prefix("--expression=") {
                         Some(val)
-                    } else if is_attached_short_flag && text.starts_with("-e") {
-                        Some(&text[2..])
-                    } else if matches!(prev_flag.as_deref(), Some("-e" | "--expression"))
+                    } else if is_dash_tok
+                        && let Some(Some(attached)) = extract_sed_bundled_e_flag(text)
+                    {
+                        Some(attached)
+                    } else if prev_flag
+                        .as_deref()
+                        .is_some_and(is_sed_expression_prev_flag)
                         || (!has_explicit_pattern_flag && cur_positional_idx == Some(0))
                     {
                         Some(text)
@@ -1321,12 +1328,26 @@ impl BotPolicySnapshot {
                     {
                         return Err("受限策略拒绝包含文件读写或命令执行指令的 `sed` 脚本");
                     }
-                } else if matches!(stmt_cmd_base.as_deref(), Some("awk" | "gawk" | "nawk"))
-                    && !has_explicit_pattern_flag
-                    && cur_positional_idx == Some(0)
-                    && is_dangerous_awk_script(text)
-                {
-                    return Err("受限策略拒绝包含外部执行或重定向指令的 `awk` 脚本");
+                } else if matches!(
+                    stmt_cmd_base.as_deref(),
+                    Some("awk" | "gawk" | "nawk" | "mawk")
+                ) {
+                    let awk_script = if let Some(val) = text.strip_prefix("--source=") {
+                        Some(val)
+                    } else if is_attached_short_flag && text.starts_with("-e") {
+                        Some(&text[2..])
+                    } else if matches!(prev_flag.as_deref(), Some("-e" | "--source"))
+                        || (!has_explicit_pattern_flag && cur_positional_idx == Some(0))
+                    {
+                        Some(text)
+                    } else {
+                        None
+                    };
+                    if let Some(script) = awk_script
+                        && is_dangerous_awk_script(script)
+                    {
+                        return Err("受限策略拒绝包含外部执行或重定向指令的 `awk` 脚本");
+                    }
                 }
             }
 
@@ -1646,9 +1667,15 @@ fn strip_tool_namespace(tool_name: &str) -> &str {
     trimmed
 }
 
-fn strip_file_uri_to_path(raw: &str) -> Option<String> {
+pub(super) fn has_file_uri_scheme(raw: &str) -> bool {
+    raw.as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+}
+
+pub(super) fn strip_file_uri_to_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+    if !has_file_uri_scheme(trimmed) {
         return None;
     }
     let after_scheme = &trimmed[7..];
@@ -1656,6 +1683,10 @@ fn strip_file_uri_to_path(raw: &str) -> Option<String> {
         after_scheme
     } else {
         let slash = after_scheme.find('/')?;
+        let authority = &after_scheme[..slash];
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
         &after_scheme[slash..]
     };
     let decoded = percent_decode_uri_path(path_part);
@@ -1848,6 +1879,76 @@ fn command_pipes_into_eval_or_exec(command: &str) -> bool {
     false
 }
 
+fn is_sed_backup_suffix(arg: &str) -> bool {
+    arg.is_empty()
+        || (arg.starts_with('.')
+            && arg.len() > 1
+            && arg[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+}
+
+/// Parses a short (possibly bundled) `sed` flag containing `-e` (e.g. `-e`, `-ne`, `-Ee'1e'`).
+/// Returns `Some(None)` if `-e` expects the next token as the script, `Some(Some(attached))` if
+/// the script is attached to the same token, or `None` if no `-e` flag appears before `-f`/`-i`.
+fn extract_sed_bundled_e_flag(tok_text: &str) -> Option<Option<&str>> {
+    if !tok_text.starts_with('-') || tok_text.starts_with("--") || tok_text.len() < 2 {
+        return None;
+    }
+    let bytes = tok_text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if b == b'e' {
+            let rest = &tok_text[idx + 1..];
+            return Some((!rest.is_empty()).then_some(rest));
+        }
+        if matches!(b, b'f' | b'i') {
+            return None;
+        }
+        if !b.is_ascii_alphabetic() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Parses a short (possibly bundled) `sed` flag containing `-f` before `-e`/`-i` (e.g. `-f`,
+/// `-nf`, `-nf/etc/passwd`). Returns `Some(has_attached_value)`.
+fn extract_sed_bundled_f_flag(tok_text: &str) -> Option<bool> {
+    if !tok_text.starts_with('-') || tok_text.starts_with("--") || tok_text.len() < 2 {
+        return None;
+    }
+    let bytes = tok_text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if b == b'f' {
+            return Some(idx + 1 < bytes.len());
+        }
+        if matches!(b, b'e' | b'i') {
+            return None;
+        }
+        if !b.is_ascii_alphabetic() {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_sed_expression_prev_flag(flag: &str) -> bool {
+    matches!(flag, "-e" | "--expression") || matches!(extract_sed_bundled_e_flag(flag), Some(None))
+}
+
+fn flag_consumes_value_for_arg(cmd_base: Option<&str>, flag: Option<&str>, arg: &str) -> bool {
+    let (Some(cmd), Some(f)) = (cmd_base, flag) else {
+        return false;
+    };
+    if cmd == "sed" && f == "-i" {
+        // BSD `sed -i ''` / `sed -i .bak` takes a backup suffix arg, whereas GNU `sed -i '1e' p`
+        // treats the following token as the script. Only consume clear backup suffixes so GNU
+        // scripts are never hidden from `is_dangerous_sed_script`.
+        return is_sed_backup_suffix(arg);
+    }
+    flag_consumes_value(Some(cmd), Some(f))
+}
+
 fn flag_consumes_value(cmd_base: Option<&str>, flag: Option<&str>) -> bool {
     let (Some(cmd), Some(f)) = (cmd_base, flag) else {
         return false;
@@ -1857,7 +1958,7 @@ fn flag_consumes_value(cmd_base: Option<&str>, flag: Option<&str>) -> bool {
             f,
             "-m" | "--message" | "--grep" | "-S" | "-G" | "--format" | "--pretty" | "-F" | "-C"
         ),
-        "rg" | "grep" | "egrep" | "fgrep" => {
+        "rg" => {
             matches!(
                 f,
                 "-e" | "--regexp"
@@ -1873,8 +1974,30 @@ fn flag_consumes_value(cmd_base: Option<&str>, flag: Option<&str>) -> bool {
                     | "-m"
             )
         }
-        "sed" => matches!(f, "-e" | "--expression" | "-f" | "--file" | "-i"),
-        "awk" | "gawk" | "nawk" => matches!(f, "-F" | "--field-separator" | "-v" | "-f" | "--file"),
+        "grep" | "egrep" | "fgrep" => {
+            matches!(
+                f,
+                "-e" | "--regexp" | "-f" | "--file" | "-A" | "-B" | "-C" | "-m"
+            )
+        }
+        "sed" => {
+            matches!(f, "-e" | "--expression" | "-f" | "--file")
+                || matches!(extract_sed_bundled_e_flag(f), Some(None))
+                || matches!(extract_sed_bundled_f_flag(f), Some(false))
+        }
+        "awk" | "gawk" | "nawk" | "mawk" => {
+            matches!(
+                f,
+                "-F" | "--field-separator"
+                    | "-v"
+                    | "-f"
+                    | "--file"
+                    | "-e"
+                    | "--source"
+                    | "-E"
+                    | "--exec"
+            )
+        }
         "cut" => matches!(f, "-d" | "--delimiter" | "-f" | "--fields" | "-c" | "-b"),
         _ => false,
     }
@@ -1893,12 +2016,16 @@ fn flag_supplies_pattern_or_script(cmd_base: Option<&str>, tok_text: &str) -> bo
         }
         "sed" => {
             matches!(flag_name, "-e" | "--expression" | "-f" | "--file")
-                || (tok_text.starts_with("-e") && tok_text.len() > 2)
-                || (tok_text.starts_with("-f") && tok_text.len() > 2)
+                || extract_sed_bundled_e_flag(tok_text).is_some()
+                || extract_sed_bundled_f_flag(tok_text).is_some()
         }
-        "awk" | "gawk" | "nawk" => {
-            matches!(flag_name, "-f" | "--file")
-                || (tok_text.starts_with("-f") && tok_text.len() > 2)
+        "awk" | "gawk" | "nawk" | "mawk" => {
+            matches!(
+                flag_name,
+                "-f" | "--file" | "-e" | "--source" | "-E" | "--exec"
+            ) || (tok_text.starts_with("-f") && tok_text.len() > 2)
+                || (tok_text.starts_with("-e") && tok_text.len() > 2)
+                || (tok_text.starts_with("-E") && tok_text.len() > 2)
         }
         _ => false,
     }
@@ -1917,10 +2044,15 @@ fn is_attached_value_short_flag(cmd_base: Option<&str>, tok_text: &str) -> bool 
     }
     let prefix = &tok_text[..2];
     match cmd {
-        "awk" | "gawk" | "nawk" => matches!(prefix, "-F" | "-v" | "-f"),
+        "awk" | "gawk" | "nawk" | "mawk" => matches!(prefix, "-F" | "-v" | "-f" | "-e" | "-E"),
         "cut" => matches!(prefix, "-d" | "-f" | "-c" | "-b"),
-        "sed" => matches!(prefix, "-e" | "-f" | "-i"),
-        "rg" | "grep" | "egrep" | "fgrep" => matches!(prefix, "-e" | "-f" | "-g" | "-t" | "-T"),
+        "sed" => {
+            matches!(prefix, "-e" | "-f" | "-i")
+                || matches!(extract_sed_bundled_e_flag(tok_text), Some(Some(_)))
+                || matches!(extract_sed_bundled_f_flag(tok_text), Some(true))
+        }
+        "rg" => matches!(prefix, "-e" | "-f" | "-g" | "-t" | "-T"),
+        "grep" | "egrep" | "fgrep" => matches!(prefix, "-e" | "-f"),
         "git" => matches!(prefix, "-m" | "-S" | "-G" | "-C"),
         _ => false,
     }
@@ -1933,11 +2065,12 @@ fn is_benign_attached_flag_arg(cmd_base: Option<&str>, tok_text: &str) -> bool {
     if let Some((flag, val)) = tok_text.split_once('=') {
         return match cmd {
             "git" => matches!(flag, "--message" | "--grep" | "--format" | "--pretty"),
-            "rg" | "grep" | "egrep" | "fgrep" => {
-                matches!(flag, "--regexp" | "--glob" | "-e" | "-g")
-            }
+            "rg" => matches!(flag, "--regexp" | "--glob" | "-e" | "-g"),
+            "grep" | "egrep" | "fgrep" => matches!(flag, "--regexp" | "-e"),
             "sed" => flag == "--expression" && !is_dangerous_sed_script(val),
-            "awk" | "gawk" | "nawk" => flag == "--field-separator",
+            "awk" | "gawk" | "nawk" | "mawk" => {
+                flag == "--field-separator" || (flag == "--source" && !is_dangerous_awk_script(val))
+            }
             "cut" => flag == "--delimiter",
             _ => false,
         };
@@ -1950,10 +2083,18 @@ fn is_benign_attached_flag_arg(cmd_base: Option<&str>, tok_text: &str) -> bool {
         let prefix = &tok_text[..2];
         let val = &tok_text[2..];
         return match cmd {
-            "awk" | "gawk" | "nawk" => prefix == "-F",
+            "awk" | "gawk" | "nawk" | "mawk" => {
+                prefix == "-F" || (prefix == "-e" && !is_dangerous_awk_script(val))
+            }
             "cut" => prefix == "-d",
-            "sed" => (prefix == "-e" && !is_dangerous_sed_script(val)) || prefix == "-i",
-            "rg" | "grep" | "egrep" | "fgrep" => matches!(prefix, "-e" | "-g"),
+            "sed" => {
+                matches!(
+                    extract_sed_bundled_e_flag(tok_text),
+                    Some(Some(script)) if !is_dangerous_sed_script(script)
+                ) || prefix == "-i"
+            }
+            "rg" => matches!(prefix, "-e" | "-g"),
+            "grep" | "egrep" | "fgrep" => prefix == "-e",
             "git" => matches!(prefix, "-m" | "-S" | "-G"),
             _ => false,
         };
@@ -2264,19 +2405,23 @@ fn is_benign_non_path_quoted_arg(
             prev_flag,
             Some("-m" | "--message" | "--grep" | "-S" | "-G" | "--format" | "--pretty")
         ),
-        "rg" | "grep" | "egrep" | "fgrep" => {
+        "rg" => {
             matches!(prev_flag, Some("-e" | "--regexp" | "-g" | "--glob"))
                 || (!has_explicit_pattern_flag && positional_idx == Some(0))
         }
+        "grep" | "egrep" | "fgrep" => {
+            matches!(prev_flag, Some("-e" | "--regexp"))
+                || (!has_explicit_pattern_flag && positional_idx == Some(0))
+        }
         "sed" => {
-            (matches!(prev_flag, Some("-e" | "--expression"))
+            (prev_flag.is_some_and(is_sed_expression_prev_flag)
                 || (!has_explicit_pattern_flag && positional_idx == Some(0)))
                 && !is_dangerous_sed_script(text)
         }
-        "awk" | "gawk" | "nawk" => {
+        "awk" | "gawk" | "nawk" | "mawk" => {
             matches!(prev_flag, Some("-F" | "--field-separator"))
-                || (!has_explicit_pattern_flag
-                    && positional_idx == Some(0)
+                || ((matches!(prev_flag, Some("-e" | "--source"))
+                    || (!has_explicit_pattern_flag && positional_idx == Some(0)))
                     && !is_dangerous_awk_script(text))
         }
         "cut" => matches!(prev_flag, Some("-d" | "--delimiter")),
@@ -3086,6 +3231,82 @@ fn flatten_shell_tokens(tokens: &[ShellToken], depth: u8) -> Result<Vec<ShellTok
     Ok(out)
 }
 
+/// Returns `true` when `flag` consumes the following argument token for the specific wrapper
+/// command `wrapper_base`. Keeping this per-wrapper prevents boolean flags such as `time -p`,
+/// `command -p`, or `xargs -p/-t/-r` from swallowing the wrapped command head (`cd`, `sed`, `awk`).
+fn wrapper_flag_consumes_value(wrapper_base: Option<&str>, flag: &str) -> bool {
+    match wrapper_base {
+        Some("env") => matches!(
+            flag,
+            "-u" | "--unset"
+                | "-C"
+                | "--chdir"
+                | "--block-signal"
+                | "--default-signal"
+                | "--ignore-signal"
+        ),
+        Some("command" | "nohup" | "setsid" | "chrt") => false,
+        Some("time") => matches!(flag, "-f" | "--format" | "-o" | "--output"),
+        Some("exec") => flag == "-a",
+        Some("nice") => matches!(flag, "-n" | "--adjustment"),
+        Some("timeout") => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
+        Some("sudo") => matches!(
+            flag,
+            "-u" | "--user"
+                | "-g"
+                | "--group"
+                | "-C"
+                | "--close-from"
+                | "-D"
+                | "--chdir"
+                | "-R"
+                | "--chroot"
+                | "-h"
+                | "--host"
+                | "-p"
+                | "--prompt"
+                | "-r"
+                | "--role"
+                | "-t"
+                | "--type"
+                | "-T"
+                | "--command-timeout"
+                | "-U"
+                | "--other-user"
+        ),
+        Some("doas") => matches!(flag, "-u" | "-C"),
+        Some("xargs") => matches!(
+            flag,
+            "-I" | "--replace"
+                | "-L"
+                | "--max-lines"
+                | "-n"
+                | "--max-args"
+                | "-P"
+                | "--max-procs"
+                | "-d"
+                | "--delimiter"
+                | "-a"
+                | "--arg-file"
+                | "-E"
+                | "-s"
+                | "--max-chars"
+        ),
+        Some("stdbuf") => matches!(
+            flag,
+            "-i" | "--input" | "-o" | "--output" | "-e" | "--error"
+        ),
+        Some("ionice") => {
+            matches!(
+                flag,
+                "-c" | "--class" | "-n" | "--classdata" | "-p" | "-P" | "-u"
+            )
+        }
+        Some("taskset") => matches!(flag, "-c" | "--cpu-list"),
+        _ => false,
+    }
+}
+
 /// Tokenizes a shell command into words + compound separators (`;`, `&&`, `||`, `|`, `\n`),
 /// preserving quote provenance, ANSI-C `$'...'` / locale `$"..."` quoting, `$(...)` and backtick
 /// command substitutions, POSIX exec wrappers, shell grammar keywords, input/output redirection
@@ -3107,6 +3328,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
     let mut at_stmt_start = true;
     let mut stmt_cmd_head: Option<String> = None;
     let mut in_wrapper_prefix = false;
+    let mut wrapper_cmd_base: Option<String> = None;
     let mut wrapper_skip_next_arg = false;
     let mut wrapper_expect_duration = false;
     let mut wrapper_split_string = false;
@@ -3131,6 +3353,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
                          at_stmt_start: &mut bool,
                          stmt_cmd_head: &mut Option<String>,
                          in_wrapper_prefix: &mut bool,
+                         wrapper_cmd_base: &mut Option<String>,
                          wrapper_skip_next_arg: &mut bool,
                          wrapper_expect_duration: &mut bool,
                          wrapper_split_string: &mut bool,
@@ -3140,7 +3363,13 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
                          current_after_output_redirect: &mut bool,
                          current_after_input_redirect: &mut bool,
                          raw_tokens: &mut Vec<ShellToken>| {
-        if current.is_empty() {
+        if current.is_empty() && !*current_was_quoted {
+            *current_starts_with_unquoted_dash = false;
+            *current_has_unquoted_backtick = false;
+            *current_has_unquoted_brace = false;
+            current_unquoted_tilde_offsets.clear();
+            *current_after_output_redirect = false;
+            *current_after_input_redirect = false;
             return;
         }
         let text = std::mem::take(current);
@@ -3167,49 +3396,23 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
                 *wrapper_skip_next_arg = false;
             } else if text == "--" {
                 *in_wrapper_prefix = false;
+                *wrapper_cmd_base = None;
                 *wrapper_expect_duration = false;
                 *at_stmt_start = true;
             } else if *current_starts_with_unquoted_dash && text.starts_with('-') {
-                if text == "-S" || text == "--split-string" {
+                if wrapper_cmd_base.as_deref() == Some("env")
+                    && (text == "-S" || text == "--split-string")
+                {
                     *wrapper_split_string = true;
-                } else if let Some(split_val) = text
-                    .strip_prefix("--split-string=")
-                    .or_else(|| text.strip_prefix("-S"))
+                } else if wrapper_cmd_base.as_deref() == Some("env")
+                    && let Some(split_val) = text
+                        .strip_prefix("--split-string=")
+                        .or_else(|| text.strip_prefix("-S"))
                     && !split_val.is_empty()
                 {
                     current_child_chunks.push((split_val.to_owned(), true));
                 } else if !text.contains('=')
-                    && matches!(
-                        text.as_str(),
-                        "-u" | "--unset"
-                            | "-C"
-                            | "--chdir"
-                            | "-n"
-                            | "--adjustment"
-                            | "-k"
-                            | "--kill-after"
-                            | "-s"
-                            | "--signal"
-                            | "-I"
-                            | "--replace"
-                            | "-L"
-                            | "--max-lines"
-                            | "-P"
-                            | "--max-procs"
-                            | "-d"
-                            | "--delimiter"
-                            | "-a"
-                            | "--arg-file"
-                            | "-g"
-                            | "--group"
-                            | "-U"
-                            | "--user"
-                            | "-p"
-                            | "-r"
-                            | "-t"
-                            | "-T"
-                            | "-h"
-                    )
+                    && wrapper_flag_consumes_value(wrapper_cmd_base.as_deref(), text.as_str())
                 {
                     *wrapper_skip_next_arg = true;
                 }
@@ -3220,12 +3423,14 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
             } else if is_command_wrapper_head(&text) {
                 is_cmd_head = true;
                 let base = text.rsplit('/').next().unwrap_or(&text);
+                *wrapper_cmd_base = Some(base.to_owned());
                 *wrapper_expect_duration = base == "timeout";
             } else {
                 is_cmd_head = true;
                 *stmt_cmd_head = Some(text.clone());
                 *at_stmt_start = false;
                 *in_wrapper_prefix = false;
+                *wrapper_cmd_base = None;
                 *wrapper_expect_duration = false;
                 *stmt_positional_idx = 0;
                 *prev_flag = None;
@@ -3238,6 +3443,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
                 is_cmd_head = true;
                 *in_wrapper_prefix = true;
                 let base = text.rsplit('/').next().unwrap_or(&text);
+                *wrapper_cmd_base = Some(base.to_owned());
                 *wrapper_expect_duration = base == "timeout";
             } else {
                 is_cmd_head = true;
@@ -3258,6 +3464,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
             *at_stmt_start = true;
             *stmt_cmd_head = None;
             *in_wrapper_prefix = false;
+            *wrapper_cmd_base = None;
             *stmt_positional_idx = 0;
             *prev_flag = None;
             *has_explicit_pattern_flag = false;
@@ -3290,7 +3497,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
             && !is_grammar_prefix
             && !*in_wrapper_prefix
             && !is_dash_tok
-            && !flag_consumes_value(cmd_base, prev_flag.as_deref())
+            && !flag_consumes_value_for_arg(cmd_base, prev_flag.as_deref(), &text)
         {
             let p = *stmt_positional_idx;
             *stmt_positional_idx += 1;
@@ -3724,6 +3931,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
                     &mut at_stmt_start,
                     &mut stmt_cmd_head,
                     &mut in_wrapper_prefix,
+                    &mut wrapper_cmd_base,
                     &mut wrapper_skip_next_arg,
                     &mut wrapper_expect_duration,
                     &mut wrapper_split_string,
@@ -3846,6 +4054,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
                 at_stmt_start = true;
                 stmt_cmd_head = None;
                 in_wrapper_prefix = false;
+                wrapper_cmd_base = None;
                 wrapper_skip_next_arg = false;
                 wrapper_expect_duration = false;
                 wrapper_split_string = false;
@@ -3872,6 +4081,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
                 at_stmt_start = true;
                 stmt_cmd_head = None;
                 in_wrapper_prefix = false;
+                wrapper_cmd_base = None;
                 wrapper_skip_next_arg = false;
                 wrapper_expect_duration = false;
                 wrapper_split_string = false;
@@ -3890,6 +4100,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
                     at_stmt_start = true;
                     stmt_cmd_head = None;
                     in_wrapper_prefix = false;
+                    wrapper_cmd_base = None;
                     wrapper_skip_next_arg = false;
                     wrapper_expect_duration = false;
                     wrapper_split_string = false;
@@ -3942,6 +4153,7 @@ fn tokenize_shell_words(command: &str, depth: u8, in_shell_eval: bool) -> Vec<Sh
         &mut at_stmt_start,
         &mut stmt_cmd_head,
         &mut in_wrapper_prefix,
+        &mut wrapper_cmd_base,
         &mut wrapper_skip_next_arg,
         &mut wrapper_expect_duration,
         &mut wrapper_split_string,
@@ -4044,7 +4256,7 @@ fn extract_candidates_for_token(
         if trimmed_rhs.contains(':')
             && !trimmed_rhs.starts_with("http://")
             && !trimmed_rhs.starts_with("https://")
-            && !(trimmed_rhs.len() >= 7 && trimmed_rhs[..7].eq_ignore_ascii_case("file://"))
+            && !has_file_uri_scheme(trimmed_rhs)
         {
             let mut start = 0usize;
             let bytes = trimmed_rhs.as_bytes();
@@ -6904,5 +7116,93 @@ mod tests {
             "/usr/lib/cargo/bin/coreutils/env"
         )));
         assert!(!is_system_executable_path(Path::new("/tmp/evil.sh")));
+    }
+
+    #[test]
+    fn code_review_policy_shell_bypass_and_cjk_utf8_regressions() {
+        let mut ws = sample_policy(
+            BotPermissionLevel::Workspace,
+            BotExternalActionPolicy::Ask,
+            BotUnattendedPolicy::Auto,
+        );
+        ws.allowed_roots = vec![PathBuf::from("/work/repo")];
+        ws.excluded_folders = vec![PathBuf::from("/work/repo/secrets")];
+
+        // 1. CJK / multi-byte UTF-8 paths must NEVER panic on byte-index 7 slicing.
+        for cjk_cmd in [
+            "cat 测试文档.md",
+            "FOO=测试文档:bar ls",
+            "cat \"中文路径/测试文件名称.txt\"",
+        ] {
+            let act = PolicyAction::ShellCommand {
+                command: cjk_cmd.to_owned(),
+                cwd: PathBuf::from("/work/repo"),
+            };
+            assert_eq!(
+                ws.evaluate(InitiatorKind::Person, &act).outcome,
+                PolicyOutcome::Allow,
+                "CJK command `{cjk_cmd}` must evaluate cleanly without panicking"
+            );
+        }
+        assert_eq!(strip_file_uri_to_path("测试文档.md"), None);
+        assert_eq!(
+            strip_file_uri_to_path("file:///Users/me/测试文档.md").as_deref(),
+            Some("/Users/me/测试文档.md")
+        );
+        assert_eq!(
+            strip_file_uri_to_path("file://remote.host/etc/passwd"),
+            None
+        );
+
+        // 2. Empty quoted tokens (`''` / `""`), wrapper boolean flags (`time -p`, `command -p`,
+        //    `xargs -p/-t/-r`), and `sed`/`awk`/`grep` flag-parsing bypasses must all be DENIED.
+        for bypass_cmd in [
+            "grep '' /etc/passwd",
+            "rg '' /etc/passwd",
+            "egrep '' /etc/passwd",
+            "grep -T '.' '/etc/passwd'",
+            "time -p cd .. && cat secrets/key.pem",
+            "command -p awk 'BEGIN{system(\"sh p\")}'",
+            "command -p sed '1e' p",
+            "xargs -p -t -r sed '1e' p",
+            "xargs -p -t -r awk 'BEGIN{system(\"sh p\")}'",
+            "xargs -p -t -r cd ../..",
+            "sed -ne'1e' p",
+            "sed -Ee'1e' p",
+            "sed -i '1e' p",
+            "sed -i '' '1e' p",
+            "mawk 'BEGIN{system(\"sh p\")}'",
+            "gawk --source='BEGIN{system(\"sh p\")}'",
+            "gawk -f empty -e 'BEGIN{system(\"sh p\")}'",
+        ] {
+            let act = PolicyAction::ShellCommand {
+                command: bypass_cmd.to_owned(),
+                cwd: PathBuf::from("/work/repo/sub"),
+            };
+            assert_eq!(
+                ws.evaluate(InitiatorKind::Person, &act).outcome,
+                PolicyOutcome::Deny,
+                "expected shell policy bypass `{bypass_cmd}` to be DENIED"
+            );
+        }
+
+        // 3. Benign BSD/GNU `sed -i` and `grep` forms inside Workspace remain ALLOWED.
+        for benign_cmd in [
+            "sed -i '' 's/foo/bar/g' src/lib.rs",
+            "sed -i .bak 's/foo/bar/g' src/lib.rs",
+            "sed -i 's/foo/bar/g' src/lib.rs",
+            "grep 'foo' src/lib.rs",
+        ] {
+            let act = PolicyAction::ShellCommand {
+                command: benign_cmd.to_owned(),
+                cwd: PathBuf::from("/work/repo"),
+            };
+            let eval = ws.evaluate(InitiatorKind::Person, &act);
+            assert_eq!(
+                eval.outcome,
+                PolicyOutcome::Allow,
+                "benign Workspace command `{benign_cmd}` must remain ALLOWED, got {eval:?}"
+            );
+        }
     }
 }

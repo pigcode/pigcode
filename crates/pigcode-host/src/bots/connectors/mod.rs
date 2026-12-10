@@ -389,10 +389,21 @@ impl ConnectorManager {
             let mut guard = self.running.lock().await;
             guard.drain().collect()
         };
+        if entries.is_empty() {
+            return;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
         for (cid, running) in entries {
             let bid = running.bot_id.clone();
-            stop_running_connector(running).await;
-            if let Some(svc) = bot_service {
+            join_set.spawn(async move {
+                stop_running_connector(running).await;
+                (bid, cid)
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((bid, cid)) = res
+                && let Some(svc) = bot_service
+            {
                 svc.set_connector_connection_state(
                     &bid,
                     &cid,
@@ -1169,15 +1180,32 @@ impl BotService {
 
         let master_key = self.connector_master_key()?;
 
+        // Defense-in-depth: never carry forward sealed credentials, webhook URLs, app IDs, or MCP
+        // commands across different connector kinds (prevents cross-endpoint credential leakage
+        // when editing a connector in place and switching `kind`), and clear transport-incompatible
+        // secrets when switching transport modes.
+        let carry_existing = existing.as_ref().filter(|e| e.kind == params.kind);
+        let switching_to_mcp = params.transport == Some(BotConnectorTransport::McpPlugin)
+            || params.kind == BotConnectorKind::McpChannel;
+        let switching_webhook_to_outbound = carry_existing.is_some_and(|e| {
+            e.transport == BotConnectorTransport::Webhook
+                && params.transport == Some(BotConnectorTransport::Outbound)
+        });
+        let switching_outbound_to_webhook = carry_existing.is_some_and(|e| {
+            e.transport == BotConnectorTransport::Outbound
+                && params.transport == Some(BotConnectorTransport::Webhook)
+        });
+
         // Seal `outbound_url` into `outbound_url_sealed` + `outbound_url_preview` +
         // `outbound_url_hash`, leaving plaintext `outbound_url = None` at rest.
         let (outbound_url_sealed, outbound_url_preview, outbound_url_hash) =
-            if params.clear_outbound_url {
+            if params.clear_outbound_url || switching_to_mcp {
                 (None, None, None)
             } else {
                 match params.outbound_url.as_deref().map(str::trim) {
+                    None if switching_webhook_to_outbound => (None, None, None),
                     None => {
-                        if let Some(prev) = existing.as_ref() {
+                        if let Some(prev) = carry_existing {
                             if let Some(ref sealed) = prev.outbound_url_sealed {
                                 (
                                     Some(sealed.clone()),
@@ -1221,23 +1249,26 @@ impl BotService {
             };
 
         let chat_target = match params.chat_target.as_deref().map(sanitize_single_line) {
-            None => existing.as_ref().and_then(|e| e.chat_target.clone()),
+            None => carry_existing.and_then(|e| e.chat_target.clone()),
             Some(ref s) if s.is_empty() => None,
             Some(target) => Some(target),
         };
-        let app_id = match params.app_id.as_deref().map(sanitize_single_line) {
-            None => existing.as_ref().and_then(|e| e.app_id.clone()),
-            Some(ref s) if s.is_empty() => None,
-            Some(val) => Some(val),
+        let app_id = if switching_to_mcp || switching_outbound_to_webhook {
+            None
+        } else {
+            match params.app_id.as_deref().map(sanitize_single_line) {
+                None => carry_existing.and_then(|e| e.app_id.clone()),
+                Some(ref s) if s.is_empty() => None,
+                Some(val) => Some(val),
+            }
         };
         let mcp_command = match params.mcp_command.as_deref().map(sanitize_single_line) {
-            None => existing.as_ref().and_then(|e| e.mcp_command.clone()),
+            None => carry_existing.and_then(|e| e.mcp_command.clone()),
             Some(ref s) if s.is_empty() => None,
             Some(val) => Some(val),
         };
         let mcp_args: Vec<String> = if params.mcp_args.is_empty() && params.mcp_command.is_none() {
-            existing
-                .as_ref()
+            carry_existing
                 .map(|e| e.mcp_args.clone())
                 .unwrap_or_default()
         } else {
@@ -1250,7 +1281,7 @@ impl BotService {
         };
         let allowed_senders = normalize_allowed_senders(params.allowed_senders.clone());
 
-        let signing_secret_sealed = if params.clear_signing_secret {
+        let signing_secret_sealed = if params.clear_signing_secret || switching_to_mcp {
             None
         } else if let Some(sec) = params
             .signing_secret
@@ -1263,13 +1294,13 @@ impl BotService {
                     .seal_str(sec)
                     .map_err(|err| BotError::InvalidInput(format!("seal signing secret: {err}")))?,
             )
+        } else if switching_webhook_to_outbound {
+            None
         } else {
-            existing
-                .as_ref()
-                .and_then(|e| e.signing_secret_sealed.clone())
+            carry_existing.and_then(|e| e.signing_secret_sealed.clone())
         };
 
-        let bot_token_sealed = if params.clear_bot_token {
+        let bot_token_sealed = if params.clear_bot_token || switching_to_mcp {
             None
         } else if let Some(tok) = params
             .bot_token
@@ -1286,42 +1317,44 @@ impl BotService {
                     .map_err(|err| BotError::InvalidInput(format!("seal bot token: {err}")))?,
             )
         } else {
-            existing.as_ref().and_then(|e| e.bot_token_sealed.clone())
+            carry_existing.and_then(|e| e.bot_token_sealed.clone())
         };
 
-        let app_secret_sealed = if params.clear_app_secret {
-            None
-        } else if let Some(sec) = params
-            .app_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(
-                master_key
-                    .seal_str(sec)
-                    .map_err(|err| BotError::InvalidInput(format!("seal app secret: {err}")))?,
-            )
-        } else {
-            existing.as_ref().and_then(|e| e.app_secret_sealed.clone())
-        };
+        let app_secret_sealed =
+            if params.clear_app_secret || switching_to_mcp || switching_outbound_to_webhook {
+                None
+            } else if let Some(sec) = params
+                .app_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(
+                    master_key
+                        .seal_str(sec)
+                        .map_err(|err| BotError::InvalidInput(format!("seal app secret: {err}")))?,
+                )
+            } else {
+                carry_existing.and_then(|e| e.app_secret_sealed.clone())
+            };
 
-        let app_token_sealed = if params.clear_app_token {
-            None
-        } else if let Some(tok) = params
-            .app_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(
-                master_key
-                    .seal_str(tok)
-                    .map_err(|err| BotError::InvalidInput(format!("seal app token: {err}")))?,
-            )
-        } else {
-            existing.as_ref().and_then(|e| e.app_token_sealed.clone())
-        };
+        let app_token_sealed =
+            if params.clear_app_token || switching_to_mcp || switching_outbound_to_webhook {
+                None
+            } else if let Some(tok) = params
+                .app_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(
+                    master_key
+                        .seal_str(tok)
+                        .map_err(|err| BotError::InvalidInput(format!("seal app token: {err}")))?,
+                )
+            } else {
+                carry_existing.and_then(|e| e.app_token_sealed.clone())
+            };
 
         let transport = resolve_effective_transport(
             &params,
@@ -1460,7 +1493,26 @@ impl BotService {
         self.connector_manager()
             .stop_connector(self, &bot_id_for_refresh, &connector_id_for_stop)
             .await;
-        let deleted = if let Some(record) = removed {
+        let deleted = if let Some((record, canceled_items)) = removed {
+            // Post-commit cleanup on the authoritative deleted record's `thread_id` closes the
+            // TOCTOU race where a concurrent inbound dispatch lazily bound or started a run
+            // between the pre-snapshot and SQLite deletion.
+            if let Some(ref tid) = record.thread_id {
+                if let Err(err) = self.scheduler().interrupt_run(tid, None).await {
+                    debug!(
+                        thread_id = %tid.0,
+                        %err,
+                        "no active run to interrupt post-delete on deleted connector thread"
+                    );
+                }
+                self.revoke_leases_for_thread(tid);
+                self.remove_thread_state_lock(tid);
+            }
+            for item in canceled_items {
+                self.broadcast_event(HostEvent::BotItemChanged {
+                    item: item.into_summary(self.host_id()),
+                });
+            }
             let base_url = self.webhook_base_url();
             let summary = record.into_summary(&self.host_id(), base_url.as_deref());
             self.broadcast_event(HostEvent::BotConnectorChanged {
@@ -3452,6 +3504,23 @@ impl BotService {
                 .await?;
             return Ok(());
         };
+        if !connector.enabled {
+            self.storage()
+                .dismiss_ambiguous_bot_connector_inbound(&event_id)
+                .await?;
+            let _ = self
+                .update_item(
+                    &item.id,
+                    Some(&item.bot_id),
+                    BotItemPatch {
+                        status: Some(BotItemStatus::Canceled),
+                        close_note: Some(Some("连接器已禁用，已取消重派旧入站消息".into())),
+                        ..BotItemPatch::default()
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
         let target_thread_id = match (&ambiguous.thread_id, &connector.thread_id) {
             (Some(ev_tid), Some(live_tid)) if ev_tid == live_tid => live_tid.clone(),
             _ => {

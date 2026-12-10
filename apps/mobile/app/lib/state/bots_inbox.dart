@@ -879,6 +879,17 @@ final class BotInboxConnections
                   case ThreadEventPayloadApprovalResolved(:final requestId):
                   case ThreadEventPayloadQuestionAnswered(:final requestId):
                     unresolved.remove(requestId);
+                  case ThreadEventPayloadRunCompleted() ||
+                      ThreadEventPayloadRunFailed() ||
+                      ThreadEventPayloadRunInterrupted():
+                    unresolved.removeWhere(
+                      (_, req) =>
+                          req.threadId == ev.threadId &&
+                          (ev.runId == null ||
+                              ev.runId!.isEmpty ||
+                              req.runId.isEmpty ||
+                              req.runId == ev.runId),
+                    );
                   default:
                     break;
                 }
@@ -983,6 +994,26 @@ final class BotInboxConnections
                   .toList(growable: false),
             ),
           );
+        case RpcNotifications.threadEvent:
+          final ev = ThreadEventParams.fromJson(params).event;
+          if (ev.payload is ThreadEventPayloadRunCompleted ||
+              ev.payload is ThreadEventPayloadRunFailed ||
+              ev.payload is ThreadEventPayloadRunInterrupted) {
+            final filtered = cached.requests
+                .where(
+                  (entry) =>
+                      !(entry.threadId == ev.threadId &&
+                          (ev.runId == null ||
+                              ev.runId!.isEmpty ||
+                              entry.runId.isEmpty ||
+                              entry.runId == ev.runId)),
+                )
+                .toList(growable: false);
+            if (filtered.length != cached.requests.length) {
+              link.requestsGen++;
+              _publish(cached.copyWith(requests: filtered));
+            }
+          }
       }
     } on FormatException {
       // Malformed notifications do not invalidate the authenticated session.

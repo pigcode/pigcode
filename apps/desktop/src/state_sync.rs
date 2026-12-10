@@ -302,6 +302,7 @@ impl DesktopState {
                 self.local_host_id = Some(host_id.clone());
                 self.local_lan_addr = lan_addr;
                 self.local_profile_dir = Some(profile_dir);
+                self.refresh_migrated_home_schedule_bot_cache();
                 self.load_computer_use_settings_from_disk();
                 self.local_host_error = None;
                 self.selected_host_id = host_id.0.clone();
@@ -319,6 +320,9 @@ impl DesktopState {
             BridgeEvent::HostHydrated(payload) => {
                 let host_id = payload.slot.summary.id.clone();
                 let is_remote = !payload.slot.summary.is_local;
+                if !is_remote && self.bots.migrated_home_schedule_bot_id.is_none() {
+                    self.refresh_migrated_home_schedule_bot_cache();
+                }
                 let host_name = payload.slot.summary.name.clone();
                 self.store.upsert_host_slot(payload.slot);
                 for p in &payload.projects {
@@ -517,6 +521,10 @@ impl DesktopState {
                 self.prune_item_list_fetch_seqs_for_host(&host_id);
                 self.bump_bot_item_list_gen_for_host(&host_id);
                 self.bump_bot_channel_list_gen(&host_id);
+                self.bots
+                    .channel_pending_bots
+                    .retain(|(hid, _), _| hid != &host_id);
+                self.bots.channel_sending.retain(|(hid, _)| hid != &host_id);
                 if self
                     .bots
                     .selected_bot
@@ -556,6 +564,14 @@ impl DesktopState {
                         newly_added_project = Some(project.id.0.clone());
                     }
                     HostEvent::ThreadChanged { thread } => {
+                        if !matches!(
+                            thread.status,
+                            pigcode_protocol::ThreadStatus::Running
+                                | pigcode_protocol::ThreadStatus::WaitingApproval
+                        ) && thread.title.starts_with('#')
+                        {
+                            self.clear_pending_channel_bot_for_thread(&host_id, thread);
+                        }
                         if let Some(wid) = &thread.worktree_id {
                             let known = self
                                 .store
@@ -672,6 +688,9 @@ impl DesktopState {
                                 .retain(|(hid, _), _| hid != &host_id);
                         }
                     }
+                    HostEvent::RequestResolved { request_id, .. } => {
+                        self.bots.expanded_approval_ids.remove(request_id);
+                    }
                     HostEvent::ThreadEvent { event: tev } => {
                         self.observe_automation_thread_event_for_host(&host_id, tev);
                         match &tev.payload {
@@ -688,6 +707,17 @@ impl DesktopState {
                                     Some((host_id.clone(), tev.thread_id.clone()));
                             }
                             _ => {}
+                        }
+                        if matches!(
+                            tev.payload,
+                            ThreadEventPayload::RunCompleted { .. }
+                                | ThreadEventPayload::RunInterrupted { .. }
+                                | ThreadEventPayload::RunFailed { .. }
+                        ) && let Some(th) = self.store.thread(&tev.thread_id).cloned()
+                            && th.host_id == host_id
+                            && th.title.starts_with('#')
+                        {
+                            self.clear_pending_channel_bot_for_thread(&host_id, &th);
                         }
                         let is_active_home_thread = matches!(
                             &self.home_view,
@@ -803,6 +833,14 @@ impl DesktopState {
                     self.bots.identity_last_applied_gen.remove(removed_key);
                     self.bots.bot_update_last_applied_gen.remove(removed_key);
                     self.bots.bot_detail_last_applied_gen.remove(removed_key);
+                    self.bots.channel_pending_bots.retain(|(hid, _), pending| {
+                        if hid == &removed_key.0 {
+                            pending.retain(|bid| bid != &removed_key.1);
+                            !pending.is_empty()
+                        } else {
+                            true
+                        }
+                    });
                     self.cleanup_home_schedules_for_bot(&removed_key.0, &removed_key.1);
                 }
                 if let Some((ref uh, ref ub)) = bot_updated_key
@@ -5887,7 +5925,10 @@ impl DesktopState {
             }
             return false;
         }
-        if self.nav != PrimaryNav::Home || self.active_thread_offline_host().is_some() {
+        if self.nav != PrimaryNav::Home
+            || matches!(self.home_view, HomeView::Schedules)
+            || self.active_thread_offline_host().is_some()
+        {
             return false;
         }
         // Prefer explicit image file URLs first: on macOS Finder `⌘C` on an image file populates
@@ -5913,12 +5954,16 @@ impl DesktopState {
     }
 
     pub fn set_composer_drop_hover(&mut self, hovering: bool) {
-        self.composer.image_drop_hover = hovering && self.active_thread_offline_host().is_none();
+        self.composer.image_drop_hover = hovering
+            && !matches!(self.home_view, HomeView::Schedules)
+            && self.active_thread_offline_host().is_none();
     }
 
     pub fn attach_dropped_files(&mut self, paths: &[PathBuf]) {
         self.composer.image_drop_hover = false;
-        if self.active_thread_offline_host().is_some() {
+        if matches!(self.home_view, HomeView::Schedules)
+            || self.active_thread_offline_host().is_some()
+        {
             return;
         }
         let _ = self.attach_image_files_from_paths(paths);

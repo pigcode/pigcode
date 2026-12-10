@@ -25,7 +25,7 @@ use crate::ui::settings::{
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 /// Main right-of-sidebar area for `PrimaryNav::Bots`:
-/// Center Bot Chat pane + optional collapsible right flat-hairline Bot Settings Drawer (`320px`).
+/// Center Bot Chat pane + optional collapsible right macOS-bordered Bot Settings Drawer (`320px`).
 pub fn build_bots_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     mount_permission_confirm_modal(state, t, layer);
     mount_clear_history_confirm_modal(state, t, layer);

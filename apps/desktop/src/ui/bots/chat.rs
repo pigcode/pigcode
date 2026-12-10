@@ -126,6 +126,7 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         dock_col = dock_col.child(build_bot_approval_card(
             &bot.host_id,
             &req,
+            state.bots.expanded_approval_ids.contains(&req.id),
             state.appearance.full_width_page,
             t,
         ));
@@ -139,7 +140,7 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         let mut cards = col()
             .key("bots-needs-you-stack")
             .w_full()
-            .max_h(260.0)
+            .max_h(340.0)
             .gap(8.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
@@ -614,6 +615,7 @@ pub(super) fn build_estop_banner(host_id: &HostId, reason: Option<&str>, t: &Pig
 fn build_bot_approval_card(
     host_id: &HostId,
     req: &PendingRequestView,
+    is_expanded: bool,
     full_width_page: bool,
     t: &PigcodeTheme,
 ) -> El {
@@ -622,20 +624,41 @@ fn build_bot_approval_card(
         .map(|a| a.tool_name.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("工具调用");
-    let title = approval
-        .and_then(|a| a.summary.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let first_summary_line = approval.and_then(|a| a.summary.as_deref()).and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let first_line = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(trimmed);
+        let has_more_lines = trimmed.lines().count() > 1;
+        let char_count = first_line.chars().count();
+        const MAX_TITLE_SUMMARY_CHARS: usize = 72;
+        if char_count > MAX_TITLE_SUMMARY_CHARS {
+            let clipped: String = first_line.chars().take(MAX_TITLE_SUMMARY_CHARS).collect();
+            Some(format!("{clipped}…"))
+        } else if has_more_lines {
+            Some(format!("{first_line}…"))
+        } else {
+            Some(first_line.to_owned())
+        }
+    });
+    let title = first_summary_line
         .map(|s| format!("允许 {tool_name}：{s}？"))
         .unwrap_or_else(|| format!("允许执行 {tool_name}？"));
-    // P0-10 / D6: Never hide non-shell MCP tool inputs; pretty-print `approval.input` through a
-    // bounded `io::Write` adapter so multi-megabyte JSON payloads stop serializing immediately at
-    // the preview cap without allocating huge temporary strings on the UI thread.
-    const MAX_PREVIEW_CHARS: usize = 4096;
+    // Anti-truncation safeguard (`bots-architecture.md` §3 / §6):
+    // Payloads > 2,000 chars or > 24 lines MUST offer a real expandable full preview and MUST NOT
+    // silently truncate behind a fake hint while allowing blind click-through approval.
+    const COLLAPSE_MAX_CHARS: usize = 2_000;
+    const COLLAPSE_MAX_LINES: usize = 24;
+    const MAX_RENDERABLE_CHARS: usize = 128_000;
     fn format_bounded_pretty_json<T: serde::Serialize>(
         value: &T,
         max_chars: usize,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         struct BoundedWriter {
             buf: Vec<u8>,
             byte_cap: usize,
@@ -682,12 +705,12 @@ fn build_bot_approval_card(
         if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
             return None;
         }
-        if writer.truncated || text.chars().count() > max_chars {
-            let mut out: String = text.chars().take(max_chars).collect();
-            out.push_str("\n…（已截断，完整内容请查看工具详情）");
-            Some(out)
+        let exceeded = writer.truncated || text.chars().count() > max_chars;
+        if exceeded {
+            let out: String = text.chars().take(max_chars).collect();
+            Some((out, true))
         } else {
-            Some(text)
+            Some((text, false))
         }
     }
     struct BorrowedExtraMap<'a>(Vec<(&'a str, &'a serde_json::Value)>);
@@ -701,15 +724,14 @@ fn build_bot_approval_card(
             map.end()
         }
     }
-    let detail_preview = approval
+    let (full_detail, unrenderably_large) = approval
         .and_then(|a| a.command.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            let mut base = if s.chars().count() > MAX_PREVIEW_CHARS {
-                let mut out: String = s.chars().take(MAX_PREVIEW_CHARS).collect();
-                out.push_str("\n…（已截断，完整内容请查看工具详情）");
-                out
+            let mut exceeded = s.chars().count() > MAX_RENDERABLE_CHARS;
+            let mut base = if exceeded {
+                s.chars().take(MAX_RENDERABLE_CHARS).collect()
             } else {
                 s.to_owned()
             };
@@ -732,27 +754,54 @@ fn build_bot_approval_card(
                     } else {
                         format_bounded_pretty_json(
                             &BorrowedExtraMap(entries),
-                            MAX_PREVIEW_CHARS / 2,
+                            MAX_RENDERABLE_CHARS / 2,
                         )
                     }
                 } else if !v.is_null() {
-                    format_bounded_pretty_json(v, MAX_PREVIEW_CHARS / 2)
+                    format_bounded_pretty_json(v, MAX_RENDERABLE_CHARS / 2)
                 } else {
                     None
                 }
             });
-            if let Some(extra) = extra_preview {
+            if let Some((extra, extra_exceeded)) = extra_preview {
+                exceeded |= extra_exceeded;
                 base.push_str("\n\n附加参数：\n");
                 base.push_str(&extra);
             }
-            base
+            (base, exceeded)
         })
         .or_else(|| {
             approval
                 .and_then(|a| a.input.as_ref())
-                .and_then(|v| format_bounded_pretty_json(v, MAX_PREVIEW_CHARS))
+                .and_then(|v| format_bounded_pretty_json(v, MAX_RENDERABLE_CHARS))
         })
-        .unwrap_or_else(|| format!("工具：{tool_name}"));
+        .unwrap_or_else(|| (format!("工具：{tool_name}"), false));
+
+    let total_chars = full_detail.chars().count();
+    let total_lines = full_detail.lines().count();
+    let requires_expand =
+        unrenderably_large || total_chars > COLLAPSE_MAX_CHARS || total_lines > COLLAPSE_MAX_LINES;
+    let detail_preview = if !requires_expand || is_expanded {
+        if unrenderably_large {
+            format!(
+                "{full_detail}\n\n[内容超过 {MAX_RENDERABLE_CHARS} 字符上限，无法完整审阅，禁止盲批]"
+            )
+        } else {
+            full_detail
+        }
+    } else {
+        let line_clipped: String = full_detail
+            .lines()
+            .take(COLLAPSE_MAX_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clipped: String = line_clipped.chars().take(COLLAPSE_MAX_CHARS).collect();
+        format!(
+            "{clipped}\n…（仅展示前部分内容，共 {total_chars} 字符 / {total_lines} 行，请展开查看完整内容）"
+        )
+    };
+    let approve_blocked_unexpanded = requires_expand && !is_expanded;
+    let approve_blocked = unrenderably_large || approve_blocked_unexpanded;
 
     let hid_once = host_id.clone();
     let rid_once = req.id.clone();
@@ -760,6 +809,7 @@ fn build_bot_approval_card(
     let rid_sess = req.id.clone();
     let hid_deny = host_id.clone();
     let rid_deny = req.id.clone();
+    let rid_expand = req.id.clone();
 
     let mut card = col()
         .key(format!("bot-approval-card-{}", req.id.0))
@@ -780,7 +830,9 @@ fn build_bot_approval_card(
                         .font(t.ty_ui_medium)
                         .color(t.text_primary)
                         .grow(1.0)
-                        .wrap(),
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
                 ),
         );
     if !full_width_page {
@@ -792,7 +844,7 @@ fn build_bot_approval_card(
             col()
                 .key(format!("bot-approval-preview-{}", req.id.0))
                 .w_full()
-                .max_h(220.0)
+                .max_h(if is_expanded { 320.0 } else { 180.0 })
                 .px(10.0)
                 .py(8.0)
                 .radius(8.0)
@@ -812,6 +864,50 @@ fn build_bot_approval_card(
         );
     }
 
+    if requires_expand {
+        let toggle_label = if is_expanded {
+            "收起完整内容".to_owned()
+        } else {
+            format!("展开完整内容（{total_chars} 字符 / {total_lines} 行）")
+        };
+        card = card.child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(if unrenderably_large {
+                        "内容超出安全展示上限，已禁止盲批"
+                    } else if !is_expanded {
+                        "内容较长，需展开核对后方可允许"
+                    } else {
+                        "已展示完整内容，请核对后操作"
+                    })
+                    .font(t.ty_caption)
+                    .color(if unrenderably_large {
+                        t.danger
+                    } else {
+                        t.warning
+                    })
+                    .grow(1.0)
+                    .wrap(),
+                )
+                .child(pill_secondary_btn(
+                    format!("bot-approval-expand-{}", req.id.0),
+                    toggle_label,
+                    None,
+                    false,
+                    t,
+                    move |s| {
+                        if !s.bots.expanded_approval_ids.remove(&rid_expand) {
+                            s.bots.expanded_approval_ids.insert(rid_expand.clone());
+                        }
+                    },
+                )),
+        );
+    }
+
     let mut actions = row().w_full().justify_end().gap(8.0).center_y();
     actions = actions.child(quiet_text_btn(
         format!("bot-approval-deny-{}", req.id.0),
@@ -819,6 +915,7 @@ fn build_bot_approval_card(
         t.danger,
         t,
         move |s| {
+            s.bots.expanded_approval_ids.remove(&rid_deny);
             s.send_bridge(BridgeCommand::RespondApproval {
                 host_id: hid_deny.clone(),
                 request_id: rid_deny.clone(),
@@ -827,40 +924,44 @@ fn build_bot_approval_card(
             });
         },
     ));
-    if req
-        .approval
-        .as_ref()
-        .is_some_and(|a| a.allows_session_grant)
-    {
-        actions = actions.child(pill_secondary_btn(
-            format!("bot-approval-session-{}", req.id.0),
-            "会话内允许",
-            None,
-            false,
+    if !approve_blocked {
+        if req
+            .approval
+            .as_ref()
+            .is_some_and(|a| a.allows_session_grant)
+        {
+            actions = actions.child(pill_secondary_btn(
+                format!("bot-approval-session-{}", req.id.0),
+                "会话内允许",
+                None,
+                false,
+                t,
+                move |s| {
+                    s.bots.expanded_approval_ids.remove(&rid_sess);
+                    s.send_bridge(BridgeCommand::RespondApproval {
+                        host_id: hid_sess.clone(),
+                        request_id: rid_sess.clone(),
+                        decision: ProtoApprovalDecision::AllowForSession,
+                        reason: None,
+                    });
+                },
+            ));
+        }
+        actions = actions.child(pill_primary_btn(
+            format!("bot-approval-once-{}", req.id.0),
+            "允许一次",
             t,
             move |s| {
+                s.bots.expanded_approval_ids.remove(&rid_once);
                 s.send_bridge(BridgeCommand::RespondApproval {
-                    host_id: hid_sess.clone(),
-                    request_id: rid_sess.clone(),
-                    decision: ProtoApprovalDecision::AllowForSession,
+                    host_id: hid_once.clone(),
+                    request_id: rid_once.clone(),
+                    decision: ProtoApprovalDecision::AllowOnce,
                     reason: None,
                 });
             },
         ));
     }
-    actions = actions.child(pill_primary_btn(
-        format!("bot-approval-once-{}", req.id.0),
-        "允许一次",
-        t,
-        move |s| {
-            s.send_bridge(BridgeCommand::RespondApproval {
-                host_id: hid_once.clone(),
-                request_id: rid_once.clone(),
-                decision: ProtoApprovalDecision::AllowOnce,
-                reason: None,
-            });
-        },
-    ));
 
     card.child(actions)
 }
@@ -1165,10 +1266,25 @@ fn build_needs_you_card(
 
     if !prompt_text.trim().is_empty() {
         card = card.child(
-            text(prompt_text.to_owned())
-                .font(t.ty_ui)
-                .color(t.text_body)
-                .wrap(),
+            col()
+                .key(format!("bot-needs-you-prompt-{item_key}"))
+                .w_full()
+                .max_h(150.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text(prompt_text.to_owned())
+                        .font(t.ty_cv_mono_sm)
+                        .color(t.text_body)
+                        .selectable(true)
+                        .wrap(),
+                ),
         );
     }
 

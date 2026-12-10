@@ -130,10 +130,25 @@ pub fn parse_permission_request(params: &Value) -> AcpPermissionRequest {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let raw_input = tool_call_val
+    let mut raw_input = tool_call_val
         .get("rawInput")
         .cloned()
         .filter(|v| !v.is_null());
+    if let Some(locations) = tool_call_val
+        .get("locations")
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        match raw_input.as_mut() {
+            Some(Value::Object(map)) => {
+                map.entry("locations".to_owned())
+                    .or_insert_with(|| locations.clone());
+            }
+            None => {
+                raw_input = Some(json!({ "locations": locations.clone() }));
+            }
+            Some(_) => {}
+        }
+    }
     let tool_name = extract_permission_tool_name(tool_call_val, title.as_deref(), kind.as_deref());
     let command = raw_input.as_ref().and_then(extract_command_from_input);
 
@@ -1030,6 +1045,7 @@ fn extract_permission_tool_name(
                 .and_then(|m| m.get("claudeCode"))
                 .and_then(|c| c.get("toolName"))
         })
+        .or_else(|| tool_call_val.get("name"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1197,5 +1213,38 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert!(captured[0].forbid_auto_approve);
         assert!(!captured[0].is_mode_switch);
+    }
+
+    #[test]
+    fn parse_permission_request_uses_tool_name_and_preserves_locations() {
+        let params = json!({
+            "sessionId": "ses_1",
+            "toolCall": {
+                "toolCallId": "call_1",
+                "name": "shell",
+                "title": "cat secrets/api_key.txt",
+                "kind": "execute",
+                "locations": [{ "path": "/repo/secrets/api_key.txt" }],
+                "rawInput": { "command": "cat secrets/api_key.txt" }
+            },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" }
+            ]
+        });
+        let parsed = parse_permission_request(&params);
+        assert_eq!(parsed.tool_call.tool_name, "shell");
+        assert_eq!(
+            parsed.tool_call.command.as_deref(),
+            Some("cat secrets/api_key.txt")
+        );
+        assert_eq!(
+            parsed
+                .tool_call
+                .raw_input
+                .as_ref()
+                .and_then(|v| v.pointer("/locations/0/path"))
+                .and_then(Value::as_str),
+            Some("/repo/secrets/api_key.txt")
+        );
     }
 }

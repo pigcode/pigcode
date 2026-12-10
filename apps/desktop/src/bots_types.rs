@@ -177,6 +177,14 @@ pub struct BotConnectorDraft {
     pub existing_has_bot_token: bool,
     pub existing_has_app_secret: bool,
     pub existing_has_app_token: bool,
+    /// Original persisted kind & secret presence captured when opening an in-place edit so
+    /// switching `kind` or `transport` always emits explicit `clear_*` flags for orphaned secrets.
+    pub original_kind: Option<BotConnectorKind>,
+    pub original_has_outbound_url: bool,
+    pub original_has_signing_secret: bool,
+    pub original_has_bot_token: bool,
+    pub original_has_app_secret: bool,
+    pub original_has_app_token: bool,
     pub auto_reply: bool,
     pub submitting: bool,
     pub error: Option<String>,
@@ -238,10 +246,17 @@ impl BotConnectorDraft {
                 self.signing_secret_edit.replace_text("");
                 self.clear_outbound_url = false;
                 self.clear_signing_secret = false;
+                self.existing_has_outbound_url = false;
+                self.existing_has_signing_secret = false;
             }
             BotConnectorTransport::Webhook => {
+                self.app_id_edit.replace_text("");
+                self.app_secret_edit.replace_text("");
                 self.app_token_edit.replace_text("");
+                self.clear_app_secret = false;
                 self.clear_app_token = false;
+                self.existing_has_app_secret = false;
+                self.existing_has_app_token = false;
             }
             BotConnectorTransport::McpPlugin => {
                 self.outbound_url_edit.replace_text("");
@@ -250,6 +265,16 @@ impl BotConnectorDraft {
                 self.app_id_edit.replace_text("");
                 self.app_secret_edit.replace_text("");
                 self.app_token_edit.replace_text("");
+                self.clear_outbound_url = false;
+                self.clear_signing_secret = false;
+                self.clear_bot_token = false;
+                self.clear_app_secret = false;
+                self.clear_app_token = false;
+                self.existing_has_outbound_url = false;
+                self.existing_has_signing_secret = false;
+                self.existing_has_bot_token = false;
+                self.existing_has_app_secret = false;
+                self.existing_has_app_token = false;
             }
         }
     }
@@ -284,6 +309,12 @@ impl Default for BotConnectorDraft {
             existing_has_bot_token: false,
             existing_has_app_secret: false,
             existing_has_app_token: false,
+            original_kind: None,
+            original_has_outbound_url: false,
+            original_has_signing_secret: false,
+            original_has_bot_token: false,
+            original_has_app_secret: false,
+            original_has_app_token: false,
             auto_reply: true,
             submitting: false,
             error: None,
@@ -469,7 +500,7 @@ impl Default for BotRoutineDraft {
             hour: 9,
             minute: 0,
             weekdays: [true, true, true, true, true, false, false],
-            schedule_edit: TextEdit::new("30m"),
+            schedule_edit: TextEdit::new("1800"),
             timezone_edit: TextEdit::new(default_local_timezone_spec()),
             precheck_edit: TextEdit::new(""),
             session_mode: BotRoutineSessionMode::Isolated,
@@ -495,12 +526,8 @@ impl BotRoutineDraft {
             BotRoutineSchedulePreset::Interval => {
                 self.trigger_kind = BotRoutineTriggerKind::Interval;
                 let mins = self.interval_minutes.max(15);
-                let spec = if mins.is_multiple_of(60) {
-                    format!("{}h", mins / 60)
-                } else {
-                    format!("{mins}m")
-                };
-                self.schedule_edit.replace_text(&spec);
+                let secs = u64::from(mins) * 60;
+                self.schedule_edit.replace_text(secs.to_string());
             }
             BotRoutineSchedulePreset::Daily => {
                 self.trigger_kind = BotRoutineTriggerKind::Cron;
@@ -532,9 +559,12 @@ impl BotRoutineDraft {
             }
             BotRoutineSchedulePreset::CustomCron => {
                 self.trigger_kind = BotRoutineTriggerKind::Cron;
-                if self.schedule_edit.text.trim().is_empty()
-                    || self.schedule_edit.text.trim().ends_with('m')
-                    || self.schedule_edit.text.trim().ends_with('h')
+                let cur = self.schedule_edit.text.trim();
+                if cur.is_empty()
+                    || cur.bytes().all(|b| b.is_ascii_digit())
+                    || cur.ends_with('m')
+                    || cur.ends_with('h')
+                    || cur.ends_with('s')
                 {
                     self.schedule_edit.replace_text("0 9 * * 1-5");
                 }
@@ -708,6 +738,12 @@ pub struct BotsUiState {
     pub channel_sending: HashSet<(HostId, BotChannelId)>,
     pub channel_pending_bots: HashMap<(HostId, BotChannelId), Vec<BotId>>,
     pub channel_delete_confirm_open: bool,
+    /// Cached `botId` read once from `<local_profile_dir>/schedules.json.migrated` off the render
+    /// loop so `view()` never performs synchronous filesystem I/O.
+    pub migrated_home_schedule_bot_id: Option<BotId>,
+    /// Interactive approval requests whose long payload (>2,000 chars or >24 lines) has been
+    /// explicitly expanded by the user before approving (anti-truncation safeguard).
+    pub expanded_approval_ids: HashSet<pigcode_protocol::RequestId>,
 }
 
 impl Default for BotsUiState {
@@ -827,6 +863,8 @@ impl Default for BotsUiState {
             channel_sending: HashSet::new(),
             channel_pending_bots: HashMap::new(),
             channel_delete_confirm_open: false,
+            migrated_home_schedule_bot_id: None,
+            expanded_approval_ids: HashSet::new(),
         }
     }
 }

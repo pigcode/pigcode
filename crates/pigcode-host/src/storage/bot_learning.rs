@@ -360,7 +360,8 @@ impl StorageHandle {
         .await
     }
 
-    /// Records a fact hash directly into the Bot's Re-add Guard (e.g. after explicit `MemoryRemove`).
+    /// Records a fact hash directly into the Bot's Re-add Guard (e.g. after explicit `MemoryRemove`)
+    /// atomically inside an `IMMEDIATE` transaction.
     pub(crate) async fn record_bot_forgotten_memory_hash(
         &self,
         bot_id: BotId,
@@ -368,19 +369,21 @@ impl StorageHandle {
         preview: String,
     ) -> Result<(), StorageError> {
         self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = now_utc_iso8601();
             let cutoff = (chrono::Utc::now() - chrono::Duration::days(14))
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let _pruned = conn.execute(
+            let _pruned = tx.execute(
                 "DELETE FROM bot_forgotten_memory_hashes WHERE bot_id = ?1 AND created_at < ?2",
                 params![bot_id.0, cutoff],
             )?;
-            conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO bot_forgotten_memory_hashes
                     (bot_id, fact_hash, preview, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![bot_id.0, fact_hash, preview, now],
             )?;
+            tx.commit()?;
             Ok(())
         })
         .await

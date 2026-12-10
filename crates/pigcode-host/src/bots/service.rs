@@ -1157,10 +1157,34 @@ impl BotService {
             }
         }
 
-        let deleted = self.inner.storage.delete_bot(bot_id).await?;
-        // Re-stop after deleting the DB row so any concurrent reconcile/start_all that read the
-        // row before deletion cannot leave an orphaned connector driver or MCP child process.
+        let purged_threads = self
+            .inner
+            .storage
+            .delete_bot_returning_purged_threads(bot_id)
+            .await?;
+        let deleted = purged_threads.is_some();
+        // Re-stop connectors, re-revoke leases, and re-interrupt any threads created between the
+        // pre-delete snapshot and the SQLite commit so concurrent dispatches cannot survive deletion.
         self.inner.connector_manager.stop_for_bot(bot_id).await;
+        self.revoke_leases_for_bot(bot_id);
+        if let Some(ref post_tids) = purged_threads {
+            for tid in post_tids {
+                if !threads_to_clean.contains(tid) {
+                    threads_to_clean.push(tid.clone());
+                }
+            }
+        }
+        for tid in &threads_to_clean {
+            if let Err(err) = self.inner.scheduler.interrupt_run(tid, None).await {
+                debug!(
+                    bot_id = %bot_id.0,
+                    thread_id = %tid.0,
+                    error = %err,
+                    "best-effort post-delete run interrupt during delete_bot failed"
+                );
+            }
+            self.revoke_leases_for_thread(tid);
+        }
         for (wt_id, project_root, worktree_path, branch) in worktrees_to_cleanup {
             if let Err(err) = self.inner.storage.mark_worktree_deleted(wt_id).await {
                 tracing::debug!(%err, "failed to mark bot worktree deleted");
@@ -1320,14 +1344,12 @@ impl BotService {
             let svc_clone = self.clone();
             let scheduler = self.inner.scheduler.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    svc_clone
-                        .inner
-                        .connector_manager
-                        .reconcile_all_for_estop(&svc_clone)
-                        .await;
-                    for (thread_id, run_id) in unattended_runs {
-                        if let Err(err) = scheduler.interrupt_run(&thread_id, Some(&run_id)).await {
+                // Immediately interrupt all active unattended runs in parallel — never delay
+                // emergency run interruption behind connector driver shutdown timeouts.
+                for (thread_id, run_id) in unattended_runs {
+                    let sched = scheduler.clone();
+                    handle.spawn(async move {
+                        if let Err(err) = sched.interrupt_run(&thread_id, Some(&run_id)).await {
                             debug!(
                                 thread_id = %thread_id.0,
                                 run_id = %run_id.0,
@@ -1335,7 +1357,14 @@ impl BotService {
                                 "best-effort interrupt on ESTOP engagement failed"
                             );
                         }
-                    }
+                    });
+                }
+                handle.spawn(async move {
+                    svc_clone
+                        .inner
+                        .connector_manager
+                        .reconcile_all_for_estop(&svc_clone)
+                        .await;
                 });
             }
         } else {
@@ -1914,10 +1943,10 @@ impl BotService {
                 if let Err(err) = self
                     .inner
                     .storage
-                    .set_worktree_origin_thread(rollback.worktree_id.clone(), None)
+                    .unbind_claimed_side_task_worktree(&task.thread_id, &rollback.worktree_id)
                     .await
                 {
-                    debug!(%err, "failed to clear origin thread during shutdown worktree rollback");
+                    debug!(%err, "failed to unbind worktree during shutdown worktree rollback");
                 }
                 self.rollback_registered_worktree(rollback).await;
             }
@@ -1942,10 +1971,10 @@ impl BotService {
                 if let Err(clear_err) = self
                     .inner
                     .storage
-                    .set_worktree_origin_thread(rollback.worktree_id.clone(), None)
+                    .unbind_claimed_side_task_worktree(&task.thread_id, &rollback.worktree_id)
                     .await
                 {
-                    debug!(%clear_err, "failed to clear origin thread during failed side task rollback");
+                    debug!(%clear_err, "failed to unbind worktree during failed side task rollback");
                 }
                 self.rollback_registered_worktree(rollback).await;
             }
@@ -2878,12 +2907,33 @@ impl BotService {
                         servers: std::sync::RwLock::new(HashMap::new()),
                     });
 
+            // Re-verify live Bot state after async DB/skill I/O, then check ESTOP while holding
+            // `active_leases.lock()` so concurrent `set_estop(true)` (which sets the atomic ESTOP
+            // flag before locking `active_leases`) can never miss an in-flight unattended run.
+            if opts.initiator_kind != InitiatorKind::Person {
+                let fresh_bot = self.load_bot(&live_bot.id).await?;
+                ensure_bot_not_archived(&fresh_bot)?;
+                if let Err(err) = self.enforce_run_gates(&fresh_bot, opts.initiator_kind) {
+                    drop(lease);
+                    drop(relay_lease);
+                    return Err(err);
+                }
+            }
             {
                 let mut leases = self
                     .inner
                     .active_leases
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if opts.initiator_kind != InitiatorKind::Person {
+                    let estop = self.estop_status();
+                    if estop.engaged {
+                        drop(leases);
+                        drop(lease);
+                        drop(relay_lease);
+                        return Err(BotError::EstopEngaged(estop.reason));
+                    }
+                }
                 leases.insert(
                     run_id.clone(),
                     ActiveBotRunLease {
@@ -13538,6 +13588,310 @@ mod tests {
             "bot.updated_at must track newer home_thread activity (before={before_ts}, after={after_ts})"
         );
         assert_eq!(after_ts, future_ts);
+
+        env.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn code_review_approvals_uri_pathless_auto_connector_secret_clearing_and_delete_cleanup()
+    {
+        use crate::agents::RunApprovalPolicy;
+        use crate::agents::adapter::ApprovalRequest;
+        use crate::agents::approval::ApprovalPolicyDecision;
+        use pigcode_protocol::{
+            ApprovalPayload, BotConnectorDeleteParams, BotConnectorDirection, BotConnectorEventId,
+            BotConnectorEventStatus, BotConnectorKind, BotConnectorTransport,
+            BotConnectorUpsertParams, BotUnattendedPolicy,
+        };
+
+        let env = TestEnv::new().await;
+        let ws_root = env._profile_dir.path().join("workspace");
+        let excluded_dir = ws_root.join("secrets");
+        std::fs::create_dir_all(&excluded_dir).expect("create workspace/secrets");
+
+        let proj = env
+            .service
+            .storage()
+            .create_project(crate::storage::NewProject {
+                id: Some(ProjectId("proj_cr_sec".into())),
+                name: "Review Sec Repo".into(),
+                root_path: ws_root.to_string_lossy().into_owned(),
+                created_at: None,
+            })
+            .await
+            .expect("create project");
+
+        let created = env
+            .service
+            .create_bot(BotCreateParams {
+                name: "Sec Audit Bot".into(),
+                slug: Some("sec-audit-bot".into()),
+                title: String::new(),
+                description: String::new(),
+                avatar: BotAvatarConfig::default(),
+                default_agent_id: "mock".into(),
+                default_instance_id: None,
+                default_model_id: None,
+                permission_level: BotPermissionLevel::Workspace,
+                linked_project_ids: vec![proj.id.clone()],
+            })
+            .await
+            .expect("create bot");
+        let bot_id = created.summary.id.clone();
+        let home_tid = created.summary.home_thread_id.clone().expect("home thread");
+
+        let _ = env
+            .service
+            .update_bot(BotUpdateParams {
+                bot_id: bot_id.clone(),
+                name: None,
+                title: None,
+                description: None,
+                avatar: None,
+                default_agent_id: None,
+                default_instance_id: None,
+                default_model_id: None,
+                default_effort: None,
+                backup_models: None,
+                linked_project_ids: None,
+                excluded_folders: Some(vec![excluded_dir.to_string_lossy().into_owned()]),
+                permission_level: None,
+                external_action_policy: None,
+                unattended_policy: Some(BotUnattendedPolicy::Auto),
+                code_task_worktree_mode: None,
+                max_concurrent_tasks: None,
+                memory_mode: None,
+                tool_grants: None,
+                notify_policy: None,
+                paused: None,
+            })
+            .await
+            .expect("update bot");
+
+        let policy_hook = crate::bots::approvals::BotRunApprovalPolicy {
+            service: env.service.clone(),
+            bot_id: bot_id.clone(),
+            initiator: InitiatorKind::Routine,
+            initiator_ref: None,
+            root_run_id: None,
+            handoff_depth: 0,
+            handoff_cap: None,
+        };
+        let run_id = RunId("run_cr_sec_1".into());
+
+        // 1. `file://` URI & `"uri"` key targeting an excluded folder MUST be denied.
+        let excluded_file = excluded_dir.join("id_rsa");
+        let file_uri = format!("file://{}", excluded_file.display());
+        let uri_req = ApprovalRequest {
+            agent_request_id: None,
+            payload: ApprovalPayload {
+                tool_name: "Read".into(),
+                summary: None,
+                command: None,
+                input: Some(serde_json::json!({ "uri": file_uri })),
+                risk_level: None,
+                allows_session_grant: false,
+            },
+            permission_suggestions: None,
+            is_mode_switch: false,
+            forbid_auto_approve: false,
+        };
+        assert!(
+            matches!(
+                policy_hook.evaluate(&home_tid, &run_id, &uri_req).await,
+                ApprovalPolicyDecision::Deny(_)
+            ),
+            "file:// URI in `uri` key targeting excluded_folders must be DENIED"
+        );
+
+        // 2. Pathless Edit (Codex v2 `item/fileChange/requestApproval` with `{}`) MUST fail closed
+        //    even under `unattended_policy = Auto` when workspace/excluded boundaries are active.
+        let pathless_edit = ApprovalRequest {
+            agent_request_id: None,
+            payload: ApprovalPayload {
+                tool_name: "Edit".into(),
+                summary: Some("修改工作区文件".into()),
+                command: None,
+                input: Some(serde_json::json!({})),
+                risk_level: Some("medium".into()),
+                allows_session_grant: false,
+            },
+            permission_suggestions: None,
+            is_mode_switch: false,
+            forbid_auto_approve: false,
+        };
+        assert!(
+            matches!(
+                policy_hook
+                    .evaluate(&home_tid, &run_id, &pathless_edit)
+                    .await,
+                ApprovalPolicyDecision::Deny(_)
+            ),
+            "pathless Edit under Workspace + Auto must fail closed instead of AutoAllow"
+        );
+
+        // 3. Patch payload targeting excluded_folders via `*** Update File:` MUST be denied.
+        let patch_req = ApprovalRequest {
+            agent_request_id: None,
+            payload: ApprovalPayload {
+                tool_name: "ApplyPatch".into(),
+                summary: None,
+                command: None,
+                input: Some(serde_json::json!({
+                    "patch": format!(
+                        "*** Begin Patch\n*** Update File: {}\n@@\n+leak\n*** End Patch",
+                        excluded_file.display()
+                    )
+                })),
+                risk_level: Some("medium".into()),
+                allows_session_grant: false,
+            },
+            permission_suggestions: None,
+            is_mode_switch: false,
+            forbid_auto_approve: false,
+        };
+        assert!(
+            matches!(
+                policy_hook.evaluate(&home_tid, &run_id, &patch_req).await,
+                ApprovalPolicyDecision::Deny(_)
+            ),
+            "patch targeting excluded folder must be DENIED"
+        );
+
+        // 4. Switching connector `kind` in place MUST clear prior-kind sealed secrets so an old
+        //    Telegram bot_token is never leaked to a newly configured Webhook URL.
+        let tg = env
+            .service
+            .upsert_bot_connector(BotConnectorUpsertParams {
+                bot_id: bot_id.clone(),
+                connector_id: None,
+                kind: BotConnectorKind::Telegram,
+                transport: Some(BotConnectorTransport::Outbound),
+                name: "TG".into(),
+                enabled: false,
+                outbound_url: None,
+                clear_outbound_url: false,
+                app_id: None,
+                app_secret: None,
+                app_token: None,
+                clear_app_secret: false,
+                clear_app_token: false,
+                chat_target: None,
+                allowed_senders: Vec::new(),
+                group_mention_only: true,
+                signing_secret: None,
+                bot_token: Some("123456789:AAH_secret_telegram_token_1234567890".into()),
+                clear_signing_secret: false,
+                clear_bot_token: false,
+                mcp_command: None,
+                mcp_args: Vec::new(),
+                auto_reply: true,
+            })
+            .await
+            .expect("create telegram connector")
+            .connector;
+        assert!(tg.has_bot_token);
+
+        let switched = env
+            .service
+            .upsert_bot_connector(BotConnectorUpsertParams {
+                bot_id: bot_id.clone(),
+                connector_id: Some(tg.id.clone()),
+                kind: BotConnectorKind::Webhook,
+                transport: Some(BotConnectorTransport::Webhook),
+                name: "Now Webhook".into(),
+                enabled: false,
+                outbound_url: Some("https://hooks.example.com/notify".into()),
+                clear_outbound_url: false,
+                app_id: None,
+                app_secret: None,
+                app_token: None,
+                clear_app_secret: false,
+                clear_app_token: false,
+                chat_target: None,
+                allowed_senders: Vec::new(),
+                group_mention_only: true,
+                signing_secret: None,
+                bot_token: None,
+                clear_signing_secret: false,
+                clear_bot_token: false,
+                mcp_command: None,
+                mcp_args: Vec::new(),
+                auto_reply: true,
+            })
+            .await
+            .expect("switch kind to webhook")
+            .connector;
+        assert!(
+            !switched.has_bot_token,
+            "switching connector kind in place MUST NOT carry forward old Telegram bot_token"
+        );
+
+        // 5. Deleting a connector cancels pending outbound deliveries and their open NeedsYou items.
+        let (parked_item, _) = env
+            .service
+            .storage()
+            .park_connector_outbound_approval(
+                &env.service.host_id(),
+                crate::storage::NewBotItem {
+                    bot_id: bot_id.clone(),
+                    title: "外发确认".into(),
+                    description: "test".into(),
+                    status: BotItemStatus::NeedsYou,
+                    source: "connector-outbound".into(),
+                    thread_id: None,
+                    question: Some(BotItemQuestion {
+                        prompt: "确认发送？".into(),
+                        options: vec!["发送".into(), "取消".into()],
+                        recommended_index: Some(0),
+                        allow_free_text: false,
+                    }),
+                    wait_reason: Some("connector-outbound".into()),
+                },
+                switched.id.clone(),
+                "hello".into(),
+                "fp_test".into(),
+                None,
+                None,
+                crate::storage::NewBotConnectorEvent {
+                    id: BotConnectorEventId("cev_cr_1".into()),
+                    connector_id: switched.id.clone(),
+                    bot_id: bot_id.clone(),
+                    direction: BotConnectorDirection::Outbound,
+                    status: BotConnectorEventStatus::ParkedNeedsYou,
+                    external_event_id: None,
+                    sender_label: None,
+                    summary: "parked".into(),
+                    thread_id: None,
+                    run_id: None,
+                    error_for_connector: None,
+                },
+            )
+            .await
+            .expect("park pending delivery");
+        assert_eq!(parked_item.status, BotItemStatus::NeedsYou);
+
+        let del = env
+            .service
+            .delete_bot_connector(BotConnectorDeleteParams {
+                bot_id: bot_id.clone(),
+                connector_id: switched.id.clone(),
+            })
+            .await
+            .expect("delete connector");
+        assert!(del.deleted);
+        let item_after = env
+            .service
+            .storage()
+            .get_bot_item(&parked_item.id)
+            .await
+            .expect("get item")
+            .expect("item exists");
+        assert_eq!(
+            item_after.status,
+            BotItemStatus::Canceled,
+            "deleting connector must cancel orphaned NeedsYou outbound delivery approval item"
+        );
 
         env.shutdown().await;
     }

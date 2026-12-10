@@ -160,9 +160,14 @@ struct CompletedTurnDigest {
 fn extract_completed_skill_digests(
     thread_id: &ThreadId,
     events: &[pigcode_protocol::ThreadEvent],
-) -> Vec<CompletedTurnDigest> {
+) -> (
+    Vec<CompletedTurnDigest>,
+    Option<(u64, Option<pigcode_protocol::RunId>)>,
+) {
     let mut digests = Vec::new();
     let mut current_goal: Option<String> = None;
+    let mut current_start_seq: Option<u64> = None;
+    let mut current_run_id: Option<pigcode_protocol::RunId> = None;
     let mut current_steps: Vec<String> = Vec::new();
 
     for ev in events {
@@ -170,6 +175,8 @@ fn extract_completed_skill_digests(
             ThreadEventPayload::MessageUser { text, .. } => {
                 // Only emit completed skill digests on explicit `RunCompleted`, never mid-turn.
                 current_goal = None;
+                current_start_seq = None;
+                current_run_id = None;
                 current_steps.clear();
                 let cleaned = text.lines().next().unwrap_or("").trim();
                 if !cleaned.is_empty()
@@ -178,6 +185,8 @@ fn extract_completed_skill_digests(
                     && !contains_likely_secret(text)
                 {
                     current_goal = Some(truncate_chars(cleaned, 120));
+                    current_start_seq = Some(ev.seq);
+                    current_run_id = ev.run_id.clone();
                 }
             }
             ThreadEventPayload::ToolCompleted {
@@ -208,15 +217,24 @@ fn extract_completed_skill_digests(
                 } else {
                     current_steps.clear();
                 }
+                current_start_seq = None;
+                current_run_id = None;
             }
             ThreadEventPayload::RunFailed { .. } | ThreadEventPayload::RunInterrupted { .. } => {
                 current_goal = None;
+                current_start_seq = None;
+                current_run_id = None;
                 current_steps.clear();
             }
             _ => {}
         }
     }
-    digests
+    let open_turn = current_goal
+        .is_some()
+        .then_some(current_start_seq)
+        .flatten()
+        .map(|seq| (seq, current_run_id));
+    (digests, open_turn)
 }
 
 fn render_distilled_skill_body(goal: &str, steps: &[String]) -> (String, String, String, String) {
@@ -592,12 +610,52 @@ impl BotService {
 
             let mut digests_by_end_seq: std::collections::HashMap<u64, Vec<CompletedTurnDigest>> =
                 std::collections::HashMap::new();
+            let mut open_turn_hold_seq: Option<u64> = None;
             if params.include_skills {
-                for digest in extract_completed_skill_digests(&tid, &person_events) {
+                let (digests, open_turn) = extract_completed_skill_digests(&tid, &person_events);
+                for digest in digests {
                     digests_by_end_seq
                         .entry(digest.end_seq)
                         .or_default()
                         .push(digest);
+                }
+                if let Some((open_seq, open_run_id)) = open_turn {
+                    let hold_for_page_split =
+                        page.has_more && open_seq > cursor_seq.saturating_add(1);
+                    let hold_for_active_run = if !page.has_more {
+                        let is_non_terminal = |status: pigcode_protocol::RunStatus| {
+                            !matches!(
+                                status,
+                                pigcode_protocol::RunStatus::Completed
+                                    | pigcode_protocol::RunStatus::Failed
+                                    | pigcode_protocol::RunStatus::Interrupted
+                            )
+                        };
+                        let run_still_open = if let Some(ref rid) = open_run_id {
+                            self.storage()
+                                .get_run(rid.clone())
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|run| is_non_terminal(run.status))
+                        } else {
+                            false
+                        };
+                        run_still_open
+                            || self
+                                .storage()
+                                .list_runs_for_thread(tid.clone())
+                                .await
+                                .ok()
+                                .is_some_and(|runs| {
+                                    runs.into_iter().any(|run| is_non_terminal(run.status))
+                                })
+                    } else {
+                        false
+                    };
+                    if hold_for_page_split || hold_for_active_run {
+                        open_turn_hold_seq = Some(open_seq.saturating_sub(1));
+                    }
                 }
             }
 
@@ -729,6 +787,10 @@ impl BotService {
                     break;
                 }
                 processed_seq = ev.seq;
+            }
+
+            if let Some(hold_cap) = open_turn_hold_seq {
+                processed_seq = processed_seq.min(hold_cap);
             }
 
             if processed_seq > cursor_seq {

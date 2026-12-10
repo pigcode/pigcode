@@ -308,7 +308,7 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
     let attention_members: Vec<(BotSummary, u32)> = member_bots
         .iter()
         .filter_map(|mb| {
-            let cnt = state.bot_attention_count(&channel.host_id, &mb.id);
+            let cnt = state.bot_blocking_approval_count(&channel.host_id, &mb.id);
             (cnt > 0).then(|| (mb.clone(), cnt))
         })
         .collect();

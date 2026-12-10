@@ -215,7 +215,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(fav_btn)
+        .child(instant_interactive(fav_btn))
         .child(el().w(22.0).h(1.0).my(2.0).fill(t.hairline).a11y_hidden());
 
     for inst in &options {
@@ -508,7 +508,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                         .color(t.text_muted),
                 );
             }
-            trailing = trailing.child(star_btn);
+            trailing = trailing.child(instant_interactive(star_btn));
 
             let mut row_el = row()
                 .key(row_key)
@@ -580,7 +580,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             if !item.available {
                 row_el = row_el.opacity(0.65);
             }
-            list_col = list_col.child(row_el);
+            list_col = list_col.child(instant_interactive(row_el));
         }
     }
 
@@ -1468,7 +1468,7 @@ fn mount_schedule_model_picker_popover(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(fav_btn)
+        .child(instant_interactive(fav_btn))
         .child(el().w(22.0).h(1.0).my(2.0).fill(t.hairline).a11y_hidden());
 
     for inst in options {
@@ -1568,7 +1568,7 @@ fn mount_schedule_model_picker_popover(
             ),
         );
     if !query_raw.is_empty() {
-        search_bar = search_bar.child(
+        search_bar = search_bar.child(instant_interactive(
             el().key("schedule-model-picker-search-clear")
                 .role("button")
                 .label("清空搜索")
@@ -1581,7 +1581,7 @@ fn mount_schedule_model_picker_popover(
                     s.home_schedules.model_picker_search.replace_text("");
                 })
                 .child(icon(&icons::CLOSE, 10.5).color(t.text_muted)),
-        );
+        ));
     }
 
     let rows = collect_picker_rows(state, options, &active_tab, &query);
@@ -1614,7 +1614,7 @@ fn mount_schedule_model_picker_popover(
                         .font(t.ty_caption)
                         .color(t.text_muted),
                 )
-                .child(
+                .child(instant_interactive(
                     el().key("schedule-model-picker-open-settings")
                         .role("button")
                         .h(26.0)
@@ -1635,7 +1635,7 @@ fn mount_schedule_model_picker_popover(
                                 .font(t.ty_caption)
                                 .color(t.text_primary),
                         ),
-                ),
+                )),
         );
     } else if rows.is_empty() {
         let empty_msg = if active_tab == FAVORITES_TAB && query.is_empty() {
@@ -1763,7 +1763,7 @@ fn mount_schedule_model_picker_popover(
                         .color(t.text_muted),
                 );
             }
-            trailing = trailing.child(star_btn);
+            trailing = trailing.child(instant_interactive(star_btn));
 
             let mut row_el = row()
                 .key(row_key)
@@ -1839,7 +1839,7 @@ fn mount_schedule_model_picker_popover(
             if !item.available {
                 row_el = row_el.opacity(0.65);
             }
-            list_col = list_col.child(row_el);
+            list_col = list_col.child(instant_interactive(row_el));
         }
     }
 
@@ -2287,7 +2287,7 @@ pub fn mount_bot_model_picker_popover(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(fav_btn)
+        .child(instant_interactive(fav_btn))
         .child(el().w(22.0).h(1.0).my(2.0).fill(t.hairline).a11y_hidden());
 
     for inst in &options {
@@ -2387,7 +2387,7 @@ pub fn mount_bot_model_picker_popover(
             ),
         );
     if !query_raw.is_empty() {
-        search_bar = search_bar.child(
+        search_bar = search_bar.child(instant_interactive(
             el().key(format!("{key_prefix}-search-clear"))
                 .role("button")
                 .label("清空搜索")
@@ -2400,7 +2400,7 @@ pub fn mount_bot_model_picker_popover(
                     s.bots.model_picker_search.replace_text("");
                 })
                 .child(icon(&icons::CLOSE, 10.5).color(t.text_muted)),
-        );
+        ));
     }
 
     let rows = collect_picker_rows(state, &options, &active_tab, &query);
@@ -2459,7 +2459,11 @@ pub fn mount_bot_model_picker_popover(
                 effort: None,
             };
             let is_current = if is_backup {
-                backups_slice.contains(&candidate_backup)
+                backups_slice.iter().any(|b| {
+                    b.agent_id == candidate_backup.agent_id
+                        && b.instance_id == candidate_backup.instance_id
+                        && b.model_id == candidate_backup.model_id
+                })
             } else {
                 bot.default_instance_id.as_deref() == Some(item.instance_id.as_str())
                     && bot.default_model_id == item.model_id
@@ -2547,7 +2551,7 @@ pub fn mount_bot_model_picker_popover(
                         .color(t.text_primary),
                 );
             }
-            trailing = trailing.child(star_btn);
+            trailing = trailing.child(instant_interactive(star_btn));
 
             let mut row_el = row()
                 .key(row_key)
