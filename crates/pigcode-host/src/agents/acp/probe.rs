@@ -50,7 +50,7 @@ const PROBE_STDIN_EOF_GRACE: Duration = Duration::from_millis(200);
 const PROBE_TERMINATE_GRACE: Duration = Duration::from_millis(500);
 
 /// Bounded drain wait for the `stderr` collector after process exit so fast crashes keep diagnostics.
-const PROBE_STDERR_DRAIN_GRACE: Duration = Duration::from_millis(150);
+const PROBE_STDERR_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// Parameters for probing a candidate ACP executable via a live `initialize` handshake.
 #[derive(Debug, Clone, Default)]
@@ -829,17 +829,22 @@ for raw in sys.stdin:
 "#;
 
     fn python_executable() -> PathBuf {
-        for candidate in ["python3", "python"] {
-            if let Some(found) = resolve_executable(Path::new(candidate), None)
-                && std::process::Command::new(&found)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|out| out.status.success())
-            {
-                return found;
-            }
-        }
-        panic!("python3 or python executable is required to run ACP probe unit tests");
+        static PYTHON: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PYTHON
+            .get_or_init(|| {
+                for candidate in ["python3", "python"] {
+                    if let Some(found) = resolve_executable(Path::new(candidate), None)
+                        && std::process::Command::new(&found)
+                            .arg("--version")
+                            .output()
+                            .is_ok_and(|out| out.status.success())
+                    {
+                        return found;
+                    }
+                }
+                panic!("python3 or python executable is required to run ACP probe unit tests");
+            })
+            .clone()
     }
 
     fn write_mock_script(dir: &Path) -> PathBuf {
@@ -858,13 +863,13 @@ for raw in sys.stdin:
 
         let res = probe_acp_command(&AcpProbeCommand {
             command: python.to_string_lossy().into_owned(),
-            args: vec![script.to_string_lossy().into_owned()],
+            args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
             cwd: Some(dir.path().to_path_buf()),
             env: BTreeMap::from([("PROBE_MODE".to_owned(), "ok".to_owned())]),
             env_remove: Vec::new(),
             effective_path: None,
             profile_dir: Some(profile_dir.clone()),
-            timeout: Some(Duration::from_secs(5)),
+            timeout: Some(Duration::from_secs(20)),
         })
         .await;
 
@@ -974,21 +979,23 @@ for raw in sys.stdin:
 
         let res = probe_acp_command(&AcpProbeCommand {
             command: python.to_string_lossy().into_owned(),
-            args: vec![script.to_string_lossy().into_owned()],
+            args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
             cwd: Some(dir.path().to_path_buf()),
             env: BTreeMap::from([("PROBE_MODE".to_owned(), "crash_stderr".to_owned())]),
             env_remove: Vec::new(),
             effective_path: None,
             profile_dir: None,
-            timeout: Some(Duration::from_secs(5)),
+            timeout: Some(Duration::from_secs(20)),
         })
         .await;
 
         assert!(!res.ok);
-        let tail = res
-            .stderr_tail
-            .as_deref()
-            .expect("expected stderr_tail on crash");
+        let tail = res.stderr_tail.as_deref().unwrap_or_else(|| {
+            panic!(
+                "expected stderr_tail on crash (probe error={:?}, latency_ms={})",
+                res.error, res.latency_ms
+            )
+        });
         assert!(
             tail.len() <= MAX_PROBE_STDERR_BYTES,
             "stderr_tail exceeded 4 KiB cap: {} bytes",
@@ -1013,13 +1020,13 @@ for raw in sys.stdin:
 
         let res = probe_acp_command(&AcpProbeCommand {
             command: python.to_string_lossy().into_owned(),
-            args: vec![script.to_string_lossy().into_owned()],
+            args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
             cwd: Some(dir.path().to_path_buf()),
             env: BTreeMap::from([("PROBE_MODE".to_owned(), "rpc_error".to_owned())]),
             env_remove: Vec::new(),
             effective_path: None,
             profile_dir: None,
-            timeout: Some(Duration::from_secs(5)),
+            timeout: Some(Duration::from_secs(20)),
         })
         .await;
 

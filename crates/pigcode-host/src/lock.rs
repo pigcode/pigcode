@@ -31,7 +31,21 @@ pub const LOCK_FILE_NAME: &str = HOST_LOCK_FILE_NAME;
 const CLEANUP_LOCK_FILE_NAME: &str = ".host.lock.cleanup";
 
 /// Maximum attempts to acquire `host.lock` under contention or stale-lock recovery.
-const MAX_ACQUIRE_ATTEMPTS: usize = 16;
+const MAX_ACQUIRE_ATTEMPTS: usize = 32;
+
+/// On Windows NTFS, unlinking a file while another thread briefly holds a read handle puts the
+/// path in `STATUS_DELETE_PENDING`, causing concurrent `hard_link` / `open` / `remove_file` calls
+/// to transiently fail with `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32), or
+/// `ERROR_LOCK_VIOLATION` (33). Treat those as retryable contention during lock acquisition.
+#[cfg(windows)]
+fn is_windows_transient_lock_race(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+const fn is_windows_transient_lock_race(_err: &io::Error) -> bool {
+    false
+}
 
 /// Age after which a leftover `.host.lock.cleanup` file is assumed abandoned by a crashed process.
 const STALE_CLEANUP_LOCK_AGE: Duration = Duration::from_secs(5);
@@ -172,25 +186,40 @@ impl HostLockGuard {
         payload.push(b'\n');
 
         for attempt in 0..MAX_ACQUIRE_ATTEMPTS {
-            match create_private_file_exclusive(&lock_path, &payload).map_err(|source| {
-                LockError::Io {
-                    path: lock_path.clone(),
-                    source,
-                }
-            })? {
-                ExclusiveCreateOutcome::Created => {
+            match create_private_file_exclusive(&lock_path, &payload) {
+                Ok(ExclusiveCreateOutcome::Created) => {
                     return Ok(Self {
                         lock_path,
                         record,
                         released: false,
                     });
                 }
-                ExclusiveCreateOutcome::AlreadyExists => {}
+                Ok(ExclusiveCreateOutcome::AlreadyExists) => {}
+                Err(source)
+                    if is_windows_transient_lock_race(&source)
+                        && attempt + 1 < MAX_ACQUIRE_ATTEMPTS =>
+                {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                Err(source) => {
+                    return Err(LockError::Io {
+                        path: lock_path,
+                        source,
+                    });
+                }
             }
 
             let existing_raw = match fs::read(&lock_path) {
                 Ok(bytes) => bytes,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(source)
+                    if is_windows_transient_lock_race(&source)
+                        && attempt + 1 < MAX_ACQUIRE_ATTEMPTS =>
+                {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
                 Err(source) => {
                     return Err(LockError::Io {
                         path: lock_path,
@@ -494,6 +523,9 @@ fn replace_stale_lock_coordinated(
             _ => false,
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(source) if is_windows_transient_lock_race(&source) => {
+            return Ok(StaleReplaceOutcome::Retry);
+        }
         Err(source) => {
             return Err(LockError::Io {
                 path: lock_path.to_path_buf(),
@@ -509,6 +541,9 @@ fn replace_stale_lock_coordinated(
     match fs::remove_file(lock_path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(source) if is_windows_transient_lock_race(&source) => {
+            return Ok(StaleReplaceOutcome::Retry);
+        }
         Err(source) => {
             return Err(LockError::Io {
                 path: lock_path.to_path_buf(),
@@ -517,12 +552,14 @@ fn replace_stale_lock_coordinated(
         }
     }
 
-    match create_private_file_exclusive(lock_path, new_payload).map_err(|source| LockError::Io {
-        path: lock_path.to_path_buf(),
-        source,
-    })? {
-        ExclusiveCreateOutcome::Created => Ok(StaleReplaceOutcome::Acquired),
-        ExclusiveCreateOutcome::AlreadyExists => Ok(StaleReplaceOutcome::Retry),
+    match create_private_file_exclusive(lock_path, new_payload) {
+        Ok(ExclusiveCreateOutcome::Created) => Ok(StaleReplaceOutcome::Acquired),
+        Ok(ExclusiveCreateOutcome::AlreadyExists) => Ok(StaleReplaceOutcome::Retry),
+        Err(source) if is_windows_transient_lock_race(&source) => Ok(StaleReplaceOutcome::Retry),
+        Err(source) => Err(LockError::Io {
+            path: lock_path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -554,6 +591,7 @@ fn try_acquire_cleanup_lock(cleanup_path: &Path) -> Result<Option<TempFileGuard>
             }
             Ok(None)
         }
+        Err(source) if is_windows_transient_lock_race(&source) => Ok(None),
         Err(source) => Err(LockError::Io {
             path: cleanup_path.to_path_buf(),
             source,
