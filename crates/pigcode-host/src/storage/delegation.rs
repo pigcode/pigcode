@@ -240,6 +240,32 @@ const DELEGATED_TASK_SELECT_COLS: &str = "
     completed_at
 ";
 
+const DELEGATED_TASK_SELECT_COLS_PREFIXED: &str = "
+    dt.id,
+    dt.parent_thread_id,
+    dt.parent_run_id,
+    dt.child_thread_id,
+    dt.child_run_id,
+    dt.tool_call_id,
+    dt.command_id,
+    dt.title,
+    dt.role,
+    dt.target_agent_id,
+    dt.target_instance_id,
+    dt.target_model_id,
+    dt.isolation,
+    dt.worktree_id,
+    dt.depth,
+    dt.status,
+    dt.completion_wake,
+    dt.delivery_state,
+    dt.result_summary,
+    dt.error_message,
+    dt.created_at,
+    dt.updated_at,
+    dt.completed_at
+";
+
 fn row_to_delegated_task(row: &Row<'_>) -> Result<DelegatedTaskRecord, StorageError> {
     let status_raw: String = row.get(15)?;
     let wake_raw: String = row.get(16)?;
@@ -843,22 +869,192 @@ impl StorageHandle {
         .await
     }
 
-    /// Monotonically upgrades `completion_wake` from `settled_only` to `always` (never downgrades).
-    pub async fn upgrade_delegated_task_wake_to_always(
+    /// Updates `child_run_id` and non-terminal `status` ONLY while the task has not already
+    /// settled into a terminal state (`completed` / `failed` / `cancelled` / `interrupted`),
+    /// preventing a fast-finishing child run from being overwritten back to `running`.
+    pub async fn update_delegated_task_if_non_terminal(
         &self,
         id: String,
+        child_run_id: RunId,
+        status: DelegatedTaskStatus,
     ) -> Result<bool, StorageError> {
         self.run(move |conn| {
             let now = now_utc_iso8601();
             let updated = conn
                 .execute(
                     "UPDATE delegated_tasks
-                     SET completion_wake = 'always', updated_at = ?2
-                     WHERE id = ?1 AND completion_wake != 'always'",
-                    params![id, now],
+                     SET child_run_id = ?2,
+                         status = ?3,
+                         updated_at = ?4
+                     WHERE id = ?1
+                       AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')",
+                    params![
+                        id,
+                        child_run_id.0,
+                        delegated_task_status_to_str(status),
+                        now,
+                    ],
                 )
                 .map_err(|e| map_sqlite_err(e, "delegated_task"))?;
             Ok(updated > 0)
+        })
+        .await
+    }
+
+    /// Reactivates a delegated task when a direct run starts on its child thread (e.g. human
+    /// follow-up or retry from Desktop UI, or a grandchild wakeup).
+    ///
+    /// - If the task was already terminal, transitions it back to `initial_status` with
+    ///   `delivery_state = 'acknowledged'` so UI progress & summary update cleanly without
+    ///   triggering an unexpected parent LLM wakeup.
+    /// - If the task is still non-terminal (e.g. grandchild wakeup while parent is waiting),
+    ///   refreshes `child_run_id` and `status` while preserving `delivery_state` and
+    ///   `completion_wake`.
+    pub async fn reactivate_delegated_task_for_direct_run(
+        &self,
+        child_thread_id: ThreadId,
+        child_run_id: RunId,
+        initial_status: DelegatedTaskStatus,
+    ) -> Result<Option<DelegatedTaskRecord>, StorageError> {
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let sql = format!(
+                "SELECT {DELEGATED_TASK_SELECT_COLS} FROM delegated_tasks
+                 WHERE child_thread_id = ?1 LIMIT 1"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query([child_thread_id.0.as_str()])?;
+            let current = match rows.next()? {
+                Some(row) => Some(row_to_delegated_task(row)?),
+                None => None,
+            };
+            drop(rows);
+            drop(stmt);
+
+            let Some(mut task) = current else {
+                return Ok(None);
+            };
+            let now = now_utc_iso8601();
+            task.child_run_id = Some(child_run_id);
+            if task.status.is_terminal() {
+                task.status = initial_status;
+                task.delivery_state = DelegationDeliveryState::Acknowledged;
+                task.error_message = None;
+                task.completed_at = None;
+            } else {
+                task.status = initial_status;
+            }
+            task.updated_at = now;
+
+            tx.execute(
+                "UPDATE delegated_tasks
+                 SET child_run_id = ?2,
+                     status = ?3,
+                     delivery_state = ?4,
+                     error_message = ?5,
+                     completed_at = ?6,
+                     updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    task.id,
+                    task.child_run_id.as_ref().map(|r| r.0.as_str()),
+                    delegated_task_status_to_str(task.status),
+                    task.delivery_state.as_str(),
+                    task.error_message,
+                    task.completed_at,
+                    task.updated_at,
+                ],
+            )
+            .map_err(|e| map_sqlite_err(e, "delegated_task"))?;
+            tx.commit()?;
+            Ok(Some(task))
+        })
+        .await
+    }
+
+    /// Monotonically upgrades `completion_wake` from `settled_only` to `always` (never downgrades).
+    ///
+    /// Returns `Some(parent_thread_id)` if the task is ALREADY in a terminal state with
+    /// `delivery_state = 'pending'` (meaning the reactor's earlier settle pass skipped wakeup while
+    /// `completion_wake` was still `'settled_only'` and the caller should immediately trigger a
+    /// cohort wakeup sweep for `parent_thread_id`).
+    pub async fn upgrade_delegated_task_wake_to_always(
+        &self,
+        id: String,
+    ) -> Result<Option<ThreadId>, StorageError> {
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            tx.execute(
+                "UPDATE delegated_tasks
+                 SET completion_wake = 'always', updated_at = ?2
+                 WHERE id = ?1 AND completion_wake != 'always'",
+                params![id, now],
+            )
+            .map_err(|e| map_sqlite_err(e, "delegated_task"))?;
+            let ready_parent: Option<String> = tx
+                .query_row(
+                    "SELECT parent_thread_id FROM delegated_tasks
+                     WHERE id = ?1
+                       AND completion_wake = 'always'
+                       AND delivery_state = 'pending'
+                       AND status IN ('completed', 'failed', 'cancelled', 'interrupted')",
+                    [id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            tx.commit()?;
+            Ok(ready_parent.map(ThreadId))
+        })
+        .await
+    }
+
+    /// Lists distinct `parent_thread_id` values that currently have terminal, wake-eligible
+    /// delegated tasks waiting in `delivery_state = 'pending'`.
+    pub async fn list_parents_with_pending_wake_tasks(
+        &self,
+    ) -> Result<Vec<ThreadId>, StorageError> {
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT parent_thread_id FROM delegated_tasks
+                 WHERE completion_wake = 'always'
+                   AND delivery_state = 'pending'
+                   AND status IN ('completed', 'failed', 'cancelled', 'interrupted')",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut parents = Vec::new();
+            while let Some(row) = rows.next()? {
+                parents.push(ThreadId(row.get(0)?));
+            }
+            Ok(parents)
+        })
+        .await
+    }
+
+    /// Finds non-terminal `delegated_tasks` whose `child_run_id` has already settled to a terminal
+    /// status in `runs` (used by `DelegationReactor` to recover after a broadcast lag).
+    pub async fn list_unsettled_tasks_with_terminal_runs(
+        &self,
+    ) -> Result<Vec<(DelegatedTaskRecord, pigcode_protocol::RunStatus)>, StorageError> {
+        self.run(move |conn| {
+            let sql = format!(
+                "SELECT {DELEGATED_TASK_SELECT_COLS_PREFIXED}, r.status
+                 FROM delegated_tasks dt
+                 JOIN runs r ON r.id = dt.child_run_id
+                 WHERE dt.status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+                   AND r.status IN ('completed', 'failed', 'interrupted')
+                 ORDER BY dt.created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let task = row_to_delegated_task(row)?;
+                let run_status_raw: String = row.get(23)?;
+                let run_status = super::run_status_from_str(&run_status_raw)?;
+                out.push((task, run_status));
+            }
+            Ok(out)
         })
         .await
     }
@@ -961,8 +1157,25 @@ impl StorageHandle {
             .await
     }
 
-    /// Walks `threads.parent_thread_id` ancestors to compute the nesting depth of `thread_id`
-    /// (`0` for root threads, `1` for direct children, etc., bounded against cycles).
+    /// Returns `true` if `thread_id` is a host-delegated subagent child recorded in
+    /// `delegated_tasks` (returns `false` for `thread.fork` branches and Bot child threads).
+    pub async fn is_delegated_child_thread(&self, thread_id: ThreadId) -> Result<bool, StorageError> {
+        self.run(move |conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM delegated_tasks WHERE child_thread_id = ?1 LIMIT 1",
+                    [thread_id.0.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+        .await
+    }
+
+    /// Walks `delegated_tasks(child_thread_id -> parent_thread_id)` ancestors to compute the
+    /// cross-agent delegation nesting depth of `thread_id` (`0` for root, forked, and Bot threads;
+    /// `1` for direct delegated children, etc., bounded against cycles).
     pub async fn compute_thread_delegation_depth(
         &self,
         thread_id: ThreadId,
@@ -971,14 +1184,14 @@ impl StorageHandle {
             let mut depth: u8 = 0;
             let mut current = thread_id.0;
             for _ in 0..16 {
-                let parent: Option<Option<String>> = conn
+                let parent: Option<String> = conn
                     .query_row(
-                        "SELECT parent_thread_id FROM threads WHERE id = ?1",
+                        "SELECT parent_thread_id FROM delegated_tasks WHERE child_thread_id = ?1",
                         [current.as_str()],
                         |row| row.get(0),
                     )
                     .optional()?;
-                match parent.flatten() {
+                match parent {
                     Some(pid) if !pid.is_empty() && pid != current => {
                         depth = depth.saturating_add(1);
                         current = pid;

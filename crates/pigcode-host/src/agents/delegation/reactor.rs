@@ -26,6 +26,12 @@ use crate::storage::{
 /// Debounce window used to batch multiple concurrent child completions into a single parent wakeup.
 const COHORT_WAKE_DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// Backoff delay before retrying a transiently failed parent wakeup enqueue (e.g. queue full).
+const WAKEUP_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Maximum bounded retries for a transiently failed parent wakeup enqueue.
+const MAX_WAKEUP_RETRIES: u8 = 3;
+
 /// Maximum character length of a delegated task summary embedded into timeline cards / task views.
 const MAX_SUMMARY_CHARS: usize = 4_000;
 
@@ -63,7 +69,15 @@ impl DelegationReactor {
                                 .await;
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                debug!(skipped, "delegation reactor lagged on host event bus");
+                                warn!(
+                                    skipped,
+                                    "delegation reactor lagged on host event bus; reconciling unsettled tasks and pending wakeups"
+                                );
+                                reconcile_after_bus_lag(
+                                    Arc::clone(&service),
+                                    Arc::clone(&scheduled_parents),
+                                )
+                                .await;
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
@@ -296,6 +310,52 @@ async fn settle_child_run(
     schedule_cohort_wakeup(service, scheduled_parents, task.parent_thread_id.clone());
 }
 
+/// Reconciles any delegated tasks whose child runs settled while the reactor lagged on the
+/// broadcast bus, and triggers cohort wakeups for any parent with pending wake-eligible tasks.
+async fn reconcile_after_bus_lag(
+    service: Arc<DelegationService>,
+    scheduled_parents: Arc<Mutex<HashSet<ThreadId>>>,
+) {
+    if let Ok(unsettled) = service
+        .storage()
+        .list_unsettled_tasks_with_terminal_runs()
+        .await
+    {
+        for (task, run_status) in unsettled {
+            settle_child_run(
+                Arc::clone(&service),
+                Arc::clone(&scheduled_parents),
+                &task.child_thread_id,
+                task.child_run_id.as_ref(),
+                run_status,
+                None,
+            )
+            .await;
+        }
+    }
+
+    if let Ok(parents) = service
+        .storage()
+        .list_parents_with_pending_wake_tasks()
+        .await
+    {
+        for parent_tid in parents {
+            let active_children = service
+                .storage()
+                .count_active_delegated_children(parent_tid.clone())
+                .await
+                .unwrap_or(0);
+            if active_children == 0 {
+                schedule_cohort_wakeup(
+                    Arc::clone(&service),
+                    Arc::clone(&scheduled_parents),
+                    parent_tid,
+                );
+            }
+        }
+    }
+}
+
 /// Immediately dispatches any already-settled pending wake tasks for `parent_thread_id` (used
 /// when cancelling the last active sibling in a batch rescues already-finished siblings).
 pub(crate) fn trigger_cohort_wakeup_if_pending(
@@ -336,6 +396,21 @@ fn schedule_cohort_wakeup(
 }
 
 async fn dispatch_cohort_wakeup(service: Arc<DelegationService>, parent_thread_id: ThreadId) {
+    for retry_attempt in 0..=MAX_WAKEUP_RETRIES {
+        let should_retry =
+            dispatch_cohort_wakeup_once(&service, &parent_thread_id, retry_attempt).await;
+        if !should_retry || retry_attempt >= MAX_WAKEUP_RETRIES {
+            return;
+        }
+        tokio::time::sleep(WAKEUP_RETRY_BACKOFF * u32::from(retry_attempt + 1)).await;
+    }
+}
+
+async fn dispatch_cohort_wakeup_once(
+    service: &Arc<DelegationService>,
+    parent_thread_id: &ThreadId,
+    retry_attempt: u8,
+) -> bool {
     let claimed = match service
         .storage()
         .claim_pending_wake_tasks(parent_thread_id.clone())
@@ -348,11 +423,11 @@ async fn dispatch_cohort_wakeup(service: Arc<DelegationService>, parent_thread_i
                 error = %err,
                 "failed to claim pending delegated wake tasks"
             );
-            return;
+            return false;
         }
     };
     if claimed.is_empty() {
-        return;
+        return false;
     }
 
     let task_ids: Vec<String> = claimed.iter().map(|t| t.id.clone()).collect();
@@ -396,7 +471,7 @@ async fn dispatch_cohort_wakeup(service: Arc<DelegationService>, parent_thread_i
                     DelegationDeliveryState::Disposed,
                 )
                 .await;
-            return;
+            return false;
         }
     };
 
@@ -431,10 +506,12 @@ async fn dispatch_cohort_wakeup(service: Arc<DelegationService>, parent_thread_i
                 task_count = task_ids.len(),
                 "dispatched cohort-batched parent wakeup for settled subagents"
             );
+            false
         }
         Err(err) => {
             warn!(
                 parent_thread_id = %parent_thread_id.0,
+                retry_attempt,
                 error = %err,
                 "failed to enqueue parent wakeup run; rolling tasks back to pending"
             );
@@ -446,6 +523,11 @@ async fn dispatch_cohort_wakeup(service: Arc<DelegationService>, parent_thread_i
                     DelegationDeliveryState::Pending,
                 )
                 .await;
+            matches!(
+                err,
+                crate::agents::scheduler::SchedulerError::RunQueueFull { .. }
+                    | crate::agents::scheduler::SchedulerError::ThreadBusy { .. }
+            )
         }
     }
 }

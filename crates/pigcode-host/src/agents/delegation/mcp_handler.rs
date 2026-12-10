@@ -1,6 +1,7 @@
-//! Streamable HTTP MCP 2025-03-26 subroute handler exposing the 5 Pigcode cross-agent
-//! orchestration tools with `_meta: { "anthropic/alwaysLoad": true }`, dynamic nesting-depth
-//! filtering, and Codex dual-server splitting (`pigcode-orchestrator` + `pigcode-direct`).
+//! Streamable HTTP MCP 2025-03-26 subroute handler exposing the 6 Pigcode cross-agent
+//! orchestration tools with `_meta: { "anthropic/alwaysLoad": true }` and dynamic nesting-depth
+//! filtering on `pigcode-orchestrator` (used by Claude Code & ACP; Codex receives the same tools
+//! via top-level `dynamicTools`).
 
 use std::sync::Arc;
 
@@ -12,58 +13,35 @@ use serde_json::{Value, json};
 
 use crate::agents::adapter::BoxFuture;
 use crate::agents::delegation::{
-    CODEX_DIRECT_MCP_SERVER_NAME, ChildQuestionRespondInput, DelegateTaskInput, DelegationService,
-    ORCHESTRATOR_MCP_SERVER_NAME, TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK,
-    TOOL_ORCHESTRATOR_CAPABILITIES, TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS,
-    TaskMessageInput, claude_orchestration_system_prompt_with_directory,
+    ChildQuestionRespondInput, DelegateTaskInput, DelegationService, ORCHESTRATOR_MCP_SERVER_NAME,
+    TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK, TOOL_ORCHESTRATOR_CAPABILITIES,
+    TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS, TaskMessageInput,
+    mcp_orchestration_instructions_with_directory,
 };
 use crate::agents::mcp_bridge::{MCP_PROTOCOL_VERSION, McpSubrouteHandler, ToolCallContext};
-
-/// Tool visibility mode for a mounted delegation MCP subroute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DelegationMcpMode {
-    /// Exposes all 5 tools (used by Claude Code & ACP).
-    All,
-    /// Exposes all tools EXCEPT `delegate_task` (used by Codex `pigcode-orchestrator`).
-    CodexMain,
-    /// Exposes ONLY `delegate_task` (used by Codex `pigcode-direct` with `omit_tools_from: ["code_mode", "deferred"]`).
-    CodexDirect,
-}
 
 /// [`McpSubrouteHandler`] serving JSON-RPC 2.0 MCP calls for cross-agent delegation.
 pub struct DelegationMcpHandler {
     service: Arc<DelegationService>,
-    mode: DelegationMcpMode,
 }
 
 impl DelegationMcpHandler {
     #[must_use]
-    pub fn new(service: Arc<DelegationService>, mode: DelegationMcpMode) -> Self {
-        Self { service, mode }
+    pub fn new(service: Arc<DelegationService>) -> Self {
+        Self { service }
     }
 
     fn server_name(&self) -> &'static str {
-        match self.mode {
-            DelegationMcpMode::CodexDirect => CODEX_DIRECT_MCP_SERVER_NAME,
-            DelegationMcpMode::All | DelegationMcpMode::CodexMain => ORCHESTRATOR_MCP_SERVER_NAME,
-        }
+        ORCHESTRATOR_MCP_SERVER_NAME
     }
 
     fn tool_list_json(&self, ctx: &ToolCallContext) -> Vec<Value> {
         let can_delegate = ctx.handoff_depth < self.service.max_depth();
-        let all_tools = build_tool_definitions();
-        all_tools
+        build_tool_definitions()
             .into_iter()
             .filter(|def| {
                 let name = def.get("name").and_then(Value::as_str).unwrap_or_default();
-                if name == TOOL_DELEGATE_TASK && !can_delegate {
-                    return false;
-                }
-                match self.mode {
-                    DelegationMcpMode::All => true,
-                    DelegationMcpMode::CodexMain => name != TOOL_DELEGATE_TASK,
-                    DelegationMcpMode::CodexDirect => name == TOOL_DELEGATE_TASK,
-                }
+                !(name == TOOL_DELEGATE_TASK && !can_delegate)
             })
             .collect()
     }
@@ -74,21 +52,6 @@ impl DelegationMcpHandler {
         name: &str,
         args: Value,
     ) -> (String, bool) {
-        let allowed_in_mode = match self.mode {
-            DelegationMcpMode::All => true,
-            DelegationMcpMode::CodexMain => name != TOOL_DELEGATE_TASK,
-            DelegationMcpMode::CodexDirect => name == TOOL_DELEGATE_TASK,
-        };
-        if !allowed_in_mode {
-            return (
-                format!(
-                    "Tool `{name}` is not exposed on `{}`; call it via the appropriate Pigcode MCP server.",
-                    self.server_name()
-                ),
-                true,
-            );
-        }
-
         dispatch_delegation_tool(&self.service, ctx, name, args).await
     }
 }
@@ -264,7 +227,7 @@ impl McpSubrouteHandler for DelegationMcpHandler {
                                         "name": self.server_name(),
                                         "version": env!("CARGO_PKG_VERSION"),
                                     },
-                                    "instructions": claude_orchestration_system_prompt_with_directory(
+                                    "instructions": mcp_orchestration_instructions_with_directory(
                                         can_delegate,
                                         live_dir.as_deref(),
                                     ),

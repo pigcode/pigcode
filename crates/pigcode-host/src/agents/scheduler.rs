@@ -37,8 +37,7 @@ use crate::agents::approval::{
 };
 use crate::agents::delegation::{
     DELEGATION_SUBROUTE_ALL, DelegationService, ORCHESTRATOR_MCP_SERVER_NAME,
-    acp_orchestration_prompt_block_with_directory, build_codex_dynamic_tool_specs,
-    claude_orchestration_system_prompt_with_directory,
+    build_codex_dynamic_tool_specs, claude_orchestration_system_prompt_with_directory,
     codex_orchestration_context_entries_with_directory, dispatch_delegation_tool,
     tool_matches_disallowed,
 };
@@ -1115,7 +1114,14 @@ impl RunScheduler {
                 .await
                 .unwrap_or(0),
         };
-        let is_delegated_child = request.is_delegated_child || thread.parent_thread_id.is_some();
+        let existing_delegated_task = self
+            .inner
+            .storage
+            .get_delegated_task_by_child_thread(thread.id.clone())
+            .await
+            .ok()
+            .flatten();
+        let is_delegated_child = request.is_delegated_child || existing_delegated_task.is_some();
 
         // Phase 1: Atomically reserve either a running slot or a queue slot under the pool mutex.
         let reservation = self.reserve_admission(&thread.id, &run_id, is_delegated_child)?;
@@ -1241,6 +1247,28 @@ impl RunScheduler {
         if launch_config.instance_id.is_none() {
             launch_config.instance_id = instance_id.clone();
         }
+        // Preserve subagent role `allowed_tools` / read-only `plan_mode` tool restrictions even
+        // when a run starts directly on a delegated child thread (human retry/follow-up or
+        // grandchild wakeup) rather than via `delegate_task` / `task_message`.
+        if let Some(ref existing_task) = existing_delegated_task
+            && launch_config.disallowed_tools.is_empty()
+        {
+            launch_config.disallowed_tools = if let Some(delegation) = self.delegation_service() {
+                delegation
+                    .compute_disallowed_tools_for_child_role(
+                        &agent_id,
+                        existing_task.role.as_deref(),
+                        policy.plan_mode,
+                    )
+                    .await
+            } else {
+                crate::agents::delegation::compute_disallowed_builtin_tools_for_agent(
+                    &agent_id,
+                    &[],
+                    policy.plan_mode,
+                )
+            };
+        }
         let job = PreparedRunJob {
             run_id: run_id.clone(),
             thread_id: thread.id.clone(),
@@ -1274,6 +1302,29 @@ impl RunScheduler {
         };
 
         let actual_status = self.commit_admission(reservation, job).await?;
+
+        // When a user retries or sends a direct follow-up to a delegated child thread (outside
+        // `delegate_task` / `task_message`), reactivate the `delegated_tasks` row so the reactor
+        // tracks the new run and updates UI status & summary cleanly on completion.
+        if !request.is_delegated_child
+            && let Some(existing_task) = existing_delegated_task
+        {
+            let task_status = match actual_status {
+                RunStatus::Queued => pigcode_protocol::DelegatedTaskStatus::Queued,
+                _ => pigcode_protocol::DelegatedTaskStatus::Running,
+            };
+            let _ignored = self
+                .inner
+                .storage
+                .reactivate_delegated_task_for_direct_run(
+                    thread.id.clone(),
+                    run_id.clone(),
+                    task_status,
+                )
+                .await;
+            self.emit_thread_changed(&existing_task.parent_thread_id)
+                .await;
+        }
 
         Ok(StartedRun {
             run_id,
@@ -3197,11 +3248,16 @@ impl RunScheduler {
             _surface_guards.push(guard);
         }
 
-        // Bind cross-agent delegation tools + provider-specific orchestration instructions.
+        // Bind cross-agent delegation tools + agent-specific orchestration instructions.
+        // Policy-governed runs (e.g. Bot runs enforcing `BotRunApprovalPolicy`, folder exclusions,
+        // `BotToolRelay`, and ESTOP) MUST NOT mount delegation tools so Bots cannot spawn
+        // ungoverned child runs outside their security boundary.
         let mut effective_launch_config = job.launch_config.clone();
         let mut delegation_dynamic_binding: Option<(Arc<DelegationService>, ToolCallContext)> =
             None;
-        if let Some(delegation) = self.delegation_service() {
+        if job.approval_policy.is_none()
+            && let Some(delegation) = self.delegation_service()
+        {
             let can_delegate = job.handoff_depth < delegation.max_depth();
             let make_delegation_ctx = || {
                 let hb_tx = stall_tx.clone();
@@ -3264,15 +3320,10 @@ impl RunScheduler {
                             can_delegate,
                             live_dir.as_deref(),
                         ));
-                } else if current_session.native_session_id.is_none()
-                    && matches!(job.mode, PreparedRunMode::Prompt)
-                {
-                    let block = acp_orchestration_prompt_block_with_directory(
-                        can_delegate,
-                        live_dir.as_deref(),
-                    );
-                    effective_prompt = format!("{block}\n\n{effective_prompt}");
                 }
+                // ACP agents receive orchestration instructions directly through the mounted
+                // `pigcode-orchestrator` MCP server's `initialize.result.instructions` and tool
+                // descriptions without mutating the user's raw prompt text.
             }
         }
 

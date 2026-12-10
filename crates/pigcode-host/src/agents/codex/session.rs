@@ -1114,6 +1114,8 @@ impl CodexSession {
             || self.launch_config.binary_path != request.launch_config.binary_path
             || self.launch_config.env != request.launch_config.env
             || self.launch_config.codex_dynamic_tools != request.launch_config.codex_dynamic_tools
+            || self.launch_config.codex_additional_context
+                != request.launch_config.codex_additional_context
         {
             return None;
         }

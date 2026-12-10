@@ -592,6 +592,16 @@ impl DesktopRpcDispatcher {
     }
 
     async fn dispatch_with_context(&self, request: RpcRequest, ctx: CallContext) -> RpcMessage {
+        // Heap-allocate the large multi-arm RPC dispatch future so callers awaiting many
+        // sequential `dispatch` calls in debug builds never overflow the 2 MB worker stack.
+        Box::pin(self.dispatch_with_context_inner(request, ctx)).await
+    }
+
+    async fn dispatch_with_context_inner(
+        &self,
+        request: RpcRequest,
+        ctx: CallContext,
+    ) -> RpcMessage {
         if let Err(err) = request.validate() {
             return RpcMessage::Failure(RpcFailure::new(
                 request.id,

@@ -1,23 +1,13 @@
-//! Provider-tailored orchestration instruction builders for Codex (`additionalContext` `< 4 KB`
+//! Agent-tailored orchestration instruction builders for Codex (`additionalContext` `< 4 KB`
 //! entries), Claude Code (`--append-system-prompt`), and ACP (`<pigcode_orchestration_instructions>`).
 
 use std::collections::BTreeMap;
 
-/// MCP server name exposed to Claude Code, ACP, and Codex (main orchestration tools).
+/// MCP server name exposed to Claude Code and ACP agents for cross-agent orchestration tools.
 pub const ORCHESTRATOR_MCP_SERVER_NAME: &str = "pigcode-orchestrator";
 
-/// Direct-tool MCP server name registered ONLY for Codex so `delegate_task` bypasses Code Mode
-/// (`omit_tools_from: ["code_mode", "deferred"]`).
-pub const CODEX_DIRECT_MCP_SERVER_NAME: &str = "pigcode-direct";
-
-/// Sub-route prefix exposing all 5 delegation tools (Claude Code & ACP).
+/// Sub-route prefix exposing all 6 delegation tools (Claude Code & ACP).
 pub const DELEGATION_SUBROUTE_ALL: &str = "delegation";
-
-/// Sub-route prefix exposing non-direct delegation tools for Codex (`pigcode-orchestrator`).
-pub const DELEGATION_SUBROUTE_CODEX_MAIN: &str = "delegation-codex";
-
-/// Sub-route prefix exposing ONLY `delegate_task` for Codex (`pigcode-direct`).
-pub const DELEGATION_SUBROUTE_CODEX_DIRECT: &str = "delegation-direct";
 
 /// Codex `turn/start` `additionalContext` per-entry byte safety ceiling (strictly `< 4,000` bytes
 /// so Codex never truncates or spills orchestration instructions).
@@ -38,13 +28,6 @@ pub const ALL_DELEGATION_TOOLS: &[&str] = &[
     TOOL_TASK_MESSAGE,
     TOOL_TASK_STATUS,
     TOOL_TASK_CANCEL,
-    TOOL_CHILD_QUESTION_RESPOND,
-];
-
-/// Read-only / non-spawning delegation tools safe to auto-approve in all permission modes.
-pub const READ_ONLY_DELEGATION_TOOLS: &[&str] = &[
-    TOOL_ORCHESTRATOR_CAPABILITIES,
-    TOOL_TASK_STATUS,
     TOOL_CHILD_QUESTION_RESPOND,
 ];
 
@@ -159,14 +142,34 @@ pub fn acp_orchestration_prompt_block(can_delegate: bool) -> String {
     acp_orchestration_prompt_block_with_directory(can_delegate, None)
 }
 
+/// Builds agent-agnostic MCP 2025-03-26 `initialize.result.instructions` text using plain tool
+/// names (`delegate_task`, `task_message`, `task_status`, `task_cancel`, `child_question_respond`,
+/// `orchestrator_capabilities`) plus the live available Agent & Subagent preset directory.
+#[must_use]
+pub fn mcp_orchestration_instructions_with_directory(
+    can_delegate: bool,
+    live_directory: Option<&str>,
+) -> String {
+    if !can_delegate {
+        return DEPTH_LIMIT_NOTE.to_owned();
+    }
+    let mut out = format!("{CORE_DELEGATION_GUIDE}\n\n{WAKEUP_AND_SAFETY_GUIDE}");
+    if let Some(dir) = live_directory.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n\n");
+        out.push_str(dir);
+    }
+    out
+}
+
 /// Builds an XML-framed instruction block including the live available Agent & Subagent preset
-/// directory, prepended to the first turn of an ACP (e.g. OpenCode) session.
+/// directory, using plain MCP tool names without Claude-specific `mcp__pigcode-orchestrator__*`
+/// prefixes.
 #[must_use]
 pub fn acp_orchestration_prompt_block_with_directory(
     can_delegate: bool,
     live_directory: Option<&str>,
 ) -> String {
-    let body = claude_orchestration_system_prompt_with_directory(can_delegate, live_directory);
+    let body = mcp_orchestration_instructions_with_directory(can_delegate, live_directory);
     format!("<pigcode_orchestration_instructions>\n{body}\n</pigcode_orchestration_instructions>")
 }
 
@@ -199,5 +202,6 @@ mod tests {
         assert!(block.starts_with("<pigcode_orchestration_instructions>"));
         assert!(block.ends_with("</pigcode_orchestration_instructions>"));
         assert!(block.contains("delegate_task"));
+        assert!(!block.contains("mcp__pigcode-orchestrator__delegate_task"));
     }
 }

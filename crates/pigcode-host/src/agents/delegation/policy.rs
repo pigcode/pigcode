@@ -44,9 +44,11 @@ pub const ALL_SUBAGENT_BUILTIN_TOOLS: &[&str] = &[
 /// Computes the concrete built-in tool denylist enforced on a delegated child run from an optional
 /// `SubagentProfile.allowed_tools` allowlist and read-only `plan_mode` guardrail.
 ///
-/// Provider-aware: Codex has no dedicated `Read`/`Grep`/`Glob` tools and inspects files through
-/// `exec_command` (`Bash`) inside Codex's OS-level read-only sandbox, so read-only profiles on
-/// Codex keep `Bash` available while still hard-blocking mutating tools (`Edit`/`Write`/`apply_patch`).
+/// Agent-aware: Codex has no dedicated `Read`/`Grep`/`Glob` tools and inspects files through
+/// `exec_command` (`Bash`) inside Codex's OS-level read-only sandbox, so read-only plan-mode
+/// profiles on Codex keep `Bash` available while still hard-blocking mutating tools
+/// (`Edit`/`Write`/`apply_patch`). When `read_only_plan` is `false`, `Bash` is NOT exempted so
+/// a non-read-only profile that omits `Bash` cannot execute arbitrary mutating shell commands.
 #[must_use]
 pub fn compute_disallowed_builtin_tools_for_agent(
     agent_id: &str,
@@ -73,7 +75,7 @@ pub fn compute_disallowed_builtin_tools_for_agent(
 
     if !allowed_tools.is_empty() {
         for &builtin in ALL_SUBAGENT_BUILTIN_TOOLS {
-            if is_codex && builtin == "Bash" && allows_read_inspection {
+            if is_codex && builtin == "Bash" && read_only_plan && allows_read_inspection {
                 continue;
             }
             let permitted = allowed_tools
@@ -440,5 +442,16 @@ mod tests {
         assert!(tool_matches_disallowed("apply_patch", &codex_denied));
         assert!(tool_matches_disallowed("Write", &codex_denied));
         assert!(tool_matches_disallowed("Edit", &codex_denied));
+
+        // When NOT in read-only plan mode, Codex does NOT run inside a read-only OS sandbox,
+        // so omitting `Bash` from `allowed_tools` MUST still deny `Bash` / `exec_command`.
+        let codex_rw_no_bash = compute_disallowed_builtin_tools_for_agent(
+            "codex",
+            &["Read".into(), "Edit".into()],
+            false,
+        );
+        assert!(tool_matches_disallowed("Bash", &codex_rw_no_bash));
+        assert!(tool_matches_disallowed("exec_command", &codex_rw_no_bash));
+        assert!(!tool_matches_disallowed("Edit", &codex_rw_no_bash));
     }
 }

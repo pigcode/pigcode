@@ -2156,7 +2156,7 @@ fn build_thread_details_body(
 
 /// Hairline-flat「子代理」section inside `ThreadDetails` (ZCode-inspired): lists cross-agent
 /// delegated child tasks owned by the active thread; clicking any entry opens the live child
-/// thread in the right-hand Workbench (`WorkbenchTabKind::Subagent`).
+/// thread in the main conversation's multi-tab header.
 fn build_details_subagents_section(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
     let active_tid = state.active_thread().map(|th| th.id.as_str())?;
     let tasks = state.delegated_tasks_for_thread(active_tid);
@@ -4774,11 +4774,6 @@ fn build_composer_subagent_capsule(
             },
         )
         .cursor(cursor)
-        .hover(if attention_count > 0 {
-            t.warning.alpha(0.16)
-        } else {
-            t.hover
-        })
         .press(t.selected)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .press_motion(Anim::INSTANT, Anim::INSTANT)
@@ -4799,6 +4794,13 @@ fn build_composer_subagent_capsule(
                     t.text_muted
                 }),
         );
+    if !is_open {
+        capsule_btn = capsule_btn.hover(if attention_count > 0 {
+            t.warning.alpha(0.16)
+        } else {
+            t.hover
+        });
+    }
     if active_count > 0 && attention_count == 0 {
         capsule_btn = capsule_btn.child(el().size(5.0, 5.0).radius(2.5).fill(t.warning));
     }

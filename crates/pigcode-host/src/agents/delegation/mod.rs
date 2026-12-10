@@ -45,18 +45,16 @@ use crate::storage::{
 };
 
 pub use instructions::{
-    ALL_DELEGATION_TOOLS, CODEX_DIRECT_MCP_SERVER_NAME, CODEX_MAX_ADDITIONAL_CONTEXT_ENTRY_BYTES,
-    DELEGATION_SUBROUTE_ALL, DELEGATION_SUBROUTE_CODEX_DIRECT, DELEGATION_SUBROUTE_CODEX_MAIN,
-    ORCHESTRATOR_MCP_SERVER_NAME, READ_ONLY_DELEGATION_TOOLS, TOOL_CHILD_QUESTION_RESPOND,
-    TOOL_DELEGATE_TASK, TOOL_ORCHESTRATOR_CAPABILITIES, TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE,
-    TOOL_TASK_STATUS, acp_orchestration_prompt_block,
-    acp_orchestration_prompt_block_with_directory, claude_orchestration_system_prompt,
-    claude_orchestration_system_prompt_with_directory, codex_orchestration_context_entries,
-    codex_orchestration_context_entries_with_directory,
+    ALL_DELEGATION_TOOLS, CODEX_MAX_ADDITIONAL_CONTEXT_ENTRY_BYTES, DELEGATION_SUBROUTE_ALL,
+    ORCHESTRATOR_MCP_SERVER_NAME, TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK,
+    TOOL_ORCHESTRATOR_CAPABILITIES, TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS,
+    acp_orchestration_prompt_block, acp_orchestration_prompt_block_with_directory,
+    claude_orchestration_system_prompt, claude_orchestration_system_prompt_with_directory,
+    codex_orchestration_context_entries, codex_orchestration_context_entries_with_directory,
+    mcp_orchestration_instructions_with_directory,
 };
 pub use mcp_handler::{
-    DelegationMcpHandler, DelegationMcpMode, build_codex_dynamic_tool_specs,
-    dispatch_delegation_tool,
+    DelegationMcpHandler, build_codex_dynamic_tool_specs, dispatch_delegation_tool,
 };
 pub use policy::{
     ALL_SUBAGENT_BUILTIN_TOOLS, DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_WAIT_TIMEOUT_MS,
@@ -294,17 +292,17 @@ pub struct ChildQuestionRespondInput {
 
 /// RAII Drop Guard ensuring a `mode = "wait"` delegation NEVER leaves `completion_wake` stuck at
 /// `settled_only` if the caller disconnects, times out, or drops the future before delivering a
-/// terminal result.
+/// terminal result — and immediately rescues any already-settled pending wakeup.
 struct WaitWakeUpgradeGuard {
-    storage: StorageHandle,
+    service: Arc<DelegationService>,
     task_id: String,
     disarmed: bool,
 }
 
 impl WaitWakeUpgradeGuard {
-    fn new(storage: StorageHandle, task_id: String) -> Self {
+    fn new(service: Arc<DelegationService>, task_id: String) -> Self {
         Self {
-            storage,
+            service,
             task_id,
             disarmed: false,
         }
@@ -320,13 +318,17 @@ impl Drop for WaitWakeUpgradeGuard {
         if self.disarmed {
             return;
         }
-        let storage = self.storage.clone();
+        let service = Arc::clone(&self.service);
         let task_id = self.task_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ignored = storage
+                if let Ok(Some(parent_tid)) = service
+                    .storage
                     .upgrade_delegated_task_wake_to_always(task_id)
-                    .await;
+                    .await
+                {
+                    reactor::trigger_cohort_wakeup_if_pending(service, parent_tid);
+                }
             });
         }
     }
@@ -536,7 +538,7 @@ impl DelegationService {
 
     /// `delegate_task` tool implementation.
     pub async fn delegate_task(
-        &self,
+        self: &Arc<Self>,
         ctx: &ToolCallContext,
         input: DelegateTaskInput,
     ) -> Result<Value, String> {
@@ -817,7 +819,7 @@ impl DelegationService {
         };
 
         // 8. Create child Thread (`parent_thread_id = Some(parent)`).
-        let child_thread = self
+        let child_thread = match self
             .storage
             .create_thread(NewThread {
                 id: None,
@@ -833,7 +835,13 @@ impl DelegationService {
                 created_at: None,
             })
             .await
-            .map_err(|e| format!("failed to create delegated child thread: {e}"))?;
+        {
+            Ok(thread) => thread,
+            Err(e) => {
+                self.cleanup_unused_worktree(created_worktree_cleanup).await;
+                return Err(format!("failed to create delegated child thread: {e}"));
+            }
+        };
 
         if let Some(ref wt_id) = child_worktree_id
             && isolation == "worktree"
@@ -843,7 +851,6 @@ impl DelegationService {
                 .set_worktree_origin_thread(wt_id.clone(), Some(child_thread.id.clone()))
                 .await;
         }
-        self.scheduler.emit_thread_changed(&child_thread.id).await;
 
         let task_id = format!("task_{}", Uuid::new_v4().simple());
         let tool_call_id = format!("delegate_{task_id}");
@@ -852,9 +859,17 @@ impl DelegationService {
         } else {
             CompletionWakePolicy::Always
         };
+        let persisted_role = input
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| matched_profile.as_ref().map(|p| p.id.clone()));
 
-        // 9. Persist `delegated_tasks` row BEFORE starting child run so reactor sees it immediately.
-        let task = self
+        // 9. Persist `delegated_tasks` row BEFORE broadcasting `ThreadChanged` or starting child
+        //    run so `ThreadSummary.parent_thread_id` and `DelegationReactor` see it immediately.
+        let task = match self
             .storage
             .create_delegated_task(NewDelegatedTask {
                 id: Some(task_id.clone()),
@@ -865,7 +880,7 @@ impl DelegationService {
                 tool_call_id: tool_call_id.clone(),
                 command_id,
                 title: title.clone(),
-                role: input.role.clone(),
+                role: persisted_role,
                 target_agent_id: target.agent_id.clone(),
                 target_instance_id: Some(target.instance_id.clone()),
                 target_model_id: child_model.clone(),
@@ -876,7 +891,14 @@ impl DelegationService {
                 completion_wake,
             })
             .await
-            .map_err(|e| format!("failed to persist delegated task: {e}"))?;
+        {
+            Ok(task) => task,
+            Err(e) => {
+                self.cleanup_unused_worktree(created_worktree_cleanup).await;
+                return Err(format!("failed to persist delegated task: {e}"));
+            }
+        };
+        self.scheduler.emit_thread_changed(&child_thread.id).await;
 
         // 10. Emit inline `SubagentStarted` card on parent thread timeline.
         if let Ok(event) = self
@@ -975,19 +997,7 @@ impl DelegationService {
             Err(err) => {
                 // Best-effort cleanup of freshly created unused worktree so launch errors never
                 // leave orphan directories or branches behind.
-                if let Some((proj_root, wt_path, wt_id)) = created_worktree_cleanup {
-                    let _ignored = remove_worktree(
-                        &self.git_cli,
-                        &RemoveWorktreeRequest {
-                            project_path: proj_root,
-                            worktree_path: wt_path,
-                            external: false,
-                            force: true,
-                        },
-                    )
-                    .await;
-                    let _ignored = self.storage.mark_worktree_deleted(wt_id).await;
-                }
+                self.cleanup_unused_worktree(created_worktree_cleanup).await;
                 let err_msg = format!("启动子代理运行失败: {err}");
                 let _ignored = self
                     .storage
@@ -1020,6 +1030,19 @@ impl DelegationService {
                         .broadcast_event(HostEvent::ThreadEvent { event });
                 }
                 self.scheduler.emit_thread_changed(&ctx.thread_id).await;
+                // If this failed launch was the last active sibling in the batch, unblock any
+                // already-finished siblings waiting on the cohort barrier.
+                let remaining_siblings = self
+                    .storage
+                    .count_active_siblings_in_run(ctx.thread_id.clone(), ctx.run_id.clone())
+                    .await
+                    .unwrap_or(0);
+                if remaining_siblings == 0 {
+                    reactor::trigger_cohort_wakeup_if_pending(
+                        Arc::clone(self),
+                        ctx.thread_id.clone(),
+                    );
+                }
                 return Err(err_msg);
             }
         };
@@ -1030,13 +1053,10 @@ impl DelegationService {
         };
         let _ignored = self
             .storage
-            .update_delegated_task(
+            .update_delegated_task_if_non_terminal(
                 task_id.clone(),
-                DelegatedTaskPatch {
-                    child_run_id: Some(Some(started.run_id.clone())),
-                    status: Some(initial_task_status),
-                    ..DelegatedTaskPatch::default()
-                },
+                started.run_id.clone(),
+                initial_task_status,
             )
             .await;
 
@@ -1077,7 +1097,7 @@ impl DelegationService {
 
         // 12. Bounded `mode = "wait"` with uninterruptible Drop Guard upgrading `completion_wake`
         //     to `always` whenever this call exits without returning a settled terminal result.
-        let mut wake_guard = WaitWakeUpgradeGuard::new(self.storage.clone(), task_id.clone());
+        let mut wake_guard = WaitWakeUpgradeGuard::new(Arc::clone(self), task_id.clone());
         let mut events_rx = self.scheduler.subscribe_events();
         let wait_fut = self.scheduler.wait_for_run(&started.run_id);
         tokio::pin!(wait_fut);
@@ -1196,11 +1216,15 @@ impl DelegationService {
         }
 
         // Did not settle cleanly within `timeout_ms` (or hit pending approval/question or
-        // grandchildren still running): irrevocably upgrade to `completion_wake = always`.
-        let _ignored = self
+        // grandchildren still running): irrevocably upgrade to `completion_wake = always` and
+        // immediately rescue any wakeup if the task settled while upgrading.
+        if let Ok(Some(parent_tid)) = self
             .storage
             .upgrade_delegated_task_wake_to_always(task_id.clone())
-            .await;
+            .await
+        {
+            reactor::trigger_cohort_wakeup_if_pending(Arc::clone(self), parent_tid);
+        }
         wake_guard.disarm();
 
         let status_view = self
@@ -1236,7 +1260,7 @@ impl DelegationService {
     /// `task_message` tool implementation: sends a follow-up turn to an existing delegated child
     /// thread while preserving its full conversation context and re-arming parent wakeup.
     pub async fn task_message(
-        &self,
+        self: &Arc<Self>,
         ctx: &ToolCallContext,
         input: TaskMessageInput,
     ) -> Result<Value, String> {
@@ -1445,6 +1469,17 @@ impl DelegationService {
                         .broadcast_event(HostEvent::ThreadEvent { event });
                 }
                 self.scheduler.emit_thread_changed(&ctx.thread_id).await;
+                let remaining_siblings = self
+                    .storage
+                    .count_active_siblings_in_run(ctx.thread_id.clone(), ctx.run_id.clone())
+                    .await
+                    .unwrap_or(0);
+                if remaining_siblings == 0 {
+                    reactor::trigger_cohort_wakeup_if_pending(
+                        Arc::clone(self),
+                        ctx.thread_id.clone(),
+                    );
+                }
                 return Err(err_msg);
             }
         };
@@ -1455,13 +1490,10 @@ impl DelegationService {
         };
         let _ignored = self
             .storage
-            .update_delegated_task(
+            .update_delegated_task_if_non_terminal(
                 task.id.clone(),
-                DelegatedTaskPatch {
-                    child_run_id: Some(Some(started.run_id.clone())),
-                    status: Some(initial_task_status),
-                    ..DelegatedTaskPatch::default()
-                },
+                started.run_id.clone(),
+                initial_task_status,
             )
             .await;
         self.scheduler.emit_thread_changed(&ctx.thread_id).await;
@@ -1477,7 +1509,7 @@ impl DelegationService {
             }));
         }
 
-        let mut wake_guard = WaitWakeUpgradeGuard::new(self.storage.clone(), task.id.clone());
+        let mut wake_guard = WaitWakeUpgradeGuard::new(Arc::clone(self), task.id.clone());
         let mut events_rx = self.scheduler.subscribe_events();
         let wait_fut = self.scheduler.wait_for_run(&started.run_id);
         tokio::pin!(wait_fut);
@@ -1579,10 +1611,13 @@ impl DelegationService {
             }
         }
 
-        let _ignored = self
+        if let Ok(Some(parent_tid)) = self
             .storage
             .upgrade_delegated_task_wake_to_always(task.id.clone())
-            .await;
+            .await
+        {
+            reactor::trigger_cohort_wakeup_if_pending(Arc::clone(self), parent_tid);
+        }
         wake_guard.disarm();
         let mut status_json = self.build_task_status_payload(&task.id, false).await?;
         if let Some(obj) = status_json.as_object_mut() {
@@ -1944,6 +1979,49 @@ impl DelegationService {
         guard.remove(request_id)
     }
 
+    async fn cleanup_unused_worktree(&self, cleanup: Option<(PathBuf, PathBuf, WorktreeId)>) {
+        if let Some((proj_root, wt_path, wt_id)) = cleanup {
+            let _ignored = remove_worktree(
+                &self.git_cli,
+                &RemoveWorktreeRequest {
+                    project_path: proj_root,
+                    worktree_path: wt_path,
+                    external: false,
+                    force: true,
+                },
+            )
+            .await;
+            let _ignored = self.storage.mark_worktree_deleted(wt_id).await;
+        }
+    }
+
+    /// Computes built-in `disallowed_tools` for a delegated child run based on its persisted
+    /// `role` preset and effective `plan_mode` (used when direct follow-ups, retries, or grandchild
+    /// wakeups start a run on a delegated child thread outside `delegate_task` / `task_message`).
+    pub(crate) async fn compute_disallowed_tools_for_child_role(
+        &self,
+        agent_id: &str,
+        role: Option<&str>,
+        plan_mode: bool,
+    ) -> Vec<String> {
+        let allowed_tools = if let Some(role_name) = role.map(str::trim).filter(|s| !s.is_empty()) {
+            self.resolver
+                .list_subagent_profiles()
+                .await
+                .into_iter()
+                .find(|p| {
+                    p.enabled
+                        && (p.id.eq_ignore_ascii_case(role_name)
+                            || p.name.eq_ignore_ascii_case(role_name))
+                })
+                .map(|p| p.allowed_tools)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        compute_disallowed_builtin_tools_for_agent(agent_id, &allowed_tools, plan_mode)
+    }
+
     /// Helper used by [`DelegationReactor`] to load a parent thread's resolved [`AgentLaunchConfig`]
     /// so automatic wakeup runs reuse the parent's warm CLI process without config drift.
     pub(crate) async fn resolve_parent_launch_config(
@@ -2004,9 +2082,9 @@ impl fmt::Debug for DelegationSubsystem {
 }
 
 impl DelegationSubsystem {
-    /// Mounts all three delegation MCP subroutes (`delegation`, `delegation-codex`,
-    /// `delegation-direct`), attaches the service to `scheduler` for cascade-cancel & per-turn
-    /// subroute activation, and spawns the background [`DelegationReactor`].
+    /// Mounts the delegation MCP subroute (`delegation`), attaches the service to `scheduler` for
+    /// cascade-cancel & per-turn subroute / Codex `dynamicTools` activation, and spawns the
+    /// background [`DelegationReactor`].
     pub fn mount(
         host_id: HostId,
         storage: StorageHandle,
@@ -2023,21 +2101,10 @@ impl DelegationSubsystem {
             resolver,
         ));
 
-        let all_handler: Arc<dyn McpSubrouteHandler> = Arc::new(DelegationMcpHandler::new(
-            Arc::clone(&service),
-            DelegationMcpMode::All,
-        ));
-        let codex_main_handler: Arc<dyn McpSubrouteHandler> = Arc::new(DelegationMcpHandler::new(
-            Arc::clone(&service),
-            DelegationMcpMode::CodexMain,
-        ));
-        let codex_direct_handler: Arc<dyn McpSubrouteHandler> = Arc::new(
-            DelegationMcpHandler::new(Arc::clone(&service), DelegationMcpMode::CodexDirect),
-        );
+        let all_handler: Arc<dyn McpSubrouteHandler> =
+            Arc::new(DelegationMcpHandler::new(Arc::clone(&service)));
 
         bridge.mount_subroute(DELEGATION_SUBROUTE_ALL, all_handler)?;
-        bridge.mount_subroute(DELEGATION_SUBROUTE_CODEX_MAIN, codex_main_handler)?;
-        bridge.mount_subroute(DELEGATION_SUBROUTE_CODEX_DIRECT, codex_direct_handler)?;
 
         scheduler.set_delegation_service(Some(Arc::clone(&service)));
 
@@ -2057,16 +2124,13 @@ impl DelegationSubsystem {
         Arc::clone(&self.service)
     }
 
-    /// Gracefully stops the background reactor and unmounts the MCP subroutes.
+    /// Gracefully stops the background reactor and unmounts the MCP subroute.
     pub async fn shutdown(mut self) {
         let _ignored = self.shutdown_tx.send_replace(true);
         if let Some(handle) = self.reactor_task.take() {
             let _ignored = handle.await;
         }
         self.bridge.unmount_subroute(DELEGATION_SUBROUTE_ALL);
-        self.bridge.unmount_subroute(DELEGATION_SUBROUTE_CODEX_MAIN);
-        self.bridge
-            .unmount_subroute(DELEGATION_SUBROUTE_CODEX_DIRECT);
     }
 }
 

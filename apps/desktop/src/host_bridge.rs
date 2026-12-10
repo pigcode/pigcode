@@ -3658,7 +3658,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 dispatch_typed(ctx, &host_id, desktop_only::SUBAGENT_DELETE, Some(&params)).await;
             match res {
                 Ok(deleted) => {
-                    let is_builtin_reset = id.starts_with("builtin:");
+                    let is_builtin_reset = id.starts_with("builtin:")
+                        || matches!(id.as_str(), "explore" | "reviewer" | "general");
                     ctx.emitter.send(BridgeEvent::SubagentDeleted {
                         reset_to_default: is_builtin_reset,
                     });

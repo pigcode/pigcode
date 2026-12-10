@@ -28,8 +28,7 @@ pub use approval::{
     InteractionStateHook, InteractionWaitState, RunApprovalPolicy, is_auto_approved_tool,
 };
 pub use delegation::{
-    AgentInstanceResolver, CODEX_DIRECT_MCP_SERVER_NAME, DEFAULT_MAX_DELEGATION_DEPTH,
-    DELEGATION_SUBROUTE_ALL, DELEGATION_SUBROUTE_CODEX_DIRECT, DELEGATION_SUBROUTE_CODEX_MAIN,
+    AgentInstanceResolver, DEFAULT_MAX_DELEGATION_DEPTH, DELEGATION_SUBROUTE_ALL,
     DelegatedAgentTarget, DelegationService, DelegationSubsystem, ORCHESTRATOR_MCP_SERVER_NAME,
     RegistryFallbackResolver,
 };

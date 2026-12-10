@@ -3653,7 +3653,7 @@ pub(crate) fn build_subagent_tab_body(
         .store
         .timeline(&tid)
         .and_then(|tl| tl.pending_requests.first())
-        .map(|req| build_subagent_pending_request_card(child_thread_id, req, t));
+        .map(|req| build_subagent_pending_request_card(child_thread_id, req, state, t));
 
     // Quick failure retry bar when the child failed (e.g. rate-limit / quota), pairing cleanly
     // with the inline model selector below so users can switch model and retry in 1 click.
@@ -4006,6 +4006,7 @@ pub(crate) fn build_subagent_tab_body(
 fn build_subagent_pending_request_card(
     child_thread_id: &str,
     req: &pigcode_protocol::PendingRequestView,
+    state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
     let mut card = col()
@@ -4068,6 +4069,8 @@ fn build_subagent_pending_request_card(
                     .center()
                     .fill(t.text_primary)
                     .cursor(t.interactive_cursor())
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .press_motion(Anim::INSTANT, Anim::INSTANT)
                     .on_press(move |s: &mut DesktopState| {
                         s.respond_subagent_approval(
                             &cid_once,
@@ -4088,6 +4091,8 @@ fn build_subagent_pending_request_card(
                         .border(0.5, t.control_border)
                         .cursor(t.interactive_cursor())
                         .hover(t.hover)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
                         .on_press(move |s: &mut DesktopState| {
                             s.respond_subagent_approval(
                                 &cid_sess,
@@ -4108,6 +4113,8 @@ fn build_subagent_pending_request_card(
                     .border(0.5, t.control_border)
                     .cursor(t.interactive_cursor())
                     .hover(t.hover)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .press_motion(Anim::INSTANT, Anim::INSTANT)
                     .on_press(move |s: &mut DesktopState| {
                         s.respond_subagent_approval(
                             &cid_deny,
@@ -4139,35 +4146,111 @@ fn build_subagent_pending_request_card(
                         .color(t.text_secondary)
                         .wrap(),
                 );
-                let mut opts_row = row().gap(6.0).wrap();
-                for opt in &q.options {
-                    let cid_q = child_thread_id.to_owned();
-                    let rid_q = req.id.clone();
-                    let qid = q.id.clone();
-                    let label = opt.label.clone();
-                    let btn_label = opt.label.clone();
-                    opts_row = opts_row.child(
-                        el().key(format!("wb-sub-qopt-{}-{}", req.id.0, label))
-                            .role("button")
-                            .h(24.0)
-                            .px(9.0)
-                            .radius(5.0)
-                            .center()
-                            .border(0.5, t.control_border)
-                            .cursor(t.interactive_cursor())
-                            .hover(t.hover)
-                            .on_press(move |s: &mut DesktopState| {
-                                s.answer_subagent_question(
-                                    &cid_q,
-                                    rid_q.clone(),
-                                    qid.clone(),
-                                    label.clone(),
-                                );
-                            })
-                            .child(text(btn_label).font(t.ty_small).color(t.text_primary)),
+                if !q.options.is_empty() {
+                    let mut opts_row = row().gap(6.0).wrap();
+                    for opt in &q.options {
+                        let cid_q = child_thread_id.to_owned();
+                        let rid_q = req.id.clone();
+                        let qid = q.id.clone();
+                        let label = opt.label.clone();
+                        let btn_label = opt.label.clone();
+                        opts_row = opts_row.child(
+                            el().key(format!("wb-sub-qopt-{}-{}", req.id.0, label))
+                                .role("button")
+                                .h(24.0)
+                                .px(9.0)
+                                .radius(5.0)
+                                .center()
+                                .border(0.5, t.control_border)
+                                .cursor(t.interactive_cursor())
+                                .hover(t.hover)
+                                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.answer_subagent_question(
+                                        &cid_q,
+                                        rid_q.clone(),
+                                        qid.clone(),
+                                        label.clone(),
+                                    );
+                                })
+                                .child(text(btn_label).font(t.ty_small).color(t.text_primary)),
+                        );
+                    }
+                    card = card.child(opts_row);
+                } else {
+                    let draft_key = format!("sub:{}:{}", req.id.0, q.id);
+                    let draft_key_edit = draft_key.clone();
+                    let draft_key_submit = draft_key.clone();
+                    let draft_key_btn = draft_key.clone();
+                    let cid_submit = child_thread_id.to_owned();
+                    let cid_btn = child_thread_id.to_owned();
+                    let rid_submit = req.id.clone();
+                    let rid_btn = req.id.clone();
+                    let qid_submit = q.id.clone();
+                    let qid_btn = q.id.clone();
+                    let fallback_edit = rune::TextEdit::new("");
+                    let edit_ref = state
+                        .question_draft_custom
+                        .get(&draft_key)
+                        .unwrap_or(&fallback_edit);
+                    card = card.child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                el().grow(1.0)
+                                    .min_w(0.0)
+                                    .radius(8.0)
+                                    .fill(t.content_bg)
+                                    .border(0.5, t.control_border)
+                                    .child(
+                                        TextInput::new(edit_ref)
+                                            .plain()
+                                            .label("回复子代理问题")
+                                            .placeholder("输入回答…")
+                                            .width(None)
+                                            .on_edit(move |s: &mut DesktopState| {
+                                                s.question_draft_custom
+                                                    .entry(draft_key_edit.clone())
+                                                    .or_insert_with(|| rune::TextEdit::new(""))
+                                            })
+                                            .on_submit(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                                s.answer_subagent_question_custom(
+                                                    &cid_submit,
+                                                    rid_submit.clone(),
+                                                    qid_submit.clone(),
+                                                    &draft_key_submit,
+                                                );
+                                            })
+                                            .build(&t.kit),
+                                    ),
+                            )
+                            .child(
+                                el().key(format!("wb-sub-qsubmit-{}", req.id.0))
+                                    .role("button")
+                                    .h(26.0)
+                                    .px(10.0)
+                                    .radius(6.0)
+                                    .center()
+                                    .fill(t.text_primary)
+                                    .cursor(t.interactive_cursor())
+                                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                                    .press_motion(Anim::INSTANT, Anim::INSTANT)
+                                    .on_press(move |s: &mut DesktopState| {
+                                        s.answer_subagent_question_custom(
+                                            &cid_btn,
+                                            rid_btn.clone(),
+                                            qid_btn.clone(),
+                                            &draft_key_btn,
+                                        );
+                                    })
+                                    .child(text("提交").font(t.ty_small).color(t.content_bg)),
+                            ),
                     );
                 }
-                card = card.child(opts_row);
             }
             card
         }

@@ -589,27 +589,30 @@ impl DesktopState {
                                     Some((host_id.clone(), thread.project_id.clone(), wid.clone()));
                             }
                         }
-                        if let Some(ref parent_tid) = thread.parent_thread_id {
-                            refresh_subagents_parent =
-                                Some((host_id.clone(), parent_tid.clone()));
+                        if let Some(root_parent) =
+                            self.root_delegation_parent_for_thread(&thread.id)
+                                .or_else(|| thread.parent_thread_id.clone())
+                        {
+                            refresh_subagents_parent = Some((host_id.clone(), root_parent));
                         }
                     }
                     HostEvent::RequestPending { request } => {
-                        if let Some(parent_tid) = self
-                            .store
-                            .thread(&request.thread_id)
-                            .and_then(|t| t.parent_thread_id.clone())
+                        if let Some(root_parent) =
+                            self.root_delegation_parent_for_thread(&request.thread_id)
                         {
-                            refresh_subagents_parent = Some((host_id.clone(), parent_tid));
+                            refresh_subagents_parent = Some((host_id.clone(), root_parent));
                         }
                     }
-                    HostEvent::RequestResolved { thread_id, .. } => {
-                        if let Some(parent_tid) = self
-                            .store
-                            .thread(thread_id)
-                            .and_then(|t| t.parent_thread_id.clone())
+                    HostEvent::RequestResolved {
+                        request_id,
+                        thread_id,
+                        ..
+                    } => {
+                        self.bots.expanded_approval_ids.remove(request_id);
+                        if let Some(root_parent) =
+                            self.root_delegation_parent_for_thread(thread_id)
                         {
-                            refresh_subagents_parent = Some((host_id.clone(), parent_tid));
+                            refresh_subagents_parent = Some((host_id.clone(), root_parent));
                         }
                     }
                     HostEvent::CapabilitiesChanged { kind, .. } => {
@@ -716,9 +719,6 @@ impl DesktopState {
                                 .retain(|(hid, _), _| hid != &host_id);
                         }
                     }
-                    HostEvent::RequestResolved { request_id, .. } => {
-                        self.bots.expanded_approval_ids.remove(request_id);
-                    }
                     HostEvent::ThreadEvent { event: tev } => {
                         self.observe_automation_thread_event_for_host(&host_id, tev);
                         if matches!(
@@ -726,13 +726,13 @@ impl DesktopState {
                             ThreadEventPayload::SubagentStarted { .. }
                                 | ThreadEventPayload::SubagentCompleted { .. }
                         ) {
-                            refresh_subagents_parent =
-                                Some((host_id.clone(), tev.thread_id.clone()));
+                            let target_parent = self
+                                .root_delegation_parent_for_thread(&tev.thread_id)
+                                .unwrap_or_else(|| tev.thread_id.clone());
+                            refresh_subagents_parent = Some((host_id.clone(), target_parent));
                         }
-                        if let Some(parent_tid) = self
-                            .store
-                            .thread(&tev.thread_id)
-                            .and_then(|t| t.parent_thread_id.clone())
+                        if let Some(root_parent) =
+                            self.root_delegation_parent_for_thread(&tev.thread_id)
                             && matches!(
                                 tev.payload,
                                 ThreadEventPayload::RunStarted { .. }
@@ -743,7 +743,7 @@ impl DesktopState {
                                     | ThreadEventPayload::ToolCompleted { .. }
                             )
                         {
-                            refresh_subagents_parent = Some((host_id.clone(), parent_tid));
+                            refresh_subagents_parent = Some((host_id.clone(), root_parent));
                         }
                         match &tev.payload {
                             ThreadEventPayload::RunCompleted { .. } => {
@@ -16498,14 +16498,18 @@ impl DesktopState {
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
                 .collect();
-            format!(
-                "custom:{}",
-                if slug.is_empty() {
-                    format!("profile-{}", self.subagent_profiles.len() + 1)
-                } else {
-                    slug.to_ascii_lowercase()
-                }
-            )
+            let base = if slug.is_empty() {
+                let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                format!("custom:profile-{short}")
+            } else {
+                format!("custom:{}", slug.to_ascii_lowercase())
+            };
+            if self.subagent_profiles.iter().any(|p| p.id == base) {
+                let short = &uuid::Uuid::new_v4().simple().to_string()[..6];
+                format!("{base}-{short}")
+            } else {
+                base
+            }
         } else {
             editing_id
         };
@@ -16581,7 +16585,30 @@ impl DesktopState {
         }
     }
 
-    /// Interrupts an actively running delegated child thread from the Workbench Subagent header.
+    /// Walks `parent_thread_id` links up to the root ancestor thread so events on nested
+    /// grandchildren (depth >= 2) still refresh the active top-level thread's subagent cache.
+    fn root_delegation_parent_for_thread(&self, thread_id: &ThreadId) -> Option<ThreadId> {
+        let mut parent = self
+            .store
+            .thread(thread_id)
+            .and_then(|t| t.parent_thread_id.clone())?;
+        for _ in 0..8 {
+            let Some(next) = self
+                .store
+                .thread(&parent)
+                .and_then(|t| t.parent_thread_id.clone())
+            else {
+                break;
+            };
+            if next == parent {
+                break;
+            }
+            parent = next;
+        }
+        Some(parent)
+    }
+
+    /// Interrupts any active or queued run on a delegated child thread.
     pub fn interrupt_subagent(&mut self, child_thread_id: &str) {
         let Some(child_summary) = self
             .store
@@ -16593,7 +16620,7 @@ impl DesktopState {
         self.send_bridge(BridgeCommand::RunInterrupt {
             host_id: child_summary.host_id,
             thread_id: child_summary.id,
-            run_id: child_summary.last_run_id,
+            run_id: None,
         });
     }
 
@@ -16623,7 +16650,7 @@ impl DesktopState {
     }
 
     /// Submits a human answer for a delegated child thread's pending interactive question directly
-    /// from the Workbench Subagent tab.
+    /// from the subagent tab (option selection).
     pub fn answer_subagent_question(
         &mut self,
         child_thread_id: &str,
@@ -16647,6 +16674,43 @@ impl DesktopState {
                 question_id,
                 selected: vec![option_label],
                 custom_text: None,
+            }],
+        });
+    }
+
+    /// Submits a custom free-text human answer for a delegated child thread's pending interactive
+    /// question (used when a child question has no preset options or the user types a custom reply).
+    pub fn answer_subagent_question_custom(
+        &mut self,
+        child_thread_id: &str,
+        request_id: pigcode_protocol::RequestId,
+        question_id: String,
+        draft_key: &str,
+    ) {
+        let text = self
+            .question_draft_custom
+            .remove(draft_key)
+            .map(|edit| edit.text.trim().to_owned())
+            .unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let host_id = self
+            .store
+            .thread(&ThreadId(child_thread_id.to_owned()))
+            .map(|th| th.host_id.clone())
+            .unwrap_or_else(|| {
+                self.local_host_id
+                    .clone()
+                    .unwrap_or_else(|| HostId("local".to_owned()))
+            });
+        self.send_bridge(BridgeCommand::AnswerQuestion {
+            host_id,
+            request_id,
+            answers: vec![QuestionAnswer {
+                question_id,
+                selected: Vec::new(),
+                custom_text: Some(text),
             }],
         });
     }

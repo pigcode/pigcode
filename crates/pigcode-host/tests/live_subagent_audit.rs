@@ -1,9 +1,9 @@
 //! Comprehensive Real-World Multi-Agent Subagent Audit & Live E2E Suite (`#[ignore]`).
 //!
 //! Exercises the FULL production `HostRuntime` + `DesktopRpcDispatcher` + `McpBridge` +
-//! `DelegationSubsystem` + real `claude`, `codex`, and `opencode` CLIs against a real multi-module
-//! Rust repository (`~/.pigcode-dev/cross-agent-subagents/audit-commerce`) using
-//! `DeepSeek V4.1 Flash 1017` (`opencode-go/deepseek-v4.1-flash`).
+//! `DelegationSubsystem` + real `claude`, `codex`, and `opencode` CLIs against a self-contained
+//! temporary Rust repository (or an explicit `PIGCODE_LIVE_AUDIT_REPO` checkout), using an
+//! optional `PIGCODE_LIVE_AUDIT_MODEL` override.
 //!
 //! Run explicitly with:
 //! ```bash
@@ -32,18 +32,71 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 use uuid::Uuid;
 
-const TEST_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
-
-fn home_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").expect("HOME env var"))
+fn configured_test_model() -> Option<String> {
+    std::env::var("PIGCODE_LIVE_AUDIT_MODEL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
-fn audit_repo_path() -> PathBuf {
-    home_dir().join(".pigcode-dev/cross-agent-subagents/audit-commerce")
+fn prepare_audit_repo() -> (PathBuf, Option<tempfile::TempDir>) {
+    if let Ok(custom) = std::env::var("PIGCODE_LIVE_AUDIT_REPO") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            reset_audit_repo(&path);
+            return (path, None);
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("create temp audit repo");
+    let repo = tmp.path().to_path_buf();
+    std::fs::create_dir_all(repo.join("src")).expect("create src dir");
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"audit-commerce\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        r#"pub fn calculate_total_cents(prices: &[u32], discount_percent: u32) -> u32 {
+    let mut sum = 0u32;
+    for p in prices {
+        sum += *p;
+    }
+    sum * (100 - discount_percent) / 100
 }
 
-fn live_audit_profile_dir() -> PathBuf {
-    home_dir().join(".pigcode-dev/cross-agent-subagents-live-audit")
+pub fn max_price(prices: &[u32]) -> u32 {
+    let mut best = prices[0];
+    for p in &prices[1..] {
+        if *p > best {
+            best = *p;
+        }
+    }
+    best
+}
+"#,
+    )
+    .expect("write src/lib.rs");
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "audit@pigcode.local"]);
+    run_git(&repo, &["config", "user.name", "Pigcode Audit"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial audit fixture"]);
+    (repo, Some(tmp))
+}
+
+fn prepare_profile_dir() -> (PathBuf, Option<tempfile::TempDir>) {
+    if let Ok(custom) = std::env::var("PIGCODE_LIVE_AUDIT_PROFILE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return (PathBuf::from(trimmed), None);
+        }
+    }
+    let tmp = tempfile::tempdir().expect("create temp live audit profile dir");
+    let dir = tmp.path().to_path_buf();
+    (dir, Some(tmp))
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -105,33 +158,53 @@ fn reset_audit_repo(repo: &Path) {
     let _ = run_git(repo, &["clean", "-fdx"]);
 }
 
-fn seed_audit_profile(profile_dir: &Path) {
+fn seed_audit_profile(profile_dir: &Path, model_override: Option<&str>) {
     let _ignored = std::fs::remove_dir_all(profile_dir);
     std::fs::create_dir_all(profile_dir).expect("create live audit profile dir");
 
+    let mut claude_inst = json!({
+        "agentId": "claude",
+        "instanceId": "claude",
+        "displayName": "Claude Code",
+        "enabled": true,
+        "env": {},
+        "extra": {},
+        "launchArgs": []
+    });
+    let mut codex_inst = json!({
+        "agentId": "codex",
+        "instanceId": "codex",
+        "displayName": "Codex",
+        "enabled": true,
+        "env": {},
+        "extra": {},
+        "launchArgs": []
+    });
+    if let Some(m) = model_override {
+        claude_inst["defaultModelId"] = json!(m);
+        codex_inst["defaultModelId"] = json!(m);
+    }
+
+    let mut reviewer_profile = json!({
+        "id": "reviewer",
+        "name": "Reviewer",
+        "description": "只读代码审查：检查正确性、边界条件、并发安全、性能与可维护性，按严重度分级给出修复建议。",
+        "systemPrompt": "You are a read-only code Reviewer subagent. Audit correctness, edge cases, concurrency/security bugs, performance bottlenecks, and missing tests. NEVER modify files, NEVER write plan files, and NEVER call ExitPlanMode. Return your complete review directly as your final response with exact file paths and line numbers.",
+        "targetAgentId": "claude",
+        "targetInstanceId": "claude",
+        "isolation": "shared",
+        "readOnly": true,
+        "permissionMode": "plan",
+        "allowedTools": ["Read", "Grep", "Glob"],
+        "enabled": true,
+        "builtin": true
+    });
+    if let Some(m) = model_override {
+        reviewer_profile["targetModelId"] = json!(m);
+    }
+
     let settings = json!({
-        "agents.instances": [
-            {
-                "agentId": "claude",
-                "instanceId": "claude",
-                "displayName": "Claude Code",
-                "enabled": true,
-                "defaultModelId": TEST_MODEL,
-                "env": {},
-                "extra": {},
-                "launchArgs": []
-            },
-            {
-                "agentId": "codex",
-                "instanceId": "codex",
-                "displayName": "Codex",
-                "enabled": true,
-                "defaultModelId": TEST_MODEL,
-                "env": {},
-                "extra": {},
-                "launchArgs": []
-            }
-        ],
+        "agents.instances": [claude_inst, codex_inst],
         "delegation.subagents": [
             {
                 "id": "explore",
@@ -145,21 +218,7 @@ fn seed_audit_profile(profile_dir: &Path) {
                 "enabled": true,
                 "builtin": true
             },
-            {
-                "id": "reviewer",
-                "name": "Reviewer",
-                "description": "只读代码审查：检查正确性、边界条件、并发安全、性能与可维护性，按严重度分级给出修复建议。",
-                "systemPrompt": "You are a read-only code Reviewer subagent. Audit correctness, edge cases, concurrency/security bugs, performance bottlenecks, and missing tests. NEVER modify files, NEVER write plan files, and NEVER call ExitPlanMode. Return your complete review directly as your final response with exact file paths and line numbers.",
-                "targetAgentId": "claude",
-                "targetInstanceId": "claude",
-                "targetModelId": TEST_MODEL,
-                "isolation": "shared",
-                "readOnly": true,
-                "permissionMode": "plan",
-                "allowedTools": ["Read", "Grep", "Glob"],
-                "enabled": true,
-                "builtin": true
-            },
+            reviewer_profile,
             {
                 "id": "general",
                 "name": "General",
@@ -177,7 +236,7 @@ fn seed_audit_profile(profile_dir: &Path) {
                 "systemPrompt": "You are a Rust engineering specialist in an isolated git worktree. Fix bugs with safe checked arithmetic and clean validation, add comprehensive cargo unit tests, run cargo test to confirm 100% pass, and report exact changes in Chinese.",
                 "targetAgentId": "claude",
                 "targetInstanceId": "claude",
-                "targetModelId": TEST_MODEL,
+                "targetModelId": model_override,
                 "isolation": "worktree",
                 "readOnly": false,
                 "permissionMode": "full-access",
@@ -375,10 +434,10 @@ fn count_subagent_timeline_pairs(events: &[pigcode_protocol::ThreadEvent]) -> (u
 #[tokio::test]
 #[ignore = "Real live multi-agent subagent audit against claude/codex/opencode CLIs"]
 async fn real_world_comprehensive_subagent_audit() {
-    let repo = audit_repo_path();
-    reset_audit_repo(&repo);
-    let profile_dir = live_audit_profile_dir();
-    seed_audit_profile(&profile_dir);
+    let test_model = configured_test_model();
+    let (repo, _repo_guard) = prepare_audit_repo();
+    let (profile_dir, _profile_guard) = prepare_profile_dir();
+    seed_audit_profile(&profile_dir, test_model.as_deref());
 
     let mut cfg = HostConfig::local_default();
     cfg.profile_dir = profile_dir.clone();
@@ -448,7 +507,7 @@ async fn real_world_comprehensive_subagent_audit() {
             project_id: project_id.clone(),
             worktree_id: None,
             instance_id: "claude".to_owned(),
-            model_id: Some(TEST_MODEL.to_owned()),
+            model_id: test_model.clone(),
             effort: None,
             permission_mode: PermissionMode::FullAccess,
             plan_mode: Some(false),
@@ -497,12 +556,14 @@ async fn real_world_comprehensive_subagent_audit() {
         s1_tasks.iter().all(|t| t.status == DelegatedTaskStatus::Completed),
         "S1 expected all subagents Completed"
     );
-    assert!(
-        s1_tasks
-            .iter()
-            .all(|t| t.target_model_id.as_deref() == Some(TEST_MODEL)),
-        "S1 expected all auto-inherited/profile subagents to use {TEST_MODEL}"
-    );
+    if let Some(ref expected_model) = test_model {
+        assert!(
+            s1_tasks
+                .iter()
+                .all(|t| t.target_model_id.as_deref() == Some(expected_model.as_str())),
+            "S1 expected all auto-inherited/profile subagents to use {expected_model}"
+        );
+    }
     assert_eq!(s1_started, s1_completed, "S1 timeline SubagentStarted/Completed mismatch");
     assert!(
         s1_dirty.is_empty(),
@@ -526,7 +587,7 @@ async fn real_world_comprehensive_subagent_audit() {
             project_id: project_id.clone(),
             worktree_id: None,
             instance_id: "claude".to_owned(),
-            model_id: Some(TEST_MODEL.to_owned()),
+            model_id: test_model.clone(),
             effort: None,
             permission_mode: PermissionMode::AutoAcceptEdits,
             plan_mode: Some(false),
@@ -570,7 +631,7 @@ async fn real_world_comprehensive_subagent_audit() {
                 "不要新建子代理！请务必调用 task_message(task_id=\"{s2a_task_id}\") 向刚才那个子代理继续追问：请针对它刚才提到的溢出与优惠券上限缺陷，给出 2 个简洁的 #[test] 单元测试函数名与核心断言。"
             ),
             instance_id: Some("claude".to_owned()),
-            model_id: Some(TEST_MODEL.to_owned()),
+            model_id: test_model.clone(),
             effort: None,
             permission_mode: Some(PermissionMode::AutoAcceptEdits),
             plan_mode: Some(false),
@@ -640,7 +701,7 @@ async fn real_world_comprehensive_subagent_audit() {
             project_id: project_id.clone(),
             worktree_id: None,
             instance_id: "codex".to_owned(),
-            model_id: Some(TEST_MODEL.to_owned()),
+            model_id: test_model.clone(),
             effort: None,
             permission_mode: PermissionMode::FullAccess,
             plan_mode: Some(false),
@@ -684,7 +745,7 @@ async fn real_world_comprehensive_subagent_audit() {
             project_id: project_id.clone(),
             worktree_id: None,
             instance_id: "claude".to_owned(),
-            model_id: Some(TEST_MODEL.to_owned()),
+            model_id: test_model.clone(),
             effort: None,
             permission_mode: PermissionMode::FullAccess,
             plan_mode: Some(false),
@@ -771,7 +832,7 @@ async fn real_world_comprehensive_subagent_audit() {
             project_id: project_id.clone(),
             worktree_id: None,
             instance_id: "claude".to_owned(),
-            model_id: Some(TEST_MODEL.to_owned()),
+            model_id: test_model.clone(),
             effort: None,
             permission_mode: PermissionMode::FullAccess,
             plan_mode: Some(false),
@@ -822,7 +883,7 @@ async fn real_world_comprehensive_subagent_audit() {
             project_id: project_id.clone(),
             worktree_id: None,
             instance_id: "claude".to_owned(),
-            model_id: Some(TEST_MODEL.to_owned()),
+            model_id: test_model.clone(),
             effort: None,
             permission_mode: PermissionMode::ApprovalRequired,
             plan_mode: Some(false),
@@ -924,7 +985,7 @@ async fn real_world_comprehensive_subagent_audit() {
             project_id: project_id.clone(),
             worktree_id: None,
             instance_id: "claude".to_owned(),
-            model_id: Some(TEST_MODEL.to_owned()),
+            model_id: test_model.clone(),
             effort: None,
             permission_mode: PermissionMode::FullAccess,
             plan_mode: Some(false),
@@ -992,11 +1053,16 @@ async fn real_world_comprehensive_subagent_audit() {
                 project_id: project_id.clone(),
                 worktree_id: None,
                 instance_id: "claude".to_owned(),
-                model_id: Some(TEST_MODEL.to_owned()),
+                model_id: test_model.clone(),
                 effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
-                text: "请使用 delegate_task 委派给 OpenCode（target_instance_id=\"opencode-acp\", model_id=\"opencode-go/deepseek-v4.1-flash\", isolation=\"shared\", permission_mode=\"plan\"）只读检查 src/lib.rs 导出了哪些公开类型与函数，并将结论汇总给我。".to_owned(),
+                text: match test_model.as_deref() {
+                    Some(m) => format!(
+                        "请使用 delegate_task 委派给 OpenCode（target_instance_id=\"opencode-acp\", model_id=\"{m}\", isolation=\"shared\", permission_mode=\"plan\"）只读检查 src/lib.rs 导出了哪些公开类型与函数，并将结论汇总给我。"
+                    ),
+                    None => "请使用 delegate_task 委派给 OpenCode（target_instance_id=\"opencode-acp\", isolation=\"shared\", permission_mode=\"plan\"）只读检查 src/lib.rs 导出了哪些公开类型与函数，并将结论汇总给我。".to_owned(),
+                },
                 attachment_ids: Vec::new(),
                 skill_refs: Vec::new(),
             },

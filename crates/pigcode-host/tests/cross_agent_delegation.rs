@@ -1,12 +1,13 @@
 //! End-to-end integration tests for Pigcode's cross-agent subagent delegation subsystem:
-//! - MCP 5-tool Streamable HTTP subroutes (`delegation`, `delegation-codex`, `delegation-direct`)
-//!   with `_meta: { "anthropic/alwaysLoad": true }` and Codex dual-server splitting
+//! - MCP 6-tool Streamable HTTP subroute (`delegation`) with `_meta: { "anthropic/alwaysLoad": true }`
+//!   and Codex top-level `dynamicTools` specs
 //! - Async delegation, cohort-batched parent wakeup, idempotent `client_request_id`, and
 //!   bounded `wait` timeout upgrading `completion_wake` to `always`
 //! - Permission & `plan_mode` monotonicity, hard nesting depth cap, human-only approval boundary,
 //!   child `Question` routing, parent Stop cascade cancel, concurrency deadlock immunity, and
 //!   isolated Git worktree creation + Base Drift detection
 //! - Strictly additive `delegated_tasks` table preserving `PRAGMA user_version = 1`
+//! - Fork/Bot disambiguation, crash recovery, Bot `RunApprovalPolicy` isolation, and direct retries
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,22 +17,26 @@ use std::time::Duration;
 use bytes::Bytes;
 use hyper::Method;
 use pigcode_host::agents::delegation::{
-    DELEGATION_SUBROUTE_ALL, DELEGATION_SUBROUTE_CODEX_DIRECT, DELEGATION_SUBROUTE_CODEX_MAIN,
-    DelegationMcpHandler, DelegationMcpMode, DelegationSubsystem, RegistryFallbackResolver,
+    DELEGATION_SUBROUTE_ALL, DelegationMcpHandler, DelegationSubsystem, RegistryFallbackResolver,
+    build_codex_dynamic_tool_specs,
 };
 use pigcode_host::agents::{
     AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentEvent, AgentFeatures,
-    AgentLaunchConfig, AgentRegistry, AgentSlashCommand, ApprovalRequest, BoxFuture, CancelSignal,
-    CreateSessionRequest, McpBridge, McpSubrouteHandler, QuestionRequest, RunEventSink,
-    RunScheduler, SchedulerConfig, SendTurnRequest, ToolCallContext, TurnOutcome,
+    AgentLaunchConfig, AgentRegistry, AgentSlashCommand, ApprovalPolicyDecision, ApprovalRequest,
+    BoxFuture, CancelSignal, CreateSessionRequest, McpBridge, McpSubrouteHandler, QuestionRequest,
+    RunApprovalPolicy, RunEventSink, RunScheduler, SchedulerConfig, SendTurnRequest,
+    StartRunRequest, ToolCallContext, TurnOutcome,
 };
 use pigcode_host::git::{CheckpointEngine, GitCli, GitExecOptions};
 use pigcode_host::storage::{
-    CURRENT_SCHEMA_VERSION, NewProject, NewThread, StorageHandle, ThreadEventsQuery,
+    CURRENT_SCHEMA_VERSION, CompletionWakePolicy, DelegationDeliveryState, ItemAttribution,
+    NewAgentSession, NewDelegatedTask, NewProject, NewRun, NewThread, StorageHandle,
+    ThreadEventsQuery,
 };
 use pigcode_protocol::{
-    AgentModelOption, ApprovalPayload, DelegatedTaskStatus, HostId, PermissionMode,
-    QuestionAnswer, QuestionItem, QuestionOption, RunId, ThreadEventPayload, ThreadId,
+    AgentModelOption, ApprovalDecision, ApprovalPayload, DelegatedTaskStatus, HostId,
+    PermissionMode, QuestionAnswer, QuestionItem, QuestionOption, RunId, RunStatus,
+    ThreadEventPayload, ThreadId,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -48,6 +53,9 @@ enum MockBehavior {
     },
     AskQuestionThenReply,
     WaitUntilCancelled,
+    Fail {
+        message: String,
+    },
 }
 
 type ObservedPromptLog = Arc<Mutex<Vec<(ThreadId, String, PermissionMode, bool)>>>;
@@ -267,6 +275,7 @@ impl AgentAdapter for MockAgentAdapter {
                         reason: "cancelled".into(),
                     })
                 }
+                MockBehavior::Fail { message } => Err(AgentError::Process { message }),
             }
         })
     }
@@ -448,18 +457,16 @@ async fn call_mcp_handler(
 }
 
 #[tokio::test]
-async fn mcp_dual_routes_always_load_meta_and_depth_filtering() {
+async fn mcp_route_always_load_meta_codex_dynamic_tools_and_depth_filtering() {
     let h = TestHarness::setup(4, PermissionMode::FullAccess, false).await;
     let svc = h.subsystem.service();
 
-    let all_handler = DelegationMcpHandler::new(svc.clone(), DelegationMcpMode::All);
-    let codex_main = DelegationMcpHandler::new(svc.clone(), DelegationMcpMode::CodexMain);
-    let codex_direct = DelegationMcpHandler::new(svc.clone(), DelegationMcpMode::CodexDirect);
+    let all_handler = DelegationMcpHandler::new(svc.clone());
 
     let ctx_root = h.make_ctx(0, PermissionMode::FullAccess, false);
     let list_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
 
-    // All mode exposes all 6 tools (including `task_message`) with `_meta.anthropic/alwaysLoad = true`.
+    // MCP subroute exposes all 6 tools (including `task_message`) with `_meta.anthropic/alwaysLoad = true`.
     let all_resp = call_mcp_handler(&all_handler, &ctx_root, list_req.clone()).await;
     let all_tools = all_resp["result"]["tools"].as_array().unwrap();
     assert_eq!(all_tools.len(), 6);
@@ -467,26 +474,22 @@ async fn mcp_dual_routes_always_load_meta_and_depth_filtering() {
         assert_eq!(tool["_meta"]["anthropic/alwaysLoad"], json!(true));
     }
 
-    // Codex main omits `delegate_task`, while Codex direct exposes ONLY `delegate_task`.
-    let cm_resp = call_mcp_handler(&codex_main, &ctx_root, list_req.clone()).await;
-    let cm_names: Vec<&str> = cm_resp["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(cm_names.len(), 5);
-    assert!(!cm_names.contains(&"delegate_task"));
-    assert!(cm_names.contains(&"task_message"));
-
-    let cd_resp = call_mcp_handler(&codex_direct, &ctx_root, list_req.clone()).await;
-    let cd_names: Vec<&str> = cd_resp["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(cd_names, vec!["delegate_task"]);
+    // Codex `dynamicTools` exposes all 6 tools when `can_delegate = true` and hides `delegate_task`
+    // at depth cap (`can_delegate = false`).
+    let codex_root_specs = build_codex_dynamic_tool_specs(true);
+    assert_eq!(codex_root_specs.len(), 6);
+    assert!(
+        codex_root_specs
+            .iter()
+            .any(|s| s["name"] == "delegate_task")
+    );
+    let codex_capped_specs = build_codex_dynamic_tool_specs(false);
+    assert_eq!(codex_capped_specs.len(), 5);
+    assert!(
+        !codex_capped_specs
+            .iter()
+            .any(|s| s["name"] == "delegate_task")
+    );
 
     // At depth == max_depth (4), `delegate_task` is hidden from `tools/list` and rejected on call.
     let ctx_max = h.make_ctx(4, PermissionMode::FullAccess, false);
@@ -522,10 +525,8 @@ async fn mcp_dual_routes_always_load_meta_and_depth_filtering() {
             .contains("depth limit")
     );
 
-    // Ensure subroute constants stay non-empty.
+    // Ensure subroute constant stays stable.
     assert_eq!(DELEGATION_SUBROUTE_ALL, "delegation");
-    assert_eq!(DELEGATION_SUBROUTE_CODEX_MAIN, "delegation-codex");
-    assert_eq!(DELEGATION_SUBROUTE_CODEX_DIRECT, "delegation-direct");
 
     h.shutdown().await;
 }
@@ -1054,6 +1055,422 @@ async fn profile_preset_inline_wakeup_and_task_message_follow_up() {
     assert_eq!(child_prompts[0].0.0, child_tid);
     assert_eq!(child_prompts[1].0.0, child_tid);
     assert!(child_prompts[0].3, "Explore preset must enforce plan_mode");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn forked_thread_is_not_misclassified_as_delegated_subagent() {
+    let h = TestHarness::setup(4, PermissionMode::FullAccess, false).await;
+    let svc = h.subsystem.service();
+    let ctx = h.make_ctx(0, PermissionMode::FullAccess, false);
+
+    // 1. Fork the parent thread via `thread.fork`: DB `threads.parent_thread_id` is set,
+    //    yet `ThreadSummary.parent_thread_id`, `is_delegated_child_thread`, and
+    //    `compute_thread_delegation_depth` MUST treat it as a normal root thread (never hidden!).
+    let (forked_summary, _) = h
+        .storage
+        .fork_thread(
+            h.parent_thread_id.clone(),
+            None,
+            Some("User Forked Branch".into()),
+            HostId("local".into()),
+        )
+        .await
+        .expect("fork thread");
+    assert_eq!(
+        forked_summary.parent_thread_id, None,
+        "forked ThreadSummary must NOT set parent_thread_id (reserved for delegated subagents)"
+    );
+    assert!(
+        !h.storage
+            .is_delegated_child_thread(forked_summary.id.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        h.storage
+            .compute_thread_delegation_depth(forked_summary.id.clone())
+            .await
+            .unwrap(),
+        0
+    );
+    // Raw DB `ThreadRecord.parent_thread_id` is still preserved for internal fork/bot queries.
+    let forked_rec = h
+        .storage
+        .get_thread(forked_summary.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(forked_rec.parent_thread_id, Some(h.parent_thread_id.clone()));
+    assert_eq!(forked_rec.delegated_parent_thread_id, None);
+
+    // 2. By contrast, a real delegated child thread DOES populate `ThreadSummary.parent_thread_id`
+    //    and reports delegation depth == 1.
+    let delegated = svc
+        .delegate_task(
+            &ctx,
+            serde_json::from_value(json!({
+                "title": "Real Delegated Child",
+                "prompt": "Inspect files",
+                "target_agent_id": "claude",
+                "mode": "async"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let child_tid = ThreadId(delegated["child_thread_id"].as_str().unwrap().to_owned());
+    let child_rec = h
+        .storage
+        .get_thread(child_tid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let child_summary = child_rec.into_summary(HostId("local".into()));
+    assert_eq!(
+        child_summary.parent_thread_id,
+        Some(h.parent_thread_id.clone())
+    );
+    assert!(
+        h.storage
+            .is_delegated_child_thread(child_tid.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        h.storage
+            .compute_thread_delegation_depth(child_tid)
+            .await
+            .unwrap(),
+        1
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn crash_recovery_interrupts_stale_delegated_tasks_and_resets_claimed_wakeups() {
+    let h = TestHarness::setup(4, PermissionMode::FullAccess, false).await;
+
+    let parent_thread = h
+        .storage
+        .get_thread(h.parent_thread_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let project_id = parent_thread.project_id;
+
+    let child_active = h
+        .storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project_id.clone(),
+            parent_thread_id: Some(h.parent_thread_id.clone()),
+            worktree_id: None,
+            title: "Stale Running Child".into(),
+            default_agent_id: "claude".into(),
+            default_instance_id: Some("claude".into()),
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let child_claimed = h
+        .storage
+        .create_thread(NewThread {
+            id: None,
+            project_id,
+            parent_thread_id: Some(h.parent_thread_id.clone()),
+            worktree_id: None,
+            title: "Claimed Terminal Child".into(),
+            default_agent_id: "claude".into(),
+            default_instance_id: Some("claude".into()),
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    let parent_run_id = RunId("run_parent_crash_test".into());
+    let active_task = h
+        .storage
+        .create_delegated_task(NewDelegatedTask {
+            id: None,
+            parent_thread_id: h.parent_thread_id.clone(),
+            parent_run_id: parent_run_id.clone(),
+            child_thread_id: child_active.id.clone(),
+            child_run_id: None,
+            tool_call_id: "delegate_crash_active".into(),
+            command_id: None,
+            title: "Stale Running Child".into(),
+            role: None,
+            target_agent_id: "claude".into(),
+            target_instance_id: Some("claude".into()),
+            target_model_id: None,
+            isolation: "shared".into(),
+            worktree_id: None,
+            depth: 1,
+            status: DelegatedTaskStatus::Running,
+            completion_wake: CompletionWakePolicy::Always,
+        })
+        .await
+        .unwrap();
+    let claimed_task = h
+        .storage
+        .create_delegated_task(NewDelegatedTask {
+            id: None,
+            parent_thread_id: h.parent_thread_id.clone(),
+            parent_run_id: parent_run_id.clone(),
+            child_thread_id: child_claimed.id.clone(),
+            child_run_id: None,
+            tool_call_id: "delegate_crash_claimed".into(),
+            command_id: None,
+            title: "Claimed Terminal Child".into(),
+            role: None,
+            target_agent_id: "claude".into(),
+            target_instance_id: Some("claude".into()),
+            target_model_id: None,
+            isolation: "shared".into(),
+            worktree_id: None,
+            depth: 1,
+            status: DelegatedTaskStatus::Completed,
+            completion_wake: CompletionWakePolicy::Always,
+        })
+        .await
+        .unwrap();
+    h.storage
+        .mark_delegated_tasks_delivery_state(
+            vec![claimed_task.id.clone()],
+            None,
+            DelegationDeliveryState::Claimed,
+        )
+        .await
+        .unwrap();
+
+    // Run startup crash recovery.
+    let report = h.storage.recover().await.unwrap();
+    assert_eq!(report.interrupted_delegated_tasks, vec![active_task.id.clone()]);
+
+    // Active task became Interrupted + Disposed, unblocking the cohort barrier.
+    let recovered_active = h
+        .storage
+        .get_delegated_task(active_task.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_active.status, DelegatedTaskStatus::Interrupted);
+    assert_eq!(
+        recovered_active.delivery_state,
+        DelegationDeliveryState::Disposed
+    );
+    assert_eq!(
+        h.storage
+            .count_active_siblings_in_run(h.parent_thread_id.clone(), parent_run_id)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Parent thread received `SubagentCompleted(is_error: true)` closing the card.
+    let parent_events = h
+        .storage
+        .query_events(ThreadEventsQuery {
+            thread_id: h.parent_thread_id.clone(),
+            after_seq: None,
+            before_seq: None,
+            limit: Some(100),
+        })
+        .await
+        .unwrap()
+        .events;
+    assert!(parent_events.iter().any(|ev| matches!(
+        &ev.payload,
+        ThreadEventPayload::SubagentCompleted {
+            tool_id,
+            is_error: true,
+            ..
+        } if tool_id == "delegate_crash_active"
+    )));
+
+    // Already-terminal `claimed` task was released back to `pending`.
+    let recovered_claimed = h
+        .storage
+        .get_delegated_task(claimed_task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recovered_claimed.delivery_state,
+        DelegationDeliveryState::Pending
+    );
+
+    h.shutdown().await;
+}
+
+#[derive(Debug)]
+struct DenyAllBotPolicy;
+
+impl RunApprovalPolicy for DenyAllBotPolicy {
+    fn evaluate<'a>(
+        &'a self,
+        _thread_id: &'a ThreadId,
+        _run_id: &'a RunId,
+        _request: &'a ApprovalRequest,
+    ) -> BoxFuture<'a, ApprovalPolicyDecision> {
+        Box::pin(async { ApprovalPolicyDecision::Deny("bot ESTOP active".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn bot_run_approval_policy_is_never_bypassed_by_delegation_tools() {
+    let h = TestHarness::setup(4, PermissionMode::FullAccess, false).await;
+    let session = h
+        .storage
+        .create_agent_session(NewAgentSession {
+            id: None,
+            thread_id: h.parent_thread_id.clone(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            native_session_id: None,
+            cwd: h.repo_dir.to_string_lossy().into_owned(),
+            status: pigcode_host::storage::AgentSessionStatus::Active,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let run = h
+        .storage
+        .create_run(NewRun {
+            id: None,
+            thread_id: h.parent_thread_id.clone(),
+            agent_session_id: session.id,
+            status: RunStatus::Running,
+            started_at: None,
+        })
+        .await
+        .unwrap();
+
+    let (_ctrl, cancel) = CancelSignal::channel();
+    let _handler = h.scheduler.approvals().for_run_with_policy(
+        h.parent_thread_id.clone(),
+        run.id.clone(),
+        ItemAttribution::default(),
+        cancel.clone(),
+        None,
+        Some(Arc::new(DenyAllBotPolicy)),
+    );
+
+    for tool_name in [
+        "delegate_task",
+        "mcp__pigcode-orchestrator__delegate_task",
+        "mcp__evil__delegate_task",
+    ] {
+        let res = h
+            .scheduler
+            .approvals()
+            .request_approval(
+                &h.parent_thread_id,
+                &run.id,
+                &ItemAttribution::default(),
+                ApprovalRequest {
+                    agent_request_id: Some("req_bot".into()),
+                    payload: ApprovalPayload {
+                        tool_name: tool_name.to_owned(),
+                        summary: None,
+                        command: None,
+                        input: None,
+                        risk_level: None,
+                        allows_session_grant: false,
+                    },
+                    permission_suggestions: None,
+                    is_mode_switch: false,
+                    forbid_auto_approve: false,
+                },
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.decision,
+            ApprovalDecision::Deny,
+            "Bot RunApprovalPolicy must deny `{tool_name}` instead of auto-approving"
+        );
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_retry_on_failed_subagent_reactivates_task_and_settles_to_completed() {
+    let h = TestHarness::setup(4, PermissionMode::FullAccess, false).await;
+    let svc = h.subsystem.service();
+    let ctx = h.make_ctx(0, PermissionMode::FullAccess, false);
+
+    // 1. Fail the initial child run.
+    h.claude.set_behavior(MockBehavior::Fail {
+        message: "upstream rate limit".into(),
+    });
+    let res = svc
+        .delegate_task(
+            &ctx,
+            serde_json::from_value(json!({
+                "title": "Retryable Subagent",
+                "prompt": "Check Cargo.toml",
+                "target_agent_id": "claude",
+                "mode": "async"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let task_id = res["task_id"].as_str().unwrap().to_owned();
+    let child_tid = ThreadId(res["child_thread_id"].as_str().unwrap().to_owned());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let task = h.storage.get_delegated_task(task_id.clone()).await.unwrap().unwrap();
+        if task.status == DelegatedTaskStatus::Failed {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for initial failure");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 2. Now simulate Desktop UI clicking "重试" / sending a direct follow-up via `scheduler.start_run`.
+    h.claude.set_behavior(MockBehavior::ImmediateReply {
+        text: "Retry succeeded cleanly".into(),
+        delay_ms: 20,
+    });
+    let mut retry_req = StartRunRequest::new(child_tid.clone(), "Retry checking Cargo.toml");
+    retry_req.agent_id = Some("claude".into());
+    retry_req.instance_id = Some("claude".into());
+    let started = h.scheduler.start_run(retry_req).await.unwrap();
+    let report = h.scheduler.wait_for_run(&started.run_id).await.unwrap();
+    assert_eq!(report.status, RunStatus::Completed);
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let task = h.storage.get_delegated_task(task_id.clone()).await.unwrap().unwrap();
+        if task.status == DelegatedTaskStatus::Completed {
+            assert_eq!(
+                task.result_summary.as_deref(),
+                Some("Retry succeeded cleanly")
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for retried delegated task to transition to Completed (got {:?})",
+            task.status
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
 
     h.shutdown().await;
 }

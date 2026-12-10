@@ -1,5 +1,4 @@
-//! `Settings → 子代理` view strictly following Pigcode Settings UI design tokens
-//! (`agents/desktop-settings-style.md`):
+//! `Settings → 子代理` view following Pigcode's flat hairline Settings layout:
 //! - Ultra-clean flat hairline layout with zero tag-soup on list rows.
 //! - Single-screen editor with a unified two-column Model Picker (matching the conversation's
 //!   `ModelPicker` + one-click `自动继承`), native permission dropdown + inline isolation toggle,

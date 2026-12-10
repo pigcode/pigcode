@@ -1067,8 +1067,8 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
     )
 }
 
-/// Renders a live streaming transcript column for a delegated child thread inside the right-hand
-/// Workbench (`WorkbenchTabKind::Subagent`), reusing the exact same projected turn pipeline.
+/// Renders a live streaming transcript column for a delegated child thread inside the main
+/// conversation's subagent tab, reusing the exact same projected turn pipeline.
 pub fn build_subagent_workbench_transcript(
     child_thread_id: &str,
     state: &DesktopState,
