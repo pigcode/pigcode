@@ -9,7 +9,27 @@ use pigcode_protocol::methods::{
 use pigcode_protocol::rpc::{ErrorCode, RpcMessage};
 use serde_json::Value;
 
-use super::{MobileRpcDispatcher, map_approval_error, parse_required_params, rpc_err, rpc_ok};
+use super::{
+    MobileRpcDispatcher, map_approval_error, map_storage_error, parse_required_params,
+    reject_if_bot_channel_thread, rpc_err, rpc_ok,
+};
+
+async fn guard_mobile_pending_request(
+    dispatcher: &MobileRpcDispatcher,
+    id: &str,
+    request_id: &pigcode_protocol::domain::RequestId,
+) -> Option<RpcMessage> {
+    match dispatcher
+        .inner()
+        .storage
+        .get_pending_request(request_id.clone())
+        .await
+    {
+        Ok(Some(req)) => reject_if_bot_channel_thread(dispatcher, id, &req.thread_id).await,
+        Ok(None) => None,
+        Err(err) => Some(map_storage_error(id.to_owned(), err)),
+    }
+}
 
 /// Redacts private host-local Chrome tab picker options (both tab titles in `label` and URLs in
 /// `description`) before any `PendingRequestView` leaves the host for Mobile clients.
@@ -44,6 +64,9 @@ pub(crate) async fn handle_request_details(
     if parsed.request_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "requestId must not be empty");
     }
+    if let Some(err) = guard_mobile_pending_request(dispatcher, &id, &parsed.request_id).await {
+        return err;
+    }
 
     let mut request = match dispatcher
         .inner()
@@ -52,7 +75,17 @@ pub(crate) async fn handle_request_details(
         .get_request_view(&parsed.request_id)
         .await
     {
-        Ok(view) => view,
+        Ok(Some(view)) => match dispatcher
+            .inner()
+            .storage
+            .get_thread_bot_kind(&view.thread_id)
+            .await
+        {
+            Ok(Some((None, pigcode_protocol::BotThreadKind::User))) => Some(view),
+            Ok(_) => Some(super::bots::sanitize_bot_pending_request_for_mobile(view)),
+            Err(err) => return map_storage_error(id, err),
+        },
+        Ok(None) => None,
         Err(err) => return map_approval_error(id, err),
     };
 
@@ -79,6 +112,44 @@ pub(crate) async fn handle_respond_approval(
     if parsed.request_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "requestId must not be empty");
     }
+    if let Some(err) = guard_mobile_pending_request(dispatcher, &id, &parsed.request_id).await {
+        return err;
+    }
+    // P1 #10: Prevent Mobile from blind-approving a Bot-thread interactive tool approval whose
+    // command/input/summary was path-redacted on Mobile (fail-closed on lookup errors).
+    if parsed.decision != pigcode_protocol::domain::ApprovalDecision::Deny {
+        let view = match dispatcher
+            .inner()
+            .scheduler
+            .approvals()
+            .get_request_view(&parsed.request_id)
+            .await
+        {
+            Ok(view) => view,
+            Err(err) => return map_approval_error(id, err),
+        };
+        if let Some(view) = view {
+            let is_bot_thread = match dispatcher
+                .inner()
+                .storage
+                .get_thread_bot_kind(&view.thread_id)
+                .await
+            {
+                Ok(Some((None, pigcode_protocol::BotThreadKind::User))) => false,
+                Ok(_) => true,
+                Err(err) => return map_storage_error(id, err),
+            };
+            if is_bot_thread
+                && super::bots::sanitize_bot_pending_request_for_mobile(view.clone()) != view
+            {
+                return rpc_err(
+                    id,
+                    ErrorCode::Forbidden,
+                    "该审批请求包含已被手机端脱敏的本机路径，请在桌面端核对并批准完整操作",
+                );
+            }
+        }
+    }
 
     match dispatcher
         .inner()
@@ -104,6 +175,9 @@ pub(crate) async fn handle_answer_question(
     };
     if parsed.request_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "requestId must not be empty");
+    }
+    if let Some(err) = guard_mobile_pending_request(dispatcher, &id, &parsed.request_id).await {
+        return err;
     }
     if parsed
         .answers

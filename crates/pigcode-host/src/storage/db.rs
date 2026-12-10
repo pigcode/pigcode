@@ -66,6 +66,7 @@ pub const BUILTIN_ADDITIVE_SCHEMA_HOOKS: &[AdditiveSchemaHook] = &[
         name: "external_usage",
         apply: ensure_external_usage_tables,
     },
+    super::bots::BOTS_ADDITIVE_SCHEMA_HOOK,
 ];
 
 /// Idempotently executes `ddl_sql` inside an `IMMEDIATE` transaction whenever `table_name` does

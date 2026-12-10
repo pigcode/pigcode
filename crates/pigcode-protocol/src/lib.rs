@@ -2,6 +2,7 @@
 //! 64 KiB framing, Relay v1 wire contract, five-stage pairing, and `host.sock` admin contracts.
 
 pub mod admin;
+pub mod bots;
 pub mod domain;
 pub mod framing;
 pub mod methods;
@@ -44,6 +45,43 @@ pub const MOBILE_MAX_MESSAGE_BYTES: usize = 16_777_216;
 pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16_777_216;
 
 pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLockRecord};
+pub use bots::{
+    BotAvatarConfig, BotBackupModel, BotChangedParams, BotChannelAuthorKind,
+    BotChannelChangedParams, BotChannelCreateParams, BotChannelCreateResult,
+    BotChannelDeleteParams, BotChannelDeleteResult, BotChannelId, BotChannelListParams,
+    BotChannelListResult, BotChannelMessage, BotChannelMessageAppendedParams, BotChannelMessageId,
+    BotChannelMessagesParams, BotChannelMessagesResult, BotChannelSendParams, BotChannelSendResult,
+    BotChannelSummary, BotChannelUpdateParams, BotChannelUpdateResult, BotCodeWorktreeMode,
+    BotConnectorChangedParams, BotConnectorConnectionState, BotConnectorDeleteParams,
+    BotConnectorDeleteResult, BotConnectorDirection, BotConnectorDispatchInboundParams,
+    BotConnectorDispatchInboundResult, BotConnectorEventId, BotConnectorEventStatus,
+    BotConnectorEventSummary, BotConnectorEventsParams, BotConnectorEventsResult, BotConnectorId,
+    BotConnectorKind, BotConnectorListParams, BotConnectorListResult,
+    BotConnectorPairingChangedParams, BotConnectorPairingListParams, BotConnectorPairingListResult,
+    BotConnectorPairingResolveParams, BotConnectorPairingResolveResult, BotConnectorPairingStatus,
+    BotConnectorPairingSummary, BotConnectorSummary, BotConnectorTestParams,
+    BotConnectorTestResult, BotConnectorTransport, BotConnectorUpsertParams,
+    BotConnectorUpsertResult, BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult,
+    BotDetail, BotDocReadParams, BotDocReadResult, BotDocWriteParams, BotDocWriteResult,
+    BotEstopChangedParams, BotEstopSetParams, BotEstopStatus, BotExternalActionPolicy,
+    BotGetParams, BotGetResult, BotId, BotItemAnswerParams, BotItemAnswerResult,
+    BotItemChangedParams, BotItemId, BotItemListParams, BotItemListResult, BotItemQuestion,
+    BotItemSnoozeParams, BotItemSnoozeResult, BotItemStatus, BotItemSummary,
+    BotLearningChangedParams, BotLearningClearGuardsParams, BotLearningClearGuardsResult,
+    BotLearningDecideParams, BotLearningDecideResult, BotLearningId, BotLearningKind,
+    BotLearningListParams, BotLearningListResult, BotLearningProposal, BotLearningReviewParams,
+    BotLearningReviewResult, BotLearningStatus, BotListParams, BotListResult, BotMemoryMode,
+    BotNotifyPolicy, BotPermissionLevel, BotRoutineDeleteResult, BotRoutineId, BotRoutineIdParams,
+    BotRoutineListParams, BotRoutineListResult, BotRoutineMissedPolicy, BotRoutineRunChangedParams,
+    BotRoutineRunId, BotRoutineRunNowResult, BotRoutineRunStatus, BotRoutineRunSummary,
+    BotRoutineSessionMode, BotRoutineSummary, BotRoutineToggleParams, BotRoutineToggleResult,
+    BotRoutineTriggerKind, BotRoutineUpsertParams, BotRoutineUpsertResult, BotSkillDeleteParams,
+    BotSkillDeleteResult, BotSkillListParams, BotSkillListResult, BotSkillSummary, BotSummary,
+    BotTaskArchiveParams, BotTaskArchiveResult, BotTaskChangedParams, BotTaskCreateParams,
+    BotTaskCreateResult, BotTaskListParams, BotTaskListResult, BotTaskState, BotTaskSummary,
+    BotThreadKind, BotToolGrants, BotUnattendedPolicy, BotUpdateParams, BotUpdateResult,
+    HostDesktopActivityParams, HostDesktopActivityResult, InitiatorKind,
+};
 pub use domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
@@ -1143,6 +1181,315 @@ mod tests {
             serde_json::from_value::<methods::AgentAuthLogoutResult>(logout_val)
                 .expect("decode AgentAuthLogoutResult"),
             logout
+        );
+    }
+
+    #[test]
+    fn sanitize_host_paths_for_mobile_redacts_file_uris_unc_and_cjk_brackets() {
+        let input = "打开「/Users/alice/secret.txt」或 file:///Users/alice/id_rsa，还有 FILE:///C:/Users/bob/key.pem 与 \\\\fileserver\\share\\doc.md、\\\\?\\C:\\Users\\bob\\.env、以及【~/private/token】，保留 https://docs.example.com/a/b 和 /login。";
+        let sanitized = sanitize_host_paths_for_mobile(input);
+        assert!(!sanitized.contains("/Users/alice"), "{sanitized}");
+        assert!(!sanitized.contains("file://"), "{sanitized}");
+        assert!(!sanitized.contains("FILE://"), "{sanitized}");
+        assert!(!sanitized.contains("fileserver"), "{sanitized}");
+        assert!(!sanitized.contains("C:\\Users"), "{sanitized}");
+        assert!(!sanitized.contains("~/private"), "{sanitized}");
+        assert!(
+            sanitized.contains("https://docs.example.com/a/b"),
+            "{sanitized}"
+        );
+        assert!(sanitized.contains("/login"), "{sanitized}");
+        assert!(sanitized.contains("「[host path]」"), "{sanitized}");
+        assert!(sanitized.contains("【[host path]】"), "{sanitized}");
+    }
+
+    #[test]
+    fn sanitize_host_paths_handles_url_delimiters_multi_slash_and_regex_escapes() {
+        // Angle-bracket / CJK-delimited URLs must stop before adjacent host paths.
+        let url_adjacent = "参考 <https://example.com/docs>/Users/alice/.ssh/id_rsa 和 https://example.com，/etc/passwd";
+        let sanitized = sanitize_host_paths_for_mobile(url_adjacent);
+        assert!(
+            sanitized.contains("https://example.com/docs"),
+            "{sanitized}"
+        );
+        assert!(sanitized.contains("https://example.com"), "{sanitized}");
+        assert!(!sanitized.contains("/Users/alice"), "{sanitized}");
+        assert!(!sanitized.contains("/etc/passwd"), "{sanitized}");
+
+        // Repeated leading slashes must be redacted, while protocol-relative URLs and comments stay intact.
+        let multi_slash = "查看 //Users/alice/.ssh/id_rsa 与 ///etc/passwd 及 //.ssh/config，但保留 //cdn.example.com/app.js 与 // TODO";
+        let ms_out = sanitize_host_paths_for_mobile(multi_slash);
+        assert!(!ms_out.contains("Users/alice"), "{ms_out}");
+        assert!(!ms_out.contains("etc/passwd"), "{ms_out}");
+        assert!(!ms_out.contains(".ssh/config"), "{ms_out}");
+        assert!(ms_out.contains("//cdn.example.com/app.js"), "{ms_out}");
+        assert!(ms_out.contains("// TODO"), "{ms_out}");
+
+        // Regex / escape sequences (`\\d+`, `\\n`) MUST NOT trigger UNC path redaction!
+        let regex_cmd = r#"grep "\\d+" && printf "\\n" && cat \\fileserver\share\secret.txt"#;
+        let rx_out = sanitize_host_paths_for_mobile(regex_cmd);
+        assert!(rx_out.contains(r#"grep "\\d+""#), "{rx_out}");
+        assert!(rx_out.contains(r#"printf "\\n""#), "{rx_out}");
+        assert!(!rx_out.contains("fileserver"), "{rx_out}");
+        assert!(rx_out.contains("[host path]"), "{rx_out}");
+    }
+
+    #[test]
+    fn round3_sanitize_host_paths_cjk_shell_markdown_url_and_unc_variants() {
+        // 1. URL stop characters (`<`, `？`, `「`) prevent swallowing adjacent host paths.
+        let url_cases = "看 https://example.com/ok？/Users/alice/.ssh/id_rsa 与 https://example.com「/Users/alice/key」和 https://example.com</Users/alice/secret>";
+        let out = sanitize_host_paths_for_mobile(url_cases);
+        assert!(out.contains("https://example.com/ok"), "{out}");
+        assert!(!out.contains("/Users/alice"), "{out}");
+
+        // 2. CJK prose without spaces, shell `&&`/`|`, markdown `**`, and CJK stop punctuation.
+        let mixed = "已读取/Users/alice/.ssh/id_rsa；保存至~/private/token！位于C:\\Users\\bob\\.env？打开file://127.0.0.1/Users/alice/key。true&&/Users/alice/run.sh && echo hi|/Users/alice/bin/tool **/Users/alice/k** 但保留 设计/UI/UX";
+        let m_out = sanitize_host_paths_for_mobile(mixed);
+        assert!(!m_out.contains("/Users/alice"), "{m_out}");
+        assert!(!m_out.contains("~/private"), "{m_out}");
+        assert!(!m_out.contains("C:\\Users"), "{m_out}");
+        assert!(!m_out.contains("file://"), "{m_out}");
+        assert!(
+            m_out.contains("；保存至"),
+            "must stop at Chinese semicolon: {m_out}"
+        );
+        assert!(
+            m_out.contains("！位于"),
+            "must stop at Chinese exclamation: {m_out}"
+        );
+        assert!(
+            m_out.contains("？打开"),
+            "must stop at Chinese question mark: {m_out}"
+        );
+        assert!(
+            m_out.contains("设计/UI/UX"),
+            "must not mangle CJK prose: {m_out}"
+        );
+
+        // 3. Consecutive shell/regex escapes MUST NOT false-positive, while 4-backslash UNC MUST redact.
+        let esc_and_unc = r#"printf "\\r\\n" && printf "\\n\\n" && grep "\\d+\\s+" && sed 's/a/\\1\\2/' && cat \\\\fileserver\\share\\secret.txt"#;
+        let eu_out = sanitize_host_paths_for_mobile(esc_and_unc);
+        assert!(eu_out.contains(r#"printf "\\r\\n""#), "{eu_out}");
+        assert!(eu_out.contains(r#"printf "\\n\\n""#), "{eu_out}");
+        assert!(eu_out.contains(r#"grep "\\d+\\s+""#), "{eu_out}");
+        assert!(eu_out.contains(r#"sed 's/a/\\1\\2/'"#), "{eu_out}");
+        assert!(!eu_out.contains("fileserver"), "{eu_out}");
+        assert!(eu_out.contains("cat [host path]"), "{eu_out}");
+    }
+
+    #[test]
+    fn round4_sanitize_host_paths_gfm_strikethrough_and_lowercase_cjk_root() {
+        let input = "删除 ~~/Users/alice/.ssh/id_rsa~~ 与 ~~C:\\Users\\bob\\.env~~，保留 PROGRA~1；读取/users/alice/secret，访问/mnt/data/prod.db 与 /run/secrets/token。";
+        let out = sanitize_host_paths_for_mobile(input);
+        assert!(!out.contains("/Users/alice"), "{out}");
+        assert!(!out.contains("C:\\Users\\bob"), "{out}");
+        assert!(!out.contains("/users/alice"), "{out}");
+        assert!(!out.contains("/mnt/data"), "{out}");
+        assert!(!out.contains("/run/secrets"), "{out}");
+        assert!(
+            out.contains("~~[host path]~~"),
+            "GFM strikethrough wrapper must stay intact around redacted paths: {out}"
+        );
+        assert!(
+            out.contains("PROGRA~1"),
+            "Windows 8.3 short filename PROGRA~1 must not be treated as tilde path: {out}"
+        );
+    }
+
+    #[test]
+    fn round5_sanitize_host_paths_unified_diff_prefixes_and_case_insensitive_non_file_urls() {
+        let diff = "+/Users/alice/.ssh/id_rsa\n-/Users/alice/.env\n+C:\\Users\\bob\\key.pem\n+~/.aws/credentials\n#/etc/passwd";
+        let diff_out = sanitize_host_paths_for_mobile(diff);
+        assert_eq!(
+            diff_out, "+[host path]\n-[host path]\n+[host path]\n+[host path]\n#[host path]",
+            "unified diff +/- and # path prefixes must be redacted: {diff_out}"
+        );
+
+        let urls = "Visit HTTP://localhost:3000/api/v1, postgres://user:pass@localhost:5432/mydb, ws://localhost:8080/ws/chat, and FILE:///Users/alice/secret plus C://Users/alice/secret";
+        let urls_out = sanitize_host_paths_for_mobile(urls);
+        assert!(
+            urls_out.contains("HTTP://localhost:3000/api/v1"),
+            "{urls_out}"
+        );
+        assert!(
+            urls_out.contains("postgres://user:pass@localhost:5432/mydb"),
+            "{urls_out}"
+        );
+        assert!(
+            urls_out.contains("ws://localhost:8080/ws/chat"),
+            "{urls_out}"
+        );
+        assert!(!urls_out.contains("FILE:///Users/alice"), "{urls_out}");
+        assert!(!urls_out.contains("C://Users/alice"), "{urls_out}");
+    }
+
+    #[test]
+    fn round6_sanitize_host_paths_local_uris_embedded_query_and_at_prefix() {
+        let local_uris = "DB sqlite:///Users/alice/.pigcode/pigcode.db sock unix:///Users/alice/.pigcode/host.sock repo git+file:///Users/alice/repo ide vscode://file/Users/alice/repo/src/main.rs cur cursor://file/Users/alice/app.dart";
+        let out = sanitize_host_paths_for_mobile(local_uris);
+        assert!(!out.contains("/Users/alice"), "{out}");
+        assert!(!out.contains("sqlite:///"), "{out}");
+        assert!(!out.contains("unix:///"), "{out}");
+        assert!(!out.contains("git+file:///"), "{out}");
+        assert!(!out.contains("vscode://file/"), "{out}");
+        assert!(!out.contains("cursor://file/"), "{out}");
+        assert_eq!(out.matches("[host path]").count(), 5, "{out}");
+
+        // Embedded local path parameters inside non-file URLs must be redacted without harming
+        // normal URL paths (`/oauth/cb`, `/users/123`).
+        let embedded = "https://example.com/open?u=file:///Users/alice/.ssh/id_rsa&p=C:\\Users\\bob\\.env#frag and https://example.com/oauth/cb?next=/users/123";
+        let emb_out = sanitize_host_paths_for_mobile(embedded);
+        assert!(
+            emb_out.contains("https://example.com/open?u=[host path]&p=[host path]#frag"),
+            "{emb_out}"
+        );
+        assert!(
+            emb_out.contains("https://example.com/oauth/cb?next=/users/123"),
+            "{emb_out}"
+        );
+
+        // `@`-prefixed tool/mention paths must be redacted while preserving emails & npm scopes.
+        let at_cases = "curl --data-binary @/Users/alice/.ssh/id_rsa -F file=@/Users/alice/secret.txt rustc @C:\\Users\\bob\\args.rsp @~/private/key user@example.com/a/b @scope/pkg";
+        let at_out = sanitize_host_paths_for_mobile(at_cases);
+        assert!(!at_out.contains("/Users/alice"), "{at_out}");
+        assert!(!at_out.contains("C:\\Users\\bob"), "{at_out}");
+        assert!(!at_out.contains("~/private"), "{at_out}");
+        assert!(at_out.contains("user@example.com/a/b"), "{at_out}");
+        assert!(at_out.contains("@scope/pkg"), "{at_out}");
+    }
+
+    #[test]
+    fn round7_sanitize_url_stops_at_rfc3986_illegal_delimiters() {
+        let pipe_cmd = "curl https://example.com|/Users/alice/bin/tool";
+        let pipe_out = sanitize_host_paths_for_mobile(pipe_cmd);
+        assert_eq!(pipe_out, "curl https://example.com|[host path]");
+
+        let backslash_cmd = r"https://example.com\C:\Users\bob\.env";
+        let backslash_out = sanitize_host_paths_for_mobile(backslash_cmd);
+        assert_eq!(backslash_out, r"https://example.com\[host path]");
+
+        let brace_cmd = "https://example.com{/Users/alice/key}";
+        let brace_out = sanitize_host_paths_for_mobile(brace_cmd);
+        assert_eq!(brace_out, "https://example.com{[host path]}");
+    }
+
+    #[test]
+    fn round8_sanitize_url_query_backslash_delimiters_and_ipv6_preservation() {
+        // R8-P1-9: Query/fragment backslash smuggling and `[`/`^` delimiters must redact paths.
+        assert_eq!(
+            sanitize_host_paths_for_mobile(r"https://example.com?a=1\C:\Users\bob\.env"),
+            r"https://example.com?a=1\[host path]"
+        );
+        assert_eq!(
+            sanitize_host_paths_for_mobile(r"https://example.com?a=1\/Users/alice/.ssh/id_rsa"),
+            r"https://example.com?a=1\[host path]"
+        );
+        assert_eq!(
+            sanitize_host_paths_for_mobile(r"https://example.com#x\file:///etc/passwd"),
+            r"https://example.com#x\[host path]"
+        );
+        assert_eq!(
+            sanitize_host_paths_for_mobile("https://example.com[/Users/alice/.ssh/id_rsa]"),
+            "https://example.com[[host path]]"
+        );
+        assert_eq!(
+            sanitize_host_paths_for_mobile("https://example.com^/Users/alice/.ssh/id_rsa"),
+            "https://example.com^[host path]"
+        );
+        assert_eq!(
+            sanitize_host_paths_for_mobile("echo foo^/Users/alice/.ssh/id_rsa"),
+            "echo foo^[host path]"
+        );
+        // Valid IPv6 literal URLs must NEVER be split or over-redacted.
+        assert_eq!(
+            sanitize_host_paths_for_mobile("http://[::1]/api/v1"),
+            "http://[::1]/api/v1"
+        );
+        assert_eq!(
+            sanitize_host_paths_for_mobile("https://[2001:db8::1]:8443/v1/chat"),
+            "https://[2001:db8::1]:8443/v1/chat"
+        );
+        assert_eq!(
+            sanitize_host_paths_for_mobile("https://user@[::1]/v1/status"),
+            "https://user@[::1]/v1/status"
+        );
+    }
+
+    #[test]
+    fn round9_sanitize_url_unc_win_drive_and_plus_paren_delimiters() {
+        // R9-P1-10: UNC paths in query, Windows drive in URL path, and `+`/`(`-delimited paths.
+        for (input, forbidden) in [
+            (
+                r"https://example.com?a=1\\fileserver\share\secret.txt",
+                "fileserver",
+            ),
+            (
+                r"https://example.com?a=1\\\\fileserver\\share\\secret.txt",
+                "fileserver",
+            ),
+            (r"https://example.com/C:\Users\bob\.env", "Users"),
+            (
+                r"https://example.com/search?q=open+C:\Users\bob\.env",
+                "bob",
+            ),
+            (
+                "https://example.com/search?q=cat+file:///Users/alice/.ssh/id_rsa",
+                "alice",
+            ),
+            (r"https://example.com?x=(C:\Users\bob\.env)", "bob"),
+            ("https://example.com(/Users/alice/.ssh/id_rsa)", "alice"),
+        ] {
+            let out = sanitize_host_paths_for_mobile(input);
+            assert!(
+                !out.contains(forbidden) && out.contains("[host path]"),
+                "R9-P1-10: `{input}` leaked `{forbidden}` -> `{out}`"
+            );
+        }
+        // Benign URLs remain untouched.
+        assert_eq!(
+            sanitize_host_paths_for_mobile("https://example.com/search?q=hello+world&p=/v1/users"),
+            "https://example.com/search?q=hello+world&p=/v1/users"
+        );
+    }
+
+    #[test]
+    fn round10_sanitize_url_embedded_unc_win_drive_ipv6_and_query_slash_paths() {
+        // R10-P1-6: URL-path UNC, escaped UNC, `+`-delimited drive, `[C:\...]` malformed IPv6,
+        // and query/fragment `/`-preceded drive / `file://` / `~/` host paths must all be redacted.
+        for (input, forbidden) in [
+            (
+                r"https://example.com/\\fileserver\share\secret.txt",
+                "fileserver",
+            ),
+            (
+                r"https://example.com/\\\\fileserver\\share\\secret.txt",
+                "fileserver",
+            ),
+            (
+                r"https://example.com/foo\\fileserver\share\secret.txt",
+                "fileserver",
+            ),
+            (r"https://example.com/open+C:\Users\bob\.env", "Users"),
+            (r"https://[C:\Users\bob\.env]", "Users"),
+            (r"https://example.com/?p=/C:\Users\bob\.env", "Users"),
+            (
+                "https://example.com/?p=/file:///Users/alice/.ssh/id_rsa",
+                "alice",
+            ),
+            ("https://example.com/?p=/~/.ssh/id_rsa", "id_rsa"),
+        ] {
+            let out = sanitize_host_paths_for_mobile(input);
+            assert!(
+                !out.contains(forbidden) && out.contains("[host path]"),
+                "R10-P1-6: `{input}` leaked `{forbidden}` -> `{out}`"
+            );
+        }
+        // Benign URL path/query segments remain intact.
+        assert_eq!(
+            sanitize_host_paths_for_mobile(
+                "https://example.com/api/v1/users?p=/v1/orders&sort=asc"
+            ),
+            "https://example.com/api/v1/users?p=/v1/orders&sort=asc"
         );
     }
 }

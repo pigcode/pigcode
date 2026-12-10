@@ -142,6 +142,7 @@ pub(crate) fn list_projects_conn(
             let mut stmt = conn.prepare(
                 "SELECT id, root_path, name, created_at, archived_at
                  FROM projects
+                 WHERE is_bot_home = 0
                  ORDER BY created_at DESC, id DESC
                  LIMIT ?1",
             )?;
@@ -154,7 +155,8 @@ pub(crate) fn list_projects_conn(
             let mut stmt = conn.prepare(
                 "SELECT id, root_path, name, created_at, archived_at
                  FROM projects
-                 WHERE archived_at IS NULL
+                 WHERE is_bot_home = 0
+                   AND archived_at IS NULL
                  ORDER BY created_at DESC, id DESC
                  LIMIT ?1",
             )?;
@@ -167,7 +169,8 @@ pub(crate) fn list_projects_conn(
             let mut stmt = conn.prepare(
                 "SELECT id, root_path, name, created_at, archived_at
                  FROM projects
-                 WHERE (created_at < ?1 OR (created_at = ?1 AND id < ?2))
+                 WHERE is_bot_home = 0
+                   AND (created_at < ?1 OR (created_at = ?1 AND id < ?2))
                  ORDER BY created_at DESC, id DESC
                  LIMIT ?3",
             )?;
@@ -181,7 +184,8 @@ pub(crate) fn list_projects_conn(
             let mut stmt = conn.prepare(
                 "SELECT id, root_path, name, created_at, archived_at
                  FROM projects
-                 WHERE archived_at IS NULL
+                 WHERE is_bot_home = 0
+                   AND archived_at IS NULL
                    AND (created_at < ?1 OR (created_at = ?1 AND id < ?2))
                  ORDER BY created_at DESC, id DESC
                  LIMIT ?3",

@@ -2777,26 +2777,38 @@ fn build_agent_launch_section(
         ));
 
     if provider == Some(MultiInstanceProvider::Codex) {
-        group = group.child(hairline(t.hairline).w_full()).child(
-            settings_flat_row(
-                "Shadow Home 路径",
-                "共享主目录会话历史与 Skills，仅隔离登录凭证",
-                settings_field_input(
-                    Some(260.0),
-                    8.0,
-                    &draft.shadow_home_edit,
-                    "Shadow Home 路径",
-                    "留空则不启用 Shadow Home",
-                    t,
-                    |s| &mut s.settings.agent_detail.shadow_home_edit,
-                ),
-                t,
+        group = group
+            .child(
+                hairline(t.hairline)
+                    .w_full()
+                    .key("agent-detail-shadow-home-hairline"),
             )
-            .key("agent-detail-shadow-home-row"),
-        );
+            .child(
+                settings_flat_row(
+                    "Shadow Home 路径",
+                    "共享主目录会话历史与 Skills，仅隔离登录凭证",
+                    settings_field_input(
+                        Some(260.0),
+                        8.0,
+                        &draft.shadow_home_edit,
+                        "Shadow Home 路径",
+                        "留空则不启用 Shadow Home",
+                        t,
+                        |s| &mut s.settings.agent_detail.shadow_home_edit,
+                    ),
+                    t,
+                )
+                .key("agent-detail-shadow-home-row"),
+            );
     }
 
-    group = group.child(hairline(t.hairline).w_full()).child(env_table);
+    group = group
+        .child(
+            hairline(t.hairline)
+                .w_full()
+                .key("agent-detail-env-hairline"),
+        )
+        .child(env_table.key("agent-detail-env-table"));
 
     if is_acp {
         let adv_open = draft.advanced_open;
@@ -2831,7 +2843,13 @@ fn build_agent_launch_section(
                         .color(t.text_secondary),
                 ),
         );
-        group = group.child(hairline(t.hairline).w_full()).child(adv_toggle);
+        group = group
+            .child(
+                hairline(t.hairline)
+                    .w_full()
+                    .key("agent-detail-advanced-hairline"),
+            )
+            .child(adv_toggle);
 
         if adv_open {
             let mut auth_control = col().w(260.0).gap(6.0).child(settings_field_input(
@@ -2871,44 +2889,63 @@ fn build_agent_launch_section(
             }
 
             group = group
-                .child(settings_flat_row(
-                    "认证方式 ID（authMethodId）",
-                    "支持从上方探测结果中一键点选 ACP 认证方式",
-                    auth_control,
-                    t,
-                ))
-                .child(hairline(t.hairline).w_full())
-                .child(settings_flat_row(
-                    "仅实时会话模式（liveOnly）",
-                    "开启后跳过历史会话加载，每次按轻量实时模式连接",
-                    Switch::new(draft.live_only)
-                        .flat()
-                        .label("仅实时会话模式")
-                        .hide_label()
-                        .on_toggle(|s: &mut DesktopState| {
-                            s.settings.agent_detail.live_only = !s.settings.agent_detail.live_only;
-                        })
-                        .build(&t.kit),
-                    t,
-                ));
+                .child(
+                    settings_flat_row(
+                        "认证方式 ID（authMethodId）",
+                        "支持从上方探测结果中一键点选 ACP 认证方式",
+                        auth_control,
+                        t,
+                    )
+                    .key("agent-detail-auth-method-row"),
+                )
+                .child(
+                    hairline(t.hairline)
+                        .w_full()
+                        .key("agent-detail-live-only-hairline"),
+                )
+                .child(
+                    settings_flat_row(
+                        "仅实时会话模式（liveOnly）",
+                        "开启后跳过历史会话加载，每次按轻量实时模式连接",
+                        Switch::new(draft.live_only)
+                            .flat()
+                            .label("仅实时会话模式")
+                            .hide_label()
+                            .on_toggle(|s: &mut DesktopState| {
+                                s.settings.agent_detail.live_only =
+                                    !s.settings.agent_detail.live_only;
+                            })
+                            .build(&t.kit),
+                        t,
+                    )
+                    .key("agent-detail-live-only-row"),
+                );
         }
     }
 
     if let Some(err) = &draft.error {
-        group = group.child(hairline(t.hairline).w_full()).child(
-            row()
-                .w_full()
-                .px(16.0)
-                .py(10.0)
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.danger))
-                .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
-        );
+        group = group
+            .child(
+                hairline(t.hairline)
+                    .w_full()
+                    .key("agent-detail-error-hairline"),
+            )
+            .child(
+                row()
+                    .key("agent-detail-error-row")
+                    .w_full()
+                    .px(16.0)
+                    .py(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.danger))
+                    .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
+            );
     }
 
     let iid_reset = agent.id.clone();
     let mut footer = row()
+        .key("agent-detail-footer")
         .w_full()
         .px(16.0)
         .py(12.0)
@@ -2916,12 +2953,14 @@ fn build_agent_launch_section(
         .center_y()
         .child(if dirty {
             status_dot_label(Some(t.warning), "有未保存的配置更改", t.text_secondary, t)
+                .key("agent-detail-footer-status")
         } else {
             text("启用、认证配置、标识色与模型偏好均立即生效")
                 .font(t.ty_small)
                 .color(t.text_muted)
+                .key("agent-detail-footer-status")
         })
-        .child(el().grow(1.0));
+        .child(el().key("agent-detail-footer-spacer").grow(1.0));
     if dirty {
         footer = footer.child(quiet_text_btn(
             "settings-reset-agent-draft",
@@ -2938,7 +2977,13 @@ fn build_agent_launch_section(
         |s| s.save_agent_launch_config(),
     ));
 
-    let body = group.child(hairline(t.hairline).w_full()).child(footer);
+    let body = group
+        .child(
+            hairline(t.hairline)
+                .w_full()
+                .key("agent-detail-footer-hairline"),
+        )
+        .child(footer);
     settings_group_section(
         "启动与环境",
         resolved_hint.map(|h| text(h).font(t.ty_small).color(t.text_muted).truncate()),

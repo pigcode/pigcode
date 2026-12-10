@@ -11,6 +11,8 @@ import '../core/qr_scanner_widget.dart';
 import '../core/secure_store.dart';
 
 export 'approval.dart';
+export 'bots.dart';
+export 'bots_inbox.dart';
 export 'connection.dart';
 export 'host_profiles.dart';
 export 'push.dart';

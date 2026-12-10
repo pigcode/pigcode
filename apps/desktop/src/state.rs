@@ -26,7 +26,8 @@ use pigcode_protocol::{
     AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOption,
     AgentInstanceOrigin, AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary,
     AgentUsageLimits, AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
-    AgentVersionInfo, AgentVersionStatus, CheckpointId, DeviceSummary, HostEvent, HostId,
+    AgentVersionInfo, AgentVersionStatus, BotId, BotRoutineId, BotRoutineSessionMode,
+    BotRoutineTriggerKind, BotTaskSummary, CheckpointId, DeviceSummary, HostEvent, HostId,
     HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
     McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION,
     PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary,
@@ -65,6 +66,23 @@ pub const WORKBENCH_DEFAULT_MIN_EXPANDED_W: f32 = 520.0;
 pub const WORKBENCH_MIN_W: f32 = 240.0;
 pub const WORKBENCH_MAXIMIZE_SNAP_MARGIN: f32 = 160.0;
 pub const MAIN_MIN_W: f32 = 340.0;
+pub const BOT_DRAWER_W: f32 = 320.0;
+pub const BOT_AVATAR_COLORS: &[&str] = &[
+    "#E05252", "#3B82F6", "#10B981", "#D97706", "#8B5CF6", "#14B8A6",
+];
+pub const BOT_AVATAR_EMOJIS: &[&str] = &["⚡", "🛡️", "🔍", "📊", "📝", "🚀"];
+/// Curated OpenBot-inspired chat bubble tint colors (`(display_name, hex)`).
+pub const BOT_CHAT_COLORS: &[(&str, &str)] = &[
+    ("珊瑚红", "#E05252"),
+    ("钴蓝", "#2563EB"),
+    ("翡翠绿", "#16A34A"),
+    ("琥珀金", "#D97706"),
+    ("紫罗兰", "#7C3AED"),
+    ("青碧", "#0D9488"),
+    ("玫瑰粉", "#DB2777"),
+];
+/// Quick emoji reaction strip for Bot IM bubbles (matching OpenBot's inline `☺` reaction picker).
+pub const BOT_REACTION_EMOJIS: &[&str] = &["👍", "❤️", "🎉", "👀", "🔥", "🤔"];
 pub const TERMINAL_DRAWER_DEFAULT_FRAC: f32 = 0.24;
 pub const TERMINAL_DRAWER_MIN_FRAC: f32 = 0.14;
 pub const TERMINAL_DRAWER_MAX_FRAC: f32 = 0.65;
@@ -82,14 +100,22 @@ pub enum SplitterId {
     FileExplorer,
 }
 
-/// Primary icon rail navigation: Home (top) + bottom Usage ring + Settings.
+/// Primary icon rail navigation: Home + Bots (top) + bottom Usage ring + Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrimaryNav {
     #[default]
     Home,
+    Bots,
     Usage,
     Settings,
 }
+
+pub use crate::bots_types::{
+    BotChannelCreateDraft, BotConnectorDraft, BotCreateDraft, BotDrawerPage, BotItemFilter,
+    BotListFilter, BotPermissionConfirm, BotPinnedMessage, BotPolicyConfirmKind, BotQueuedMessage,
+    BotReplyQuote, BotRoutineDraft, BotRoutineSchedulePreset, BotSideTaskDraft, BotsUiState,
+    default_local_timezone_spec, format_shell_args, parse_interval_minutes_spec, split_shell_args,
+};
 
 /// Top-level split tabs inside the dedicated Usage page (`用量分析 | 账号额度`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -284,7 +310,7 @@ impl UsageDashboardState {
     }
 }
 
-/// Active view inside Home (New Thread empty state, Schedules view, Pending Thread, or Active Thread).
+/// Active view inside Home (New Thread, Schedules, Pending Thread, or Active Thread).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeView {
     NewThread,
@@ -293,6 +319,628 @@ pub enum HomeView {
     /// launches via `Tx::launch` in the exact input frame before `ThreadCreated` lands.
     PendingThread(u64),
     Thread(String),
+}
+
+pub const SCHEDULE_PRESETS: &[(u32, &str)] = &[
+    (30, "每 30 分钟"),
+    (60, "每小时"),
+    (360, "每 6 小时"),
+    (1440, "每天"),
+];
+
+/// Display order for weekday pickers (`周一`..`周日`), paired with cron DOW (`1..=6, 0`).
+pub const SCHEDULE_WEEKDAYS: &[(usize, u8, &str, &str)] = &[
+    (0, 1, "周一", "星期一"),
+    (1, 2, "周二", "星期二"),
+    (2, 3, "周三", "星期三"),
+    (3, 4, "周四", "星期四"),
+    (4, 5, "周五", "星期五"),
+    (5, 6, "周六", "星期六"),
+    (6, 0, "周日", "星期日"),
+];
+
+/// Returns `true` when `slug` belongs to the dedicated Home「定时任务」assistant Bot
+/// (`"scheduled-assistant"` or a disambiguated fallback `"scheduled-assistant-<suffix>"`).
+#[must_use]
+pub(crate) fn is_scheduled_assistant_slug(slug: &str) -> bool {
+    slug == "scheduled-assistant" || slug.starts_with("scheduled-assistant-")
+}
+
+/// Parses an interval schedule specification (`"75"`, `"75s"`, `"30m"`, `"2h"`, `"1d"`) into
+/// exact seconds without rounding away sub-minute precision.
+#[must_use]
+pub fn parse_interval_seconds_spec(spec: &str) -> Option<u64> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix('s') {
+        return num.trim().parse::<u64>().ok().filter(|&v| v > 0);
+    }
+    if let Some(num) = lower.strip_suffix('m') {
+        return num
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .and_then(|v| v.checked_mul(60));
+    }
+    if let Some(num) = lower.strip_suffix('h') {
+        return num
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .and_then(|v| v.checked_mul(3600));
+    }
+    if let Some(num) = lower.strip_suffix('d') {
+        return num
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .and_then(|v| v.checked_mul(86_400));
+    }
+    lower.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+/// Formats an interval in exact seconds into natural Chinese (`每 75 秒` / `每 30 分钟` / `每 6 小时`).
+#[must_use]
+pub fn schedule_label_for_secs(interval_secs: u64) -> String {
+    if interval_secs.is_multiple_of(60) {
+        let mins = (interval_secs / 60).min(u64::from(u32::MAX)) as u32;
+        return schedule_label_for_mins(mins);
+    }
+    format!("每 {interval_secs} 秒")
+}
+
+#[must_use]
+pub fn schedule_label_for_mins(interval_mins: u32) -> String {
+    SCHEDULE_PRESETS
+        .iter()
+        .find(|(m, _)| *m == interval_mins)
+        .map(|(_, label)| (*label).to_owned())
+        .unwrap_or_else(|| {
+            if interval_mins >= 60 && interval_mins.is_multiple_of(60) {
+                format!("每 {} 小时", interval_mins / 60)
+            } else {
+                format!("每 {interval_mins} 分钟")
+            }
+        })
+}
+
+/// Formats selected weekdays (`[Mon..Sun]`) as `"周一、周四"`.
+#[must_use]
+pub fn format_schedule_weekdays(mask: &[bool; 7]) -> String {
+    let parts: Vec<&str> = SCHEDULE_WEEKDAYS
+        .iter()
+        .filter(|(idx, _, _, _)| mask[*idx])
+        .map(|(_, _, short, _)| *short)
+        .collect();
+    parts.join("、")
+}
+
+/// Parses a comma-separated cron DOW field (`"1,3,5"`, `"0"`, `"7"`) into `[Mon..Sun]`.
+#[must_use]
+pub fn parse_cron_dow_mask(spec: &str) -> Option<[bool; 7]> {
+    let mut mask = [false; 7];
+    let mut any = false;
+    for tok in spec.split(',') {
+        let trimmed = tok.trim();
+        if let Some((a, b)) = trimmed.split_once('-') {
+            let start = a.trim().parse::<u8>().ok()?;
+            let end = b.trim().parse::<u8>().ok()?;
+            if start > 7 || end > 7 || start > end {
+                return None;
+            }
+            for d in start..=end {
+                match d {
+                    0 | 7 => mask[6] = true,
+                    1..=6 => mask[(d - 1) as usize] = true,
+                    _ => return None,
+                }
+                any = true;
+            }
+        } else {
+            match trimmed.parse::<u8>().ok()? {
+                0 | 7 => mask[6] = true,
+                d @ 1..=6 => mask[(d - 1) as usize] = true,
+                _ => return None,
+            }
+            any = true;
+        }
+    }
+    any.then_some(mask)
+}
+
+/// Formats a Host [`pigcode_protocol::BotRoutineSummary`] trigger + spec into natural Chinese
+/// aligned with `pigcode-electron`'s `formatRule` (`工作日 09:00`, `每天 10:00`, `每周五 16:00`, etc.).
+#[must_use]
+pub fn format_routine_schedule_label(
+    trigger_kind: BotRoutineTriggerKind,
+    schedule_spec: Option<&str>,
+) -> String {
+    let raw = schedule_spec.unwrap_or("").trim();
+    match trigger_kind {
+        BotRoutineTriggerKind::Interval => {
+            if let Some(secs) = parse_interval_seconds_spec(raw) {
+                schedule_label_for_secs(secs)
+            } else if raw.is_empty() {
+                "按间隔".to_owned()
+            } else {
+                format!("间隔 {raw}")
+            }
+        }
+        BotRoutineTriggerKind::Cron => {
+            if raw.is_empty() {
+                return "Cron 计划".to_owned();
+            }
+            let parts: Vec<&str> = raw.split_whitespace().collect();
+            if parts.len() == 5
+                && let Ok(m) = parts[0].parse::<u8>()
+                && m < 60
+                && parts[3] == "*"
+            {
+                if parts[1] == "*" && parts[2] == "*" && parts[4] == "*" {
+                    return format!("每小时的第 {m:02} 分");
+                }
+                if let Ok(h) = parts[1].parse::<u8>()
+                    && h < 24
+                {
+                    if parts[2] == "*" {
+                        if parts[4] == "*" {
+                            return format!("每天 {h:02}:{m:02}");
+                        }
+                        if parts[4] == "1-5" {
+                            return format!("工作日 {h:02}:{m:02}");
+                        }
+                        if let Some(mask) = parse_cron_dow_mask(parts[4]) {
+                            let days = format_schedule_weekdays(&mask);
+                            return format!("每{days} {h:02}:{m:02}");
+                        }
+                    } else if parts[4] == "*"
+                        && let Ok(dom) = parts[2].parse::<u8>()
+                        && (1..=31).contains(&dom)
+                    {
+                        return format!("每月 {dom} 号 {h:02}:{m:02}");
+                    }
+                }
+            }
+            format!("Cron {raw}")
+        }
+        BotRoutineTriggerKind::Once => {
+            if raw.is_empty() {
+                "单次执行".to_owned()
+            } else {
+                let short = raw.get(..16).unwrap_or(raw).replace('T', " ");
+                format!("单次 {short}")
+            }
+        }
+        BotRoutineTriggerKind::Event => "事件触发".to_owned(),
+    }
+}
+
+/// Visual status classification matching `pigcode-electron` `ScheduleStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeScheduleStatus {
+    Active,
+    Paused,
+    Completed,
+}
+
+impl HomeScheduleStatus {
+    #[must_use]
+    pub fn of(routine: &pigcode_protocol::BotRoutineSummary) -> Self {
+        if routine.enabled {
+            Self::Active
+        } else if routine.trigger_kind == BotRoutineTriggerKind::Once
+            && routine.next_run_at.is_none()
+        {
+            Self::Completed
+        } else {
+            Self::Paused
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Active => "已开启",
+            Self::Paused => "已暂停",
+            Self::Completed => "已结束",
+        }
+    }
+}
+
+/// Status filter pill on the Home「定时任务」list page (`全部 | 已开启 | 已暂停 | 已结束`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeScheduleFilter {
+    #[default]
+    All,
+    Active,
+    Paused,
+    Completed,
+}
+
+impl HomeScheduleFilter {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Active => "已开启",
+            Self::Paused => "已暂停",
+            Self::Completed => "已结束",
+        }
+    }
+
+    #[must_use]
+    pub fn matches(self, status: HomeScheduleStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => status == HomeScheduleStatus::Active,
+            Self::Paused => status == HomeScheduleStatus::Paused,
+            Self::Completed => status == HomeScheduleStatus::Completed,
+        }
+    }
+}
+
+/// Two-page navigation mode inside `HomeView::Schedules` (matching `pigcode-electron` `SchedulesPage`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HomeSchedulesViewMode {
+    #[default]
+    List,
+    Create,
+    Edit {
+        host_id: HostId,
+        bot_id: BotId,
+        routine_id: BotRoutineId,
+    },
+}
+
+/// Sub-tab inside the Edit task page (`设置 | 运行记录`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeScheduleEditorTab {
+    #[default]
+    Settings,
+    History,
+}
+
+/// Schedule rule frequency options matching `pigcode-electron` `ScheduleRuleField`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeScheduleFrequency {
+    #[default]
+    Daily,
+    Weekdays,
+    Weekly,
+    Monthly,
+    Hourly,
+    Custom,
+}
+
+impl HomeScheduleFrequency {
+    pub const ALL: &'static [Self] = &[
+        Self::Daily,
+        Self::Weekdays,
+        Self::Weekly,
+        Self::Monthly,
+        Self::Hourly,
+        Self::Custom,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Daily => "每天",
+            Self::Weekdays => "工作日",
+            Self::Weekly => "每周",
+            Self::Monthly => "每月",
+            Self::Hourly => "每小时",
+            Self::Custom => "自定义",
+        }
+    }
+}
+
+/// Built-in starter template card matching `pigcode-electron` `SCHEDULE_TEMPLATES`.
+#[derive(Debug, Clone, Copy)]
+pub struct HomeScheduleTemplate {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub prompt: &'static str,
+    pub frequency: HomeScheduleFrequency,
+    pub hour: u8,
+    pub minute: u8,
+    pub weekdays: [bool; 7],
+    pub when_label: &'static str,
+}
+
+pub const HOME_SCHEDULE_TEMPLATES: &[HomeScheduleTemplate] = &[
+    HomeScheduleTemplate {
+        id: "standup",
+        title: "每日总结",
+        prompt: "总结最近一天的提交、改动和要跟进的事，写成 6 条以内的晨会总结。只看，不改文件。",
+        frequency: HomeScheduleFrequency::Weekdays,
+        hour: 9,
+        minute: 0,
+        weekdays: [true, true, true, true, true, false, false],
+        when_label: "工作日 09:00",
+    },
+    HomeScheduleTemplate {
+        id: "risk",
+        title: "找问题",
+        prompt: "检查最近的代码改动，找出可能出错、丢数据、绕过权限或漏掉资源的地方，写上文件和行号。只看，不改文件。",
+        frequency: HomeScheduleFrequency::Daily,
+        hour: 10,
+        minute: 0,
+        weekdays: [true, true, true, true, true, true, true],
+        when_label: "每天 10:00",
+    },
+    HomeScheduleTemplate {
+        id: "release",
+        title: "更新说明",
+        prompt: "整理这一周合并的改动，按新功能、修复、体验改进和工程改进分好类，写一份能直接发布的更新说明。",
+        frequency: HomeScheduleFrequency::Weekly,
+        hour: 16,
+        minute: 0,
+        weekdays: [false, false, false, false, true, false, false],
+        when_label: "每周五 16:00",
+    },
+    HomeScheduleTemplate {
+        id: "docs",
+        title: "查过时文档",
+        prompt: "对照最近的代码、配置和接口改动，找出文档里过时的地方，列出文件和要改的内容。",
+        frequency: HomeScheduleFrequency::Weekly,
+        hour: 15,
+        minute: 0,
+        weekdays: [false, false, true, false, false, false, false],
+        when_label: "每周三 15:00",
+    },
+];
+
+/// Anchored popover menus inside `HomeView::Schedules`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeSchedulePopover {
+    CardMenu {
+        host_id: HostId,
+        bot_id: BotId,
+        routine_id: BotRoutineId,
+    },
+    EditorMore,
+    RuleFrequency,
+    RuleWeekdays,
+    RuleMonthDay,
+    RuleHour,
+    RuleMinute,
+    FormProject,
+    FormHost,
+    FormAgentModel,
+}
+
+/// Modal confirmation dialogs inside `HomeView::Schedules` (matching `ScheduleConfirmDialog`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeScheduleConfirm {
+    Delete {
+        host_id: HostId,
+        bot_id: BotId,
+        routine_id: BotRoutineId,
+    },
+    DiscardEdits,
+}
+
+/// Create/edit form state for the Home「定时任务」editor sub-page (backed by Host `bot_routines`).
+pub struct HomeScheduleDraftForm {
+    pub editing_target: Option<(HostId, BotId, BotRoutineId)>,
+    pub name: TextEdit,
+    pub host_id: Option<String>,
+    pub project_id: Option<String>,
+    pub frequency: HomeScheduleFrequency,
+    pub hour: u8,
+    pub minute: u8,
+    pub weekdays: [bool; 7],
+    pub month_day: u8,
+    pub custom_trigger_kind: BotRoutineTriggerKind,
+    pub interval_secs: u64,
+    pub cron_expr: TextEdit,
+    pub prompt: TextEdit,
+    pub session_mode: BotRoutineSessionMode,
+    pub agent_id: Option<String>,
+    pub instance_id: Option<String>,
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+    pub preserved_enabled: bool,
+    pub preserved_timezone: String,
+    pub preserved_precheck_cmd: Option<String>,
+    pub preserved_unattended_override: Option<pigcode_protocol::BotUnattendedPolicy>,
+    pub preserved_skill_refs: Vec<SkillRef>,
+    pub preserved_missed_run_policy: pigcode_protocol::BotRoutineMissedPolicy,
+    pub initial_signature: String,
+    pub submitting: bool,
+    pub submit_gen: u64,
+    pub error: Option<String>,
+}
+
+impl Default for HomeScheduleDraftForm {
+    fn default() -> Self {
+        Self {
+            editing_target: None,
+            name: TextEdit::new(""),
+            host_id: None,
+            project_id: None,
+            frequency: HomeScheduleFrequency::Daily,
+            hour: 9,
+            minute: 0,
+            weekdays: [true, false, false, false, false, false, false],
+            month_day: 1,
+            custom_trigger_kind: BotRoutineTriggerKind::Interval,
+            interval_secs: 3600,
+            cron_expr: TextEdit::new("0 9 * * *"),
+            prompt: TextEdit::new(""),
+            session_mode: BotRoutineSessionMode::Isolated,
+            agent_id: None,
+            instance_id: None,
+            model_id: None,
+            effort: None,
+            preserved_enabled: true,
+            preserved_timezone: default_local_timezone_spec(),
+            preserved_precheck_cmd: None,
+            preserved_unattended_override: None,
+            preserved_skill_refs: Vec::new(),
+            preserved_missed_run_policy: pigcode_protocol::BotRoutineMissedPolicy::Skip,
+            initial_signature: String::new(),
+            submitting: false,
+            submit_gen: 0,
+            error: None,
+        }
+    }
+}
+
+impl HomeScheduleDraftForm {
+    /// Converts the structured rule controls into a Host `(BotRoutineTriggerKind, Option<String>)`.
+    pub fn resolved_schedule(&self) -> Result<(BotRoutineTriggerKind, Option<String>), String> {
+        let hour = self.hour.min(23);
+        let minute = self.minute.min(59);
+        match self.frequency {
+            HomeScheduleFrequency::Daily => Ok((
+                BotRoutineTriggerKind::Cron,
+                Some(format!("{minute} {hour} * * *")),
+            )),
+            HomeScheduleFrequency::Weekdays => Ok((
+                BotRoutineTriggerKind::Cron,
+                Some(format!("{minute} {hour} * * 1-5")),
+            )),
+            HomeScheduleFrequency::Weekly => {
+                let dows: Vec<String> = SCHEDULE_WEEKDAYS
+                    .iter()
+                    .filter(|(idx, _, _, _)| self.weekdays[*idx])
+                    .map(|(_, dow, _, _)| dow.to_string())
+                    .collect();
+                if dows.is_empty() {
+                    return Err("至少选一天".to_owned());
+                }
+                Ok((
+                    BotRoutineTriggerKind::Cron,
+                    Some(format!("{minute} {hour} * * {}", dows.join(","))),
+                ))
+            }
+            HomeScheduleFrequency::Monthly => {
+                let dom = self.month_day.clamp(1, 31);
+                Ok((
+                    BotRoutineTriggerKind::Cron,
+                    Some(format!("{minute} {hour} {dom} * *")),
+                ))
+            }
+            HomeScheduleFrequency::Hourly => Ok((
+                BotRoutineTriggerKind::Cron,
+                Some(format!("{minute} * * * *")),
+            )),
+            HomeScheduleFrequency::Custom => match self.custom_trigger_kind {
+                BotRoutineTriggerKind::Interval => {
+                    let secs = self.interval_secs.max(60);
+                    Ok((BotRoutineTriggerKind::Interval, Some(secs.to_string())))
+                }
+                BotRoutineTriggerKind::Cron => {
+                    let expr = self.cron_expr.text.trim().to_owned();
+                    if expr.is_empty() {
+                        Err("请填写 Cron 表达式（例如 0 9 * * *）".to_owned())
+                    } else {
+                        Ok((BotRoutineTriggerKind::Cron, Some(expr)))
+                    }
+                }
+                BotRoutineTriggerKind::Once => {
+                    let expr = self.cron_expr.text.trim().to_owned();
+                    if expr.is_empty() {
+                        Err("请填写 RFC3339 执行时间".to_owned())
+                    } else {
+                        Ok((BotRoutineTriggerKind::Once, Some(expr)))
+                    }
+                }
+                BotRoutineTriggerKind::Event => {
+                    let expr = self.cron_expr.text.trim().to_owned();
+                    Ok((
+                        BotRoutineTriggerKind::Event,
+                        (!expr.is_empty()).then_some(expr),
+                    ))
+                }
+            },
+        }
+    }
+
+    /// Validates the resolved schedule against Host's exact `validate_routine_schedule` engine.
+    pub fn validated_schedule(&self) -> Result<(BotRoutineTriggerKind, Option<String>), String> {
+        let (kind, spec) = self.resolved_schedule()?;
+        if kind == BotRoutineTriggerKind::Event {
+            return Err("当前版本暂不支持在首页编辑保存事件触发型定时任务".to_owned());
+        }
+        let tz = if self.preserved_timezone.trim().is_empty() {
+            default_local_timezone_spec()
+        } else {
+            self.preserved_timezone.clone()
+        };
+        pigcode_host::bots::validate_routine_schedule(kind, spec.as_deref(), &tz, false)
+            .map_err(|err| format!("规则格式有误：{err}"))?;
+        Ok((kind, spec))
+    }
+
+    /// Returns `true` when the task explicitly overrides the default Agent/Model/Effort.
+    #[must_use]
+    pub fn has_explicit_model_override(&self) -> bool {
+        self.agent_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .instance_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .model_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.effort.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Stable snapshot signature for dirty-state detection when clicking `< 定时任务`.
+    #[must_use]
+    pub fn compute_signature(&self) -> String {
+        format!(
+            "{:?}|{}|{}|{}|{:?}|{}:{}|{:?}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{}",
+            self.editing_target,
+            self.name.text.trim(),
+            self.host_id.as_deref().unwrap_or(""),
+            self.project_id.as_deref().unwrap_or(""),
+            self.frequency,
+            self.hour,
+            self.minute,
+            self.weekdays,
+            self.month_day,
+            self.custom_trigger_kind,
+            self.interval_secs,
+            self.cron_expr.text.trim(),
+            (self.prompt.text.trim(), self.session_mode),
+            self.agent_id.as_deref().unwrap_or(""),
+            self.instance_id.as_deref().unwrap_or(""),
+            self.model_id.as_deref().unwrap_or(""),
+            self.effort.as_deref().unwrap_or(""),
+        )
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        !self.initial_signature.is_empty() && self.compute_signature() != self.initial_signature
+    }
+}
+
+/// UI state for the Home「定时任务」view (`HomeView::Schedules`), aligned with `pigcode-electron`
+/// (`List` <-> `Create`/`Edit`) and backed by durable Host `bot_routines`.
+#[derive(Default)]
+pub struct HomeSchedulesState {
+    pub mode: HomeSchedulesViewMode,
+    pub filter: HomeScheduleFilter,
+    pub editor_tab: HomeScheduleEditorTab,
+    pub form: HomeScheduleDraftForm,
+    pub open_popover: Option<HomeSchedulePopover>,
+    pub model_picker_tab: String,
+    pub model_picker_search: TextEdit,
+    pub confirm: Option<HomeScheduleConfirm>,
 }
 
 /// Sidebar grouping mode matching legacy `SidebarGrouping`.
@@ -701,61 +1349,6 @@ pub enum LocalPreviewProbeStatus {
     },
 }
 
-/// Persistent local scheduled task (`schedules.json` inside `profile_dir`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduledTask {
-    pub id: String,
-    pub name: String,
-    pub project_id: String,
-    pub prompt: String,
-    pub interval_mins: u32,
-    pub schedule_label: String,
-    pub enabled: bool,
-    #[serde(default)]
-    pub last_run_at: Option<String>,
-    #[serde(default)]
-    pub last_status: Option<String>,
-    #[serde(default)]
-    pub next_run_epoch_secs: Option<i64>,
-}
-
-pub const SCHEDULE_PRESETS: &[(u32, &str)] = &[
-    (30, "每 30 分钟"),
-    (60, "每小时"),
-    (360, "每 6 小时"),
-    (1440, "每天"),
-];
-
-#[must_use]
-pub fn schedule_label_for_mins(interval_mins: u32) -> String {
-    SCHEDULE_PRESETS
-        .iter()
-        .find(|(m, _)| *m == interval_mins)
-        .map(|(_, label)| (*label).to_owned())
-        .unwrap_or_else(|| format!("每 {interval_mins} 分钟"))
-}
-
-pub struct ScheduleDraftForm {
-    pub open: bool,
-    pub name: TextEdit,
-    pub project_id: Option<String>,
-    pub interval_mins: u32,
-    pub prompt: TextEdit,
-}
-
-impl Default for ScheduleDraftForm {
-    fn default() -> Self {
-        Self {
-            open: false,
-            name: TextEdit::new(""),
-            project_id: None,
-            interval_mins: 60,
-            prompt: TextEdit::new(""),
-        }
-    }
-}
-
 /// Active surface shown inside Side Pane Full View (`⇧⌘F`): either the preview tab or full-width conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FullViewSurface {
@@ -1002,6 +1595,15 @@ pub struct WorkbenchState {
     pub checkpoints: Vec<CheckpointItem>,
     pub confirming_checkpoint_id: Option<String>,
     pub next_terminal_seq: usize,
+}
+
+pub struct BotWorkbench {
+    pub host_id: HostId,
+    pub thread_id: ThreadId,
+    pub worktree_id: WorktreeId,
+    pub panel: WorkbenchState,
+    pub diff_request_id: Option<uuid::Uuid>,
+    pub diff_error: Option<String>,
 }
 
 impl WorkbenchState {
@@ -5595,6 +6197,7 @@ pub struct DesktopState {
     pub pairing_poll_counter: u32,
     // Workbench + bottom terminal drawer
     pub workbench: WorkbenchState,
+    pub bot_workbench: Option<BotWorkbench>,
     pub terminal_drawer_open: bool,
     pub terminal_drawer_frac: f32,
     pub pty_status: String,
@@ -5609,10 +6212,6 @@ pub struct DesktopState {
     pub attachment_read_inflight: HashSet<String>,
     pub image_lightbox: Option<ImageLightboxState>,
     pub image_lightbox_zoom: ImageZoom,
-    // Local scheduled tasks (`schedules.json`)
-    pub scheduled_tasks: Vec<ScheduledTask>,
-    pub schedule_form: ScheduleDraftForm,
-    pub last_schedule_check: Instant,
     // Settings, usage dashboard, defaults, onboarding, command palette & Windows app menu
     pub usage: UsageDashboardState,
     pub usage_ring_instance_id: Option<String>,
@@ -5624,6 +6223,11 @@ pub struct DesktopState {
     pub general_defaults_menu: Option<GeneralDefaultsMenu>,
     pub sidebar_project_defaults_submenu_open: bool,
     pub settings: SettingsState,
+    pub bots: BotsUiState,
+    pub home_schedules: HomeSchedulesState,
+    pub last_desktop_activity_sent: Option<Instant>,
+    pub last_desktop_activity_focused: Option<bool>,
+    pub last_user_interaction: Instant,
     pub onboarding: OnboardingState,
     pub onboarding_checked_on_startup: bool,
     pub allow_startup_update_check: bool,
@@ -6080,8 +6684,7 @@ impl Default for DesktopState {
             thread_details_popover_open: false,
             composer_context_popover_open: false,
             cua_pip: CuaPipSessionState::default(),
-            cua_pip_overlays:
-                crate::ui::cua_pip_window_overlay::CuaPipWindowOverlayManager::new(),
+            cua_pip_overlays: crate::ui::cua_pip_window_overlay::CuaPipWindowOverlayManager::new(),
             cua_indicator_overlay: None,
             cua_visual_bus: pigcode_computer_use::CuaVisualEventBus::new(),
             ghost_cursors: crate::ui::cua_ghost_cursor_overlay::GhostCursorOverlayManager::new(),
@@ -6096,6 +6699,7 @@ impl Default for DesktopState {
             restored_initial_thread: false,
             pairing_poll_counter: 0,
             workbench,
+            bot_workbench: None,
             terminal_drawer_open: true,
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "Headless 确定性仿真器".into(),
@@ -6109,34 +6713,6 @@ impl Default for DesktopState {
             attachment_read_inflight: HashSet::new(),
             image_lightbox: None,
             image_lightbox_zoom: ImageZoom::new(),
-            scheduled_tasks: vec![
-                ScheduledTask {
-                    id: "sched_clippy".into(),
-                    name: "每日工作区静态检查与测试".into(),
-                    project_id: "proj_pigcode".into(),
-                    prompt: "运行 cargo clippy --workspace --all-targets -- -D warnings 与 cargo test，汇总所有告警与回归风险。".into(),
-                    interval_mins: 1440,
-                    schedule_label: "每天".into(),
-                    enabled: true,
-                    last_run_at: Some("09:00".into()),
-                    last_status: Some("已触发".into()),
-                    next_run_epoch_secs: None,
-                },
-                ScheduledTask {
-                    id: "sched_relay".into(),
-                    name: "中继服务延迟与证书巡检".into(),
-                    project_id: "proj_relay".into(),
-                    prompt: "检查 pigcode-relay TLS 证书有效期与慢消费者背压指标，输出简明摘要。".into(),
-                    interval_mins: 360,
-                    schedule_label: "每 6 小时".into(),
-                    enabled: false,
-                    last_run_at: Some("昨天 18:00".into()),
-                    last_status: Some("已暂停".into()),
-                    next_run_epoch_secs: None,
-                },
-            ],
-            schedule_form: ScheduleDraftForm::default(),
-            last_schedule_check: Instant::now(),
             usage: UsageDashboardState::sample(),
             usage_ring_instance_id: None,
             last_usage_warmup_at: None,
@@ -6147,6 +6723,11 @@ impl Default for DesktopState {
             general_defaults_menu: None,
             sidebar_project_defaults_submenu_open: false,
             settings,
+            bots: BotsUiState::default(),
+            home_schedules: HomeSchedulesState::default(),
+            last_desktop_activity_sent: None,
+            last_desktop_activity_focused: None,
+            last_user_interaction: Instant::now(),
             onboarding: OnboardingState::default(),
             onboarding_checked_on_startup: true,
             allow_startup_update_check: false,
@@ -6359,6 +6940,7 @@ impl DesktopState {
             restored_initial_thread: false,
             pairing_poll_counter: 0,
             workbench: WorkbenchState::empty_live(),
+            bot_workbench: None,
             terminal_drawer_open: false,
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "正在启动本机 PTY…".into(),
@@ -6372,9 +6954,6 @@ impl DesktopState {
             attachment_read_inflight: HashSet::new(),
             image_lightbox: None,
             image_lightbox_zoom: ImageZoom::new(),
-            scheduled_tasks: Vec::new(),
-            schedule_form: ScheduleDraftForm::default(),
-            last_schedule_check: Instant::now(),
             usage: UsageDashboardState::default(),
             usage_ring_instance_id: None,
             last_usage_warmup_at: None,
@@ -6385,6 +6964,11 @@ impl DesktopState {
             general_defaults_menu: None,
             sidebar_project_defaults_submenu_open: false,
             settings,
+            bots: BotsUiState::default(),
+            home_schedules: HomeSchedulesState::default(),
+            last_desktop_activity_sent: None,
+            last_desktop_activity_focused: None,
+            last_user_interaction: Instant::now(),
             onboarding: OnboardingState::default(),
             onboarding_checked_on_startup: false,
             allow_startup_update_check: false,
@@ -6408,6 +6992,62 @@ impl DesktopState {
             RAIL_COLLAPSED_W
         };
         self.rail_drag_origin_w = None;
+    }
+
+    pub fn active_bot_worktree_task(&self) -> Option<&BotTaskSummary> {
+        let (host_id, bot_id) = self.bots.selected_bot.as_ref()?;
+        let thread_id = self.bots.active_side_thread_id.as_ref()?;
+        self.store
+            .bots()
+            .tasks_for_bot(host_id, bot_id)
+            .iter()
+            .find(|task| {
+                &task.host_id == host_id
+                    && &task.thread_id == thread_id
+                    && task.worktree_id.is_some()
+            })
+    }
+
+    pub fn bot_workbench_target(&self) -> Option<(&HostId, &ThreadId)> {
+        if self.nav != PrimaryNav::Bots || self.bots.selected_channel.is_some() {
+            return None;
+        }
+        let pane = self.bot_workbench.as_ref()?;
+        let task = self.active_bot_worktree_task()?;
+        (pane.host_id == task.host_id
+            && pane.thread_id == task.thread_id
+            && Some(&pane.worktree_id) == task.worktree_id.as_ref())
+        .then_some((&pane.host_id, &pane.thread_id))
+    }
+
+    pub fn current_workbench(&self) -> &WorkbenchState {
+        if self.nav == PrimaryNav::Bots
+            && let Some(workbench) = &self.bot_workbench
+        {
+            return &workbench.panel;
+        }
+        &self.workbench
+    }
+
+    pub fn current_workbench_mut(&mut self) -> &mut WorkbenchState {
+        if self.nav == PrimaryNav::Bots
+            && let Some(workbench) = &mut self.bot_workbench
+        {
+            return &mut workbench.panel;
+        }
+        &mut self.workbench
+    }
+
+    pub fn show_workbench(&self) -> bool {
+        match self.nav {
+            PrimaryNav::Home => self.workbench.open,
+            PrimaryNav::Bots => {
+                self.bot_workbench_target().is_some()
+                    && !self.bots.drawer_open
+                    && !self.bots.channel_drawer_open
+            }
+            _ => false,
+        }
     }
 
     /// Available horizontal span outside the primary icon rail and secondary sidebar.
@@ -6434,12 +7074,17 @@ impl DesktopState {
 
     /// Clamps sidebar width while guaranteeing the center (or maximized workbench) pane keeps minimum room.
     pub fn set_sidebar_width(&mut self, width: f32) {
-        let right_used = if self.nav == PrimaryNav::Home && self.workbench.open {
-            if self.workbench.maximized {
+        let right_used = if self.show_workbench() {
+            let workbench = self.current_workbench();
+            if workbench.maximized {
                 WORKBENCH_MIN_W + 1.0
             } else {
-                self.workbench.width + MAIN_MIN_W + 2.0
+                workbench.width + MAIN_MIN_W + 2.0
             }
+        } else if self.nav == PrimaryNav::Bots
+            && (self.bots.drawer_open || self.bots.channel_drawer_open)
+        {
+            BOT_DRAWER_W + MAIN_MIN_W + 2.0
         } else {
             MAIN_MIN_W + 1.0
         };
@@ -6471,8 +7116,9 @@ impl DesktopState {
     #[cfg(test)]
     pub fn set_workbench_width(&mut self, width: f32) {
         let avail_max = self.workbench_split_max();
-        self.workbench.width = width.clamp(WORKBENCH_MIN_W, avail_max);
-        self.workbench.width_user_customized = true;
+        let workbench = self.current_workbench_mut();
+        workbench.width = width.clamp(WORKBENCH_MIN_W, avail_max);
+        workbench.width_user_customized = true;
     }
 
     /// Continuous full-span drag for the right workbench divider:
@@ -6481,12 +7127,13 @@ impl DesktopState {
     /// `WORKBENCH_MAXIMIZE_SNAP_MARGIN` of `full_avail` (preserving pre-maximized `width`),
     /// and drags cleanly back into split view when pulled rightward from full-width.
     pub fn drag_workbench_to(&mut self, requested: f32) {
-        let was_maximized = self.workbench.maximized;
+        let is_bot_nav = self.nav == PrimaryNav::Bots;
+        let was_maximized = self.current_workbench().maximized;
         let full_avail = self.workbench_full_avail();
         let snap_threshold = (full_avail - WORKBENCH_MAXIMIZE_SNAP_MARGIN).max(WORKBENCH_MIN_W);
         if requested >= snap_threshold {
-            self.workbench.maximized = true;
-            if !was_maximized {
+            self.current_workbench_mut().maximized = true;
+            if !is_bot_nav && !was_maximized {
                 self.workbench.full_view_chat.surface = FullViewSurface::SidePane;
                 self.workbench.full_view_chat.menu_open = false;
                 self.workbench.full_view_chat.answer_bubble = None;
@@ -6496,17 +7143,20 @@ impl DesktopState {
                     .map(|(k, _)| k);
             }
         } else {
-            self.workbench.maximized = false;
-            if was_maximized {
+            let split_max = self.workbench_split_max();
+            {
+                let workbench = self.current_workbench_mut();
+                workbench.maximized = false;
+                workbench.width = requested.clamp(WORKBENCH_MIN_W, split_max);
+                workbench.width_user_customized = true;
+            }
+            if !is_bot_nav && was_maximized {
                 self.workbench.full_view_chat.surface = FullViewSurface::SidePane;
                 self.workbench.full_view_chat.menu_open = false;
                 self.workbench.full_view_chat.answer_bubble = None;
                 self.workbench.full_view_chat.drag_pos = None;
                 self.workbench.full_view_chat.drag_origin = None;
             }
-            let split_max = self.workbench_split_max();
-            self.workbench.width = requested.clamp(WORKBENCH_MIN_W, split_max);
-            self.workbench.width_user_customized = true;
         }
     }
 
@@ -6516,7 +7166,10 @@ impl DesktopState {
             return;
         }
         let split_max = self.workbench_split_max();
-        if !self.workbench.width_user_customized
+        if self.nav == PrimaryNav::Bots {
+            let workbench = self.current_workbench_mut();
+            workbench.width = workbench.width.clamp(WORKBENCH_MIN_W, split_max);
+        } else if !self.workbench.width_user_customized
             && self.workbench.open
             && self.content_width > 640.0
             && self
@@ -6570,6 +7223,7 @@ impl DesktopState {
             self.complete_onboarding();
         }
         self.nav = PrimaryNav::Home;
+        self.bots.clear_confirmations();
         self.home_view = HomeView::NewThread;
         self.thread_details_popover_open = false;
         self.user_message_menu = None;
@@ -6723,8 +7377,26 @@ impl DesktopState {
     }
 
     pub fn open_schedules(&mut self) {
+        if self.onboarding.open {
+            self.complete_onboarding();
+        }
+        let already_in_schedules =
+            self.nav == PrimaryNav::Home && matches!(self.home_view, HomeView::Schedules);
+        if already_in_schedules && self.home_schedules.mode != HomeSchedulesViewMode::List {
+            self.request_home_schedule_back();
+            return;
+        }
         self.nav = PrimaryNav::Home;
+        self.bots.clear_confirmations();
         self.home_view = HomeView::Schedules;
+        self.home_schedules.open_popover = None;
+        self.home_schedules.confirm = None;
+        if self.home_schedules.mode != HomeSchedulesViewMode::List
+            && !self.home_schedules.form.is_dirty()
+            && !self.home_schedules.form.submitting
+        {
+            self.close_home_schedule_form();
+        }
         self.thread_details_popover_open = false;
         self.composer_context_popover_open = false;
         self.user_message_menu = None;
@@ -6735,6 +7407,7 @@ impl DesktopState {
         self.workbench.full_view_chat.seen_answer_turn_key = None;
         self.workbench.full_view_chat.menu_open = false;
         self.unfocus_all_terminals();
+        self.refresh_home_schedules();
     }
 
     /// Returns `true` when the main conversation column is wide enough to dock `ThreadDetails`
@@ -6837,6 +7510,7 @@ impl DesktopState {
             self.complete_onboarding();
         }
         self.nav = PrimaryNav::Home;
+        self.bots.clear_confirmations();
         self.home_view = HomeView::Thread(thread_id.to_owned());
         self.active_thread_tab = "main".into();
         // Preserve docked `thread_details_open` across thread switches; only dismiss narrow popover.
@@ -6989,6 +7663,7 @@ impl DesktopState {
 
     pub fn open_settings(&mut self, section: SettingsSection) {
         self.nav = PrimaryNav::Settings;
+        self.bots.clear_confirmations();
         self.sidebar_open = true;
         self.settings.section = section;
         self.settings.agent_version_picker_open = false;
@@ -7127,6 +7802,14 @@ impl DesktopState {
     }
 
     pub fn toggle_workbench(&mut self) {
+        if self.nav == PrimaryNav::Bots {
+            if self.show_workbench() {
+                self.bot_workbench = None;
+            } else {
+                self.open_bot_workbench();
+            }
+            return;
+        }
         if self.workbench.open {
             self.workbench.open = false;
             self.workbench.maximized = false;
@@ -7143,6 +7826,13 @@ impl DesktopState {
     }
 
     pub fn toggle_workbench_maximize(&mut self) {
+        if self.nav == PrimaryNav::Bots {
+            if self.show_workbench() {
+                let workbench = self.current_workbench_mut();
+                workbench.maximized = !workbench.maximized;
+            }
+            return;
+        }
         if !self.workbench.maximized {
             self.nav = PrimaryNav::Home;
             if !self.workbench.open {
@@ -7357,6 +8047,7 @@ impl DesktopState {
     }
 
     pub fn on_ime(&mut self, ime: &Ime, _tx: &mut Tx) -> bool {
+        self.record_user_interaction(Instant::now());
         if self.palette.open || self.onboarding.open || self.image_lightbox.is_some() {
             return false;
         }
@@ -7519,6 +8210,19 @@ impl DesktopState {
         {
             self.copied_feedback_key = None;
             self.copied_feedback_expires_at = None;
+            changed = true;
+        }
+        if self.bots.identity_dirty
+            && !self.bots.identity_saving
+            && self.bots.name_edit.preedit().is_none()
+            && self.bots.title_edit.preedit().is_none()
+            && self.bots.desc_edit.preedit().is_none()
+            && let Some(dirty_at) = self.bots.identity_dirty_since
+            && now.duration_since(dirty_at) >= Duration::from_millis(450)
+            && !self.bots.name_edit.text.trim().is_empty()
+        {
+            self.bots.identity_dirty_since = None;
+            self.save_bot_identity();
             changed = true;
         }
         changed

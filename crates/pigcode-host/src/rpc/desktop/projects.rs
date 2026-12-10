@@ -172,10 +172,44 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
         return encode_result(&ProjectRemoveResult { removed: false });
     };
 
-    // Refuse removal while any thread in this project has a running or queued Agent turn,
-    // and collect thread IDs so any active CUA visual sessions are closed when the project is removed.
+    if inner
+        .deps
+        .storage
+        .is_project_bot_home(&project.id)
+        .await
+        .map_err(map_storage_error)?
+        == Some(true)
+    {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "cannot remove a Bot's internal home project",
+        ));
+    }
+
+    // Refuse removal while any Bot thread referencing this project has an active or queued run
+    // (`list_threads` excludes Bot threads, so check them explicitly).
+    for bot_tid in inner
+        .deps
+        .storage
+        .list_bot_thread_ids_for_project(&project.id)
+        .await
+        .map_err(map_storage_error)?
+    {
+        if inner.deps.scheduler.is_thread_busy(&bot_tid) {
+            return Err(RpcError::new(
+                ErrorCode::ThreadBusy,
+                format!(
+                    "cannot remove project `{}` while Bot thread `{}` has an active or queued run",
+                    project.id.0, bot_tid.0
+                ),
+            ));
+        }
+    }
+
+    // Refuse removal while any thread in this project has a running or queued Agent turn, and
+    // collect every thread ID so active CUA sessions are closed and cached user MCP leases revoked.
     let mut cursor: Option<String> = None;
-    let mut project_thread_ids: Vec<String> = Vec::new();
+    let mut project_thread_ids = Vec::new();
     loop {
         let page = inner
             .deps
@@ -200,7 +234,7 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
                     ),
                 ));
             }
-            project_thread_ids.push(thread.id.0.clone());
+            project_thread_ids.push(thread.id.clone());
         }
 
         match page.next_cursor {
@@ -213,7 +247,8 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
         Ok(removed) => {
             if removed {
                 for tid in &project_thread_ids {
-                    inner.deps.scheduler.emit_cua_session_closed(tid);
+                    inner.deps.scheduler.emit_cua_session_closed(&tid.0);
+                    inner.deps.scheduler.revoke_user_mcp_lease(tid);
                 }
                 inner.emit_host_event(HostEvent::ProjectChanged {
                     project: project.for_role(DeviceRole::Desktop),
@@ -223,6 +258,9 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
             encode_result(&ProjectRemoveResult { removed })
         }
         Err(StorageError::ForeignKeyViolation(_)) => {
+            for tid in &project_thread_ids {
+                inner.deps.scheduler.revoke_user_mcp_lease(tid);
+            }
             if project.archived_at.is_none() {
                 let archived = inner
                     .deps
@@ -232,7 +270,7 @@ pub(crate) async fn project_remove(inner: &DesktopRpcInner, params: Option<Value
                     .map_err(map_storage_error)?
                     .for_role(DeviceRole::Desktop);
                 for tid in &project_thread_ids {
-                    inner.deps.scheduler.emit_cua_session_closed(tid);
+                    inner.deps.scheduler.emit_cua_session_closed(&tid.0);
                 }
                 inner.emit_host_event(HostEvent::ProjectChanged {
                     project: archived,

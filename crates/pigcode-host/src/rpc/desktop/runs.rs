@@ -13,15 +13,20 @@ use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Value, json};
 
 use crate::agents::{StartRunRequest, SteerRunRequest, TurnImageAttachment};
+use crate::rpc::desktop::bots::map_bot_error;
 use crate::rpc::desktop::management::resolve_agent_instance;
 use crate::rpc::desktop::{
-    DesktopRpcInner, RpcResult, decode_required_params, encode_result, map_approval_error,
-    map_scheduler_error, map_storage_error,
+    CallContext, DesktopRpcInner, RpcResult, decode_required_params, encode_result,
+    map_approval_error, map_scheduler_error, map_storage_error,
 };
 use crate::storage::{ReceiptLookup, compute_request_fingerprint};
 
 /// `run.start` — idempotently starts or queues a new Agent run on an existing thread.
-pub(crate) async fn run_start(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+pub(crate) async fn run_start(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
     let parsed: RunStartParams = decode_required_params(params)?;
     if parsed.command_id.0.trim().is_empty() {
         return Err(RpcError::new(
@@ -103,6 +108,13 @@ pub(crate) async fn run_start(inner: &DesktopRpcInner, params: Option<Value>) ->
             )
         })?;
 
+    if thread.archived_at.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "cannot start a run on an archived thread",
+        ));
+    }
+
     let target_instance_key = parsed
         .instance_id
         .as_deref()
@@ -137,18 +149,45 @@ pub(crate) async fn run_start(inner: &DesktopRpcInner, params: Option<Value>) ->
     req.skill_refs = parsed.skill_refs;
     req.agent_id = Some(resolved_agent.agent_id);
     req.instance_id = Some(resolved_agent.instance_id);
-    req.model_id = parsed.model_id.or(resolved_agent.default_model_id);
+    req.model_id = parsed.model_id;
     req.effort = normalize_effort_param(parsed.effort);
     req.permission_mode = parsed.permission_mode;
     req.plan_mode = parsed.plan_mode;
     req.launch_config = Some(resolved_agent.launch_config);
 
-    let started = inner
-        .deps
-        .scheduler
-        .start_run(req)
-        .await
-        .map_err(map_scheduler_error)?;
+    let started = if let Some(bot_service) = inner.bot_service() {
+        let initiator_ref = Some(ctx.device_id.as_ref().map_or_else(
+            || "rpc:desktop".to_owned(),
+            |d| format!("rpc:desktop:{}", d.0),
+        ));
+        bot_service
+            .start_external_thread_run(req, initiator_ref, resolved_agent.default_model_id)
+            .await
+            .map_err(map_bot_error)?
+    } else {
+        if inner
+            .deps
+            .storage
+            .get_bot_by_thread(&req.thread_id)
+            .await
+            .map_err(map_storage_error)?
+            .is_some()
+        {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "bot service is unavailable or shutting down",
+            ));
+        }
+        if req.model_id.is_none() {
+            req.model_id = resolved_agent.default_model_id;
+        }
+        inner
+            .deps
+            .scheduler
+            .start_run(req)
+            .await
+            .map_err(map_scheduler_error)?
+    };
 
     let stored_payload = json!({
         "runId": started.run_id,
@@ -242,6 +281,29 @@ pub(crate) async fn run_steer(inner: &DesktopRpcInner, params: Option<Value>) ->
             )
         })?;
 
+    if thread.archived_at.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "cannot steer an archived thread",
+        ));
+    }
+    if inner.bot_service().is_none()
+        && matches!(
+            inner
+                .deps
+                .storage
+                .get_thread_bot_kind(&thread.id)
+                .await
+                .map_err(map_storage_error)?,
+            Some((Some(_), _))
+        )
+    {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "bot service is not attached; cannot steer Bot thread",
+        ));
+    }
+
     let committed_attachments = if parsed.attachment_ids.is_empty() {
         Vec::new()
     } else {
@@ -260,18 +322,27 @@ pub(crate) async fn run_steer(inner: &DesktopRpcInner, params: Option<Value>) ->
         })
         .collect();
 
-    let result = inner
-        .deps
-        .scheduler
-        .steer_run(SteerRunRequest {
-            thread_id: thread.id,
-            run_id: parsed.run_id,
-            prompt: parsed.text,
-            attachments: turn_attachments,
-            skill_refs: parsed.skill_refs,
-        })
-        .await
-        .map_err(map_scheduler_error)?;
+    let steer_req = SteerRunRequest {
+        thread_id: thread.id,
+        run_id: parsed.run_id,
+        prompt: parsed.text,
+        attachments: turn_attachments,
+        skill_refs: parsed.skill_refs,
+        pre_resolved_skills: Vec::new(),
+    };
+    let result = if let Some(bot_service) = inner.bot_service() {
+        bot_service
+            .steer_external_thread_run(steer_req)
+            .await
+            .map_err(map_bot_error)?
+    } else {
+        inner
+            .deps
+            .scheduler
+            .steer_run(steer_req)
+            .await
+            .map_err(map_scheduler_error)?
+    };
 
     encode_result(&result)
 }

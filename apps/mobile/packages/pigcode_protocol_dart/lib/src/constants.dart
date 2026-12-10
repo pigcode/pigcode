@@ -96,6 +96,26 @@ abstract final class RpcMethods {
   static const String terminalWrite = 'terminal.write';
   static const String terminalResize = 'terminal.resize';
   static const String terminalClose = 'terminal.close';
+  static const String botList = 'bot.list';
+  static const String botGet = 'bot.get';
+  static const String botTaskList = 'bot.task.list';
+  static const String botTaskCreate = 'bot.task.create';
+  static const String botTaskArchive = 'bot.task.archive';
+  static const String botItemList = 'bot.item.list';
+  static const String botItemAnswer = 'bot.item.answer';
+  static const String botItemSnooze = 'bot.item.snooze';
+  static const String botRoutineList = 'bot.routine.list';
+  static const String botRoutineRunNow = 'bot.routine.runNow';
+  static const String botRoutineToggle = 'bot.routine.toggle';
+  static const String botEstopGet = 'bot.estop.get';
+  static const String botEstopSet = 'bot.estop.set';
+  static const String botLearningList = 'bot.learning.list';
+  static const String botLearningDecide = 'bot.learning.decide';
+  static const String botConnectorPairingList = 'bot.connector.pairingList';
+  static const String botConnectorPairingResolve = 'bot.connector.pairingResolve';
+  static const String botChannelList = 'bot.channel.list';
+  static const String botChannelMessages = 'bot.channel.messages';
+  static const String botChannelSend = 'bot.channel.send';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -129,6 +149,26 @@ abstract final class RpcMethods {
     'terminal.write',
     'terminal.resize',
     'terminal.close',
+    'bot.list',
+    'bot.get',
+    'bot.task.list',
+    'bot.task.create',
+    'bot.task.archive',
+    'bot.item.list',
+    'bot.item.answer',
+    'bot.item.snooze',
+    'bot.routine.list',
+    'bot.routine.runNow',
+    'bot.routine.toggle',
+    'bot.estop.get',
+    'bot.estop.set',
+    'bot.learning.list',
+    'bot.learning.decide',
+    'bot.connector.pairingList',
+    'bot.connector.pairingResolve',
+    'bot.channel.list',
+    'bot.channel.messages',
+    'bot.channel.send',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.
@@ -160,6 +200,16 @@ abstract final class RpcNotifications {
   static const String capabilitiesChanged = 'capabilities.changed';
   static const String terminalOutput = 'terminal.output';
   static const String terminalExit = 'terminal.exit';
+  static const String botChanged = 'bot.changed';
+  static const String botTaskChanged = 'bot.task.changed';
+  static const String botItemChanged = 'bot.item.changed';
+  static const String botRoutineRunChanged = 'bot.routine.runChanged';
+  static const String botEstopChanged = 'bot.estop.changed';
+  static const String botLearningChanged = 'bot.learning.changed';
+  static const String botConnectorChanged = 'bot.connector.changed';
+  static const String botConnectorPairingChanged = 'bot.connector.pairingChanged';
+  static const String botChannelChanged = 'bot.channel.changed';
+  static const String botChannelMessageAppended = 'bot.channel.messageAppended';
 }
 
 /// Desktop-only full-control JSON-RPC 2.0 methods (rejected with `FORBIDDEN` for Mobile).
@@ -211,6 +261,29 @@ abstract final class DesktopOnlyRpcMethods {
   static const String usageSummary = 'usage.summary';
   static const String agentDefaultsGet = 'agent.defaultsGet';
   static const String agentDefaultsSet = 'agent.defaultsSet';
+  static const String botCreate = 'bot.create';
+  static const String botUpdate = 'bot.update';
+  static const String botDelete = 'bot.delete';
+  static const String botSoulRead = 'bot.soul.read';
+  static const String botSoulWrite = 'bot.soul.write';
+  static const String botMemoryRead = 'bot.memory.read';
+  static const String botMemoryWrite = 'bot.memory.write';
+  static const String botRoutineUpsert = 'bot.routine.upsert';
+  static const String botRoutineDelete = 'bot.routine.delete';
+  static const String hostDesktopActivity = 'host.desktopActivity';
+  static const String botLearningReview = 'bot.learning.review';
+  static const String botLearningClearGuards = 'bot.learning.clearGuards';
+  static const String botSkillList = 'bot.skill.list';
+  static const String botSkillDelete = 'bot.skill.delete';
+  static const String botConnectorList = 'bot.connector.list';
+  static const String botConnectorUpsert = 'bot.connector.upsert';
+  static const String botConnectorDelete = 'bot.connector.delete';
+  static const String botConnectorTest = 'bot.connector.test';
+  static const String botConnectorEvents = 'bot.connector.events';
+  static const String botConnectorDispatchInbound = 'bot.connector.dispatchInbound';
+  static const String botChannelCreate = 'bot.channel.create';
+  static const String botChannelUpdate = 'bot.channel.update';
+  static const String botChannelDelete = 'bot.channel.delete';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -261,6 +334,29 @@ abstract final class DesktopOnlyRpcMethods {
     'usage.summary',
     'agent.defaultsGet',
     'agent.defaultsSet',
+    'bot.create',
+    'bot.update',
+    'bot.delete',
+    'bot.soul.read',
+    'bot.soul.write',
+    'bot.memory.read',
+    'bot.memory.write',
+    'bot.routine.upsert',
+    'bot.routine.delete',
+    'host.desktopActivity',
+    'bot.learning.review',
+    'bot.learning.clearGuards',
+    'bot.skill.list',
+    'bot.skill.delete',
+    'bot.connector.list',
+    'bot.connector.upsert',
+    'bot.connector.delete',
+    'bot.connector.test',
+    'bot.connector.events',
+    'bot.connector.dispatchInbound',
+    'bot.channel.create',
+    'bot.channel.update',
+    'bot.channel.delete',
   ];
 }
 

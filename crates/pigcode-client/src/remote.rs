@@ -6,6 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use pigcode_protocol::bots::{
+    BotChangedParams, BotChannelChangedParams, BotChannelMessageAppendedParams,
+    BotConnectorChangedParams, BotConnectorPairingChangedParams, BotEstopChangedParams,
+    BotItemChangedParams, BotLearningChangedParams, BotRoutineRunChangedParams,
+    BotTaskChangedParams,
+};
 use pigcode_protocol::framing::{
     FrameReassembler, FramingError, encode_frames, encode_json_for_role,
 };
@@ -658,6 +664,60 @@ pub fn notification_to_host_event(notification: &RpcNotification) -> Option<Host
                 project_id: p.project_id,
             })
         }
+        notifications::BOT_CHANGED => {
+            let p: BotChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotChanged {
+                bot: p.bot,
+                removed: p.removed,
+            })
+        }
+        notifications::BOT_TASK_CHANGED => {
+            let p: BotTaskChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotTaskChanged { task: p.task })
+        }
+        notifications::BOT_ITEM_CHANGED => {
+            let p: BotItemChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotItemChanged { item: p.item })
+        }
+        notifications::BOT_ROUTINE_RUN_CHANGED => {
+            let p: BotRoutineRunChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotRoutineRunChanged {
+                bot_id: p.bot_id,
+                run: p.run,
+            })
+        }
+        notifications::BOT_ESTOP_CHANGED => {
+            let p: BotEstopChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotEstopChanged { estop: p.estop })
+        }
+        notifications::BOT_LEARNING_CHANGED => {
+            let p: BotLearningChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotLearningChanged {
+                proposal: p.proposal,
+            })
+        }
+        notifications::BOT_CONNECTOR_CHANGED => {
+            let p: BotConnectorChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotConnectorChanged {
+                connector: p.connector,
+                removed: p.removed,
+            })
+        }
+        notifications::BOT_CONNECTOR_PAIRING_CHANGED => {
+            let p: BotConnectorPairingChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotConnectorPairingChanged { request: p.request })
+        }
+        notifications::BOT_CHANNEL_CHANGED => {
+            let p: BotChannelChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotChannelChanged {
+                channel: p.channel,
+                removed: p.removed,
+            })
+        }
+        notifications::BOT_CHANNEL_MESSAGE_APPENDED => {
+            let p: BotChannelMessageAppendedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotChannelMessageAppended { message: p.message })
+        }
         _ => None,
     }
 }
@@ -1066,4 +1126,297 @@ async fn recv_encrypted_control(
     timeout(limit, fut)
         .await
         .map_err(|_| RemoteClientError::Timeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pigcode_protocol::bots::{
+        BotAvatarConfig, BotChannelAuthorKind, BotChannelId, BotChannelMessage,
+        BotChannelMessageId, BotChannelSummary, BotConnectorConnectionState, BotConnectorId,
+        BotConnectorKind, BotConnectorPairingStatus, BotConnectorPairingSummary,
+        BotConnectorSummary, BotConnectorTransport, BotEstopStatus, BotId, BotItemId,
+        BotItemStatus, BotItemSummary, BotLearningId, BotLearningKind, BotLearningProposal,
+        BotLearningStatus, BotPermissionLevel, BotRoutineId, BotRoutineRunId, BotRoutineRunStatus,
+        BotRoutineRunSummary, BotSummary, BotTaskState, BotTaskSummary,
+    };
+    use pigcode_protocol::{ProjectId, RunId, ThreadId, WorktreeId};
+
+    #[test]
+    fn notification_to_host_event_decodes_all_bot_notifications() {
+        let bot = BotSummary {
+            id: BotId("bot_01".into()),
+            host_id: HostId("host_remote".into()),
+            slug: "ops".into(),
+            name: "Ops Bot".into(),
+            title: "On-call".into(),
+            description: "Monitors alerts".into(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "claude".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            home_thread_id: Some(ThreadId("th_home".into())),
+            permission_level: BotPermissionLevel::Workspace,
+            paused: false,
+            needs_you_count: 1,
+            active_task_count: 1,
+            main_unread: true,
+            side_unread_dot: false,
+            last_preview: Some("Alert triggered".into()),
+            updated_at: "2026-12-05T11:30:00Z".into(),
+        };
+        let task = BotTaskSummary {
+            thread_id: ThreadId("th_side_1".into()),
+            bot_id: BotId("bot_01".into()),
+            host_id: HostId("host_remote".into()),
+            title: "Investigate alert".into(),
+            state: BotTaskState::Running,
+            hold_reason: None,
+            project_id: Some(ProjectId("proj_1".into())),
+            worktree_id: Some(WorktreeId("wt_1".into())),
+            routine_id: Some(BotRoutineId("rtn_01".into())),
+            unread: true,
+            updated_at: "2026-12-05T11:31:00Z".into(),
+        };
+        let item = BotItemSummary {
+            id: BotItemId("item_01".into()),
+            bot_id: BotId("bot_01".into()),
+            host_id: HostId("host_remote".into()),
+            number: 1,
+            title: "Approve rollback".into(),
+            description: "Error rate spiked".into(),
+            status: BotItemStatus::NeedsYou,
+            source: "routine".into(),
+            thread_id: Some(ThreadId("th_side_1".into())),
+            question: None,
+            wait_reason: None,
+            close_note: None,
+            snoozed_until: None,
+            version: 1,
+            created_at: "2026-12-05T11:30:00Z".into(),
+            updated_at: "2026-12-05T11:31:00Z".into(),
+        };
+        let run = BotRoutineRunSummary {
+            id: BotRoutineRunId("rrun_01".into()),
+            routine_id: BotRoutineId("rtn_01".into()),
+            scheduled_instant: "2026-12-05T11:30:00Z".into(),
+            run_id: Some(RunId("run_01".into())),
+            status: BotRoutineRunStatus::Notified,
+            summary: Some("Escalated".into()),
+            started_at: "2026-12-05T11:30:01Z".into(),
+            finished_at: Some("2026-12-05T11:30:10Z".into()),
+        };
+        let estop = BotEstopStatus {
+            engaged: true,
+            reason: Some("maintenance".into()),
+            updated_at: Some("2026-12-05T11:32:00Z".into()),
+        };
+        let proposal = BotLearningProposal {
+            id: BotLearningId("lrn_01".into()),
+            bot_id: BotId("bot_01".into()),
+            host_id: HostId("host_remote".into()),
+            kind: BotLearningKind::MemoryAdd,
+            status: BotLearningStatus::Pending,
+            title: "Use pnpm".into(),
+            target_doc: "MEMORY.md".into(),
+            summary: "Repo uses pnpm".into(),
+            old_text: None,
+            proposed_text: "Always run pnpm test".into(),
+            skill_slug: None,
+            skill_description: None,
+            fact_hash: "h1".into(),
+            source_thread_id: None,
+            decision_note: None,
+            created_at: "2026-12-05T11:32:00Z".into(),
+            updated_at: "2026-12-05T11:32:00Z".into(),
+            decided_at: None,
+        };
+        let connector = BotConnectorSummary {
+            id: BotConnectorId("conn_01".into()),
+            bot_id: BotId("bot_01".into()),
+            host_id: HostId("host_remote".into()),
+            kind: BotConnectorKind::Telegram,
+            transport: BotConnectorTransport::Outbound,
+            name: "Ops TG".into(),
+            enabled: true,
+            route_token: None,
+            inbound_url: None,
+            outbound_url_preview: None,
+            app_id: None,
+            chat_target: None,
+            allowed_senders: vec!["42".into()],
+            group_mention_only: true,
+            has_signing_secret: false,
+            has_bot_token: true,
+            has_app_secret: false,
+            has_app_token: false,
+            mcp_command: None,
+            mcp_args: vec![],
+            auto_reply: true,
+            connection_state: BotConnectorConnectionState::Connected,
+            connection_error: None,
+            pending_pairing_count: 1,
+            last_event_at: None,
+            last_error: None,
+            created_at: "2026-12-05T11:32:00Z".into(),
+            updated_at: "2026-12-05T11:32:00Z".into(),
+        };
+        let pairing = BotConnectorPairingSummary {
+            code: "AB23CD45".into(),
+            connector_id: BotConnectorId("conn_01".into()),
+            bot_id: BotId("bot_01".into()),
+            host_id: HostId("host_remote".into()),
+            kind: BotConnectorKind::Telegram,
+            connector_name: "Ops TG".into(),
+            sender_id: "99".into(),
+            sender_label: "@bob (99)".into(),
+            chat_id: Some("99".into()),
+            status: BotConnectorPairingStatus::Pending,
+            expires_at: "2026-12-05T12:32:00Z".into(),
+            created_at: "2026-12-05T11:32:00Z".into(),
+            resolved_at: None,
+        };
+        let channel = BotChannelSummary {
+            id: BotChannelId("chn_01".into()),
+            host_id: HostId("host_remote".into()),
+            name: "Incident Room".into(),
+            topic: "Prod alerts".into(),
+            member_bot_ids: vec![BotId("bot_01".into())],
+            default_bot_id: Some(BotId("bot_01".into())),
+            last_message_preview: Some("Hello".into()),
+            last_message_at: Some("2026-12-05T11:32:00Z".into()),
+            message_count: 1,
+            created_at: "2026-12-05T11:30:00Z".into(),
+            updated_at: "2026-12-05T11:32:00Z".into(),
+        };
+        let message = BotChannelMessage {
+            id: BotChannelMessageId("cmsg_01".into()),
+            channel_id: BotChannelId("chn_01".into()),
+            host_id: HostId("host_remote".into()),
+            author_kind: BotChannelAuthorKind::Bot,
+            author_bot_id: Some(BotId("bot_01".into())),
+            author_name: "Ops Bot".into(),
+            text: "Investigating now".into(),
+            mentioned_bot_ids: vec![],
+            handoff_depth: 0,
+            run_id: None,
+            created_at: "2026-12-05T11:32:00Z".into(),
+        };
+
+        let cases = [
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_CHANGED,
+                    &BotChangedParams {
+                        bot: bot.clone(),
+                        removed: true,
+                    },
+                )
+                .unwrap(),
+                HostEvent::BotChanged { bot, removed: true },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_TASK_CHANGED,
+                    &BotTaskChangedParams { task: task.clone() },
+                )
+                .unwrap(),
+                HostEvent::BotTaskChanged { task },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_ITEM_CHANGED,
+                    &BotItemChangedParams { item: item.clone() },
+                )
+                .unwrap(),
+                HostEvent::BotItemChanged { item },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_ROUTINE_RUN_CHANGED,
+                    &BotRoutineRunChangedParams {
+                        bot_id: BotId("bot_01".into()),
+                        run: run.clone(),
+                    },
+                )
+                .unwrap(),
+                HostEvent::BotRoutineRunChanged {
+                    bot_id: BotId("bot_01".into()),
+                    run,
+                },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_ESTOP_CHANGED,
+                    &BotEstopChangedParams {
+                        estop: estop.clone(),
+                    },
+                )
+                .unwrap(),
+                HostEvent::BotEstopChanged { estop },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_LEARNING_CHANGED,
+                    &BotLearningChangedParams {
+                        proposal: proposal.clone(),
+                    },
+                )
+                .unwrap(),
+                HostEvent::BotLearningChanged { proposal },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_CONNECTOR_CHANGED,
+                    &BotConnectorChangedParams {
+                        connector: connector.clone(),
+                        removed: false,
+                    },
+                )
+                .unwrap(),
+                HostEvent::BotConnectorChanged {
+                    connector,
+                    removed: false,
+                },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_CONNECTOR_PAIRING_CHANGED,
+                    &BotConnectorPairingChangedParams {
+                        request: pairing.clone(),
+                    },
+                )
+                .unwrap(),
+                HostEvent::BotConnectorPairingChanged { request: pairing },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_CHANNEL_CHANGED,
+                    &BotChannelChangedParams {
+                        channel: channel.clone(),
+                        removed: false,
+                    },
+                )
+                .unwrap(),
+                HostEvent::BotChannelChanged {
+                    channel,
+                    removed: false,
+                },
+            ),
+            (
+                RpcNotification::from_typed(
+                    notifications::BOT_CHANNEL_MESSAGE_APPENDED,
+                    &BotChannelMessageAppendedParams {
+                        message: message.clone(),
+                    },
+                )
+                .unwrap(),
+                HostEvent::BotChannelMessageAppended { message },
+            ),
+        ];
+
+        for (notif, expected) in cases {
+            assert_eq!(notification_to_host_event(&notif), Some(expected));
+        }
+    }
 }

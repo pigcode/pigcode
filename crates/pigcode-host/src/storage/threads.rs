@@ -7,7 +7,7 @@ use pigcode_protocol::{
     ProjectId, RequestId, RunId, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary,
     WorktreeId,
 };
-use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -335,7 +335,8 @@ pub(crate) fn list_threads_conn(
         .map(decode_cursor::<ThreadCursor>)
         .transpose()?;
 
-    let mut sql = format!("SELECT {THREAD_SELECT_COLUMNS} FROM threads t WHERE 1 = 1");
+    let mut sql =
+        format!("SELECT {THREAD_SELECT_COLUMNS} FROM threads t WHERE t.thread_kind = 'user'");
     let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
 
     if let Some(project_id) = &query.project_id {
@@ -583,6 +584,13 @@ pub struct RewindThreadOutcome {
 }
 
 pub(crate) fn delete_thread_conn(conn: &Connection, id: &ThreadId) -> Result<bool, StorageError> {
+    conn.execute(
+        "DELETE FROM bot_items
+         WHERE thread_id = ?1
+           AND EXISTS (SELECT 1 FROM threads t WHERE t.id = ?1 AND t.thread_kind = 'bot-channel')",
+        params![id.0],
+    )
+    .map_err(|err| map_sqlite_err(err, "bot_item"))?;
     let affected = conn
         .execute("DELETE FROM threads WHERE id = ?1", params![id.0])
         .map_err(|err| map_sqlite_err(err, "thread"))?;
@@ -741,6 +749,25 @@ pub(crate) fn rewind_thread_before_seq_in_tx(
     )
     .map_err(|err| map_sqlite_err(err, "thread"))?;
 
+    // Clamp Bot learning review cursors so future reflections re-scan newly created events
+    // instead of skipping events whose seq <= the pre-rewind watermark.
+    let has_learning_cursors: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_learning_cursors')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_learning_cursors {
+        tx.execute(
+            "UPDATE bot_learning_cursors
+             SET last_reviewed_seq = MIN(last_reviewed_seq, ?1)
+             WHERE thread_id = ?2",
+            params![latest_seq_i64, thread_id.0],
+        )
+        .map_err(|err| map_sqlite_err(err, "bot_learning_cursor"))?;
+    }
+
     Ok(RewindThreadOutcome {
         removed_events,
         latest_seq,
@@ -760,6 +787,55 @@ pub(crate) fn fork_thread_in_tx(
         entity: "thread",
         id: source_thread_id.0.clone(),
     })?;
+
+    let (source_bot_id, source_thread_kind): (Option<String>, String) = tx
+        .query_row(
+            "SELECT bot_id, COALESCE(thread_kind, 'user') FROM threads WHERE id = ?1",
+            params![source.id.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|err| map_sqlite_err(err, "thread"))?;
+
+    if matches!(source_thread_kind.as_str(), "bot-channel" | "bot-routine") {
+        return Err(StorageError::Conflict {
+            entity: "thread",
+            message: format!(
+                "cannot fork internal `{source_thread_kind}` thread `{}`",
+                source.id.0
+            ),
+        });
+    }
+    if let Some(ref bot_id_str) = source_bot_id {
+        let archived: Option<Option<String>> = tx
+            .query_row(
+                "SELECT archived_at FROM bots WHERE id = ?1",
+                params![bot_id_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err(err, "bot"))?;
+        if archived.is_none_or(|a| a.is_some()) {
+            return Err(StorageError::Conflict {
+                entity: "thread",
+                message: format!(
+                    "cannot fork thread `{}` belonging to an archived or missing Bot",
+                    source.id.0
+                ),
+            });
+        }
+    }
+    let (fork_bot_id, fork_thread_kind, fork_task_state) =
+        if source_bot_id.is_some() || source_thread_kind != "user" {
+            (source_bot_id, "bot-side-task", Some("idle"))
+        } else {
+            (None, "user", None)
+        };
+    // Never share a Bot side task's isolated Git worktree with a forked child thread.
+    let fork_worktree_id = if fork_bot_id.is_some() {
+        None
+    } else {
+        source.worktree_id.as_ref().map(|w| w.0.as_str())
+    };
 
     let title = title_override
         .map(|s| s.trim().to_owned())
@@ -787,18 +863,18 @@ pub(crate) fn fork_thread_in_tx(
             id, project_id, parent_thread_id, worktree_id, title,
             default_agent_id, default_instance_id, last_agent_id, last_instance_id, last_model_id,
             permission_mode, plan_mode, pinned, last_run_id, read_seq, read_at,
-            created_at, updated_at, archived_at
+            created_at, updated_at, archived_at, bot_id, thread_kind, task_state
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, 0, NULL, 0, NULL,
-            ?13, ?13, NULL
+            ?13, ?13, NULL, ?14, ?15, ?16
          )",
         params![
             new_id.0,
             source.project_id.0,
             source.id.0,
-            source.worktree_id.as_ref().map(|w| w.0.as_str()),
+            fork_worktree_id,
             title,
             source.default_agent_id,
             source.default_instance_id,
@@ -808,6 +884,9 @@ pub(crate) fn fork_thread_in_tx(
             permission_mode_to_str(source.permission_mode),
             bool_to_i64(source.plan_mode),
             now,
+            fork_bot_id,
+            fork_thread_kind,
+            fork_task_state,
         ],
     )
     .map_err(|err| map_sqlite_err(err, "thread"))?;

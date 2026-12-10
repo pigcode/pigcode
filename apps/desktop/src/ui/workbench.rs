@@ -29,7 +29,7 @@ use rune_kit::{Placement, TextInput, popover, scrim};
 
 use crate::state::{
     CheckpointItem, CheckpointPhase, DesktopState, FullViewSurface, LocalPreviewProbeStatus,
-    WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, normalize_checkpoint_label,
+    PrimaryNav, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, normalize_checkpoint_label,
 };
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
 use crate::ui::file_viewer;
@@ -38,14 +38,17 @@ use crate::ui::theme::PigcodeTheme;
 
 pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let tab_bar = build_workbench_tab_bar(state, t);
-    let dirty_guard = build_dirty_close_guard(state, t);
-    let full_view_conversation = state.workbench.maximized
-        && state.workbench.full_view_chat.surface == FullViewSurface::Conversation;
+    let dirty_guard = (state.nav != PrimaryNav::Bots)
+        .then(|| build_dirty_close_guard(state, t))
+        .flatten();
+    let home_maximized = state.nav != PrimaryNav::Bots && state.workbench.maximized;
+    let full_view_conversation =
+        home_maximized && state.workbench.full_view_chat.surface == FullViewSurface::Conversation;
     let content = if full_view_conversation {
         crate::ui::thread::build_home_main(state, t, layer)
     } else {
         let pane_body = build_active_tab_content(state, t, layer);
-        if state.workbench.maximized {
+        if home_maximized {
             let floating_chat = crate::ui::thread::build_full_view_floating_chat(state, t, layer);
             el().key("wb-fullview-content-slot")
                 .w_full()
@@ -75,7 +78,7 @@ pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .fill(t.pane_bg)
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[2] > 60.0 {
-                s.workbench.rendered_width = rect[2];
+                s.current_workbench_mut().rendered_width = rect[2];
             }
         })
         .child(tab_bar)
@@ -160,15 +163,17 @@ fn build_dirty_close_guard(state: &DesktopState, t: &PigcodeTheme) -> Option<El>
 }
 
 fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let active_id = state.workbench.active_tab_id.as_deref();
-    let maximized = state.workbench.maximized;
+    let workbench = state.current_workbench();
+    let active_id = workbench.active_tab_id.as_deref();
+    let maximized = workbench.maximized;
+    let home_maximized = state.nav != PrimaryNav::Bots && maximized;
     let conv_surface_active =
-        maximized && state.workbench.full_view_chat.surface == FullViewSurface::Conversation;
+        home_maximized && state.workbench.full_view_chat.surface == FullViewSurface::Conversation;
 
     let mut tab_list = row().key("workbench-tab-list").h_full().gap(2.0).center_y();
 
-    // Side Pane Full View: pinned unclosable `[💬 对话]` first tab when maximized.
-    if maximized {
+    // Side Pane Full View: pinned unclosable `[💬 对话]` first tab when maximized on Home.
+    if home_maximized {
         let conv_title = state
             .active_thread()
             .map(|th| th.title.as_str())
@@ -227,9 +232,9 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         tab_list = tab_list.child(conv_tab);
     }
 
-    for tab in &state.workbench.tabs {
+    for tab in &workbench.tabs {
         let active = !conv_surface_active && active_id == Some(tab.id.as_str());
-        let dirty = state.dirty_path_for_workbench_tab(&tab.id).is_some();
+        let dirty = tab.closable && state.dirty_path_for_workbench_tab(&tab.id).is_some();
         tab_list = tab_list.child(build_panel_tab_pill(tab, active, dirty, t));
     }
 
@@ -349,7 +354,7 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(2.0)
         .center_y()
         .child(strip)
-        .child(add_btn)
+        .children((state.nav != PrimaryNav::Bots).then_some(add_btn))
         .child(el().grow(1.0))
         .child(trailing_controls)
 }
@@ -392,11 +397,15 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &Pigco
         })
         .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
             tx.instant();
-            s.workbench.select_tab(&select_id);
+            s.current_workbench_mut().select_tab(&select_id);
         })
-        .on_double_press(move |s: &mut DesktopState| s.workbench.promote_preview(&pin_id))
+        .on_double_press(move |s: &mut DesktopState| {
+            s.current_workbench_mut().promote_preview(&pin_id);
+        })
         .on_middle_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-            s.request_close_workbench_tab(&mid_id);
+            if s.nav != PrimaryNav::Bots {
+                s.request_close_workbench_tab(&mid_id);
+            }
         })
         .child(icon(glyph, 13.0).color(icon_color))
         .child(
@@ -467,7 +476,7 @@ fn tab_icon(kind: &WorkbenchTabKind) -> &'static Icon {
 }
 
 fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let Some(active) = state.workbench.active_tab() else {
+    let Some(active) = state.current_workbench().active_tab() else {
         return build_new_tab_home(state, t);
     };
 
@@ -978,12 +987,13 @@ fn new_tab_surface_card(
 // ============================================================================
 
 fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let is_split = state.workbench.diff_state.mode() == DiffMode::Split;
-    let is_wrapped = state.workbench.diff_state.wrap();
-    let file_count = state.workbench.diff_file_count;
-    let scope = state.workbench.diff_scope;
-    let has_checkpoints = !state.workbench.checkpoints.is_empty();
-    let base_cp_id = state.workbench.diff_base_checkpoint_id.as_deref();
+    let workbench = state.current_workbench();
+    let is_split = workbench.diff_state.mode() == DiffMode::Split;
+    let is_wrapped = workbench.diff_state.wrap();
+    let file_count = workbench.diff_file_count;
+    let scope = workbench.diff_scope;
+    let has_checkpoints = !workbench.checkpoints.is_empty();
+    let base_cp_id = workbench.diff_base_checkpoint_id.as_deref();
 
     let scope_btn = |key: &'static str, label: &'static str, target: WorkbenchDiffScope| {
         let active = scope == target && base_cp_id.is_none();
@@ -1033,21 +1043,12 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
             WorkbenchDiffScope::Workspace,
         ));
 
-    let mut summary_bar = row()
-        .key("wb-diff-summary")
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .instant_changes()
-        .child(scope_toggle);
+    let mut scope_bar = row().gap(6.0).center_y().child(scope_toggle);
 
     if has_checkpoints {
-        let picker_open = state.workbench.diff_base_picker_open;
+        let picker_open = workbench.diff_base_picker_open;
         let active_label = if let Some(cp_id) = base_cp_id {
-            state
-                .workbench
+            workbench
                 .checkpoints
                 .iter()
                 .find(|c| c.id == cp_id)
@@ -1082,7 +1083,8 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
             .cursor(t.interactive_cursor())
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(|s: &mut DesktopState| {
-                s.workbench.diff_base_picker_open = !s.workbench.diff_base_picker_open;
+                let workbench = s.current_workbench_mut();
+                workbench.diff_base_picker_open = !workbench.diff_base_picker_open;
             })
             .child(
                 text(active_label)
@@ -1096,7 +1098,7 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         if !picker_open && base_cp_id.is_none() {
             picker_btn = picker_btn.hover(t.hover);
         }
-        summary_bar = summary_bar.child(picker_btn);
+        scope_bar = scope_bar.child(picker_btn.shrink().min_w(0.0));
 
         if picker_open {
             mount_diff_baseline_popover(state, t, layer);
@@ -1127,8 +1129,8 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
             Color::TRANSPARENT
         })
         .on_press(|s: &mut DesktopState| {
-            let next = !s.workbench.diff_state.wrap();
-            s.workbench.diff_state.set_wrap(next);
+            let diff = &mut s.current_workbench_mut().diff_state;
+            diff.set_wrap(!diff.wrap());
         })
         .child(icon(&icons::WRAP_TEXT, 12.0).color(if is_wrapped {
             t.text_primary
@@ -1139,7 +1141,11 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         wrap_btn = wrap_btn.hover(t.hover);
     }
 
-    summary_bar = summary_bar
+    let action_bar = row()
+        .min_w(0.0)
+        .shrink()
+        .gap(6.0)
+        .center_y()
         .child(
             text(format!("{file_count} 文件"))
                 .font(t.ty_caption)
@@ -1150,12 +1156,12 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
                 .truncate(),
         )
         .child(
-            text(format!("+{}", state.workbench.diff_added))
+            text(format!("+{}", workbench.diff_added))
                 .font(t.ty_caption)
                 .color(t.success),
         )
         .child(
-            text(format!("-{}", state.workbench.diff_removed))
+            text(format!("-{}", workbench.diff_removed))
                 .font(t.ty_caption)
                 .color(t.danger),
         )
@@ -1171,7 +1177,7 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                    let _ = s.workbench.diff_state.next_hunk(false, tx);
+                    let _ = s.current_workbench_mut().diff_state.next_hunk(false, tx);
                 })
                 .child(icon(&icons::ARROW_UP, 11.5).color(t.text_muted)),
         )
@@ -1187,7 +1193,7 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                    let _ = s.workbench.diff_state.next_hunk(true, tx);
+                    let _ = s.current_workbench_mut().diff_state.next_hunk(true, tx);
                 })
                 .child(icon(&icons::ARROW_DOWN, 11.5).color(t.text_muted)),
         )
@@ -1218,12 +1224,13 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
-                    let next = if s.workbench.diff_state.mode() == DiffMode::Unified {
+                    let diff = &mut s.current_workbench_mut().diff_state;
+                    let next = if diff.mode() == DiffMode::Unified {
                         DiffMode::Split
                     } else {
                         DiffMode::Unified
                     };
-                    s.workbench.diff_state.set_mode(next);
+                    diff.set_mode(next);
                 })
                 .child(
                     text(if is_split { "分栏" } else { "统一" })
@@ -1232,7 +1239,62 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
                 ),
         );
 
-    let body = if file_count == 0 && state.workbench.diff_is_live_git {
+    let available_width = if workbench.maximized {
+        state.workbench_full_avail()
+    } else {
+        workbench.width
+    };
+    let single_row_width = if has_checkpoints { 530.0 } else { 380.0 };
+    let summary_bar = if state.nav == PrimaryNav::Bots && available_width < single_row_width {
+        col()
+            .w_full()
+            .px(10.0)
+            .py(3.0)
+            .gap(2.0)
+            .child(scope_bar.w_full().h(26.0))
+            .child(action_bar.w_full().h(26.0))
+    } else {
+        row()
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .child(scope_bar)
+            .child(action_bar.grow(1.0))
+    }
+    .key("wb-diff-summary")
+    .instant_changes();
+
+    let bot_status = state
+        .bot_workbench
+        .as_ref()
+        .filter(|_| state.nav == PrimaryNav::Bots)
+        .and_then(|workbench| {
+            if workbench.diff_request_id.is_some() {
+                Some(("正在加载 Worktree 改动…", None))
+            } else {
+                workbench
+                    .diff_error
+                    .as_deref()
+                    .map(|error| ("无法加载 Worktree 改动", Some(error)))
+            }
+        });
+    let body = if let Some((title, detail)) = bot_status {
+        col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .px(20.0)
+            .gap(6.0)
+            .child(text(title).font(t.ty_ui).color(t.text_secondary))
+            .children(detail.map(|message| {
+                text(message.to_owned())
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap()
+            }))
+    } else if file_count == 0 && workbench.diff_is_live_git {
         let empty_title = if scope == WorkbenchDiffScope::Session {
             "当前会话暂无文件改动"
         } else {
@@ -1265,8 +1327,8 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
             diff_kit.c.danger.icon = t.text_muted;
         }
         let diff_view = DiffView::<DesktopState>::new(
-            |s| &s.workbench.diff_state,
-            |s| &mut s.workbench.diff_state,
+            |s| &s.current_workbench().diff_state,
+            |s| &mut s.current_workbench_mut().diff_state,
         )
         .key("wb-diff-view")
         .code_font(t.ty_cv_mono)
@@ -1287,8 +1349,9 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
 }
 
 fn mount_diff_baseline_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
-    let base_cp_id = state.workbench.diff_base_checkpoint_id.as_deref();
-    let scope = state.workbench.diff_scope;
+    let workbench = state.current_workbench();
+    let base_cp_id = workbench.diff_base_checkpoint_id.as_deref();
+    let scope = workbench.diff_scope;
 
     let option_row = |key: String, title: String, subtitle: Option<String>, selected: bool| {
         let mut r = row()
@@ -1356,9 +1419,9 @@ fn mount_diff_baseline_popover(state: &DesktopState, t: &PigcodeTheme, layer: &m
             }),
         );
 
-    if !state.workbench.checkpoints.is_empty() {
+    if !workbench.checkpoints.is_empty() {
         list = list.child(el().py(3.0).child(hairline(t.hairline).w_full()));
-        for cp in &state.workbench.checkpoints {
+        for cp in &workbench.checkpoints {
             let cp_id = cp.id.clone();
             let display = normalize_checkpoint_label(cp.phase, cp.label.as_deref())
                 .unwrap_or_else(|| cp.phase.label().to_owned());
@@ -1392,7 +1455,7 @@ fn mount_diff_baseline_popover(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .child(list);
 
     layer.push(scrim("wb-diff-base-scrim", |s: &mut DesktopState| {
-        s.workbench.diff_base_picker_open = false;
+        s.current_workbench_mut().diff_base_picker_open = false;
     }));
     layer.push(popover::anchored(
         &t.kit,
@@ -2901,6 +2964,8 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
 }
 
 fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let workbench = state.current_workbench();
+    let can_modify = state.nav != PrimaryNav::Bots || !state.is_active_bot_thread_archived();
     let toolbar = row()
         .key("wb-checkpoints-toolbar")
         .w_full()
@@ -2909,12 +2974,12 @@ fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(8.0)
         .center_y()
         .child(
-            text(format!("{} 个检查点", state.workbench.checkpoints.len()))
+            text(format!("{} 个检查点", workbench.checkpoints.len()))
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .grow(1.0),
         )
-        .child(
+        .children(can_modify.then(|| {
             row()
                 .key("wb-checkpoint-create-btn")
                 .role("button")
@@ -2928,8 +2993,8 @@ fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .hover(t.hover)
                 .on_press(|s: &mut DesktopState| s.create_manual_checkpoint())
                 .child(icon(&icons::PLUS, 11.0).color(t.text_secondary))
-                .child(text("创建检查点").font(t.ty_small).color(t.text_secondary)),
-        );
+                .child(text("创建检查点").font(t.ty_small).color(t.text_secondary))
+        }));
 
     let mut list = col()
         .key("wb-checkpoints-list")
@@ -2943,7 +3008,7 @@ fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             stick_bottom: false,
         });
 
-    if state.workbench.checkpoints.is_empty() {
+    if workbench.checkpoints.is_empty() {
         list = list.center().child(
             col()
                 .center()
@@ -2961,10 +3026,9 @@ fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 ),
         );
     } else {
-        for cp in &state.workbench.checkpoints {
-            let confirming =
-                state.workbench.confirming_checkpoint_id.as_deref() == Some(cp.id.as_str());
-            list = list.child(checkpoint_card(cp, confirming, t));
+        for cp in &workbench.checkpoints {
+            let confirming = workbench.confirming_checkpoint_id.as_deref() == Some(cp.id.as_str());
+            list = list.child(checkpoint_card(cp, confirming, can_modify, t));
         }
     }
 
@@ -2979,7 +3043,12 @@ fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(list)
 }
 
-fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> El {
+fn checkpoint_card(
+    cp: &CheckpointItem,
+    confirming: bool,
+    can_modify: bool,
+    t: &PigcodeTheme,
+) -> El {
     let phase_color = match cp.phase {
         CheckpointPhase::Baseline => t.text_secondary,
         CheckpointPhase::Final => t.success,
@@ -3018,7 +3087,7 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
     let confirm_id = cp.id.clone();
     let label_desc = display_label.unwrap_or_else(|| cp.phase.label().to_owned());
 
-    let actions = if confirming {
+    let actions = if can_modify && confirming {
         row()
             .w_full()
             .gap(6.0)
@@ -3038,7 +3107,7 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
                     .center()
                     .hover(t.hover)
                     .on_press(|s: &mut DesktopState| {
-                        s.workbench.confirming_checkpoint_id = None;
+                        s.current_workbench_mut().confirming_checkpoint_id = None;
                     })
                     .child(text("取消").font(t.ty_small).color(t.text_secondary)),
             )
@@ -3076,7 +3145,7 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
                     })
                     .child(text("查看改动").font(t.ty_small).color(t.text_secondary)),
             )
-            .child(
+            .children(can_modify.then(|| {
                 el().key(format!("cp-restore-{cp_id}"))
                     .role("button")
                     .h(24.0)
@@ -3088,10 +3157,10 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
                     .hover(t.hover)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .on_press(move |s: &mut DesktopState| {
-                        s.workbench.confirming_checkpoint_id = Some(cp_id.clone());
+                        s.current_workbench_mut().confirming_checkpoint_id = Some(cp_id.clone());
                     })
-                    .child(text("恢复").font(t.ty_small).color(t.text_body)),
-            )
+                    .child(text("恢复").font(t.ty_small).color(t.text_body))
+            }))
     };
 
     col()

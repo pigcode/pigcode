@@ -22,7 +22,9 @@ use pigcode_protocol::methods::{
 };
 use pigcode_protocol::noise::StaticPublicKey;
 use pigcode_protocol::pairing::HANDSHAKE_STEP_TIMEOUT_SECS;
-use pigcode_protocol::relay::{RelayApnsEnvironment, RelayHostLifecycleState, RelayProbeStatus};
+use pigcode_protocol::relay::{
+    RelayApnsEnvironment, RelayHostLifecycleState, RelayProbeStatus, RelayPushStatus,
+};
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -439,6 +441,24 @@ impl TransportService {
             client.send_push(request).await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn send_apns_push_confirmed(
+        &self,
+        request: ApnsPushRequest,
+    ) -> Result<RelayPushStatus, TransportError> {
+        let receipt = {
+            let guard = self.relay_client.lock().await;
+            let client = guard
+                .as_ref()
+                .filter(|client| client.is_connected())
+                .ok_or(RelayClientError::Closed)?;
+            client.send_push_with_receipt(request).await?
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(5), receipt)
+            .await
+            .map_err(|_| RelayClientError::Timeout)?
+            .map_err(|_| RelayClientError::Closed)?)
     }
 
     /// Gracefully shuts down Relay (delivering optional `relay.hostState`), LAN server,

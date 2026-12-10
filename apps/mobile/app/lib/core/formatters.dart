@@ -323,9 +323,10 @@ String describeError(Object error) {
     };
   }
   if (error is RpcRemoteException) {
+    final trimmed = error.message.trim();
     return switch (error.code) {
       ErrorCode.deviceRevoked => '设备权限已被主机撤销，请重新配对。',
-      ErrorCode.forbidden => '手机端无权执行此操作。',
+      ErrorCode.forbidden => trimmed.isNotEmpty ? trimmed : '手机端无权执行此操作。',
       ErrorCode.threadBusy => '当前会话正在运行中，请等待完成或先中断。',
       ErrorCode.runQueueFull => '主机运行队列已满，请稍后重试。',
       ErrorCode.agentUnavailable => '所选 Agent 当前不可用。',
@@ -343,4 +344,53 @@ String describeError(Object error) {
     };
   }
   return error.toString();
+}
+
+final RegExp _mobileMaskedUrlPattern = RegExp(
+  r'https?://[A-Za-z0-9._:\-\[\]]+/…(?=$|[\s,.;:!?()\[\]{}<>"'
+  "'"
+  r'`*_~|\\^、·，。；：！？（）【】「」『』《》“”‘’])',
+);
+
+/// Returns `true` when [text] contains host-side mobile redaction placeholders
+/// such as `[host path]`, `[REDACTED]`, or masked URL previews, signaling that
+/// approval must be verified on Desktop before granting execution.
+bool containsMobileRedactedContent(String? text) {
+  if (text == null || text.isEmpty) {
+    return false;
+  }
+  return text.contains('[host path]') ||
+      text.contains('[REDACTED]') ||
+      text.contains('[已脱敏') ||
+      text.contains('已配置自定义 URL') ||
+      _mobileMaskedUrlPattern.hasMatch(text);
+}
+
+/// Recursively inspects an untruncated JSON value (`String`, `Map`, `Iterable`)
+/// for mobile redaction markers so placeholders beyond `formatCompactJson`'s
+/// display truncation cap never suppress the Desktop verification warning.
+bool containsMobileRedactedValue(Object? value) {
+  if (value == null) {
+    return false;
+  }
+  if (value is String) {
+    return containsMobileRedactedContent(value);
+  }
+  if (value is Map) {
+    for (final entry in value.entries) {
+      if (containsMobileRedactedValue(entry.key) ||
+          containsMobileRedactedValue(entry.value)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (value is Iterable) {
+    for (final element in value) {
+      if (containsMobileRedactedValue(element)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }

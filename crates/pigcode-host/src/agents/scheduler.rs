@@ -31,7 +31,9 @@ use crate::agents::adapter::{
     ExecutionPolicySnapshot, RunEventSink, SendTurnRequest, SteerTurnRequest, TurnImageAttachment,
     TurnOutcome, format_compact_command_text, format_prompt_with_attachment_fallback,
 };
-use crate::agents::approval::{ApprovalBridge, InteractionStateHook, InteractionWaitState};
+use crate::agents::approval::{
+    ApprovalBridge, InteractionStateHook, InteractionWaitState, RunApprovalPolicy,
+};
 use crate::agents::handoff::{
     DEFAULT_HANDOFF_TOKEN_BUDGET, FreshSessionHandoffRequest, HandoffConfig,
     MAX_SESSION_NOT_FOUND_RETRIES, compose_handoff_prompt, prepare_fresh_session_handoff,
@@ -48,8 +50,8 @@ use crate::git::{
 };
 use crate::storage::{
     AgentSessionRecord, AgentSessionStatus, HandoffDelivery, HandoffStrategy, ItemAttribution,
-    NewAgentSession, NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, RunStatusUpdate,
-    StorageError, StorageHandle, ThreadPatch, resolve_thread_model_context_window,
+    NewAgentSession, NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, RunInitiatorMetadata,
+    RunStatusUpdate, StorageError, StorageHandle, ThreadPatch, resolve_thread_model_context_window,
 };
 
 /// Default maximum number of concurrently executing runs across distinct threads (RFC 02 §5.1).
@@ -169,12 +171,20 @@ pub struct StartRunRequest {
     pub attachments: Vec<TurnImageAttachment>,
     /// Optional explicit `$skill` references accompanying this user turn.
     pub skill_refs: Vec<SkillRef>,
+    /// Optional skills already resolved by an upstream domain service (e.g. `BotHome`
+    /// `bot-skill:<slug>` entries) so `SkillsManager` skips re-resolving their IDs while
+    /// preserving `skill_refs` on the persisted user message event.
+    pub pre_resolved_skills: Vec<ResolvedTurnSkill>,
     /// Optional adapter ID override (defaults to `thread.default_agent_id`).
     pub agent_id: Option<String>,
     /// Optional instance ID override (defaults to `thread.default_instance_id`).
     pub instance_id: Option<String>,
-    /// Optional model override (defaults to `thread.last_model_id`).
+    /// Optional model override (defaults to `thread.last_model_id` when running on the same agent/instance).
     pub model_id: Option<String>,
+    /// When `true`, skips thread-level `default_instance_id` and `last_model_id` fallbacks so
+    /// an already-resolved selection (such as a scheduled Bot routine) runs with the exact
+    /// `(agent_id, instance_id, model_id, effort)` chosen by the caller.
+    pub preserve_explicit_model_selection: bool,
     /// Optional permission mode override (defaults to `thread.permission_mode`).
     pub permission_mode: Option<PermissionMode>,
     /// Optional plan mode override (defaults to `thread.plan_mode`).
@@ -187,6 +197,32 @@ pub struct StartRunRequest {
     pub workspace_path: Option<PathBuf>,
     /// Optional per-run override controlling whether Git checkpoints are captured.
     pub enable_checkpoints: Option<bool>,
+    /// Optional per-run Streamable HTTP MCP bridge endpoint override (e.g. session-scoped `/s/<token>`).
+    pub mcp_endpoint_override: Option<McpBridgeEndpoint>,
+    /// Optional prefix prepended to the adapter's effective prompt ONLY when starting a fresh native
+    /// session (`native_session_id.is_none()`), without altering the persisted user message event.
+    pub fresh_session_prefix: Option<String>,
+    /// Optional external [`CancelController`] linked to the run (allowing callers such as
+    /// `BotService` to propagate `interrupt_run` directly into `ToolCallContext.cancel`).
+    pub cancel_controller: Option<CancelController>,
+    /// Optional provenance metadata persisted atomically on the `runs` row before run admission.
+    pub initiator: Option<RunInitiatorMetadata>,
+    /// Optional per-run Host approval policy hook evaluated by [`ApprovalBridge`].
+    pub approval_policy: Option<Arc<dyn RunApprovalPolicy>>,
+    /// Optional per-run rewriter applied to compiled third-party MCP servers before passing them to
+    /// CLI/ACP adapters (used by `BotToolRelay` to replace secret-free loopback proxy URLs).
+    pub compiled_mcp_rewriter: Option<Arc<dyn CompiledMcpRewriter>>,
+    /// Optional per-run live `plan_mode` atomic updated directly by `SchedulerEventSink` whenever
+    /// `AgentEvent::PolicyModeChanged { plan_mode: Some(p), .. }` fires mid-turn.
+    pub live_plan_mode: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// Pluggable per-run rewriter transforming compiled third-party MCP servers before adapter launch.
+pub trait CompiledMcpRewriter: fmt::Debug + Send + Sync {
+    fn rewrite(
+        &self,
+        compiled: Vec<crate::capabilities::CompiledMcpServer>,
+    ) -> Vec<crate::capabilities::CompiledMcpServer>;
 }
 
 impl StartRunRequest {
@@ -199,15 +235,24 @@ impl StartRunRequest {
             prompt: prompt.into(),
             attachments: Vec::new(),
             skill_refs: Vec::new(),
+            pre_resolved_skills: Vec::new(),
             agent_id: None,
             instance_id: None,
             model_id: None,
+            preserve_explicit_model_selection: false,
             permission_mode: None,
             plan_mode: None,
             effort: None,
             launch_config: None,
             workspace_path: None,
             enable_checkpoints: None,
+            mcp_endpoint_override: None,
+            fresh_session_prefix: None,
+            cancel_controller: None,
+            initiator: None,
+            approval_policy: None,
+            compiled_mcp_rewriter: None,
+            live_plan_mode: None,
         }
     }
 }
@@ -220,6 +265,7 @@ pub struct SteerRunRequest {
     pub prompt: String,
     pub attachments: Vec<TurnImageAttachment>,
     pub skill_refs: Vec<SkillRef>,
+    pub pre_resolved_skills: Vec<ResolvedTurnSkill>,
 }
 
 impl SteerRunRequest {
@@ -231,6 +277,7 @@ impl SteerRunRequest {
             prompt: prompt.into(),
             attachments: Vec::new(),
             skill_refs: Vec::new(),
+            pre_resolved_skills: Vec::new(),
         }
     }
 }
@@ -253,6 +300,20 @@ pub struct CompactThreadRequest {
     pub launch_config: Option<AgentLaunchConfig>,
     /// Optional explicit workspace path override.
     pub workspace_path: Option<PathBuf>,
+    /// Optional explicit run ID (used by `BotService::compact_bot_thread` to bind leases).
+    pub run_id: Option<RunId>,
+    /// Forces CLI/ACP adapters to route tool invocations through Host approval hooks (Bots).
+    pub enforce_host_approval_hooks: bool,
+    /// Optional per-run MCP bridge endpoint override (e.g. Bot session-scoped `/s/<token>`).
+    pub mcp_endpoint_override: Option<McpBridgeEndpoint>,
+    /// Optional per-run Host approval policy (e.g. `BotRunApprovalPolicy`).
+    pub approval_policy: Option<Arc<dyn RunApprovalPolicy>>,
+    /// Optional per-run compiled MCP rewriter (e.g. `BotToolRelay` zero-secret proxy).
+    pub compiled_mcp_rewriter: Option<Arc<dyn CompiledMcpRewriter>>,
+    /// Optional pre-wired cancel controller bound to the caller's Bot run lease.
+    pub cancel_controller: Option<CancelController>,
+    /// Optional per-run live `plan_mode` atomic updated on `AgentEvent::PolicyModeChanged`.
+    pub live_plan_mode: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl CompactThreadRequest {
@@ -266,6 +327,13 @@ impl CompactThreadRequest {
             model_id: None,
             launch_config: None,
             workspace_path: None,
+            run_id: None,
+            enforce_host_approval_hooks: false,
+            mcp_endpoint_override: None,
+            approval_policy: None,
+            compiled_mcp_rewriter: None,
+            cancel_controller: None,
+            live_plan_mode: None,
         }
     }
 }
@@ -329,9 +397,15 @@ struct PreparedRunJob {
     skill_refs: Vec<SkillRef>,
     resolved_skills: Vec<ResolvedTurnSkill>,
     policy: ExecutionPolicySnapshot,
+    plan_mode_explicit: bool,
     launch_config: AgentLaunchConfig,
     workspace_path: PathBuf,
     enable_checkpoints: bool,
+    mcp_endpoint_override: Option<McpBridgeEndpoint>,
+    fresh_session_prefix: Option<String>,
+    approval_policy: Option<Arc<dyn RunApprovalPolicy>>,
+    compiled_mcp_rewriter: Option<Arc<dyn CompiledMcpRewriter>>,
+    live_plan_mode: Option<Arc<std::sync::atomic::AtomicBool>>,
     cancel: CancelSignal,
     cancel_controller: CancelController,
     was_queued: bool,
@@ -362,8 +436,16 @@ struct PoolState {
     reserved_queued: usize,
     reserved_threads: HashMap<ThreadId, RunId>,
     completions: HashMap<RunId, watch::Sender<Option<RunCompletionReport>>>,
+    /// FIFO ring of completed run IDs kept briefly for late `wait_for_run` callers, capped so
+    /// long-lived hosts never leak memory across thousands of runs.
+    completed_completion_order: VecDeque<RunId>,
     join_handles: HashMap<RunId, JoinHandle<()>>,
 }
+
+type UserMcpLeaseCache = (
+    u64,
+    HashMap<ThreadId, (crate::agents::mcp_bridge::McpSessionLease, u64)>,
+);
 
 struct SchedulerInner {
     config: SchedulerConfig,
@@ -374,6 +456,10 @@ struct SchedulerInner {
     events_tx: broadcast::Sender<HostEvent>,
     mcp_endpoint: Mutex<Option<McpBridgeEndpoint>>,
     mcp_bridge: Mutex<Option<McpBridgeHandle>>,
+    /// Stable per-thread non-Bot `/s/<session_token>` leases (with monotonic access sequence for
+    /// single-entry LRU eviction) reused across turns and `/compact` so resident ACP sessions do
+    /// not churn their MCP endpoint or `capabilities_fingerprint` while `BaseMcp` stays at 401.
+    user_mcp_leases: Mutex<UserMcpLeaseCache>,
     mcp_manager: Mutex<Option<McpManager>>,
     skills_manager: Mutex<Option<SkillsManager>>,
     agent_usage: Mutex<Option<AgentUsageManager>>,
@@ -429,6 +515,7 @@ impl RunScheduler {
                 events_tx,
                 mcp_endpoint: Mutex::new(None),
                 mcp_bridge: Mutex::new(None),
+                user_mcp_leases: Mutex::new((0, HashMap::new())),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
@@ -469,6 +556,7 @@ impl RunScheduler {
                 events_tx,
                 mcp_endpoint: Mutex::new(mcp_endpoint),
                 mcp_bridge: Mutex::new(None),
+                user_mcp_leases: Mutex::new((0, HashMap::new())),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
@@ -489,16 +577,122 @@ impl RunScheduler {
         *guard = endpoint;
     }
 
-    /// Supplies the issuer of browser credentials for scheduled turns.
-    pub(crate) fn set_mcp_bridge(&self, bridge: McpBridgeHandle) {
-        *self
+    /// Attaches or replaces the Host's [`McpBridgeHandle`] so both built-in subroutes (e.g.
+    /// browser/computer-use) and non-Bot `/s/<session_token>` leases share the same bridge.
+    pub fn set_mcp_bridge(&self, handle: impl Into<Option<McpBridgeHandle>>) {
+        let handle = handle.into();
+        let endpoint = handle.as_ref().map(|h| h.endpoint());
+        {
+            let mut guard = self
+                .inner
+                .mcp_bridge
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = handle;
+        }
+        {
+            let mut leases = self
+                .inner
+                .user_mcp_leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            leases.1.clear();
+        }
+        self.set_mcp_endpoint(endpoint);
+    }
+
+    /// Revokes and removes any cached non-Bot `/s/<session_token>` lease for `thread_id` (e.g.
+    /// when a user thread is archived or deleted).
+    pub fn revoke_user_mcp_lease(&self, thread_id: &ThreadId) {
+        let mut leases = self
+            .inner
+            .user_mcp_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _removed = leases.1.remove(thread_id);
+    }
+
+    fn resolve_or_issue_user_mcp_endpoint(
+        &self,
+        bridge: &McpBridgeHandle,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        cancel: &CancelSignal,
+    ) -> McpBridgeEndpoint {
+        const MAX_CACHED_USER_LEASES: usize = 256;
+        let base_url = bridge.endpoint().url;
+        let mut leases = self
+            .inner
+            .user_mcp_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        leases.0 = leases.0.wrapping_add(1);
+        let access_seq = leases.0;
+        if let Some((existing, last_used)) = leases.1.get_mut(thread_id)
+            && existing.endpoint().url.starts_with(&base_url)
+        {
+            *last_used = access_seq;
+            existing.update_run_context(run_id.clone(), cancel.clone());
+            return existing.endpoint().clone();
+        }
+        // Evict ONLY the single least-recently-used inactive lease when reaching the cap so warm
+        // resident ACP sessions are not mass-evicted at once.
+        if leases.1.len() >= MAX_CACHED_USER_LEASES {
+            let active_threads: std::collections::HashSet<ThreadId> = {
+                let pool = self
+                    .inner
+                    .pool
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pool.busy_threads
+                    .keys()
+                    .chain(pool.reserved_threads.keys())
+                    .chain(pool.queued.iter().map(|q| &q.job.thread_id))
+                    .cloned()
+                    .collect()
+            };
+            if let Some(evict_tid) = leases
+                .1
+                .iter()
+                .filter(|(tid, _)| !active_threads.contains(*tid))
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(tid, _)| tid.clone())
+            {
+                let _evicted = leases.1.remove(&evict_tid);
+            }
+        }
+        let lease = bridge.issue_session_token_with_gate(
+            crate::agents::mcp_bridge::ToolCallContext {
+                host_id: self.inner.config.host_id.clone(),
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                bot_id: None,
+                initiator_kind: "person".to_owned(),
+                root_run_id: None,
+                handoff_depth: 0,
+                permission_mode: None,
+                plan_mode: false,
+                workspace_path: None,
+                cancel: cancel.clone(),
+                activity_heartbeat: None,
+            },
+            None,
+        );
+        let ep = lease.endpoint().clone();
+        leases.1.insert(thread_id.clone(), (lease, access_seq));
+        ep
+    }
+
+    fn mcp_bridge(&self) -> Option<McpBridgeHandle> {
+        let guard = self
             .inner
             .mcp_bridge
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(bridge);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
     }
 
-    /// Attaches the [`McpManager`] used to compile per-run MCP server sets.
+    /// Attaches or replaces the host [`McpManager`] used to compile per-run MCP server sets.
     pub fn set_mcp_manager(&self, manager: Option<McpManager>) {
         let mut guard = self
             .inner
@@ -656,6 +850,12 @@ impl RunScheduler {
         self.inner.events_tx.subscribe()
     }
 
+    /// Returns a cloned handle to the shared [`HostEvent`] broadcast sender.
+    #[must_use]
+    pub fn event_sender(&self) -> broadcast::Sender<HostEvent> {
+        self.inner.events_tx.clone()
+    }
+
     /// Returns a point-in-time snapshot of active/queued run counts and pending requests.
     #[must_use]
     pub fn metrics(&self) -> SchedulerMetrics {
@@ -693,6 +893,7 @@ impl RunScheduler {
         if request.prompt.trim().is_empty()
             && request.attachments.is_empty()
             && request.skill_refs.is_empty()
+            && request.pre_resolved_skills.is_empty()
         {
             return Err(SchedulerError::InvalidRequest(
                 "run prompt or attachments must not be empty".to_owned(),
@@ -711,18 +912,43 @@ impl RunScheduler {
             .get_thread(request.thread_id.clone())
             .await?
             .ok_or_else(|| SchedulerError::ThreadNotFound(request.thread_id.clone()))?;
+        if thread.is_archived() {
+            return Err(SchedulerError::Storage(StorageError::Conflict {
+                entity: "thread",
+                message: "会话已归档，无法继续运行".to_owned(),
+            }));
+        }
+        let owning_project = self
+            .inner
+            .storage
+            .get_project(thread.project_id.clone())
+            .await?
+            .ok_or_else(|| SchedulerError::ProjectNotFound(thread.project_id.0.clone()))?;
+        if owning_project.archived_at.is_some() {
+            return Err(SchedulerError::Storage(StorageError::Conflict {
+                entity: "project",
+                message: "所属项目已归档，无法继续运行".to_owned(),
+            }));
+        }
 
         let agent_id = request
             .agent_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| thread.default_agent_id.clone());
-        let instance_id = request.instance_id.or_else(|| {
-            if agent_id == thread.default_agent_id {
-                thread.default_instance_id.clone()
-            } else {
-                None
-            }
-        });
+        let instance_id = if request.preserve_explicit_model_selection {
+            request.instance_id.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+        } else {
+            request.instance_id.or_else(|| {
+                if agent_id == thread.default_agent_id {
+                    thread.default_instance_id.clone()
+                } else {
+                    None
+                }
+            })
+        };
         let adapter =
             self.inner
                 .registry
@@ -739,12 +965,33 @@ impl RunScheduler {
                 Some(trimmed.to_owned())
             }
         });
+        let plan_mode_explicit = request.plan_mode.is_some();
+        let same_last_target = thread.last_agent_id.as_deref() == Some(agent_id.as_str())
+            && match (thread.last_instance_id.as_deref(), instance_id.as_deref()) {
+                (Some(prev), Some(cur)) => prev == cur,
+                (None, None) => true,
+                (None, Some(cur)) => cur == agent_id,
+                (Some(prev), None) => prev == agent_id,
+            };
+        let effective_model_id = if request.preserve_explicit_model_selection {
+            request.model_id
+        } else {
+            request.model_id.or_else(|| {
+                same_last_target
+                    .then(|| thread.last_model_id.clone())
+                    .flatten()
+            })
+        };
         let policy = ExecutionPolicySnapshot {
             permission_mode: request.permission_mode.unwrap_or(thread.permission_mode),
             plan_mode: request.plan_mode.unwrap_or(thread.plan_mode),
-            model_id: request.model_id.or_else(|| thread.last_model_id.clone()),
+            model_id: effective_model_id,
             effort: normalized_effort,
+            enforce_host_approval_hooks: request.approval_policy.is_some(),
         };
+        if let Some(ref flag) = request.live_plan_mode {
+            flag.store(policy.plan_mode, std::sync::atomic::Ordering::Release);
+        }
 
         let workspace_path = self
             .resolve_workspace_path(&thread, request.workspace_path)
@@ -757,19 +1004,25 @@ impl RunScheduler {
             .and_then(|p| p.root_path)
             .map(PathBuf::from);
 
-        let resolved_skills = if request.skill_refs.is_empty() {
-            Vec::new()
-        } else if let Some(skills_mgr) = self.skills_manager() {
-            skills_mgr
+        let mut resolved_skills = request.pre_resolved_skills;
+        let unresolved_refs: Vec<SkillRef> = request
+            .skill_refs
+            .iter()
+            .filter(|r| !resolved_skills.iter().any(|pre| pre.id == r.id))
+            .cloned()
+            .collect();
+        if !unresolved_refs.is_empty()
+            && let Some(skills_mgr) = self.skills_manager()
+        {
+            let mut from_mgr = skills_mgr
                 .resolve_for_turn(
-                    &request.skill_refs,
+                    &unresolved_refs,
                     Some(&thread.project_id),
                     project_root.as_deref(),
                 )
-                .map_err(|err| SchedulerError::InvalidRequest(err.to_string()))?
-        } else {
-            Vec::new()
-        };
+                .map_err(|err| SchedulerError::InvalidRequest(err.to_string()))?;
+            resolved_skills.append(&mut from_mgr);
+        }
 
         let run_id = request
             .run_id
@@ -831,6 +1084,19 @@ impl RunScheduler {
             })
             .await?;
 
+        if let Some(initiator) = request.initiator {
+            self.inner
+                .storage
+                .tag_run_initiator(
+                    &run_id,
+                    initiator.initiator_kind,
+                    initiator.initiator_ref,
+                    initiator.root_run_id,
+                    initiator.handoff_depth,
+                )
+                .await?;
+        }
+
         let attachment_refs: Vec<ImageAttachmentRef> = request
             .attachments
             .iter()
@@ -878,7 +1144,13 @@ impl RunScheduler {
         }
 
         // Phase 3: Commit reservation into live running or queued state and spawn if ready.
-        let (cancel_controller, cancel) = CancelSignal::channel();
+        let (cancel_controller, cancel) = match request.cancel_controller {
+            Some(ctrl) => {
+                let signal = ctrl.signal();
+                (ctrl, signal)
+            }
+            None => CancelSignal::channel(),
+        };
         let mut launch_config = request.launch_config.unwrap_or_default();
         if launch_config.instance_id.is_none() {
             launch_config.instance_id = instance_id.clone();
@@ -898,9 +1170,15 @@ impl RunScheduler {
             skill_refs: request.skill_refs,
             resolved_skills,
             policy: policy.clone(),
+            plan_mode_explicit,
             launch_config,
             workspace_path,
             enable_checkpoints,
+            mcp_endpoint_override: request.mcp_endpoint_override,
+            fresh_session_prefix: request.fresh_session_prefix,
+            approval_policy: request.approval_policy,
+            compiled_mcp_rewriter: request.compiled_mcp_rewriter,
+            live_plan_mode: request.live_plan_mode,
             cancel,
             cancel_controller,
             was_queued: initial_status == RunStatus::Queued,
@@ -943,32 +1221,59 @@ impl RunScheduler {
         thread_id: &ThreadId,
         target_run_id: Option<&RunId>,
     ) -> Result<RunInterruptResult, SchedulerError> {
-        // 1. Check whether the target run is waiting in the queue.
-        let removed_queued = {
+        // 1. Check whether matching run(s) are waiting in the queue.
+        //    When `target_run_id` is `Some(rid)`, cancel that exact queued run and return;
+        //    when `target_run_id` is `None` (thread-wide stop/archive/delete), drain EVERY queued
+        //    run on `thread_id` AND continue to step 2 to interrupt any actively executing run!
+        let removed_queued: Vec<QueuedRunEntry> = {
             let mut guard = self
                 .inner
                 .pool
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let idx = guard.queued.iter().position(|entry| {
-                entry.job.thread_id == *thread_id
-                    && target_run_id.is_none_or(|rid| entry.job.run_id == *rid)
-            });
-            idx.and_then(|i| guard.queued.remove(i))
+            if let Some(rid) = target_run_id {
+                let idx = guard.queued.iter().position(|entry| {
+                    entry.job.thread_id == *thread_id && entry.job.run_id == *rid
+                });
+                idx.and_then(|i| guard.queued.remove(i))
+                    .into_iter()
+                    .collect()
+            } else {
+                let mut drained = Vec::new();
+                let mut i = 0;
+                while i < guard.queued.len() {
+                    if guard.queued[i].job.thread_id == *thread_id {
+                        if let Some(entry) = guard.queued.remove(i) {
+                            drained.push(entry);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                drained
+            }
         };
 
-        if let Some(entry) = removed_queued {
+        let mut first_queued_run_id = None;
+        for entry in removed_queued {
             let run_id = entry.job.run_id.clone();
+            if first_queued_run_id.is_none() {
+                first_queued_run_id = Some(run_id);
+            }
             entry.job.cancel_controller.cancel();
             self.finish_cancelled_queued_run(entry.job, "user-interrupted")
                 .await;
+        }
+        if target_run_id.is_some()
+            && let Some(run_id) = first_queued_run_id
+        {
             return Ok(RunInterruptResult {
                 interrupted: true,
                 run_id: Some(run_id),
             });
         }
 
-        // 2. Otherwise check actively running runs on `thread_id`.
+        // 2. Check actively running runs on `thread_id`.
         let active_target = {
             let guard = self
                 .inner
@@ -997,8 +1302,8 @@ impl RunScheduler {
 
         let Some((run_id, adapter, cancel_controller, adapter_session_id)) = active_target else {
             return Ok(RunInterruptResult {
-                interrupted: false,
-                run_id: None,
+                interrupted: first_queued_run_id.is_some(),
+                run_id: first_queued_run_id,
             });
         };
 
@@ -1038,6 +1343,7 @@ impl RunScheduler {
         if request.prompt.trim().is_empty()
             && request.attachments.is_empty()
             && request.skill_refs.is_empty()
+            && request.pre_resolved_skills.is_empty()
         {
             return Err(SchedulerError::InvalidRequest(
                 "steer prompt or attachments must not be empty".to_owned(),
@@ -1081,9 +1387,16 @@ impl RunScheduler {
             });
         };
 
-        let effective_prompt = if request.skill_refs.is_empty() {
-            request.prompt.clone()
-        } else if let Some(skills_mgr) = self.skills_manager() {
+        let mut resolved_skills = request.pre_resolved_skills;
+        let unresolved_refs: Vec<SkillRef> = request
+            .skill_refs
+            .iter()
+            .filter(|r| !resolved_skills.iter().any(|pre| pre.id == r.id))
+            .cloned()
+            .collect();
+        if !unresolved_refs.is_empty()
+            && let Some(skills_mgr) = self.skills_manager()
+        {
             let thread = self
                 .inner
                 .storage
@@ -1099,16 +1412,19 @@ impl RunScheduler {
             } else {
                 None
             };
-            let resolved = skills_mgr
+            let mut from_mgr = skills_mgr
                 .resolve_for_turn(
-                    &request.skill_refs,
+                    &unresolved_refs,
                     thread.as_ref().map(|t| &t.project_id),
                     project_root.as_deref(),
                 )
                 .map_err(|err| SchedulerError::InvalidRequest(err.to_string()))?;
-            format_turn_prompt_with_skills(&request.prompt, &resolved)
-        } else {
+            resolved_skills.append(&mut from_mgr);
+        }
+        let effective_prompt = if resolved_skills.is_empty() {
             request.prompt.clone()
+        } else {
+            format_turn_prompt_with_skills(&request.prompt, &resolved_skills)
         };
 
         let steered = adapter
@@ -1320,6 +1636,24 @@ impl RunScheduler {
             .get_thread(request.thread_id.clone())
             .await?
             .ok_or_else(|| SchedulerError::ThreadNotFound(request.thread_id.clone()))?;
+        if thread.is_archived() {
+            return Err(SchedulerError::Storage(StorageError::Conflict {
+                entity: "thread",
+                message: "会话已归档，无法继续运行".to_owned(),
+            }));
+        }
+        let owning_project = self
+            .inner
+            .storage
+            .get_project(thread.project_id.clone())
+            .await?
+            .ok_or_else(|| SchedulerError::ProjectNotFound(thread.project_id.0.clone()))?;
+        if owning_project.archived_at.is_some() {
+            return Err(SchedulerError::Storage(StorageError::Conflict {
+                entity: "project",
+                message: "所属项目已归档，无法继续运行".to_owned(),
+            }));
+        }
 
         if let Some(active_run_id) = self.busy_run_for_thread(&thread.id) {
             return Err(SchedulerError::ThreadBusy {
@@ -1438,7 +1772,12 @@ impl RunScheduler {
             plan_mode: thread.plan_mode,
             model_id: request.model_id.or_else(|| thread.last_model_id.clone()),
             effort: None,
+            enforce_host_approval_hooks: request.enforce_host_approval_hooks
+                || request.approval_policy.is_some(),
         };
+        if let Some(ref flag) = request.live_plan_mode {
+            flag.store(policy.plan_mode, std::sync::atomic::Ordering::Release);
+        }
         let workspace_path = self
             .resolve_workspace_path(&thread, request.workspace_path)
             .await?;
@@ -1459,7 +1798,9 @@ impl RunScheduler {
             .map(|u| u.context_used_tokens)
             .filter(|&v| v > 0);
 
-        let run_id = RunId(format!("run_compact_{}", Uuid::new_v4()));
+        let run_id = request
+            .run_id
+            .unwrap_or_else(|| RunId(format!("run_compact_{}", Uuid::new_v4())));
         let reservation = self.reserve_admission(&thread.id, &run_id)?;
         let initial_status = if reservation.reserved_as_running {
             RunStatus::Running
@@ -1507,7 +1848,12 @@ impl RunScheduler {
             self.emit_thread_changed(&thread.id).await;
         }
 
-        let (cancel_controller, cancel) = CancelSignal::channel();
+        let (cancel_controller, cancel) = if let Some(ctrl) = request.cancel_controller {
+            let sig = ctrl.signal();
+            (ctrl, sig)
+        } else {
+            CancelSignal::channel()
+        };
         let command_text = format_compact_command_text(focus.as_deref());
         let job = PreparedRunJob {
             run_id: run_id.clone(),
@@ -1527,9 +1873,15 @@ impl RunScheduler {
             skill_refs: Vec::new(),
             resolved_skills: Vec::new(),
             policy,
+            plan_mode_explicit: false,
             launch_config,
             workspace_path,
             enable_checkpoints: false,
+            mcp_endpoint_override: request.mcp_endpoint_override,
+            fresh_session_prefix: None,
+            approval_policy: request.approval_policy,
+            compiled_mcp_rewriter: request.compiled_mcp_rewriter,
+            live_plan_mode: request.live_plan_mode,
             cancel,
             cancel_controller,
             was_queued: initial_status == RunStatus::Queued,
@@ -1586,6 +1938,14 @@ impl RunScheduler {
                 );
             }
         }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shutting_down
     }
 
     /// Gracefully shuts down the scheduler (RFC 02 §6):
@@ -1677,7 +2037,15 @@ impl RunScheduler {
             warn!("timed out waiting for active scheduler worker tasks during shutdown");
         }
 
-        // 5. Terminate any lingering tracked Agent child process trees.
+        // 5. Terminate any lingering tracked Agent child process trees and revoke cached leases.
+        {
+            let mut leases = self
+                .inner
+                .user_mcp_leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            leases.1.clear();
+        }
         if let Some(process_tree) = &self.inner.process_tree
             && let Err(err) = process_tree
                 .terminate_all(self.inner.config.shutdown_grace)
@@ -1699,9 +2067,19 @@ impl RunScheduler {
             return Ok(path);
         }
 
-        if let Some(worktree_id) = &thread.worktree_id
-            && let Some(wt) = self.inner.storage.get_worktree(worktree_id.clone()).await?
-        {
+        if let Some(worktree_id) = &thread.worktree_id {
+            let Some(wt) = self.inner.storage.get_worktree(worktree_id.clone()).await? else {
+                return Err(SchedulerError::InvalidRequest(format!(
+                    "thread worktree `{}` no longer exists; refusing fallback to project root",
+                    worktree_id.0
+                )));
+            };
+            if wt.status != pigcode_protocol::WorktreeStatus::Active {
+                return Err(SchedulerError::InvalidRequest(format!(
+                    "thread worktree `{}` is not active; refusing fallback to project root",
+                    worktree_id.0
+                )));
+            }
             let dir = wt.cwd.unwrap_or(wt.path);
             return Ok(PathBuf::from(dir));
         }
@@ -2007,13 +2385,21 @@ impl RunScheduler {
         self.publish_completion(&job.run_id, report);
     }
 
-    async fn execute_run(&self, job: PreparedRunJob) {
+    async fn execute_run(&self, mut job: PreparedRunJob) {
         let run_id = job.run_id.clone();
         let thread_id = job.thread_id.clone();
 
-        // Always update run status to `running` if it was previously queued, and emit `run-started`.
-        if job.was_queued
-            && let Err(err) = self
+        // Always update run status to `running` if it was previously queued, refresh inherited
+        // `plan_mode` if an earlier turn on the same thread toggled Plan Mode while queued, and
+        // synchronize `live_plan_mode` before the turn begins executing.
+        if job.was_queued {
+            if !job.plan_mode_explicit
+                && let Ok(Some(live_thread)) =
+                    self.inner.storage.get_thread(thread_id.clone()).await
+            {
+                job.policy.plan_mode = live_thread.plan_mode;
+            }
+            if let Err(err) = self
                 .inner
                 .storage
                 .update_run_status(
@@ -2027,8 +2413,12 @@ impl RunScheduler {
                     },
                 )
                 .await
-        {
-            warn!(run_id = %run_id.0, error = %err, "failed to transition queued run to running");
+            {
+                warn!(run_id = %run_id.0, error = %err, "failed to transition queued run to running");
+            }
+        }
+        if let Some(ref flag) = job.live_plan_mode {
+            flag.store(job.policy.plan_mode, std::sync::atomic::Ordering::Release);
         }
 
         let initial_attribution = ItemAttribution {
@@ -2439,11 +2829,15 @@ impl RunScheduler {
             format_turn_prompt_with_skills(&prompt_with_fallback, &job.resolved_skills);
         let mut effective_prompt = base_prompt.clone();
 
-        // When starting a brand-new native session (`native_session_id == None`) on a thread that
-        // already has a pending compacted handoff or prior timeline items (e.g. after Rewind,
-        // Fork, or mid-thread Agent switch), inject the clean context automatically so
+        // When starting a brand-new native session (`native_session_id` absent or empty) on a
+        // thread that already has a pending compacted handoff or prior timeline items (e.g. after
+        // Rewind, Fork, or mid-thread Agent switch), inject the clean context automatically so
         // every Agent adapter seamlessly inherits the exact truncated conversation state.
-        if !is_compact_run && current_session.native_session_id.is_none() {
+        let has_native_session = current_session
+            .native_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        if !is_compact_run && !has_native_session {
             let pending_handoffs = self
                 .inner
                 .storage
@@ -2517,8 +2911,31 @@ impl RunScheduler {
                     }
                 }
             }
+            effective_prompt =
+                prepend_fresh_session_prefix(job.fresh_session_prefix.as_deref(), effective_prompt);
         }
-        let mcp_endpoint = {
+        let mcp_endpoint = if let Some(ep) = job.mcp_endpoint_override.clone() {
+            Some(ep)
+        } else if let Some(bridge) = self.mcp_bridge() {
+            // Re-verify the thread was not archived while this run was queued/starting so we never
+            // re-insert a fresh MCP lease into `user_mcp_leases` after archive revocation.
+            let is_archived_or_missing = self
+                .inner
+                .storage
+                .get_thread(job.thread_id.clone())
+                .await
+                .map(|opt| opt.is_none_or(|t| t.is_archived()))
+                .unwrap_or(false);
+            if is_archived_or_missing {
+                return Err(RunOutcomeError::Interrupted("会话已归档".to_owned()));
+            }
+            Some(self.resolve_or_issue_user_mcp_endpoint(
+                &bridge,
+                &job.thread_id,
+                &job.run_id,
+                &job.cancel,
+            ))
+        } else {
             let guard = self
                 .inner
                 .mcp_endpoint
@@ -2546,6 +2963,9 @@ impl RunScheduler {
         } else {
             (Vec::new(), String::new())
         };
+        if let Some(ref rewriter) = job.compiled_mcp_rewriter {
+            compiled_mcp = rewriter.rewrite(compiled_mcp);
+        }
 
         // Bind each enabled UI surface to a thread-stable subroute URL whose active run context is
         // switched per turn via an RAII turn guard. Keeping the URL stable preserves persistent
@@ -2643,8 +3063,28 @@ impl RunScheduler {
             (None, String::new())
         };
 
-        let mut fp_parts = Vec::with_capacity(3);
+        let mut fp_parts = Vec::with_capacity(7);
         fp_parts.push(mcp_fingerprint);
+        // Include rewritten compiled MCP URLs (e.g. per-run `BotToolRelay` grant tokens),
+        // the active `mcp_endpoint` URL (per-run `/s/<session_token>`), `enforce_host_approval_hooks`,
+        // and stripped env keys so persistent CLI sessions (especially Codex `app-server`) ALWAYS
+        // hot-restart when a Bot's security posture or single-run relay lease changes.
+        if !compiled_mcp.is_empty() || job.compiled_mcp_rewriter.is_some() {
+            let rewritten_fp = compute_rewritten_mcp_fingerprint(&compiled_mcp);
+            fp_parts.push(format!("mcp_eff:{rewritten_fp}"));
+        }
+        if let Some(ref ep) = mcp_endpoint {
+            fp_parts.push(format!("bridge:{}", ep.url));
+        }
+        if job.policy.enforce_host_approval_hooks {
+            fp_parts.push("hooks:1".to_owned());
+        }
+        if !job.launch_config.env_remove.is_empty() {
+            let mut removed = job.launch_config.env_remove.clone();
+            removed.sort();
+            removed.dedup();
+            fp_parts.push(format!("env_rm:{}", removed.join(",")));
+        }
         if !claude_skills_fp.is_empty() {
             fp_parts.push(format!("skills:{claude_skills_fp}"));
         }
@@ -2693,6 +3133,7 @@ impl RunScheduler {
                 ),
                 (Option<String>, AgentError),
             >;
+            let mut active_sink: Option<Arc<SchedulerEventSink>> = None;
             let turn_result: TurnAttemptResult = match job.adapter.create_session(create_req).await
             {
                 Ok(handle) => {
@@ -2712,12 +3153,13 @@ impl RunScheduler {
                         current_session = updated;
                     }
 
-                    let interactions = self.inner.approvals.for_run(
+                    let interactions = self.inner.approvals.for_run_with_policy(
                         job.thread_id.clone(),
                         job.run_id.clone(),
                         attribution.clone(),
                         job.cancel.clone(),
                         Some(Arc::clone(interaction_hook)),
+                        job.approval_policy.clone(),
                     );
 
                     let prior_context_usage = self
@@ -2741,7 +3183,11 @@ impl RunScheduler {
                         compacted_context_used: Mutex::new(None),
                         policy_model_id: job.policy.model_id.clone(),
                         prior_context_usage: prior_context_usage.clone(),
+                        dispatched_inbound_event_id: Mutex::new(None),
+                        had_tool_execution: std::sync::atomic::AtomicBool::new(false),
+                        live_plan_mode: job.live_plan_mode.clone(),
                     });
+                    active_sink = Some(Arc::clone(&sink));
 
                     match &job.mode {
                         PreparedRunMode::Compact {
@@ -2797,40 +3243,86 @@ impl RunScheduler {
                                 interactions,
                             };
 
-                            match job.adapter.send(send_req, sink.clone()).await {
-                                Ok(outcome) => {
-                                    // If the adapter returned a final text summary without emitting
-                                    // an explicit `MessageAssistant` event, persist it now.
-                                    if let Some(ref final_text) = outcome.final_text
-                                        && !final_text.trim().is_empty()
-                                        && !sink.has_emitted_assistant_message()
-                                        && let Ok(event) = self
-                                            .inner
-                                            .storage
-                                            .append_event(
-                                                NewThreadEvent::new(
-                                                    job.thread_id.clone(),
-                                                    Some(job.run_id.clone()),
-                                                    ThreadEventPayload::MessageAssistant {
-                                                        text: final_text.clone(),
-                                                        parent_tool_use_id: None,
-                                                    },
-                                                )
-                                                .with_attribution(attribution.clone()),
-                                            )
-                                            .await
-                                    {
-                                        self.broadcast_event(HostEvent::ThreadEvent { event });
+                            if job.cancel.is_cancelled() || self.is_shutting_down() {
+                                let reason = if self.is_shutting_down() {
+                                    "host-shutdown".to_owned()
+                                } else {
+                                    "run interrupted".to_owned()
+                                };
+                                Err((Some(handle.session_id), AgentError::Interrupted { reason }))
+                            } else {
+                                // Round-8 P1-1: durable at-most-once commit point for non-idempotent
+                                // external CLI Agents sits strictly AFTER pre-send cancel/shutdown
+                                // checks and immediately BEFORE `adapter.send(...)`, failing closed
+                                // on storage error so a crash inside `adapter.send` (even before the
+                                // first progress event) never re-dispatches the same inbound twice.
+                                let dispatch_stamp_result = if job.mcp_endpoint_override.is_some() {
+                                    self.inner
+                                        .storage
+                                        .mark_bot_connector_inbound_dispatched(&job.run_id)
+                                        .await
+                                } else {
+                                    Ok(None)
+                                };
+                                match dispatch_stamp_result {
+                                    Err(err) => {
+                                        warn!(
+                                            run_id = %job.run_id.0,
+                                            error = %err,
+                                            "failed to stamp bot connector inbound dispatched_at; refusing adapter dispatch"
+                                        );
+                                        Err((
+                                            Some(handle.session_id),
+                                            AgentError::Internal {
+                                                message: format!(
+                                                    "failed to persist connector inbound dispatch state: {err}"
+                                                ),
+                                            },
+                                        ))
                                     }
-                                    Ok((
-                                        handle.session_id,
-                                        outcome,
-                                        sink.observed_model_id(),
-                                        sink.compacted_context_used(),
-                                        prior_context_usage,
-                                    ))
+                                    Ok(stamped_event_id) => {
+                                        if let Some(eid) = stamped_event_id {
+                                            sink.set_dispatched_inbound_event(eid);
+                                        }
+                                        match job.adapter.send(send_req, sink.clone()).await {
+                                            Ok(outcome) => {
+                                                // If the adapter returned a final text summary without emitting
+                                                // an explicit `MessageAssistant` event, persist it now.
+                                                if let Some(ref final_text) = outcome.final_text
+                                                    && !final_text.trim().is_empty()
+                                                    && !sink.has_emitted_assistant_message()
+                                                    && let Ok(event) = self
+                                                        .inner
+                                                        .storage
+                                                        .append_event(
+                                                            NewThreadEvent::new(
+                                                                job.thread_id.clone(),
+                                                                Some(job.run_id.clone()),
+                                                                ThreadEventPayload::MessageAssistant {
+                                                                    text: final_text.clone(),
+                                                                    parent_tool_use_id: None,
+                                                                },
+                                                            )
+                                                            .with_attribution(attribution.clone()),
+                                                        )
+                                                        .await
+                                                {
+                                                    self.broadcast_event(HostEvent::ThreadEvent {
+                                                        event,
+                                                    });
+                                                }
+                                                Ok((
+                                                    handle.session_id,
+                                                    outcome,
+                                                    sink.observed_model_id(),
+                                                    sink.compacted_context_used(),
+                                                    prior_context_usage,
+                                                ))
+                                            }
+                                            Err(err) => Err((Some(handle.session_id), err)),
+                                        }
+                                    }
                                 }
-                                Err(err) => Err((Some(handle.session_id), err)),
                             }
                         }
                     }
@@ -3025,6 +3517,21 @@ impl RunScheduler {
                         );
                     }
                     self.set_active_adapter_session(&job.run_id, None);
+                    if let Some(event_id) = active_sink
+                        .as_ref()
+                        .and_then(|s| s.take_dispatched_inbound_event())
+                        && let Err(err) = self
+                            .inner
+                            .storage
+                            .confirm_bot_connector_inbound_progress(&event_id)
+                            .await
+                    {
+                        warn!(
+                            run_id = %job.run_id.0,
+                            error = %err,
+                            "failed to confirm connector inbound progress after turn completion"
+                        );
+                    }
                     return Ok(());
                 }
                 Err((maybe_adapter_session_id, err)) => {
@@ -3040,19 +3547,86 @@ impl RunScheduler {
                     self.set_active_adapter_session(&job.run_id, None);
 
                     if job.cancel.is_cancelled() || err.is_interrupted() {
-                        let reason = match err {
-                            AgentError::Interrupted { reason } => reason,
-                            _ => "run interrupted".to_owned(),
+                        // On graceful Host shutdown before any confirmed progress event, keep
+                        // `detail_status = 'dispatching'` + `replay_prompt` intact so startup
+                        // recovery surfaces a `NeedsYou` manual-review item (zero blind duplicate
+                        // execution AND zero silent loss). On explicit user cancellation, clear it.
+                        if !self.is_shutting_down()
+                            && let Some(event_id) = active_sink
+                                .as_ref()
+                                .and_then(|s| s.take_dispatched_inbound_event())
+                            && let Err(clear_err) = self
+                                .inner
+                                .storage
+                                .confirm_bot_connector_inbound_progress(&event_id)
+                                .await
+                        {
+                            warn!(
+                                run_id = %job.run_id.0,
+                                error = %clear_err,
+                                "failed to clear connector inbound dispatching state after cancel"
+                            );
+                        }
+                        let reason = if self.is_shutting_down() {
+                            "host-shutdown".to_owned()
+                        } else {
+                            match err {
+                                AgentError::Interrupted { reason } => reason,
+                                _ => "run interrupted".to_owned(),
+                            }
                         };
                         return Err(RunOutcomeError::Interrupted(reason));
                     }
 
-                    // Single-retry rule-based 16k-token handoff on `is_session_not_found`.
-                    // Never handoff-retry a compaction turn into an empty fresh session.
+                    // Single-retry rule-based 16k-token handoff on `is_session_not_found` OR
+                    // unrecoverable poisoned/context-overflow native CLI sessions.
+                    // Never handoff-retry a compaction turn into an empty fresh session, never
+                    // handoff-retry an already-fresh session (`native_session_id.is_none()`), and
+                    // never auto-replay a turn that already executed side-effecting tools.
+                    let session_missing = job.adapter.is_session_not_found(&err);
+                    let session_poisoned = !session_missing
+                        && current_session.native_session_id.is_some()
+                        && is_poisoned_session_error(&err);
+                    let attempt_ran_tools =
+                        active_sink.as_ref().is_some_and(|s| s.had_tool_execution());
+                    if session_poisoned && attempt_ran_tools {
+                        // Retire the poisoned native session for future turns, but fail this
+                        // turn cleanly without replaying already-executed tool side effects.
+                        if let Err(stop_err) = self
+                            .inner
+                            .storage
+                            .update_agent_session_status(
+                                current_session.id.clone(),
+                                AgentSessionStatus::Stopped,
+                            )
+                            .await
+                        {
+                            warn!(
+                                session_id = %current_session.id,
+                                error = %stop_err,
+                                "failed to mark mid-turn poisoned native session as stopped"
+                            );
+                        }
+                    }
                     if !is_compact_run
-                        && job.adapter.is_session_not_found(&err)
+                        && (session_missing || (session_poisoned && !attempt_ran_tools))
                         && *handoff_retries < MAX_SESSION_NOT_FOUND_RETRIES
                     {
+                        if let Some(event_id) = active_sink
+                            .as_ref()
+                            .and_then(|s| s.take_dispatched_inbound_event())
+                            && let Err(revert_err) = self
+                                .inner
+                                .storage
+                                .revert_bot_connector_inbound_dispatched(&event_id)
+                                .await
+                        {
+                            warn!(
+                                run_id = %job.run_id.0,
+                                error = %revert_err,
+                                "failed to revert connector inbound dispatched_at before session handoff"
+                            );
+                        }
                         *handoff_retries += 1;
                         if let Err(stop_err) = self
                             .inner
@@ -3066,7 +3640,7 @@ impl RunScheduler {
                             warn!(
                                 session_id = %current_session.id,
                                 error = %stop_err,
-                                "failed to mark missing native session as stopped"
+                                "failed to mark retired native session as stopped"
                             );
                         }
 
@@ -3094,7 +3668,10 @@ impl RunScheduler {
                             }
                         })?;
 
-                        effective_prompt = prepared.effective_prompt;
+                        effective_prompt = prepend_fresh_session_prefix(
+                            job.fresh_session_prefix.as_deref(),
+                            prepared.effective_prompt,
+                        );
 
                         // Open a clean replacement native session record.
                         current_session = self
@@ -3116,6 +3693,17 @@ impl RunScheduler {
                                 message: storage_err.to_string(),
                             })?;
 
+                        let notice_message = if session_poisoned {
+                            format!(
+                                "原原生会话上下文超限或状态损坏，已自动退役旧会话并携带 {} 条关键历史记录开启新会话重试。",
+                                prepared.bundle.selected_item_ids.len()
+                            )
+                        } else {
+                            format!(
+                                "Previous native session was not found; retrying once in a fresh session with {} verbatim timeline item(s).",
+                                prepared.bundle.selected_item_ids.len()
+                            )
+                        };
                         if let Ok(notice_event) = self
                             .inner
                             .storage
@@ -3125,18 +3713,17 @@ impl RunScheduler {
                                     Some(job.run_id.clone()),
                                     ThreadEventPayload::Notice {
                                         key: Some(SESSION_HANDOFF_NOTICE_KEY.to_owned()),
-                                        message: format!(
-                                            "Previous native session was not found; retrying once in a fresh session with {} verbatim timeline item(s).",
-                                            prepared.bundle.selected_item_ids.len()
-                                        ),
+                                        message: notice_message,
                                         level: Some(NoticeLevel::Info),
                                     },
                                 )
-                                .with_attribution(ItemAttribution {
-                                    agent_id: Some(job.agent_id.clone()),
-                                    instance_id: job.instance_id.clone(),
-                                    agent_session_id: Some(current_session.id.clone()),
-                                }),
+                                .with_attribution(
+                                    ItemAttribution {
+                                        agent_id: Some(job.agent_id.clone()),
+                                        instance_id: job.instance_id.clone(),
+                                        agent_session_id: Some(current_session.id.clone()),
+                                    },
+                                ),
                             )
                             .await
                         {
@@ -3153,6 +3740,21 @@ impl RunScheduler {
                         continue;
                     }
 
+                    if let Some(event_id) = active_sink
+                        .as_ref()
+                        .and_then(|s| s.take_dispatched_inbound_event())
+                        && let Err(clear_err) = self
+                            .inner
+                            .storage
+                            .confirm_bot_connector_inbound_progress(&event_id)
+                            .await
+                    {
+                        warn!(
+                            run_id = %job.run_id.0,
+                            error = %clear_err,
+                            "failed to clear connector inbound dispatching state after failure"
+                        );
+                    }
                     return Err(RunOutcomeError::Failed {
                         code: err.to_error_code(),
                         message: err.to_string(),
@@ -3330,13 +3932,25 @@ impl RunScheduler {
     }
 
     fn publish_completion(&self, run_id: &RunId, report: RunCompletionReport) {
+        const MAX_RETAINED_COMPLETED_RUNS: usize = 256;
         let sender = {
-            let guard = self
+            let mut guard = self
                 .inner
                 .pool
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.completions.get(run_id).cloned()
+            let tx = guard.completions.get(run_id).cloned();
+            if tx.is_some() {
+                guard.completed_completion_order.push_back(run_id.clone());
+                while guard.completed_completion_order.len() > MAX_RETAINED_COMPLETED_RUNS {
+                    if let Some(evicted) = guard.completed_completion_order.pop_front()
+                        && !guard.running_runs.contains_key(&evicted)
+                    {
+                        guard.completions.remove(&evicted);
+                    }
+                }
+            }
+            tx
         };
         if let Some(tx) = sender {
             let _ = tx.send_replace(Some(report));
@@ -3344,6 +3958,15 @@ impl RunScheduler {
     }
 
     async fn emit_thread_changed(&self, thread_id: &ThreadId) {
+        if self
+            .inner
+            .storage
+            .is_bot_channel_thread(thread_id)
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
         if let Ok(Some(summary)) = self
             .inner
             .storage
@@ -3426,9 +4049,32 @@ struct SchedulerEventSink {
     compacted_context_used: Mutex<Option<u64>>,
     policy_model_id: Option<String>,
     prior_context_usage: Option<ThreadContextUsage>,
+    dispatched_inbound_event_id: Mutex<Option<pigcode_protocol::BotConnectorEventId>>,
+    had_tool_execution: std::sync::atomic::AtomicBool,
+    live_plan_mode: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl SchedulerEventSink {
+    fn had_tool_execution(&self) -> bool {
+        self.had_tool_execution
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn set_dispatched_inbound_event(&self, event_id: pigcode_protocol::BotConnectorEventId) {
+        let mut guard = self
+            .dispatched_inbound_event_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(event_id);
+    }
+
+    fn take_dispatched_inbound_event(&self) -> Option<pigcode_protocol::BotConnectorEventId> {
+        let mut guard = self
+            .dispatched_inbound_event_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take()
+    }
+
     fn touch_activity(&self) {
         self.stall_tx.send_modify(|state| {
             state.activity_seq = state.activity_seq.wrapping_add(1);
@@ -3461,6 +4107,41 @@ impl RunEventSink for SchedulerEventSink {
     fn emit<'a>(&'a self, event: AgentEvent) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(async move {
             self.touch_activity();
+            if matches!(
+                event,
+                AgentEvent::ToolStarted { .. }
+                    | AgentEvent::ToolCompleted { .. }
+                    | AgentEvent::SubagentStarted { .. }
+                    | AgentEvent::SubagentCompleted { .. }
+            ) {
+                self.had_tool_execution
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            let confirms_inbound_progress = matches!(
+                event,
+                AgentEvent::Delta { .. }
+                    | AgentEvent::MessageAssistant { .. }
+                    | AgentEvent::Reasoning { .. }
+                    | AgentEvent::ToolStarted { .. }
+                    | AgentEvent::ToolCompleted { .. }
+                    | AgentEvent::SubagentStarted { .. }
+                    | AgentEvent::SubagentCompleted { .. }
+                    | AgentEvent::PlanUpdated { .. }
+            );
+            if confirms_inbound_progress
+                && let Some(event_id) = self.take_dispatched_inbound_event()
+                && let Err(err) = self
+                    .inner
+                    .storage
+                    .confirm_bot_connector_inbound_progress(&event_id)
+                    .await
+            {
+                warn!(
+                    run_id = %self.run_id.0,
+                    error = %err,
+                    "failed to confirm connector inbound progress on first adapter event"
+                );
+            }
 
             match event {
                 AgentEvent::Activity => Ok(()),
@@ -3532,9 +4213,57 @@ impl RunEventSink for SchedulerEventSink {
                     Ok(())
                 }
                 AgentEvent::PolicyModeChanged {
-                    permission_mode,
-                    plan_mode,
+                    mut permission_mode,
+                    mut plan_mode,
                 } => {
+                    // R8-P1-5 defense-in-depth: On Bot threads, never let a mid-turn mode update
+                    // widen `permission_mode` past the Bot's `permission_level` ceiling or exit
+                    // Plan Mode during an unattended (`initiator != Person`) run.
+                    if let Ok(Some(bot)) =
+                        self.inner.storage.get_bot_by_thread(&self.thread_id).await
+                    {
+                        if let Some(pm) = permission_mode {
+                            let ceiling = crate::storage::bots::permission_level_to_thread_mode(
+                                bot.permission_level,
+                            );
+                            let clamped = crate::bots::channels::min_permission_mode(pm, ceiling);
+                            if clamped != pm {
+                                warn!(
+                                    thread_id = %self.thread_id.0,
+                                    run_id = %self.run_id.0,
+                                    requested = ?pm,
+                                    ceiling = ?ceiling,
+                                    "clamped mid-turn PolicyModeChanged to Bot permission ceiling"
+                                );
+                                permission_mode = Some(clamped);
+                            }
+                        }
+                        if plan_mode == Some(false) {
+                            let is_unattended = self
+                                .inner
+                                .storage
+                                .get_run_initiator(&self.run_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|meta| {
+                                    meta.initiator_kind != pigcode_protocol::InitiatorKind::Person
+                                });
+                            if is_unattended {
+                                warn!(
+                                    thread_id = %self.thread_id.0,
+                                    run_id = %self.run_id.0,
+                                    "blocked mid-turn Plan Mode exit on unattended Bot run"
+                                );
+                                plan_mode = None;
+                            }
+                        }
+                    }
+                    if let Some(live_plan) = plan_mode
+                        && let Some(ref flag) = self.live_plan_mode
+                    {
+                        flag.store(live_plan, std::sync::atomic::Ordering::Release);
+                    }
                     if permission_mode.is_some() || plan_mode.is_some() {
                         self.inner
                             .storage
@@ -3563,14 +4292,20 @@ impl RunEventSink for SchedulerEventSink {
                                 plan_mode,
                             );
                         }
-                        if let Ok(Some(summary)) = self
+                        if !self
                             .inner
                             .storage
-                            .get_thread_summary(
-                                self.thread_id.clone(),
-                                self.inner.config.host_id.clone(),
-                            )
+                            .is_bot_channel_thread(&self.thread_id)
                             .await
+                            .unwrap_or(false)
+                            && let Ok(Some(summary)) = self
+                                .inner
+                                .storage
+                                .get_thread_summary(
+                                    self.thread_id.clone(),
+                                    self.inner.config.host_id.clone(),
+                                )
+                                .await
                             && self
                                 .inner
                                 .events_tx
@@ -3887,6 +4622,115 @@ impl SchedulerEventSink {
         }
         Ok(())
     }
+}
+
+fn prepend_fresh_session_prefix(prefix: Option<&str>, prompt: String) -> String {
+    match prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => format!("{p}\n\n{prompt}"),
+        None => prompt,
+    }
+}
+
+/// Detects unrecoverable native CLI/API session errors (context window overflow or corrupted
+/// tool-use/message transcript state) where retrying the same `native_session_id` will always fail,
+/// so the scheduler can automatically retire the poisoned session (`Stopped`) and hand off once to
+/// a fresh session with a bounded 16k-token timeline summary.
+pub(crate) fn is_poisoned_session_error(err: &AgentError) -> bool {
+    let msg = match err {
+        AgentError::Protocol { message, .. }
+        | AgentError::Process { message }
+        | AgentError::Internal { message } => message.to_ascii_lowercase(),
+        _ => return false,
+    };
+    // Never misclassify rate-limit / tokens-per-minute (TPM) throttling as a poisoned session.
+    const RATE_LIMIT_EXCLUSIONS: &[&str] = &[
+        "tokens per min",
+        "tpm",
+        "rate limit",
+        "rate_limit",
+        "requests per min",
+        "rpm",
+    ];
+    if RATE_LIMIT_EXCLUSIONS.iter().any(|p| msg.contains(p)) {
+        return false;
+    }
+    const POISON_PATTERNS: &[&str] = &[
+        "prompt is too long",
+        "context length exceeded",
+        "maximum context length",
+        "context_length_exceeded",
+        "exceeds the model's maximum context",
+        "input is too long",
+        "request too large",
+        "tool_use ids were found without tool_result",
+        "unexpected tool_use_id",
+        "unexpected `tool_use_id`",
+        "corrupted session",
+        "session is corrupted",
+        "invalid conversation history",
+    ];
+    POISON_PATTERNS.iter().any(|p| msg.contains(p))
+}
+
+fn compute_rewritten_mcp_fingerprint(
+    compiled: &[crate::capabilities::CompiledMcpServer],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for srv in compiled {
+        hasher.update(srv.id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(srv.name.as_bytes());
+        hasher.update(b"\0");
+        match &srv.transport {
+            crate::capabilities::CompiledMcpTransport::Http { url, headers } => {
+                hasher.update(b"http:");
+                hasher.update(url.as_bytes());
+                for (k, v) in headers {
+                    hasher.update(b"|");
+                    hasher.update(k.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(v.as_bytes());
+                }
+            }
+            crate::capabilities::CompiledMcpTransport::Sse { url, headers } => {
+                hasher.update(b"sse:");
+                hasher.update(url.as_bytes());
+                for (k, v) in headers {
+                    hasher.update(b"|");
+                    hasher.update(k.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(v.as_bytes());
+                }
+            }
+            crate::capabilities::CompiledMcpTransport::Stdio {
+                command,
+                args,
+                cwd,
+                env,
+            } => {
+                hasher.update(b"stdio:");
+                hasher.update(command.as_bytes());
+                for a in args {
+                    hasher.update(b" ");
+                    hasher.update(a.as_bytes());
+                }
+                if let Some(dir) = cwd {
+                    hasher.update(b"@");
+                    hasher.update(dir.as_bytes());
+                }
+                for (k, v) in env {
+                    hasher.update(b"|");
+                    hasher.update(k.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(v.as_bytes());
+                }
+            }
+        }
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
 }
 
 fn format_compact_tokens(tokens: u64) -> String {

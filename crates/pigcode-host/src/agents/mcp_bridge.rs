@@ -260,6 +260,13 @@ pub trait McpToolHandler: Send + Sync {
     /// Tool metadata advertised by `tools/list`.
     fn descriptor(&self) -> McpToolDescriptor;
 
+    /// Trusted handler metadata used by Bot sessions deciding whether owner review is required.
+    fn effect(&self) -> McpToolEffect {
+        McpToolEffect::External {
+            destructive_hint: false,
+        }
+    }
+
     /// Executes the tool call with the JSON `arguments` object from `tools/call`.
     fn call<'a>(&'a self, arguments: Value)
     -> BoxFuture<'a, Result<McpToolOutput, McpBridgeError>>;
@@ -274,6 +281,33 @@ pub trait McpToolHandler: Send + Sync {
     ) -> BoxFuture<'a, Result<McpToolOutput, McpBridgeError>> {
         self.call(arguments)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpToolEffect {
+    /// Implemented by Pigcode with its own Bot permissions.
+    HostManaged,
+    ReadOnly,
+    /// External read-only / non-mutating tool (audited in Bot sessions, not blocked as irreversible).
+    ExternalReadOnly,
+    External {
+        destructive_hint: bool,
+    },
+}
+
+pub(crate) trait McpToolGate: Send + Sync {
+    fn check<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        handler: &'a dyn McpToolHandler,
+        arguments: &'a Value,
+    ) -> BoxFuture<'a, Result<(), McpToolOutput>>;
+}
+
+#[derive(Clone)]
+struct McpSession {
+    context: ToolCallContext,
+    gate: Option<Arc<dyn McpToolGate>>,
 }
 
 /// Pluggable HTTP sub-route handler mounted beneath `/mcp/<uuid>/<prefix>` on [`McpBridge`].
@@ -317,6 +351,10 @@ impl ThreadReadTool {
 }
 
 impl McpToolHandler for ThreadReadTool {
+    fn effect(&self) -> McpToolEffect {
+        McpToolEffect::ReadOnly
+    }
+
     fn descriptor(&self) -> McpToolDescriptor {
         McpToolDescriptor {
             name: BUILTIN_TOOL_THREAD_READ.to_owned(),
@@ -343,6 +381,46 @@ impl McpToolHandler for ThreadReadTool {
                 "required": ["threadId"]
             }),
         }
+    }
+
+    fn call_with_context<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<McpToolOutput, McpBridgeError>> {
+        Box::pin(async move {
+            if let Some(ref caller_bot_id) = ctx.bot_id {
+                let thread_id_str = arguments
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| McpBridgeError::InvalidParams {
+                        message: "threadId must be a non-empty string".to_owned(),
+                    })?;
+                let target_tid = ThreadId(thread_id_str.to_owned());
+                let owner_bot =
+                    self.storage
+                        .get_bot_by_thread(&target_tid)
+                        .await
+                        .map_err(|err| McpBridgeError::ToolExecution {
+                            message: err.to_string(),
+                        })?;
+                if owner_bot.as_ref().map(|b| b.id.0.as_str()) != Some(caller_bot_id.as_str()) {
+                    return Ok(McpToolOutput::error(
+                        "forbidden: Bot sessions may only inspect threads owned by the same Bot",
+                    ));
+                }
+                if matches!(ctx.initiator_kind.as_str(), "channel" | "handoff")
+                    && target_tid != ctx.thread_id
+                {
+                    return Ok(McpToolOutput::error(
+                        "forbidden: external channel or handoff turns cannot inspect other Bot threads",
+                    ));
+                }
+            }
+            self.call(arguments).await
+        })
     }
 
     fn call<'a>(
@@ -423,6 +501,7 @@ struct RegisteredRun {
     activation_id: Uuid,
     context: ToolCallContext,
     subroute: Option<String>,
+    gate: Option<Arc<dyn McpToolGate>>,
     revoked: watch::Sender<()>,
 }
 
@@ -432,6 +511,7 @@ struct BridgeSharedState {
     expected_host: String,
     expected_origin: String,
     expected_path: String,
+    require_session_tokens: std::sync::atomic::AtomicBool,
     tools: RwLock<HashMap<String, Arc<dyn McpToolHandler>>>,
     sessions: RwLock<HashMap<String, RegisteredRun>>,
     /// Stable per-`(thread_id, subroute_prefix)` token URL so persistent Agent subprocesses
@@ -489,6 +569,24 @@ impl McpSessionLease {
         &self.endpoint
     }
 
+    /// Updates the active `run_id` and `cancel` signal associated with a long-lived non-Bot
+    /// thread session lease so multi-turn ACP sessions keep a stable `/s/<session_token>` URL
+    /// without restarting the live subprocess on every turn.
+    pub fn update_run_context(&self, run_id: RunId, cancel: CancelSignal) {
+        if self.revoked {
+            return;
+        }
+        let mut guard = self
+            .shared
+            .sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(session) = guard.get_mut(&self.token) {
+            session.context.run_id = run_id;
+            session.context.cancel = cancel;
+        }
+    }
+
     /// Immediately revokes this session token from the bridge.
     pub fn revoke(mut self) {
         self.revoke_inner();
@@ -502,7 +600,9 @@ impl McpSessionLease {
                 .sessions
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(&self.token);
+            if let Some(run) = guard.remove(&self.token) {
+                let _notified = run.revoked.send(()).is_ok();
+            }
         }
     }
 }
@@ -573,6 +673,15 @@ impl McpBridgeHandle {
         self.endpoint.clone()
     }
 
+    /// Requires every `/mcp/<uuid>` client to authenticate via a per-run `/s/<session_token>`
+    /// lease, rejecting unauthenticated downgrade calls to the base `/mcp/<uuid>` route with HTTP
+    /// 401. Called automatically when `BotService` is mounted on the host.
+    pub fn enforce_session_tokens(&self) {
+        self.shared
+            .require_session_tokens
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Registers an MCP tool handler exposed via `tools/list` and `tools/call`.
     pub fn register_tool(&self, handler: Arc<dyn McpToolHandler>) {
         let name = handler.descriptor().name;
@@ -598,7 +707,15 @@ impl McpBridgeHandle {
     /// `ctx`, returning an RAII [`McpSessionLease`] that revokes automatically on drop.
     #[must_use]
     pub fn issue_session_token(&self, ctx: ToolCallContext) -> McpSessionLease {
-        self.register_run(ctx, None)
+        self.register_run(ctx, None, None)
+    }
+
+    pub(crate) fn issue_session_token_with_gate(
+        &self,
+        context: ToolCallContext,
+        gate: Option<Arc<dyn McpToolGate>>,
+    ) -> McpSessionLease {
+        self.register_run(context, None, gate)
     }
 
     /// Issues a credential exclusively for this mounted subroute and run.
@@ -618,7 +735,7 @@ impl McpBridgeHandle {
                 message: "unknown MCP subroute".into(),
             });
         }
-        Ok(self.register_run(ctx, Some(prefix)))
+        Ok(self.register_run(ctx, Some(prefix), None))
     }
 
     /// Activates a per-run [`ToolCallContext`] on a thread-stable subroute URL
@@ -674,6 +791,7 @@ impl McpBridgeHandle {
                 activation_id,
                 context: ctx,
                 subroute: Some(prefix.to_owned()),
+                gate: None,
                 revoked: watch::channel(()).0,
             }) {
                 let _notified = prev.revoked.send(()).is_ok();
@@ -773,7 +891,12 @@ impl McpBridgeHandle {
         }
     }
 
-    fn register_run(&self, ctx: ToolCallContext, subroute: Option<&str>) -> McpSessionLease {
+    fn register_run(
+        &self,
+        ctx: ToolCallContext,
+        subroute: Option<&str>,
+        gate: Option<Arc<dyn McpToolGate>>,
+    ) -> McpSessionLease {
         let token = Uuid::new_v4().simple().to_string();
         let mut endpoint = self.endpoint.for_session_token(&token);
         if let Some(prefix) = subroute {
@@ -791,6 +914,7 @@ impl McpBridgeHandle {
                     activation_id: Uuid::new_v4(),
                     context: ctx,
                     subroute: subroute.map(str::to_owned),
+                    gate,
                     revoked: watch::channel(()).0,
                 },
             );
@@ -899,6 +1023,7 @@ impl McpBridge {
             expected_host,
             expected_origin,
             expected_path: path,
+            require_session_tokens: std::sync::atomic::AtomicBool::new(false),
             tools: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             thread_subroute_tokens: RwLock::new(HashMap::new()),
@@ -1030,7 +1155,8 @@ impl McpBridge {
         self.endpoint.clone()
     }
 
-    /// Gracefully shuts down the local MCP HTTP listener and awaits its accept task.
+    /// Gracefully shuts down the local MCP HTTP listener, awaits its accept task, and clears all
+    /// registered tools, sessions, and sub-routes to break any `Arc` reference cycles.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send_replace(true);
         if let Some(handle) = self.server_task.take()
@@ -1038,6 +1164,25 @@ impl McpBridge {
         {
             debug!(error = %err, "MCP bridge server task ended with join error");
         }
+        self.clear_registrations();
+    }
+
+    fn clear_registrations(&self) {
+        self.shared
+            .tools
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.shared
+            .sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.shared
+            .subroutes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 
@@ -1047,6 +1192,7 @@ impl Drop for McpBridge {
         if let Some(handle) = self.server_task.take() {
             handle.abort();
         }
+        self.clear_registrations();
     }
 }
 
@@ -1095,7 +1241,7 @@ pub fn validate_dns_rebinding_headers(
 
 enum ResolvedBridgeRoute {
     BaseMcp,
-    SessionMcp(ToolCallContext),
+    SessionMcp(McpSession),
     Pluggable {
         handler: Arc<dyn McpSubrouteHandler>,
         subpath: String,
@@ -1127,21 +1273,29 @@ fn resolve_bridge_route(path: &str, shared: &BridgeSharedState) -> Option<Resolv
             let sessions = shared.sessions.read().unwrap_or_else(|p| p.into_inner());
             if let Some(registered) = sessions.get(token) {
                 let ctx = &registered.context;
-                if registered.subroute.as_deref() != route || ctx.cancel.is_cancelled() {
+                if registered.subroute.as_deref() != route {
                     return None;
                 }
                 return match route {
-                    None => Some(ResolvedBridgeRoute::SessionMcp(ctx.clone())),
-                    Some(prefix) => Some(ResolvedBridgeRoute::Pluggable {
-                        handler: shared
-                            .subroutes
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(prefix)?
-                            .clone(),
-                        subpath: String::new(),
-                        session: Some((ctx.clone(), registered.revoked.subscribe())),
-                    }),
+                    None => Some(ResolvedBridgeRoute::SessionMcp(McpSession {
+                        context: ctx.clone(),
+                        gate: registered.gate.clone(),
+                    })),
+                    Some(prefix) => {
+                        if ctx.cancel.is_cancelled() {
+                            return None;
+                        }
+                        Some(ResolvedBridgeRoute::Pluggable {
+                            handler: shared
+                                .subroutes
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(prefix)?
+                                .clone(),
+                            subpath: String::new(),
+                            session: Some((ctx.clone(), registered.revoked.subscribe())),
+                        })
+                    }
                 };
             }
         }
@@ -1218,14 +1372,25 @@ async fn handle_http_request(
     };
 
     match route {
-        ResolvedBridgeRoute::BaseMcp => match *req.method() {
-            Method::DELETE => empty_response(StatusCode::NO_CONTENT),
-            Method::POST => handle_jsonrpc_post(req, shared, None).await,
-            _ => json_error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "MCP bridge only accepts POST and DELETE requests",
-            ),
-        },
+        ResolvedBridgeRoute::BaseMcp => {
+            if shared
+                .require_session_tokens
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return json_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "MCP bridge requires an active per-run session token",
+                );
+            }
+            match *req.method() {
+                Method::DELETE => empty_response(StatusCode::NO_CONTENT),
+                Method::POST => handle_jsonrpc_post(req, shared, None).await,
+                _ => json_error_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "MCP bridge only accepts POST and DELETE requests",
+                ),
+            }
+        }
         ResolvedBridgeRoute::SessionMcp(ctx) => match *req.method() {
             Method::DELETE => empty_response(StatusCode::NO_CONTENT),
             Method::POST => handle_jsonrpc_post(req, shared, Some(ctx)).await,
@@ -1294,7 +1459,7 @@ async fn handle_http_request(
 async fn handle_jsonrpc_post(
     req: Request<Incoming>,
     shared: Arc<BridgeSharedState>,
-    session_ctx: Option<ToolCallContext>,
+    session_ctx: Option<McpSession>,
 ) -> Response<Full<Bytes>> {
     let limited = Limited::new(req.into_body(), MAX_MCP_REQUEST_BODY_BYTES);
     let collected = match limited.collect().await {
@@ -1373,7 +1538,7 @@ async fn dispatch_mcp_method(
     method: &str,
     params: Value,
     shared: &Arc<BridgeSharedState>,
-    session_ctx: Option<&ToolCallContext>,
+    session_ctx: Option<&McpSession>,
 ) -> Value {
     match method {
         "initialize" => json!({
@@ -1396,12 +1561,17 @@ async fn dispatch_mcp_method(
             "result": {}
         }),
         "tools/list" => {
+            let allow_bot_tools = session_ctx.is_none_or(|s| s.context.bot_id.is_some());
             let mut descriptors: Vec<McpToolDescriptor> = {
                 let guard = shared
                     .tools
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.values().map(|h| h.descriptor()).collect()
+                guard
+                    .values()
+                    .map(|h| h.descriptor())
+                    .filter(|desc| allow_bot_tools || !desc.name.starts_with("bot_"))
+                    .collect()
             };
             descriptors.sort_by(|a, b| a.name.cmp(&b.name));
             json!({
@@ -1433,8 +1603,42 @@ async fn dispatch_mcp_method(
                 return jsonrpc_error_value(id, -32602, &format!("unknown MCP tool: {tool_name}"));
             };
 
+            if session_ctx.is_none() && tool_name.starts_with("bot_") {
+                return encode_tool_call_response(
+                    id,
+                    McpToolOutput::error("Bot MCP tools require a valid per-run session token"),
+                );
+            }
+
+            if matches!(handler.effect(), McpToolEffect::External { .. })
+                && session_ctx.is_some_and(|session| {
+                    session.context.bot_id.is_some() && session.gate.is_none()
+                })
+            {
+                return encode_tool_call_response(
+                    id,
+                    McpToolOutput::error("External MCP tools require a policy-checked session"),
+                );
+            }
+
             let call_res = match session_ctx {
-                Some(ctx) => handler.call_with_context(ctx, arguments).await,
+                Some(session) => {
+                    if let Some(gate) = &session.gate {
+                        if let Err(output) = gate
+                            .check(&session.context, handler.as_ref(), &arguments)
+                            .await
+                        {
+                            return encode_tool_call_response(id, output);
+                        }
+                        if session.context.cancel.is_cancelled() {
+                            return encode_tool_call_response(
+                                id,
+                                McpToolOutput::error("Bot run was canceled"),
+                            );
+                        }
+                    }
+                    handler.call_with_context(&session.context, arguments).await
+                }
                 None => handler.call(arguments).await,
             };
 
@@ -1566,6 +1770,10 @@ mod tests {
     struct ContextEchoTool;
 
     impl McpToolHandler for ContextEchoTool {
+        fn effect(&self) -> McpToolEffect {
+            McpToolEffect::ReadOnly
+        }
+
         fn descriptor(&self) -> McpToolDescriptor {
             McpToolDescriptor {
                 name: "ctx_echo".to_owned(),

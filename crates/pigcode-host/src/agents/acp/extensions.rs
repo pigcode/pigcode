@@ -840,6 +840,7 @@ mod tests {
                                 },
                                 permission_suggestions: None,
                                 is_mode_switch: false,
+                                forbid_auto_approve: false,
                             })
                             .await?;
                         Ok(Some(json!({

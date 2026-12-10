@@ -173,6 +173,19 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
             format!("project `{}` is archived", project.id.0),
         ));
     }
+    if inner
+        .deps
+        .storage
+        .is_project_bot_home(&project.id)
+        .await
+        .map_err(map_storage_error)?
+        == Some(true)
+    {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "cannot create a regular thread inside an internal Bot home project",
+        ));
+    }
 
     let resolved_worktree = match parsed.worktree_id.clone() {
         Some(worktree_id) => {
@@ -383,14 +396,57 @@ pub(crate) async fn thread_update(inner: &DesktopRpcInner, params: Option<Value>
         ));
     }
 
+    let mut archived_to_patch = parsed.archived;
+    if let Some(archive_flag) = parsed.archived
+        && let Some((Some(bot_id), kind)) = inner
+            .deps
+            .storage
+            .get_thread_bot_kind(&parsed.thread_id)
+            .await
+            .map_err(map_storage_error)?
+    {
+        match kind {
+            pigcode_protocol::BotThreadKind::BotHome
+            | pigcode_protocol::BotThreadKind::BotChannel => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "a Bot's permanent home or channel thread cannot be archived via thread.update",
+                ));
+            }
+            pigcode_protocol::BotThreadKind::BotSideTask
+            | pigcode_protocol::BotThreadKind::BotRoutine => {
+                let Some(bot_service) = inner.bot_service() else {
+                    return Err(RpcError::new(
+                        ErrorCode::Conflict,
+                        "bot service is not attached; cannot archive Bot thread",
+                    ));
+                };
+                if archive_flag {
+                    bot_service
+                        .archive_side_task(&bot_id, &parsed.thread_id, None)
+                        .await
+                        .map_err(super::bots::map_bot_error)?;
+                    archived_to_patch = None;
+                } else {
+                    bot_service
+                        .unarchive_side_task(&bot_id, &parsed.thread_id)
+                        .await
+                        .map_err(super::bots::map_bot_error)?;
+                    archived_to_patch = None;
+                }
+            }
+            pigcode_protocol::BotThreadKind::User => {}
+        }
+    }
+
     let updated = inner
         .deps
         .storage
         .update_thread(
-            parsed.thread_id,
+            parsed.thread_id.clone(),
             ThreadPatch {
                 pinned: parsed.pinned,
-                archived: parsed.archived,
+                archived: archived_to_patch,
                 read_seq: parsed.read_seq,
                 ..ThreadPatch::default()
             },
@@ -399,8 +455,24 @@ pub(crate) async fn thread_update(inner: &DesktopRpcInner, params: Option<Value>
         .map_err(map_storage_error)?
         .into_summary(inner.host_id());
 
-    if parsed.archived == Some(true) {
+    if archived_to_patch == Some(true) {
+        if let Err(err) = inner
+            .deps
+            .scheduler
+            .interrupt_run(&parsed.thread_id, None)
+            .await
+        {
+            tracing::debug!(
+                thread_id = %parsed.thread_id.0,
+                error = %err,
+                "interrupt_run on desktop thread archive ignored"
+            );
+        }
         inner.deps.scheduler.emit_cua_session_closed(&updated.id.0);
+        inner
+            .deps
+            .scheduler
+            .revoke_user_mcp_lease(&parsed.thread_id);
     }
 
     inner.emit_host_event(HostEvent::ThreadChanged {
@@ -711,6 +783,18 @@ async fn resolve_thread_create_worktree(
                 format!("worktree `{}` is deleted", worktree_id.0),
             ));
         }
+        if inner
+            .deps
+            .storage
+            .is_worktree_owned_by_bot(&wt.id)
+            .await
+            .map_err(map_storage_error)?
+        {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                format!("worktree `{}` is reserved by a Bot task", wt.id.0),
+            ));
+        }
         return Ok((wt.id, !wt.external && wt.thread_id.is_none()));
     }
 
@@ -806,6 +890,38 @@ pub(crate) async fn thread_rewind(inner: &DesktopRpcInner, params: Option<Value>
             "threadId must not be empty",
         ));
     }
+    if let Some((maybe_bot_id, kind)) = inner
+        .deps
+        .storage
+        .get_thread_bot_kind(&parsed.thread_id)
+        .await
+        .map_err(map_storage_error)?
+    {
+        if matches!(
+            kind,
+            pigcode_protocol::BotThreadKind::BotChannel
+                | pigcode_protocol::BotThreadKind::BotRoutine
+        ) {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "频道或例程内部会话不支持时间线回退",
+            ));
+        }
+        if let Some(bot_id) = maybe_bot_id {
+            let bot = inner
+                .deps
+                .storage
+                .get_bot(&bot_id)
+                .await
+                .map_err(map_storage_error)?;
+            if bot.is_none_or(|b| b.archived_at.is_some()) {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "已归档 Bot 的会话不支持时间线回退",
+                ));
+            }
+        }
+    }
     let result = inner
         .deps
         .scheduler
@@ -829,12 +945,60 @@ pub(crate) async fn thread_fork(inner: &DesktopRpcInner, params: Option<Value>) 
             "threadId must not be empty",
         ));
     }
+    let forked_bot_id = if let Some((maybe_bot_id, kind)) = inner
+        .deps
+        .storage
+        .get_thread_bot_kind(&parsed.thread_id)
+        .await
+        .map_err(map_storage_error)?
+    {
+        if matches!(
+            kind,
+            pigcode_protocol::BotThreadKind::BotChannel
+                | pigcode_protocol::BotThreadKind::BotRoutine
+        ) {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "频道或例程内部会话不支持分支复制",
+            ));
+        }
+        if let Some(ref bot_id) = maybe_bot_id {
+            let bot = inner
+                .deps
+                .storage
+                .get_bot(bot_id)
+                .await
+                .map_err(map_storage_error)?;
+            if bot.is_none_or(|b| b.archived_at.is_some()) {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "已归档 Bot 的会话不支持分支复制",
+                ));
+            }
+        }
+        maybe_bot_id
+    } else {
+        None
+    };
     let result = inner
         .deps
         .scheduler
         .fork_thread(&parsed.thread_id, parsed.through_seq, parsed.title)
         .await
         .map_err(map_scheduler_error)?;
+    if forked_bot_id.is_some()
+        && let Ok(Some(task)) = inner.deps.storage.get_bot_task(&result.thread.id).await
+    {
+        // Emit via scheduler event bus (same channel as `BotService`) so BOTH Desktop and Mobile
+        // receive the new forked side task immediately.
+        let _sent = inner
+            .deps
+            .scheduler
+            .event_sender()
+            .send(HostEvent::BotTaskChanged {
+                task: task.into_summary(inner.host_id()),
+            });
+    }
     encode_result(&result)
 }
 
@@ -861,6 +1025,42 @@ pub(crate) async fn thread_compact(inner: &DesktopRpcInner, params: Option<Value
                 format!("thread not found: {}", parsed.thread_id.0),
             )
         })?;
+
+    if thread.archived_at.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "cannot compact an archived thread",
+        ));
+    }
+    let is_bot_thread = if let Some((Some(bot_id), _kind)) = inner
+        .deps
+        .storage
+        .get_thread_bot_kind(&thread.id)
+        .await
+        .map_err(map_storage_error)?
+    {
+        if inner.bot_service().is_none() {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "bot service is not attached; cannot compact Bot thread",
+            ));
+        }
+        let bot = inner
+            .deps
+            .storage
+            .get_bot(&bot_id)
+            .await
+            .map_err(map_storage_error)?;
+        if bot.is_none_or(|b| b.archived_at.is_some()) {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "cannot compact a thread belonging to an archived Bot",
+            ));
+        }
+        true
+    } else {
+        false
+    };
 
     let sessions = inner
         .deps
@@ -901,6 +1101,20 @@ pub(crate) async fn thread_compact(inner: &DesktopRpcInner, params: Option<Value
     req.instance_id = Some(resolved_agent.instance_id);
     req.model_id = thread.last_model_id.or(resolved_agent.default_model_id);
     req.launch_config = Some(resolved_agent.launch_config);
+
+    if is_bot_thread {
+        let Some(bot_service) = inner.bot_service() else {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "bot service is not attached; cannot compact Bot thread",
+            ));
+        };
+        let result = bot_service
+            .compact_bot_thread(req)
+            .await
+            .map_err(super::bots::map_bot_error)?;
+        return encode_result(&result);
+    }
 
     let result = inner
         .deps

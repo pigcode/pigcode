@@ -3,6 +3,13 @@
 //! All storage entrypoints take an explicit `db_path: &Path` without coupling to `crate::config`.
 
 pub mod attachments;
+pub(crate) mod bot_approvals;
+pub(crate) mod bot_channels;
+pub(crate) mod bot_connectors;
+pub(crate) mod bot_learning;
+pub(crate) mod bot_reminders;
+pub(crate) mod bot_task_queue;
+pub mod bots;
 pub mod checkpoints;
 pub mod db;
 pub mod events;
@@ -33,6 +40,21 @@ use thiserror::Error;
 pub use attachments::{
     DEFAULT_STAGING_ATTACHMENT_TTL, InspectedImage, ResolvedAttachment, inspect_image_bytes,
     sanitize_attachment_file_name, validate_storage_name,
+};
+pub use bot_connectors::{
+    BindConnectorThreadOutcome, InboundClaimOutcome, NewBotConnectorEvent, PAIRING_CODE_ALPHABET,
+    PairingRequestOutcome, ResolvedConnectorPairing, UpsertBotConnectorRecord,
+    hash_outbound_url_tag, mask_url_preview, redact_connector_prompt_text, redact_urls_in_text,
+};
+pub use bot_learning::NewBotLearningProposal;
+pub use bots::{
+    BOT_AUDIT_EVENTS_TABLE_SQL, BOT_ITEM_EVENTS_TABLE_SQL, BOT_ITEMS_TABLE_SQL,
+    BOT_ROUTINE_RUNS_TABLE_SQL, BOT_ROUTINES_TABLE_SQL, BOTS_ADDITIVE_SCHEMA_HOOK, BOTS_TABLE_SQL,
+    BotAuditEventRecord, BotItemOutboxEvent, BotItemPatch, BotItemRecord, BotPatch, BotRecord,
+    BotRoutineRecord, BotRoutineRunRecord, BotTaskRecord, BotThreadMessageRow,
+    DEFAULT_BOT_LOG_LIMIT, MAX_BOT_HISTORY_SCAN_ROWS, MAX_BOT_LOG_LIMIT, NewBotAuditEvent,
+    NewBotItem, NewBotSideThread, NewBotWithHome, RunInitiatorMetadata, UpsertBotRoutine,
+    ensure_bots_schema,
 };
 pub use checkpoints::NewCheckpoint;
 pub use db::{

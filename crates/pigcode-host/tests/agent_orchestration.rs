@@ -922,6 +922,7 @@ async fn approval_bridge_handles_auto_approve_decisions_questions_and_host_shutd
                         },
                         permission_suggestions: None,
                         is_mode_switch: false,
+                        forbid_auto_approve: false,
                     })
                     .await?;
                 assert!(auto1.auto_approved && auto1.is_allowed());
@@ -940,6 +941,7 @@ async fn approval_bridge_handles_auto_approve_decisions_questions_and_host_shutd
                         },
                         permission_suggestions: None,
                         is_mode_switch: false,
+                        forbid_auto_approve: false,
                     })
                     .await?;
                 assert!(auto2.auto_approved && auto2.is_allowed());
@@ -961,6 +963,7 @@ async fn approval_bridge_handles_auto_approve_decisions_questions_and_host_shutd
                             json!([{ "type": "addRules", "tool": "bash" }]),
                         ),
                         is_mode_switch: false,
+                        forbid_auto_approve: false,
                     })
                     .await?;
                 outcomes.lock().expect("lock").push(format!(
@@ -984,6 +987,7 @@ async fn approval_bridge_handles_auto_approve_decisions_questions_and_host_shutd
                         },
                         permission_suggestions: None,
                         is_mode_switch: false,
+                        forbid_auto_approve: false,
                     })
                     .await?;
                 outcomes
@@ -1158,6 +1162,7 @@ async fn approval_bridge_handles_auto_approve_decisions_questions_and_host_shutd
                             },
                             permission_suggestions: None,
                             is_mode_switch: false,
+                            forbid_auto_approve: false,
                         })
                         .await?;
                     shut.lock()
@@ -1547,6 +1552,7 @@ async fn stall_detector_fires_on_inactivity_and_pauses_during_approval_wait() {
                                 },
                                 permission_suggestions: None,
                                 is_mode_switch: false,
+                                forbid_auto_approve: false,
                             })
                             .await?;
                         // After resuming from approval, finish promptly before stall_timeout.
@@ -1572,6 +1578,7 @@ async fn stall_detector_fires_on_inactivity_and_pauses_during_approval_wait() {
                                 },
                                 permission_suggestions: None,
                                 is_mode_switch: false,
+                                forbid_auto_approve: false,
                             })
                             .await?;
                         // After approval resolves, hang silently longer than stall_timeout!
@@ -2295,6 +2302,7 @@ async fn queued_run_interrupt_mode_switch_guard_mcp_wiring_and_16k_budget_trimmi
                             },
                             permission_suggestions: None,
                             is_mode_switch: true,
+                            forbid_auto_approve: true,
                         })
                         .await?;
                     assert!(!res.auto_approved);

@@ -13,6 +13,10 @@
 //!   Settings pages (with live Light/Dark/System & Accent switching), and `⌘K` Command Palette.
 
 mod app_update;
+mod bots_bridge;
+mod bots_state;
+mod bots_sync;
+mod bots_types;
 mod browser_pane;
 mod composer;
 mod computer_use_pane;
@@ -1717,36 +1721,6 @@ fn scene_wave15_file_edit_diff_dark(s: &mut DesktopState) {
     configure_wave15_file_edit_diff_scene(s);
 }
 
-fn configure_wave15_schedules_scene(s: &mut DesktopState) {
-    s.nav = crate::state::PrimaryNav::Home;
-    s.home_view = HomeView::Schedules;
-    s.sidebar_open = true;
-    s.workbench.open = false;
-    s.workbench.maximized = false;
-    s.terminal_drawer_open = false;
-    s.thread_details_open = false;
-    s.thread_details_popover_open = false;
-    s.open_new_schedule_form();
-    s.schedule_form.name.replace_text("每周依赖安全审计");
-    s.schedule_form.project_id = Some("proj_pigcode".into());
-    s.schedule_form.interval_mins = 1440;
-    s.schedule_form.prompt.replace_text(
-        "检查 Cargo.lock 依赖版本更新与安全通告，整理优先升级清单并给出兼容性风险说明。",
-    );
-    s.schedule_form.name.focused = false;
-    s.schedule_form.prompt.focused = false;
-}
-
-fn scene_wave15_schedules_light(s: &mut DesktopState) {
-    scene_active_thread_light(s);
-    configure_wave15_schedules_scene(s);
-}
-
-fn scene_wave15_schedules_dark(s: &mut DesktopState) {
-    scene_active_thread_dark(s);
-    configure_wave15_schedules_scene(s);
-}
-
 /// Synthesizes a crisp, deterministic monochrome/accent UI mockup PNG via `ClipboardImage::from_rgba`
 /// so Wave 16 snapshots and tests render real, high-contrast decoded images without external fixtures.
 fn make_demo_ui_png(width: u32, height: u32, variant: u8) -> Arc<[u8]> {
@@ -3206,6 +3180,230 @@ fn desktop_single_instance_id() -> String {
     desktop_single_instance_id_for_paths(&resolved, default_dir.as_deref())
 }
 
+fn configure_bots_scene(
+    s: &mut DesktopState,
+    dark: bool,
+    drawer_open: bool,
+    page: crate::state::BotDrawerPage,
+) {
+    s.theme_mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    s.sidebar_open = true;
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.populate_sample_bots();
+    s.open_bots_page();
+    s.bots.drawer_open = drawer_open;
+    s.bots.drawer_page = page;
+}
+
+fn scene_bots_collapsed_light(s: &mut DesktopState) {
+    configure_bots_scene(s, false, false, crate::state::BotDrawerPage::Root);
+}
+
+fn scene_bots_collapsed_dark(s: &mut DesktopState) {
+    configure_bots_scene(s, true, false, crate::state::BotDrawerPage::Root);
+}
+
+fn scene_bots_drawer_light(s: &mut DesktopState) {
+    configure_bots_scene(s, false, true, crate::state::BotDrawerPage::Root);
+}
+
+fn scene_bots_drawer_dark(s: &mut DesktopState) {
+    configure_bots_scene(s, true, true, crate::state::BotDrawerPage::Root);
+}
+
+fn scene_bots_drawer_subpage_light(s: &mut DesktopState) {
+    configure_bots_scene(s, false, true, crate::state::BotDrawerPage::Routines);
+}
+
+fn scene_bots_drawer_subpage_dark(s: &mut DesktopState) {
+    configure_bots_scene(s, true, true, crate::state::BotDrawerPage::Routines);
+}
+
+fn scene_bots_welcome_dark(s: &mut DesktopState) {
+    configure_bots_scene(s, true, true, crate::state::BotDrawerPage::Root);
+    // Select a Bot whose home thread has 0 messages to showcase the OpenBot welcome card.
+    if let Some((hid, bid)) = s
+        .store
+        .bots()
+        .all_bots()
+        .into_iter()
+        .find(|b| b.slug == "research-brief")
+        .map(|b| (b.host_id.clone(), b.id.clone()))
+    {
+        s.select_bot(hid, bid);
+    }
+}
+
+fn scene_bots_routine_picker_light(s: &mut DesktopState) {
+    configure_bots_scene(s, false, true, crate::state::BotDrawerPage::Routines);
+    s.bots.routine_draft.open = true;
+    s.bots.routine_draft.schedule_preset = crate::state::BotRoutineSchedulePreset::Weekly;
+    s.bots.routine_draft.weekdays = [true, false, true, false, true, false, false];
+    s.bots.routine_draft.hour = 9;
+    s.bots.routine_draft.minute = 30;
+    s.bots.routine_draft.sync_schedule_from_visual();
+    s.set_bot_reply_quote(
+        "bot:turn_1".into(),
+        "代码值班助手".into(),
+        "已完成夜间 clippy 巡检，发现 1 处待确认的依赖升级方案…".into(),
+    );
+}
+
+fn scene_bots_learning_light(s: &mut DesktopState) {
+    configure_bots_scene(s, false, true, crate::state::BotDrawerPage::Memory);
+}
+
+fn scene_bots_learning_dark(s: &mut DesktopState) {
+    configure_bots_scene(s, true, true, crate::state::BotDrawerPage::Memory);
+}
+
+fn scene_bots_skills_light(s: &mut DesktopState) {
+    configure_bots_scene(s, false, true, crate::state::BotDrawerPage::Skills);
+}
+
+fn scene_bots_skills_dark(s: &mut DesktopState) {
+    configure_bots_scene(s, true, true, crate::state::BotDrawerPage::Skills);
+}
+
+fn scene_bots_connectors_light(s: &mut DesktopState) {
+    configure_bots_scene(s, false, true, crate::state::BotDrawerPage::Connectors);
+}
+
+fn scene_bots_connectors_dark(s: &mut DesktopState) {
+    configure_bots_scene(s, true, true, crate::state::BotDrawerPage::Connectors);
+}
+
+fn scene_bots_channel_light(s: &mut DesktopState) {
+    configure_bots_scene(s, false, false, crate::state::BotDrawerPage::Root);
+    if let Some((hid, cid)) = s
+        .store
+        .bots()
+        .all_channels()
+        .first()
+        .map(|c| (c.host_id.clone(), c.id.clone()))
+    {
+        s.select_bot_channel(hid, cid);
+        s.bots.channel_drawer_open = true;
+    }
+}
+
+fn configure_home_schedules_scene(s: &mut DesktopState, dark: bool, populate: bool) {
+    s.theme_mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    s.sidebar_open = true;
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    if populate {
+        s.populate_sample_bots();
+    } else {
+        *s.store.bots_mut() = Default::default();
+    }
+    s.open_schedules();
+}
+
+fn scene_home_schedules_empty_light(s: &mut DesktopState) {
+    configure_home_schedules_scene(s, false, false);
+}
+
+fn scene_home_schedules_empty_dark(s: &mut DesktopState) {
+    configure_home_schedules_scene(s, true, false);
+}
+
+fn scene_home_schedules_light(s: &mut DesktopState) {
+    configure_home_schedules_scene(s, false, true);
+}
+
+fn scene_home_schedules_dark(s: &mut DesktopState) {
+    configure_home_schedules_scene(s, true, true);
+}
+
+fn scene_home_schedules_form_light(s: &mut DesktopState) {
+    configure_home_schedules_scene(s, false, true);
+    s.open_new_home_schedule_form();
+}
+
+fn scene_home_schedules_form_dark(s: &mut DesktopState) {
+    configure_home_schedules_scene(s, true, true);
+    s.open_new_home_schedule_form();
+}
+
+fn configure_home_schedules_model_picker_scene(s: &mut DesktopState, dark: bool) {
+    configure_home_schedules_scene(s, dark, true);
+    s.open_new_home_schedule_form();
+    let hid = s.home_schedule_active_host_id();
+    let opts = s.home_schedule_agent_options_for_host(&hid);
+    if let Some(inst) = opts.first() {
+        let model = inst
+            .models
+            .iter()
+            .find(|m| !m.efforts.is_empty())
+            .or_else(|| inst.models.first());
+        let mid = model.map(|m| m.id.clone());
+        s.select_home_schedule_model(&hid, &inst.id, mid);
+        if let Some(eff) = model
+            .and_then(|m| m.efforts.last())
+            .map(|e| e.value.clone())
+        {
+            s.set_home_schedule_effort(&hid, Some(eff));
+        }
+        s.home_schedules.model_picker_tab = inst.id.clone();
+    }
+    s.home_schedules.open_popover = Some(crate::state::HomeSchedulePopover::FormAgentModel);
+}
+
+fn scene_home_schedules_model_picker_light(s: &mut DesktopState) {
+    configure_home_schedules_model_picker_scene(s, false);
+}
+
+fn scene_home_schedules_model_picker_dark(s: &mut DesktopState) {
+    configure_home_schedules_model_picker_scene(s, true);
+}
+
+fn scene_home_schedules_edit_light(s: &mut DesktopState) {
+    configure_home_schedules_scene(s, false, true);
+    if let Some((hid, bid, routine)) = s
+        .home_schedule_entries()
+        .first()
+        .map(|(b, r)| (b.host_id.clone(), b.id.clone(), (*r).clone()))
+    {
+        s.edit_home_schedule(hid, bid, &routine);
+    }
+}
+
+fn scene_home_schedules_history_dark(s: &mut DesktopState) {
+    configure_home_schedules_scene(s, true, true);
+    if let Some((hid, bid, routine)) = s
+        .home_schedule_entries()
+        .first()
+        .map(|(b, r)| (b.host_id.clone(), b.id.clone(), (*r).clone()))
+    {
+        s.edit_home_schedule(hid, bid, &routine);
+        s.home_schedules.editor_tab = crate::state::HomeScheduleEditorTab::History;
+    }
+}
+
+fn scene_bots_channel_dark(s: &mut DesktopState) {
+    configure_bots_scene(s, true, false, crate::state::BotDrawerPage::Root);
+    if let Some((hid, cid)) = s
+        .store
+        .bots()
+        .all_channels()
+        .first()
+        .map(|c| (c.host_id.clone(), c.id.clone()))
+    {
+        s.select_bot_channel(hid, cid);
+        s.bots.channel_drawer_open = true;
+    }
+}
+
 fn handle_app_reopen(s: &mut DesktopState, has_visible: bool, _tx: &mut rune::Tx) -> bool {
     if has_visible && let Some(cb) = s.focus_window_cb.as_ref() {
         cb();
@@ -3337,8 +3535,8 @@ fn main() {
             "wave15-file-edit-diff-dark",
             scene_wave15_file_edit_diff_dark,
         ),
-        ("wave15-schedules-light", scene_wave15_schedules_light),
-        ("wave15-schedules-dark", scene_wave15_schedules_dark),
+        ("wave15-schedules-light", scene_bots_drawer_subpage_light),
+        ("wave15-schedules-dark", scene_bots_drawer_subpage_dark),
         (
             "wave16-attachments-composer-bubble-light",
             scene_wave16_attachments_composer_bubble_light,
@@ -3593,6 +3791,44 @@ fn main() {
         ),
         ("p0-1-plan-approval-light", scene_p0_1_plan_approval_light),
         ("p0-1-diff-approval-light", scene_p0_1_diff_approval_light),
+        ("bots-collapsed-light", scene_bots_collapsed_light),
+        ("bots-collapsed-dark", scene_bots_collapsed_dark),
+        ("bots-drawer-light", scene_bots_drawer_light),
+        ("bots-drawer-dark", scene_bots_drawer_dark),
+        ("bots-drawer-subpage-light", scene_bots_drawer_subpage_light),
+        ("bots-drawer-subpage-dark", scene_bots_drawer_subpage_dark),
+        ("bots-welcome-dark", scene_bots_welcome_dark),
+        ("bots-routine-picker-light", scene_bots_routine_picker_light),
+        ("bots-learning-light", scene_bots_learning_light),
+        ("bots-learning-dark", scene_bots_learning_dark),
+        ("bots-skills-light", scene_bots_skills_light),
+        ("bots-skills-dark", scene_bots_skills_dark),
+        ("bots-connectors-light", scene_bots_connectors_light),
+        ("bots-connectors-dark", scene_bots_connectors_dark),
+        ("bots-channel-light", scene_bots_channel_light),
+        ("bots-channel-dark", scene_bots_channel_dark),
+        (
+            "home-schedules-empty-light",
+            scene_home_schedules_empty_light,
+        ),
+        ("home-schedules-empty-dark", scene_home_schedules_empty_dark),
+        ("home-schedules-light", scene_home_schedules_light),
+        ("home-schedules-dark", scene_home_schedules_dark),
+        ("home-schedules-form-light", scene_home_schedules_form_light),
+        ("home-schedules-form-dark", scene_home_schedules_form_dark),
+        (
+            "home-schedules-model-picker-light",
+            scene_home_schedules_model_picker_light,
+        ),
+        (
+            "home-schedules-model-picker-dark",
+            scene_home_schedules_model_picker_dark,
+        ),
+        ("home-schedules-edit-light", scene_home_schedules_edit_light),
+        (
+            "home-schedules-history-dark",
+            scene_home_schedules_history_dark,
+        ),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());
@@ -3613,7 +3849,7 @@ fn main() {
         changed |= s.sync_runtime_color_scheme(tx);
         changed |= s.drain_pending_transcript_scroll(tx);
         changed |= s.try_drain_pending_diff_scroll(tx);
-        changed |= s.poll_scheduled_tasks(tx);
+        changed |= s.poll_desktop_activity_heartbeat(std::time::Instant::now());
         changed
     });
     spec.on_key = Some(ui::handle_global_shortcut);
@@ -3621,6 +3857,10 @@ fn main() {
     let mut app = App::new(spec)
         .titlebar(Titlebar::new(40.0).traffic_lights(14.0, 14.0))
         .color_scheme(ColorScheme::Light)
+        .on_key_capture(|s: &mut DesktopState, _ev, _tx| {
+            s.record_user_interaction(std::time::Instant::now());
+            false
+        })
         .on_focus(|s: &mut DesktopState, focused, _tx| {
             let became_focused = focused && !s.window_focused;
             s.window_focused = focused;
@@ -3635,6 +3875,11 @@ fn main() {
             {
                 s.workbench.computer_use_pane.refresh_permissions_only();
             }
+            let now = std::time::Instant::now();
+            if focused {
+                s.record_user_interaction(now);
+            }
+            let _ = s.poll_desktop_activity_heartbeat(now);
         })
         .on_reopen(handle_app_reopen)
         .on_ime(DesktopState::on_ime);
@@ -4781,7 +5026,16 @@ mod tests {
                     id: "mock-v1".into(),
                     display_name: "Mock V1".into(),
                     context_window: Some(128_000),
-                    efforts: Vec::new(),
+                    efforts: vec![
+                        pigcode_protocol::ModelEffortOption {
+                            value: "low".into(),
+                            label: "Low".into(),
+                        },
+                        pigcode_protocol::ModelEffortOption {
+                            value: "high".into(),
+                            label: "High".into(),
+                        },
+                    ],
                     default_effort: None,
                 }])
             })
@@ -4879,6 +5133,7 @@ mod tests {
                         },
                         permission_suggestions: None,
                         is_mode_switch: false,
+                        forbid_auto_approve: false,
                     })
                     .await?;
 
@@ -10923,106 +11178,457 @@ new file mode 100644
     }
 
     #[test]
-    fn m2_wave15_schedules_crud_run_now_and_browser_preview_controls() {
+    fn legacy_schedules_entry_pauses_the_imported_host_routine() {
+        use pigcode_host::{HostConfig, HostStartOptions};
+
+        let profile = tempfile::tempdir().expect("isolated desktop profile");
+        std::fs::write(profile.path().join("ESTOP"), "desktop schedule regression")
+            .expect("protect the isolated profile from autonomous runs");
+        let legacy = serde_json::json!([{
+            "id": "existing-weekly-schedule",
+            "name": "Existing weekly schedule",
+            "projectId": "",
+            "prompt": "Synthetic schedule fixture",
+            "intervalMins": 60,
+            "scheduleLabel": "每小时",
+            "enabled": true,
+            "nextRunEpochSecs": chrono::Utc::now().timestamp() + 3600
+        }]);
+        let file = profile.path().join("schedules.json");
+        let original = serde_json::to_vec(&legacy).expect("serialize legacy schedules");
+        std::fs::write(&file, &original).expect("write legacy schedules");
+
+        let mut config = HostConfig::local_default();
+        config.profile_dir = profile.path().to_owned();
+        config.lan_port = None;
+        let mut options = HostStartOptions::new(config);
+        options.lan_config_override = Some(None);
+        options.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+        let bridge = HostBridge::start_with_options(options, Arc::new(|| {}));
+        let mut state = DesktopState {
+            sidebar_open: true,
+            ..DesktopState::default()
+        };
+        state.attach_host_bridge(bridge);
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(false, 2.0));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(20), |state| {
+                state.store.bots().all_bots().iter().any(|bot| {
+                    bot.slug == "scheduled-assistant"
+                        && Some(&bot.host_id) == state.local_host_id.as_ref()
+                })
+            }),
+            "Host must hydrate the Bot created by legacy schedule migration",
+        );
+
+        let (x, y) = rt.find("sidebar-schedules").expect("legacy sidebar entry");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert_eq!(rt.state.nav, crate::state::PrimaryNav::Home);
+        assert_eq!(rt.state.home_view, HomeView::Schedules);
+        assert!(
+            rt.find("home-schedules-view").is_some(),
+            "clicking sidebar 定时任务 must stay in Home and render HomeView::Schedules"
+        );
+        assert!(
+            rt.find("schedules-estop-banner").is_some(),
+            "engaged local ESTOP must surface an inline banner on HomeView::Schedules"
+        );
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(5), |state| {
+                state.home_schedule_entries().iter().any(|(_, routine)| {
+                    routine.name == "Existing weekly schedule" && routine.enabled
+                })
+            }),
+            "opening the Home Schedules page must load the enabled migrated routine from Host",
+        );
+        let (host, bot, routine_id) = rt
+            .state
+            .home_schedule_entries()
+            .into_iter()
+            .find(|(_, routine)| routine.name == "Existing weekly schedule")
+            .map(|(b, r)| (b.host_id.clone(), b.id.clone(), r.id.clone()))
+            .expect("migrated Host routine");
+        let (x, y) = rt
+            .find(&format!("schedule-card-menu-{}", routine_id.0))
+            .expect("Home schedule card overflow menu");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt
+            .find(&format!("schedule-menu-toggle-{}", routine_id.0))
+            .expect("Home schedule pause menu item");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(5), |state| {
+                state
+                    .store
+                    .bots()
+                    .routines_for_bot(&host, &bot)
+                    .iter()
+                    .any(|routine| {
+                        routine.id == routine_id
+                            && !routine.enabled
+                            && routine.next_run_at.is_none()
+                    })
+            }),
+            "pausing from the Home schedule card menu must pause the routine and clear its next occurrence on Host",
+        );
+        assert_eq!(std::fs::read(file).expect("legacy schedule file"), original);
+    }
+
+    #[test]
+    fn home_schedules_zero_bot_creates_edits_and_deletes_host_routine() {
+        use pigcode_host::{HostConfig, HostStartOptions};
+        use pigcode_protocol::BotRoutineTriggerKind;
+
+        let profile = tempfile::tempdir().expect("isolated desktop profile");
+        let project_dir = tempfile::tempdir().expect("isolated project directory");
+        std::fs::write(
+            profile.path().join("ESTOP"),
+            "desktop schedule zero-bot test",
+        )
+        .expect("protect the isolated profile from autonomous runs");
+
+        let mut config = HostConfig::local_default();
+        config.profile_dir = profile.path().to_owned();
+        config.lan_port = None;
+        let mut options = HostStartOptions::new(config);
+        options.lan_config_override = Some(None);
+        options.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+        let bridge = HostBridge::start_with_options(options, Arc::new(|| {}));
+        let mut state = DesktopState::new_live();
+        state.sidebar_open = true;
+        state.settings.onboarding_completed = true;
+        state.attach_host_bridge(bridge);
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(false, 2.0));
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(20), |state| {
+                state
+                    .local_host_id
+                    .as_ref()
+                    .is_some_and(|hid| state.store.host_slot(hid).is_some())
+            }),
+            "local Host must hydrate on fresh profile"
+        );
+        assert!(
+            rt.state.store.bots().all_bots().is_empty(),
+            "fresh profile must start with zero Bots"
+        );
+
+        let proj_path = project_dir.path().to_string_lossy().into_owned();
+        rt.state
+            .add_project_path(proj_path, Some("demo-workspace".into()));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |state| {
+                state.projects.iter().any(|p| p.name == "demo-workspace")
+            }),
+            "Host must hydrate added project before creating a project-bound schedule"
+        );
+        let added_proj_id = rt
+            .state
+            .projects
+            .iter()
+            .find(|p| p.name == "demo-workspace")
+            .expect("added project")
+            .id
+            .clone();
+
+        // Open Home -> Schedules directly from sidebar without leaving Home.
+        let (x, y) = rt.find("sidebar-schedules").expect("sidebar schedules");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert_eq!(rt.state.nav, crate::state::PrimaryNav::Home);
+        assert_eq!(rt.state.home_view, HomeView::Schedules);
+        assert!(rt.find("schedules-empty-state").is_some());
+        assert!(rt.find("schedule-template-standup").is_some());
+
+        // Start from the built-in「每日总结」template with zero pre-existing Bots.
+        let (x, y) = rt
+            .find("schedule-template-standup")
+            .expect("standup template card");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.home_schedules.mode,
+            crate::state::HomeSchedulesViewMode::Create
+        );
+        assert_eq!(rt.state.home_schedules.form.name.text, "每日总结");
+        assert_eq!(
+            rt.state.home_schedules.form.project_id.as_deref(),
+            Some(added_proj_id.as_str())
+        );
+
+        // Open the two-pane Agent & Model selector inside the composer tray and pick `mock-e2e` / `mock-v1`.
+        let (x, y) = rt
+            .find("schedule-form-agent-btn")
+            .expect("schedule agent & model selector trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.home_schedules.open_popover,
+            Some(crate::state::HomeSchedulePopover::FormAgentModel)
+        );
+        assert!(rt.find("schedule-model-picker-popover").is_some());
+        let (x, y) = rt
+            .find("schedule-model-rail-agent-mock-e2e")
+            .expect("mock-e2e rail tab");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt
+            .find("schedule-model-row-mock-e2e-mock-v1")
+            .expect("mock-v1 model row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.home_schedules.form.agent_id.as_deref(),
+            Some("mock-e2e")
+        );
+        assert_eq!(
+            rt.state.home_schedules.form.instance_id.as_deref(),
+            Some("mock-e2e")
+        );
+        assert_eq!(
+            rt.state.home_schedules.form.model_id.as_deref(),
+            Some("mock-v1")
+        );
+        let (x, y) = rt
+            .find("schedule-model-effort-high")
+            .expect("mock-v1 high effort pill");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert_eq!(rt.state.home_schedules.form.effort.as_deref(), Some("high"));
+        assert!(rt.find("schedule-model-reset-default").is_some());
+
+        // Dismiss picker via clicking outside on the scrim then submit the schedule.
+        assert!(rt.find("schedule-model-picker-scrim").is_some());
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0);
+        assert!(rt.state.home_schedules.open_popover.is_none());
+
+        let (x, y) = rt.find("schedule-form-save").expect("create task btn");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |state| {
+                state.home_schedule_entries().iter().any(|(bot, routine)| {
+                    bot.slug == "scheduled-assistant"
+                        && routine.name == "每日总结"
+                        && routine.enabled
+                        && routine.trigger_kind == BotRoutineTriggerKind::Cron
+                        && routine.schedule_spec.as_deref() == Some("0 9 * * 1-5")
+                        && routine.agent_id.as_deref() == Some("mock-e2e")
+                        && routine.instance_id.as_deref() == Some("mock-e2e")
+                        && routine.model_id.as_deref() == Some("mock-v1")
+                        && routine.effort.as_deref() == Some("high")
+                        && routine
+                            .target_project_id
+                            .as_ref()
+                            .is_some_and(|pid| pid.0 == added_proj_id)
+                })
+            }),
+            "saving from zero-Bot Home Schedules must auto-create scheduled-assistant, link project, and persist Host routine with chosen model & effort"
+        );
+        assert_eq!(rt.state.nav, crate::state::PrimaryNav::Home);
+        assert_eq!(rt.state.home_view, HomeView::Schedules);
+        assert_eq!(
+            rt.state.home_schedules.mode,
+            crate::state::HomeSchedulesViewMode::List
+        );
+
+        let routine_id = rt
+            .state
+            .home_schedule_entries()
+            .into_iter()
+            .find(|(_, r)| r.name == "每日总结")
+            .expect("created routine")
+            .1
+            .id
+            .clone();
+        assert!(
+            rt.find(&format!("schedule-row-{}", routine_id.0)).is_some(),
+            "created Host routine must render as a ScheduleCard in Home Schedules list"
+        );
+
+        // Click card title to open Edit sub-page, switch rule to Daily 10:00, and save.
+        let (x, y) = rt
+            .find(&format!("schedule-card-open-{}", routine_id.0))
+            .expect("card title click target");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert!(matches!(
+            rt.state.home_schedules.mode,
+            crate::state::HomeSchedulesViewMode::Edit { .. }
+        ));
+        assert_eq!(
+            rt.state.home_schedules.form.agent_id.as_deref(),
+            Some("mock-e2e")
+        );
+        assert_eq!(
+            rt.state.home_schedules.form.instance_id.as_deref(),
+            Some("mock-e2e")
+        );
+        assert_eq!(
+            rt.state.home_schedules.form.model_id.as_deref(),
+            Some("mock-v1")
+        );
+        assert_eq!(rt.state.home_schedules.form.effort.as_deref(), Some("high"));
+        assert!(!rt.state.home_schedules.form.is_dirty());
+        // Clicking the disabled Save button while untouched in Edit mode must be a strict no-op.
+        let (x, y) = rt
+            .find("schedule-form-save")
+            .expect("disabled edit save btn");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert!(!rt.state.home_schedules.form.submitting);
+        assert!(matches!(
+            rt.state.home_schedules.mode,
+            crate::state::HomeSchedulesViewMode::Edit { .. }
+        ));
+        // Reset explicit model override back to default Agent via the picker's reset pill.
+        let (x, y) = rt
+            .find("schedule-form-agent-btn")
+            .expect("edit agent selector trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt
+            .find("schedule-model-reset-default")
+            .expect("reset default agent pill");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert!(!rt.state.home_schedules.form.has_explicit_model_override());
+        assert!(rt.state.home_schedules.form.effort.is_none());
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(1.0);
+        let (x, y) = rt
+            .find("schedule-rule-freq-btn")
+            .expect("frequency dropdown");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt.find("schedule-freq-opt-Daily").expect("Daily option");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt.find("schedule-rule-hour-btn").expect("hour dropdown");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt.find("schedule-hour-opt-10").expect("10 hour option");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt.find("schedule-form-save").expect("save edit btn");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |state| {
+                state.home_schedule_entries().iter().any(|(_, routine)| {
+                    routine.id == routine_id
+                        && routine.trigger_kind == BotRoutineTriggerKind::Cron
+                        && routine.schedule_spec.as_deref() == Some("0 10 * * *")
+                        && routine.agent_id.is_none()
+                        && routine.instance_id.is_none()
+                        && routine.model_id.is_none()
+                        && routine.effort.is_none()
+                        && routine
+                            .target_project_id
+                            .as_ref()
+                            .is_some_and(|pid| pid.0 == added_proj_id)
+                })
+            }),
+            "editing a Home schedule must update Cron expression and cleared model/effort override on Host while preserving project binding"
+        );
+        assert_eq!(
+            rt.state.home_schedules.mode,
+            crate::state::HomeSchedulesViewMode::List
+        );
+
+        // Card overflow menu -> Delete modal -> Escape cancels -> confirm deletes on Host.
+        let (x, y) = rt
+            .find(&format!("schedule-card-menu-{}", routine_id.0))
+            .expect("card menu btn");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt
+            .find(&format!("schedule-menu-delete-{}", routine_id.0))
+            .expect("delete menu item");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert!(rt.state.home_schedules.confirm.is_some());
+        assert!(rt.find("schedule-confirm-dialog").is_some());
+        rt.update(|s, tx| {
+            assert!(crate::ui::handle_global_shortcut(
+                s,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                },
+                tx
+            ));
+        });
+        assert!(rt.state.home_schedules.confirm.is_none());
+        rt.frame(1.0);
+
+        let (x, y) = rt
+            .find(&format!("schedule-card-menu-{}", routine_id.0))
+            .expect("card menu btn again");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt
+            .find(&format!("schedule-menu-delete-{}", routine_id.0))
+            .expect("delete menu item again");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        let (x, y) = rt
+            .find("schedule-confirm-delete-btn")
+            .expect("confirm delete dialog btn");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |state| {
+                state.home_schedule_entries().is_empty()
+            }),
+            "confirmed delete must remove the routine from Host"
+        );
+        rt.frame(1.0);
+        assert!(rt.find("schedules-empty-state").is_some());
+    }
+
+    #[test]
+    fn m2_wave15_browser_preview_controls() {
         use crate::state::LocalPreviewProbeStatus;
-        use std::fs;
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let profile_dir = std::env::temp_dir().join(format!("pigcode_wave15_profile_{nonce}"));
-        fs::create_dir_all(&profile_dir).expect("create temp profile dir");
 
         let mut state = DesktopState {
-            local_profile_dir: Some(profile_dir.clone()),
-            home_view: HomeView::Schedules,
             terminal_drawer_open: false,
             ..DesktopState::default()
         };
         state.workbench.open = false;
+        let mut rt = Runtime::new(state, view, (1440.0, 920.0), Env::new(false, 2.0));
 
-        let env = Env::new(false, 2.0);
-        let mut rt = Runtime::new(state, view, (1440.0, 920.0), env);
-        rt.frame(0.0);
-
-        // 1. Open inline create form, pick preset `每小时`, save -> persists to schedules.json.
-        let initial_count = rt.state.scheduled_tasks.len();
-        let (nx, ny) = rt.find("schedules-new-btn").expect("new schedule btn");
-        rt.pointer_down(nx, ny);
-        rt.pointer_up(nx, ny);
-        rt.frame(0.0);
-        assert!(rt.state.schedule_form.open);
-        assert!(rt.find("schedules-create-form").is_some());
-
-        rt.update(|s, _| {
-            s.schedule_form.name.replace_text("每小时构建巡检");
-            s.schedule_form
-                .prompt
-                .replace_text("运行 cargo check 并报告潜在编译回归");
-        });
-        let (px, py) = rt.find("schedule-preset-60").expect("preset 60");
-        rt.pointer_down(px, py);
-        rt.pointer_up(px, py);
-        rt.frame(0.0);
-        assert_eq!(rt.state.schedule_form.interval_mins, 60);
-
-        let (sx, sy) = rt.find("schedule-form-save").expect("save schedule");
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
-        rt.frame(0.0);
-        rt.frame(0.35);
-        assert!(!rt.state.schedule_form.open);
-        assert_eq!(rt.state.scheduled_tasks.len(), initial_count + 1);
-        let created_id = rt.state.scheduled_tasks[0].id.clone();
-        assert_eq!(rt.state.scheduled_tasks[0].schedule_label, "每小时");
-        assert!(profile_dir.join("schedules.json").exists());
-
-        // Roundtrip persistence verification from `schedules.json`.
-        let mut reloaded = DesktopState::new_live();
-        reloaded.local_profile_dir = Some(profile_dir.clone());
-        reloaded.load_scheduled_tasks_from_profile();
-        assert_eq!(reloaded.scheduled_tasks.len(), initial_count + 1);
-        assert_eq!(reloaded.scheduled_tasks[0].name, "每小时构建巡检");
-
-        // 2. Toggle enabled via Switch, Run Now triggers prompt, then Delete removes task.
-        let toggle_key = format!("schedule-toggle-{created_id}");
-        assert!(rt.find(&toggle_key).is_some());
-        rt.update(|s, _| s.toggle_scheduled_task(&created_id));
-        assert!(!rt.state.scheduled_tasks[0].enabled);
-        rt.update(|s, _| s.toggle_scheduled_task(&created_id));
-        assert!(rt.state.scheduled_tasks[0].enabled);
-
-        let run_key = format!("schedule-run-{created_id}");
-        let (rx, ry) = rt.find(&run_key).expect("run now button");
-        rt.pointer_down(rx, ry);
-        rt.pointer_up(rx, ry);
-        rt.frame(0.0);
-        assert!(rt.state.scheduled_tasks[0].last_run_at.is_some());
-        assert_eq!(
-            rt.state.scheduled_tasks[0].last_status.as_deref(),
-            Some("已触发")
-        );
-        assert_eq!(
-            rt.state.composer.messages.last().map(|m| m.text.as_str()),
-            Some("运行 cargo check 并报告潜在编译回归")
-        );
-
-        // Return to Schedules view and delete the created task.
-        rt.update(|s, _| s.open_schedules());
-        rt.frame(0.0);
-        let del_key = format!("schedule-delete-{created_id}");
-        let (dx, dy) = rt.find(&del_key).expect("delete button");
-        rt.pointer_down(dx, dy);
-        rt.pointer_up(dx, dy);
-        rt.frame(0.0);
-        assert_eq!(rt.state.scheduled_tasks.len(), initial_count);
-
-        // 3. Local Dev Preview (`Browser`) tab: URL bar, port chips, Online/Offline cards,
-        // start-terminal button, and real loopback HTTP probe.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
         let port = listener.local_addr().unwrap().port();
         let server_handle = std::thread::spawn(move || {
@@ -11129,8 +11735,6 @@ new file mode 100644
                 .iter()
                 .any(|t| matches!(t.kind, crate::state::WorkbenchTabKind::Terminal(_)))
         );
-
-        drop(fs::remove_dir_all(&profile_dir));
     }
 
     #[test]
@@ -13725,6 +14329,13 @@ new file mode 100644
                 pairing_view: None,
                 devices: vec![],
                 host_status: crate::host_bridge::HostM3Status::default(),
+                bots: Some(pigcode_protocol::BotListResult {
+                    bots: Vec::new(),
+                    estop: pigcode_protocol::BotEstopStatus::default(),
+                }),
+                bot_items: Some(Vec::new()),
+                bot_channels: Some(Vec::new()),
+                bot_pairings: Some(Vec::new()),
             }))
         };
 
@@ -16530,6 +17141,59 @@ new file mode 100644
         );
         let proj_id = rt.state.projects[0].id.clone();
 
+        let wait_turn_complete = |rt: &mut Runtime<DesktopState>,
+                                  expected_turns: usize,
+                                  decision: pigcode_protocol::ApprovalDecision,
+                                  label: &str| {
+            let mut responded_ids = std::collections::HashSet::<String>::new();
+            let start = std::time::Instant::now();
+            let mut t = 0.0_f64;
+            let timeout = std::time::Duration::from_secs(15);
+            while start.elapsed() < timeout {
+                rt.update(|s, _| {
+                    let _ = s.poll_runtime();
+                });
+                rt.frame(t);
+                t += 1.0 / 60.0;
+
+                if let Some(req) = rt
+                    .state
+                    .active_timeline()
+                    .and_then(|tl| tl.first_pending_request())
+                    .cloned()
+                    && responded_ids.insert(req.id.0.clone())
+                {
+                    rt.update(|s, _| {
+                        s.respond_pending_approval(decision);
+                    });
+                }
+
+                let finished = !rt.state.is_active_thread_running()
+                    && rt.state.active_timeline().is_some_and(|tl| {
+                        let turns = tl.projected_turns();
+                        turns.len() == expected_turns
+                            && turns[expected_turns - 1].status.is_ended()
+                            && turns[expected_turns - 1].ended_at.is_some()
+                            && tl.first_pending_request().is_none()
+                    });
+                if finished {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            let diag = rt.state.active_timeline().map(|tl| {
+                let turns = tl.projected_turns();
+                let last = turns.last().map(|t| (t.status, t.ended_at.clone()));
+                (
+                    rt.state.is_active_thread_running(),
+                    turns.len(),
+                    last,
+                    tl.first_pending_request().map(|r| r.id.0.clone()),
+                )
+            });
+            panic!("{label} (diag={diag:?})");
+        };
+
         // Turn 1
         rt.update(|s, tx| {
             s.open_new_thread(tx);
@@ -16540,38 +17204,11 @@ new file mode 100644
             s.composer.edit.set_caret(s.composer.edit.text.len());
             s.submit_composer_tx(tx);
         });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.active_timeline()
-                    .and_then(|tl| tl.first_pending_request())
-                    .is_some()
-                    || (!s.is_active_thread_running()
-                        && s.active_timeline().is_some_and(|tl| {
-                            let turns = tl.projected_turns();
-                            turns.len() == 1 && turns[0].status.is_ended()
-                        }))
-            }),
-            "Turn 1 must reach approval or complete"
-        );
-        if rt
-            .state
-            .active_timeline()
-            .and_then(|tl| tl.first_pending_request())
-            .is_some()
-        {
-            rt.update(|s, _| {
-                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowForSession)
-            });
-        }
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                !s.is_active_thread_running()
-                    && s.active_timeline().is_some_and(|tl| {
-                        let turns = tl.projected_turns();
-                        turns.len() == 1 && turns[0].status.is_ended()
-                    })
-            }),
-            "Turn 1 must complete"
+        wait_turn_complete(
+            &mut rt,
+            1,
+            pigcode_protocol::ApprovalDecision::AllowForSession,
+            "Turn 1 must complete",
         );
         let orig_thread_id = match &rt.state.home_view {
             HomeView::Thread(id) => id.clone(),
@@ -16584,38 +17221,11 @@ new file mode 100644
             s.composer.edit.set_caret(s.composer.edit.text.len());
             s.submit_composer_tx(tx);
         });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.active_timeline()
-                    .and_then(|tl| tl.first_pending_request())
-                    .is_some()
-                    || (!s.is_active_thread_running()
-                        && s.active_timeline().is_some_and(|tl| {
-                            let turns = tl.projected_turns();
-                            turns.len() == 2 && turns[1].status.is_ended()
-                        }))
-            }),
-            "Turn 2 must reach approval or complete"
-        );
-        if rt
-            .state
-            .active_timeline()
-            .and_then(|tl| tl.first_pending_request())
-            .is_some()
-        {
-            rt.update(|s, _| {
-                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowOnce)
-            });
-        }
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                !s.is_active_thread_running()
-                    && s.active_timeline().is_some_and(|tl| {
-                        let turns = tl.projected_turns();
-                        turns.len() == 2 && turns[1].status.is_ended()
-                    })
-            }),
-            "Turn 2 must complete"
+        wait_turn_complete(
+            &mut rt,
+            2,
+            pigcode_protocol::ApprovalDecision::AllowOnce,
+            "Turn 2 must complete",
         );
 
         let turn2_seq = rt.state.active_timeline().unwrap().projected_turns()[1]
@@ -16687,38 +17297,11 @@ new file mode 100644
             s.composer.edit.set_caret(s.composer.edit.text.len());
             s.submit_composer_tx(tx);
         });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.active_timeline()
-                    .and_then(|tl| tl.first_pending_request())
-                    .is_some()
-                    || (!s.is_active_thread_running()
-                        && s.active_timeline().is_some_and(|tl| {
-                            let turns = tl.projected_turns();
-                            turns.len() == 2 && turns[1].status.is_ended()
-                        }))
-            }),
-            "forked thread turn must reach approval or complete"
-        );
-        if rt
-            .state
-            .active_timeline()
-            .and_then(|tl| tl.first_pending_request())
-            .is_some()
-        {
-            rt.update(|s, _| {
-                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowOnce)
-            });
-        }
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                !s.is_active_thread_running()
-                    && s.active_timeline().is_some_and(|tl| {
-                        let turns = tl.projected_turns();
-                        turns.len() == 2 && turns[1].status.is_ended()
-                    })
-            }),
-            "forked thread turn must complete"
+        wait_turn_complete(
+            &mut rt,
+            2,
+            pigcode_protocol::ApprovalDecision::AllowOnce,
+            "forked thread turn must complete",
         );
 
         rt.update(|s, tx| {
@@ -20621,4 +21204,6 @@ new file mode 100644
             "is_builtin_mcp_enabled_on_host must NOT leak another host's composer.available_mcps"
         );
     }
+
+    mod bots_ui_tests;
 }

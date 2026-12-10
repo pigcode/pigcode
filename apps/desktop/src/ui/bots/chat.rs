@@ -1,0 +1,2278 @@
+//! Center Bot Chat pane (`ui/bots/chat.rs`):
+//! - 44px flat header with Bot identity badge, inline thread tabs (`主对话`, active parallel side
+//!   threads with `WT` badge, `+` launch side thread, `已归档 ▾` popover), optional pinned-message
+//!   bar, quick model chip, host indicator, and right `[⚙]` settings drawer toggle.
+//! - Global `ESTOP` banner when engaged on the active Bot's Host.
+//! - Dedicated OpenBot-style IM bubble conversation stream (`ui/bots/transcript.rs`).
+//! - Inline pending approval card, `AskUserQuestion` card, and `Needs you` decision cards.
+//! - OpenBot-inspired rounded bottom composer (`+` menu, quote-reply banner, attachments/`$skill`
+//!   chips, queued messages pill, context usage ring, and send/stop button).
+
+use pigcode_client::is_item_snoozed_at;
+use pigcode_protocol::{
+    ApprovalDecision as ProtoApprovalDecision, BotItemStatus, BotItemSummary, BotSummary,
+    BotTaskState, BotTaskSummary, HostId, PendingRequestKind, PendingRequestView, ThreadId,
+};
+use rune::{
+    Color, El, FileDialogOptions, Key, LineCap, ScrollSpec, Shape, SurfaceFit, TextEdit, canvas,
+    col, el, hairline, icon, row, text,
+};
+use rune_kit::{Placement, TextArea, TextInput, popover, scrim};
+
+use crate::host_bridge::BridgeCommand;
+use crate::state::{DesktopState, RunningSendMode};
+use crate::ui::bots::build_bot_avatar;
+use crate::ui::bots::transcript::build_bot_im_transcript;
+use crate::ui::icons;
+use crate::ui::settings::{
+    instant_interactive, pill_primary_btn, pill_secondary_btn, quiet_text_btn,
+};
+use crate::ui::theme::PigcodeTheme;
+use crate::ui::transcript::TRANSCRIPT_DOCK_W;
+
+pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    let Some(bot) = state.selected_bot_summary().cloned() else {
+        return build_no_bot_selected_view(t);
+    };
+
+    let tasks: Vec<BotTaskSummary> = state
+        .store
+        .bots()
+        .tasks_for_bot(&bot.host_id, &bot.id)
+        .to_vec();
+    let active_tasks: Vec<&BotTaskSummary> = tasks
+        .iter()
+        .filter(|task| task.state != BotTaskState::Archived)
+        .collect();
+    let archived_tasks: Vec<&BotTaskSummary> = tasks
+        .iter()
+        .filter(|task| task.state == BotTaskState::Archived)
+        .collect();
+
+    let header = build_chat_top_bar(&bot, &active_tasks, &archived_tasks, state, t, layer);
+
+    let estop = state.store.bots().estop_for_host(&bot.host_id);
+    let estop_banner = estop
+        .filter(|e| e.engaged)
+        .map(|e| build_estop_banner(&bot.host_id, e.reason.as_deref(), t));
+
+    let running = state.is_active_bot_thread_running();
+    let active_tid = state.active_bot_thread_id().map(|(_, tid)| tid);
+    let is_side_thread = state.bots.active_side_thread_id.is_some();
+
+    let pinned_bar = active_tid
+        .as_ref()
+        .and_then(|tid| build_pinned_messages_bar(tid, state, t, layer));
+
+    let transcript_el = if let Some(tid) = active_tid.as_ref() {
+        build_bot_im_transcript(&bot, state, tid, running, is_side_thread, t, layer)
+    } else {
+        col()
+            .grow(1.0)
+            .w_full()
+            .center()
+            .gap(8.0)
+            .child(icon(&icons::BOT, 28.0).color(t.text_muted.alpha(0.65)))
+            .child(
+                text(format!("正在准备「{}」的主对话…", bot.name))
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            )
+    };
+
+    let pending_approval = active_tid.as_ref().and_then(|tid| {
+        state.store.timeline(tid).and_then(|tl| {
+            tl.pending_requests
+                .iter()
+                .find(|req| req.kind == PendingRequestKind::Approval)
+                .cloned()
+        })
+    });
+    let pending_question = active_tid.as_ref().and_then(|tid| {
+        state.store.timeline(tid).and_then(|tl| {
+            tl.pending_requests
+                .iter()
+                .find(|req| req.kind == PendingRequestKind::Question)
+                .cloned()
+        })
+    });
+    let active_archived_tid = state.bots.active_side_thread_id.as_ref().and_then(|tid| {
+        archived_tasks
+            .iter()
+            .any(|task| &task.thread_id == tid)
+            .then(|| tid.clone())
+    });
+
+    let now_ms = crate::state::now_unix_ms();
+    let needs_you_items: Vec<BotItemSummary> = state
+        .store
+        .bots()
+        .items_for_bot(&bot.host_id, &bot.id)
+        .into_iter()
+        .filter(|item| item.status == BotItemStatus::NeedsYou && !is_item_snoozed_at(item, now_ms))
+        .cloned()
+        .collect();
+
+    let mut dock_col = col()
+        .key("bots-bottom-dock")
+        .w_full()
+        .px(24.0)
+        .pt(6.0)
+        .pb(14.0)
+        .gap(10.0)
+        .items_center();
+
+    if let Some(req) = pending_approval {
+        dock_col = dock_col.child(build_bot_approval_card(
+            &bot.host_id,
+            &req,
+            state.appearance.full_width_page,
+            t,
+        ));
+    }
+
+    if let Some(req) = pending_question {
+        dock_col = dock_col.child(build_bot_question_card(&bot.host_id, &req, state, t));
+    }
+
+    if !needs_you_items.is_empty() {
+        let mut cards = col()
+            .key("bots-needs-you-stack")
+            .w_full()
+            .max_h(260.0)
+            .gap(8.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        if !state.appearance.full_width_page {
+            cards = cards.max_w(TRANSCRIPT_DOCK_W);
+        }
+        for item in &needs_you_items {
+            cards = cards.child(build_needs_you_card(item, state, t, layer));
+        }
+        dock_col = dock_col.child(cards);
+    }
+
+    if let Some(archived_tid) = active_archived_tid {
+        dock_col = dock_col.child(build_archived_thread_banner(
+            archived_tid,
+            state.appearance.full_width_page,
+            t,
+        ));
+    } else {
+        dock_col = dock_col.child(build_bot_composer(
+            &bot,
+            active_tid.as_ref(),
+            running,
+            state,
+            t,
+            layer,
+        ));
+    }
+
+    col()
+        .key("bots-chat-pane")
+        .grow(1.0)
+        .shrink()
+        .min_w(320.0)
+        .h_full()
+        .fill(t.pane_bg)
+        .child(header)
+        .child(hairline(t.hairline).w_full())
+        .children(estop_banner)
+        .children(pinned_bar)
+        .child(transcript_el)
+        .child(dock_col)
+}
+
+fn build_no_bot_selected_view(t: &PigcodeTheme) -> El {
+    col()
+        .key("bots-chat-empty-pane")
+        .grow(1.0)
+        .shrink()
+        .min_w(320.0)
+        .h_full()
+        .fill(t.pane_bg)
+        .center()
+        .gap(12.0)
+        .child(icon(&icons::BOT, 34.0).color(t.text_muted.alpha(0.7)))
+        .child(
+            text("选择或创建一个 Bot 开始协作")
+                .font(t.ty_heading)
+                .color(t.text_primary),
+        )
+        .child(
+            text("每个 Bot 拥有独立主对话、并行隔离 Worktree 侧线程、定时例程与持久记忆")
+                .font(t.ty_caption)
+                .color(t.text_muted),
+        )
+        .child(el().h(4.0))
+        .child(pill_primary_btn(
+            "bots-center-create-btn",
+            "新建 Bot",
+            t,
+            |s| s.open_create_bot_modal(),
+        ))
+}
+
+fn build_chat_top_bar(
+    bot: &BotSummary,
+    active_tasks: &[&BotTaskSummary],
+    archived_tasks: &[&BotTaskSummary],
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let main_active = state.bots.active_side_thread_id.is_none();
+
+    let mut main_tab = row()
+        .key("bot-tab-main")
+        .role("tab")
+        .label("主对话")
+        .cursor(t.interactive_cursor())
+        .h(28.0)
+        .px(10.0)
+        .gap(5.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if main_active {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| s.select_bot_thread(None))
+        .child(text("主对话").font(t.ty_caption).color(if main_active {
+            t.text_primary
+        } else {
+            t.text_muted
+        }));
+    if bot.main_unread && !main_active {
+        main_tab = main_tab.child(el().size(5.5, 5.5).radius(2.75).fill(t.primary_bg));
+    }
+    if !main_active {
+        main_tab = main_tab.hover(t.hover).press(t.selected);
+    }
+
+    let bot_identity = row()
+        .key("bot-header-identity")
+        .gap(7.0)
+        .center_y()
+        .child(build_bot_avatar(bot, 22.0, 6.0, None, t))
+        .child(
+            text(bot.name.clone())
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .truncate()
+                .max_w(136.0),
+        );
+
+    let mut tabs_bar = row()
+        .key("bot-thread-tabs")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .scroll_x()
+        .child(bot_identity)
+        .child(el().w(1.0).h(14.0).mx(4.0).fill(t.hairline).a11y_hidden())
+        .child(instant_interactive(main_tab));
+
+    for task in active_tasks {
+        let is_active = state.bots.active_side_thread_id.as_ref() == Some(&task.thread_id);
+        let tid = task.thread_id.clone();
+
+        let status_dot = match task.state {
+            BotTaskState::Running => Some(t.success),
+            BotTaskState::Queued => Some(t.warning),
+            BotTaskState::Idle if task.unread && !is_active => Some(t.primary_bg),
+            _ => None,
+        };
+
+        let mut tab = row()
+            .key(format!("bot-tab-side-{}", task.thread_id.0))
+            .role("tab")
+            .label(task.title.clone())
+            .cursor(t.interactive_cursor())
+            .h(28.0)
+            .px(9.0)
+            .gap(5.0)
+            .center_y()
+            .radius(8.0)
+            .fill(if is_active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| {
+                s.select_bot_thread(Some(tid.clone()));
+            });
+
+        if let Some(dot_col) = status_dot {
+            tab = tab.child(el().size(5.5, 5.5).radius(2.75).fill(dot_col));
+        }
+        tab = tab.child(
+            text(task.title.clone())
+                .font(t.ty_caption)
+                .color(if is_active {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                })
+                .truncate()
+                .max_w(140.0),
+        );
+        if task.worktree_id.is_some() {
+            tab = tab.child(
+                row()
+                    .key(format!("bot-tab-wt-badge-{}", task.thread_id.0))
+                    .h(17.0)
+                    .px(5.0)
+                    .gap(3.0)
+                    .radius(5.0)
+                    .center_y()
+                    .fill(t.success.alpha(if t.dark { 0.18 } else { 0.12 }))
+                    .child(icon(&icons::GIT_BRANCH, 10.0).color(t.success))
+                    .child(text("WT").font(t.ty_small).color(t.success)),
+            );
+        }
+        if !is_active {
+            tab = tab.hover(t.hover).press(t.selected);
+        }
+        tabs_bar = tabs_bar.child(instant_interactive(tab));
+    }
+
+    // `+` launch new parallel side thread button.
+    let new_side_btn = instant_interactive(
+        el().key("bot-new-side-task-btn")
+            .role("button")
+            .label("新建并行侧线程")
+            .help("新建并行侧线程")
+            .cursor(t.interactive_cursor())
+            .size(26.0, 26.0)
+            .radius(7.0)
+            .center()
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(|s: &mut DesktopState| s.open_create_side_task_modal())
+            .child(icon(&icons::PLUS, 13.0).color(t.text_secondary)),
+    );
+    tabs_bar = tabs_bar.child(new_side_btn);
+
+    // `已归档 ▾` popover button.
+    if !archived_tasks.is_empty() {
+        let arch_open = state.bots.archived_popover_open;
+        let mut arch_btn = row()
+            .key("bot-archived-popover-btn")
+            .role("button")
+            .label("已归档侧线程")
+            .cursor(t.interactive_cursor())
+            .h(26.0)
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .radius(7.0)
+            .fill(if arch_open {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(|s: &mut DesktopState| {
+                let next = !s.bots.archived_popover_open;
+                s.close_all_bot_popovers();
+                s.bots.archived_popover_open = next;
+            })
+            .child(
+                text(format!("已归档 ({})", archived_tasks.len()))
+                    .font(t.ty_small)
+                    .color(if arch_open {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    }),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 10.5).color(t.text_muted));
+        if !arch_open {
+            arch_btn = arch_btn.hover(t.hover).press(t.selected);
+        }
+        tabs_bar = tabs_bar.child(instant_interactive(arch_btn));
+
+        if arch_open {
+            mount_archived_tasks_popover(archived_tasks, t, layer);
+        }
+    }
+
+    // Right cluster: optional archive active side thread + host chip + `[⚙]` drawer toggle.
+    let mut right_cluster = row().gap(6.0).center_y();
+
+    if let Some(active_side_tid) = state.bots.active_side_thread_id.as_ref()
+        && active_tasks
+            .iter()
+            .any(|tk| &tk.thread_id == active_side_tid)
+    {
+        let tid_archive = active_side_tid.clone();
+        right_cluster = right_cluster.child(quiet_text_btn(
+            "bot-archive-active-side-btn",
+            "归档",
+            t.text_muted,
+            t,
+            move |s| s.archive_bot_side_task(tid_archive.clone(), true),
+        ));
+    }
+
+    if state.active_bot_worktree_task().is_some() && !state.show_workbench() {
+        right_cluster = right_cluster.child(instant_interactive(
+            row()
+                .key("bot-workbench-toggle")
+                .role("button")
+                .label("打开侧线程工作台")
+                .help("打开侧线程工作台")
+                .cursor(t.interactive_cursor())
+                .h(28.0)
+                .px(7.0)
+                .gap(5.0)
+                .radius(7.0)
+                .center_y()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| s.toggle_workbench())
+                .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_secondary))
+                .child(text("工作台").font(t.ty_caption).color(t.text_secondary)),
+        ));
+    }
+
+    if let Some(host) = state.host_meta(&bot.host_id.0) {
+        let compact = state.show_workbench()
+            && state.workbench_full_avail() - state.current_workbench().width < 440.0;
+        right_cluster = right_cluster.child(
+            row()
+                .key("bot-chat-host-chip")
+                .help(host.name.clone())
+                .h(24.0)
+                .px(8.0)
+                .gap(5.0)
+                .center_y()
+                .radius(12.0)
+                .fill(t.field_bg)
+                .child(el().size(6.0, 6.0).radius(3.0).fill(host.dot.color(t.dark)))
+                .children((!compact).then(|| {
+                    text(host.name.clone())
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .truncate()
+                        .max_w(108.0)
+                })),
+        );
+    }
+
+    let drawer_open = state.bots.drawer_open;
+    let mut gear_btn = el()
+        .key("bot-drawer-toggle")
+        .role("button")
+        .label("Bot 设置")
+        .help("Bot 设置")
+        .cursor(t.interactive_cursor())
+        .size(28.0, 28.0)
+        .radius(7.0)
+        .center()
+        .fill(if drawer_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| s.toggle_bot_drawer())
+        .child(icon(&icons::SETTINGS, 15.0).color(if drawer_open {
+            t.text_primary
+        } else {
+            t.text_secondary
+        }));
+    if !drawer_open {
+        gear_btn = gear_btn.hover(t.hover).press(t.selected);
+    }
+    right_cluster = right_cluster.child(instant_interactive(gear_btn));
+
+    row()
+        .key("bots-chat-topbar")
+        .w_full()
+        .h(44.0)
+        .px(14.0)
+        .gap(10.0)
+        .center_y()
+        .child(tabs_bar)
+        .child(right_cluster)
+}
+
+fn mount_archived_tasks_popover(
+    archived: &[&BotTaskSummary],
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    layer.push(scrim::<DesktopState>("bot-archived-scrim", |s| {
+        s.bots.archived_popover_open = false;
+    }));
+
+    let mut list_col = col().w(260.0).padding(6.0).gap(2.0);
+    for task in archived {
+        let tid_view = task.thread_id.clone();
+        let tid_restore = task.thread_id.clone();
+        let tid_key = task.thread_id.0.as_str();
+        list_col = list_col.child(
+            row()
+                .key(format!("bot-archived-item-{tid_key}"))
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(7.0)
+                .child(instant_interactive(
+                    row()
+                        .role("button")
+                        .cursor(t.interactive_cursor())
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h(26.0)
+                        .px(4.0)
+                        .radius(6.0)
+                        .center_y()
+                        .hover(t.hover)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.select_bot_thread(Some(tid_view.clone()));
+                        })
+                        .child(
+                            text(task.title.clone())
+                                .font(t.ty_caption)
+                                .color(t.text_primary)
+                                .truncate(),
+                        ),
+                ))
+                .child(quiet_text_btn(
+                    format!("bot-archived-restore-{tid_key}"),
+                    "恢复",
+                    t.text_secondary,
+                    t,
+                    move |s| s.archive_bot_side_task(tid_restore.clone(), false),
+                )),
+        );
+    }
+
+    let surface = popover::raised(&t.kit, list_col, 10.0)
+        .key("bot-archived-popover")
+        .on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "bot-archived-popover-btn",
+        Placement::BottomStart,
+        6.0,
+    ));
+}
+
+fn build_estop_banner(host_id: &HostId, reason: Option<&str>, t: &PigcodeTheme) -> El {
+    let hid = host_id.clone();
+    let msg = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => format!("全局急停 (ESTOP) 已启动：{r}"),
+        None => "全局急停 (ESTOP) 已启动，该主机所有 Bot 后台执行与例程已冻结".into(),
+    };
+    col()
+        .key("bot-estop-banner")
+        .w_full()
+        .child(
+            row()
+                .w_full()
+                .px(16.0)
+                .py(9.0)
+                .gap(10.0)
+                .center_y()
+                .fill(t.danger.alpha(if t.dark { 0.14 } else { 0.08 }))
+                .child(icon(&icons::SHIELD_ALERT, 15.0).color(t.danger))
+                .child(
+                    text(msg)
+                        .font(t.ty_caption)
+                        .color(t.danger)
+                        .grow(1.0)
+                        .wrap(),
+                )
+                .child(pill_secondary_btn(
+                    "bot-estop-disengage-btn",
+                    "解除急停",
+                    None,
+                    false,
+                    t,
+                    move |s| s.set_host_estop(hid.clone(), false, None),
+                )),
+        )
+        .child(hairline(t.hairline).w_full())
+}
+
+fn build_bot_approval_card(
+    host_id: &HostId,
+    req: &PendingRequestView,
+    full_width_page: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let approval = req.approval.as_ref();
+    let tool_name = approval
+        .map(|a| a.tool_name.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("工具调用");
+    let title = approval
+        .and_then(|a| a.summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("允许 {tool_name}：{s}？"))
+        .unwrap_or_else(|| format!("允许执行 {tool_name}？"));
+    // P0-10 / D6: Never hide non-shell MCP tool inputs; pretty-print `approval.input` through a
+    // bounded `io::Write` adapter so multi-megabyte JSON payloads stop serializing immediately at
+    // the preview cap without allocating huge temporary strings on the UI thread.
+    const MAX_PREVIEW_CHARS: usize = 4096;
+    fn format_bounded_pretty_json<T: serde::Serialize>(
+        value: &T,
+        max_chars: usize,
+    ) -> Option<String> {
+        struct BoundedWriter {
+            buf: Vec<u8>,
+            byte_cap: usize,
+            truncated: bool,
+        }
+        impl std::io::Write for BoundedWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.truncated {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "preview cap reached",
+                    ));
+                }
+                let remaining = self.byte_cap.saturating_sub(self.buf.len());
+                if data.len() > remaining {
+                    self.buf.extend_from_slice(&data[..remaining]);
+                    self.truncated = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "preview cap reached",
+                    ));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let byte_cap = max_chars.saturating_mul(4);
+        let mut writer = BoundedWriter {
+            buf: Vec::with_capacity(byte_cap.min(8192)),
+            byte_cap,
+            truncated: false,
+        };
+        let _written = serde_json::to_writer_pretty(&mut writer, value);
+        // Trim any partial trailing UTF-8 sequence if truncated mid-codepoint.
+        let mut valid_len = writer.buf.len();
+        while valid_len > 0 && std::str::from_utf8(&writer.buf[..valid_len]).is_err() {
+            valid_len -= 1;
+        }
+        let text = String::from_utf8_lossy(&writer.buf[..valid_len]).into_owned();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+            return None;
+        }
+        if writer.truncated || text.chars().count() > max_chars {
+            let mut out: String = text.chars().take(max_chars).collect();
+            out.push_str("\n…（已截断，完整内容请查看工具详情）");
+            Some(out)
+        } else {
+            Some(text)
+        }
+    }
+    struct BorrowedExtraMap<'a>(Vec<(&'a str, &'a serde_json::Value)>);
+    impl serde::Serialize for BorrowedExtraMap<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+            for (k, v) in &self.0 {
+                map.serialize_entry(k, v)?;
+            }
+            map.end()
+        }
+    }
+    let detail_preview = approval
+        .and_then(|a| a.command.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut base = if s.chars().count() > MAX_PREVIEW_CHARS {
+                let mut out: String = s.chars().take(MAX_PREVIEW_CHARS).collect();
+                out.push_str("\n…（已截断，完整内容请查看工具详情）");
+                out
+            } else {
+                s.to_owned()
+            };
+            // Lazily format extra input fields ONLY for shell commands, borrowing values without
+            // cloning large JSON payloads.
+            let extra_preview = approval.and_then(|a| a.input.as_ref()).and_then(|v| {
+                if let Some(obj) = v.as_object() {
+                    let entries: Vec<(&str, &serde_json::Value)> = obj
+                        .iter()
+                        .filter(|(k, _)| {
+                            !matches!(
+                                k.to_ascii_lowercase().as_str(),
+                                "command" | "description" | "timeout"
+                            )
+                        })
+                        .map(|(k, val)| (k.as_str(), val))
+                        .collect();
+                    if entries.is_empty() {
+                        None
+                    } else {
+                        format_bounded_pretty_json(
+                            &BorrowedExtraMap(entries),
+                            MAX_PREVIEW_CHARS / 2,
+                        )
+                    }
+                } else if !v.is_null() {
+                    format_bounded_pretty_json(v, MAX_PREVIEW_CHARS / 2)
+                } else {
+                    None
+                }
+            });
+            if let Some(extra) = extra_preview {
+                base.push_str("\n\n附加参数：\n");
+                base.push_str(&extra);
+            }
+            base
+        })
+        .or_else(|| {
+            approval
+                .and_then(|a| a.input.as_ref())
+                .and_then(|v| format_bounded_pretty_json(v, MAX_PREVIEW_CHARS))
+        })
+        .unwrap_or_else(|| format!("工具：{tool_name}"));
+
+    let hid_once = host_id.clone();
+    let rid_once = req.id.clone();
+    let hid_sess = host_id.clone();
+    let rid_sess = req.id.clone();
+    let hid_deny = host_id.clone();
+    let rid_deny = req.id.clone();
+
+    let mut card = col()
+        .key(format!("bot-approval-card-{}", req.id.0))
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::HAND, 15.0).color(t.warning))
+                .child(
+                    text(title)
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary)
+                        .grow(1.0)
+                        .wrap(),
+                ),
+        );
+    if !full_width_page {
+        card = card.max_w(TRANSCRIPT_DOCK_W);
+    }
+
+    if !detail_preview.is_empty() {
+        card = card.child(
+            col()
+                .key(format!("bot-approval-preview-{}", req.id.0))
+                .w_full()
+                .max_h(220.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text(detail_preview)
+                        .font(t.ty_cv_mono)
+                        .color(t.text_primary)
+                        .wrap()
+                        .selectable(true)
+                        .selection_color(t.selection_bg),
+                ),
+        );
+    }
+
+    let mut actions = row().w_full().justify_end().gap(8.0).center_y();
+    actions = actions.child(quiet_text_btn(
+        format!("bot-approval-deny-{}", req.id.0),
+        "拒绝",
+        t.danger,
+        t,
+        move |s| {
+            s.send_bridge(BridgeCommand::RespondApproval {
+                host_id: hid_deny.clone(),
+                request_id: rid_deny.clone(),
+                decision: ProtoApprovalDecision::Deny,
+                reason: None,
+            });
+        },
+    ));
+    if req
+        .approval
+        .as_ref()
+        .is_some_and(|a| a.allows_session_grant)
+    {
+        actions = actions.child(pill_secondary_btn(
+            format!("bot-approval-session-{}", req.id.0),
+            "会话内允许",
+            None,
+            false,
+            t,
+            move |s| {
+                s.send_bridge(BridgeCommand::RespondApproval {
+                    host_id: hid_sess.clone(),
+                    request_id: rid_sess.clone(),
+                    decision: ProtoApprovalDecision::AllowForSession,
+                    reason: None,
+                });
+            },
+        ));
+    }
+    actions = actions.child(pill_primary_btn(
+        format!("bot-approval-once-{}", req.id.0),
+        "允许一次",
+        t,
+        move |s| {
+            s.send_bridge(BridgeCommand::RespondApproval {
+                host_id: hid_once.clone(),
+                request_id: rid_once.clone(),
+                decision: ProtoApprovalDecision::AllowOnce,
+                reason: None,
+            });
+        },
+    ));
+
+    card.child(actions)
+}
+
+fn build_bot_question_card(
+    host_id: &HostId,
+    req: &PendingRequestView,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let questions = req.questions.clone().unwrap_or_default();
+    let mut card = col()
+        .key(format!("bot-question-card-{}", req.id.0))
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::BOT, 15.0).color(t.primary_bg))
+                .child(
+                    text("Bot 需要你回答问题以继续")
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                ),
+        );
+    if !state.appearance.full_width_page {
+        card = card.max_w(TRANSCRIPT_DOCK_W);
+    }
+
+    for q in &questions {
+        let mut q_block = col()
+            .key(format!("bot-question-item-{}-{}", req.id.0, q.id))
+            .w_full()
+            .gap(6.0);
+        if let Some(header) = q.header.as_deref().filter(|s| !s.trim().is_empty()) {
+            q_block = q_block.child(
+                text(header.to_owned())
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            );
+        }
+        q_block = q_block.child(
+            text(q.question.clone())
+                .font(t.ty_ui)
+                .color(t.text_body)
+                .wrap(),
+        );
+        if !q.options.is_empty() {
+            let selected_labels = state
+                .bots
+                .pending_question_selected
+                .get(&q.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut opts_row = row().w_full().gap(6.0).center_y().scroll_x();
+            for (opt_idx, opt) in q.options.iter().enumerate() {
+                let is_sel = selected_labels.iter().any(|s| s == &opt.label);
+                let qid = q.id.clone();
+                let lbl = opt.label.clone();
+                let multi = q.multi_select;
+                let mut chip = el()
+                    .key(format!("bot-q-opt-{}-{}-{opt_idx}", req.id.0, q.id))
+                    .role("button")
+                    .cursor(t.interactive_cursor())
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(if is_sel { t.selected } else { t.content_bg })
+                    .border(0.5, t.control_border)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.toggle_bot_question_option(&qid, &lbl, multi);
+                    })
+                    .child(text(opt.label.clone()).font(t.ty_caption).color(if is_sel {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    }));
+                if !is_sel {
+                    chip = chip.hover(t.hover).press(t.selected);
+                }
+                opts_row = opts_row.child(instant_interactive(chip));
+            }
+            q_block = q_block.child(opts_row);
+        }
+
+        let empty_edit = TextEdit::new("");
+        let edit_ref = state
+            .bots
+            .pending_question_custom
+            .get(&q.id)
+            .unwrap_or(&empty_edit);
+        let qid_edit = q.id.clone();
+        q_block = q_block.child(
+            el().w_full()
+                .h(32.0)
+                .px(10.0)
+                .radius(16.0)
+                .center_y()
+                .fill(t.settings_input_bg)
+                .border(0.5, t.control_border)
+                .child(
+                    TextInput::new(edit_ref)
+                        .plain()
+                        .label("自定义回答")
+                        .placeholder("或输入自定义回答…")
+                        .text_style(t.ty_caption)
+                        .height(26.0)
+                        .width(None)
+                        .on_edit(move |s: &mut DesktopState| {
+                            s.bots
+                                .pending_question_custom
+                                .entry(qid_edit.clone())
+                                .or_insert_with(|| TextEdit::new(""))
+                        })
+                        .build(&t.kit),
+                ),
+        );
+        card = card.child(q_block);
+    }
+
+    let hid_submit = host_id.clone();
+    let rid_submit = req.id.clone();
+    let qs_submit = questions;
+    card.child(row().w_full().justify_end().child(pill_primary_btn(
+        format!("bot-question-submit-{}", req.id.0),
+        "提交回答",
+        t,
+        move |s| {
+            s.submit_bot_pending_question(hid_submit.clone(), rid_submit.clone(), qs_submit.clone())
+        },
+    )))
+}
+
+fn build_archived_thread_banner(
+    thread_id: pigcode_protocol::ThreadId,
+    full_width_page: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let mut bar = row()
+        .key("bot-archived-thread-banner")
+        .w_full()
+        .min_h(44.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(14.0)
+        .fill(t.field_bg)
+        .border(0.5, t.hairline)
+        .child(
+            text("此侧线程已归档")
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .grow(1.0),
+        )
+        .child(pill_secondary_btn(
+            "bot-archived-banner-restore-btn",
+            "恢复侧线程",
+            None,
+            false,
+            t,
+            move |s| s.archive_bot_side_task(thread_id.clone(), false),
+        ));
+    if !full_width_page {
+        bar = bar.max_w(TRANSCRIPT_DOCK_W);
+    }
+    bar
+}
+
+fn build_needs_you_card(
+    item: &BotItemSummary,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let item_composite_key = (item.host_id.clone(), item.id.clone());
+    let item_key = format!("{}-{}", item.host_id.0, item.id.0);
+    let snooze_trigger_key = format!("bot-item-snooze-btn-{item_key}");
+    let snooze_open = state.bots.snooze_menu_item_id.as_ref() == Some(&item_composite_key);
+
+    let item_key_snooze = item_composite_key.clone();
+    let mut snooze_btn = row()
+        .key(snooze_trigger_key.clone())
+        .role("button")
+        .label("延后处理")
+        .cursor(t.interactive_cursor())
+        .h(26.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .radius(7.0)
+        .fill(if snooze_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut DesktopState| {
+            let currently_open = s.bots.snooze_menu_item_id.as_ref() == Some(&item_key_snooze);
+            s.close_all_bot_popovers();
+            if !currently_open {
+                s.bots.snooze_menu_item_id = Some(item_key_snooze.clone());
+            }
+        })
+        .child(icon(&icons::CLOCK, 12.0).color(t.text_muted))
+        .child(text("延后").font(t.ty_small).color(t.text_secondary))
+        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(t.text_muted));
+    if !snooze_open {
+        snooze_btn = snooze_btn.hover(t.hover).press(t.selected);
+    }
+
+    if snooze_open {
+        layer.push(scrim::<DesktopState>("bot-snooze-scrim", |s| {
+            s.bots.snooze_menu_item_id = None;
+        }));
+        let mut menu_col = col().w(128.0).padding(5.0).gap(2.0);
+        for &(label, mins) in &[("15 分钟", 15u32), ("1 小时", 60u32), ("3 小时", 180u32)] {
+            let hid = item.host_id.clone();
+            let iid = item.id.clone();
+            menu_col = menu_col.child(instant_interactive(
+                row()
+                    .key(format!("bot-snooze-opt-{item_key}-{mins}"))
+                    .role("button")
+                    .cursor(t.interactive_cursor())
+                    .w_full()
+                    .h(28.0)
+                    .px(9.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.snooze_bot_item(hid.clone(), iid.clone(), mins);
+                    })
+                    .child(text(label).font(t.ty_caption).color(t.text_primary)),
+            ));
+        }
+        let surface = popover::raised(&t.kit, menu_col, 10.0)
+            .key(format!("bot-snooze-popover-{item_key}"))
+            .on_press(|_: &mut DesktopState| {});
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            &snooze_trigger_key,
+            Placement::TopEnd,
+            6.0,
+        ));
+    }
+
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().h(20.0)
+                .px(7.0)
+                .radius(10.0)
+                .center()
+                .fill(t.warning.alpha(if t.dark { 0.20 } else { 0.14 }))
+                .child(text("待处理").font(t.ty_small).color(t.warning)),
+        )
+        .child(
+            text(format!("#{}", item.number))
+                .font(t.ty_caption)
+                .color(t.text_muted),
+        )
+        .child(
+            text(item.title.clone())
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(instant_interactive(snooze_btn));
+
+    let prompt_text = item
+        .question
+        .as_ref()
+        .map(|q| q.prompt.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(item.description.as_str());
+
+    let mut card = col()
+        .key(format!("bot-needs-you-card-{item_key}"))
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(t.settings_card_bg)
+        .border(1.0, t.settings_card_border)
+        .child(header);
+
+    if !prompt_text.trim().is_empty() {
+        card = card.child(
+            text(prompt_text.to_owned())
+                .font(t.ty_ui)
+                .color(t.text_body)
+                .wrap(),
+        );
+    }
+
+    // One-click quick options (highlighting `recommended_index` with primary tint).
+    if let Some(q) = &item.question
+        && !q.options.is_empty()
+    {
+        let mut opts_row = row().w_full().gap(8.0).center_y().flex_wrap();
+        for (idx, opt_label) in q.options.iter().enumerate() {
+            let idx_u32 = idx as u32;
+            let is_rec = q.recommended_index == Some(idx_u32);
+            let hid = item.host_id.clone();
+            let iid = item.id.clone();
+            let version = item.version;
+            let display_label = if is_rec {
+                format!("{opt_label}（推荐）")
+            } else {
+                opt_label.clone()
+            };
+            let btn = if is_rec {
+                pill_primary_btn(
+                    format!("bot-item-opt-{item_key}-{idx}"),
+                    display_label,
+                    t,
+                    move |s| {
+                        s.answer_bot_item(hid.clone(), iid.clone(), version, Some(idx_u32), None);
+                    },
+                )
+            } else {
+                pill_secondary_btn(
+                    format!("bot-item-opt-{item_key}-{idx}"),
+                    display_label,
+                    None,
+                    false,
+                    t,
+                    move |s| {
+                        s.answer_bot_item(hid.clone(), iid.clone(), version, Some(idx_u32), None);
+                    },
+                )
+            };
+            opts_row = opts_row.child(btn);
+        }
+        card = card.child(opts_row);
+    }
+
+    // Inline free-text reply bar when allowed.
+    let allow_free = item.question.as_ref().is_none_or(|q| q.allow_free_text);
+    if allow_free {
+        let empty_edit = TextEdit::new("");
+        let edit_ref = state
+            .bots
+            .item_reply_edits
+            .get(&item_composite_key)
+            .unwrap_or(&empty_edit);
+        let key_edit = item_composite_key.clone();
+        let key_send = item_composite_key;
+        let hid_send = item.host_id.clone();
+        let iid_send = item.id.clone();
+        let version_send = item.version;
+
+        let input_wrap = el()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(32.0)
+            .px(10.0)
+            .radius(16.0)
+            .center_y()
+            .fill(t.settings_input_bg)
+            .border(0.5, t.control_border)
+            .child(
+                TextInput::new(edit_ref)
+                    .plain()
+                    .label("自定义回复")
+                    .placeholder("或输入自定义指令回复…")
+                    .text_style(t.ty_caption)
+                    .height(26.0)
+                    .width(None)
+                    .on_edit(move |s: &mut DesktopState| {
+                        s.bots
+                            .item_reply_edits
+                            .entry(key_edit.clone())
+                            .or_insert_with(|| TextEdit::new(""))
+                    })
+                    .build(&t.kit),
+            );
+
+        let reply_btn = pill_secondary_btn(
+            format!("bot-item-reply-btn-{item_key}"),
+            "回复",
+            None,
+            false,
+            t,
+            move |s| {
+                let text = s
+                    .bots
+                    .item_reply_edits
+                    .get(&key_send)
+                    .map(|e| e.text.clone())
+                    .unwrap_or_default();
+                s.answer_bot_item(
+                    hid_send.clone(),
+                    iid_send.clone(),
+                    version_send,
+                    None,
+                    Some(text),
+                );
+            },
+        );
+
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(input_wrap)
+                .child(reply_btn),
+        );
+    }
+
+    card
+}
+
+fn build_pinned_messages_bar(
+    thread_id: &ThreadId,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let pins = state.bots.pinned_messages.get(thread_id)?;
+    if pins.is_empty() {
+        return None;
+    }
+    let latest = pins.last()?;
+    let open = state.bots.pinned_popover_open;
+
+    if open {
+        layer.push(scrim::<DesktopState>("bot-pinned-scrim", |s| {
+            s.bots.pinned_popover_open = false;
+        }));
+        let mut menu = col()
+            .w(320.0)
+            .max_h(260.0)
+            .padding(8.0)
+            .gap(4.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for (idx, pin) in pins.iter().rev().enumerate() {
+            if idx > 0 {
+                menu = menu.child(hairline(t.hairline).w_full());
+            }
+            let tid_rm = thread_id.clone();
+            let mk_rm = pin.message_key.clone();
+            let author_rm = pin.author_name.clone();
+            let prev_rm = pin.preview.clone();
+            menu = menu.child(
+                row()
+                    .key(format!("bot-pinned-item-{}", pin.message_key))
+                    .w_full()
+                    .py(6.0)
+                    .px(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(pin.author_name.clone())
+                                    .font(t.ty_small)
+                                    .color(t.text_muted),
+                            )
+                            .child(
+                                text(pin.preview.clone())
+                                    .font(t.ty_caption)
+                                    .color(t.text_primary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(instant_interactive(
+                        el().key(format!("bot-pinned-unpin-{}", pin.message_key))
+                            .role("button")
+                            .label("取消置顶")
+                            .cursor(t.interactive_cursor())
+                            .size(22.0, 22.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.toggle_bot_pin_message(
+                                    tid_rm.clone(),
+                                    mk_rm.clone(),
+                                    author_rm.clone(),
+                                    prev_rm.clone(),
+                                );
+                            })
+                            .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+                    )),
+            );
+        }
+        let surface = popover::raised(&t.kit, menu, 10.0)
+            .key("bot-pinned-popover")
+            .on_press(|_: &mut DesktopState| {});
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            "bot-pinned-bar-trigger",
+            Placement::BottomStart,
+            4.0,
+        ));
+    }
+
+    let mut trigger_row = row()
+        .key("bot-pinned-bar-trigger")
+        .role("button")
+        .label("查看置顶消息")
+        .cursor(t.interactive_cursor())
+        .w_full()
+        .h(32.0)
+        .px(16.0)
+        .gap(8.0)
+        .center_y()
+        .fill(if open { t.selected } else { t.content_bg })
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.bots.pinned_popover_open;
+            s.close_all_bot_popovers();
+            s.bots.pinned_popover_open = next;
+        })
+        .child(icon(&icons::PIN, 12.0).color(t.text_secondary))
+        .child(
+            text(format!("已置顶 ({})", pins.len()))
+                .font(t.ty_small)
+                .color(t.text_secondary),
+        )
+        .child(
+            text(latest.preview.clone())
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 11.0).color(t.text_muted));
+    if !open {
+        trigger_row = trigger_row.hover(t.hover).press(t.selected);
+    }
+    let trigger = instant_interactive(trigger_row);
+
+    Some(
+        col()
+            .key("bot-pinned-bar")
+            .w_full()
+            .child(trigger)
+            .child(hairline(t.hairline).w_full()),
+    )
+}
+
+fn bot_context_ring_icon(
+    used_pct: Option<f32>,
+    ring_color: Color,
+    track_color: Color,
+    size: f32,
+) -> El {
+    let cx = size * 0.5;
+    let cy = size * 0.5;
+    let stroke_w = 1.6_f32;
+    let r = (size - stroke_w) * 0.5 - 0.5;
+    let segments = 32usize;
+    let full_ring: Vec<[f32; 2]> = (0..segments)
+        .map(|i| {
+            let a =
+                -std::f32::consts::FRAC_PI_2 + (i as f32 / segments as f32) * std::f32::consts::TAU;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect();
+
+    let mut shape = Shape::new().stroke_with(
+        full_ring.clone(),
+        true,
+        stroke_w,
+        LineCap::Round,
+        track_color,
+    );
+    if let Some(pct) = used_pct {
+        let clamped = pct.clamp(0.0, 100.0);
+        if clamped >= 99.5 {
+            shape = shape.stroke_with(full_ring, true, stroke_w, LineCap::Round, ring_color);
+        } else if clamped > 0.0 {
+            let frac = (clamped / 100.0).max(0.05);
+            let steps = ((frac * segments as f32).ceil() as usize).max(5);
+            let sweep = frac * std::f32::consts::TAU;
+            let arc_pts: Vec<[f32; 2]> = (0..=steps)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / steps as f32) * sweep;
+                    [cx + r * a.cos(), cy + r * a.sin()]
+                })
+                .collect();
+            shape = shape.stroke(arc_pts, stroke_w, ring_color);
+        }
+    }
+    canvas(shape).size(size, size).a11y_hidden()
+}
+
+fn format_bot_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn mount_bot_composer_add_menu(t: &PigcodeTheme, layer: &mut Vec<El>) {
+    layer.push(scrim::<DesktopState>("bot-composer-add-scrim", |s| {
+        s.bots.composer_add_menu_open = false;
+    }));
+
+    let menu = col()
+        .w(204.0)
+        .padding(5.0)
+        .gap(2.0)
+        .child(instant_interactive(
+            row()
+                .key("bot-composer-add-files")
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .w_full()
+                .h(32.0)
+                .px(9.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press_tx(|s: &mut DesktopState, tx| {
+                    s.bots.composer_add_menu_open = false;
+                    let options = FileDialogOptions {
+                        title: "选择要发送的图片".into(),
+                        ..Default::default()
+                    }
+                    .filter("图片", &["png", "jpg", "jpeg", "webp", "gif"]);
+                    tx.pick_files(options, |s: &mut DesktopState, result, _tx| match result {
+                        Ok(Some(files)) => {
+                            let _ = s.attach_bot_picked_file_handles(files);
+                        }
+                        Ok(None) => {}
+                        Err(err) => s.show_toast(format!("打开文件选择器失败：{err}")),
+                    });
+                })
+                .child(icon(&icons::FILE_IMAGE, 14.0).color(t.text_secondary))
+                .child(
+                    text("添加图片附件")
+                        .font(t.ty_caption)
+                        .color(t.text_primary),
+                ),
+        ))
+        .child(instant_interactive(
+            row()
+                .key("bot-composer-add-skill")
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .w_full()
+                .h(32.0)
+                .px(9.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.bots.composer_add_menu_open = false;
+                    s.bots.composer_skill_picker_open = true;
+                    s.bots.composer_skill_search_edit.replace_text("");
+                    if let Some((host_id, _)) = s.bots.selected_bot.clone() {
+                        s.ensure_host_skills_loaded(&host_id);
+                    }
+                })
+                .child(icon(&icons::SPARK, 14.0).color(t.text_secondary))
+                .child(
+                    text("插入技能 ($skill)")
+                        .font(t.ty_caption)
+                        .color(t.text_primary),
+                ),
+        ))
+        .child(instant_interactive(
+            row()
+                .key("bot-composer-add-side-thread")
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .w_full()
+                .h(32.0)
+                .px(9.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.bots.composer_add_menu_open = false;
+                    s.open_create_side_task_modal();
+                })
+                .child(icon(&icons::GIT_BRANCH, 14.0).color(t.text_secondary))
+                .child(
+                    text("新建并行侧线程")
+                        .font(t.ty_caption)
+                        .color(t.text_primary),
+                ),
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(instant_interactive(
+            row()
+                .key("bot-composer-new-chat")
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .w_full()
+                .h(32.0)
+                .px(9.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.bots.composer_add_menu_open = false;
+                    s.bots.clear_confirmations();
+                    s.bots.clear_history_modal_open = true;
+                })
+                .child(icon(&icons::REFRESH, 13.5).color(t.text_secondary))
+                .child(text("开启新对话").font(t.ty_caption).color(t.text_primary)),
+        ));
+
+    let surface = popover::raised(&t.kit, menu, 10.0)
+        .key("bot-composer-add-popover")
+        .on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "bot-composer-add-btn",
+        Placement::TopStart,
+        8.0,
+    ));
+}
+
+fn mount_bot_composer_skill_picker(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    layer.push(scrim::<DesktopState>("bot-composer-skill-scrim", |s| {
+        s.bots.composer_skill_picker_open = false;
+    }));
+
+    let q = state
+        .bots
+        .composer_skill_search_edit
+        .text
+        .trim()
+        .to_ascii_lowercase();
+    let bot_skills: Vec<_> = state
+        .bots
+        .selected_bot
+        .as_ref()
+        .map(|(hid, bid)| {
+            state
+                .store
+                .bots()
+                .skills_for_bot(hid, bid)
+                .iter()
+                .filter(|sk| {
+                    q.is_empty()
+                        || sk.slug.to_ascii_lowercase().contains(&q)
+                        || sk.name.to_ascii_lowercase().contains(&q)
+                        || sk.description.to_ascii_lowercase().contains(&q)
+                })
+                .take(12)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let global_skills_slice = state
+        .bots
+        .selected_bot
+        .as_ref()
+        .map(|(hid, _)| state.global_skills_for_host(hid))
+        .unwrap_or(state.settings.skills.as_slice());
+    let skills: Vec<_> = global_skills_slice
+        .iter()
+        .filter(|sk| {
+            q.is_empty()
+                || sk.name.to_ascii_lowercase().contains(&q)
+                || sk.description.to_ascii_lowercase().contains(&q)
+        })
+        .take(24)
+        .collect();
+
+    let search = el()
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .radius(8.0)
+        .center_y()
+        .fill(t.field_bg)
+        .child(
+            TextInput::new(&state.bots.composer_skill_search_edit)
+                .plain()
+                .label("搜索技能")
+                .placeholder("搜索技能名称或描述…")
+                .leading_icon(&icons::SEARCH)
+                .text_style(t.ty_caption)
+                .height(24.0)
+                .width(None)
+                .on_edit(|s: &mut DesktopState| &mut s.bots.composer_skill_search_edit)
+                .build(&t.kit),
+        );
+
+    let mut list = col().w_full().max_h(220.0).gap(2.0).scroll(ScrollSpec {
+        stick_bottom: false,
+    });
+
+    if bot_skills.is_empty() && skills.is_empty() {
+        list = list.child(
+            el().px(8.0)
+                .py(12.0)
+                .child(text("暂无匹配技能").font(t.ty_caption).color(t.text_muted)),
+        );
+    } else {
+        for bsk in bot_skills {
+            let skill_id = format!("bot-skill:{}", bsk.slug);
+            let selected = state.bots.composer_skills.iter().any(|r| r.id == skill_id);
+            let bsk_clone = bsk.clone();
+            let mut item = row()
+                .key(format!("bot-home-skill-pick-{}", bsk.slug))
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.attach_bot_home_skill_to_composer(&bsk_clone);
+                })
+                .child(icon(&icons::BOT, 13.0).color(t.text_secondary))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.5)
+                        .child(
+                            text(format!("${} · 专属", bsk.slug))
+                                .font(t.ty_caption)
+                                .color(t.text_primary)
+                                .truncate(),
+                        )
+                        .children((!bsk.description.trim().is_empty()).then(|| {
+                            text(bsk.description.clone())
+                                .font(t.ty_small)
+                                .color(t.text_muted)
+                                .truncate()
+                        })),
+                );
+            if selected {
+                item = item.child(icon(&icons::CHECK, 12.0).color(t.text_primary));
+            } else {
+                item = item.hover(t.hover).press(t.selected);
+            }
+            list = list.child(instant_interactive(item));
+        }
+        for sk in skills {
+            let selected = state.bots.composer_skills.iter().any(|r| r.id == sk.id);
+            let sk_clone = sk.clone();
+            let mut item = row()
+                .key(format!("bot-skill-pick-{}", sk.id))
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.attach_bot_composer_skill(&sk_clone);
+                })
+                .child(icon(&icons::SPARK, 13.0).color(t.text_secondary))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.5)
+                        .child(
+                            text(format!("${}", sk.name))
+                                .font(t.ty_caption)
+                                .color(t.text_primary)
+                                .truncate(),
+                        )
+                        .children((!sk.description.trim().is_empty()).then(|| {
+                            text(sk.description.clone())
+                                .font(t.ty_small)
+                                .color(t.text_muted)
+                                .truncate()
+                        })),
+                );
+            if selected {
+                item = item.child(icon(&icons::CHECK, 12.0).color(t.text_primary));
+            } else {
+                item = item.hover(t.hover).press(t.selected);
+            }
+            list = list.child(instant_interactive(item));
+        }
+    }
+
+    let body = col()
+        .w(276.0)
+        .padding(8.0)
+        .gap(8.0)
+        .child(search)
+        .child(list);
+    let surface = popover::raised(&t.kit, body, 12.0)
+        .key("bot-composer-skill-popover")
+        .on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "bot-composer-add-btn",
+        Placement::TopStart,
+        8.0,
+    ));
+}
+
+fn mount_bot_composer_context_popover(
+    usage: Option<&pigcode_protocol::ThreadContextUsage>,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    layer.push(scrim::<DesktopState>("bot-composer-ctx-scrim", |s| {
+        s.bots.composer_context_popover_open = false;
+    }));
+
+    let mut body = col().w(240.0).padding(12.0).gap(10.0);
+    body = body.child(
+        row().w_full().center_y().child(
+            text("对话上下文")
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .grow(1.0),
+        ),
+    );
+
+    if let Some(u) = usage {
+        let pct_str = u
+            .context_window
+            .filter(|&w| w > 0)
+            .map(|w| {
+                let pct = ((u.context_used_tokens as f64 / w as f64) * 100.0).clamp(0.0, 100.0);
+                format!(
+                    "{} / {} ({:.0}%)",
+                    format_bot_tokens(u.context_used_tokens),
+                    format_bot_tokens(w),
+                    pct.round()
+                )
+            })
+            .unwrap_or_else(|| format!("{} tokens", format_bot_tokens(u.context_used_tokens)));
+        body = body
+            .child(text(pct_str).font(t.ty_caption).color(t.text_secondary))
+            .child(
+                text(format!(
+                    "累计输入 {} · 输出 {}",
+                    format_bot_tokens(u.total_input_tokens),
+                    format_bot_tokens(u.total_output_tokens)
+                ))
+                .font(t.ty_small)
+                .color(t.text_muted),
+            );
+    } else {
+        body = body.child(
+            text("当前对话上下文很轻，尚无高占用。")
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+        );
+    }
+
+    body = body
+        .child(hairline(t.hairline).w_full())
+        .child(row().w_full().justify_end().child(pill_secondary_btn(
+            "bot-composer-compact-btn",
+            "压缩上下文",
+            Some(&icons::REFRESH),
+            false,
+            t,
+            |s| s.compact_active_bot_thread(),
+        )));
+
+    let surface = popover::raised(&t.kit, body, 12.0)
+        .key("bot-composer-context-popover")
+        .on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "bot-composer-context-btn",
+        Placement::TopEnd,
+        8.0,
+    ));
+}
+
+fn build_bot_composer(
+    bot: &BotSummary,
+    active_tid: Option<&ThreadId>,
+    running: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let placeholder = if running {
+        match state.bots.busy_message_mode {
+            RunningSendMode::Queue => {
+                format!("回复进行中，继续输入以加入 {} 的待发队列…", bot.name)
+            }
+            RunningSendMode::Steer => format!("回复进行中，发送将中断并插话给 {}…", bot.name),
+        }
+    } else {
+        format!("发消息给 {}", bot.name)
+    };
+    let has_text = !state.bots.chat_composer_edit.text.trim().is_empty();
+    let has_images = !state.bots.composer_images.is_empty();
+    let has_skills = !state.bots.composer_skills.is_empty();
+    let has_input = has_text || has_images || has_skills;
+
+    let add_open = state.bots.composer_add_menu_open || state.bots.composer_skill_picker_open;
+    let mut add_btn = el()
+        .key("bot-composer-add-btn")
+        .role("button")
+        .label("添加附件、技能或新建对话")
+        .help("添加附件、技能或新建对话")
+        .help_above()
+        .cursor(t.interactive_cursor())
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .fill(if add_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.bots.composer_add_menu_open;
+            s.close_all_bot_popovers();
+            s.bots.composer_add_menu_open = next;
+        })
+        .child(icon(&icons::PLUS, 15.0).color(t.text_secondary));
+    if !add_open {
+        add_btn = add_btn.hover(t.hover).press(t.selected);
+    }
+
+    if state.bots.composer_add_menu_open {
+        mount_bot_composer_add_menu(t, layer);
+    } else if state.bots.composer_skill_picker_open {
+        mount_bot_composer_skill_picker(state, t, layer);
+    }
+
+    let editor = TextArea::new(&state.bots.chat_composer_edit)
+        .plain()
+        .label("Bot 对话输入框")
+        .placeholder(placeholder)
+        .auto_grow(1, 5)
+        .width(None)
+        .on_edit(|s: &mut DesktopState| &mut s.bots.chat_composer_edit)
+        .on_key(move |s: &mut DesktopState, ev, _tx| {
+            if ev.key == Key::Enter
+                && !ev.mods.shift
+                && !ev.mods.alt
+                && s.bots.chat_composer_edit.preedit().is_none()
+            {
+                s.send_bot_chat_message();
+                return true;
+            }
+            false
+        })
+        .build(&t.kit)
+        .key("bot-chat-composer-input");
+
+    // Context usage circular ring (OpenBot right-side ring before send button).
+    let ctx_usage = state.active_bot_thread_context_usage();
+    let ctx_pct = ctx_usage.as_ref().and_then(|u| {
+        u.context_window
+            .filter(|&w| w > 0)
+            .map(|w| ((u.context_used_tokens as f64 / w as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    });
+    let ctx_open = state.bots.composer_context_popover_open;
+    let ring_color = match ctx_pct {
+        Some(p) if p >= 85.0 => t.danger,
+        Some(p) if p >= 70.0 => t.warning,
+        _ => t.text_secondary,
+    };
+    let track_color = t.text_muted.alpha(if t.dark { 0.28 } else { 0.22 });
+    let mut ctx_btn = el()
+        .key("bot-composer-context-btn")
+        .role("button")
+        .label("查看上下文用量")
+        .help("上下文用量")
+        .help_above()
+        .cursor(t.interactive_cursor())
+        .size(28.0, 28.0)
+        .radius(14.0)
+        .center()
+        .fill(if ctx_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.bots.composer_context_popover_open;
+            s.close_all_bot_popovers();
+            s.bots.composer_context_popover_open = next;
+        })
+        .child(bot_context_ring_icon(
+            ctx_pct,
+            ring_color,
+            track_color,
+            16.0,
+        ));
+    if !ctx_open {
+        ctx_btn = ctx_btn.hover(t.hover).press(t.selected);
+    }
+    if ctx_open {
+        mount_bot_composer_context_popover(ctx_usage.as_ref(), t, layer);
+    }
+
+    let mut right_controls = row()
+        .gap(5.0)
+        .center_y()
+        .child(instant_interactive(ctx_btn));
+
+    if running {
+        right_controls = right_controls.child(instant_interactive(
+            el().key("bot-chat-stop-btn")
+                .role("button")
+                .label("停止运行")
+                .help("停止运行")
+                .help_above()
+                .cursor(t.interactive_cursor())
+                .size(30.0, 30.0)
+                .radius(15.0)
+                .center()
+                .fill(t.danger)
+                .on_press(|s: &mut DesktopState| s.interrupt_bot_chat_run())
+                .child(icon(&icons::STOP_CIRCLE, 15.0).color(Color::WHITE)),
+        ));
+    }
+    if !running || has_input {
+        right_controls = right_controls.child(instant_interactive(
+            el().key("bot-chat-send-btn")
+                .role("button")
+                .label("发送消息")
+                .help(if running {
+                    match state.bots.busy_message_mode {
+                        RunningSendMode::Queue => "加入待发队列",
+                        RunningSendMode::Steer => "中断并插话发送",
+                    }
+                } else {
+                    "发送消息"
+                })
+                .help_above()
+                .cursor(t.interactive_cursor())
+                .size(30.0, 30.0)
+                .radius(15.0)
+                .center()
+                .fill(if has_input { t.primary_bg } else { t.field_bg })
+                .on_press(|s: &mut DesktopState| s.send_bot_chat_message())
+                .child(icon(&icons::ARROW_UP, 14.5).color(if has_input {
+                    t.primary_fg
+                } else {
+                    t.text_muted
+                })),
+        ));
+    }
+
+    let has_stack_top = state.bots.reply_quote.is_some()
+        || !state.bots.composer_skills.is_empty()
+        || !state.bots.composer_images.is_empty();
+
+    let mut card = col()
+        .key("bot-chat-composer-card")
+        .w_full()
+        .radius(if has_stack_top { 18.0 } else { 22.0 })
+        .fill(t.composer_bg)
+        .border(0.5, t.control_border);
+
+    // 1. Optional ReplyQuote banner inside composer shell.
+    if let Some(quote) = &state.bots.reply_quote {
+        card = card
+            .child(
+                row()
+                    .key("bot-composer-reply-quote")
+                    .w_full()
+                    .px(12.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&icons::REPLY, 12.5).color(t.text_muted))
+                    .child(
+                        text(format!("回复 {}：{}", quote.author_name, quote.preview))
+                            .font(t.ty_caption)
+                            .color(t.text_secondary)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(instant_interactive(
+                        el().key("bot-composer-reply-clear")
+                            .role("button")
+                            .label("取消引用")
+                            .cursor(t.interactive_cursor())
+                            .size(20.0, 20.0)
+                            .radius(10.0)
+                            .center()
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press(|s: &mut DesktopState| s.clear_bot_reply_quote())
+                            .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+                    )),
+            )
+            .child(hairline(t.hairline).w_full());
+    }
+
+    // 2. Optional attached images & `$skill` chips strip inside composer shell.
+    if !state.bots.composer_images.is_empty() || !state.bots.composer_skills.is_empty() {
+        let mut strip = row()
+            .key("bot-composer-attachments-strip")
+            .w_full()
+            .px(12.0)
+            .pt(8.0)
+            .pb(4.0)
+            .gap(6.0)
+            .flex_wrap()
+            .center_y();
+
+        for (idx, draft) in state.bots.composer_images.iter().enumerate() {
+            let preview_img = state
+                .composer_image_handles
+                .get(&draft.local_id)
+                .filter(|img| img.is_ready());
+            let mut tile = el()
+                .key(format!("bot-composer-img-{}", draft.local_id))
+                .size(44.0, 44.0)
+                .radius(8.0)
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .clip_rounded(8.0);
+            if let Some(handle) = preview_img {
+                tile = tile.child(
+                    el().w_full()
+                        .h_full()
+                        .pixels_fit(handle.pixels(), SurfaceFit::Fill),
+                );
+            } else {
+                tile = tile
+                    .center()
+                    .child(icon(&icons::FILE_IMAGE, 16.0).color(t.text_muted));
+            }
+            strip = strip.child(
+                el().size(48.0, 48.0)
+                    .center()
+                    .child(tile)
+                    .child(instant_interactive(
+                        el().key(format!("bot-composer-img-rm-{idx}"))
+                            .pin(Some(0.0), Some(0.0), None, None)
+                            .role("button")
+                            .label("移除图片")
+                            .cursor(t.interactive_cursor())
+                            .size(16.0, 16.0)
+                            .radius(8.0)
+                            .fill(t.text_primary)
+                            .center()
+                            .on_press(move |s: &mut DesktopState| s.remove_bot_composer_image(idx))
+                            .child(icon(&icons::CLOSE, 9.5).color(t.content_bg)),
+                    )),
+            );
+        }
+
+        for (idx, sk) in state.bots.composer_skills.iter().enumerate() {
+            strip = strip.child(
+                row()
+                    .key(format!("bot-composer-skill-chip-{}", sk.id))
+                    .h(24.0)
+                    .pl(8.0)
+                    .pr(5.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(t.selected)
+                    .child(icon(&icons::SPARK, 11.0).color(t.text_secondary))
+                    .child(
+                        text(format!("${}", sk.name))
+                            .font(t.ty_small)
+                            .color(t.text_primary),
+                    )
+                    .child(instant_interactive(
+                        el().key(format!("bot-composer-skill-rm-{idx}"))
+                            .role("button")
+                            .label("移除技能")
+                            .cursor(t.interactive_cursor())
+                            .size(16.0, 16.0)
+                            .radius(8.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| s.remove_bot_composer_skill(idx))
+                            .child(icon(&icons::CLOSE, 9.5).color(t.text_muted)),
+                    )),
+            );
+        }
+
+        card = card.child(strip);
+    }
+
+    // 3. Main input row: `+` | editor | context ring | send/stop
+    card = card.child(
+        row()
+            .w_full()
+            .min_h(44.0)
+            .pl(7.0)
+            .pr(7.0)
+            .py(6.5)
+            .gap(8.0)
+            .center_y()
+            .child(instant_interactive(add_btn))
+            .child(el().grow(1.0).shrink().min_w(0.0).child(editor))
+            .child(right_controls),
+    );
+
+    // Wrap optional queued messages above the composer shell.
+    let queued = active_tid
+        .and_then(|tid| {
+            state
+                .bots
+                .queued_messages
+                .get(&(bot.host_id.clone(), tid.clone()))
+        })
+        .filter(|q| !q.is_empty());
+
+    let mut wrapper = col().w_full().gap(6.0);
+    if let (Some(tid), Some(items)) = (active_tid, queued) {
+        for (idx, qm) in items.iter().enumerate() {
+            let hid_cancel = bot.host_id.clone();
+            let tid_cancel = tid.clone();
+            let preview_label = if qm.images.is_empty() {
+                format!("待发队列：{}", qm.text)
+            } else if qm.text.is_empty() {
+                format!("待发队列：[{} 张图片]", qm.images.len())
+            } else {
+                format!("待发队列（含 {} 张图）：{}", qm.images.len(), qm.text)
+            };
+            wrapper = wrapper.child(
+                row()
+                    .key(format!("bot-queued-msg-{idx}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(t.field_bg)
+                    .child(icon(&icons::CLOCK, 12.0).color(t.text_muted))
+                    .child(
+                        text(preview_label)
+                            .font(t.ty_caption)
+                            .color(t.text_secondary)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(instant_interactive(
+                        el().key(format!("bot-queued-cancel-{idx}"))
+                            .role("button")
+                            .label("取消排队消息")
+                            .cursor(t.interactive_cursor())
+                            .size(20.0, 20.0)
+                            .radius(10.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.cancel_bot_queued_message(&hid_cancel, &tid_cancel, idx);
+                            })
+                            .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+                    )),
+            );
+        }
+    }
+    wrapper = wrapper.child(card);
+
+    if !state.appearance.full_width_page {
+        wrapper = wrapper.max_w(TRANSCRIPT_DOCK_W);
+    }
+    wrapper
+}

@@ -16,9 +16,10 @@ import 'new_thread_sheet.dart';
 /// Mobile Projects & Threads screen following Pigcode's Graphite Monochrome +
 /// 0.5px Hairline design language (strictly hiding host filesystem `rootPath`).
 class SidebarPage extends ConsumerWidget {
-  const SidebarPage({super.key, this.onNavigateToHosts});
+  const SidebarPage({super.key, this.onNavigateToHosts, this.isBotThread});
 
   final VoidCallback? onNavigateToHosts;
+  final bool Function(ThreadId threadId)? isBotThread;
 
   Future<void> _openThread(BuildContext context, ThreadSummary thread) async {
     await Navigator.of(context).push<void>(
@@ -342,8 +343,16 @@ class SidebarPage extends ConsumerWidget {
       );
     }
 
-    final groups = sidebar.groupedThreads;
+    final filterBotThread = isBotThread;
+    final groups = filterBotThread == null
+        ? sidebar.groupedThreads
+        : sidebar.groupedThreadsExcluding(filterBotThread);
     final now = ref.read(clockProvider)();
+    final nonBotPendingApprovals = filterBotThread == null
+        ? approval.allPending
+        : approval.allPending
+              .where((request) => !filterBotThread(request.threadId))
+              .toList(growable: false);
 
     return RefreshIndicator(
       color: c.primaryBg,
@@ -390,11 +399,11 @@ class SidebarPage extends ConsumerWidget {
               ),
             ),
           ],
-          if (approval.pendingCount > 0)
+          if (nonBotPendingApprovals.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
               child: _GlobalPendingBanner(
-                pendingRequests: approval.allPending,
+                pendingRequests: nonBotPendingApprovals,
                 onOpenRequest: (request) {
                   final summary = sidebar.findThread(request.threadId);
                   unawaited(

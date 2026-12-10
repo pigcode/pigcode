@@ -91,10 +91,16 @@ import UserNotifications
       isDartReady = true
       UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
         DispatchQueue.main.async {
+          let isEphemeral: Bool
+          if #available(iOS 14.0, *) {
+            isEphemeral = settings.authorizationStatus == .ephemeral
+          } else {
+            isEphemeral = false
+          }
           let granted =
             settings.authorizationStatus == .authorized
             || settings.authorizationStatus == .provisional
-            || settings.authorizationStatus == .ephemeral
+            || isEphemeral
           if granted {
             UIApplication.shared.registerForRemoteNotifications()
           }

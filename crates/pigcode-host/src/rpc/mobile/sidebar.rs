@@ -41,7 +41,11 @@ pub(crate) async fn handle_host_status(
         Ok(count) => count,
         Err(err) => return map_storage_error(id, err),
     };
-    let pending_requests = match inner.storage.count_pending_requests().await {
+    let pending_requests = match inner
+        .storage
+        .count_pending_requests_excluding_bot_channels()
+        .await
+    {
         Ok(count) => count,
         Err(err) => return map_storage_error(id, err),
     };

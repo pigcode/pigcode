@@ -26,13 +26,13 @@ use crate::ui::theme::{HostDotColor, PigcodeTheme, hex_rgba};
 pub fn build_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     match state.nav {
         PrimaryNav::Home => build_work_sidebar(state, t, layer),
+        PrimaryNav::Bots => crate::ui::bots::list::build_bot_list(state, t, layer),
         PrimaryNav::Usage => el().w_full().h_full().fill(t.pane_bg),
         PrimaryNav::Settings => build_settings_sidebar(state, t),
     }
 }
 
 fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let schedules_active = matches!(state.home_view, HomeView::Schedules);
     let new_thread_sc = if cfg!(target_os = "macos") {
         "⌘N"
     } else {
@@ -40,8 +40,8 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
     };
 
     // Fixed top navigation matching legacy `WorkspaceSidebarHead` (`workspace-sidebar-layout.tsx`):
-    // `新会话` is an action button and NEVER renders an active/selected pill; only `定时任务`
-    // and concrete thread rows carry selected state.
+    // `新会话` is an action; `定时任务` stays inside Home (`HomeView::Schedules`) and highlights when active.
+    let schedules_active = matches!(state.home_view, HomeView::Schedules);
     let fixed_head = col()
         .key("sidebar-fixed-head")
         .w_full()

@@ -130,6 +130,20 @@ pub(crate) async fn worktree_create(inner: &DesktopRpcInner, params: Option<Valu
             )
         })?;
 
+    if inner
+        .deps
+        .storage
+        .is_project_bot_home(&project.id)
+        .await
+        .map_err(map_storage_error)?
+        == Some(true)
+    {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "cannot create a worktree inside an internal Bot home project",
+        ));
+    }
+
     let project_root = project.root_path.as_deref().ok_or_else(|| {
         RpcError::new(
             ErrorCode::InternalError,
@@ -156,6 +170,23 @@ pub(crate) async fn worktree_create(inner: &DesktopRpcInner, params: Option<Valu
                 format!(
                     "thread `{}` does not belong to project `{}`",
                     thread_id.0, project.id.0
+                ),
+            ));
+        }
+        if matches!(
+            inner
+                .deps
+                .storage
+                .get_thread_bot_kind(thread_id)
+                .await
+                .map_err(map_storage_error)?,
+            Some((Some(_), _))
+        ) {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                format!(
+                    "cannot attach a manual worktree to Bot thread `{}`",
+                    thread_id.0
                 ),
             ));
         }
@@ -320,6 +351,20 @@ pub(crate) async fn worktree_remove(inner: &DesktopRpcInner, params: Option<Valu
                 format!("owning project not found: {}", wt.project_id.0),
             )
         })?;
+    if inner
+        .deps
+        .storage
+        .is_project_bot_home(&project.id)
+        .await
+        .map_err(map_storage_error)?
+        == Some(true)
+    {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "cannot remove a worktree inside an internal Bot home project",
+        ));
+    }
+
     let project_root = project.root_path.as_deref().ok_or_else(|| {
         RpcError::new(
             ErrorCode::InternalError,

@@ -17,8 +17,8 @@ use crate::transport::AuthenticatedPeer;
 
 use super::sidebar::{lookup_launch_config, resolve_instance};
 use super::{
-    MobileRpcDispatcher, map_scheduler_error, map_storage_error, parse_required_params, rpc_err,
-    rpc_ok,
+    MobileRpcDispatcher, map_scheduler_error, map_storage_error, parse_required_params,
+    reject_if_bot_channel_thread, rpc_err, rpc_ok,
 };
 
 /// Handles `run.start` with `commandId` idempotent replay, `COMMAND_ID_CONFLICT` detection, and
@@ -103,6 +103,25 @@ pub(crate) async fn handle_run_start(
         Err(err) => return map_storage_error(id, err),
     }
 
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
+
+    let thread = match inner.storage.get_thread(parsed.thread_id.clone()).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return rpc_err(
+                id,
+                ErrorCode::NotFound,
+                format!("thread not found: {}", parsed.thread_id.0),
+            );
+        }
+        Err(err) => return map_storage_error(id, err),
+    };
+    if thread.is_archived() {
+        return rpc_err(id, ErrorCode::Conflict, "会话已归档，无法继续运行");
+    }
+
     let (agent_id, instance_id, launch_config) = match parsed.instance_id.as_deref() {
         Some(requested_instance_id) => match resolve_instance(dispatcher, requested_instance_id) {
             Ok(resolved) => (
@@ -113,18 +132,10 @@ pub(crate) async fn handle_run_start(
             Err(rpc_error) => return RpcMessage::Failure(RpcFailure::new(id, rpc_error)),
         },
         None => {
-            let thread = match inner.storage.get_thread(parsed.thread_id.clone()).await {
-                Ok(Some(record)) => record,
-                Ok(None) => {
-                    return rpc_err(
-                        id,
-                        ErrorCode::NotFound,
-                        format!("thread not found: {}", parsed.thread_id.0),
-                    );
-                }
-                Err(err) => return map_storage_error(id, err),
-            };
-            let cfg = lookup_launch_config(dispatcher, thread.default_instance_id.as_deref());
+            let cfg = lookup_launch_config(dispatcher, thread.default_instance_id.as_deref())
+                .or_else(|| {
+                    lookup_launch_config(dispatcher, Some(thread.default_agent_id.as_str()))
+                });
             (None, None, cfg)
         }
     };
@@ -163,28 +174,57 @@ pub(crate) async fn handle_run_start(
         }
     };
 
-    let started = match inner
-        .scheduler
-        .start_run(StartRunRequest {
-            run_id: None,
-            thread_id: parsed.thread_id,
-            prompt: parsed.text,
-            attachments: turn_attachments,
-            skill_refs: parsed.skill_refs,
-            agent_id,
-            instance_id,
-            model_id: parsed.model_id,
-            permission_mode: parsed.permission_mode,
-            plan_mode: parsed.plan_mode,
-            effort,
-            launch_config,
-            workspace_path: None,
-            enable_checkpoints: None,
-        })
-        .await
-    {
-        Ok(started) => started,
-        Err(err) => return map_scheduler_error(id, err),
+    let start_req = StartRunRequest {
+        run_id: None,
+        thread_id: parsed.thread_id,
+        prompt: parsed.text,
+        attachments: turn_attachments,
+        skill_refs: parsed.skill_refs,
+        pre_resolved_skills: Vec::new(),
+        agent_id,
+        instance_id,
+        model_id: parsed.model_id,
+        preserve_explicit_model_selection: false,
+        permission_mode: parsed.permission_mode,
+        plan_mode: parsed.plan_mode,
+        effort,
+        launch_config,
+        workspace_path: None,
+        enable_checkpoints: None,
+        mcp_endpoint_override: None,
+        fresh_session_prefix: None,
+        cancel_controller: None,
+        initiator: None,
+        approval_policy: None,
+        compiled_mcp_rewriter: None,
+        live_plan_mode: None,
+    };
+
+    let started = if let Some(bot_service) = dispatcher.bot_service() {
+        let initiator_ref = Some(format!("rpc:mobile:{}", peer.device_id.0));
+        match bot_service
+            .start_external_thread_run(start_req, initiator_ref, None)
+            .await
+        {
+            Ok(started) => started,
+            Err(err) => return super::bots::map_bot_error(id, err),
+        }
+    } else {
+        match inner.storage.get_bot_by_thread(&start_req.thread_id).await {
+            Ok(Some(_)) => {
+                return rpc_err(
+                    id,
+                    ErrorCode::Conflict,
+                    "bot service is unavailable or shutting down",
+                );
+            }
+            Ok(None) => {}
+            Err(err) => return map_storage_error(id, err),
+        }
+        match inner.scheduler.start_run(start_req).await {
+            Ok(started) => started,
+            Err(err) => return map_scheduler_error(id, err),
+        }
     };
 
     let receipt_payload = json!({
@@ -286,6 +326,9 @@ pub(crate) async fn handle_run_interrupt(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
 
     let inner = dispatcher.inner();
     match inner.storage.get_thread(parsed.thread_id.clone()).await {
@@ -337,6 +380,9 @@ pub(crate) async fn handle_run_steer(
     if let Err(msg) = validate_attachment_ids(&parsed.attachment_ids) {
         return rpc_err(id, ErrorCode::InvalidParams, msg);
     }
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
 
     let inner = dispatcher.inner();
     let thread = match inner.storage.get_thread(parsed.thread_id.clone()).await {
@@ -350,6 +396,22 @@ pub(crate) async fn handle_run_steer(
         }
         Err(err) => return map_storage_error(id, err),
     };
+    if thread.archived_at.is_some() {
+        return rpc_err(id, ErrorCode::Conflict, "cannot steer an archived thread");
+    }
+    if dispatcher.bot_service().is_none() {
+        match inner.storage.get_thread_bot_kind(&thread.id).await {
+            Ok(Some((Some(_), _))) => {
+                return rpc_err(
+                    id,
+                    ErrorCode::Conflict,
+                    "bot service is not attached; cannot steer Bot thread",
+                );
+            }
+            Ok(_) => {}
+            Err(err) => return map_storage_error(id, err),
+        }
+    }
 
     let committed = if parsed.attachment_ids.is_empty() {
         Vec::new()
@@ -384,19 +446,29 @@ pub(crate) async fn handle_run_steer(
         })
         .collect();
 
-    match inner
-        .scheduler
-        .steer_run(SteerRunRequest {
-            thread_id: thread.id,
-            run_id: parsed.run_id,
-            prompt: parsed.text,
-            attachments: turn_attachments,
-            skill_refs: parsed.skill_refs,
-        })
-        .await
-    {
+    let steer_req = SteerRunRequest {
+        thread_id: thread.id,
+        run_id: parsed.run_id,
+        prompt: parsed.text,
+        attachments: turn_attachments,
+        skill_refs: parsed.skill_refs,
+        pre_resolved_skills: Vec::new(),
+    };
+    let outcome = if let Some(bot_service) = dispatcher.bot_service() {
+        bot_service
+            .steer_external_thread_run(steer_req)
+            .await
+            .map_err(|err| super::bots::map_bot_error(id.clone(), err))
+    } else {
+        inner
+            .scheduler
+            .steer_run(steer_req)
+            .await
+            .map_err(|err| map_scheduler_error(id.clone(), err))
+    };
+    match outcome {
         Ok(result) => rpc_ok(id, &result),
-        Err(err) => map_scheduler_error(id, err),
+        Err(err_msg) => err_msg,
     }
 }
 

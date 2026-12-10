@@ -358,15 +358,35 @@ where
     Ok(base.join("Pigcode").join("profiles").join("desktop"))
 }
 
+/// Strips trailing path separators (preserving root `"/"`) so POSIX `lstat`/`O_NOFOLLOW` never
+/// transparently resolves a symlinked directory path ending in `/`.
+fn normalize_dir_path_no_trailing_slash(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        if end < bytes.len() {
+            return PathBuf::from(std::ffi::OsString::from_vec(bytes[..end].to_vec()));
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Creates `profile_dir` (including missing parents) and enforces `0o700` permissions on POSIX.
 pub fn ensure_profile_dir(profile_dir: &Path) -> Result<(), ConfigError> {
     if profile_dir.as_os_str().is_empty() {
         return Err(ConfigError::EmptyProfileDir);
     }
+    let normalized = normalize_dir_path_no_trailing_slash(profile_dir);
+    let profile_dir = normalized.as_path();
 
-    match fs::metadata(profile_dir) {
+    match fs::symlink_metadata(profile_dir) {
         Ok(meta) => {
-            if !meta.is_dir() {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(ConfigError::ProfilePathNotDirectory {
                     path: profile_dir.to_path_buf(),
                 });
@@ -385,13 +405,47 @@ pub fn ensure_profile_dir(profile_dir: &Path) -> Result<(), ConfigError> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(profile_dir).map_err(|source| ConfigError::Io {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        let mut flags = 0i32;
+        if let Some(nofollow_flag) = crate::bots::routine_scheduler::unix_o_nofollow_flag() {
+            flags |= nofollow_flag;
+        }
+        if let Some(dir_flag) = crate::bots::routine_scheduler::unix_o_directory_flag() {
+            flags |= dir_flag;
+        }
+        if let Some(nonblock_flag) = crate::bots::routine_scheduler::unix_o_nonblock_flag() {
+            flags |= nonblock_flag;
+        }
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+        let dir_fd = opts.open(profile_dir).map_err(|source| {
+            if source.raw_os_error() == crate::bots::routine_scheduler::unix_eloop_errno()
+                || source.kind() == io::ErrorKind::NotADirectory
+            {
+                return ConfigError::ProfilePathNotDirectory {
+                    path: profile_dir.to_path_buf(),
+                };
+            }
+            ConfigError::Io {
+                path: profile_dir.to_path_buf(),
+                source,
+            }
+        })?;
+        let meta = dir_fd.metadata().map_err(|source| ConfigError::Io {
             path: profile_dir.to_path_buf(),
             source,
         })?;
+        if !meta.is_dir() {
+            return Err(ConfigError::ProfilePathNotDirectory {
+                path: profile_dir.to_path_buf(),
+            });
+        }
         if meta.permissions().mode() & 0o777 != PRIVATE_DIR_MODE {
-            fs::set_permissions(profile_dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
+            dir_fd
+                .set_permissions(fs::Permissions::from_mode(PRIVATE_DIR_MODE))
                 .map_err(|source| ConfigError::Io {
                     path: profile_dir.to_path_buf(),
                     source,
@@ -518,6 +572,9 @@ pub fn prepare_and_validate_unix_socket_dir_for_uid(
 #[cfg(unix)]
 pub fn validate_unix_socket_dir_for_uid(dir: &Path, expected_uid: u32) -> Result<(), ConfigError> {
     use std::os::unix::fs::MetadataExt;
+
+    let normalized = normalize_dir_path_no_trailing_slash(dir);
+    let dir = normalized.as_path();
 
     let meta = fs::symlink_metadata(dir).map_err(|source| ConfigError::Io {
         path: dir.to_path_buf(),
@@ -955,6 +1012,34 @@ mod tests {
                 PathBuf::from("/bin"),
                 PathBuf::from("/opt/custom/bin"),
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round6_trailing_slash_symlink_profile_dir_is_rejected() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real_profile");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        let sym_path = tmp.path().join("sym_profile");
+        std::os::unix::fs::symlink(&real_dir, &sym_path).expect("create symlink");
+
+        let with_slash = PathBuf::from(format!("{}/", sym_path.display()));
+        let err = ensure_profile_dir(&with_slash)
+            .expect_err("trailing-slash symlink profile dir must be rejected");
+        assert!(
+            matches!(err, ConfigError::ProfilePathNotDirectory { .. }),
+            "expected ProfilePathNotDirectory, got {err:?}"
+        );
+
+        let uid = fs::metadata(&real_dir).expect("real dir meta").uid();
+        let sock_err = validate_unix_socket_dir_for_uid(&with_slash, uid)
+            .expect_err("trailing-slash symlink unix socket dir must be rejected");
+        assert!(
+            matches!(sock_err, ConfigError::InsecureSocketDir { .. }),
+            "expected InsecureSocketDir, got {sock_err:?}"
         );
     }
 }

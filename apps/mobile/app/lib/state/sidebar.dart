@@ -82,9 +82,18 @@ final class SidebarState {
   }
 
   /// Threads grouped by project (strictly omitting any host filesystem paths).
-  List<ProjectThreadGroup> get groupedThreads {
+  List<ProjectThreadGroup> get groupedThreads => groupedThreadsExcluding(null);
+
+  /// Threads grouped by project while excluding threads matched by [exclude]
+  /// (e.g. Bot home/side-task/routine threads which belong in the Bots tab).
+  List<ProjectThreadGroup> groupedThreadsExcluding(
+    bool Function(ThreadId threadId)? exclude,
+  ) {
     final byProject = <ProjectId, List<ThreadSummary>>{};
     for (final thread in visibleThreads) {
+      if (exclude != null && exclude(thread.id)) {
+        continue;
+      }
       byProject
           .putIfAbsent(thread.projectId, () => <ThreadSummary>[])
           .add(thread);
@@ -126,6 +135,15 @@ final class SidebarState {
   /// Total number of unread non-archived threads.
   int get totalUnreadThreads =>
       threads.where((thread) => !thread.archived && thread.unread).length;
+
+  /// Total number of unread non-archived threads excluding those matched by [exclude].
+  int unreadThreadCountExcluding(bool Function(ThreadId threadId) exclude) =>
+      threads
+          .where(
+            (thread) =>
+                !thread.archived && thread.unread && !exclude(thread.id),
+          )
+          .length;
 
   ThreadSummary? findThread(ThreadId threadId) {
     for (final thread in threads) {
@@ -379,6 +397,19 @@ final class SidebarNotifier extends Notifier<SidebarState> {
         isLoading: false,
         clearErrorMessage: true,
       );
+      final pendingThreadIds = <ThreadId>[
+        for (final thread in threads)
+          if (thread.pendingKind != null ||
+              thread.status == ThreadStatus.waitingApproval)
+            thread.id,
+      ];
+      if (pendingThreadIds.isNotEmpty) {
+        unawaited(
+          ref
+              .read(approvalProvider.notifier)
+              .hydratePendingForThreads(pendingThreadIds),
+        );
+      }
     } catch (err) {
       await _handleRpcFailure(err, requestHostId: hostId);
       if (!_disposed &&

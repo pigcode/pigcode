@@ -2,8 +2,10 @@
 
 use std::collections::HashSet;
 
-use pigcode_protocol::{NoticeLevel, RequestId, RunId, ThreadEventPayload, ThreadId};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use pigcode_protocol::{
+    BotRoutineRunId, NoticeLevel, RequestId, RunId, ThreadEventPayload, ThreadId,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::events::{NewThreadEvent, append_event_in_tx};
 use super::{StorageError, StorageHandle, map_sqlite_err, now_utc_iso8601};
@@ -25,6 +27,7 @@ pub struct RecoveryReport {
     pub affected_threads: Vec<ThreadId>,
     pub orphaned_sessions: Vec<String>,
     pub appended_event_seqs: Vec<u64>,
+    pub interrupted_routine_runs: Vec<BotRoutineRunId>,
 }
 
 impl RecoveryReport {
@@ -34,6 +37,7 @@ impl RecoveryReport {
         self.orphaned_requests.is_empty()
             && self.interrupted_runs.is_empty()
             && self.orphaned_sessions.is_empty()
+            && self.interrupted_routine_runs.is_empty()
     }
 }
 
@@ -173,6 +177,63 @@ pub(crate) fn recover_in_tx(
         .map_err(|err| map_sqlite_err(err, "agent_session"))?;
     }
 
+    // 4. Settle any stale `bot_routine_runs` left in `'running'` after a crash/restart and clear
+    //    `bot_routines.pending_slot` WITHOUT incrementing `consecutive_failures` or tripping
+    //    the 10-failure Fatigue Rule.
+    let has_bot_routine_runs: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_routine_runs'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+    if has_bot_routine_runs {
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM bot_routine_runs
+                 WHERE status = 'running'
+                 ORDER BY started_at ASC, rowid ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                report
+                    .interrupted_routine_runs
+                    .push(BotRoutineRunId(row.get(0)?));
+            }
+        }
+        if !report.interrupted_routine_runs.is_empty() {
+            tx.execute(
+                "UPDATE bot_routine_runs
+                 SET status = 'failed',
+                     summary = COALESCE(summary, '主机异常重启，运行已中断'),
+                     finished_at = COALESCE(finished_at, ?1)
+                 WHERE status = 'running'",
+                params![now],
+            )
+            .map_err(|err| map_sqlite_err(err, "bot_routine_run"))?;
+        }
+        let has_bot_routines: bool = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_routines'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        if has_bot_routines {
+            tx.execute(
+                "UPDATE bot_routines
+                 SET pending_slot = NULL,
+                     updated_at = ?1
+                 WHERE pending_slot IS NOT NULL",
+                params![now],
+            )
+            .map_err(|err| map_sqlite_err(err, "bot_routine"))?;
+        }
+    }
+
+    super::bot_task_queue::recover_side_task_queue(tx)?;
     Ok(report)
 }
 

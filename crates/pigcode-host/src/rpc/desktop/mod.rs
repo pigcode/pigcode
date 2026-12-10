@@ -1,12 +1,13 @@
 //! Desktop full-access (`DeviceRole::Desktop`) JSON-RPC 2.0 dispatcher and full unredacted
 //! [`HostEvent`] broadcast bus (RFC 01 §2.4 & §5.2).
 //!
-//! Exposes all 37 canonical v1 RPC methods (16 shared + 21 desktop-only management methods),
+//! Exposes all canonical shared and desktop-only v1 RPC methods (including Bots and Desktop activity),
 //! preserves full `ProjectSummary.rootPath`, delivers unthrottled & unredacted [`HostEvent`]
 //! streams to both local M2 Rune desktop subscribers and connected remote Desktop peers, and
 //! implements [`ReadySessionHandler`] for direct integration into Wave 4b `rpc/mod.rs`.
 
 pub mod attachments;
+pub mod bots;
 pub mod capabilities;
 pub mod checkpoints;
 pub mod management;
@@ -21,6 +22,12 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 
+use pigcode_protocol::bots::{
+    BotChangedParams, BotChannelChangedParams, BotChannelMessageAppendedParams,
+    BotConnectorChangedParams, BotConnectorPairingChangedParams, BotEstopChangedParams,
+    BotItemChangedParams, BotLearningChangedParams, BotRoutineRunChangedParams,
+    BotTaskChangedParams,
+};
 use pigcode_protocol::domain::{CommandId, DeviceId, DeviceRole, HostEvent, HostId, ThreadId};
 use pigcode_protocol::methods::{
     self, CapabilitiesChangedParams, ProjectChangedParams, RequestPendingParams,
@@ -38,6 +45,9 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agents::{ApprovalError, ProcessTreeRegistry, RunScheduler, SchedulerError};
+use crate::bots::{
+    BotAgentResolver, BotError, BotRoutineScheduler, BotService, ResolvedBotAgentInstance,
+};
 use crate::capabilities::{
     AcpRegistryManager, AgentUsageManager, AgentVersionManager, CapabilitySecretStore,
     InstanceAuthManager, McpManager, SkillsManager,
@@ -45,6 +55,7 @@ use crate::capabilities::{
 use crate::config::HostConfig;
 use crate::crypto::{AgentSecretStore, MasterKey};
 use crate::git::{CheckpointEngine, GitCli, GitError};
+use crate::push::DesktopActivityTracker;
 use crate::settings::SettingsStore;
 use crate::storage::{StorageError, StorageHandle};
 use crate::terminal::{RemoteTerminalManager, TerminalNotificationSink};
@@ -174,6 +185,9 @@ struct DesktopPeerEntry {
 
 pub(crate) struct DesktopRpcInner {
     pub(crate) deps: DesktopRpcDeps,
+    pub(crate) bot_service: RwLock<Option<BotService>>,
+    pub(crate) routine_scheduler: RwLock<Option<BotRoutineScheduler>>,
+    pub(crate) desktop_activity: RwLock<Option<DesktopActivityTracker>>,
     pub(crate) events_tx: broadcast::Sender<HostEvent>,
     peers: RwLock<HashMap<Uuid, DesktopPeerEntry>>,
     command_locks: StdMutex<HashMap<CommandId, Weak<TokioMutex<()>>>>,
@@ -190,6 +204,27 @@ impl Drop for DesktopRpcInner {
 impl DesktopRpcInner {
     pub(crate) fn host_id(&self) -> HostId {
         self.deps.transport.host_id()
+    }
+
+    pub(crate) fn bot_service(&self) -> Option<BotService> {
+        self.bot_service
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn routine_scheduler(&self) -> Option<BotRoutineScheduler> {
+        self.routine_scheduler
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn desktop_activity(&self) -> Option<DesktopActivityTracker> {
+        self.desktop_activity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Broadcasts a full unredacted [`HostEvent`] to both in-process desktop subscribers and
@@ -219,7 +254,17 @@ impl DesktopRpcInner {
             | HostEvent::ThreadChanged { .. }
             | HostEvent::RequestPending { .. }
             | HostEvent::RequestResolved { .. }
-            | HostEvent::CapabilitiesChanged { .. } => None,
+            | HostEvent::CapabilitiesChanged { .. }
+            | HostEvent::BotChanged { .. }
+            | HostEvent::BotTaskChanged { .. }
+            | HostEvent::BotItemChanged { .. }
+            | HostEvent::BotRoutineRunChanged { .. }
+            | HostEvent::BotEstopChanged { .. }
+            | HostEvent::BotLearningChanged { .. }
+            | HostEvent::BotConnectorChanged { .. }
+            | HostEvent::BotConnectorPairingChanged { .. }
+            | HostEvent::BotChannelChanged { .. }
+            | HostEvent::BotChannelMessageAppended { .. } => None,
         };
 
         let recipients: Vec<(Uuid, PeerMessageSender)> = {
@@ -324,7 +369,7 @@ impl DesktopRpcInner {
 }
 
 /// Full-access JSON-RPC 2.0 dispatcher serving `DeviceRole::Desktop` remote clients and
-/// embedded local M2 Rune desktop clients across all 37 canonical v1 RPC methods.
+/// embedded local M2 Rune desktop clients across all canonical shared and desktop-only v1 RPC methods.
 #[derive(Clone)]
 pub struct DesktopRpcDispatcher {
     inner: Arc<DesktopRpcInner>,
@@ -336,6 +381,38 @@ impl fmt::Debug for DesktopRpcDispatcher {
             .field("host_id", &self.inner.host_id())
             .field("runtime", &self.inner.deps.runtime)
             .finish()
+    }
+}
+
+struct DesktopBotAgentResolver {
+    inner: Weak<DesktopRpcInner>,
+}
+
+impl fmt::Debug for DesktopBotAgentResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopBotAgentResolver").finish()
+    }
+}
+
+impl BotAgentResolver for DesktopBotAgentResolver {
+    fn resolve_instance(&self, requested_id: &str) -> Result<ResolvedBotAgentInstance, BotError> {
+        let inner = self.inner.upgrade().ok_or_else(|| {
+            BotError::Conflict("desktop rpc dispatcher is shutting down".to_owned())
+        })?;
+        let resolved = management::resolve_agent_instance(&inner, requested_id).map_err(|err| {
+            match err.code {
+                ErrorCode::InvalidParams => BotError::InvalidInput(err.message),
+                ErrorCode::Conflict => BotError::Conflict(err.message),
+                _ => BotError::InvalidInput(err.message),
+            }
+        })?;
+        Ok(ResolvedBotAgentInstance {
+            agent_id: resolved.agent_id,
+            instance_id: resolved.instance_id,
+            enabled: resolved.enabled,
+            default_model_id: resolved.default_model_id,
+            launch_config: resolved.launch_config,
+        })
     }
 }
 
@@ -353,6 +430,9 @@ impl DesktopRpcDispatcher {
 
         let inner = Arc::new(DesktopRpcInner {
             deps,
+            bot_service: RwLock::new(None),
+            routine_scheduler: RwLock::new(None),
+            desktop_activity: RwLock::new(None),
             events_tx,
             peers: RwLock::new(HashMap::new()),
             command_locks: StdMutex::new(HashMap::new()),
@@ -364,6 +444,51 @@ impl DesktopRpcDispatcher {
         Self { inner }
     }
 
+    /// Returns a weak-backed [`BotAgentResolver`] that resolves stored Agent instances, built-in
+    /// ACP presets, and native adapters (with full isolated auth/env/binary launch config) without
+    /// introducing an `Arc` cycle with [`BotService`].
+    #[must_use]
+    pub fn bot_agent_resolver(&self) -> Arc<dyn BotAgentResolver> {
+        Arc::new(DesktopBotAgentResolver {
+            inner: Arc::downgrade(&self.inner),
+        })
+    }
+
+    /// Attaches or replaces the host [`BotService`] used to serve Bot RPCs and enrich Bot-thread
+    /// `run.start` calls with frozen `SOUL.md`/`MEMORY.md` context and per-run MCP session leases.
+    pub fn set_bot_service(&self, service: Option<BotService>) {
+        if let Some(ref svc) = service {
+            svc.set_agent_resolver_if_absent(self.bot_agent_resolver());
+        }
+        let mut guard = self
+            .inner
+            .bot_service
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = service;
+    }
+
+    /// Attaches or replaces the live [`BotRoutineScheduler`] used for `bot.routine.runNow` and
+    /// waking background scheduling after routine mutations.
+    pub fn set_routine_scheduler(&self, scheduler: Option<BotRoutineScheduler>) {
+        let mut guard = self
+            .inner
+            .routine_scheduler
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = scheduler;
+    }
+
+    /// Attaches or replaces the [`DesktopActivityTracker`] updated by `host.desktopActivity`.
+    pub fn set_desktop_activity(&self, tracker: Option<DesktopActivityTracker>) {
+        let mut guard = self
+            .inner
+            .desktop_activity
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = tracker;
+    }
+
     /// Subscribes to the full, unredacted, unthrottled [`HostEvent`] broadcast stream
     /// (preserving `ProjectSummary.rootPath` and delivering every scheduler, approval, project,
     /// thread, and checkpoint event for M2 desktop UI and Wave 4b integration).
@@ -373,10 +498,13 @@ impl DesktopRpcDispatcher {
     }
 
     /// Stops the background event-bridge task, closes remote terminals, and detaches connected peer
-    /// references.
+    /// and Bot subsystem references.
     pub fn shutdown(&self) {
         let _prev = self.inner.shutdown_tx.send_replace(true);
         let _closed = self.inner.deps.terminals.shutdown_all();
+        self.set_routine_scheduler(None);
+        self.set_bot_service(None);
+        self.set_desktop_activity(None);
         let mut guard = self
             .inner
             .peers
@@ -441,8 +569,12 @@ impl DesktopRpcDispatcher {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _removed = guard.remove(&connection_id);
         }
-        // Close terminals AFTER removing the peer entry so `terminal_open`'s post-insert
-        // attachment re-check never misses a concurrent disconnect.
+        // Close terminals and clear per-source activity AFTER removing the peer entry so
+        // `terminal_open`'s post-insert attachment re-check never misses a concurrent disconnect
+        // and a disconnected remote Desktop peer cannot keep APNs suppression sticky.
+        if let Some(tracker) = self.inner.desktop_activity() {
+            tracker.clear_source_activity(Some(connection_id));
+        }
         let _closed = self
             .inner
             .deps
@@ -463,7 +595,7 @@ impl DesktopRpcDispatcher {
         let params = request.params;
 
         let result = match method.as_str() {
-            // --- Shared 16 methods (Desktop full-access view, no rootPath redaction) ---
+            // --- Shared methods (Desktop full-access view, no rootPath redaction) ---
             shared::HOST_STATUS => management::host_status(&self.inner, &ctx).await,
             shared::RELAY_ACKNOWLEDGE => management::relay_acknowledge(&self.inner, &ctx, params),
             shared::PROJECT_LIST => projects::project_list(&self.inner, params).await,
@@ -481,7 +613,7 @@ impl DesktopRpcDispatcher {
             shared::THREAD_REWIND => threads::thread_rewind(&self.inner, params).await,
             shared::THREAD_FORK => threads::thread_fork(&self.inner, params).await,
             shared::THREAD_COMPACT => threads::thread_compact(&self.inner, params).await,
-            shared::RUN_START => runs::run_start(&self.inner, params).await,
+            shared::RUN_START => runs::run_start(&self.inner, &ctx, params).await,
             shared::RUN_INTERRUPT => runs::run_interrupt(&self.inner, params).await,
             shared::RUN_STEER => runs::run_steer(&self.inner, params).await,
             shared::COMMAND_RECEIPT => runs::command_receipt(&self.inner, params).await,
@@ -578,16 +710,119 @@ impl DesktopRpcDispatcher {
             desktop_only::AGENT_DEFAULTS_GET => management::agent_defaults_get(&self.inner),
             desktop_only::AGENT_DEFAULTS_SET => management::agent_defaults_set(&self.inner, params),
 
-            unknown => Err(RpcError::new(
-                ErrorCode::MethodNotFound,
-                format!("unknown RPC method `{unknown}`"),
-            )),
+            // --- Bots & Desktop Activity (shared + desktop-only methods) ---
+            other => {
+                if let Some(fut) = self.dispatch_bot_method(other, &ctx, params) {
+                    fut.await
+                } else {
+                    Err(RpcError::new(
+                        ErrorCode::MethodNotFound,
+                        format!("unknown RPC method `{other}`"),
+                    ))
+                }
+            }
         };
 
         match result {
             Ok(value) => RpcMessage::Success(RpcSuccess::new(id, value)),
             Err(err) => RpcMessage::Failure(RpcFailure::new(id, err)),
         }
+    }
+
+    fn dispatch_bot_method<'a>(
+        &'a self,
+        method: &str,
+        ctx: &'a CallContext,
+        params: Option<Value>,
+    ) -> Option<BoxFuture<'a, Result<Value, RpcError>>> {
+        let fut: BoxFuture<'a, Result<Value, RpcError>> = match method {
+            shared::BOT_LIST => Box::pin(bots::bot_list(&self.inner, params)),
+            shared::BOT_GET => Box::pin(bots::bot_get(&self.inner, params)),
+            shared::BOT_TASK_LIST => Box::pin(bots::bot_task_list(&self.inner, params)),
+            shared::BOT_TASK_CREATE => Box::pin(bots::bot_task_create(&self.inner, ctx, params)),
+            shared::BOT_TASK_ARCHIVE => Box::pin(bots::bot_task_archive(&self.inner, params)),
+            shared::BOT_ITEM_LIST => Box::pin(bots::bot_item_list(&self.inner, params)),
+            shared::BOT_ITEM_ANSWER => Box::pin(bots::bot_item_answer(&self.inner, ctx, params)),
+            shared::BOT_ITEM_SNOOZE => Box::pin(bots::bot_item_snooze(&self.inner, params)),
+            shared::BOT_ROUTINE_LIST => Box::pin(bots::bot_routine_list(&self.inner, params)),
+            shared::BOT_ROUTINE_RUN_NOW => Box::pin(bots::bot_routine_run_now(&self.inner, params)),
+            shared::BOT_ROUTINE_TOGGLE => Box::pin(bots::bot_routine_toggle(&self.inner, params)),
+            shared::BOT_ESTOP_GET => {
+                let res = bots::bot_estop_get(&self.inner);
+                Box::pin(async move { res })
+            }
+            shared::BOT_ESTOP_SET => {
+                let res = bots::bot_estop_set(&self.inner, params);
+                Box::pin(async move { res })
+            }
+            desktop_only::BOT_CREATE => Box::pin(bots::bot_create(&self.inner, params)),
+            desktop_only::BOT_UPDATE => Box::pin(bots::bot_update(&self.inner, params)),
+            desktop_only::BOT_DELETE => Box::pin(bots::bot_delete(&self.inner, params)),
+            desktop_only::BOT_SOUL_READ => Box::pin(bots::bot_soul_read(&self.inner, params)),
+            desktop_only::BOT_SOUL_WRITE => Box::pin(bots::bot_soul_write(&self.inner, params)),
+            desktop_only::BOT_MEMORY_READ => Box::pin(bots::bot_memory_read(&self.inner, params)),
+            desktop_only::BOT_MEMORY_WRITE => Box::pin(bots::bot_memory_write(&self.inner, params)),
+            desktop_only::BOT_ROUTINE_UPSERT => {
+                Box::pin(bots::bot_routine_upsert(&self.inner, params))
+            }
+            desktop_only::BOT_ROUTINE_DELETE => {
+                Box::pin(bots::bot_routine_delete(&self.inner, params))
+            }
+            desktop_only::HOST_DESKTOP_ACTIVITY => {
+                let res = bots::host_desktop_activity(&self.inner, ctx, params);
+                Box::pin(async move { res })
+            }
+            shared::BOT_LEARNING_LIST => Box::pin(bots::bot_learning_list(&self.inner, params)),
+            desktop_only::BOT_LEARNING_REVIEW => {
+                Box::pin(bots::bot_learning_review(&self.inner, params))
+            }
+            shared::BOT_LEARNING_DECIDE => Box::pin(bots::bot_learning_decide(&self.inner, params)),
+            desktop_only::BOT_LEARNING_CLEAR_GUARDS => {
+                Box::pin(bots::bot_learning_clear_guards(&self.inner, params))
+            }
+            desktop_only::BOT_SKILL_LIST => Box::pin(bots::bot_skill_list(&self.inner, params)),
+            desktop_only::BOT_SKILL_DELETE => Box::pin(bots::bot_skill_delete(&self.inner, params)),
+            desktop_only::BOT_CONNECTOR_LIST => {
+                Box::pin(bots::bot_connector_list(&self.inner, params))
+            }
+            desktop_only::BOT_CONNECTOR_UPSERT => {
+                Box::pin(bots::bot_connector_upsert(&self.inner, params))
+            }
+            desktop_only::BOT_CONNECTOR_DELETE => {
+                Box::pin(bots::bot_connector_delete(&self.inner, params))
+            }
+            desktop_only::BOT_CONNECTOR_TEST => {
+                Box::pin(bots::bot_connector_test(&self.inner, params))
+            }
+            desktop_only::BOT_CONNECTOR_EVENTS => {
+                Box::pin(bots::bot_connector_events(&self.inner, params))
+            }
+            desktop_only::BOT_CONNECTOR_DISPATCH_INBOUND => {
+                Box::pin(bots::bot_connector_dispatch_inbound(&self.inner, params))
+            }
+            shared::BOT_CONNECTOR_PAIRING_LIST => {
+                Box::pin(bots::bot_connector_pairing_list(&self.inner, params))
+            }
+            shared::BOT_CONNECTOR_PAIRING_RESOLVE => {
+                Box::pin(bots::bot_connector_pairing_resolve(&self.inner, params))
+            }
+            shared::BOT_CHANNEL_LIST => Box::pin(bots::bot_channel_list(&self.inner, params)),
+            desktop_only::BOT_CHANNEL_CREATE => {
+                Box::pin(bots::bot_channel_create(&self.inner, params))
+            }
+            desktop_only::BOT_CHANNEL_UPDATE => {
+                Box::pin(bots::bot_channel_update(&self.inner, params))
+            }
+            desktop_only::BOT_CHANNEL_DELETE => {
+                Box::pin(bots::bot_channel_delete(&self.inner, params))
+            }
+            shared::BOT_CHANNEL_MESSAGES => {
+                Box::pin(bots::bot_channel_messages(&self.inner, params))
+            }
+            shared::BOT_CHANNEL_SEND => Box::pin(bots::bot_channel_send(&self.inner, params)),
+            _ => return None,
+        };
+        Some(fut)
     }
 }
 
@@ -705,6 +940,66 @@ pub fn host_event_to_notification(event: &HostEvent) -> Result<RpcNotification, 
             &CapabilitiesChangedParams {
                 kind: *kind,
                 project_id: project_id.clone(),
+            },
+        ),
+        HostEvent::BotChanged { bot, removed } => RpcNotification::from_typed(
+            notifications::BOT_CHANGED,
+            &BotChangedParams {
+                bot: bot.clone(),
+                removed: *removed,
+            },
+        ),
+        HostEvent::BotTaskChanged { task } => RpcNotification::from_typed(
+            notifications::BOT_TASK_CHANGED,
+            &BotTaskChangedParams { task: task.clone() },
+        ),
+        HostEvent::BotItemChanged { item } => RpcNotification::from_typed(
+            notifications::BOT_ITEM_CHANGED,
+            &BotItemChangedParams { item: item.clone() },
+        ),
+        HostEvent::BotRoutineRunChanged { bot_id, run } => RpcNotification::from_typed(
+            notifications::BOT_ROUTINE_RUN_CHANGED,
+            &BotRoutineRunChangedParams {
+                bot_id: bot_id.clone(),
+                run: run.clone(),
+            },
+        ),
+        HostEvent::BotEstopChanged { estop } => RpcNotification::from_typed(
+            notifications::BOT_ESTOP_CHANGED,
+            &BotEstopChangedParams {
+                estop: estop.clone(),
+            },
+        ),
+        HostEvent::BotLearningChanged { proposal } => RpcNotification::from_typed(
+            notifications::BOT_LEARNING_CHANGED,
+            &BotLearningChangedParams {
+                proposal: proposal.clone(),
+            },
+        ),
+        HostEvent::BotConnectorChanged { connector, removed } => RpcNotification::from_typed(
+            notifications::BOT_CONNECTOR_CHANGED,
+            &BotConnectorChangedParams {
+                connector: connector.clone(),
+                removed: *removed,
+            },
+        ),
+        HostEvent::BotConnectorPairingChanged { request } => RpcNotification::from_typed(
+            notifications::BOT_CONNECTOR_PAIRING_CHANGED,
+            &BotConnectorPairingChangedParams {
+                request: request.clone(),
+            },
+        ),
+        HostEvent::BotChannelChanged { channel, removed } => RpcNotification::from_typed(
+            notifications::BOT_CHANNEL_CHANGED,
+            &BotChannelChangedParams {
+                channel: channel.clone(),
+                removed: *removed,
+            },
+        ),
+        HostEvent::BotChannelMessageAppended { message } => RpcNotification::from_typed(
+            notifications::BOT_CHANNEL_MESSAGE_APPENDED,
+            &BotChannelMessageAppendedParams {
+                message: message.clone(),
             },
         ),
     }

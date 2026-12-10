@@ -4,6 +4,7 @@
 //!   splitters (sidebar | main | right workbench) and synchronized panel collapse motion
 //! + floating overlays (`Menu`, `Tooltip`, `PopupList`, `⌘K` Command Palette, toast).
 
+pub mod bots;
 pub mod command_palette;
 pub mod cua_ghost_cursor_overlay;
 pub mod cua_pip_overlay;
@@ -12,6 +13,7 @@ pub mod file_viewer;
 pub mod icons;
 pub mod model_picker;
 pub mod onboarding;
+pub mod schedules;
 pub mod settings;
 pub mod settings_agents;
 pub mod settings_computer_use;
@@ -91,8 +93,9 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 
     let sidebar_divider = build_vertical_divider(SplitterId::Sidebar, show_sidebar, state, &t);
 
-    let show_workbench = state.nav == PrimaryNav::Home && state.workbench.open;
-    let maximized = show_workbench && state.workbench.maximized;
+    let show_workbench = state.show_workbench();
+    let workbench_width = state.current_workbench().width;
+    let maximized = show_workbench && state.current_workbench().maximized;
     let show_wb_splitter = show_workbench && !maximized;
     let workbench_divider =
         build_vertical_divider(SplitterId::Workbench, show_wb_splitter, state, &t);
@@ -105,6 +108,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     } else {
         Some(match state.nav {
             PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
+            PrimaryNav::Bots => bots::build_bots_main(state, &t, &mut layer),
             PrimaryNav::Usage => usage::build_usage_main(state, &t, &mut layer),
             PrimaryNav::Settings => settings::build_settings_main(state, &t, &mut layer),
         })
@@ -115,12 +119,14 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .min_w(0.0)
         .h_full()
         .clip_rounded(0.0)
-        .opacity(if show_workbench { 1.0 } else { 0.0 })
-        .child(workbench::build_workbench(state, &t, &mut layer));
+        .opacity(if show_workbench { 1.0 } else { 0.0 });
+    if state.nav != PrimaryNav::Bots || show_workbench {
+        workbench_shell = workbench_shell.child(workbench::build_workbench(state, &t, &mut layer));
+    }
     workbench_shell = if maximized {
         workbench_shell.grow(1.0).shrink()
     } else if show_workbench {
-        workbench_shell.w(state.workbench.width)
+        workbench_shell.w(workbench_width)
     } else {
         workbench_shell.w(0.0)
     };
@@ -165,11 +171,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             .a11y_hidden()
     } else {
         el().key("splitter-spacer-workbench")
-            .w(if show_workbench {
-                state.workbench.width
-            } else {
-                0.0
-            })
+            .w(if show_workbench { workbench_width } else { 0.0 })
             .min_w(0.0)
             .h_full()
             .a11y_hidden()
@@ -354,12 +356,17 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         layer.push(toast);
     }
 
-    rune_kit::root(window_root, layer).on_paste_content(|s: &mut DesktopState, content, tx| {
-        let was_expanded = s.composer.is_expanded(false);
-        if s.handle_composer_paste(content) && s.composer.is_expanded(false) != was_expanded {
-            tx.focus_when_shown("composer_input", false);
-        }
-    })
+    rune_kit::root(window_root, layer)
+        .on_any_press(|s: &mut DesktopState, _btn, _ev, tx| {
+            s.record_user_interaction(std::time::Instant::now());
+            tx.live_only();
+        })
+        .on_paste_content(|s: &mut DesktopState, content, tx| {
+            let was_expanded = s.composer.is_expanded(false);
+            if s.handle_composer_paste(content) && s.composer.is_expanded(false) != was_expanded {
+                tx.focus_when_shown("composer_input", false);
+            }
+        })
 }
 
 /// Mounts a minimal floating PiP status capsule ONLY while Computer Use or Browser Use automation
@@ -698,10 +705,10 @@ fn build_vertical_splitter_anchor(
                         match id {
                             SplitterId::Sidebar => s.sidebar_drag_origin_w = Some(s.sidebar_width),
                             SplitterId::Workbench => {
-                                let origin = if s.workbench.maximized {
+                                let origin = if s.current_workbench().maximized {
                                     s.workbench_full_avail()
                                 } else {
-                                    s.workbench.width
+                                    s.current_workbench().width
                                 };
                                 s.workbench_drag_origin_w = Some(origin);
                             }
@@ -716,10 +723,10 @@ fn build_vertical_splitter_anchor(
                             }
                             SplitterId::Workbench => {
                                 let origin = s.workbench_drag_origin_w.unwrap_or_else(|| {
-                                    if s.workbench.maximized {
+                                    if s.current_workbench().maximized {
                                         s.workbench_full_avail()
                                     } else {
-                                        s.workbench.width
+                                        s.current_workbench().width
                                     }
                                 });
                                 s.drag_workbench_to(origin - d.dx);
@@ -741,10 +748,10 @@ fn build_vertical_splitter_anchor(
             .on_double_press(move |s: &mut DesktopState| match id {
                 SplitterId::Sidebar => s.set_sidebar_width(SIDEBAR_DEFAULT_W),
                 SplitterId::Workbench => {
-                    s.workbench.maximized = false;
-                    s.workbench.width_user_customized = false;
+                    s.current_workbench_mut().maximized = false;
+                    s.current_workbench_mut().width_user_customized = false;
                     let target = s.workbench_default_expanded_width();
-                    s.workbench.width = target;
+                    s.current_workbench_mut().width = target;
                     s.clamp_panes_to_content_width();
                 }
                 SplitterId::Terminal | SplitterId::FileExplorer => {}
@@ -756,7 +763,17 @@ fn build_vertical_splitter_anchor(
 }
 
 pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    state.record_user_interaction(std::time::Instant::now());
     if state.agent_picker_open && model_picker::handle_model_picker_key(state, ev, tx) {
+        return true;
+    }
+    if state.nav == PrimaryNav::Home
+        && matches!(state.home_view, crate::state::HomeView::Schedules)
+        && state.home_schedules.confirm.is_none()
+        && state.home_schedules.open_popover
+            == Some(crate::state::HomeSchedulePopover::FormAgentModel)
+        && model_picker::handle_schedule_model_picker_key(state, ev, tx)
+    {
         return true;
     }
 
@@ -788,8 +805,8 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.workbench.files.pending_close_dirty_tab = None;
             return true;
         }
-        if state.workbench.diff_base_picker_open {
-            state.workbench.diff_base_picker_open = false;
+        if state.current_workbench().diff_base_picker_open {
+            state.current_workbench_mut().diff_base_picker_open = false;
             return true;
         }
         if state.workbench.browser_more_menu_open {
@@ -927,8 +944,27 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.general_defaults_menu = None;
             return true;
         }
+        if state.nav == PrimaryNav::Home
+            && matches!(state.home_view, crate::state::HomeView::Schedules)
+        {
+            if state.home_schedules.confirm.is_some() {
+                state.home_schedules.confirm = None;
+                return true;
+            }
+            if state.home_schedules.open_popover.is_some() {
+                state.home_schedules.open_popover = None;
+                return true;
+            }
+            if state.home_schedules.mode != crate::state::HomeSchedulesViewMode::List {
+                state.request_home_schedule_back();
+                return true;
+            }
+        }
         if state.nav == PrimaryNav::Usage && state.usage.selected_log_id.is_some() {
             state.usage.selected_log_id = None;
+            return true;
+        }
+        if bots::handle_bots_escape(state) {
             return true;
         }
         if state.approval_deny_feedback_open {

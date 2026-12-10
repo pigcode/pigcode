@@ -432,8 +432,8 @@ async fn recv_notification_timeout(
 async fn all_21_desktop_only_methods_hard_rejected_with_forbidden() {
     assert_eq!(
         DESKTOP_ONLY_METHODS.len(),
-        47,
-        "protocol must define exactly 47 desktop-only methods"
+        70,
+        "protocol must define exactly 70 desktop-only methods"
     );
 
     let env = MobileTestEnv::new(simple_echo_adapter(), None, None).await;
@@ -1707,6 +1707,7 @@ async fn full_approval_and_question_interactive_closure() {
                         },
                         permission_suggestions: Some(json!([{ "tool": "bash", "allow": true }])),
                         is_mode_switch: false,
+                        forbid_auto_approve: false,
                     })
                     .await?;
                 *obs_apr.lock().expect("lock") = Some(approval_res.clone());
@@ -2981,6 +2982,7 @@ async fn mobile_apns_push_register_redaction_offline_dispatch_and_push_invalid_p
                         },
                         permission_suggestions: None,
                         is_mode_switch: false,
+                        forbid_auto_approve: false,
                     })
                     .await?;
                 let _ = res;

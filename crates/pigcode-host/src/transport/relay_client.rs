@@ -16,8 +16,9 @@ use pigcode_protocol::relay::{
     RELAY_CAPABILITY_APNS, RELAY_CAPABILITY_STATUS, RELAY_FIRST_FRAME_TIMEOUT_SECS,
     RELAY_HEARTBEAT_SECONDS, RELAY_MAX_CONTROL_FRAME_BYTES, RELAY_MAX_HOST_BINARY_FRAME_BYTES,
     RELAY_PROTOCOL_VERSION, RelayApnsEnvironment, RelayControlFrame, RelayExtensions,
-    RelayFrameError, RelayHostLifecycleState, RelayProbeStatus, RelayResultStatus, RelayUrlError,
-    decode_host_binary_frame, encode_host_binary_frame, normalize_relay_url, parse_control_frame,
+    RelayFrameError, RelayHostLifecycleState, RelayProbeStatus, RelayPushStatus, RelayResultStatus,
+    RelayUrlError, decode_host_binary_frame, encode_host_binary_frame, normalize_relay_url,
+    parse_control_frame,
 };
 use rand::Rng;
 use rand::rngs::OsRng;
@@ -26,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -350,7 +351,10 @@ pub enum RelayConnectionState {
 
 enum RelayClientCommand {
     SendHostState(RelayHostLifecycleState),
-    SendPush(Box<ApnsPushRequest>),
+    SendPush {
+        request: Box<ApnsPushRequest>,
+        receipt: Option<oneshot::Sender<RelayPushStatus>>,
+    },
     Shutdown(Option<RelayHostLifecycleState>),
 }
 
@@ -437,9 +441,27 @@ impl RelayClient {
     /// Sends an APNs `relay.push` delivery request to the Relay.
     pub async fn send_push(&self, request: ApnsPushRequest) -> Result<(), RelayClientError> {
         self.cmd_tx
-            .send(RelayClientCommand::SendPush(Box::new(request)))
+            .send(RelayClientCommand::SendPush {
+                request: Box::new(request),
+                receipt: None,
+            })
             .await
             .map_err(|_| RelayClientError::ConnectorStopped)
+    }
+
+    pub(super) async fn send_push_with_receipt(
+        &self,
+        request: ApnsPushRequest,
+    ) -> Result<oneshot::Receiver<RelayPushStatus>, RelayClientError> {
+        let (receipt, receiver) = oneshot::channel();
+        self.cmd_tx
+            .send(RelayClientCommand::SendPush {
+                request: Box::new(request),
+                receipt: Some(receipt),
+            })
+            .await
+            .map_err(|_| RelayClientError::ConnectorStopped)?;
+        Ok(receiver)
     }
 
     /// Gracefully shuts down the connector, optionally emitting `relay.hostState` before closing.
@@ -614,7 +636,7 @@ async fn run_relay_loop(
                                     return;
                                 }
                                 Some(RelayClientCommand::SendHostState(_))
-                                | Some(RelayClientCommand::SendPush(_)) => {
+                                | Some(RelayClientCommand::SendPush { .. }) => {
                                     // Not currently connected; ignore while waiting to reconnect.
                                 }
                             }
@@ -671,7 +693,7 @@ async fn run_single_relay_connection(
                     Some(RelayClientCommand::SendHostState(_)) => {
                         return AttemptOutcome::Transient { was_connected: false };
                     }
-                    Some(RelayClientCommand::SendPush(_)) => {
+                    Some(RelayClientCommand::SendPush { .. }) => {
                         debug!("dropping APNs push while relay connection is dialing");
                     }
                 }
@@ -734,7 +756,7 @@ async fn run_single_relay_connection(
                         Some(RelayClientCommand::SendHostState(_)) => {
                             return AttemptOutcome::Transient { was_connected: false };
                         }
-                        Some(RelayClientCommand::SendPush(_)) => {
+                        Some(RelayClientCommand::SendPush { .. }) => {
                             debug!("dropping APNs push while relay host registration is pending");
                         }
                     }
@@ -830,6 +852,7 @@ async fn run_single_relay_connection(
     });
 
     let mut sessions: HashMap<u32, ActiveRelaySession> = HashMap::new();
+    let mut push_receipts = HashMap::<String, oneshot::Sender<RelayPushStatus>>::new();
     let mut next_session_gen: u64 = 1;
     let mut last_activity = Instant::now();
     let mut ping_tick =
@@ -861,13 +884,14 @@ async fn run_single_relay_connection(
                         }
                         sessions.clear();
                     }
-                    Some(RelayClientCommand::SendPush(push_req)) => {
+                    Some(RelayClientCommand::SendPush { request: push_req, receipt }) => {
                         let target_val = serde_json::to_value(&push_req.target);
                         let notif_val = serde_json::to_value(&push_req.notification);
                         match (target_val, notif_val) {
                             (Ok(target), Ok(notification)) => {
+                                let request_id = push_req.request_id;
                                 let frame = RelayControlFrame::Push {
-                                    request_id: Some(push_req.request_id),
+                                    request_id: Some(request_id.clone()),
                                     public_key: None,
                                     proof: None,
                                     target: Some(target),
@@ -880,6 +904,9 @@ async fn run_single_relay_connection(
                                                 url = %normalized_url,
                                                 "dropping relay.push: outbound queue full or closed"
                                             );
+                                        } else if let Some(receipt) = receipt {
+                                            push_receipts.retain(|_, sender| !sender.is_closed());
+                                            push_receipts.insert(request_id, receipt);
                                         }
                                     }
                                     Ok(json) => {
@@ -1064,6 +1091,9 @@ async fn run_single_relay_connection(
                                 status,
                                 message,
                             })) => {
+                                if let Some(receipt) = request_id.as_ref().and_then(|id| push_receipts.remove(id)) {
+                                    let _sent = receipt.send(status);
+                                }
                                 debug!(
                                     url = %normalized_url,
                                     request_id = ?request_id,

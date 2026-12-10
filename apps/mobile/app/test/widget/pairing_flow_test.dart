@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pigcode_mobile/app/app_shell.dart';
 import 'package:pigcode_mobile/features/pairing/host_detail_page.dart';
 import 'package:pigcode_mobile/features/pairing/host_list_page.dart';
 import 'package:pigcode_mobile/main.dart';
@@ -278,7 +279,10 @@ void main() {
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
-            child: const PigcodeMobileApp(autoBootstrap: false, initialTab: 1),
+            child: const PigcodeMobileApp(
+              autoBootstrap: false,
+              initialTab: AppShell.hostsTab,
+            ),
           ),
         );
         await tester.pumpAndSettle();

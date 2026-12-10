@@ -38,6 +38,9 @@ pub const TOOL_ASK_USER_QUESTION: &str = "AskUserQuestion";
 /// Claude Code built-in plan-exit mode transition tool name.
 pub const TOOL_EXIT_PLAN_MODE: &str = "ExitPlanMode";
 
+/// Claude Code built-in plan-enter mode transition tool name.
+pub const TOOL_ENTER_PLAN_MODE: &str = "EnterPlanMode";
+
 /// Cloneable async writer serializing NDJSON writes to Claude Code CLI's `stdin`.
 #[derive(Clone)]
 pub struct StdinWriter {
@@ -311,20 +314,27 @@ pub fn build_exit_plan_mode_permissions(
     decision: ApprovalDecision,
     resolved_updated_permissions: Option<Value>,
 ) -> (Value, Option<PermissionMode>) {
-    if let Some(existing) = resolved_updated_permissions.as_ref()
+    if !policy.enforce_host_approval_hooks
+        && let Some(existing) = resolved_updated_permissions.as_ref()
         && let Some(parsed_mode) = extract_set_mode_permission(existing)
     {
         return (existing.clone(), parsed_mode);
     }
 
-    let target_mode = if decision == ApprovalDecision::AllowForSession
+    let target_mode = if !policy.enforce_host_approval_hooks
+        && decision == ApprovalDecision::AllowForSession
         && policy.permission_mode == PermissionMode::ApprovalRequired
     {
         PermissionMode::AutoAcceptEdits
     } else {
         policy.permission_mode
     };
-    let claude_mode = map_non_plan_permission_mode(target_mode);
+    let claude_mode = if policy.enforce_host_approval_hooks {
+        // P0-3: Keep Claude CLI in `"default"` mode so subsequent tools still invoke `can_use_tool`.
+        "default"
+    } else {
+        map_non_plan_permission_mode(target_mode)
+    };
     let set_mode_entry = json!({
         "type": "setMode",
         "mode": claude_mode,
@@ -332,7 +342,9 @@ pub fn build_exit_plan_mode_permissions(
     });
 
     let mut entries = vec![set_mode_entry];
-    if let Some(Value::Array(extra)) = resolved_updated_permissions {
+    if !policy.enforce_host_approval_hooks
+        && let Some(Value::Array(extra)) = resolved_updated_permissions
+    {
         entries.extend(extra);
     }
 
@@ -376,6 +388,11 @@ pub async fn handle_inbound_control_request(
                 .await;
             }
 
+            if tool_name == TOOL_ENTER_PLAN_MODE {
+                return handle_enter_plan_mode(&request_id, &input, decision_reason, interactions)
+                    .await;
+            }
+
             handle_standard_tool_approval(
                 &request_id,
                 tool_name,
@@ -383,6 +400,8 @@ pub async fn handle_inbound_control_request(
                 permission_suggestions,
                 blocked_path,
                 decision_reason,
+                policy.enforce_host_approval_hooks,
+                policy.plan_mode,
                 interactions,
             )
             .await
@@ -482,11 +501,16 @@ async fn handle_exit_plan_mode(
             command: None,
             input: (!original_input.is_null()).then(|| original_input.clone()),
             risk_level: Some("medium".to_owned()),
-            allows_session_grant: true,
+            allows_session_grant: !policy.enforce_host_approval_hooks,
         },
-        permission_suggestions: permission_suggestions.clone(),
+        permission_suggestions: if policy.enforce_host_approval_hooks {
+            None
+        } else {
+            permission_suggestions.clone()
+        },
         // RFC 02 §5.1–§5.3: plan/mode transitions MUST NEVER be auto-approved.
         is_mode_switch: true,
+        forbid_auto_approve: true,
     };
 
     match interactions.request_approval(approval_req).await {
@@ -535,6 +559,81 @@ async fn handle_exit_plan_mode(
     }
 }
 
+async fn handle_enter_plan_mode(
+    request_id: &str,
+    original_input: &Value,
+    decision_reason: Option<String>,
+    interactions: &dyn AgentInteractionHandler,
+) -> ControlDispatchOutcome {
+    let summary = decision_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| Some("Enter plan mode".to_owned()));
+
+    let approval_req = ApprovalRequest {
+        agent_request_id: Some(request_id.to_owned()),
+        payload: ApprovalPayload {
+            tool_name: TOOL_ENTER_PLAN_MODE.to_owned(),
+            summary,
+            command: None,
+            input: (!original_input.is_null()).then(|| original_input.clone()),
+            risk_level: Some("low".to_owned()),
+            allows_session_grant: false,
+        },
+        permission_suggestions: None,
+        // R8-P2-2: Entering Plan Mode is a mode switch — never auto-approved on unattended runs,
+        // and when approved updates live `active_policy.plan_mode`, `BotMcpGate`/`BotToolRelay`,
+        // and SQLite `threads.plan_mode` via `PolicyModeChanged`.
+        is_mode_switch: true,
+        forbid_auto_approve: true,
+    };
+
+    match interactions.request_approval(approval_req).await {
+        Ok(resolution) if resolution.is_allowed() => {
+            let set_mode = Value::Array(vec![json!({
+                "type": "setMode",
+                "mode": "plan",
+                "destination": "session",
+            })]);
+            ControlDispatchOutcome {
+                response_json: build_can_use_tool_allow_response(
+                    request_id,
+                    original_input,
+                    resolution.updated_input,
+                    Some(set_mode),
+                ),
+                post_events: vec![AgentEvent::PolicyModeChanged {
+                    permission_mode: None,
+                    plan_mode: Some(true),
+                }],
+            }
+        }
+        Ok(resolution) => {
+            let reason = resolution
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("User denied entering plan mode");
+            ControlDispatchOutcome {
+                response_json: build_can_use_tool_deny_response(request_id, reason, false),
+                post_events: Vec::new(),
+            }
+        }
+        Err(err) => ControlDispatchOutcome {
+            response_json: build_can_use_tool_deny_response(
+                request_id,
+                &format!("failed to resolve EnterPlanMode approval: {err}"),
+                false,
+            ),
+            post_events: Vec::new(),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_standard_tool_approval(
     request_id: &str,
     tool_name: String,
@@ -542,6 +641,8 @@ async fn handle_standard_tool_approval(
     permission_suggestions: Option<Value>,
     blocked_path: Option<String>,
     decision_reason: Option<String>,
+    enforce_host_approval_hooks: bool,
+    plan_mode: bool,
     interactions: &dyn AgentInteractionHandler,
 ) -> ControlDispatchOutcome {
     let summary = decision_reason
@@ -569,8 +670,9 @@ async fn handle_standard_tool_approval(
         None
     };
 
-    let allows_session_grant =
-        has_non_empty_permission_suggestions(permission_suggestions.as_ref());
+    let allows_session_grant = !enforce_host_approval_hooks
+        && !plan_mode
+        && has_non_empty_permission_suggestions(permission_suggestions.as_ref());
     let risk_level = classify_tool_risk(&tool_name).map(ToOwned::to_owned);
 
     let approval_req = ApprovalRequest {
@@ -583,13 +685,22 @@ async fn handle_standard_tool_approval(
             risk_level,
             allows_session_grant,
         },
-        permission_suggestions: permission_suggestions.clone(),
+        permission_suggestions: if enforce_host_approval_hooks || plan_mode {
+            None
+        } else {
+            permission_suggestions.clone()
+        },
         is_mode_switch: false,
+        forbid_auto_approve: plan_mode,
     };
 
     match interactions.request_approval(approval_req).await {
         Ok(resolution) if resolution.is_allowed() => {
-            let updated_permissions = if resolution.decision == ApprovalDecision::AllowForSession {
+            let updated_permissions = if enforce_host_approval_hooks || plan_mode {
+                // P0-3 / Round 4: Never grant CLI-side session allowlists when Host approval hooks
+                // must inspect every tool call OR while the thread is in Plan Mode.
+                None
+            } else if resolution.decision == ApprovalDecision::AllowForSession {
                 resolution.updated_permissions.or(permission_suggestions)
             } else {
                 resolution.updated_permissions

@@ -40,6 +40,7 @@ const IMPORTED_SESSION_COOKIE_MAX_AGE_SECS: i64 = 400 * 24 * 60 * 60;
 const COOKIE_BATCH_SIZE: usize = 64;
 const MAX_LOCAL_STORAGE_ORIGINS: usize = 1_000;
 const MAX_LOCAL_STORAGE_BYTES: usize = 128 * 1024 * 1024;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const DATABASE_SNAPSHOT_ATTEMPTS: usize = 3;
 const BLANK_DOCUMENT_BODY_BASE64: &str = "PCFET0NUWVBFIGh0bWw+PG1ldGEgY2hhcnNldD11dGYtOD4=";
@@ -725,6 +726,7 @@ fn is_origin_byte(b: u8) -> bool {
 
 /// Runs a short OS credential command with an explicit wall-clock timeout so a stalled Keychain
 /// prompt can never block the import thread indefinitely.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn run_command_with_timeout(
     program: &str,
     args: &[&str],

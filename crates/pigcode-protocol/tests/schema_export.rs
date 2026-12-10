@@ -156,6 +156,13 @@ fn draft_2020_12_schema_is_deterministic_forward_compatible_and_complete() {
         "AcpProbeCapabilities",
         "AcpProbeResult",
         "AcpRegistryEntry",
+        "BotSummary",
+        "BotDetail",
+        "BotTaskSummary",
+        "BotItemSummary",
+        "BotRoutineSummary",
+        "BotRoutineRunSummary",
+        "BotEstopStatus",
     ] {
         assert!(
             defs.contains_key(required_def),
@@ -208,6 +215,11 @@ fn generated_dart_files_are_deterministic_zero_dep_and_cover_all_constants() {
         notifications::THREAD_REWOUND,
         notifications::REQUEST_PENDING,
         notifications::REQUEST_RESOLVED,
+        notifications::BOT_CHANGED,
+        notifications::BOT_TASK_CHANGED,
+        notifications::BOT_ITEM_CHANGED,
+        notifications::BOT_ROUTINE_RUN_CHANGED,
+        notifications::BOT_ESTOP_CHANGED,
     ] {
         assert!(
             constants.contents.contains(&format!("'{notif}'")),

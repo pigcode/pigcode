@@ -6,6 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::bots::{
+    BotEstopStatus, BotId, BotItemSummary, BotRoutineRunSummary, BotSummary, BotTaskSummary,
+};
 use crate::rpc::ErrorCode;
 use crate::{DESKTOP_MAX_MESSAGE_BYTES, MOBILE_MAX_MESSAGE_BYTES};
 
@@ -1260,7 +1263,8 @@ impl AgentInstanceOption {
 
 /// Replaces host filesystem path tokens inside human-readable diagnostic messages with
 /// `[host path]` before sending them to [`DeviceRole::Mobile`] clients, while preserving
-/// `http://`/`https://` URLs, slash-commands (`/login`), and ordinary prose.
+/// non-`file://` URLs (`http://`, `https://`, `ws://`, `postgres://`, etc.), slash-commands
+/// (`/login`), and ordinary prose.
 #[must_use]
 pub fn sanitize_host_paths_for_mobile(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -1269,32 +1273,254 @@ pub fn sanitize_host_paths_for_mobile(input: &str) -> String {
     let mut i = 0usize;
 
     while i < len {
-        // Preserve http:// and https:// URLs verbatim.
-        if input[i..].starts_with("https://") || input[i..].starts_with("http://") {
+        // Preserve non-`file://` URLs (case-insensitive scheme, e.g. `HTTP://`, `https://`,
+        // `ws://`, `postgres://`, `redis://`, `s3://`) verbatim, stopping cleanly on Unicode
+        // whitespace, angle brackets (`>`), closing delimiters, and CJK punctuation so adjacent
+        // host paths (e.g. `<https://ex.com>/Users/alice/.ssh/id_rsa`) are still redacted.
+        let prev_is_url_boundary = i == 0
+            || !input[..i]
+                .chars()
+                .next_back()
+                .unwrap()
+                .is_ascii_alphanumeric();
+        if prev_is_url_boundary && starts_with_non_file_url_scheme(input, i) {
             let start = i;
-            while i < len && !bytes[i].is_ascii_whitespace() {
+            let scheme_sep = input[start..].find("://").unwrap_or(0);
+            let authority_start = start + scheme_sep + 3;
+            let mut in_authority = true;
+            let mut in_ipv6_host = false;
+            let mut in_query_or_frag = false;
+            while i < len {
                 let ch = input[i..].chars().next().unwrap();
-                if matches!(ch, '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';') {
+                if i >= authority_start {
+                    if in_authority {
+                        if in_ipv6_host {
+                            if ch == ']' {
+                                in_ipv6_host = false;
+                                i += 1;
+                                continue;
+                            }
+                            if ch.is_ascii_hexdigit() || matches!(ch, ':' | '.' | '%') {
+                                i += 1;
+                                continue;
+                            }
+                            // R10-P1-6: If a Windows drive prefix (`[C:\...`) appeared inside a
+                            // malformed bracketed authority, rewind before `C:` so the outer loop
+                            // hands the intact Windows path to the redactor.
+                            if ch == '\\'
+                                && i >= start + 3
+                                && bytes[i - 1] == b':'
+                                && bytes[i - 2].is_ascii_alphabetic()
+                                && bytes[i - 3] == b'['
+                            {
+                                i -= 2;
+                            }
+                            // Malformed IPv6 literal: stop before the invalid character.
+                            break;
+                        }
+                        if ch == '[' {
+                            let at_host_start = i == authority_start || bytes[i - 1] == b'@';
+                            if at_host_start {
+                                in_ipv6_host = true;
+                                i += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        if matches!(ch, '/' | '?' | '#') {
+                            in_authority = false;
+                        }
+                    } else if ch == '[' {
+                        break;
+                    }
+                }
+                if matches!(ch, '?' | '#') {
+                    in_query_or_frag = true;
+                }
+                if ch == '\\' && !in_query_or_frag {
+                    // R9-P1-10 / R10-P1-6: If a Windows drive prefix (`C:`) sits immediately before
+                    // `\` inside the URL path/authority (e.g. `https://example.com/C:\Users\bob\.env`
+                    // or `https://example.com/open+C:\Users\bob\.env`), rewind before `C:` so the
+                    // outer loop hands the intact Windows path to the redactor.
+                    if i >= start + 3
+                        && bytes[i - 1] == b':'
+                        && bytes[i - 2].is_ascii_alphabetic()
+                        && matches!(
+                            bytes[i - 3],
+                            b'/' | b':'
+                                | b'['
+                                | b'('
+                                | b'@'
+                                | b'='
+                                | b'+'
+                                | b'-'
+                                | b'_'
+                                | b'~'
+                                | b'!'
+                        )
+                    {
+                        i -= 2;
+                    }
+                    break;
+                }
+                if ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\''
+                            | '`'
+                            | '('
+                            | ')'
+                            | ']'
+                            | '}'
+                            | '{'
+                            | '|'
+                            | '^'
+                            | '<'
+                            | '>'
+                            | ','
+                            | ';'
+                            | '，'
+                            | '。'
+                            | '；'
+                            | '：'
+                            | '、'
+                            | '！'
+                            | '？'
+                            | '（'
+                            | '）'
+                            | '【'
+                            | '】'
+                            | '「'
+                            | '」'
+                            | '『'
+                            | '』'
+                            | '《'
+                            | '》'
+                            | '“'
+                            | '”'
+                            | '‘'
+                            | '’'
+                    )
+                {
                     break;
                 }
                 i += ch.len_utf8();
             }
-            out.push_str(&input[start..i]);
+            out.push_str(&redact_embedded_local_paths_in_url(&input[start..i]));
             continue;
         }
 
-        let prev_is_boundary = if i == 0 {
-            true
+        let (prev_is_boundary, prev_is_cjk_text) = if i == 0 {
+            (true, false)
         } else {
             let prev = input[..i].chars().next_back().unwrap();
-            prev.is_whitespace()
+            let punct_boundary = prev.is_whitespace()
                 || matches!(
                     prev,
-                    '"' | '\'' | '`' | '(' | '[' | '{' | '=' | ':' | ',' | ';' | '：' | '（'
-                )
+                    '"' | '\''
+                        | '`'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '='
+                        | ':'
+                        | ','
+                        | ';'
+                        | '|'
+                        | '^'
+                        | '\\'
+                        | '&'
+                        | '!'
+                        | '*'
+                        | '_'
+                        | '~'
+                        | '+'
+                        | '-'
+                        | '#'
+                        | '@'
+                        | '：'
+                        | '（'
+                        | '）'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                        | '【'
+                        | '】'
+                        | '《'
+                        | '》'
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                        | '、'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '！'
+                        | '？'
+                );
+            let cjk_text = !punct_boundary && !prev.is_ascii() && prev.is_alphanumeric();
+            (punct_boundary || cjk_text, cjk_text)
         };
 
+        // R10-P1-6: Check Windows UNC / device paths (`\\server\share` / `\\\\server\\share`)
+        // BEFORE `prev_is_boundary` so URL-path-attached UNC paths (e.g.
+        // `https://example.com/\\fileserver\share\secret.txt` or
+        // `https://example.com/foo\\fileserver\share\secret.txt`) are caught from the very first
+        // backslash without splitting `\\` across characters.
+        if bytes[i] == b'\\'
+            && let Some(end) = match_windows_unc_end(input, i)
+        {
+            i = end;
+            out.push_str("[host path]");
+            continue;
+        }
+
+        // Windows backslash drive path preceded by `/` (e.g. `https://example.com/C:\Users\bob\.env`
+        // after rewinding past the URL path's trailing slash).
+        if i > 0
+            && bytes[i - 1] == b'/'
+            && i + 2 < len
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && bytes[i + 2] == b'\\'
+        {
+            i = consume_path_token(input, i);
+            out.push_str("[host path]");
+            continue;
+        }
+
         if prev_is_boundary {
+            // 0. GFM strikethrough `~~`: emit delimiter intact so `~~/Users/alice/secret~~` and
+            //    `~~C:\Users\bob\secret~~` start path detection right after `~~`.
+            if i + 1 < len && bytes[i] == b'~' && bytes[i + 1] == b'~' {
+                out.push_str("~~");
+                i += 2;
+                continue;
+            }
+            // 0a. Local filesystem URI (`file://`, triple-slash empty-authority `sqlite:///` /
+            //     `unix:///` / `git+file:///`, `*+file://`, `vscode://file/`, `cursor://file/`).
+            if starts_with_local_fs_uri_scheme(input, i) {
+                i = consume_path_token(input, i);
+                out.push_str("[host path]");
+                continue;
+            }
+            // 0b. Windows UNC / device path (`\\server\share`, `\\?\C:\...`, `\\.\pipe\...`,
+            //     and shell-escaped `\\\\server\\share\\...`). Strictly requires valid UNC host
+            //     characters and a proper single-`\` (or `\\` for 4-backslash escaped UNC)
+            //     separator so shell/regex escapes (`\\r\\n`, `\\d+\\s+`, `\\1\\2`) are NOT
+            //     falsely redacted.
+            if let Some(end) = match_windows_unc_end(input, i) {
+                i = end;
+                out.push_str("[host path]");
+                continue;
+            }
             // 1. Windows absolute path: `C:\...` or `C:/...`
             if i + 2 < len
                 && bytes[i].is_ascii_alphabetic()
@@ -1311,16 +1537,26 @@ pub fn sanitize_host_paths_for_mobile(input: &str) -> String {
                 out.push_str("[host path]");
                 continue;
             }
-            // 3. Unix absolute path: `/segment/...` or known FS root `/usr`, `/Users`, etc.
-            if bytes[i] == b'/' && i + 1 < len {
-                let next = bytes[i + 1];
-                if next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'-') {
-                    let end = consume_path_token(input, i);
-                    let token = &input[i..end];
-                    let has_nested_slash = token[1..].contains('/');
-                    let known_root = matches!(
-                        token.split('/').nth(1),
-                        Some(
+            // 3. Unix absolute path (including repeated leading slashes like `//Users/...` or
+            //    `///etc/passwd`): `/segment/...` or known FS root `/usr`, `/Users`, etc.
+            //    When immediately preceded by CJK text (`已读取/Users/...`), require a known root
+            //    so prose like `设计/UI/UX` is preserved while `已读取/Users/alice/.ssh` is redacted.
+            if bytes[i] == b'/' {
+                let mut first_seg_start = i;
+                while first_seg_start < len && bytes[first_seg_start] == b'/' {
+                    first_seg_start += 1;
+                }
+                let leading_slashes = first_seg_start - i;
+                if first_seg_start < len {
+                    let next = bytes[first_seg_start];
+                    if next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'-') {
+                        let end = consume_path_token(input, i);
+                        let rest = &input[first_seg_start..end];
+                        let first_seg = rest.split('/').next().unwrap_or("");
+                        let has_nested_slash = rest.contains('/');
+                        let first_seg_lower = first_seg.to_ascii_lowercase();
+                        let known_root = matches!(
+                            first_seg_lower.as_str(),
                             "bin"
                                 | "sbin"
                                 | "usr"
@@ -1330,19 +1566,35 @@ pub fn sanitize_host_paths_for_mobile(input: &str) -> String {
                                 | "etc"
                                 | "home"
                                 | "root"
-                                | "Users"
-                                | "Applications"
-                                | "Library"
-                                | "System"
-                                | "Volumes"
+                                | "users"
+                                | "applications"
+                                | "library"
+                                | "system"
+                                | "volumes"
                                 | "private"
                                 | "nix"
-                        )
-                    );
-                    if has_nested_slash || known_root {
-                        i = end;
-                        out.push_str("[host path]");
-                        continue;
+                                | "mnt"
+                                | "srv"
+                                | "media"
+                                | "run"
+                        );
+                        let looks_protocol_relative_url = leading_slashes == 2
+                            && !first_seg.starts_with('.')
+                            && first_seg.contains('.');
+                        let should_redact = if prev_is_cjk_text {
+                            known_root
+                        } else if leading_slashes == 1 {
+                            has_nested_slash || known_root
+                        } else {
+                            known_root
+                                || (leading_slashes >= 3 && has_nested_slash)
+                                || (has_nested_slash && !looks_protocol_relative_url)
+                        };
+                        if should_redact {
+                            i = end;
+                            out.push_str("[host path]");
+                            continue;
+                        }
                     }
                 }
             }
@@ -1356,6 +1608,200 @@ pub fn sanitize_host_paths_for_mobile(input: &str) -> String {
     out
 }
 
+/// Returns `true` when `input[start..]` starts with a local-filesystem URI scheme:
+/// - `file://...` (case-insensitive)
+/// - Any triple-slash empty-authority URI (`sqlite:///...`, `unix:///...`, `git+file:///...`)
+/// - Any compound `+file://` / `-file://` / `.file://` URI scheme
+/// - Local IDE file deep links (`vscode://file/...`, `vscode-insiders://file/...`,
+///   `cursor://file/...`, `windsurf://file/...`)
+#[must_use]
+pub fn starts_with_local_fs_uri_scheme(input: &str, start: usize) -> bool {
+    let bytes = &input.as_bytes()[start..];
+    if bytes.len() < 5 || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut j = 1usize;
+    let limit = bytes.len().min(16);
+    while j < limit && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'+' | b'-' | b'.'))
+    {
+        j += 1;
+    }
+    if j < 2 || j + 3 > bytes.len() || &bytes[j..j + 3] != b"://" {
+        return false;
+    }
+    let scheme = &bytes[..j];
+    if scheme.eq_ignore_ascii_case(b"file") {
+        return true;
+    }
+    // Triple-slash empty-authority URIs (`sqlite:///...`, `unix:///...`, `git+file:///...`)
+    // carry local filesystem paths rather than remote hostnames.
+    if bytes.get(j + 3) == Some(&b'/') {
+        return true;
+    }
+    if scheme.len() > 5 {
+        let suffix = &scheme[scheme.len() - 5..];
+        if suffix.eq_ignore_ascii_case(b"+file")
+            || suffix.eq_ignore_ascii_case(b"-file")
+            || suffix.eq_ignore_ascii_case(b".file")
+        {
+            return true;
+        }
+    }
+    let after = &bytes[j + 3..];
+    (scheme.eq_ignore_ascii_case(b"vscode")
+        || scheme.eq_ignore_ascii_case(b"vscode-insiders")
+        || scheme.eq_ignore_ascii_case(b"cursor")
+        || scheme.eq_ignore_ascii_case(b"windsurf"))
+        && after.len() >= 5
+        && after[..5].eq_ignore_ascii_case(b"file/")
+}
+
+/// Returns `true` when `input[start..]` starts with an RFC 3986 ASCII URL scheme of length
+/// `2..=16` followed by `://` that is NOT a local filesystem URI (see
+/// [`starts_with_local_fs_uri_scheme`]). Requiring length `>= 2` ensures single-letter Windows
+/// drives (`C://...`) are never mistaken for URL schemes.
+#[must_use]
+pub fn starts_with_non_file_url_scheme(input: &str, start: usize) -> bool {
+    let bytes = &input.as_bytes()[start..];
+    if bytes.len() < 5 || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut j = 1usize;
+    let limit = bytes.len().min(16);
+    while j < limit && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'+' | b'-' | b'.'))
+    {
+        j += 1;
+    }
+    if j < 2 || j + 3 > bytes.len() {
+        return false;
+    }
+    if &bytes[j..j + 3] != b"://" {
+        return false;
+    }
+    !starts_with_local_fs_uri_scheme(input, start)
+}
+
+/// Redacts unambiguous local host-path values embedded in a preserved URL's query/fragment
+/// parameters (e.g. `https://example.com/open?u=file:///Users/alice/.ssh/id_rsa&p=C:\Users\bob\.env`
+/// or backslash-smuggled `?a=1\C:\Users\bob\.env`, `?a=1\/Users/alice/.ssh/id_rsa`), while
+/// keeping normal URL path segments (`/oauth/cb`, `/users/123`) completely untouched.
+fn redact_embedded_local_paths_in_url(url: &str) -> String {
+    let Some(qf_idx) = url.find(['?', '#']) else {
+        return url.to_owned();
+    };
+    let qf = &url[qf_idx..];
+    let qf_bytes = qf.as_bytes();
+    let qf_len = qf_bytes.len();
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&url[..qf_idx]);
+
+    let mut pos = 0usize;
+    while pos < qf_len {
+        let ch = qf[pos..].chars().next().unwrap();
+        // R9-P1-10: Check Windows UNC paths (`\\server\share` / `\\\\server\\share`) BEFORE
+        // consuming `\` so `https://example.com?a=1\\fileserver\share\secret.txt` is caught from
+        // the very first backslash.
+        if ch == '\\' && match_windows_unc_end(qf, pos).is_some() {
+            while pos < qf_len {
+                let next_ch = qf[pos..].chars().next().unwrap();
+                if matches!(next_ch, '&' | '#') {
+                    break;
+                }
+                pos += next_ch.len_utf8();
+            }
+            out.push_str("[host path]");
+            continue;
+        }
+        out.push(ch);
+        pos += ch.len_utf8();
+        if !matches!(
+            ch,
+            '?' | '&' | '#' | '=' | '\\' | '+' | '(' | ':' | '@' | '/' | '-' | '_' | '~'
+        ) || pos >= qf_len
+        {
+            continue;
+        }
+        let is_local_uri = starts_with_local_fs_uri_scheme(qf, pos);
+        let is_win_drive = pos + 2 < qf_len
+            && qf_bytes[pos].is_ascii_alphabetic()
+            && qf_bytes[pos + 1] == b':'
+            && matches!(qf_bytes[pos + 2], b'\\' | b'/');
+        let is_tilde =
+            pos + 1 < qf_len && qf_bytes[pos] == b'~' && matches!(qf_bytes[pos + 1], b'/' | b'\\');
+        let is_unc = match_windows_unc_end(qf, pos).is_some();
+        let is_backslash_unix_path = ch == '\\'
+            && qf_bytes[pos] == b'/'
+            && pos + 1 < qf_len
+            && (qf_bytes[pos + 1].is_ascii_alphanumeric()
+                || matches!(qf_bytes[pos + 1], b'.' | b'_' | b'-' | b'/'));
+        if is_local_uri || is_win_drive || is_tilde || is_unc || is_backslash_unix_path {
+            while pos < qf_len {
+                let next_ch = qf[pos..].chars().next().unwrap();
+                if matches!(next_ch, '&' | '#') {
+                    break;
+                }
+                pos += next_ch.len_utf8();
+            }
+            out.push_str("[host path]");
+        }
+    }
+    out
+}
+
+fn match_windows_unc_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    if start + 4 > len || bytes[start] != b'\\' || bytes[start + 1] != b'\\' {
+        return None;
+    }
+    let (escaped_shell, host_start) =
+        if start + 4 < len && bytes[start + 2] == b'\\' && bytes[start + 3] == b'\\' {
+            (true, start + 4)
+        } else {
+            (false, start + 2)
+        };
+    if host_start >= len || bytes[host_start] == b'\\' {
+        return None;
+    }
+    let end = consume_path_token(input, start);
+    if host_start >= end {
+        return None;
+    }
+    let rest = &bytes[host_start..end];
+    let sep_pos = rest.iter().position(|&b| b == b'\\')?;
+    if sep_pos == 0 {
+        return None;
+    }
+    let host = &rest[..sep_pos];
+    let valid_host = host == b"?"
+        || host == b"."
+        || host
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid_host {
+        return None;
+    }
+    let after_sep = if escaped_shell {
+        // Shell-escaped UNC uses `\\` between host and share (`\\\\fileserver\\share\\file`).
+        if sep_pos + 2 >= rest.len() || rest[sep_pos + 1] != b'\\' {
+            return None;
+        }
+        sep_pos + 2
+    } else {
+        // Raw UNC uses a SINGLE `\` (`\\server\share`), rejecting `\\r\\n` / `\\n\\n` escapes.
+        if sep_pos + 1 >= rest.len() || rest[sep_pos + 1] == b'\\' {
+            return None;
+        }
+        sep_pos + 1
+    };
+    let share_first = rest[after_sep];
+    if share_first.is_ascii_alphanumeric() || matches!(share_first, b'.' | b'_' | b'-' | b'$') {
+        Some(end)
+    } else {
+        None
+    }
+}
+
 fn consume_path_token(input: &str, start: usize) -> usize {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -1365,9 +1811,35 @@ fn consume_path_token(input: &str, start: usize) -> usize {
         if ch.is_whitespace()
             || matches!(
                 ch,
-                '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';' | '，' | '。' | '）'
+                '"' | '\''
+                    | '`'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '*'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '）'
+                    | '」'
+                    | '』'
+                    | '】'
+                    | '》'
+                    | '”'
+                    | '’'
+                    | '、'
             )
         {
+            break;
+        }
+        // Stop before GFM strikethrough closing `~~` while preserving single-tilde paths (`PROGRA~1`).
+        if ch == '~' && i + 1 < len && bytes[i + 1] == b'~' {
             break;
         }
         // Stop before trailing punctuation like `: ` (e.g. `path/to/bin: exit 1`).
@@ -1826,5 +2298,42 @@ pub enum HostEvent {
         kind: CapabilityChangeKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<ProjectId>,
+    },
+    BotChanged {
+        bot: BotSummary,
+        #[serde(default)]
+        removed: bool,
+    },
+    BotTaskChanged {
+        task: BotTaskSummary,
+    },
+    BotItemChanged {
+        item: BotItemSummary,
+    },
+    BotRoutineRunChanged {
+        bot_id: BotId,
+        run: BotRoutineRunSummary,
+    },
+    BotEstopChanged {
+        estop: BotEstopStatus,
+    },
+    BotLearningChanged {
+        proposal: crate::bots::BotLearningProposal,
+    },
+    BotConnectorChanged {
+        connector: crate::bots::BotConnectorSummary,
+        #[serde(default)]
+        removed: bool,
+    },
+    BotConnectorPairingChanged {
+        request: crate::bots::BotConnectorPairingSummary,
+    },
+    BotChannelChanged {
+        channel: crate::bots::BotChannelSummary,
+        #[serde(default)]
+        removed: bool,
+    },
+    BotChannelMessageAppended {
+        message: crate::bots::BotChannelMessage,
     },
 }

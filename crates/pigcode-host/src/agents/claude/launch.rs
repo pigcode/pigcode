@@ -101,6 +101,12 @@ pub struct ClaudeLaunchSpec<'a> {
 pub const fn map_permission_mode(policy: &ExecutionPolicySnapshot) -> &'static str {
     if policy.plan_mode {
         "plan"
+    } else if policy.enforce_host_approval_hooks {
+        // P0-3: Any Bot run with Host approval hooks (`Ask`, `Workspace`/`AutoAcceptEdits`,
+        // `Auto`, or `FullAccess`) MUST route through `can_use_tool` -> `ApprovalBridge` ->
+        // `BotRunApprovalPolicy` so `excluded_folders`, `allowed_roots`, `ESTOP`, and
+        // `external_action_policy` cannot be bypassed by CLI `acceptEdits` / `bypassPermissions`.
+        "default"
     } else {
         map_non_plan_permission_mode(policy.permission_mode)
     }
@@ -212,7 +218,9 @@ pub fn build_launch_args(spec: &ClaudeLaunchSpec<'_>) -> Result<Vec<String>, Age
         mapped_mode.to_owned(),
     ];
 
-    if spec.policy.permission_mode == PermissionMode::FullAccess {
+    if spec.policy.permission_mode == PermissionMode::FullAccess
+        && !spec.policy.enforce_host_approval_hooks
+    {
         // Enables `bypassPermissions` both for direct full-access sessions and for
         // `ExitPlanMode` transitions out of plan mode without activating bypass while planning.
         args.push("--allow-dangerously-skip-permissions".to_owned());

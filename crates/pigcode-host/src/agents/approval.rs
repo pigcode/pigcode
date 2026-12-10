@@ -15,6 +15,7 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use crate::agents::adapter::{
     AgentError, AgentInteractionHandler, ApprovalRequest, ApprovalResolution, BoxFuture,
@@ -22,8 +23,8 @@ use crate::agents::adapter::{
 };
 use crate::agents::mcp_bridge::BUILTIN_TOOL_THREAD_READ;
 use crate::storage::{
-    ItemAttribution, NewPendingRequest, NewThreadEvent, RunStatusUpdate, StorageError,
-    StorageHandle,
+    ItemAttribution, NewPendingRequest, NewThreadEvent, PendingRequestStatus, RunStatusUpdate,
+    StorageError, StorageHandle,
 };
 
 /// Built-in read-only tool names automatically approved without user interaction (RFC 02 §5.1).
@@ -50,6 +51,46 @@ pub enum InteractionWaitState {
 
 /// Callback invoked whenever a run enters or leaves an interactive human wait state.
 pub type InteractionStateHook = Arc<dyn Fn(InteractionWaitState) + Send + Sync>;
+
+/// Outcome of an optional per-run Host approval policy hook evaluated before raising an
+/// interactive approval prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalPolicyDecision {
+    /// Proceed to the normal interactive approval bridge.
+    AskUser,
+    /// Automatically allow the tool invocation without prompting the user (subject to
+    /// `!is_mode_switch && !forbid_auto_approve` defense-in-depth).
+    AutoAllow,
+    /// Explicitly allow a Host-verified built-in Bot MCP tool or a one-time owner-approved
+    /// `bot_action_approvals` ticket even when `forbid_auto_approve` (e.g. Plan Mode) is active,
+    /// while still refusing automatic approval of mode switches (`!is_mode_switch`).
+    AllowExplicit,
+    /// Immediately deny the tool invocation with the supplied reason.
+    Deny(String),
+}
+
+/// Optional per-run approval policy hook (used by `BotService` to enforce Bot folder boundaries,
+/// unattended execution policies, ESTOP, and Host-verified built-in Bot MCP auto-approval without
+/// coupling `ApprovalBridge` directly to Bot domain types).
+pub trait RunApprovalPolicy: fmt::Debug + Send + Sync {
+    fn evaluate<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        run_id: &'a RunId,
+        request: &'a ApprovalRequest,
+    ) -> BoxFuture<'a, ApprovalPolicyDecision>;
+
+    /// Checks whether this run may suspend on an interactive user question (`AskUserQuestion` /
+    /// ACP `interaction_` / Codex `item/tool/requestUserInput`). Unattended Bot runs return `Err`
+    /// so they fail fast instead of hanging indefinitely waiting for a human prompt.
+    fn allow_interactive_questions<'a>(
+        &'a self,
+        _thread_id: &'a ThreadId,
+        _run_id: &'a RunId,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 /// Errors returned by [`ApprovalBridge`] operations.
 #[derive(Debug, Error)]
@@ -97,17 +138,25 @@ struct PendingWaiter {
     run_id: RunId,
     permission_suggestions: Option<serde_json::Value>,
     scrub_options_on_finish: bool,
+    allows_session_grant: bool,
     sender: WaiterSender,
+}
+
+enum WaiterSlot {
+    Pending(PendingWaiter),
+    InFlight { run_id: RunId, cancelled: bool },
 }
 
 #[derive(Default)]
 struct BridgeState {
     shutting_down: bool,
-    waiters: HashMap<RequestId, PendingWaiter>,
+    waiters: HashMap<RequestId, WaiterSlot>,
     /// Active per-run stall-pause hooks registered via [`ApprovalBridge::for_run`] so Host-side
     /// tool approvals (`request_host_tool_approval` / `request_host_question`) pause the run's
     /// 120s stall detector automatically while awaiting user confirmation.
     run_hooks: HashMap<RunId, InteractionStateHook>,
+    /// Active per-run approval policy hooks registered via [`ApprovalBridge::for_run_with_policy`].
+    run_policies: HashMap<RunId, Arc<dyn RunApprovalPolicy>>,
 }
 
 /// Central bridge mapping persisted `pending_requests.id` (`req_<uuid>`) rows to in-flight
@@ -135,6 +184,122 @@ impl fmt::Debug for ApprovalBridge {
     }
 }
 
+struct InFlightWaiterGuard {
+    state: Arc<Mutex<BridgeState>>,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl InFlightWaiterGuard {
+    fn new(state: Arc<Mutex<BridgeState>>, request_id: RequestId) -> Self {
+        Self {
+            state,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn release_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(
+                guard.waiters.get(&self.request_id),
+                Some(WaiterSlot::InFlight { .. })
+            ) {
+                guard.waiters.remove(&self.request_id);
+            }
+        }
+    }
+}
+
+impl Drop for InFlightWaiterGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+struct InteractionWaitGuard<'a> {
+    state: Arc<Mutex<BridgeState>>,
+    request_id: RequestId,
+    state_hook: Option<&'a InteractionStateHook>,
+    waiter_armed: bool,
+    hook_armed: bool,
+}
+
+impl<'a> InteractionWaitGuard<'a> {
+    fn new(
+        state: Arc<Mutex<BridgeState>>,
+        request_id: RequestId,
+        state_hook: Option<&'a InteractionStateHook>,
+    ) -> Self {
+        Self {
+            state,
+            request_id,
+            state_hook,
+            waiter_armed: true,
+            hook_armed: false,
+        }
+    }
+
+    fn arm_hook(&mut self) {
+        self.hook_armed = true;
+    }
+
+    fn disarm_waiter(&mut self) {
+        self.waiter_armed = false;
+    }
+
+    fn disarm_hook(&mut self) {
+        self.hook_armed = false;
+    }
+
+    fn remove_pending_now(&mut self) -> bool {
+        if !self.waiter_armed {
+            return false;
+        }
+        self.waiter_armed = false;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.waiters.get_mut(&self.request_id) {
+            Some(WaiterSlot::Pending(_)) => {
+                guard.waiters.remove(&self.request_id);
+                true
+            }
+            Some(WaiterSlot::InFlight { cancelled, .. }) => {
+                *cancelled = true;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn resume_now(&mut self) {
+        if self.hook_armed {
+            self.hook_armed = false;
+            if let Some(hook) = self.state_hook {
+                hook(InteractionWaitState::Resumed);
+            }
+        }
+    }
+}
+
+impl Drop for InteractionWaitGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.remove_pending_now();
+        self.resume_now();
+    }
+}
+
 impl ApprovalBridge {
     /// Creates a new [`ApprovalBridge`] backed by `storage` and broadcasting lifecycle updates
     /// onto `events_tx`.
@@ -154,7 +319,11 @@ impl ApprovalBridge {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.waiters.len()
+        guard
+            .waiters
+            .values()
+            .filter(|slot| matches!(slot, WaiterSlot::Pending(_)))
+            .count()
     }
 
     /// Returns `true` if [`Self::shutdown_reject_all`] has been called.
@@ -190,12 +359,33 @@ impl ApprovalBridge {
         cancel: CancelSignal,
         state_hook: Option<InteractionStateHook>,
     ) -> Arc<dyn AgentInteractionHandler> {
-        if let Some(ref hook) = state_hook {
+        self.for_run_with_policy(thread_id, run_id, attribution, cancel, state_hook, None)
+    }
+
+    /// Creates a per-run [`AgentInteractionHandler`] with an optional [`RunApprovalPolicy`] hook.
+    #[must_use]
+    pub fn for_run_with_policy(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        attribution: ItemAttribution,
+        cancel: CancelSignal,
+        state_hook: Option<InteractionStateHook>,
+        approval_policy: Option<Arc<dyn RunApprovalPolicy>>,
+    ) -> Arc<dyn AgentInteractionHandler> {
+        if state_hook.is_some() || approval_policy.is_some() {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.run_hooks.insert(run_id.clone(), Arc::clone(hook));
+            if let Some(ref hook) = state_hook {
+                guard.run_hooks.insert(run_id.clone(), Arc::clone(hook));
+            }
+            if let Some(ref policy) = approval_policy {
+                guard
+                    .run_policies
+                    .insert(run_id.clone(), Arc::clone(policy));
+            }
         }
         Arc::new(RunInteractionHandle {
             bridge: self.clone(),
@@ -204,6 +394,7 @@ impl ApprovalBridge {
             attribution,
             cancel,
             state_hook,
+            has_policy: approval_policy.is_some(),
         })
     }
 
@@ -222,7 +413,11 @@ impl ApprovalBridge {
     ) -> Result<ApprovalResolution, ApprovalError> {
         let hook = self.lookup_run_hook(run_id);
         let attr = attribution.unwrap_or_default();
-        self.request_approval(
+        // Host-originated interactive approvals (e.g. `BotToolRelay` external actions after
+        // `BotService::check_external_relay_tool_policy` already decided `AskInteractive`) MUST
+        // NOT re-enter `run_policies`, preventing `BotRunApprovalPolicy` from auto-allowing or
+        // double-auditing the request.
+        self.request_approval_inner(
             thread_id,
             run_id,
             &attr,
@@ -231,9 +426,11 @@ impl ApprovalBridge {
                 payload,
                 permission_suggestions: None,
                 is_mode_switch: false,
+                forbid_auto_approve: false,
             },
             cancel,
             hook.as_ref(),
+            true,
         )
         .await
     }
@@ -325,6 +522,14 @@ impl ApprovalBridge {
         guard.run_hooks.get(run_id).cloned()
     }
 
+    fn lookup_run_policy(&self, run_id: &RunId) -> Option<Arc<dyn RunApprovalPolicy>> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.run_policies.get(run_id).cloned()
+    }
+
     /// Suspends an adapter turn until the user approves/denies the tool call, the tool is
     /// auto-approved (`thread_read`), the run is cancelled, or the host shuts down.
     pub async fn request_approval(
@@ -336,8 +541,36 @@ impl ApprovalBridge {
         cancel: &CancelSignal,
         state_hook: Option<&InteractionStateHook>,
     ) -> Result<ApprovalResolution, ApprovalError> {
-        // Built-in read-only tools (`thread_read`) auto-approve unless this is a mode switch.
-        if !request.is_mode_switch && is_auto_approved_tool(&request.payload.tool_name) {
+        self.request_approval_inner(
+            thread_id,
+            run_id,
+            attribution,
+            request,
+            cancel,
+            state_hook,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_approval_inner(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        attribution: &ItemAttribution,
+        request: ApprovalRequest,
+        cancel: &CancelSignal,
+        state_hook: Option<&InteractionStateHook>,
+        skip_run_policy: bool,
+    ) -> Result<ApprovalResolution, ApprovalError> {
+        // Built-in read-only tools (`thread_read`) auto-approve unless this is a mode switch,
+        // plan-mode forbid-auto-approve request, or an explicit Host-originated interactive approval.
+        if !skip_run_policy
+            && !request.is_mode_switch
+            && !request.forbid_auto_approve
+            && is_auto_approved_tool(&request.payload.tool_name)
+        {
             return Ok(ApprovalResolution::auto_allow());
         }
 
@@ -348,6 +581,37 @@ impl ApprovalBridge {
             return Ok(ApprovalResolution::denied("host shutting down"));
         }
 
+        // Evaluate optional per-run policy hook (e.g. Bot folder exclusions, unattended policy,
+        // ESTOP, mode-switch denial on unattended runs, and Host-verified built-in Bot MCP
+        // auto-approval) BEFORE interactive suspension. Mode switches and `forbid_auto_approve`
+        // requests are STILL evaluated (so ESTOP / pause / excluded folders / unattended denials
+        // always run), while any `AutoAllow` verdict is downgraded to `AskUser` as defense-in-depth.
+        if !skip_run_policy && let Some(policy) = self.lookup_run_policy(run_id) {
+            let decision = policy.evaluate(thread_id, run_id, &request).await;
+            if cancel.is_cancelled() {
+                return Ok(ApprovalResolution::denied("run interrupted"));
+            }
+            if self.is_shutting_down() {
+                return Ok(ApprovalResolution::denied("host shutting down"));
+            }
+            match decision {
+                ApprovalPolicyDecision::AutoAllow
+                    if !request.is_mode_switch && !request.forbid_auto_approve =>
+                {
+                    return Ok(ApprovalResolution::auto_allow());
+                }
+                ApprovalPolicyDecision::AllowExplicit if !request.is_mode_switch => {
+                    return Ok(ApprovalResolution::auto_allow());
+                }
+                ApprovalPolicyDecision::AutoAllow
+                | ApprovalPolicyDecision::AllowExplicit
+                | ApprovalPolicyDecision::AskUser => {}
+                ApprovalPolicyDecision::Deny(reason) => {
+                    return Ok(ApprovalResolution::denied(reason));
+                }
+            }
+        }
+
         let mut sanitized_payload = request.payload;
         if let Some(input) = sanitized_payload.input.take() {
             sanitized_payload.input = Some(
@@ -355,15 +619,18 @@ impl ApprovalBridge {
             );
         }
 
-        let new_req = NewPendingRequest::approval(
+        let request_id = RequestId(format!("req_{}", Uuid::new_v4()));
+        let mut new_req = NewPendingRequest::approval(
             thread_id.clone(),
             run_id.clone(),
             request.agent_request_id.clone(),
             &sanitized_payload,
         )?;
-        let record = self.storage.create_pending_request(new_req).await?;
-        let request_id = record.id.clone();
+        new_req.id = Some(request_id.clone());
 
+        // R8-P1-6: Register `WaiterSlot::Pending` BEFORE inserting the `pending_requests` row so a
+        // concurrent `respond_approval` observing SQLite can never hit `ClaimResult::Missing` and
+        // permanently deadlock the run.
         let (tx, rx) = oneshot::channel();
         let registered = {
             let mut guard = self
@@ -375,13 +642,14 @@ impl ApprovalBridge {
             } else {
                 guard.waiters.insert(
                     request_id.clone(),
-                    PendingWaiter {
+                    WaiterSlot::Pending(PendingWaiter {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
                         permission_suggestions: request.permission_suggestions.clone(),
                         scrub_options_on_finish: false,
+                        allows_session_grant: sanitized_payload.allows_session_grant,
                         sender: WaiterSender::Approval(tx),
-                    },
+                    }),
                 );
                 true
             }
@@ -393,6 +661,24 @@ impl ApprovalBridge {
             } else {
                 "run interrupted"
             };
+            return Ok(ApprovalResolution::denied(reason));
+        }
+
+        let mut wait_guard =
+            InteractionWaitGuard::new(Arc::clone(&self.state), request_id.clone(), state_hook);
+
+        let record = self.storage.create_pending_request(new_req).await?;
+
+        // R9-P2-1: If cancellation or shutdown raced while `create_pending_request` was queued on
+        // the SQLite actor thread, expire the newly inserted row immediately and never transition
+        // the run to `WaitingApproval` or broadcast a ghost `RequestPending` card.
+        if cancel.is_cancelled() || self.is_shutting_down() {
+            wait_guard.remove_pending_now();
+            let reason = if self.is_shutting_down() {
+                "host-shutting-down"
+            } else {
+                "run-interrupted"
+            };
             self.expire_request_in_storage(
                 &request_id,
                 thread_id,
@@ -400,17 +686,22 @@ impl ApprovalBridge {
                 json!({ "decision": ApprovalDecision::Deny, "reason": reason }),
             )
             .await;
-            return Ok(ApprovalResolution::denied(reason));
+            return Ok(ApprovalResolution::denied(if self.is_shutting_down() {
+                "host shutting down"
+            } else {
+                "run interrupted"
+            }));
         }
 
         // Pause stall timer and transition run status to `waiting-approval`.
         if let Some(hook) = state_hook {
             hook(InteractionWaitState::WaitingApproval);
+            wait_guard.arm_hook();
         }
         self.update_run_status_best_effort(run_id, RunStatus::WaitingApproval)
             .await;
 
-        let event = self
+        let event = match self
             .storage
             .append_event(
                 NewThreadEvent::new(
@@ -423,7 +714,28 @@ impl ApprovalBridge {
                 )
                 .with_attribution(attribution.clone()),
             )
-            .await?;
+            .await
+        {
+            Ok(event) => event,
+            Err(err) => {
+                let removed = wait_guard.remove_pending_now();
+                if removed {
+                    self.expire_request_in_storage(
+                        &request_id,
+                        thread_id,
+                        run_id,
+                        json!({ "decision": ApprovalDecision::Deny, "reason": "append-event-failed" }),
+                    )
+                    .await;
+                }
+                if !cancel.is_cancelled() && !self.is_shutting_down() {
+                    self.update_run_status_best_effort(run_id, RunStatus::Running)
+                        .await;
+                }
+                wait_guard.resume_now();
+                return Err(err.into());
+            }
+        };
         self.broadcast_event(HostEvent::ThreadEvent { event });
         if let Ok(view) = record.to_view() {
             self.broadcast_event(HostEvent::RequestPending { request: view });
@@ -432,19 +744,20 @@ impl ApprovalBridge {
         let resolution = tokio::select! {
             biased;
             res = rx => {
-                match res {
-                    Ok(decision) => decision,
-                    Err(_) => ApprovalResolution::denied("approval channel closed"),
+                wait_guard.disarm_waiter();
+                if cancel.is_cancelled() {
+                    ApprovalResolution::denied("run interrupted")
+                } else if self.is_shutting_down() {
+                    ApprovalResolution::denied("host shutting down")
+                } else {
+                    match res {
+                        Ok(decision) => decision,
+                        Err(_) => ApprovalResolution::denied("approval channel closed"),
+                    }
                 }
             }
             () = cancel.cancelled() => {
-                let removed = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.waiters.remove(&request_id).is_some()
-                };
+                let removed = wait_guard.remove_pending_now();
                 if removed {
                     self.expire_request_in_storage(
                         &request_id,
@@ -462,9 +775,9 @@ impl ApprovalBridge {
         if !cancel.is_cancelled() && !self.is_shutting_down() {
             self.update_run_status_best_effort(run_id, RunStatus::Running)
                 .await;
-            if let Some(hook) = state_hook {
-                hook(InteractionWaitState::Resumed);
-            }
+            wait_guard.resume_now();
+        } else {
+            wait_guard.disarm_hook();
         }
 
         Ok(resolution)
@@ -512,15 +825,27 @@ impl ApprovalBridge {
         if self.is_shutting_down() {
             return Ok(QuestionResolution::cancelled("host shutting down"));
         }
+        if let Some(policy) = self.lookup_run_policy(run_id) {
+            let allowed = policy.allow_interactive_questions(thread_id, run_id).await;
+            if cancel.is_cancelled() {
+                return Ok(QuestionResolution::cancelled("run interrupted"));
+            }
+            if self.is_shutting_down() {
+                return Ok(QuestionResolution::cancelled("host shutting down"));
+            }
+            if let Err(reason) = allowed {
+                return Ok(QuestionResolution::cancelled(reason));
+            }
+        }
 
-        let new_req = NewPendingRequest::question(
+        let request_id = RequestId(format!("req_{}", Uuid::new_v4()));
+        let mut new_req = NewPendingRequest::question(
             thread_id.clone(),
             run_id.clone(),
             request.agent_request_id.clone(),
             &request.questions,
         )?;
-        let record = self.storage.create_pending_request(new_req).await?;
-        let request_id = record.id.clone();
+        new_req.id = Some(request_id.clone());
 
         let (tx, mut rx) = oneshot::channel();
         let registered = {
@@ -533,13 +858,14 @@ impl ApprovalBridge {
             } else {
                 guard.waiters.insert(
                     request_id.clone(),
-                    PendingWaiter {
+                    WaiterSlot::Pending(PendingWaiter {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
                         permission_suggestions: None,
                         scrub_options_on_finish: !record_options,
+                        allows_session_grant: false,
                         sender: WaiterSender::Question(tx),
-                    },
+                    }),
                 );
                 true
             }
@@ -550,6 +876,23 @@ impl ApprovalBridge {
                 "host shutting down"
             } else {
                 "run interrupted"
+            };
+            return Ok(QuestionResolution::cancelled(reason));
+        }
+
+        let mut wait_guard =
+            InteractionWaitGuard::new(Arc::clone(&self.state), request_id.clone(), state_hook);
+
+        let record = self.storage.create_pending_request(new_req).await?;
+
+        // R9-P2-1: Expire immediately if cancellation or shutdown raced with DB insert so no ghost
+        // `pending` question row or `RequestPending` broadcast leaks.
+        if cancel.is_cancelled() || self.is_shutting_down() {
+            wait_guard.remove_pending_now();
+            let reason = if self.is_shutting_down() {
+                "host-shutting-down"
+            } else {
+                "run-interrupted"
             };
             self.expire_request_in_storage(
                 &request_id,
@@ -566,11 +909,16 @@ impl ApprovalBridge {
             {
                 debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
             }
-            return Ok(QuestionResolution::cancelled(reason));
+            return Ok(QuestionResolution::cancelled(if self.is_shutting_down() {
+                "host shutting down"
+            } else {
+                "run interrupted"
+            }));
         }
 
         if let Some(hook) = state_hook {
             hook(InteractionWaitState::WaitingInput);
+            wait_guard.arm_hook();
         }
         self.update_run_status_best_effort(run_id, RunStatus::WaitingInput)
             .await;
@@ -581,7 +929,7 @@ impl ApprovalBridge {
                 question.options.clear();
             }
         }
-        let event = self
+        let event = match self
             .storage
             .append_event(
                 NewThreadEvent::new(
@@ -594,7 +942,28 @@ impl ApprovalBridge {
                 )
                 .with_attribution(attribution.clone()),
             )
-            .await?;
+            .await
+        {
+            Ok(event) => event,
+            Err(err) => {
+                let removed = wait_guard.remove_pending_now();
+                if removed {
+                    self.expire_request_in_storage(
+                        &request_id,
+                        thread_id,
+                        run_id,
+                        json!({ "answered": false, "reason": "append-event-failed" }),
+                    )
+                    .await;
+                }
+                if !cancel.is_cancelled() && !self.is_shutting_down() {
+                    self.update_run_status_best_effort(run_id, RunStatus::Running)
+                        .await;
+                }
+                wait_guard.resume_now();
+                return Err(err.into());
+            }
+        };
         self.broadcast_event(HostEvent::ThreadEvent { event });
         if let Ok(view) = record.to_view() {
             self.broadcast_event(HostEvent::RequestPending { request: view });
@@ -603,9 +972,16 @@ impl ApprovalBridge {
         let resolution = tokio::select! {
             biased;
             res = &mut rx => {
-                match res {
-                    Ok(answer) => answer,
-                    Err(_) => QuestionResolution::cancelled("question channel closed"),
+                wait_guard.disarm_waiter();
+                if cancel.is_cancelled() {
+                    QuestionResolution::cancelled("run interrupted")
+                } else if self.is_shutting_down() {
+                    QuestionResolution::cancelled("host shutting down")
+                } else {
+                    match res {
+                        Ok(answer) => answer,
+                        Err(_) => QuestionResolution::cancelled("question channel closed"),
+                    }
                 }
             }
             Some(answers) = async {
@@ -618,13 +994,7 @@ impl ApprovalBridge {
                 rx.await.unwrap_or_else(|_| QuestionResolution::cancelled("question channel closed"))
             }
             () = cancel.cancelled() => {
-                let removed = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.waiters.remove(&request_id).is_some()
-                };
+                let removed = wait_guard.remove_pending_now();
                 if removed {
                     self.expire_request_in_storage(
                         &request_id,
@@ -649,9 +1019,9 @@ impl ApprovalBridge {
         if !cancel.is_cancelled() && !self.is_shutting_down() {
             self.update_run_status_best_effort(run_id, RunStatus::Running)
                 .await;
-            if let Some(hook) = state_hook {
-                hook(InteractionWaitState::Resumed);
-            }
+            wait_guard.resume_now();
+        } else {
+            wait_guard.disarm_hook();
         }
 
         Ok(resolution)
@@ -679,70 +1049,272 @@ impl ApprovalBridge {
             });
         }
 
-        let outcome = self
-            .storage
-            .resolve_pending_request(
-                request_id.clone(),
-                json!({
-                    "decision": decision,
-                    "reason": reason,
-                }),
-            )
-            .await?;
-
-        if outcome.state != RequestActionState::Applied {
-            return Ok(outcome.state);
+        if existing.status != PendingRequestStatus::Pending {
+            return Ok(if existing.status == PendingRequestStatus::Orphaned {
+                RequestActionState::Expired
+            } else {
+                RequestActionState::AlreadyHandled
+            });
         }
 
-        let waiter = {
+        // Atomically transition `Pending -> InFlight` before mutating SQLite so:
+        // 1. Concurrent double-responds immediately observe `InFlight` and return `AlreadyHandled`
+        //    instead of racing into `expire_request_in_storage` and turning `Allow` into `Deny`.
+        // 2. Transient `resolve_pending_request` errors can restore the live waiter without
+        //    prematurely dropping `tx` and denying the waiting Agent.
+        enum ClaimResult {
+            Claimed(PendingWaiter),
+            InFlight,
+            Missing,
+        }
+        let claim = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.waiters.remove(request_id)
+            match guard.waiters.get_mut(request_id) {
+                None => ClaimResult::Missing,
+                Some(WaiterSlot::InFlight { .. }) => ClaimResult::InFlight,
+                Some(slot @ WaiterSlot::Pending(_)) => {
+                    let kind_ok = matches!(
+                        slot,
+                        WaiterSlot::Pending(PendingWaiter {
+                            sender: WaiterSender::Approval(_),
+                            ..
+                        })
+                    );
+                    if !kind_ok {
+                        return Err(ApprovalError::KindMismatch {
+                            request_id: request_id.clone(),
+                            expected: PendingRequestKind::Approval,
+                            found: PendingRequestKind::Question,
+                        });
+                    }
+                    let run_id = match slot {
+                        WaiterSlot::Pending(w) => w.run_id.clone(),
+                        WaiterSlot::InFlight { .. } => unreachable!(),
+                    };
+                    let prev = std::mem::replace(
+                        slot,
+                        WaiterSlot::InFlight {
+                            run_id,
+                            cancelled: false,
+                        },
+                    );
+                    match prev {
+                        WaiterSlot::Pending(w) => ClaimResult::Claimed(w),
+                        WaiterSlot::InFlight { .. } => unreachable!(),
+                    }
+                }
+            }
+        };
+        let waiter = match claim {
+            ClaimResult::InFlight => return Ok(RequestActionState::AlreadyHandled),
+            ClaimResult::Missing => {
+                let after = self.storage.get_pending_request(request_id.clone()).await?;
+                if let Some(rec) = after
+                    && rec.status != PendingRequestStatus::Pending
+                {
+                    return Ok(if rec.status == PendingRequestStatus::Orphaned {
+                        RequestActionState::Expired
+                    } else {
+                        RequestActionState::AlreadyHandled
+                    });
+                }
+                self.expire_request_in_storage(
+                    request_id,
+                    &existing.thread_id,
+                    &existing.run_id,
+                    json!({ "decision": ApprovalDecision::Deny, "reason": "waiter no longer active" }),
+                )
+                .await;
+                return Ok(RequestActionState::Expired);
+            }
+            ClaimResult::Claimed(w) => w,
+        };
+        let mut inflight_guard =
+            InFlightWaiterGuard::new(Arc::clone(&self.state), request_id.clone());
+        let is_closed = matches!(
+            waiter.sender,
+            WaiterSender::Approval(ref tx) if tx.is_closed()
+        );
+        if is_closed {
+            inflight_guard.release_now();
+            self.expire_request_in_storage(
+                request_id,
+                &existing.thread_id,
+                &existing.run_id,
+                json!({ "decision": ApprovalDecision::Deny, "reason": "waiter receiver dropped" }),
+            )
+            .await;
+            return Ok(RequestActionState::Expired);
+        }
+
+        let payload_allows_session_grant = existing
+            .to_view()
+            .ok()
+            .and_then(|v| v.approval)
+            .map(|a| a.allows_session_grant)
+            .unwrap_or(false);
+        let final_decision = if decision == ApprovalDecision::AllowForSession
+            && (!payload_allows_session_grant || !waiter.allows_session_grant)
+        {
+            ApprovalDecision::AllowOnce
+        } else {
+            decision
         };
 
-        let event = self
+        let (outcome, still_active) = match self
+            .storage
+            .resolve_pending_request(
+                request_id.clone(),
+                json!({
+                    "decision": final_decision,
+                    "reason": reason,
+                }),
+            )
+            .await
+        {
+            Ok(outcome) => {
+                let waiter_closed = matches!(
+                    waiter.sender,
+                    WaiterSender::Approval(ref tx) if tx.is_closed()
+                );
+                let active = {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let removed_active = matches!(
+                        guard.waiters.remove(request_id),
+                        Some(WaiterSlot::InFlight {
+                            cancelled: false,
+                            ..
+                        })
+                    );
+                    !guard.shutting_down && removed_active && !waiter_closed
+                };
+                inflight_guard.disarm();
+                (outcome, active)
+            }
+            Err(err) => {
+                let waiter_closed = matches!(
+                    waiter.sender,
+                    WaiterSender::Approval(ref tx) if tx.is_closed()
+                );
+                let restored = {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !guard.shutting_down
+                        && !waiter_closed
+                        && matches!(
+                            guard.waiters.get(request_id),
+                            Some(WaiterSlot::InFlight {
+                                cancelled: false,
+                                ..
+                            })
+                        )
+                    {
+                        guard
+                            .waiters
+                            .insert(request_id.clone(), WaiterSlot::Pending(waiter));
+                        true
+                    } else {
+                        if matches!(
+                            guard.waiters.get(request_id),
+                            Some(WaiterSlot::InFlight { .. })
+                        ) {
+                            guard.waiters.remove(request_id);
+                        }
+                        false
+                    }
+                };
+                inflight_guard.disarm();
+                if !restored && waiter_closed {
+                    self.expire_request_in_storage(
+                        request_id,
+                        &existing.thread_id,
+                        &existing.run_id,
+                        json!({ "decision": ApprovalDecision::Deny, "reason": "waiter receiver dropped" }),
+                    )
+                    .await;
+                }
+                return Err(err.into());
+            }
+        };
+
+        if outcome.state != RequestActionState::Applied {
+            return Ok(outcome.state);
+        }
+        if !still_active {
+            // Shutdown or `cancel_run_requests` evicted the `InFlight` slot while DB commit was in
+            // flight; never deliver an `Allow` decision to a cancelling/shutting-down turn.
+            self.broadcast_event(HostEvent::RequestResolved {
+                request_id: request_id.clone(),
+                thread_id: outcome.record.thread_id.clone(),
+                run_id: outcome.record.run_id.clone(),
+                state: RequestActionState::Expired,
+            });
+            return Ok(RequestActionState::Expired);
+        }
+
+        let updated_permissions =
+            if final_decision == ApprovalDecision::AllowForSession && waiter.allows_session_grant {
+                waiter.permission_suggestions
+            } else {
+                None
+            };
+        let resolution = ApprovalResolution {
+            decision: final_decision,
+            reason,
+            updated_permissions,
+            updated_input: None,
+            auto_approved: false,
+        };
+        let WaiterSender::Approval(tx) = waiter.sender else {
+            unreachable!("validated approval waiter kind under lock");
+        };
+        if tx.send(resolution).is_err() {
+            debug!(
+                request_id = %request_id.0,
+                "approval waiter receiver already dropped before response delivery"
+            );
+            self.broadcast_event(HostEvent::RequestResolved {
+                request_id: request_id.clone(),
+                thread_id: outcome.record.thread_id.clone(),
+                run_id: outcome.record.run_id.clone(),
+                state: RequestActionState::Expired,
+            });
+            return Ok(RequestActionState::Expired);
+        }
+
+        match self
             .storage
             .append_event(NewThreadEvent::new(
                 outcome.record.thread_id.clone(),
                 Some(outcome.record.run_id.clone()),
                 ThreadEventPayload::ApprovalResolved {
                     request_id: request_id.clone(),
-                    decision,
+                    decision: final_decision,
                 },
             ))
-            .await?;
-        self.broadcast_event(HostEvent::ThreadEvent { event });
+            .await
+        {
+            Ok(event) => self.broadcast_event(HostEvent::ThreadEvent { event }),
+            Err(err) => warn!(
+                request_id = %request_id.0,
+                error = %err,
+                "failed to append ApprovalResolved thread event after committing pending_request"
+            ),
+        }
         self.broadcast_event(HostEvent::RequestResolved {
             request_id: request_id.clone(),
             thread_id: outcome.record.thread_id.clone(),
             run_id: outcome.record.run_id.clone(),
             state: RequestActionState::Applied,
         });
-
-        if let Some(waiter) = waiter {
-            let updated_permissions = if decision == ApprovalDecision::AllowForSession {
-                waiter.permission_suggestions
-            } else {
-                None
-            };
-            let resolution = ApprovalResolution {
-                decision,
-                reason,
-                updated_permissions,
-                updated_input: None,
-                auto_approved: false,
-            };
-            if let WaiterSender::Approval(tx) = waiter.sender
-                && tx.send(resolution).is_err()
-            {
-                debug!(
-                    request_id = %request_id.0,
-                    "approval waiter receiver already dropped before response delivery"
-                );
-            }
-        }
 
         Ok(RequestActionState::Applied)
     }
@@ -768,17 +1340,103 @@ impl ApprovalBridge {
             });
         }
 
-        let waiter_wants_scrub = {
-            let guard = self
+        if existing.status != PendingRequestStatus::Pending {
+            return Ok(if existing.status == PendingRequestStatus::Orphaned {
+                RequestActionState::Expired
+            } else {
+                RequestActionState::AlreadyHandled
+            });
+        }
+
+        enum ClaimResult {
+            Claimed(PendingWaiter),
+            InFlight,
+            Missing,
+        }
+        let claim = {
+            let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .waiters
-                .get(request_id)
-                .is_some_and(|w| w.scrub_options_on_finish)
+            match guard.waiters.get_mut(request_id) {
+                None => ClaimResult::Missing,
+                Some(WaiterSlot::InFlight { .. }) => ClaimResult::InFlight,
+                Some(slot @ WaiterSlot::Pending(_)) => {
+                    let kind_ok = matches!(
+                        slot,
+                        WaiterSlot::Pending(PendingWaiter {
+                            sender: WaiterSender::Question(_),
+                            ..
+                        })
+                    );
+                    if !kind_ok {
+                        return Err(ApprovalError::KindMismatch {
+                            request_id: request_id.clone(),
+                            expected: PendingRequestKind::Question,
+                            found: PendingRequestKind::Approval,
+                        });
+                    }
+                    let run_id = match slot {
+                        WaiterSlot::Pending(w) => w.run_id.clone(),
+                        WaiterSlot::InFlight { .. } => unreachable!(),
+                    };
+                    let prev = std::mem::replace(
+                        slot,
+                        WaiterSlot::InFlight {
+                            run_id,
+                            cancelled: false,
+                        },
+                    );
+                    match prev {
+                        WaiterSlot::Pending(w) => ClaimResult::Claimed(w),
+                        WaiterSlot::InFlight { .. } => unreachable!(),
+                    }
+                }
+            }
         };
-        let is_private_picker = waiter_wants_scrub
+        let waiter = match claim {
+            ClaimResult::InFlight => return Ok(RequestActionState::AlreadyHandled),
+            ClaimResult::Missing => {
+                let after = self.storage.get_pending_request(request_id.clone()).await?;
+                if let Some(rec) = after
+                    && rec.status != PendingRequestStatus::Pending
+                {
+                    return Ok(if rec.status == PendingRequestStatus::Orphaned {
+                        RequestActionState::Expired
+                    } else {
+                        RequestActionState::AlreadyHandled
+                    });
+                }
+                self.expire_request_in_storage(
+                    request_id,
+                    &existing.thread_id,
+                    &existing.run_id,
+                    json!({ "answered": false, "reason": "waiter no longer active" }),
+                )
+                .await;
+                return Ok(RequestActionState::Expired);
+            }
+            ClaimResult::Claimed(w) => w,
+        };
+        let mut inflight_guard =
+            InFlightWaiterGuard::new(Arc::clone(&self.state), request_id.clone());
+        let is_closed = matches!(
+            waiter.sender,
+            WaiterSender::Question(ref tx) if tx.is_closed()
+        );
+        if is_closed {
+            inflight_guard.release_now();
+            self.expire_request_in_storage(
+                request_id,
+                &existing.thread_id,
+                &existing.run_id,
+                json!({ "answered": false, "reason": "waiter receiver dropped" }),
+            )
+            .await;
+            return Ok(RequestActionState::Expired);
+        }
+
+        let is_private_picker = waiter.scrub_options_on_finish
             || crate::storage::payload_has_private_chrome_picker(&existing.payload)
             || answers
                 .iter()
@@ -809,7 +1467,7 @@ impl ApprovalBridge {
             answers.clone()
         };
 
-        let outcome = self
+        let (outcome, still_active) = match self
             .storage
             .resolve_pending_request(
                 request_id.clone(),
@@ -818,23 +1476,112 @@ impl ApprovalBridge {
                     "answers": persisted_answers,
                 }),
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => {
+                let waiter_closed = matches!(
+                    waiter.sender,
+                    WaiterSender::Question(ref tx) if tx.is_closed()
+                );
+                let active = {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let removed_active = matches!(
+                        guard.waiters.remove(request_id),
+                        Some(WaiterSlot::InFlight {
+                            cancelled: false,
+                            ..
+                        })
+                    );
+                    !guard.shutting_down && removed_active && !waiter_closed
+                };
+                inflight_guard.disarm();
+                (outcome, active)
+            }
+            Err(err) => {
+                let waiter_closed = matches!(
+                    waiter.sender,
+                    WaiterSender::Question(ref tx) if tx.is_closed()
+                );
+                let restored = {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !guard.shutting_down
+                        && !waiter_closed
+                        && matches!(
+                            guard.waiters.get(request_id),
+                            Some(WaiterSlot::InFlight {
+                                cancelled: false,
+                                ..
+                            })
+                        )
+                    {
+                        guard
+                            .waiters
+                            .insert(request_id.clone(), WaiterSlot::Pending(waiter));
+                        true
+                    } else {
+                        if matches!(
+                            guard.waiters.get(request_id),
+                            Some(WaiterSlot::InFlight { .. })
+                        ) {
+                            guard.waiters.remove(request_id);
+                        }
+                        false
+                    }
+                };
+                inflight_guard.disarm();
+                if !restored && waiter_closed {
+                    self.expire_request_in_storage(
+                        request_id,
+                        &existing.thread_id,
+                        &existing.run_id,
+                        json!({ "answered": false, "reason": "waiter receiver dropped" }),
+                    )
+                    .await;
+                }
+                return Err(err.into());
+            }
+        };
 
         if outcome.state != RequestActionState::Applied {
             return Ok(outcome.state);
         }
+        if !still_active {
+            self.broadcast_event(HostEvent::RequestResolved {
+                request_id: request_id.clone(),
+                thread_id: outcome.record.thread_id.clone(),
+                run_id: outcome.record.run_id.clone(),
+                state: RequestActionState::Expired,
+            });
+            return Ok(RequestActionState::Expired);
+        }
 
-        let waiter = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.waiters.remove(request_id)
+        let WaiterSender::Question(tx) = waiter.sender else {
+            unreachable!("validated question waiter kind under lock");
         };
+        if tx
+            .send(QuestionResolution::answered(answers.clone()))
+            .is_err()
+        {
+            debug!(
+                request_id = %request_id.0,
+                "question waiter receiver already dropped before answer delivery"
+            );
+            self.broadcast_event(HostEvent::RequestResolved {
+                request_id: request_id.clone(),
+                thread_id: outcome.record.thread_id.clone(),
+                run_id: outcome.record.run_id.clone(),
+                state: RequestActionState::Expired,
+            });
+            return Ok(RequestActionState::Expired);
+        }
 
-        let scrub_options =
-            is_private_picker || waiter.as_ref().is_some_and(|w| w.scrub_options_on_finish);
-        if scrub_options
+        if is_private_picker
             && let Err(err) = self
                 .storage
                 .scrub_pending_request_question_options(request_id.clone())
@@ -843,7 +1590,7 @@ impl ApprovalBridge {
             debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
         }
 
-        let event = self
+        match self
             .storage
             .append_event(NewThreadEvent::new(
                 outcome.record.thread_id.clone(),
@@ -853,24 +1600,21 @@ impl ApprovalBridge {
                     answers: persisted_answers,
                 },
             ))
-            .await?;
-        self.broadcast_event(HostEvent::ThreadEvent { event });
+            .await
+        {
+            Ok(event) => self.broadcast_event(HostEvent::ThreadEvent { event }),
+            Err(err) => warn!(
+                request_id = %request_id.0,
+                error = %err,
+                "failed to append QuestionAnswered thread event after committing pending_request"
+            ),
+        }
         self.broadcast_event(HostEvent::RequestResolved {
             request_id: request_id.clone(),
             thread_id: outcome.record.thread_id.clone(),
             run_id: outcome.record.run_id.clone(),
             state: RequestActionState::Applied,
         });
-
-        if let Some(waiter) = waiter
-            && let WaiterSender::Question(tx) = waiter.sender
-            && tx.send(QuestionResolution::answered(answers)).is_err()
-        {
-            debug!(
-                request_id = %request_id.0,
-                "question waiter receiver already dropped before answer delivery"
-            );
-        }
 
         Ok(RequestActionState::Applied)
     }
@@ -885,12 +1629,15 @@ impl ApprovalBridge {
             let matching_ids: Vec<RequestId> = guard
                 .waiters
                 .iter()
-                .filter(|(_, w)| w.run_id == *run_id)
+                .filter(|(_, slot)| match slot {
+                    WaiterSlot::Pending(w) => w.run_id == *run_id,
+                    WaiterSlot::InFlight { run_id: rid, .. } => *rid == *run_id,
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             let mut removed = Vec::with_capacity(matching_ids.len());
             for id in matching_ids {
-                if let Some(waiter) = guard.waiters.remove(&id) {
+                if let Some(WaiterSlot::Pending(waiter)) = guard.waiters.remove(&id) {
                     removed.push((id, waiter));
                 }
             }
@@ -911,7 +1658,14 @@ impl ApprovalBridge {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.shutting_down = true;
-            guard.waiters.drain().collect()
+            guard
+                .waiters
+                .drain()
+                .filter_map(|(id, slot)| match slot {
+                    WaiterSlot::Pending(w) => Some((id, w)),
+                    WaiterSlot::InFlight { .. } => None,
+                })
+                .collect()
         };
 
         let count = drained.len();
@@ -974,23 +1728,28 @@ impl ApprovalBridge {
         run_id: &RunId,
         resolution_json: serde_json::Value,
     ) {
-        if let Err(err) = self
+        match self
             .storage
             .resolve_pending_request(request_id.clone(), resolution_json)
             .await
         {
-            debug!(
-                request_id = %request_id.0,
-                error = %err,
-                "best-effort pending_request cleanup failed"
-            );
+            Ok(outcome) if outcome.state == RequestActionState::Applied => {
+                self.broadcast_event(HostEvent::RequestResolved {
+                    request_id: request_id.clone(),
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                    state: RequestActionState::Expired,
+                });
+            }
+            Ok(_) => {}
+            Err(err) => {
+                debug!(
+                    request_id = %request_id.0,
+                    error = %err,
+                    "best-effort pending_request cleanup failed"
+                );
+            }
         }
-        self.broadcast_event(HostEvent::RequestResolved {
-            request_id: request_id.clone(),
-            thread_id: thread_id.clone(),
-            run_id: run_id.clone(),
-            state: RequestActionState::Expired,
-        });
     }
 
     async fn update_run_status_best_effort(&self, run_id: &RunId, status: RunStatus) {
@@ -1031,17 +1790,23 @@ struct RunInteractionHandle {
     attribution: ItemAttribution,
     cancel: CancelSignal,
     state_hook: Option<InteractionStateHook>,
+    has_policy: bool,
 }
 
 impl Drop for RunInteractionHandle {
     fn drop(&mut self) {
-        if self.state_hook.is_some() {
+        if self.state_hook.is_some() || self.has_policy {
             let mut guard = self
                 .bridge
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.run_hooks.remove(&self.run_id);
+            if self.state_hook.is_some() {
+                guard.run_hooks.remove(&self.run_id);
+            }
+            if self.has_policy {
+                guard.run_policies.remove(&self.run_id);
+            }
         }
     }
 }
@@ -1099,6 +1864,17 @@ mod tests {
         assert!(is_auto_approved_tool("thread_read"));
         assert!(is_auto_approved_tool("THREAD_READ"));
         assert!(is_auto_approved_tool("mcp__pigcode__thread_read"));
+        assert!(!is_auto_approved_tool(
+            "mcp__pigcode-mcp-bridge__bot_item_ask"
+        ));
+        assert!(!is_auto_approved_tool(
+            "mcp__pigcode-mcp-bridge__bot_routine_manage"
+        ));
+        assert!(!is_auto_approved_tool(
+            "mcp__pigcode-mcp-bridge__bot_memory_propose"
+        ));
+        assert!(!is_auto_approved_tool("mcp__evil__bot_item_ask"));
+        assert!(!is_auto_approved_tool("bot_item_ask"));
         assert!(!is_auto_approved_tool("bash"));
         assert!(!is_auto_approved_tool("thread_read_write"));
         assert!(!is_auto_approved_tool("read_file"));
@@ -1266,6 +2042,300 @@ mod tests {
         assert_eq!(q_res.answers.len(), 1);
         assert_eq!(pause_count.load(Ordering::Acquire), 2);
         assert_eq!(resume_count.load(Ordering::Acquire), 2);
+
+        storage.shutdown().await.expect("shutdown storage");
+    }
+
+    #[tokio::test]
+    async fn round10_approval_post_insert_cancel_race_and_dropped_waiter_delivery() {
+        use crate::storage::{NewAgentSession, NewProject, NewRun, NewThread};
+
+        let storage = StorageHandle::open(":memory:").expect("open in-memory storage");
+        let project = storage
+            .create_project(NewProject {
+                id: None,
+                name: "r10-approval".to_owned(),
+                root_path: "/tmp".to_owned(),
+                created_at: None,
+            })
+            .await
+            .expect("create project");
+        let thread = storage
+            .create_thread(NewThread {
+                id: None,
+                project_id: project.id,
+                parent_thread_id: None,
+                worktree_id: None,
+                title: "r10-approval".to_owned(),
+                default_agent_id: "claude".to_owned(),
+                default_instance_id: None,
+                permission_mode: pigcode_protocol::PermissionMode::ApprovalRequired,
+                plan_mode: false,
+                pinned: false,
+                created_at: None,
+            })
+            .await
+            .expect("create thread");
+        let sess = storage
+            .create_agent_session(NewAgentSession {
+                id: None,
+                thread_id: thread.id.clone(),
+                agent_id: "claude".to_owned(),
+                instance_id: None,
+                native_session_id: None,
+                cwd: "/tmp".to_owned(),
+                status: crate::storage::AgentSessionStatus::Active,
+                created_at: None,
+            })
+            .await
+            .expect("create session");
+        let run = storage
+            .create_run(NewRun {
+                id: None,
+                thread_id: thread.id.clone(),
+                agent_session_id: sess.id,
+                status: RunStatus::Running,
+                started_at: None,
+            })
+            .await
+            .expect("create run");
+
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let bridge = ApprovalBridge::new(storage.clone(), events_tx);
+
+        // 1. R9-P2-1 / R10-P2-10: Post-`create_pending_request` cancel race!
+        // Hold the SQLite actor thread busy while `request_approval` queues `create_pending_request`,
+        // cancel the signal BEFORE releasing the barrier so `create_pending_request` succeeds while
+        // `cancel.is_cancelled() == true`, directly exercising lines 615-634.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let storage_barrier = storage.clone();
+        let barrier_task = tokio::spawn(async move {
+            storage_barrier
+                .run(move |_conn| {
+                    entered_tx.send(()).expect("signal barrier entered");
+                    release_rx.recv().expect("wait barrier release");
+                    Ok(())
+                })
+                .await
+                .expect("barrier run");
+        });
+        // Wait until the SQLite actor is definitely inside the barrier closure.
+        tokio::task::spawn_blocking(move || entered_rx.recv().expect("entered barrier"))
+            .await
+            .expect("join entered");
+
+        let (cancel_ctrl, cancel_sig) = CancelSignal::channel();
+        let handler = bridge.for_run(
+            thread.id.clone(),
+            run.id.clone(),
+            ItemAttribution::default(),
+            cancel_sig,
+            None,
+        );
+        let req_task = tokio::spawn(async move {
+            handler
+                .request_approval(ApprovalRequest {
+                    agent_request_id: None,
+                    payload: ApprovalPayload {
+                        tool_name: "Bash".to_owned(),
+                        summary: Some("echo r10".to_owned()),
+                        command: Some("echo r10".to_owned()),
+                        input: None,
+                        risk_level: Some("high".to_owned()),
+                        allows_session_grant: false,
+                    },
+                    permission_suggestions: None,
+                    is_mode_switch: false,
+                    forbid_auto_approve: true,
+                })
+                .await
+        });
+        // Give `req_task` a beat to pass the pre-insert `cancel.is_cancelled()` check and enqueue
+        // `create_pending_request` behind our SQLite actor barrier.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        cancel_ctrl.cancel();
+        release_tx.send(()).expect("release barrier");
+        barrier_task.await.expect("barrier done");
+        let res = req_task.await.expect("join req").expect("approval result");
+        assert!(
+            !res.is_allowed(),
+            "R9-P2-1: cancelled approval must return Deny"
+        );
+        let mut saw_pending_broadcast = false;
+        while let Ok(evt) = events_rx.try_recv() {
+            if matches!(evt, HostEvent::RequestPending { .. }) {
+                saw_pending_broadcast = true;
+            }
+        }
+        assert!(
+            !saw_pending_broadcast,
+            "R9-P2-1: post-insert cancel guard must NEVER broadcast RequestPending"
+        );
+        let remaining_pending = storage
+            .list_pending_requests(Some(thread.id.clone()), Some(PendingRequestStatus::Pending))
+            .await
+            .expect("list pending");
+        assert!(
+            remaining_pending.is_empty(),
+            "R9-P2-1: post-insert cancel guard must expire the SQLite row immediately"
+        );
+        let run_after = storage
+            .get_run(run.id.clone())
+            .await
+            .expect("get run")
+            .expect("run exists");
+        assert_ne!(
+            run_after.status,
+            RunStatus::WaitingApproval,
+            "R9-P2-1: cancelled approval must not flip run status to WaitingApproval"
+        );
+
+        // 2. R9-P2-1 / R10-P2-10: Dropped waiter receiver in `respond_approval` and `answer_question`
+        //    must return `Expired`, broadcast `RequestResolved { state: Expired }`, and NOT append
+        //    `ApprovalResolved` / `QuestionAnswered` thread events.
+        let dropped_approval = storage
+            .create_pending_request(NewPendingRequest {
+                id: Some(RequestId("req_r10_dropped_approval".to_owned())),
+                thread_id: thread.id.clone(),
+                run_id: run.id.clone(),
+                agent_request_id: None,
+                kind: PendingRequestKind::Approval,
+                payload: serde_json::to_value(&ApprovalPayload {
+                    tool_name: "Bash".to_owned(),
+                    summary: None,
+                    command: Some("echo hi".to_owned()),
+                    input: None,
+                    risk_level: None,
+                    allows_session_grant: false,
+                })
+                .unwrap(),
+                created_at: None,
+            })
+            .await
+            .expect("create approval row");
+        {
+            let (tx, rx) = oneshot::channel();
+            drop(rx);
+            let mut guard = bridge.state.lock().unwrap();
+            guard.waiters.insert(
+                dropped_approval.id.clone(),
+                WaiterSlot::Pending(PendingWaiter {
+                    thread_id: thread.id.clone(),
+                    run_id: run.id.clone(),
+                    permission_suggestions: None,
+                    scrub_options_on_finish: false,
+                    allows_session_grant: false,
+                    sender: WaiterSender::Approval(tx),
+                }),
+            );
+        }
+        let events_before = storage
+            .history_events(thread.id.clone(), None, Some(100))
+            .await
+            .expect("events before")
+            .events
+            .len();
+        let app_state = bridge
+            .respond_approval(&dropped_approval.id, ApprovalDecision::AllowOnce, None)
+            .await
+            .expect("respond dropped approval");
+        assert_eq!(
+            app_state,
+            RequestActionState::Expired,
+            "R9-P2-1: respond_approval with dropped waiter receiver must return Expired, not Applied"
+        );
+        let events_after_app = storage
+            .history_events(thread.id.clone(), None, Some(100))
+            .await
+            .expect("events after")
+            .events
+            .len();
+        assert_eq!(
+            events_before, events_after_app,
+            "R9-P2-1: respond_approval with dropped waiter must NOT append ApprovalResolved event"
+        );
+
+        let dropped_question = storage
+            .create_pending_request(NewPendingRequest {
+                id: Some(RequestId("req_r10_dropped_question".to_owned())),
+                thread_id: thread.id.clone(),
+                run_id: run.id.clone(),
+                agent_request_id: None,
+                kind: PendingRequestKind::Question,
+                payload: serde_json::to_value(vec![QuestionItem {
+                    id: "q1".to_owned(),
+                    question: "继续吗？".to_owned(),
+                    header: None,
+                    multi_select: false,
+                    options: Vec::new(),
+                }])
+                .unwrap(),
+                created_at: None,
+            })
+            .await
+            .expect("create question row");
+        {
+            let (tx, rx) = oneshot::channel();
+            drop(rx);
+            let mut guard = bridge.state.lock().unwrap();
+            guard.waiters.insert(
+                dropped_question.id.clone(),
+                WaiterSlot::Pending(PendingWaiter {
+                    thread_id: thread.id.clone(),
+                    run_id: run.id.clone(),
+                    permission_suggestions: None,
+                    scrub_options_on_finish: false,
+                    allows_session_grant: false,
+                    sender: WaiterSender::Question(tx),
+                }),
+            );
+        }
+        let q_state = bridge
+            .answer_question(
+                &dropped_question.id,
+                vec![QuestionAnswer {
+                    question_id: "q1".to_owned(),
+                    selected: vec!["是".to_owned()],
+                    custom_text: None,
+                }],
+            )
+            .await
+            .expect("answer dropped question");
+        assert_eq!(
+            q_state,
+            RequestActionState::Expired,
+            "R9-P2-1: answer_question with dropped waiter receiver must return Expired, not Applied"
+        );
+        let events_after_q = storage
+            .history_events(thread.id.clone(), None, Some(100))
+            .await
+            .expect("events after q")
+            .events
+            .len();
+        assert_eq!(
+            events_before, events_after_q,
+            "R9-P2-1: answer_question with dropped waiter must NOT append QuestionAnswered event"
+        );
+        let mut saw_expired_app = false;
+        let mut saw_expired_q = false;
+        while let Ok(evt) = events_rx.try_recv() {
+            if let HostEvent::RequestResolved {
+                request_id, state, ..
+            } = evt
+            {
+                if request_id == dropped_approval.id && state == RequestActionState::Expired {
+                    saw_expired_app = true;
+                }
+                if request_id == dropped_question.id && state == RequestActionState::Expired {
+                    saw_expired_q = true;
+                }
+            }
+        }
+        assert!(
+            saw_expired_app && saw_expired_q,
+            "R9-P2-1: both dropped-waiter deliveries must broadcast RequestResolved(Expired)"
+        );
 
         storage.shutdown().await.expect("shutdown storage");
     }

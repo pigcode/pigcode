@@ -2055,7 +2055,7 @@ pub fn turn_elapsed_secs(started_at: Option<&str>, ended_at: Option<&str>) -> Op
     Some(delta_ms.saturating_add(500) / 1000)
 }
 
-fn parse_rfc3339_millis(input: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_millis(input: &str) -> Option<i64> {
     let s = input.trim();
     if s.len() < 20 {
         return None;

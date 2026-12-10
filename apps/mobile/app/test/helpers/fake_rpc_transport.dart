@@ -199,6 +199,7 @@ final class FakeHostConnectionDriver implements HostConnectionDriver {
         'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
     this.pairingGate,
     this.connectGate,
+    this.closeGate,
     this.connectError,
     this.hotSwitchLanResult = true,
   });
@@ -218,6 +219,10 @@ final class FakeHostConnectionDriver implements HostConnectionDriver {
   /// Optional completer allowing tests to pause [connect] in flight to test
   /// disconnect / host-switch race cancellation.
   final Completer<void>? connectGate;
+
+  /// Optional completer allowing tests to pause [close] in flight to test
+  /// teardown/cancellation races (e.g. pairing cancellation during promotion).
+  final Completer<void>? closeGate;
 
   /// Optional exception thrown when [connect] is invoked (e.g. revoked/offline).
   final Object? connectError;
@@ -456,6 +461,9 @@ final class FakeHostConnectionDriver implements HostConnectionDriver {
       return;
     }
     closed = true;
+    if (closeGate != null) {
+      await closeGate!.future;
+    }
     await transport.close();
     if (!_states.isClosed) {
       await _states.close();

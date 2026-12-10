@@ -1,15 +1,16 @@
 //! Mobile restricted-role JSON-RPC 2.0 dispatcher (`DeviceRole::Mobile`).
 //!
 //! Enforces strict role isolation via [`pigcode_protocol::methods::authorize_method`]:
-//! - All 21 Desktop-only management methods are unconditionally rejected with [`ErrorCode::Forbidden`].
+//! - All Desktop-only management methods are unconditionally rejected with [`ErrorCode::Forbidden`].
 //! - Unrecognized methods return [`ErrorCode::MethodNotFound`].
-//! - All 16 shared mobile methods are served exclusively over standard JSON-RPC 2.0 envelopes.
+//! - All canonical shared mobile methods (including Bots) are served exclusively over standard JSON-RPC 2.0 envelopes.
 //! - Host filesystem paths are strictly redacted (`ProjectSummary::for_role(DeviceRole::Mobile)`).
 //! - Real-time [`HostEvent`] notifications are projected per connection with ~50ms fixed-window
 //!   `thread.delta` coalescing that flushes immediately before any non-delta event or unsubscribe
 //!   to preserve strict causal ordering.
 
 mod attachments;
+mod bots;
 mod push;
 mod requests;
 mod runs;
@@ -22,6 +23,11 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use pigcode_protocol::bots::{
+    BotChangedParams, BotChannelChangedParams, BotChannelMessageAppendedParams,
+    BotConnectorPairingChangedParams, BotEstopChangedParams, BotItemChangedParams,
+    BotLearningChangedParams, BotRoutineRunChangedParams, BotTaskChangedParams,
+};
 use pigcode_protocol::domain::{AttachmentId, DeviceRole, HostEvent, HostId, ThreadId};
 use pigcode_protocol::methods::{
     CapabilitiesChangedParams, HostStatusResult, McpListParams, McpListResult,
@@ -44,6 +50,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agents::{AgentLaunchConfig, ApprovalError, RunScheduler, SchedulerError};
+use crate::bots::{BotRoutineScheduler, BotService};
 use crate::capabilities::{McpManager, SkillsManager};
 use crate::config::DEFAULT_RUNTIME;
 use crate::storage::{StorageError, StorageHandle};
@@ -211,7 +218,7 @@ enum HubCommand {
         ack: oneshot::Sender<bool>,
     },
     PublishEvent {
-        event: HostEvent,
+        event: Box<HostEvent>,
     },
     NotifyHostStatus {
         host_id: HostId,
@@ -231,6 +238,7 @@ enum HubCommand {
 }
 
 struct PendingHubInit {
+    storage: StorageHandle,
     cmd_rx: mpsc::Receiver<HubCommand>,
     sched_events_rx: broadcast::Receiver<HostEvent>,
     shutdown_rx: watch::Receiver<bool>,
@@ -246,6 +254,8 @@ pub(crate) struct DispatcherInner {
     pub(crate) catalog: RwLock<InstanceCatalog>,
     pub(crate) mcp_manager: RwLock<Option<McpManager>>,
     pub(crate) skills_manager: RwLock<Option<SkillsManager>>,
+    pub(crate) bot_service: RwLock<Option<BotService>>,
+    pub(crate) routine_scheduler: RwLock<Option<BotRoutineScheduler>>,
     pub(crate) transport: RwLock<Option<Arc<TransportService>>>,
     pub(crate) terminals: RemoteTerminalManager,
     pub(crate) staged_attachments: Mutex<HashMap<Uuid, HashSet<AttachmentId>>>,
@@ -303,6 +313,7 @@ impl MobileRpcDispatcher {
         };
 
         let pending_init = PendingHubInit {
+            storage: storage.clone(),
             cmd_rx,
             sched_events_rx,
             shutdown_rx,
@@ -329,6 +340,8 @@ impl MobileRpcDispatcher {
             }),
             mcp_manager: RwLock::new(initial_mcp_manager),
             skills_manager: RwLock::new(initial_skills_manager),
+            bot_service: RwLock::new(None),
+            routine_scheduler: RwLock::new(None),
             transport: RwLock::new(None),
             terminals: config.terminals.unwrap_or_default(),
             staged_attachments: Mutex::new(HashMap::new()),
@@ -411,6 +424,45 @@ impl MobileRpcDispatcher {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = transport;
+    }
+
+    /// Attaches or replaces the host [`BotService`] used to serve the 20 shared Mobile Bot RPCs
+    /// and enrich Bot-thread `run.start` calls with frozen `SOUL.md`/`MEMORY.md` + per-run MCP
+    /// session leases.
+    pub fn set_bot_service(&self, service: Option<BotService>) {
+        let mut guard = self
+            .inner
+            .bot_service
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = service;
+    }
+
+    /// Attaches or replaces the live [`BotRoutineScheduler`] used for `bot.routine.runNow` and
+    /// waking background scheduling after routine toggles.
+    pub fn set_routine_scheduler(&self, scheduler: Option<BotRoutineScheduler>) {
+        let mut guard = self
+            .inner
+            .routine_scheduler
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = scheduler;
+    }
+
+    pub(crate) fn bot_service(&self) -> Option<BotService> {
+        self.inner
+            .bot_service
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn routine_scheduler(&self) -> Option<BotRoutineScheduler> {
+        self.inner
+            .routine_scheduler
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the currently negotiated Relay APNs status `(enabled, environments)`.
@@ -502,11 +554,9 @@ impl MobileRpcDispatcher {
     /// emitted by desktop/host management paths).
     pub fn publish_event(&self, event: HostEvent) {
         self.ensure_hub_started();
-        if let Err(err) = self
-            .inner
-            .hub_tx
-            .try_send(HubCommand::PublishEvent { event })
-        {
+        if let Err(err) = self.inner.hub_tx.try_send(HubCommand::PublishEvent {
+            event: Box::new(event),
+        }) {
             debug!(error = %err, "mobile RPC hub dropped or saturated while publishing HostEvent");
         }
     }
@@ -521,7 +571,12 @@ impl MobileRpcDispatcher {
                 return;
             }
         };
-        let pending_requests = match self.inner.storage.count_pending_requests().await {
+        let pending_requests = match self
+            .inner
+            .storage
+            .count_pending_requests_excluding_bot_channels()
+            .await
+        {
             Ok(count) => count,
             Err(err) => {
                 warn!(error = %err, "failed to count pending requests for host.statusChanged");
@@ -638,6 +693,8 @@ impl MobileRpcDispatcher {
     /// background subscription hub task.
     pub async fn shutdown(&self) {
         self.flush_pending_deltas().await;
+        self.set_routine_scheduler(None);
+        self.set_bot_service(None);
         let _closed_ptys = self.inner.terminals.shutdown_all();
         {
             let mut sinks = self
@@ -754,12 +811,74 @@ impl MobileRpcDispatcher {
                 terminal::handle_terminal_resize(self, peer, id, params).await
             }
             shared::TERMINAL_CLOSE => terminal::handle_terminal_close(self, peer, id, params).await,
-            _ => rpc_err(
-                id,
-                ErrorCode::MethodNotFound,
-                format!("unknown RPC method `{method}`"),
-            ),
+            // --- Shared Bots methods (Mobile-allowed methods with strict Mobile redaction) ---
+            other => {
+                if let Some(fut) = self.dispatch_bot_method(peer, id.clone(), other, params) {
+                    fut.await
+                } else {
+                    rpc_err(
+                        id,
+                        ErrorCode::MethodNotFound,
+                        format!("unknown RPC method `{other}`"),
+                    )
+                }
+            }
         }
+    }
+
+    fn dispatch_bot_method<'a>(
+        &'a self,
+        peer: &'a AuthenticatedPeer,
+        id: String,
+        method: &str,
+        params: Option<Value>,
+    ) -> Option<BoxFuture<'a, RpcMessage>> {
+        let fut: BoxFuture<'a, RpcMessage> = match method {
+            shared::BOT_LIST => Box::pin(bots::handle_bot_list(self, id, params)),
+            shared::BOT_GET => Box::pin(bots::handle_bot_get(self, id, params)),
+            shared::BOT_TASK_LIST => Box::pin(bots::handle_bot_task_list(self, id, params)),
+            shared::BOT_TASK_CREATE => {
+                Box::pin(bots::handle_bot_task_create(self, peer, id, params))
+            }
+            shared::BOT_TASK_ARCHIVE => Box::pin(bots::handle_bot_task_archive(self, id, params)),
+            shared::BOT_ITEM_LIST => Box::pin(bots::handle_bot_item_list(self, id, params)),
+            shared::BOT_ITEM_ANSWER => {
+                Box::pin(bots::handle_bot_item_answer(self, peer, id, params))
+            }
+            shared::BOT_ITEM_SNOOZE => Box::pin(bots::handle_bot_item_snooze(self, id, params)),
+            shared::BOT_ROUTINE_LIST => Box::pin(bots::handle_bot_routine_list(self, id, params)),
+            shared::BOT_ROUTINE_RUN_NOW => {
+                Box::pin(bots::handle_bot_routine_run_now(self, id, params))
+            }
+            shared::BOT_ROUTINE_TOGGLE => {
+                Box::pin(bots::handle_bot_routine_toggle(self, id, params))
+            }
+            shared::BOT_ESTOP_GET => {
+                let msg = bots::handle_bot_estop_get(self, id);
+                Box::pin(async move { msg })
+            }
+            shared::BOT_ESTOP_SET => {
+                let msg = bots::handle_bot_estop_set(self, id, params);
+                Box::pin(async move { msg })
+            }
+            shared::BOT_LEARNING_LIST => Box::pin(bots::handle_bot_learning_list(self, id, params)),
+            shared::BOT_LEARNING_DECIDE => {
+                Box::pin(bots::handle_bot_learning_decide(self, id, params))
+            }
+            shared::BOT_CONNECTOR_PAIRING_LIST => {
+                Box::pin(bots::handle_bot_connector_pairing_list(self, id, params))
+            }
+            shared::BOT_CONNECTOR_PAIRING_RESOLVE => {
+                Box::pin(bots::handle_bot_connector_pairing_resolve(self, id, params))
+            }
+            shared::BOT_CHANNEL_LIST => Box::pin(bots::handle_bot_channel_list(self, id, params)),
+            shared::BOT_CHANNEL_MESSAGES => {
+                Box::pin(bots::handle_bot_channel_messages(self, id, params))
+            }
+            shared::BOT_CHANNEL_SEND => Box::pin(bots::handle_bot_channel_send(self, id, params)),
+            _ => return None,
+        };
+        Some(fut)
     }
 
     pub(crate) fn inner(&self) -> &DispatcherInner {
@@ -772,6 +891,9 @@ impl MobileRpcDispatcher {
             Err(resp) => return resp,
         };
         let project_root = if let Some(pid) = parsed.project_id.clone() {
+            if let Some(err) = reject_if_bot_home_project(self, &id, &pid).await {
+                return err;
+            }
             match self.inner.storage.get_project(pid).await {
                 Ok(Some(project)) => project.root_path.map(std::path::PathBuf::from),
                 Ok(None) => None,
@@ -798,7 +920,11 @@ impl MobileRpcDispatcher {
         };
         match mgr.list(parsed.project_id.as_ref(), project_root.as_deref(), true) {
             Ok(result) => rpc_ok(id, &result),
-            Err(err) => rpc_err(id, ErrorCode::InternalError, err.to_string()),
+            Err(err) => rpc_err(
+                id,
+                ErrorCode::InternalError,
+                pigcode_protocol::domain::sanitize_host_paths_for_mobile(&err.to_string()),
+            ),
         }
     }
 
@@ -808,6 +934,9 @@ impl MobileRpcDispatcher {
             Err(resp) => return resp,
         };
         let project_root = if let Some(pid) = parsed.project_id.clone() {
+            if let Some(err) = reject_if_bot_home_project(self, &id, &pid).await {
+                return err;
+            }
             match self.inner.storage.get_project(pid).await {
                 Ok(Some(project)) => project.root_path.map(std::path::PathBuf::from),
                 Ok(None) => None,
@@ -828,7 +957,11 @@ impl MobileRpcDispatcher {
         };
         match mgr.list(parsed.project_id.as_ref(), project_root.as_deref(), true) {
             Ok(result) => rpc_ok(id, &result),
-            Err(err) => rpc_err(id, ErrorCode::InternalError, err.to_string()),
+            Err(err) => rpc_err(
+                id,
+                ErrorCode::InternalError,
+                pigcode_protocol::domain::sanitize_host_paths_for_mobile(&err.to_string()),
+            ),
         }
     }
 
@@ -986,29 +1119,177 @@ impl ReadySessionHandler for MobileRpcDispatcher {
 
 struct PendingDelta {
     params: ThreadDeltaParams,
+    sanitize_paths: bool,
     flush_at: Instant,
+    /// Number of consecutive timer flushes where a potential path-prefix tail was held back
+    /// without receiving new delta bytes; once this reaches `MAX_DELTA_HOLD_CYCLES`, the held
+    /// tail is force-flushed and sanitized so streams never stall indefinitely.
+    held_cycles: u8,
 }
+
+const MAX_DELTA_HOLDBACK_BYTES: usize = 512;
+const MAX_DELTA_HOLD_CYCLES: u8 = 2;
+
+type DeltaStreamKey = (
+    ThreadId,
+    pigcode_protocol::RunId,
+    pigcode_protocol::DeltaKind,
+    Option<String>,
+);
 
 struct ConnectionState {
     peer: AuthenticatedPeer,
     sink: NotificationSink,
     subscribed_threads: HashSet<ThreadId>,
     pending_deltas: HashMap<ThreadId, PendingDelta>,
+    /// Tracks the last wire `revision` emitted per logical delta stream so splitting a single
+    /// incoming delta into `(emit_prefix, hold_tail)` always produces strictly increasing wire
+    /// revisions (preventing Flutter Mobile's duplicate-revision deduplicator from dropping tails).
+    last_emitted_delta_rev: HashMap<DeltaStreamKey, u64>,
+}
+
+impl ConnectionState {
+    fn send_delta(&mut self, params: &ThreadDeltaParams, sanitize_paths: bool) -> bool {
+        let mut wire_params = params.clone();
+        if wire_params.revision > 0 {
+            let key = (
+                wire_params.thread_id.clone(),
+                wire_params.run_id.clone(),
+                wire_params.kind,
+                wire_params.tool_id.clone(),
+            );
+            let next_rev = match self.last_emitted_delta_rev.get(&key).copied() {
+                Some(prev) => wire_params.revision.max(prev.saturating_add(1)),
+                None => wire_params.revision,
+            };
+            if self.last_emitted_delta_rev.len() >= 512
+                && !self.last_emitted_delta_rev.contains_key(&key)
+            {
+                // Pass 1: prune inactive/unsubscribed threads first so active subscribed threads
+                // and held partial-path tails keep strictly monotonic wire revision tracking.
+                let pending_deltas = &self.pending_deltas;
+                let subscribed = &self.subscribed_threads;
+                self.last_emitted_delta_rev.retain(|(tid, rid, _, _), _| {
+                    pending_deltas.contains_key(tid)
+                        || subscribed.contains(tid)
+                        || (tid == &key.0 && rid == &key.1)
+                });
+                // Pass 2: if still at capacity, evict only a single oldest entry instead of wiping
+                // other subscribed threads wholesale — preferring `DeltaKind::Tool` entries (e.g.
+                // a single giant run with >512 distinct `tool_id`s), then any entry outside
+                // `pending_deltas`, then any lowest-rev entry != `key`.
+                if self.last_emitted_delta_rev.len() >= 512 {
+                    let is_pending_stream = |k: &(
+                        ThreadId,
+                        pigcode_protocol::RunId,
+                        pigcode_protocol::DeltaKind,
+                        Option<String>,
+                    )| {
+                        pending_deltas.get(&k.0).is_some_and(|p| {
+                            p.params.run_id == k.1
+                                && p.params.kind == k.2
+                                && p.params.tool_id == k.3
+                        })
+                    };
+                    let evict_key = self
+                        .last_emitted_delta_rev
+                        .iter()
+                        .filter(|(k, _)| {
+                            *k != &key
+                                && !is_pending_stream(k)
+                                && k.2 == pigcode_protocol::DeltaKind::Tool
+                        })
+                        .min_by_key(|(_, rev)| **rev)
+                        .or_else(|| {
+                            self.last_emitted_delta_rev
+                                .iter()
+                                .filter(|(k, _)| *k != &key && !is_pending_stream(k))
+                                .min_by_key(|(_, rev)| **rev)
+                        })
+                        .or_else(|| {
+                            self.last_emitted_delta_rev
+                                .iter()
+                                .filter(|(k, _)| *k != &key)
+                                .min_by_key(|(_, rev)| **rev)
+                        })
+                        .map(|(k, _)| k.clone());
+                    if let Some(evict_key) = evict_key {
+                        let _ = self.last_emitted_delta_rev.remove(&evict_key);
+                    }
+                }
+            }
+            self.last_emitted_delta_rev.insert(key, next_rev);
+            wire_params.revision = next_rev;
+        }
+        send_delta_notification(&self.sink, &wire_params, sanitize_paths, &self.peer)
+    }
 }
 
 struct SubscriptionHubState {
+    storage: StorageHandle,
     connections: HashMap<Uuid, ConnectionState>,
+    /// Bounded cache of `(is_bot_channel, is_bot_thread)` for known threads so high-frequency
+    /// `ThreadDelta` streams do not hit SQLite on every chunk. Storage errors are never cached.
+    thread_kind_cache: HashMap<ThreadId, (bool, bool)>,
     delta_throttle_window: Duration,
     max_coalesced_delta_bytes: usize,
 }
 
 impl SubscriptionHubState {
-    fn new(delta_throttle_window: Duration, max_coalesced_delta_bytes: usize) -> Self {
+    fn new(
+        storage: StorageHandle,
+        delta_throttle_window: Duration,
+        max_coalesced_delta_bytes: usize,
+    ) -> Self {
         Self {
+            storage,
             connections: HashMap::new(),
+            thread_kind_cache: HashMap::new(),
             delta_throttle_window,
             max_coalesced_delta_bytes,
         }
+    }
+
+    /// Classifies `thread_id` as `(is_hidden_or_bot_channel, is_bot_thread)`.
+    /// Fails closed (`(true, true)` -> hidden from Mobile) on storage errors OR missing/deleted
+    /// threads without caching errors or misses.
+    async fn classify_thread_for_mobile(
+        &mut self,
+        thread_id: &ThreadId,
+        use_cache: bool,
+    ) -> (bool, bool) {
+        if use_cache && let Some(&cached) = self.thread_kind_cache.get(thread_id) {
+            return cached;
+        }
+        match self.storage.get_thread_bot_kind(thread_id).await {
+            Ok(Some((bot_id, kind))) => {
+                let is_bot_channel = kind == pigcode_protocol::BotThreadKind::BotChannel;
+                let is_bot_thread =
+                    bot_id.is_some() || kind != pigcode_protocol::BotThreadKind::User;
+                let result = (is_bot_channel, is_bot_thread);
+                if self.thread_kind_cache.len() >= 1024 {
+                    self.thread_kind_cache.clear();
+                }
+                self.thread_kind_cache.insert(thread_id.clone(), result);
+                result
+            }
+            Ok(None) => {
+                self.thread_kind_cache.remove(thread_id);
+                (true, true)
+            }
+            Err(err) => {
+                warn!(
+                    thread_id = %thread_id.0,
+                    error = %err,
+                    "failed to classify thread for mobile broadcast; failing closed"
+                );
+                (true, true)
+            }
+        }
+    }
+
+    async fn is_bot_channel_thread(&mut self, thread_id: &ThreadId) -> bool {
+        self.classify_thread_for_mobile(thread_id, false).await.0
     }
 
     fn next_flush_deadline(&self) -> Option<Instant> {
@@ -1026,6 +1307,7 @@ impl SubscriptionHubState {
                 sink,
                 subscribed_threads: HashSet::new(),
                 pending_deltas: HashMap::new(),
+                last_emitted_delta_rev: HashMap::new(),
             },
         );
     }
@@ -1049,8 +1331,10 @@ impl SubscriptionHubState {
         };
         let mut closed = false;
         if let Some(pending) = conn.pending_deltas.remove(thread_id) {
-            closed = !send_delta_notification(&conn.sink, &pending.params, &conn.peer);
+            closed = !conn.send_delta(&pending.params, pending.sanitize_paths);
         }
+        conn.last_emitted_delta_rev
+            .retain(|(tid, _, _, _), _| tid != thread_id);
         let was_subscribed = conn.subscribed_threads.remove(thread_id);
         if closed {
             let _removed = self.connections.remove(&connection_id);
@@ -1060,6 +1344,7 @@ impl SubscriptionHubState {
 
     fn flush_expired(&mut self, now: Instant) {
         let mut closed_connections = Vec::new();
+        let window = self.delta_throttle_window;
         for (&conn_id, conn) in &mut self.connections {
             let mut due_threads: Vec<(Instant, ThreadId)> = conn
                 .pending_deltas
@@ -1070,9 +1355,30 @@ impl SubscriptionHubState {
             due_threads.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
             for (_, tid) in due_threads {
-                if let Some(pending) = conn.pending_deltas.remove(&tid)
-                    && !send_delta_notification(&conn.sink, &pending.params, &conn.peer)
-                {
+                let Some(mut pending) = conn.pending_deltas.remove(&tid) else {
+                    continue;
+                };
+                if pending.sanitize_paths && pending.held_cycles < MAX_DELTA_HOLD_CYCLES {
+                    let (emit_prefix, hold_tail) = split_safe_delta_prefix(&pending.params.delta);
+                    if !hold_tail.is_empty() {
+                        if !emit_prefix.is_empty() {
+                            let mut prefix_params = pending.params.clone();
+                            prefix_params.delta = emit_prefix.to_owned();
+                            if !conn.send_delta(&prefix_params, true) {
+                                closed_connections.push(conn_id);
+                                break;
+                            }
+                            pending.held_cycles = 0;
+                        } else {
+                            pending.held_cycles = pending.held_cycles.saturating_add(1);
+                        }
+                        pending.params.delta = hold_tail.to_owned();
+                        pending.flush_at = now + window.max(Duration::from_millis(50));
+                        conn.pending_deltas.insert(tid, pending);
+                        continue;
+                    }
+                }
+                if !conn.send_delta(&pending.params, pending.sanitize_paths) {
                     closed_connections.push(conn_id);
                     break;
                 }
@@ -1095,7 +1401,7 @@ impl SubscriptionHubState {
 
             for (_, tid) in due_threads {
                 if let Some(pending) = conn.pending_deltas.remove(&tid)
-                    && !send_delta_notification(&conn.sink, &pending.params, &conn.peer)
+                    && !conn.send_delta(&pending.params, pending.sanitize_paths)
                 {
                     closed_connections.push(conn_id);
                     break;
@@ -1107,7 +1413,7 @@ impl SubscriptionHubState {
         }
     }
 
-    fn handle_host_event(&mut self, event: HostEvent) {
+    async fn handle_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ProjectChanged { project, removed } => {
                 // Strictly redact `rootPath` for Mobile role before projection.
@@ -1119,18 +1425,56 @@ impl SubscriptionHubState {
                     self.broadcast_to_all(&notif, None);
                 }
             }
-            HostEvent::ThreadChanged { thread } => {
-                let flush_thread = thread.id.clone();
+            HostEvent::ThreadChanged { mut thread } => {
+                // Desktop-only `bot-channel` threads (multi-Bot groups & IM connectors) must
+                // never be broadcast to Mobile peers.
+                let (is_bot_channel, is_bot_thread) =
+                    self.classify_thread_for_mobile(&thread.id, false).await;
+                if is_bot_channel {
+                    return;
+                }
+                if is_bot_thread {
+                    thread = bots::sanitize_bot_thread_summary_for_mobile(thread);
+                }
+                // Only flush held partial-path delta tails on non-Running status transitions so
+                // routine mid-run metadata updates (`readSeq`, `pinned`, `title`, `planMode`) do
+                // not split and leak an in-progress Bot-thread host path chunk.
+                let flush_thread = (thread.status != pigcode_protocol::ThreadStatus::Running)
+                    .then(|| thread.id.clone());
                 let payload = ThreadChangedParams { thread };
                 if let Some(notif) = encode_notification(notifications::THREAD_CHANGED, &payload) {
-                    self.broadcast_to_all(&notif, Some(&flush_thread));
+                    self.broadcast_to_all(&notif, flush_thread.as_ref());
                 }
             }
-            HostEvent::ThreadEvent { event } => {
+            HostEvent::ThreadEvent { mut event } => {
+                let (is_bot_channel, is_bot_thread) = self
+                    .classify_thread_for_mobile(&event.thread_id, false)
+                    .await;
+                if is_bot_channel {
+                    return;
+                }
+                if is_bot_thread {
+                    event = bots::sanitize_bot_thread_event_for_mobile(event);
+                }
                 let thread_id = event.thread_id.clone();
+                let terminal_run_id = matches!(
+                    event.payload,
+                    pigcode_protocol::ThreadEventPayload::RunCompleted { .. }
+                        | pigcode_protocol::ThreadEventPayload::RunFailed { .. }
+                        | pigcode_protocol::ThreadEventPayload::RunInterrupted { .. }
+                )
+                .then(|| event.run_id.clone())
+                .flatten();
                 let payload = ThreadEventParams { event };
                 if let Some(notif) = encode_notification(notifications::THREAD_EVENT, &payload) {
                     self.send_to_thread_subscribers(&thread_id, &notif);
+                }
+                if let Some(finished_run_id) = terminal_run_id {
+                    for conn in self.connections.values_mut() {
+                        conn.last_emitted_delta_rev.retain(|(tid, rid, _, _), _| {
+                            !(tid == &thread_id && rid == &finished_run_id)
+                        });
+                    }
                 }
             }
             HostEvent::ThreadDelta {
@@ -1141,6 +1485,16 @@ impl SubscriptionHubState {
                 delta,
                 tool_id,
             } => {
+                let (is_bot_channel, is_bot_thread) =
+                    self.classify_thread_for_mobile(&thread_id, true).await;
+                if is_bot_channel {
+                    return;
+                }
+                // Suppress raw unsanitized streaming tool-output deltas on Bot threads; Mobile
+                // receives sanitized `ToolStarted` / `ToolCompleted` timeline events instead.
+                if is_bot_thread && kind == pigcode_protocol::domain::DeltaKind::Tool {
+                    return;
+                }
                 let params = ThreadDeltaParams {
                     thread_id,
                     run_id,
@@ -1149,9 +1503,13 @@ impl SubscriptionHubState {
                     delta,
                     tool_id,
                 };
-                self.handle_thread_delta(params);
+                self.handle_thread_delta(params, is_bot_thread);
             }
             HostEvent::ThreadContextUsageUpdated { thread_id, usage } => {
+                let (is_bot_channel, _) = self.classify_thread_for_mobile(&thread_id, true).await;
+                if is_bot_channel {
+                    return;
+                }
                 let payload = ThreadContextUsageParams {
                     thread_id: thread_id.clone(),
                     usage,
@@ -1159,7 +1517,9 @@ impl SubscriptionHubState {
                 if let Some(notif) =
                     encode_notification(notifications::THREAD_CONTEXT_USAGE, &payload)
                 {
-                    self.send_to_thread_subscribers(&thread_id, &notif);
+                    // Mid-turn context telemetry must NOT force-flush held Bot-thread partial-path
+                    // delta tails prematurely before the next delta chunk completes the path token.
+                    self.send_to_thread_subscribers_without_delta_flush(&thread_id, &notif);
                 }
             }
             HostEvent::ThreadRewound {
@@ -1167,6 +1527,10 @@ impl SubscriptionHubState {
                 before_seq,
                 latest_seq,
             } => {
+                let (is_bot_channel, _) = self.classify_thread_for_mobile(&thread_id, true).await;
+                if is_bot_channel {
+                    return;
+                }
                 let payload = ThreadRewoundParams {
                     thread_id: thread_id.clone(),
                     before_seq,
@@ -1177,7 +1541,18 @@ impl SubscriptionHubState {
                 }
             }
             HostEvent::RequestPending { mut request } => {
+                // Suppress approvals & interactive questions belonging to Desktop-only
+                // `bot-channel` threads so their summaries/prompts never leak to Mobile.
+                let (is_bot_channel, is_bot_thread) = self
+                    .classify_thread_for_mobile(&request.thread_id, false)
+                    .await;
+                if is_bot_channel {
+                    return;
+                }
                 requests::redact_private_request_view_for_mobile(&mut request);
+                if is_bot_thread {
+                    request = bots::sanitize_bot_pending_request_for_mobile(request);
+                }
                 let flush_thread = request.thread_id.clone();
                 let payload = RequestPendingParams { request };
                 if let Some(notif) = encode_notification(notifications::REQUEST_PENDING, &payload) {
@@ -1190,6 +1565,9 @@ impl SubscriptionHubState {
                 run_id,
                 state,
             } => {
+                if self.is_bot_channel_thread(&thread_id).await {
+                    return;
+                }
                 let flush_thread = thread_id.clone();
                 let payload = RequestResolvedParams {
                     request_id,
@@ -1210,10 +1588,124 @@ impl SubscriptionHubState {
                     self.broadcast_to_all(&notif, None);
                 }
             }
+            HostEvent::BotChanged { mut bot, removed } => {
+                if !removed
+                    && let Ok(hidden) = self.storage.count_bot_channel_needs_you(&bot.id).await
+                {
+                    bot.needs_you_count = bot.needs_you_count.saturating_sub(hidden);
+                }
+                let payload = BotChangedParams {
+                    bot: bots::sanitize_bot_summary_for_mobile(bot),
+                    removed,
+                };
+                if let Some(notif) = encode_notification(notifications::BOT_CHANGED, &payload) {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotTaskChanged { task } => {
+                if self.is_bot_channel_thread(&task.thread_id).await {
+                    return;
+                }
+                let payload = BotTaskChangedParams {
+                    task: bots::sanitize_bot_task_for_mobile(task),
+                };
+                if let Some(notif) = encode_notification(notifications::BOT_TASK_CHANGED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotItemChanged { item } => {
+                if let Some(ref tid) = item.thread_id
+                    && self.is_bot_channel_thread(tid).await
+                {
+                    return;
+                }
+                // R8-P1-10: Routine `precheck_cmd` approval cards contain Desktop-only shell
+                // commands and must never be pushed to Mobile clients.
+                if self
+                    .storage
+                    .is_precheck_approval_item(&item.id)
+                    .await
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+                let payload = BotItemChangedParams {
+                    item: bots::sanitize_bot_item_for_mobile(item),
+                };
+                if let Some(notif) = encode_notification(notifications::BOT_ITEM_CHANGED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotRoutineRunChanged { bot_id, run } => {
+                let payload = BotRoutineRunChangedParams {
+                    bot_id,
+                    run: bots::sanitize_routine_run_for_mobile(run),
+                };
+                if let Some(notif) =
+                    encode_notification(notifications::BOT_ROUTINE_RUN_CHANGED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotEstopChanged { estop } => {
+                let payload = BotEstopChangedParams {
+                    estop: bots::sanitize_estop_for_mobile(estop),
+                };
+                if let Some(notif) = encode_notification(notifications::BOT_ESTOP_CHANGED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotLearningChanged { proposal } => {
+                let payload = BotLearningChangedParams {
+                    proposal: proposal.for_role(DeviceRole::Mobile),
+                };
+                if let Some(notif) =
+                    encode_notification(notifications::BOT_LEARNING_CHANGED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotConnectorPairingChanged { request } => {
+                let payload = BotConnectorPairingChangedParams {
+                    request: request.for_role(DeviceRole::Mobile),
+                };
+                if let Some(notif) =
+                    encode_notification(notifications::BOT_CONNECTOR_PAIRING_CHANGED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotChannelChanged { channel, removed } => {
+                let payload = BotChannelChangedParams {
+                    channel: channel.for_role(DeviceRole::Mobile),
+                    removed,
+                };
+                if let Some(notif) =
+                    encode_notification(notifications::BOT_CHANNEL_CHANGED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotChannelMessageAppended { message } => {
+                let payload = BotChannelMessageAppendedParams {
+                    message: message.for_role(DeviceRole::Mobile),
+                };
+                if let Some(notif) =
+                    encode_notification(notifications::BOT_CHANNEL_MESSAGE_APPENDED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
+                }
+            }
+            HostEvent::BotConnectorChanged { .. } => {
+                // Connector credentials & local webhook URLs remain Desktop-only.
+            }
         }
     }
 
-    fn handle_thread_delta(&mut self, incoming: ThreadDeltaParams) {
+    fn handle_thread_delta(&mut self, incoming: ThreadDeltaParams, sanitize_paths: bool) {
         let now = Instant::now();
         let window = self.delta_throttle_window;
         let max_bytes = self.max_coalesced_delta_bytes;
@@ -1225,13 +1717,60 @@ impl SubscriptionHubState {
             }
 
             if window.is_zero() {
+                if sanitize_paths {
+                    // Even with zero throttle window, coalesce across split path-prefix chunks
+                    // until a safe delimiter or a terminating non-delta event arrives.
+                    let mut combined =
+                        if let Some(existing) = conn.pending_deltas.remove(&incoming.thread_id) {
+                            let same_stream = existing.params.run_id == incoming.run_id
+                                && existing.params.kind == incoming.kind
+                                && existing.params.tool_id == incoming.tool_id
+                                && existing.sanitize_paths;
+                            if same_stream {
+                                let mut merged_params = existing.params;
+                                merged_params.delta.push_str(&incoming.delta);
+                                merged_params.revision = incoming.revision;
+                                merged_params
+                            } else {
+                                if !conn.send_delta(&existing.params, existing.sanitize_paths) {
+                                    closed_connections.push(conn_id);
+                                    continue;
+                                }
+                                incoming.clone()
+                            }
+                        } else {
+                            incoming.clone()
+                        };
+                    let (emit_prefix, hold_tail) = split_safe_delta_prefix(&combined.delta);
+                    if !emit_prefix.is_empty() {
+                        let mut prefix_params = combined.clone();
+                        prefix_params.delta = emit_prefix.to_owned();
+                        if !conn.send_delta(&prefix_params, true) {
+                            closed_connections.push(conn_id);
+                            continue;
+                        }
+                    }
+                    if !hold_tail.is_empty() {
+                        combined.delta = hold_tail.to_owned();
+                        conn.pending_deltas.insert(
+                            incoming.thread_id.clone(),
+                            PendingDelta {
+                                params: combined,
+                                sanitize_paths: true,
+                                flush_at: now + Duration::from_millis(50),
+                                held_cycles: 0,
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if let Some(pending) = conn.pending_deltas.remove(&incoming.thread_id)
-                    && !send_delta_notification(&conn.sink, &pending.params, &conn.peer)
+                    && !conn.send_delta(&pending.params, pending.sanitize_paths)
                 {
                     closed_connections.push(conn_id);
                     continue;
                 }
-                if !send_delta_notification(&conn.sink, &incoming, &conn.peer) {
+                if !conn.send_delta(&incoming, sanitize_paths) {
                     closed_connections.push(conn_id);
                 }
                 continue;
@@ -1239,11 +1778,13 @@ impl SubscriptionHubState {
 
             let mut flush_existing = false;
             let mut merged = false;
+            let mut incoming_to_process = incoming.clone();
 
             if let Some(existing) = conn.pending_deltas.get_mut(&incoming.thread_id) {
                 let same_stream = existing.params.run_id == incoming.run_id
                     && existing.params.kind == incoming.kind
-                    && existing.params.tool_id == incoming.tool_id;
+                    && existing.params.tool_id == incoming.tool_id
+                    && existing.sanitize_paths == sanitize_paths;
                 let window_expired = now >= existing.flush_at;
                 let within_size_cap = existing
                     .params
@@ -1252,9 +1793,40 @@ impl SubscriptionHubState {
                     .saturating_add(incoming.delta.len())
                     <= max_bytes;
 
-                if same_stream && !window_expired && within_size_cap {
+                if same_stream && within_size_cap && (!window_expired || sanitize_paths) {
                     existing.params.delta.push_str(&incoming.delta);
                     existing.params.revision = incoming.revision;
+                    existing.held_cycles = 0;
+                    if window_expired && sanitize_paths {
+                        let (emit_prefix, hold_tail) =
+                            split_safe_delta_prefix(&existing.params.delta);
+                        let emit_owned = (!emit_prefix.is_empty()).then(|| {
+                            let mut prefix_params = existing.params.clone();
+                            prefix_params.delta = emit_prefix.to_owned();
+                            prefix_params
+                        });
+                        let tail_owned = hold_tail.to_owned();
+                        if let Some(prefix_params) = emit_owned {
+                            if !conn.send_delta(&prefix_params, true) {
+                                closed_connections.push(conn_id);
+                                continue;
+                            }
+                            if let Some(existing_again) =
+                                conn.pending_deltas.get_mut(&incoming.thread_id)
+                            {
+                                existing_again.params.delta = tail_owned;
+                            }
+                        }
+                        if let Some(existing_again) =
+                            conn.pending_deltas.get_mut(&incoming.thread_id)
+                        {
+                            if existing_again.params.delta.is_empty() {
+                                let _ = conn.pending_deltas.remove(&incoming.thread_id);
+                            } else {
+                                existing_again.flush_at = now + window;
+                            }
+                        }
+                    }
                     merged = true;
                 } else {
                     flush_existing = true;
@@ -1267,22 +1839,80 @@ impl SubscriptionHubState {
 
             if flush_existing
                 && let Some(existing) = conn.pending_deltas.remove(&incoming.thread_id)
-                && !send_delta_notification(&conn.sink, &existing.params, &conn.peer)
             {
-                closed_connections.push(conn_id);
-                continue;
+                let same_stream = existing.params.run_id == incoming.run_id
+                    && existing.params.kind == incoming.kind
+                    && existing.params.tool_id == incoming.tool_id
+                    && existing.sanitize_paths == sanitize_paths;
+                if sanitize_paths && same_stream {
+                    let (emit_prefix, hold_tail) = split_safe_delta_prefix(&existing.params.delta);
+                    if !emit_prefix.is_empty() {
+                        let mut prefix_params = existing.params.clone();
+                        prefix_params.delta = emit_prefix.to_owned();
+                        if !conn.send_delta(&prefix_params, true) {
+                            closed_connections.push(conn_id);
+                            continue;
+                        }
+                    }
+                    if !hold_tail.is_empty() {
+                        let mut combined = String::with_capacity(
+                            hold_tail
+                                .len()
+                                .saturating_add(incoming_to_process.delta.len()),
+                        );
+                        combined.push_str(hold_tail);
+                        combined.push_str(&incoming_to_process.delta);
+                        incoming_to_process.delta = combined;
+                    }
+                } else if !conn.send_delta(&existing.params, existing.sanitize_paths) {
+                    closed_connections.push(conn_id);
+                    continue;
+                }
             }
 
-            if incoming.delta.len() >= max_bytes {
-                if !send_delta_notification(&conn.sink, &incoming, &conn.peer) {
+            if incoming_to_process.delta.len() >= max_bytes {
+                if sanitize_paths {
+                    let (emit_owned, tail_owned) = {
+                        let (emit_prefix, hold_tail) =
+                            split_safe_delta_prefix(&incoming_to_process.delta);
+                        (
+                            (!emit_prefix.is_empty()).then(|| {
+                                let mut prefix_params = incoming_to_process.clone();
+                                prefix_params.delta = emit_prefix.to_owned();
+                                prefix_params
+                            }),
+                            (!hold_tail.is_empty()).then(|| hold_tail.to_owned()),
+                        )
+                    };
+                    if let Some(prefix_params) = emit_owned
+                        && !conn.send_delta(&prefix_params, true)
+                    {
+                        closed_connections.push(conn_id);
+                        continue;
+                    }
+                    if let Some(tail_str) = tail_owned {
+                        incoming_to_process.delta = tail_str;
+                        conn.pending_deltas.insert(
+                            incoming.thread_id.clone(),
+                            PendingDelta {
+                                params: incoming_to_process,
+                                sanitize_paths: true,
+                                flush_at: now + window,
+                                held_cycles: 0,
+                            },
+                        );
+                    }
+                } else if !conn.send_delta(&incoming_to_process, sanitize_paths) {
                     closed_connections.push(conn_id);
                 }
             } else {
                 conn.pending_deltas.insert(
                     incoming.thread_id.clone(),
                     PendingDelta {
-                        params: incoming.clone(),
+                        params: incoming_to_process,
+                        sanitize_paths,
                         flush_at: now + window,
+                        held_cycles: 0,
                     },
                 );
             }
@@ -1302,7 +1932,7 @@ impl SubscriptionHubState {
         for (&conn_id, conn) in &mut self.connections {
             if let Some(tid) = flush_thread
                 && let Some(pending) = conn.pending_deltas.remove(tid)
-                && !send_delta_notification(&conn.sink, &pending.params, &conn.peer)
+                && !conn.send_delta(&pending.params, pending.sanitize_paths)
             {
                 closed_connections.push(conn_id);
                 continue;
@@ -1317,13 +1947,31 @@ impl SubscriptionHubState {
     }
 
     fn send_to_thread_subscribers(&mut self, thread_id: &ThreadId, notification: &RpcNotification) {
+        self.send_to_thread_subscribers_inner(thread_id, notification, true);
+    }
+
+    fn send_to_thread_subscribers_without_delta_flush(
+        &mut self,
+        thread_id: &ThreadId,
+        notification: &RpcNotification,
+    ) {
+        self.send_to_thread_subscribers_inner(thread_id, notification, false);
+    }
+
+    fn send_to_thread_subscribers_inner(
+        &mut self,
+        thread_id: &ThreadId,
+        notification: &RpcNotification,
+        flush_pending_deltas: bool,
+    ) {
         let mut closed_connections = Vec::new();
         for (&conn_id, conn) in &mut self.connections {
             if !conn.subscribed_threads.contains(thread_id) {
                 continue;
             }
-            if let Some(pending) = conn.pending_deltas.remove(thread_id)
-                && !send_delta_notification(&conn.sink, &pending.params, &conn.peer)
+            if flush_pending_deltas
+                && let Some(pending) = conn.pending_deltas.remove(thread_id)
+                && !conn.send_delta(&pending.params, pending.sanitize_paths)
             {
                 closed_connections.push(conn_id);
                 continue;
@@ -1378,6 +2026,7 @@ impl SubscriptionHubState {
 
 async fn run_subscription_hub(init: PendingHubInit) {
     let PendingHubInit {
+        storage,
         mut cmd_rx,
         mut sched_events_rx,
         mut shutdown_rx,
@@ -1385,7 +2034,8 @@ async fn run_subscription_hub(init: PendingHubInit) {
         max_coalesced_delta_bytes,
     } = init;
 
-    let mut state = SubscriptionHubState::new(delta_throttle_window, max_coalesced_delta_bytes);
+    let mut state =
+        SubscriptionHubState::new(storage, delta_throttle_window, max_coalesced_delta_bytes);
     let mut scheduler_bus_open = true;
 
     loop {
@@ -1412,7 +2062,7 @@ async fn run_subscription_hub(init: PendingHubInit) {
             }
             sched = sched_events_rx.recv(), if scheduler_bus_open => {
                 match sched {
-                    Ok(event) => state.handle_host_event(event),
+                    Ok(event) => state.handle_host_event(event).await,
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "mobile RPC subscription hub lagged behind scheduler HostEvent bus");
                     }
@@ -1447,7 +2097,7 @@ async fn run_subscription_hub(init: PendingHubInit) {
                     }
                     HubCommand::Unsubscribe { connection_id, thread_id, ack } => {
                         if scheduler_bus_open {
-                            drain_ready_scheduler_events(&mut sched_events_rx, &mut state, &mut scheduler_bus_open);
+                            drain_ready_scheduler_events(&mut sched_events_rx, &mut state, &mut scheduler_bus_open).await;
                         }
                         let unsubscribed = state.unsubscribe(connection_id, &thread_id);
                         if ack.send(unsubscribed).is_err() {
@@ -1455,7 +2105,7 @@ async fn run_subscription_hub(init: PendingHubInit) {
                         }
                     }
                     HubCommand::PublishEvent { event } => {
-                        state.handle_host_event(event);
+                        state.handle_host_event(*event).await;
                     }
                     HubCommand::NotifyHostStatus {
                         host_id,
@@ -1486,7 +2136,7 @@ async fn run_subscription_hub(init: PendingHubInit) {
                     }
                     HubCommand::FlushAll { ack } => {
                         if scheduler_bus_open {
-                            drain_ready_scheduler_events(&mut sched_events_rx, &mut state, &mut scheduler_bus_open);
+                            drain_ready_scheduler_events(&mut sched_events_rx, &mut state, &mut scheduler_bus_open).await;
                         }
                         state.flush_all();
                         if ack.send(()).is_err() {
@@ -1499,14 +2149,14 @@ async fn run_subscription_hub(init: PendingHubInit) {
     }
 }
 
-fn drain_ready_scheduler_events(
+async fn drain_ready_scheduler_events(
     sched_events_rx: &mut broadcast::Receiver<HostEvent>,
     state: &mut SubscriptionHubState,
     scheduler_bus_open: &mut bool,
 ) {
     for _ in 0..MAX_INLINE_SCHEDULER_DRAIN {
         match sched_events_rx.try_recv() {
-            Ok(event) => state.handle_host_event(event),
+            Ok(event) => state.handle_host_event(event).await,
             Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                 warn!(
                     skipped,
@@ -1543,12 +2193,169 @@ fn encode_notification<T: Serialize>(method: &str, payload: &T) -> Option<RpcNot
     }
 }
 
+/// Splits a Bot-thread streaming delta into `(safe_to_emit_prefix, held_path_tail)`.
+/// If the trailing token after the last delimiter could be a partial host path prefix (e.g.
+/// `"/Us"`, `"/Users/alice"`, `"C:"`, `"~"`, `"\\"`, `"file:"`), it is held back briefly so
+/// subsequent chunks complete the full path token before `sanitize_host_paths_for_mobile` runs.
+fn split_safe_delta_prefix(delta: &str) -> (&str, &str) {
+    if delta.is_empty() {
+        return ("", "");
+    }
+    let split_at = delta
+        .char_indices()
+        .rev()
+        .find_map(|(idx, ch)| {
+            let is_delimiter = ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\''
+                        | '`'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '>'
+                        | ','
+                        | ';'
+                        | '*'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '：'
+                        | '、'
+                        | '！'
+                        | '？'
+                        | '）'
+                        | '】'
+                        | '」'
+                        | '』'
+                        | '》'
+                        | '”'
+                        | '’'
+                );
+            is_delimiter.then_some(idx + ch.len_utf8())
+        })
+        .unwrap_or(0);
+    let tail = &delta[split_at..];
+    if !tail.is_empty() && tail.len() <= MAX_DELTA_HOLDBACK_BYTES && tail_could_be_path_prefix(tail)
+    {
+        (&delta[..split_at], tail)
+    } else {
+        (delta, "")
+    }
+}
+
+fn tail_could_be_path_prefix(tail: &str) -> bool {
+    if tail.starts_with('/')
+        || tail.starts_with('~')
+        || tail.starts_with('\\')
+        || tail.contains('/')
+        || tail.contains('\\')
+        || tail.contains('~')
+        || tail.contains(':')
+    {
+        return true;
+    }
+    // Also inspect the trailing ASCII slice after opening delimiters, shell operators, `=`,
+    // or CJK text (e.g. `--config=C`, `open(file`, `「C`, `位于C`) so Windows drive letters
+    // and `file://` URIs split across streaming chunks are held back while keeping preceding
+    // CJK characters intact for `prev_is_cjk_text` classification.
+    let suffix_start = tail
+        .char_indices()
+        .rev()
+        .find_map(|(idx, ch)| {
+            let is_open_or_non_ascii = !ch.is_ascii()
+                || matches!(
+                    ch,
+                    '=' | '('
+                        | '['
+                        | '{'
+                        | '<'
+                        | ':'
+                        | '|'
+                        | '&'
+                        | '!'
+                        | '_'
+                        | '+'
+                        | '-'
+                        | '#'
+                        | '@'
+                        | '^'
+                );
+            is_open_or_non_ascii.then_some(idx + ch.len_utf8())
+        })
+        .unwrap_or(0);
+    const LOCAL_FS_URI_PREFIXES: &[&str] = &[
+        "file://",
+        "vscode://file/",
+        "vscode-insiders://file/",
+        "cursor://file/",
+        "windsurf://file/",
+    ];
+    let candidate = &tail[suffix_start..];
+    if !candidate.is_empty() {
+        let bytes = candidate.as_bytes();
+        if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
+            return true;
+        }
+        let lower = candidate.to_ascii_lowercase();
+        if LOCAL_FS_URI_PREFIXES.iter().any(|p| p.starts_with(&lower)) {
+            return true;
+        }
+    }
+    // Also inspect scheme-character suffix (preserving `-`, `+`, `.` for schemes like
+    // `vscode-insiders://file/` or `git+file://`) — even when `candidate` is empty (e.g.
+    // `vscode-`) or prefixed by a diff/delimiter sign (`+vscode-in`, `foo-vscode-in`).
+    let scheme_start = tail
+        .char_indices()
+        .rev()
+        .find_map(|(idx, ch)| {
+            let is_non_scheme = !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '+' | '.'));
+            is_non_scheme.then_some(idx + ch.len_utf8())
+        })
+        .unwrap_or(0);
+    let scheme_cand = tail[scheme_start..].to_ascii_lowercase();
+    if scheme_cand.is_empty() {
+        return false;
+    }
+    let sc_bytes = scheme_cand.as_bytes();
+    for pos in 0..sc_bytes.len() {
+        if pos > 0 && !matches!(sc_bytes[pos - 1], b'-' | b'+' | b'.') {
+            continue;
+        }
+        let sub = &scheme_cand[pos..];
+        if LOCAL_FS_URI_PREFIXES.iter().any(|p| p.starts_with(sub)) {
+            return true;
+        }
+        // Hold compound `*+file://` / `*-file://` / `*.file://` prefixes (e.g. `git+`, `git+fi`,
+        // `git+file`) split mid-scheme.
+        if pos > 0
+            && sc_bytes[..pos - 1].iter().any(u8::is_ascii_alphabetic)
+            && "file://".starts_with(sub)
+        {
+            return true;
+        }
+    }
+    matches!(sc_bytes.last(), Some(b'+' | b'-' | b'.'))
+        && sc_bytes[..sc_bytes.len() - 1]
+            .iter()
+            .any(u8::is_ascii_alphabetic)
+}
+
 fn send_delta_notification(
     sink: &NotificationSink,
     params: &ThreadDeltaParams,
+    sanitize_paths: bool,
     peer: &AuthenticatedPeer,
 ) -> bool {
-    let Some(notif) = encode_notification(notifications::THREAD_DELTA, params) else {
+    let notif = if sanitize_paths {
+        let mut sanitized = params.clone();
+        sanitized.delta =
+            pigcode_protocol::domain::sanitize_host_paths_for_mobile(&sanitized.delta);
+        encode_notification(notifications::THREAD_DELTA, &sanitized)
+    } else {
+        encode_notification(notifications::THREAD_DELTA, params)
+    };
+    let Some(notif) = notif else {
         return true;
     };
     deliver_notification(sink, notif, peer)
@@ -1621,6 +2428,48 @@ pub(crate) fn parse_optional_params<T: DeserializeOwned + Default>(
     }
 }
 
+pub(crate) async fn reject_if_bot_home_project(
+    dispatcher: &MobileRpcDispatcher,
+    id: &str,
+    project_id: &pigcode_protocol::domain::ProjectId,
+) -> Option<RpcMessage> {
+    match dispatcher
+        .inner()
+        .storage
+        .is_project_bot_home(project_id)
+        .await
+    {
+        Ok(Some(true)) => Some(rpc_err(
+            id.to_owned(),
+            ErrorCode::Forbidden,
+            "internal bot home project cannot be accessed directly from mobile",
+        )),
+        Ok(Some(false) | None) => None,
+        Err(err) => Some(map_storage_error(id.to_owned(), err)),
+    }
+}
+
+pub(crate) async fn reject_if_bot_channel_thread(
+    dispatcher: &MobileRpcDispatcher,
+    id: &str,
+    thread_id: &ThreadId,
+) -> Option<RpcMessage> {
+    match dispatcher
+        .inner()
+        .storage
+        .is_bot_channel_thread(thread_id)
+        .await
+    {
+        Ok(true) => Some(rpc_err(
+            id.to_owned(),
+            ErrorCode::Forbidden,
+            "internal bot channel/connector threads are desktop-only",
+        )),
+        Ok(false) => None,
+        Err(err) => Some(map_storage_error(id.to_owned(), err)),
+    }
+}
+
 pub(crate) fn rpc_ok<T: Serialize>(id: String, result: &T) -> RpcMessage {
     match RpcSuccess::from_typed(id.clone(), result) {
         Ok(ok) => RpcMessage::Success(ok),
@@ -1663,7 +2512,9 @@ pub(crate) fn map_storage_error(id: String, err: StorageError) -> RpcMessage {
         StorageError::Conflict { entity, message } => rpc_err(
             id,
             ErrorCode::Conflict,
-            format!("{entity} conflict: {message}"),
+            pigcode_protocol::domain::sanitize_host_paths_for_mobile(&format!(
+                "{entity} conflict: {message}"
+            )),
         ),
         StorageError::CommandIdConflict { command_id } => rpc_err_with_details(
             id,
@@ -1674,10 +2525,16 @@ pub(crate) fn map_storage_error(id: String, err: StorageError) -> RpcMessage {
             ),
             json!({ "commandId": command_id.0 }),
         ),
-        StorageError::InvalidInput(msg) | StorageError::InvalidCursor(msg) => {
-            rpc_err(id, ErrorCode::InvalidParams, msg)
-        }
-        StorageError::Forbidden(msg) => rpc_err(id, ErrorCode::Forbidden, msg),
+        StorageError::InvalidInput(msg) | StorageError::InvalidCursor(msg) => rpc_err(
+            id,
+            ErrorCode::InvalidParams,
+            pigcode_protocol::domain::sanitize_host_paths_for_mobile(&msg),
+        ),
+        StorageError::Forbidden(msg) => rpc_err(
+            id,
+            ErrorCode::Forbidden,
+            pigcode_protocol::domain::sanitize_host_paths_for_mobile(&msg),
+        ),
         StorageError::PayloadTooLarge {
             size_bytes,
             max_bytes,
@@ -1731,7 +2588,11 @@ pub(crate) fn map_scheduler_error(id: String, err: SchedulerError) -> RpcMessage
         SchedulerError::ShuttingDown => {
             rpc_err(id, ErrorCode::Conflict, "host scheduler is shutting down")
         }
-        SchedulerError::InvalidRequest(msg) => rpc_err(id, ErrorCode::InvalidParams, msg),
+        SchedulerError::InvalidRequest(msg) => rpc_err(
+            id,
+            ErrorCode::InvalidParams,
+            pigcode_protocol::domain::sanitize_host_paths_for_mobile(&msg),
+        ),
     }
 }
 
@@ -1781,6 +2642,546 @@ pub(crate) fn map_device_store_error(id: String, err: DeviceStoreError) -> RpcMe
         other => {
             warn!(error = %other, "internal device store error while handling mobile RPC");
             rpc_err(id, ErrorCode::InternalError, "internal host state error")
+        }
+    }
+}
+
+#[cfg(test)]
+mod round3_delta_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn split_safe_delta_prefix_holds_partial_paths_and_flushes_complete_prose() {
+        // Normal prose without path-like tail flushes immediately.
+        assert_eq!(split_safe_delta_prefix("你好世界"), ("你好世界", ""));
+        assert_eq!(split_safe_delta_prefix("Reading "), ("Reading ", ""));
+
+        // Partial path tokens split across chunks are held back at the last delimiter.
+        assert_eq!(split_safe_delta_prefix("Reading /Us"), ("Reading ", "/Us"));
+        assert_eq!(
+            split_safe_delta_prefix("Reading /Users/alice"),
+            ("Reading ", "/Users/alice")
+        );
+        assert_eq!(split_safe_delta_prefix("Open C:"), ("Open ", "C:"));
+        assert_eq!(split_safe_delta_prefix("Check ~"), ("Check ", "~"));
+        assert_eq!(split_safe_delta_prefix("See file:"), ("See ", "file:"));
+
+        // Once the delimiter arrives, the entire path token is flushed & sanitized cleanly!
+        let mut buf = String::new();
+        let mut emitted = String::new();
+        for chunk in ["Reading /Us", "ers/alice", "/.ssh", "/id_rsa ", "done"] {
+            buf.push_str(chunk);
+            let (prefix, tail) = split_safe_delta_prefix(&buf);
+            if !prefix.is_empty() {
+                emitted.push_str(&pigcode_protocol::domain::sanitize_host_paths_for_mobile(
+                    prefix,
+                ));
+            }
+            buf = tail.to_owned();
+        }
+        if !buf.is_empty() {
+            emitted.push_str(&pigcode_protocol::domain::sanitize_host_paths_for_mobile(
+                &buf,
+            ));
+        }
+        assert_eq!(emitted, "Reading [host path] done");
+    }
+
+    #[test]
+    fn round4_split_safe_delta_prefix_and_send_delta_monotonic_revisions() {
+        // Opening delimiters, `=`, and CJK adjacency must hold the full trailing token so
+        // `prev_is_cjk_text` and `--flag=path` context stay intact when the next chunk lands.
+        assert_eq!(
+            split_safe_delta_prefix("run --config=C"),
+            ("run ", "--config=C")
+        );
+        assert_eq!(
+            split_safe_delta_prefix("call open(file"),
+            ("call ", "open(file")
+        );
+        assert_eq!(split_safe_delta_prefix("位于C"), ("", "位于C"));
+
+        let mut buf = String::new();
+        let mut emitted = String::new();
+        for chunk in ["--config=C", ":\\Users\\bob", "\\.env ", "ok"] {
+            buf.push_str(chunk);
+            let (prefix, tail) = split_safe_delta_prefix(&buf);
+            if !prefix.is_empty() {
+                emitted.push_str(&pigcode_protocol::domain::sanitize_host_paths_for_mobile(
+                    prefix,
+                ));
+            }
+            buf = tail.to_owned();
+        }
+        if !buf.is_empty() {
+            emitted.push_str(&pigcode_protocol::domain::sanitize_host_paths_for_mobile(
+                &buf,
+            ));
+        }
+        assert_eq!(emitted, "--config=[host path] ok");
+
+        // `ConnectionState::send_delta` must advance wire revisions strictly monotonically even
+        // when a single incoming delta revision is split across prefix + held-tail notifications.
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut conn = ConnectionState {
+            peer: AuthenticatedPeer {
+                connection_id: Uuid::new_v4(),
+                device_id: pigcode_protocol::DeviceId("dev_r4".into()),
+                device_name: "Test iPhone".into(),
+                role: DeviceRole::Mobile,
+                platform: pigcode_protocol::DevicePlatform::Ios,
+                channel: pigcode_protocol::TransportChannel::Lan,
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: Vec::new(),
+            },
+            sink: NotificationSink::Channel(tx),
+            subscribed_threads: HashSet::new(),
+            pending_deltas: HashMap::new(),
+            last_emitted_delta_rev: HashMap::new(),
+        };
+        let base_prefix = ThreadDeltaParams {
+            thread_id: ThreadId("th_r4".into()),
+            run_id: pigcode_protocol::RunId("run_r4".into()),
+            kind: pigcode_protocol::DeltaKind::Text,
+            delta: "Reading ".into(),
+            tool_id: None,
+            revision: 10,
+        };
+        let held_tail = ThreadDeltaParams {
+            delta: "/Users/alice/.ssh/id_rsa".into(),
+            revision: 10,
+            ..base_prefix.clone()
+        };
+        let next_chunk = ThreadDeltaParams {
+            delta: " done".into(),
+            revision: 11,
+            ..base_prefix.clone()
+        };
+        assert!(conn.send_delta(&base_prefix, true));
+        assert!(conn.send_delta(&held_tail, true));
+        assert!(conn.send_delta(&next_chunk, true));
+
+        let n1: ThreadDeltaParams = serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        let n2: ThreadDeltaParams = serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        let n3: ThreadDeltaParams = serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        assert_eq!(n1.revision, 10);
+        assert_eq!(n2.revision, 11);
+        assert_eq!(n3.revision, 12);
+        assert_eq!(n2.delta, "[host path]");
+    }
+
+    #[test]
+    fn round5_delta_rev_pruning_preserves_active_and_usage_does_not_flush_held_tail() {
+        // 1. Unified diff / comment prefixes `+`, `-`, `#` are held back as path prefixes.
+        assert_eq!(split_safe_delta_prefix("diff +C"), ("diff ", "+C"));
+        assert_eq!(split_safe_delta_prefix("diff -file"), ("diff ", "-file"));
+        assert_eq!(split_safe_delta_prefix("note #/Us"), ("note ", "#/Us"));
+
+        // 2. When `last_emitted_delta_rev` exceeds 512 entries, pruning preserves active
+        //    pending/subscribed streams so wire revisions never reset backwards.
+        let (tx, mut rx) = mpsc::channel(600);
+        let active_tid = ThreadId("th_r5_active".into());
+        let active_run = pigcode_protocol::RunId("run_r5_active".into());
+        let mut conn = ConnectionState {
+            peer: AuthenticatedPeer {
+                connection_id: Uuid::new_v4(),
+                device_id: pigcode_protocol::DeviceId("dev_r5".into()),
+                device_name: "Test iPhone".into(),
+                role: DeviceRole::Mobile,
+                platform: pigcode_protocol::DevicePlatform::Ios,
+                channel: pigcode_protocol::TransportChannel::Lan,
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: Vec::new(),
+            },
+            sink: NotificationSink::Channel(tx),
+            subscribed_threads: HashSet::from([active_tid.clone()]),
+            pending_deltas: HashMap::new(),
+            last_emitted_delta_rev: HashMap::new(),
+        };
+        let active_prefix = ThreadDeltaParams {
+            thread_id: active_tid.clone(),
+            run_id: active_run.clone(),
+            kind: pigcode_protocol::DeltaKind::Text,
+            delta: "Reading ".into(),
+            tool_id: None,
+            revision: 10,
+        };
+        assert!(conn.send_delta(&active_prefix, true));
+        // Emitting held tail with same incoming revision 10 advances wire revision to 11.
+        let active_tail_1 = ThreadDeltaParams {
+            delta: "part1 ".into(),
+            revision: 10,
+            ..active_prefix.clone()
+        };
+        assert!(conn.send_delta(&active_tail_1, true));
+        // Insert 512 unrelated inactive thread/run keys to trigger bounded eviction.
+        for idx in 0..512u64 {
+            conn.last_emitted_delta_rev.insert(
+                (
+                    ThreadId(format!("th_inactive_{idx}")),
+                    pigcode_protocol::RunId(format!("run_inactive_{idx}")),
+                    pigcode_protocol::DeltaKind::Text,
+                    None,
+                ),
+                1,
+            );
+        }
+        // Trigger eviction by sending a delta for another stream, then emit another chunk on
+        // the active stream with incoming revision 11 — wire revision MUST advance to 12 (never 11).
+        let other = ThreadDeltaParams {
+            thread_id: ThreadId("th_other".into()),
+            run_id: pigcode_protocol::RunId("run_other".into()),
+            kind: pigcode_protocol::DeltaKind::Text,
+            delta: "hi".into(),
+            tool_id: None,
+            revision: 1,
+        };
+        assert!(conn.send_delta(&other, false));
+        let active_next = ThreadDeltaParams {
+            delta: "part2".into(),
+            revision: 11,
+            ..active_prefix
+        };
+        assert!(conn.send_delta(&active_next, true));
+        let n1: ThreadDeltaParams = serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        let n2: ThreadDeltaParams = serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        let _n_other = rx.try_recv().unwrap();
+        let n3: ThreadDeltaParams = serde_json::from_value(rx.try_recv().unwrap().params).unwrap();
+        assert_eq!((n1.revision, n2.revision, n3.revision), (10, 11, 12));
+    }
+
+    #[tokio::test]
+    async fn round6_thread_changed_running_preserves_held_tail_and_512_eviction_keeps_subscribed() {
+        // 1. P2-4: `@`-prefixed partial path suffix is held back across streaming chunks.
+        assert_eq!(split_safe_delta_prefix("curl @C"), ("curl ", "@C"));
+
+        // 2. P2-1: Single giant run (>512 distinct tool_ids) stays bounded at <=512 WITHOUT
+        //    wiping another subscribed thread's revision tracking wholesale.
+        let (tx, _rx) = mpsc::channel(1024);
+        let sub_a = ThreadId("th_r6_sub_a".into());
+        let sub_b = ThreadId("th_r6_sub_b".into());
+        let run_a = pigcode_protocol::RunId("run_r6_a".into());
+        let run_b = pigcode_protocol::RunId("run_r6_b".into());
+        let mut conn = ConnectionState {
+            peer: AuthenticatedPeer {
+                connection_id: Uuid::new_v4(),
+                device_id: pigcode_protocol::DeviceId("dev_r6".into()),
+                device_name: "Test iPhone".into(),
+                role: DeviceRole::Mobile,
+                platform: pigcode_protocol::DevicePlatform::Ios,
+                channel: pigcode_protocol::TransportChannel::Lan,
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: Vec::new(),
+            },
+            sink: NotificationSink::Channel(tx),
+            subscribed_threads: HashSet::from([sub_a.clone(), sub_b.clone()]),
+            pending_deltas: HashMap::new(),
+            last_emitted_delta_rev: HashMap::new(),
+        };
+        assert!(conn.send_delta(
+            &ThreadDeltaParams {
+                thread_id: sub_b.clone(),
+                run_id: run_b.clone(),
+                kind: pigcode_protocol::DeltaKind::Text,
+                delta: "active b".into(),
+                tool_id: None,
+                revision: 5000,
+            },
+            false,
+        ));
+        for idx in 0..520u64 {
+            assert!(conn.send_delta(
+                &ThreadDeltaParams {
+                    thread_id: sub_a.clone(),
+                    run_id: run_a.clone(),
+                    kind: pigcode_protocol::DeltaKind::Tool,
+                    delta: "x".into(),
+                    tool_id: Some(format!("tool_{idx}")),
+                    revision: idx + 1,
+                },
+                false,
+            ));
+            assert!(
+                conn.last_emitted_delta_rev.len() <= 512,
+                "last_emitted_delta_rev must stay bounded at <= 512, got {}",
+                conn.last_emitted_delta_rev.len()
+            );
+        }
+        // `sub_b` had revision 5000 (much newer than low tool revisions), so single-entry eviction
+        // keeps `sub_b`'s revision entry intact!
+        assert_eq!(
+            conn.last_emitted_delta_rev.get(&(
+                sub_b.clone(),
+                run_b.clone(),
+                pigcode_protocol::DeltaKind::Text,
+                None,
+            )),
+            Some(&5000),
+            "other subscribed thread's active revision must not be wiped wholesale"
+        );
+
+        // 3. P1-2: `HostEvent::ThreadChanged` with `ThreadStatus::Running` must NOT flush a held
+        //    partial-path delta tail on a Bot thread, whereas `ThreadStatus::Idle` MUST flush it.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = StorageHandle::open(temp.path().join("host.db")).expect("open storage");
+        let bot_rec = storage
+            .create_bot_with_home(crate::storage::NewBotWithHome {
+                id: None,
+                slug: "r6-delta-bot".into(),
+                name: "R6 Delta Bot".into(),
+                title: String::new(),
+                description: String::new(),
+                home_dir: temp.path().display().to_string(),
+                default_agent_id: "mock".into(),
+                default_instance_id: None,
+                default_model_id: None,
+                permission_level: pigcode_protocol::BotPermissionLevel::Workspace,
+                avatar: pigcode_protocol::BotAvatarConfig::default(),
+                linked_project_ids: Vec::new(),
+            })
+            .await
+            .expect("create bot");
+        let bot_tid = bot_rec.home_thread_id.clone().expect("bot home thread");
+
+        let (hub_tx, mut hub_rx) = mpsc::channel(64);
+        let conn_id = Uuid::new_v4();
+        let mut hub = SubscriptionHubState::new(
+            storage.clone(),
+            Duration::from_secs(60),
+            MAX_COALESCED_DELTA_BYTES,
+        );
+        hub.connections.insert(
+            conn_id,
+            ConnectionState {
+                peer: AuthenticatedPeer {
+                    connection_id: conn_id,
+                    device_id: pigcode_protocol::DeviceId("dev_r6_hub".into()),
+                    device_name: "Test iPhone".into(),
+                    role: DeviceRole::Mobile,
+                    platform: pigcode_protocol::DevicePlatform::Ios,
+                    channel: pigcode_protocol::TransportChannel::Lan,
+                    protocol_version: PROTOCOL_VERSION,
+                    capabilities: Vec::new(),
+                },
+                sink: NotificationSink::Channel(hub_tx),
+                subscribed_threads: HashSet::from([bot_tid.clone()]),
+                pending_deltas: HashMap::new(),
+                last_emitted_delta_rev: HashMap::new(),
+            },
+        );
+
+        let run_id = pigcode_protocol::RunId("run_r6_split".into());
+        hub.handle_host_event(HostEvent::ThreadDelta {
+            thread_id: bot_tid.clone(),
+            run_id: run_id.clone(),
+            revision: 1,
+            kind: pigcode_protocol::DeltaKind::Text,
+            delta: "Reading /Us".into(),
+            tool_id: None,
+        })
+        .await;
+        // Send a mid-run `ThreadChanged(Running)` metadata update (e.g. `readSeq` change):
+        let mut summary = storage
+            .get_thread_summary(bot_tid.clone(), HostId("host_r6".into()))
+            .await
+            .expect("get summary")
+            .expect("summary exists");
+        summary.status = pigcode_protocol::ThreadStatus::Running;
+        hub.handle_host_event(HostEvent::ThreadChanged {
+            thread: summary.clone(),
+        })
+        .await;
+        // Now chunk 2 completes the host path before any terminal status change!
+        hub.handle_host_event(HostEvent::ThreadDelta {
+            thread_id: bot_tid.clone(),
+            run_id: run_id.clone(),
+            revision: 2,
+            kind: pigcode_protocol::DeltaKind::Text,
+            delta: "ers/alice/.ssh/id_rsa done".into(),
+            tool_id: None,
+        })
+        .await;
+        // Now transition to `Idle`, which flushes the buffered delta cleanly.
+        summary.status = pigcode_protocol::ThreadStatus::Idle;
+        hub.handle_host_event(HostEvent::ThreadChanged { thread: summary })
+            .await;
+
+        let mut combined_deltas = String::new();
+        while let Ok(notif) = hub_rx.try_recv() {
+            if notif.method == notifications::THREAD_DELTA {
+                let p: ThreadDeltaParams = serde_json::from_value(notif.params).unwrap();
+                combined_deltas.push_str(&p.delta);
+            }
+        }
+        assert!(
+            !combined_deltas.contains("/Users/alice") && !combined_deltas.contains("/Us"),
+            "mid-run ThreadChanged(Running) must not leak split host path: `{combined_deltas}`"
+        );
+        assert!(
+            combined_deltas.contains("Reading [host path] done"),
+            "expected complete redaction after reassembly, got `{combined_deltas}`"
+        );
+    }
+
+    #[test]
+    fn round7_send_delta_512_eviction_checks_exact_pending_stream_key() {
+        let (tx, _rx) = mpsc::channel(1024);
+        let sub_a = ThreadId("th_r7_a".into());
+        let sub_b = ThreadId("th_r7_b".into());
+        let run_a = pigcode_protocol::RunId("run_a".into());
+        let run_b = pigcode_protocol::RunId("run_b".into());
+        let mut conn = ConnectionState {
+            peer: AuthenticatedPeer {
+                connection_id: Uuid::new_v4(),
+                device_id: pigcode_protocol::DeviceId("dev_r7".into()),
+                device_name: "Test iPhone".into(),
+                role: DeviceRole::Mobile,
+                platform: pigcode_protocol::DevicePlatform::Ios,
+                channel: pigcode_protocol::TransportChannel::Lan,
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: Vec::new(),
+            },
+            sink: NotificationSink::Channel(tx),
+            subscribed_threads: HashSet::from([sub_a.clone(), sub_b.clone()]),
+            pending_deltas: HashMap::new(),
+            last_emitted_delta_rev: HashMap::new(),
+        };
+
+        // `sub_b` has an active Text stream at wire rev 11 (not currently in `pending_deltas`).
+        let key_b = (
+            sub_b.clone(),
+            run_b.clone(),
+            pigcode_protocol::DeltaKind::Text,
+            None,
+        );
+        conn.last_emitted_delta_rev.insert(key_b.clone(), 11);
+
+        // `sub_a` produces 511 completed Tool deltas (filling capacity to 512) AND currently has
+        // a buffered Text delta in `pending_deltas[sub_a]`.
+        for idx in 1..=511u64 {
+            conn.last_emitted_delta_rev.insert(
+                (
+                    sub_a.clone(),
+                    run_a.clone(),
+                    pigcode_protocol::DeltaKind::Tool,
+                    Some(format!("tool_{idx}")),
+                ),
+                idx,
+            );
+        }
+        conn.pending_deltas.insert(
+            sub_a.clone(),
+            PendingDelta {
+                params: ThreadDeltaParams {
+                    thread_id: sub_a.clone(),
+                    run_id: run_a.clone(),
+                    revision: 512,
+                    kind: pigcode_protocol::DeltaKind::Text,
+                    delta: "/Us".into(),
+                    tool_id: None,
+                },
+                sanitize_paths: true,
+                flush_at: Instant::now(),
+                held_cycles: 0,
+            },
+        );
+
+        // Flushing `sub_a`'s Text prefix while `pending_deltas[sub_a]` exists MUST evict `sub_a`'s
+        // oldest Tool entry (`tool_1`) instead of evicting `sub_b`'s Text revision tracker!
+        assert!(conn.send_delta(
+            &ThreadDeltaParams {
+                thread_id: sub_a.clone(),
+                run_id: run_a.clone(),
+                revision: 512,
+                kind: pigcode_protocol::DeltaKind::Text,
+                delta: "prefix ".into(),
+                tool_id: None,
+            },
+            true,
+        ));
+        assert!(conn.last_emitted_delta_rev.len() <= 512);
+        assert_eq!(
+            conn.last_emitted_delta_rev.get(&key_b).copied(),
+            Some(11),
+            "sub_b active Text revision tracker must survive when sub_a has pending Text + 511 old Tool entries"
+        );
+        assert!(
+            !conn.last_emitted_delta_rev.contains_key(&(
+                sub_a,
+                run_a,
+                pigcode_protocol::DeltaKind::Tool,
+                Some("tool_1".into()),
+            )),
+            "sub_a oldest finished Tool entry should be evicted first"
+        );
+    }
+
+    #[test]
+    fn round8_streaming_delta_holds_ide_local_fs_uri_prefixes() {
+        // R8-P1-8: IDE local-filesystem URI schemes split across streaming chunks must be held
+        // back until complete so `sanitize_host_paths_for_mobile` redacts them cleanly.
+        for (chunk1, chunk2) in [
+            ("Open vs", "code://file/Users/alice/secret.rs"),
+            ("Open cu", "rsor://file/Users/alice/secret.rs"),
+            ("Open wind", "surf://file/Users/alice/secret.rs"),
+            ("Open vscode-in", "siders://file/Users/alice/secret.rs"),
+        ] {
+            let (safe1, held1) = split_safe_delta_prefix(chunk1);
+            assert!(
+                !held1.is_empty(),
+                "expected `{chunk1}` to hold IDE URI scheme prefix; got safe={safe1:?}, held={held1:?}"
+            );
+            let combined = format!("{held1}{chunk2}");
+            let (safe2, held2) = split_safe_delta_prefix(&combined);
+            let final_text = format!(
+                "{}{}{}",
+                pigcode_protocol::sanitize_host_paths_for_mobile(safe1),
+                pigcode_protocol::sanitize_host_paths_for_mobile(safe2),
+                pigcode_protocol::sanitize_host_paths_for_mobile(held2),
+            );
+            assert!(
+                !final_text.contains("alice") && !final_text.contains("secret.rs"),
+                "IDE URI split ({chunk1:?} + {chunk2:?}) leaked host path: {final_text:?}"
+            );
+            assert_eq!(final_text, "Open [host path]");
+        }
+    }
+
+    #[test]
+    fn round9_streaming_delta_holds_vscode_hyphen_compound_and_caret_splits() {
+        // R9-P1-9: Splits right after `-`, prefixed by `+` diff marker, inside compound `git+file://`,
+        // and caret-delimited Windows drive letters must all hold back and redact cleanly.
+        for (chunk1, chunk2, forbidden) in [
+            (
+                "Open vscode-",
+                "insiders://file/Users/alice/secret.rs ",
+                "alice",
+            ),
+            (
+                "+vscode-in",
+                "siders://file/Users/alice/secret.rs ",
+                "alice",
+            ),
+            ("Open git+fi", "le://localhost/Users/alice/repo ", "alice"),
+            ("echo foo^D", ":\\Users\\bob\\.env ", "bob"),
+        ] {
+            let (safe1, held1) = split_safe_delta_prefix(chunk1);
+            assert!(
+                !held1.is_empty(),
+                "R9-P1-9: `{chunk1}` must hold prefix; got safe={safe1:?}, held={held1:?}"
+            );
+            let combined = format!("{held1}{chunk2}");
+            let (safe2, held2) = split_safe_delta_prefix(&combined);
+            let final_text = format!(
+                "{}{}{}",
+                pigcode_protocol::sanitize_host_paths_for_mobile(safe1),
+                pigcode_protocol::sanitize_host_paths_for_mobile(safe2),
+                pigcode_protocol::sanitize_host_paths_for_mobile(held2),
+            );
+            assert!(
+                !final_text.contains(forbidden) && final_text.contains("[host path]"),
+                "R9-P1-9: split ({chunk1:?} + {chunk2:?}) leaked `{forbidden}` -> `{final_text:?}`"
+            );
         }
     }
 }

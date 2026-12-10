@@ -1,6 +1,7 @@
 //! UI-agnostic multi-host client state machine, per-thread timeline reducer, offline snapshot
 //! cache, and remote Noise IK initiator client.
 
+pub mod bots;
 pub mod remote;
 pub mod timeline;
 
@@ -33,17 +34,33 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use bots::{BotRpcExt, BotsState, MAX_CACHED_ROUTINE_RUNS_PER_BOT, is_item_snoozed_at};
 pub use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
     AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOrigin,
     AgentInstanceUsageSnapshot, AgentLocalUsageSummary, AgentModelOption, AgentModelSelection,
     AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason, AgentUsageWindow,
-    AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, AttachmentId, CapabilityChangeKind,
-    ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, SkillDetail, SkillRef,
-    SkillScope, SkillSource, SkillSummary, UsageBucketSlice, UsageInstanceBreakdown,
-    UsageKpiSummary, UsageLogEntry, UsageModelBreakdown, UsageRange, UsageTimeBucket,
+    AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, AttachmentId, BotAvatarConfig,
+    BotBackupModel, BotCodeWorktreeMode, BotCreateParams, BotCreateResult, BotDeleteParams,
+    BotDeleteResult, BotDetail, BotDocReadParams, BotDocReadResult, BotDocWriteParams,
+    BotDocWriteResult, BotEstopSetParams, BotEstopStatus, BotExternalActionPolicy, BotGetParams,
+    BotGetResult, BotId, BotItemAnswerParams, BotItemAnswerResult, BotItemId, BotItemListParams,
+    BotItemListResult, BotItemQuestion, BotItemSnoozeParams, BotItemSnoozeResult, BotItemStatus,
+    BotItemSummary, BotListParams, BotListResult, BotMemoryMode, BotNotifyPolicy,
+    BotPermissionLevel, BotRoutineDeleteResult, BotRoutineId, BotRoutineIdParams,
+    BotRoutineListParams, BotRoutineListResult, BotRoutineMissedPolicy, BotRoutineRunId,
+    BotRoutineRunNowResult, BotRoutineRunStatus, BotRoutineRunSummary, BotRoutineSessionMode,
+    BotRoutineSummary, BotRoutineToggleParams, BotRoutineToggleResult, BotRoutineTriggerKind,
+    BotRoutineUpsertParams, BotRoutineUpsertResult, BotSummary, BotTaskArchiveParams,
+    BotTaskArchiveResult, BotTaskCreateParams, BotTaskCreateResult, BotTaskListParams,
+    BotTaskListResult, BotTaskState, BotTaskSummary, BotThreadKind, BotUnattendedPolicy,
+    BotUpdateParams, BotUpdateResult, CapabilityChangeKind, HostDesktopActivityParams,
+    HostDesktopActivityResult, ImageAttachmentRef, InitiatorKind, McpDiscoveredFile,
+    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    ModelEffortOption, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry, UsageModelBreakdown,
+    UsageRange, UsageTimeBucket,
 };
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
@@ -420,6 +437,7 @@ pub struct ClientStore {
     timelines: BTreeMap<String, ThreadTimeline>,
     worktrees: BTreeMap<String, Vec<WorktreeSummary>>,
     capabilities_revisions: BTreeMap<String, u64>,
+    bots: BotsState,
 }
 
 impl ClientStore {
@@ -449,6 +467,7 @@ impl ClientStore {
             slot.channel = HostChannel::OfflineCache;
             slot.last_error = reason;
         }
+        self.bots.mark_host_channels_pending_hydration(host_id);
     }
 
     pub fn remove_host(&mut self, host_id: &HostId) {
@@ -476,6 +495,18 @@ impl ClientStore {
             let _ = self.threads.remove(&tid);
             let _ = self.timelines.remove(&tid);
         }
+        self.bots.remove_host(host_id);
+    }
+
+    /// Returns a read-only view of multi-host Pigcode Bots state.
+    #[must_use]
+    pub fn bots(&self) -> &BotsState {
+        &self.bots
+    }
+
+    /// Returns a mutable handle to multi-host Pigcode Bots state.
+    pub fn bots_mut(&mut self) -> &mut BotsState {
+        &mut self.bots
     }
 
     pub fn hosts(&self) -> impl Iterator<Item = &HostSummary> {
@@ -654,9 +685,11 @@ impl ClientStore {
     }
 
     /// Reduces a [`HostEvent`] without explicit host tagging (kept for M0/M1 compatibility).
+    ///
+    /// Events that embed their own `host_id` (`BotChanged`, `BotTaskChanged`, `BotItemChanged`)
+    /// route directly to that host rather than defaulting to the first registered host.
     pub fn apply_event(&mut self, event: HostEvent) {
-        let fallback_host = self.hosts.values().next().map(|h| h.id.clone());
-        self.apply_event_inner(fallback_host.as_ref(), event);
+        self.apply_event_inner(None, event);
     }
 
     /// Reduces a [`HostEvent`] originating from `host_id`.
@@ -674,8 +707,11 @@ impl ClientStore {
                 } else {
                     let pid = project.id.0.clone();
                     self.projects.insert(pid.clone(), project);
-                    if let Some(hid) = host_id {
-                        self.project_hosts.insert(pid, hid.clone());
+                    let effective_host = host_id
+                        .cloned()
+                        .or_else(|| self.hosts.values().next().map(|h| h.id.clone()));
+                    if let Some(hid) = effective_host {
+                        self.project_hosts.insert(pid, hid);
                     }
                 }
             }
@@ -780,12 +816,50 @@ impl ClientStore {
                     .apply_request_resolved(&request_id);
             }
             HostEvent::CapabilitiesChanged { .. } => {
-                if let Some(hid) = host_id {
-                    let rev = self
-                        .capabilities_revisions
-                        .entry(hid.0.clone())
-                        .or_insert(0);
+                let effective_host = host_id
+                    .cloned()
+                    .or_else(|| self.hosts.values().next().map(|h| h.id.clone()));
+                if let Some(hid) = effective_host {
+                    let rev = self.capabilities_revisions.entry(hid.0).or_insert(0);
                     *rev = rev.saturating_add(1);
+                }
+            }
+            HostEvent::BotChanged { .. }
+            | HostEvent::BotTaskChanged { .. }
+            | HostEvent::BotItemChanged { .. }
+            | HostEvent::BotRoutineRunChanged { .. }
+            | HostEvent::BotEstopChanged { .. }
+            | HostEvent::BotLearningChanged { .. }
+            | HostEvent::BotConnectorChanged { .. }
+            | HostEvent::BotConnectorPairingChanged { .. }
+            | HostEvent::BotChannelChanged { .. }
+            | HostEvent::BotChannelMessageAppended { .. } => {
+                let effective_host = host_id
+                    .cloned()
+                    .or_else(|| match &event {
+                        HostEvent::BotChanged { bot, .. } => Some(bot.host_id.clone()),
+                        HostEvent::BotTaskChanged { task } => Some(task.host_id.clone()),
+                        HostEvent::BotItemChanged { item } => Some(item.host_id.clone()),
+                        HostEvent::BotLearningChanged { proposal } => {
+                            Some(proposal.host_id.clone())
+                        }
+                        HostEvent::BotConnectorChanged { connector, .. } => {
+                            Some(connector.host_id.clone())
+                        }
+                        HostEvent::BotConnectorPairingChanged { request } => {
+                            Some(request.host_id.clone())
+                        }
+                        HostEvent::BotChannelChanged { channel, .. } => {
+                            Some(channel.host_id.clone())
+                        }
+                        HostEvent::BotChannelMessageAppended { message } => {
+                            Some(message.host_id.clone())
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| self.hosts.values().next().map(|h| h.id.clone()));
+                if let Some(hid) = effective_host {
+                    self.bots.apply_event(&hid, &event);
                 }
             }
         }

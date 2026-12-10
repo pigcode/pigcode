@@ -9,6 +9,33 @@ import 'rpc.dart';
 /// Strongly-typed image Attachment identifier.
 typedef AttachmentId = String;
 
+/// Unique identifier for a multi-Bot collaboration group channel (`chn_<uuid>`).
+typedef BotChannelId = String;
+
+/// Unique identifier for a message posted in a multi-Bot group channel (`cmsg_<uuid>`).
+typedef BotChannelMessageId = String;
+
+/// Unique identifier for a persisted connector event ledger entry (`cev_<uuid>`).
+typedef BotConnectorEventId = String;
+
+/// Unique identifier for a Bot external connector (`conn_<uuid>`).
+typedef BotConnectorId = String;
+
+/// Strongly-typed persistent Bot identifier (`bot_<uuid>`).
+typedef BotId = String;
+
+/// Strongly-typed Bot Item identifier (`item_<uuid>`).
+typedef BotItemId = String;
+
+/// Strongly-typed Bot Learning proposal identifier (`lrn_<uuid>`).
+typedef BotLearningId = String;
+
+/// Strongly-typed Bot Routine identifier (`rtn_<uuid>`).
+typedef BotRoutineId = String;
+
+/// Strongly-typed Bot Routine execution record identifier (`rrun_<uuid>`).
+typedef BotRoutineRunId = String;
+
 /// Strongly-typed Checkpoint identifier.
 typedef CheckpointId = String;
 
@@ -285,6 +312,573 @@ enum ApprovalDecision {
   String toJson() => wireValue;
 }
 
+/// Author role of a multi-Bot group channel message.
+enum BotChannelAuthorKind {
+  user('user'),
+  bot('bot'),
+  system('system'),
+  unknown('unknown');
+
+  const BotChannelAuthorKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotChannelAuthorKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Git Worktree isolation mode for Bot code side tasks bound to a Git project.
+enum BotCodeWorktreeMode {
+  auto('auto'),
+  shared('shared'),
+  unknown('unknown');
+
+  const BotCodeWorktreeMode(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotCodeWorktreeMode fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Live runtime connection status of an outbound or MCP-plugin connector driver.
+enum BotConnectorConnectionState {
+  idle('idle'),
+  connecting('connecting'),
+  connected('connected'),
+  error('error'),
+  stopped('stopped'),
+  unknown('unknown');
+
+  const BotConnectorConnectionState(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotConnectorConnectionState fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Direction of a connector event recorded in `bot_connector_events`.
+enum BotConnectorDirection {
+  inbound('inbound'),
+  outbound('outbound'),
+  unknown('unknown');
+
+  const BotConnectorDirection(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotConnectorDirection fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Disposition status of an inbound or outbound connector event.
+enum BotConnectorEventStatus {
+  accepted('accepted'),
+  rejectedSignature('rejected-signature'),
+  rejectedSender('rejected-sender'),
+  skippedDuplicate('skipped-duplicate'),
+  skippedPaused('skipped-paused'),
+  skippedEstop('skipped-estop'),
+  parkedNeedsYou('parked-needs-you'),
+  delivered('delivered'),
+  failed('failed'),
+  unknown('unknown');
+
+  const BotConnectorEventStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotConnectorEventStatus fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Supported external connector & IM channel types.
+enum BotConnectorKind {
+  webhook('webhook'),
+  telegram('telegram'),
+  feishu('feishu'),
+  slack('slack'),
+  discord('discord'),
+  mcpChannel('mcp-channel'),
+  unknown('unknown');
+
+  const BotConnectorKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotConnectorKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Status of an 8-digit DM pairing challenge generated when an unknown sender messages a Bot.
+enum BotConnectorPairingStatus {
+  pending('pending'),
+  approved('approved'),
+  rejected('rejected'),
+  expired('expired'),
+  unknown('unknown');
+
+  const BotConnectorPairingStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotConnectorPairingStatus fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Inbound/outbound transport strategy for an external connector.
+enum BotConnectorTransport {
+  outbound('outbound'),
+  webhook('webhook'),
+  mcpPlugin('mcp-plugin'),
+  unknown('unknown');
+
+  const BotConnectorTransport(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotConnectorTransport fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Gate policy for irreversible or externally visible actions.
+enum BotExternalActionPolicy {
+  ask('ask'),
+  auto('auto'),
+  unknown('unknown');
+
+  const BotExternalActionPolicy(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotExternalActionPolicy fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Lifecycle state of a structured Bot work item.
+enum BotItemStatus {
+  planned('planned'),
+  working('working'),
+  waiting('waiting'),
+  needsYou('needs-you'),
+  done('done'),
+  canceled('canceled'),
+  unknown('unknown');
+
+  const BotItemStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotItemStatus fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Classification of a proposed Bot learning change (memory edit or distilled `SKILL.md`).
+enum BotLearningKind {
+  memoryAdd('memory-add'),
+  memoryReplace('memory-replace'),
+  memoryRemove('memory-remove'),
+  skillCreate('skill-create'),
+  skillUpdate('skill-update'),
+  unknown('unknown');
+
+  const BotLearningKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotLearningKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Review status of a `BotLearningProposal`.
+enum BotLearningStatus {
+  pending('pending'),
+  approved('approved'),
+  rejected('rejected'),
+  unknown('unknown');
+
+  const BotLearningStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotLearningStatus fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Strategy governing how a Bot updates `MEMORY.md` and topical memory files.
+enum BotMemoryMode {
+  auto('auto'),
+  review('review'),
+  off('off'),
+  unknown('unknown');
+
+  const BotMemoryMode(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotMemoryMode fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Workspace filesystem and command permission tier configured per Bot.
+enum BotPermissionLevel {
+  workspace('workspace'),
+  ask('ask'),
+  full('full'),
+  unknown('unknown');
+
+  const BotPermissionLevel(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotPermissionLevel fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Behavior when a Routine's scheduled slot passed while the Host was asleep or offline.
+enum BotRoutineMissedPolicy {
+  skip('skip'),
+  runOnceWithinGrace('run-once-within-grace'),
+  unknown('unknown');
+
+  const BotRoutineMissedPolicy(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotRoutineMissedPolicy fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Outcome of a single scheduled Routine execution slot.
+enum BotRoutineRunStatus {
+  skippedPrecheck('skipped-precheck'),
+  skippedQuota('skipped-quota'),
+  skippedEstop('skipped-estop'),
+  running('running'),
+  quietOk('quiet-ok'),
+  notified('notified'),
+  failed('failed'),
+  unknown('unknown');
+
+  const BotRoutineRunStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotRoutineRunStatus fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Thread allocation strategy when a Bot Routine fires.
+enum BotRoutineSessionMode {
+  isolated('isolated'),
+  reuseSideThread('reuse-side-thread'),
+  botHome('bot-home'),
+  unknown('unknown');
+
+  const BotRoutineSessionMode(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotRoutineSessionMode fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Scheduling trigger mechanism for a Host-side Bot Routine.
+enum BotRoutineTriggerKind {
+  cron('cron'),
+  interval('interval'),
+  once('once'),
+  event('event'),
+  unknown('unknown');
+
+  const BotRoutineTriggerKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotRoutineTriggerKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Lifecycle state of a Bot parallel side task thread.
+enum BotTaskState {
+  running('running'),
+  queued('queued'),
+  idle('idle'),
+  archived('archived'),
+  unknown('unknown');
+
+  const BotTaskState(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotTaskState fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Classification of a thread row indicating whether it belongs to the user or a Bot context.
+enum BotThreadKind {
+  user('user'),
+  botHome('bot-home'),
+  botSideTask('bot-side-task'),
+  botRoutine('bot-routine'),
+  botChannel('bot-channel'),
+  unknown('unknown');
+
+  const BotThreadKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotThreadKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Policy applied when an unattended initiator (Routine / Channel / Handoff) hits an approval gate.
+enum BotUnattendedPolicy {
+  parkNeedsYou('park-needs-you'),
+  failClosed('fail-closed'),
+  auto('auto'),
+  unknown('unknown');
+
+  const BotUnattendedPolicy(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotUnattendedPolicy fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Category of host capability plugin mutation broadcast via `capabilities.changed`.
 enum CapabilityChangeKind {
   mcp('mcp'),
@@ -403,6 +997,34 @@ enum DeviceRole {
 
   /// Parses a wire value, degrading unknown values to [unknown].
   static DeviceRole fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Provenance actor that initiated a Bot run.
+enum InitiatorKind {
+  person('person'),
+  routine('routine'),
+  channel('channel'),
+  handoff('handoff'),
+  system('system'),
+  unknown('unknown');
+
+  const InitiatorKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static InitiatorKind fromJson(Object? raw) {
     if (raw is String) {
       for (final value in values) {
         if (value.wireValue == raw) {
@@ -824,7 +1446,7 @@ final class AcpProbeResult {
     this.agentName,
     this.agentVersion,
     this.authMethods = const <AcpAuthMethodSummary>[],
-    required this.capabilities,
+    this.capabilities = const AcpProbeCapabilities(),
     this.error,
     required this.latencyMs,
     required this.ok,
@@ -838,7 +1460,7 @@ final class AcpProbeResult {
       agentName: readOptionalJsonString(json, 'agentName'),
       agentVersion: readOptionalJsonString(json, 'agentVersion'),
       authMethods: readOptionalJsonList<AcpAuthMethodSummary>(json, 'authMethods', (item) => AcpAuthMethodSummary.fromJson(coerceJsonObject(item, 'authMethods'))) ?? const <AcpAuthMethodSummary>[],
-      capabilities: AcpProbeCapabilities.fromJson(readJsonObject(json, 'capabilities')),
+      capabilities: readOptionalJsonModel(json, 'capabilities', AcpProbeCapabilities.fromJson) ?? const AcpProbeCapabilities(),
       error: readOptionalJsonString(json, 'error'),
       latencyMs: readJsonInt(json, 'latencyMs'),
       ok: readJsonBool(json, 'ok'),
@@ -1508,33 +2130,33 @@ final class AgentInstanceUsageSnapshot {
 final class AgentLocalUsageSummary {
   const AgentLocalUsageSummary({
     this.byModel = const <AgentModelUsageSummary>[],
-    required this.todayCachedTokens,
+    this.todayCachedTokens = 0,
     this.todayCostUsd,
-    required this.todayInputTokens,
-    required this.todayOutputTokens,
-    required this.todayTokens,
-    required this.todayTurns,
+    this.todayInputTokens = 0,
+    this.todayOutputTokens = 0,
+    this.todayTokens = 0,
+    this.todayTurns = 0,
     this.totalCostUsd,
-    required this.totalTokens,
+    this.totalTokens = 0,
     this.weekCostUsd,
-    required this.weekTokens,
-    required this.weekTurns,
+    this.weekTokens = 0,
+    this.weekTurns = 0,
   });
 
   factory AgentLocalUsageSummary.fromJson(Map<String, Object?> json) {
     return AgentLocalUsageSummary(
       byModel: readOptionalJsonList<AgentModelUsageSummary>(json, 'byModel', (item) => AgentModelUsageSummary.fromJson(coerceJsonObject(item, 'byModel'))) ?? const <AgentModelUsageSummary>[],
-      todayCachedTokens: readJsonInt(json, 'todayCachedTokens'),
+      todayCachedTokens: readOptionalJsonInt(json, 'todayCachedTokens') ?? 0,
       todayCostUsd: readOptionalJsonDouble(json, 'todayCostUsd'),
-      todayInputTokens: readJsonInt(json, 'todayInputTokens'),
-      todayOutputTokens: readJsonInt(json, 'todayOutputTokens'),
-      todayTokens: readJsonInt(json, 'todayTokens'),
-      todayTurns: readJsonInt(json, 'todayTurns'),
+      todayInputTokens: readOptionalJsonInt(json, 'todayInputTokens') ?? 0,
+      todayOutputTokens: readOptionalJsonInt(json, 'todayOutputTokens') ?? 0,
+      todayTokens: readOptionalJsonInt(json, 'todayTokens') ?? 0,
+      todayTurns: readOptionalJsonInt(json, 'todayTurns') ?? 0,
       totalCostUsd: readOptionalJsonDouble(json, 'totalCostUsd'),
-      totalTokens: readJsonInt(json, 'totalTokens'),
+      totalTokens: readOptionalJsonInt(json, 'totalTokens') ?? 0,
       weekCostUsd: readOptionalJsonDouble(json, 'weekCostUsd'),
-      weekTokens: readJsonInt(json, 'weekTokens'),
-      weekTurns: readJsonInt(json, 'weekTurns'),
+      weekTokens: readOptionalJsonInt(json, 'weekTokens') ?? 0,
+      weekTurns: readOptionalJsonInt(json, 'weekTurns') ?? 0,
     );
   }
 
@@ -2031,6 +2653,1807 @@ final class ApprovalPayload {
 
   @override
   String toString() => 'ApprovalPayload(allowsSessionGrant: $allowsSessionGrant, command: $command, input: $input, riskLevel: $riskLevel, summary: $summary, toolName: $toolName)';
+}
+
+/// Visual avatar and chat bubble tint metadata for a Bot.
+final class BotAvatarConfig {
+  const BotAvatarConfig({
+    this.accentHex,
+    this.chatColorHex,
+    this.emoji,
+    this.glyph,
+  });
+
+  factory BotAvatarConfig.fromJson(Map<String, Object?> json) {
+    return BotAvatarConfig(
+      accentHex: readOptionalJsonString(json, 'accentHex'),
+      chatColorHex: readOptionalJsonString(json, 'chatColorHex'),
+      emoji: readOptionalJsonString(json, 'emoji'),
+      glyph: readOptionalJsonString(json, 'glyph'),
+    );
+  }
+
+  final String? accentHex;
+  final String? chatColorHex;
+  final String? emoji;
+  final String? glyph;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (accentHex != null) 'accentHex': accentHex,
+        if (chatColorHex != null) 'chatColorHex': chatColorHex,
+        if (emoji != null) 'emoji': emoji,
+        if (glyph != null) 'glyph': glyph,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotAvatarConfig &&
+          accentHex == other.accentHex &&
+          chatColorHex == other.chatColorHex &&
+          emoji == other.emoji &&
+          glyph == other.glyph);
+
+  @override
+  int get hashCode => Object.hash(
+        accentHex.hashCode,
+        chatColorHex.hashCode,
+        emoji.hashCode,
+        glyph.hashCode,
+      );
+
+  @override
+  String toString() => 'BotAvatarConfig(accentHex: $accentHex, chatColorHex: $chatColorHex, emoji: $emoji, glyph: $glyph)';
+}
+
+/// Fallback agent/model candidate tried when a Bot's primary instance hits quota limits.
+final class BotBackupModel {
+  const BotBackupModel({
+    required this.agentId,
+    this.effort,
+    this.instanceId,
+    this.modelId,
+  });
+
+  factory BotBackupModel.fromJson(Map<String, Object?> json) {
+    return BotBackupModel(
+      agentId: readJsonString(json, 'agentId'),
+      effort: readOptionalJsonString(json, 'effort'),
+      instanceId: readOptionalJsonString(json, 'instanceId'),
+      modelId: readOptionalJsonString(json, 'modelId'),
+    );
+  }
+
+  final String agentId;
+  final String? effort;
+  final String? instanceId;
+  final String? modelId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'agentId': agentId,
+        if (effort != null) 'effort': effort,
+        if (instanceId != null) 'instanceId': instanceId,
+        if (modelId != null) 'modelId': modelId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotBackupModel &&
+          agentId == other.agentId &&
+          effort == other.effort &&
+          instanceId == other.instanceId &&
+          modelId == other.modelId);
+
+  @override
+  int get hashCode => Object.hash(
+        agentId.hashCode,
+        effort.hashCode,
+        instanceId.hashCode,
+        modelId.hashCode,
+      );
+
+  @override
+  String toString() => 'BotBackupModel(agentId: $agentId, effort: $effort, instanceId: $instanceId, modelId: $modelId)';
+}
+
+/// Single persisted message inside a multi-Bot group chat channel.
+final class BotChannelMessage {
+  const BotChannelMessage({
+    this.authorBotId,
+    required this.authorKind,
+    required this.authorName,
+    required this.channelId,
+    required this.createdAt,
+    this.handoffDepth = 0,
+    required this.hostId,
+    required this.id,
+    this.mentionedBotIds = const <BotId>[],
+    this.runId,
+    required this.text,
+  });
+
+  factory BotChannelMessage.fromJson(Map<String, Object?> json) {
+    return BotChannelMessage(
+      authorBotId: readOptionalJsonString(json, 'authorBotId'),
+      authorKind: BotChannelAuthorKind.fromJson(readJsonString(json, 'authorKind')),
+      authorName: readJsonString(json, 'authorName'),
+      channelId: readJsonString(json, 'channelId'),
+      createdAt: readJsonString(json, 'createdAt'),
+      handoffDepth: readOptionalJsonInt(json, 'handoffDepth') ?? 0,
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      mentionedBotIds: readOptionalJsonList<BotId>(json, 'mentionedBotIds', (item) => coerceJsonString(item, 'mentionedBotIds')) ?? const <BotId>[],
+      runId: readOptionalJsonString(json, 'runId'),
+      text: readJsonString(json, 'text'),
+    );
+  }
+
+  final BotId? authorBotId;
+  final BotChannelAuthorKind authorKind;
+  final String authorName;
+  final BotChannelId channelId;
+  final String createdAt;
+  final int handoffDepth;
+  final HostId hostId;
+  final BotChannelMessageId id;
+  final List<BotId> mentionedBotIds;
+  final RunId? runId;
+  final String text;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (authorBotId != null) 'authorBotId': authorBotId,
+        'authorKind': authorKind.toJson(),
+        'authorName': authorName,
+        'channelId': channelId,
+        'createdAt': createdAt,
+        'handoffDepth': handoffDepth,
+        'hostId': hostId,
+        'id': id,
+        if (mentionedBotIds.isNotEmpty) 'mentionedBotIds': mentionedBotIds,
+        if (runId != null) 'runId': runId,
+        'text': text,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotChannelMessage &&
+          authorBotId == other.authorBotId &&
+          authorKind == other.authorKind &&
+          authorName == other.authorName &&
+          channelId == other.channelId &&
+          createdAt == other.createdAt &&
+          handoffDepth == other.handoffDepth &&
+          hostId == other.hostId &&
+          id == other.id &&
+          jsonDeepEquals(mentionedBotIds, other.mentionedBotIds) &&
+          runId == other.runId &&
+          text == other.text);
+
+  @override
+  int get hashCode => Object.hash(
+        authorBotId.hashCode,
+        authorKind.hashCode,
+        authorName.hashCode,
+        channelId.hashCode,
+        createdAt.hashCode,
+        handoffDepth.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        jsonDeepHash(mentionedBotIds),
+        runId.hashCode,
+        text.hashCode,
+      );
+
+  @override
+  String toString() => 'BotChannelMessage(authorBotId: $authorBotId, authorKind: $authorKind, authorName: $authorName, channelId: $channelId, createdAt: $createdAt, handoffDepth: $handoffDepth, hostId: $hostId, id: $id, mentionedBotIds: $mentionedBotIds, runId: $runId, text: $text)';
+}
+
+/// Summary & configuration of a multi-Bot group chat channel.
+final class BotChannelSummary {
+  const BotChannelSummary({
+    required this.createdAt,
+    this.defaultBotId,
+    required this.hostId,
+    required this.id,
+    this.lastMessageAt,
+    this.lastMessagePreview,
+    this.memberBotIds = const <BotId>[],
+    this.messageCount = 0,
+    required this.name,
+    this.topic = '',
+    required this.updatedAt,
+  });
+
+  factory BotChannelSummary.fromJson(Map<String, Object?> json) {
+    return BotChannelSummary(
+      createdAt: readJsonString(json, 'createdAt'),
+      defaultBotId: readOptionalJsonString(json, 'defaultBotId'),
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      lastMessageAt: readOptionalJsonString(json, 'lastMessageAt'),
+      lastMessagePreview: readOptionalJsonString(json, 'lastMessagePreview'),
+      memberBotIds: readOptionalJsonList<BotId>(json, 'memberBotIds', (item) => coerceJsonString(item, 'memberBotIds')) ?? const <BotId>[],
+      messageCount: readOptionalJsonInt(json, 'messageCount') ?? 0,
+      name: readJsonString(json, 'name'),
+      topic: readOptionalJsonString(json, 'topic') ?? '',
+      updatedAt: readJsonString(json, 'updatedAt'),
+    );
+  }
+
+  final String createdAt;
+  final BotId? defaultBotId;
+  final HostId hostId;
+  final BotChannelId id;
+  final String? lastMessageAt;
+  final String? lastMessagePreview;
+  final List<BotId> memberBotIds;
+  final int messageCount;
+  final String name;
+  final String topic;
+  final String updatedAt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'createdAt': createdAt,
+        if (defaultBotId != null) 'defaultBotId': defaultBotId,
+        'hostId': hostId,
+        'id': id,
+        if (lastMessageAt != null) 'lastMessageAt': lastMessageAt,
+        if (lastMessagePreview != null) 'lastMessagePreview': lastMessagePreview,
+        'memberBotIds': memberBotIds,
+        'messageCount': messageCount,
+        'name': name,
+        'topic': topic,
+        'updatedAt': updatedAt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotChannelSummary &&
+          createdAt == other.createdAt &&
+          defaultBotId == other.defaultBotId &&
+          hostId == other.hostId &&
+          id == other.id &&
+          lastMessageAt == other.lastMessageAt &&
+          lastMessagePreview == other.lastMessagePreview &&
+          jsonDeepEquals(memberBotIds, other.memberBotIds) &&
+          messageCount == other.messageCount &&
+          name == other.name &&
+          topic == other.topic &&
+          updatedAt == other.updatedAt);
+
+  @override
+  int get hashCode => Object.hash(
+        createdAt.hashCode,
+        defaultBotId.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        lastMessageAt.hashCode,
+        lastMessagePreview.hashCode,
+        jsonDeepHash(memberBotIds),
+        messageCount.hashCode,
+        name.hashCode,
+        topic.hashCode,
+        updatedAt.hashCode,
+      );
+
+  @override
+  String toString() => 'BotChannelSummary(createdAt: $createdAt, defaultBotId: $defaultBotId, hostId: $hostId, id: $id, lastMessageAt: $lastMessageAt, lastMessagePreview: $lastMessagePreview, memberBotIds: $memberBotIds, messageCount: $messageCount, name: $name, topic: $topic, updatedAt: $updatedAt)';
+}
+
+/// Recorded inbound or outbound connector delivery/webhook event.
+final class BotConnectorEventSummary {
+  const BotConnectorEventSummary({
+    required this.botId,
+    required this.connectorId,
+    required this.createdAt,
+    required this.direction,
+    this.externalEventId,
+    required this.hostId,
+    required this.id,
+    this.runId,
+    this.senderLabel,
+    required this.status,
+    required this.summary,
+    this.threadId,
+  });
+
+  factory BotConnectorEventSummary.fromJson(Map<String, Object?> json) {
+    return BotConnectorEventSummary(
+      botId: readJsonString(json, 'botId'),
+      connectorId: readJsonString(json, 'connectorId'),
+      createdAt: readJsonString(json, 'createdAt'),
+      direction: BotConnectorDirection.fromJson(readJsonString(json, 'direction')),
+      externalEventId: readOptionalJsonString(json, 'externalEventId'),
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      runId: readOptionalJsonString(json, 'runId'),
+      senderLabel: readOptionalJsonString(json, 'senderLabel'),
+      status: BotConnectorEventStatus.fromJson(readJsonString(json, 'status')),
+      summary: readJsonString(json, 'summary'),
+      threadId: readOptionalJsonString(json, 'threadId'),
+    );
+  }
+
+  final BotId botId;
+  final BotConnectorId connectorId;
+  final String createdAt;
+  final BotConnectorDirection direction;
+  final String? externalEventId;
+  final HostId hostId;
+  final BotConnectorEventId id;
+  final RunId? runId;
+  final String? senderLabel;
+  final BotConnectorEventStatus status;
+  final String summary;
+  final ThreadId? threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        'connectorId': connectorId,
+        'createdAt': createdAt,
+        'direction': direction.toJson(),
+        if (externalEventId != null) 'externalEventId': externalEventId,
+        'hostId': hostId,
+        'id': id,
+        if (runId != null) 'runId': runId,
+        if (senderLabel != null) 'senderLabel': senderLabel,
+        'status': status.toJson(),
+        'summary': summary,
+        if (threadId != null) 'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotConnectorEventSummary &&
+          botId == other.botId &&
+          connectorId == other.connectorId &&
+          createdAt == other.createdAt &&
+          direction == other.direction &&
+          externalEventId == other.externalEventId &&
+          hostId == other.hostId &&
+          id == other.id &&
+          runId == other.runId &&
+          senderLabel == other.senderLabel &&
+          status == other.status &&
+          summary == other.summary &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        connectorId.hashCode,
+        createdAt.hashCode,
+        direction.hashCode,
+        externalEventId.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        runId.hashCode,
+        senderLabel.hashCode,
+        status.hashCode,
+        summary.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'BotConnectorEventSummary(botId: $botId, connectorId: $connectorId, createdAt: $createdAt, direction: $direction, externalEventId: $externalEventId, hostId: $hostId, id: $id, runId: $runId, senderLabel: $senderLabel, status: $status, summary: $summary, threadId: $threadId)';
+}
+
+/// Pending or resolved 8-digit DM pairing request generated for an unknown external IM sender.
+final class BotConnectorPairingSummary {
+  const BotConnectorPairingSummary({
+    required this.botId,
+    this.chatId,
+    required this.code,
+    required this.connectorId,
+    required this.connectorName,
+    required this.createdAt,
+    required this.expiresAt,
+    required this.hostId,
+    required this.kind,
+    this.resolvedAt,
+    required this.senderId,
+    required this.senderLabel,
+    required this.status,
+  });
+
+  factory BotConnectorPairingSummary.fromJson(Map<String, Object?> json) {
+    return BotConnectorPairingSummary(
+      botId: readJsonString(json, 'botId'),
+      chatId: readOptionalJsonString(json, 'chatId'),
+      code: readJsonString(json, 'code'),
+      connectorId: readJsonString(json, 'connectorId'),
+      connectorName: readJsonString(json, 'connectorName'),
+      createdAt: readJsonString(json, 'createdAt'),
+      expiresAt: readJsonString(json, 'expiresAt'),
+      hostId: readJsonString(json, 'hostId'),
+      kind: BotConnectorKind.fromJson(readJsonString(json, 'kind')),
+      resolvedAt: readOptionalJsonString(json, 'resolvedAt'),
+      senderId: readJsonString(json, 'senderId'),
+      senderLabel: readJsonString(json, 'senderLabel'),
+      status: BotConnectorPairingStatus.fromJson(readJsonString(json, 'status')),
+    );
+  }
+
+  final BotId botId;
+  final String? chatId;
+  final String code;
+  final BotConnectorId connectorId;
+  final String connectorName;
+  final String createdAt;
+  final String expiresAt;
+  final HostId hostId;
+  final BotConnectorKind kind;
+  final String? resolvedAt;
+  final String senderId;
+  final String senderLabel;
+  final BotConnectorPairingStatus status;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        if (chatId != null) 'chatId': chatId,
+        'code': code,
+        'connectorId': connectorId,
+        'connectorName': connectorName,
+        'createdAt': createdAt,
+        'expiresAt': expiresAt,
+        'hostId': hostId,
+        'kind': kind.toJson(),
+        if (resolvedAt != null) 'resolvedAt': resolvedAt,
+        'senderId': senderId,
+        'senderLabel': senderLabel,
+        'status': status.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotConnectorPairingSummary &&
+          botId == other.botId &&
+          chatId == other.chatId &&
+          code == other.code &&
+          connectorId == other.connectorId &&
+          connectorName == other.connectorName &&
+          createdAt == other.createdAt &&
+          expiresAt == other.expiresAt &&
+          hostId == other.hostId &&
+          kind == other.kind &&
+          resolvedAt == other.resolvedAt &&
+          senderId == other.senderId &&
+          senderLabel == other.senderLabel &&
+          status == other.status);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        chatId.hashCode,
+        code.hashCode,
+        connectorId.hashCode,
+        connectorName.hashCode,
+        createdAt.hashCode,
+        expiresAt.hashCode,
+        hostId.hashCode,
+        kind.hashCode,
+        resolvedAt.hashCode,
+        senderId.hashCode,
+        senderLabel.hashCode,
+        status.hashCode,
+      );
+
+  @override
+  String toString() => 'BotConnectorPairingSummary(botId: $botId, chatId: $chatId, code: $code, connectorId: $connectorId, connectorName: $connectorName, createdAt: $createdAt, expiresAt: $expiresAt, hostId: $hostId, kind: $kind, resolvedAt: $resolvedAt, senderId: $senderId, senderLabel: $senderLabel, status: $status)';
+}
+
+/// Non-secret summary of a Bot external connector.
+///
+/// Signing secrets and bot tokens are sealed at rest with `MasterKey` AES-256-GCM and NEVER
+/// serialized on wire responses; Mobile redaction additionally scrubs `route_token` and
+/// `inbound_url`.
+final class BotConnectorSummary {
+  const BotConnectorSummary({
+    this.allowedSenders = const <String>[],
+    this.appId,
+    this.autoReply = false,
+    required this.botId,
+    this.chatTarget,
+    this.connectionError,
+    this.connectionState = BotConnectorConnectionState.idle,
+    required this.createdAt,
+    required this.enabled,
+    this.groupMentionOnly = true,
+    this.hasAppSecret = false,
+    this.hasAppToken = false,
+    this.hasBotToken = false,
+    this.hasSigningSecret = false,
+    required this.hostId,
+    required this.id,
+    this.inboundUrl,
+    required this.kind,
+    this.lastError,
+    this.lastEventAt,
+    this.mcpArgs = const <String>[],
+    this.mcpCommand,
+    required this.name,
+    this.outboundUrlPreview,
+    this.pendingPairingCount = 0,
+    this.routeToken,
+    this.transport = BotConnectorTransport.outbound,
+    required this.updatedAt,
+  });
+
+  factory BotConnectorSummary.fromJson(Map<String, Object?> json) {
+    return BotConnectorSummary(
+      allowedSenders: readOptionalJsonList<String>(json, 'allowedSenders', (item) => coerceJsonString(item, 'allowedSenders')) ?? const <String>[],
+      appId: readOptionalJsonString(json, 'appId'),
+      autoReply: readOptionalJsonBool(json, 'autoReply') ?? false,
+      botId: readJsonString(json, 'botId'),
+      chatTarget: readOptionalJsonString(json, 'chatTarget'),
+      connectionError: readOptionalJsonString(json, 'connectionError'),
+      connectionState: readOptionalJsonEnum(json, 'connectionState', BotConnectorConnectionState.fromJson) ?? BotConnectorConnectionState.idle,
+      createdAt: readJsonString(json, 'createdAt'),
+      enabled: readJsonBool(json, 'enabled'),
+      groupMentionOnly: readOptionalJsonBool(json, 'groupMentionOnly') ?? true,
+      hasAppSecret: readOptionalJsonBool(json, 'hasAppSecret') ?? false,
+      hasAppToken: readOptionalJsonBool(json, 'hasAppToken') ?? false,
+      hasBotToken: readOptionalJsonBool(json, 'hasBotToken') ?? false,
+      hasSigningSecret: readOptionalJsonBool(json, 'hasSigningSecret') ?? false,
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      inboundUrl: readOptionalJsonString(json, 'inboundUrl'),
+      kind: BotConnectorKind.fromJson(readJsonString(json, 'kind')),
+      lastError: readOptionalJsonString(json, 'lastError'),
+      lastEventAt: readOptionalJsonString(json, 'lastEventAt'),
+      mcpArgs: readOptionalJsonList<String>(json, 'mcpArgs', (item) => coerceJsonString(item, 'mcpArgs')) ?? const <String>[],
+      mcpCommand: readOptionalJsonString(json, 'mcpCommand'),
+      name: readJsonString(json, 'name'),
+      outboundUrlPreview: readOptionalJsonString(json, 'outboundUrlPreview'),
+      pendingPairingCount: readOptionalJsonInt(json, 'pendingPairingCount') ?? 0,
+      routeToken: readOptionalJsonString(json, 'routeToken'),
+      transport: readOptionalJsonEnum(json, 'transport', BotConnectorTransport.fromJson) ?? BotConnectorTransport.outbound,
+      updatedAt: readJsonString(json, 'updatedAt'),
+    );
+  }
+
+  final List<String> allowedSenders;
+  final String? appId;
+  final bool autoReply;
+  final BotId botId;
+  final String? chatTarget;
+  final String? connectionError;
+  final BotConnectorConnectionState connectionState;
+  final String createdAt;
+  final bool enabled;
+  final bool groupMentionOnly;
+  final bool hasAppSecret;
+  final bool hasAppToken;
+  final bool hasBotToken;
+  final bool hasSigningSecret;
+  final HostId hostId;
+  final BotConnectorId id;
+  final String? inboundUrl;
+  final BotConnectorKind kind;
+  final String? lastError;
+  final String? lastEventAt;
+  final List<String> mcpArgs;
+  final String? mcpCommand;
+  final String name;
+  final String? outboundUrlPreview;
+  final int pendingPairingCount;
+  final String? routeToken;
+  final BotConnectorTransport transport;
+  final String updatedAt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (allowedSenders.isNotEmpty) 'allowedSenders': allowedSenders,
+        if (appId != null) 'appId': appId,
+        'autoReply': autoReply,
+        'botId': botId,
+        if (chatTarget != null) 'chatTarget': chatTarget,
+        if (connectionError != null) 'connectionError': connectionError,
+        'connectionState': connectionState.toJson(),
+        'createdAt': createdAt,
+        'enabled': enabled,
+        'groupMentionOnly': groupMentionOnly,
+        'hasAppSecret': hasAppSecret,
+        'hasAppToken': hasAppToken,
+        'hasBotToken': hasBotToken,
+        'hasSigningSecret': hasSigningSecret,
+        'hostId': hostId,
+        'id': id,
+        if (inboundUrl != null) 'inboundUrl': inboundUrl,
+        'kind': kind.toJson(),
+        if (lastError != null) 'lastError': lastError,
+        if (lastEventAt != null) 'lastEventAt': lastEventAt,
+        if (mcpArgs.isNotEmpty) 'mcpArgs': mcpArgs,
+        if (mcpCommand != null) 'mcpCommand': mcpCommand,
+        'name': name,
+        if (outboundUrlPreview != null) 'outboundUrlPreview': outboundUrlPreview,
+        'pendingPairingCount': pendingPairingCount,
+        if (routeToken != null) 'routeToken': routeToken,
+        'transport': transport.toJson(),
+        'updatedAt': updatedAt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotConnectorSummary &&
+          jsonDeepEquals(allowedSenders, other.allowedSenders) &&
+          appId == other.appId &&
+          autoReply == other.autoReply &&
+          botId == other.botId &&
+          chatTarget == other.chatTarget &&
+          connectionError == other.connectionError &&
+          connectionState == other.connectionState &&
+          createdAt == other.createdAt &&
+          enabled == other.enabled &&
+          groupMentionOnly == other.groupMentionOnly &&
+          hasAppSecret == other.hasAppSecret &&
+          hasAppToken == other.hasAppToken &&
+          hasBotToken == other.hasBotToken &&
+          hasSigningSecret == other.hasSigningSecret &&
+          hostId == other.hostId &&
+          id == other.id &&
+          inboundUrl == other.inboundUrl &&
+          kind == other.kind &&
+          lastError == other.lastError &&
+          lastEventAt == other.lastEventAt &&
+          jsonDeepEquals(mcpArgs, other.mcpArgs) &&
+          mcpCommand == other.mcpCommand &&
+          name == other.name &&
+          outboundUrlPreview == other.outboundUrlPreview &&
+          pendingPairingCount == other.pendingPairingCount &&
+          routeToken == other.routeToken &&
+          transport == other.transport &&
+          updatedAt == other.updatedAt);
+
+  @override
+  int get hashCode => Object.hashAll(<Object?>[
+        jsonDeepHash(allowedSenders),
+        appId.hashCode,
+        autoReply.hashCode,
+        botId.hashCode,
+        chatTarget.hashCode,
+        connectionError.hashCode,
+        connectionState.hashCode,
+        createdAt.hashCode,
+        enabled.hashCode,
+        groupMentionOnly.hashCode,
+        hasAppSecret.hashCode,
+        hasAppToken.hashCode,
+        hasBotToken.hashCode,
+        hasSigningSecret.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        inboundUrl.hashCode,
+        kind.hashCode,
+        lastError.hashCode,
+        lastEventAt.hashCode,
+        jsonDeepHash(mcpArgs),
+        mcpCommand.hashCode,
+        name.hashCode,
+        outboundUrlPreview.hashCode,
+        pendingPairingCount.hashCode,
+        routeToken.hashCode,
+        transport.hashCode,
+        updatedAt.hashCode,
+      ]);
+
+  @override
+  String toString() => 'BotConnectorSummary(allowedSenders: $allowedSenders, appId: $appId, autoReply: $autoReply, botId: $botId, chatTarget: $chatTarget, connectionError: $connectionError, connectionState: $connectionState, createdAt: $createdAt, enabled: $enabled, groupMentionOnly: $groupMentionOnly, hasAppSecret: $hasAppSecret, hasAppToken: $hasAppToken, hasBotToken: $hasBotToken, hasSigningSecret: $hasSigningSecret, hostId: $hostId, id: $id, inboundUrl: $inboundUrl, kind: $kind, lastError: $lastError, lastEventAt: $lastEventAt, mcpArgs: $mcpArgs, mcpCommand: $mcpCommand, name: $name, outboundUrlPreview: $outboundUrlPreview, pendingPairingCount: $pendingPairingCount, routeToken: $routeToken, transport: $transport, updatedAt: $updatedAt)';
+}
+
+/// Full Bot configuration detail returned by `bot.get`, `bot.create`, and `bot.update`.
+final class BotDetail {
+  const BotDetail({
+    this.backupModels = const <BotBackupModel>[],
+    required this.codeTaskWorktreeMode,
+    required this.createdAt,
+    this.defaultEffort,
+    this.excludedFolders = const <String>[],
+    required this.externalActionPolicy,
+    this.linkedProjectIds = const <ProjectId>[],
+    required this.maxConcurrentTasks,
+    required this.memoryMode,
+    required this.notifyPolicy,
+    required this.summary,
+    this.toolGrants,
+    required this.unattendedPolicy,
+  });
+
+  factory BotDetail.fromJson(Map<String, Object?> json) {
+    return BotDetail(
+      backupModels: readOptionalJsonList<BotBackupModel>(json, 'backupModels', (item) => BotBackupModel.fromJson(coerceJsonObject(item, 'backupModels'))) ?? const <BotBackupModel>[],
+      codeTaskWorktreeMode: BotCodeWorktreeMode.fromJson(readJsonString(json, 'codeTaskWorktreeMode')),
+      createdAt: readJsonString(json, 'createdAt'),
+      defaultEffort: readOptionalJsonString(json, 'defaultEffort'),
+      excludedFolders: readOptionalJsonList<String>(json, 'excludedFolders', (item) => coerceJsonString(item, 'excludedFolders')) ?? const <String>[],
+      externalActionPolicy: BotExternalActionPolicy.fromJson(readJsonString(json, 'externalActionPolicy')),
+      linkedProjectIds: readOptionalJsonList<ProjectId>(json, 'linkedProjectIds', (item) => coerceJsonString(item, 'linkedProjectIds')) ?? const <ProjectId>[],
+      maxConcurrentTasks: readJsonInt(json, 'maxConcurrentTasks'),
+      memoryMode: BotMemoryMode.fromJson(readJsonString(json, 'memoryMode')),
+      notifyPolicy: BotNotifyPolicy.fromJson(readJsonObject(json, 'notifyPolicy')),
+      summary: BotSummary.fromJson(readJsonObject(json, 'summary')),
+      toolGrants: readOptionalJsonModel(json, 'toolGrants', BotToolGrants.fromJson),
+      unattendedPolicy: BotUnattendedPolicy.fromJson(readJsonString(json, 'unattendedPolicy')),
+    );
+  }
+
+  final List<BotBackupModel> backupModels;
+  final BotCodeWorktreeMode codeTaskWorktreeMode;
+  final String createdAt;
+  final String? defaultEffort;
+  final List<String> excludedFolders;
+  final BotExternalActionPolicy externalActionPolicy;
+  final List<ProjectId> linkedProjectIds;
+  final int maxConcurrentTasks;
+  final BotMemoryMode memoryMode;
+  final BotNotifyPolicy notifyPolicy;
+  final BotSummary summary;
+  final BotToolGrants? toolGrants;
+  final BotUnattendedPolicy unattendedPolicy;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'backupModels': backupModels.map((item) => item.toJson()).toList(),
+        'codeTaskWorktreeMode': codeTaskWorktreeMode.toJson(),
+        'createdAt': createdAt,
+        if (defaultEffort != null) 'defaultEffort': defaultEffort,
+        'excludedFolders': excludedFolders,
+        'externalActionPolicy': externalActionPolicy.toJson(),
+        'linkedProjectIds': linkedProjectIds,
+        'maxConcurrentTasks': maxConcurrentTasks,
+        'memoryMode': memoryMode.toJson(),
+        'notifyPolicy': notifyPolicy.toJson(),
+        'summary': summary.toJson(),
+        if (toolGrants case final value?) 'toolGrants': value.toJson(),
+        'unattendedPolicy': unattendedPolicy.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotDetail &&
+          jsonDeepEquals(backupModels, other.backupModels) &&
+          codeTaskWorktreeMode == other.codeTaskWorktreeMode &&
+          createdAt == other.createdAt &&
+          defaultEffort == other.defaultEffort &&
+          jsonDeepEquals(excludedFolders, other.excludedFolders) &&
+          externalActionPolicy == other.externalActionPolicy &&
+          jsonDeepEquals(linkedProjectIds, other.linkedProjectIds) &&
+          maxConcurrentTasks == other.maxConcurrentTasks &&
+          memoryMode == other.memoryMode &&
+          notifyPolicy == other.notifyPolicy &&
+          summary == other.summary &&
+          toolGrants == other.toolGrants &&
+          unattendedPolicy == other.unattendedPolicy);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(backupModels),
+        codeTaskWorktreeMode.hashCode,
+        createdAt.hashCode,
+        defaultEffort.hashCode,
+        jsonDeepHash(excludedFolders),
+        externalActionPolicy.hashCode,
+        jsonDeepHash(linkedProjectIds),
+        maxConcurrentTasks.hashCode,
+        memoryMode.hashCode,
+        notifyPolicy.hashCode,
+        summary.hashCode,
+        toolGrants.hashCode,
+        unattendedPolicy.hashCode,
+      );
+
+  @override
+  String toString() => 'BotDetail(backupModels: $backupModels, codeTaskWorktreeMode: $codeTaskWorktreeMode, createdAt: $createdAt, defaultEffort: $defaultEffort, excludedFolders: $excludedFolders, externalActionPolicy: $externalActionPolicy, linkedProjectIds: $linkedProjectIds, maxConcurrentTasks: $maxConcurrentTasks, memoryMode: $memoryMode, notifyPolicy: $notifyPolicy, summary: $summary, toolGrants: $toolGrants, unattendedPolicy: $unattendedPolicy)';
+}
+
+/// Global fail-safe Emergency Stop (`ESTOP`) state on a Host.
+final class BotEstopStatus {
+  const BotEstopStatus({
+    required this.engaged,
+    this.reason,
+    this.updatedAt,
+  });
+
+  factory BotEstopStatus.fromJson(Map<String, Object?> json) {
+    return BotEstopStatus(
+      engaged: readJsonBool(json, 'engaged'),
+      reason: readOptionalJsonString(json, 'reason'),
+      updatedAt: readOptionalJsonString(json, 'updatedAt'),
+    );
+  }
+
+  final bool engaged;
+  final String? reason;
+  final String? updatedAt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'engaged': engaged,
+        if (reason != null) 'reason': reason,
+        if (updatedAt != null) 'updatedAt': updatedAt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotEstopStatus &&
+          engaged == other.engaged &&
+          reason == other.reason &&
+          updatedAt == other.updatedAt);
+
+  @override
+  int get hashCode => Object.hash(
+        engaged.hashCode,
+        reason.hashCode,
+        updatedAt.hashCode,
+      );
+
+  @override
+  String toString() => 'BotEstopStatus(engaged: $engaged, reason: $reason, updatedAt: $updatedAt)';
+}
+
+/// Structured decision prompt attached to a `NeedsYou` Bot Item.
+final class BotItemQuestion {
+  const BotItemQuestion({
+    this.allowFreeText = true,
+    this.options = const <String>[],
+    required this.prompt,
+    this.recommendedIndex,
+  });
+
+  factory BotItemQuestion.fromJson(Map<String, Object?> json) {
+    return BotItemQuestion(
+      allowFreeText: readOptionalJsonBool(json, 'allowFreeText') ?? true,
+      options: readOptionalJsonList<String>(json, 'options', (item) => coerceJsonString(item, 'options')) ?? const <String>[],
+      prompt: readJsonString(json, 'prompt'),
+      recommendedIndex: readOptionalJsonInt(json, 'recommendedIndex'),
+    );
+  }
+
+  final bool allowFreeText;
+  final List<String> options;
+  final String prompt;
+  final int? recommendedIndex;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'allowFreeText': allowFreeText,
+        'options': options,
+        'prompt': prompt,
+        if (recommendedIndex != null) 'recommendedIndex': recommendedIndex,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotItemQuestion &&
+          allowFreeText == other.allowFreeText &&
+          jsonDeepEquals(options, other.options) &&
+          prompt == other.prompt &&
+          recommendedIndex == other.recommendedIndex);
+
+  @override
+  int get hashCode => Object.hash(
+        allowFreeText.hashCode,
+        jsonDeepHash(options),
+        prompt.hashCode,
+        recommendedIndex.hashCode,
+      );
+
+  @override
+  String toString() => 'BotItemQuestion(allowFreeText: $allowFreeText, options: $options, prompt: $prompt, recommendedIndex: $recommendedIndex)';
+}
+
+/// Summary of a tracked Bot work item or `NeedsYou` decision card.
+final class BotItemSummary {
+  const BotItemSummary({
+    required this.botId,
+    this.closeNote,
+    required this.createdAt,
+    required this.description,
+    required this.hostId,
+    required this.id,
+    required this.number,
+    this.question,
+    this.snoozedUntil,
+    required this.source,
+    required this.status,
+    this.threadId,
+    required this.title,
+    required this.updatedAt,
+    required this.version,
+    this.waitReason,
+  });
+
+  factory BotItemSummary.fromJson(Map<String, Object?> json) {
+    return BotItemSummary(
+      botId: readJsonString(json, 'botId'),
+      closeNote: readOptionalJsonString(json, 'closeNote'),
+      createdAt: readJsonString(json, 'createdAt'),
+      description: readJsonString(json, 'description'),
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      number: readJsonInt(json, 'number'),
+      question: readOptionalJsonModel(json, 'question', BotItemQuestion.fromJson),
+      snoozedUntil: readOptionalJsonString(json, 'snoozedUntil'),
+      source: readJsonString(json, 'source'),
+      status: BotItemStatus.fromJson(readJsonString(json, 'status')),
+      threadId: readOptionalJsonString(json, 'threadId'),
+      title: readJsonString(json, 'title'),
+      updatedAt: readJsonString(json, 'updatedAt'),
+      version: readJsonInt(json, 'version'),
+      waitReason: readOptionalJsonString(json, 'waitReason'),
+    );
+  }
+
+  final BotId botId;
+  final String? closeNote;
+  final String createdAt;
+  final String description;
+  final HostId hostId;
+  final BotItemId id;
+  final int number;
+  final BotItemQuestion? question;
+  final String? snoozedUntil;
+  final String source;
+  final BotItemStatus status;
+  final ThreadId? threadId;
+  final String title;
+  final String updatedAt;
+  final int version;
+  final String? waitReason;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        if (closeNote != null) 'closeNote': closeNote,
+        'createdAt': createdAt,
+        'description': description,
+        'hostId': hostId,
+        'id': id,
+        'number': number,
+        if (question case final value?) 'question': value.toJson(),
+        if (snoozedUntil != null) 'snoozedUntil': snoozedUntil,
+        'source': source,
+        'status': status.toJson(),
+        if (threadId != null) 'threadId': threadId,
+        'title': title,
+        'updatedAt': updatedAt,
+        'version': version,
+        if (waitReason != null) 'waitReason': waitReason,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotItemSummary &&
+          botId == other.botId &&
+          closeNote == other.closeNote &&
+          createdAt == other.createdAt &&
+          description == other.description &&
+          hostId == other.hostId &&
+          id == other.id &&
+          number == other.number &&
+          question == other.question &&
+          snoozedUntil == other.snoozedUntil &&
+          source == other.source &&
+          status == other.status &&
+          threadId == other.threadId &&
+          title == other.title &&
+          updatedAt == other.updatedAt &&
+          version == other.version &&
+          waitReason == other.waitReason);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        closeNote.hashCode,
+        createdAt.hashCode,
+        description.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        number.hashCode,
+        question.hashCode,
+        snoozedUntil.hashCode,
+        source.hashCode,
+        status.hashCode,
+        threadId.hashCode,
+        title.hashCode,
+        updatedAt.hashCode,
+        version.hashCode,
+        waitReason.hashCode,
+      );
+
+  @override
+  String toString() => 'BotItemSummary(botId: $botId, closeNote: $closeNote, createdAt: $createdAt, description: $description, hostId: $hostId, id: $id, number: $number, question: $question, snoozedUntil: $snoozedUntil, source: $source, status: $status, threadId: $threadId, title: $title, updatedAt: $updatedAt, version: $version, waitReason: $waitReason)';
+}
+
+/// Structured learning proposal generated by `bot_memory_propose` or `bot.learning.review`.
+final class BotLearningProposal {
+  const BotLearningProposal({
+    required this.botId,
+    required this.createdAt,
+    this.decidedAt,
+    this.decisionNote,
+    required this.factHash,
+    required this.hostId,
+    required this.id,
+    required this.kind,
+    this.oldText,
+    required this.proposedText,
+    this.skillDescription,
+    this.skillSlug,
+    this.sourceThreadId,
+    required this.status,
+    required this.summary,
+    required this.targetDoc,
+    required this.title,
+    required this.updatedAt,
+  });
+
+  factory BotLearningProposal.fromJson(Map<String, Object?> json) {
+    return BotLearningProposal(
+      botId: readJsonString(json, 'botId'),
+      createdAt: readJsonString(json, 'createdAt'),
+      decidedAt: readOptionalJsonString(json, 'decidedAt'),
+      decisionNote: readOptionalJsonString(json, 'decisionNote'),
+      factHash: readJsonString(json, 'factHash'),
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      kind: BotLearningKind.fromJson(readJsonString(json, 'kind')),
+      oldText: readOptionalJsonString(json, 'oldText'),
+      proposedText: readJsonString(json, 'proposedText'),
+      skillDescription: readOptionalJsonString(json, 'skillDescription'),
+      skillSlug: readOptionalJsonString(json, 'skillSlug'),
+      sourceThreadId: readOptionalJsonString(json, 'sourceThreadId'),
+      status: BotLearningStatus.fromJson(readJsonString(json, 'status')),
+      summary: readJsonString(json, 'summary'),
+      targetDoc: readJsonString(json, 'targetDoc'),
+      title: readJsonString(json, 'title'),
+      updatedAt: readJsonString(json, 'updatedAt'),
+    );
+  }
+
+  final BotId botId;
+  final String createdAt;
+  final String? decidedAt;
+  final String? decisionNote;
+  final String factHash;
+  final HostId hostId;
+  final BotLearningId id;
+  final BotLearningKind kind;
+  final String? oldText;
+  final String proposedText;
+  final String? skillDescription;
+  final String? skillSlug;
+  final ThreadId? sourceThreadId;
+  final BotLearningStatus status;
+  final String summary;
+  final String targetDoc;
+  final String title;
+  final String updatedAt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        'createdAt': createdAt,
+        if (decidedAt != null) 'decidedAt': decidedAt,
+        if (decisionNote != null) 'decisionNote': decisionNote,
+        'factHash': factHash,
+        'hostId': hostId,
+        'id': id,
+        'kind': kind.toJson(),
+        if (oldText != null) 'oldText': oldText,
+        'proposedText': proposedText,
+        if (skillDescription != null) 'skillDescription': skillDescription,
+        if (skillSlug != null) 'skillSlug': skillSlug,
+        if (sourceThreadId != null) 'sourceThreadId': sourceThreadId,
+        'status': status.toJson(),
+        'summary': summary,
+        'targetDoc': targetDoc,
+        'title': title,
+        'updatedAt': updatedAt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotLearningProposal &&
+          botId == other.botId &&
+          createdAt == other.createdAt &&
+          decidedAt == other.decidedAt &&
+          decisionNote == other.decisionNote &&
+          factHash == other.factHash &&
+          hostId == other.hostId &&
+          id == other.id &&
+          kind == other.kind &&
+          oldText == other.oldText &&
+          proposedText == other.proposedText &&
+          skillDescription == other.skillDescription &&
+          skillSlug == other.skillSlug &&
+          sourceThreadId == other.sourceThreadId &&
+          status == other.status &&
+          summary == other.summary &&
+          targetDoc == other.targetDoc &&
+          title == other.title &&
+          updatedAt == other.updatedAt);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        createdAt.hashCode,
+        decidedAt.hashCode,
+        decisionNote.hashCode,
+        factHash.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        kind.hashCode,
+        oldText.hashCode,
+        proposedText.hashCode,
+        skillDescription.hashCode,
+        skillSlug.hashCode,
+        sourceThreadId.hashCode,
+        status.hashCode,
+        summary.hashCode,
+        targetDoc.hashCode,
+        title.hashCode,
+        updatedAt.hashCode,
+      );
+
+  @override
+  String toString() => 'BotLearningProposal(botId: $botId, createdAt: $createdAt, decidedAt: $decidedAt, decisionNote: $decisionNote, factHash: $factHash, hostId: $hostId, id: $id, kind: $kind, oldText: $oldText, proposedText: $proposedText, skillDescription: $skillDescription, skillSlug: $skillSlug, sourceThreadId: $sourceThreadId, status: $status, summary: $summary, targetDoc: $targetDoc, title: $title, updatedAt: $updatedAt)';
+}
+
+/// Per-Bot notification and Desktop-suppression cascade settings.
+final class BotNotifyPolicy {
+  const BotNotifyPolicy({
+    this.desktopSuppressSecs = 30,
+    this.failures = true,
+    this.mobileCascadeSecs = 60,
+    this.needsYou = true,
+    this.taskComplete = false,
+  });
+
+  factory BotNotifyPolicy.fromJson(Map<String, Object?> json) {
+    return BotNotifyPolicy(
+      desktopSuppressSecs: readOptionalJsonInt(json, 'desktopSuppressSecs') ?? 30,
+      failures: readOptionalJsonBool(json, 'failures') ?? true,
+      mobileCascadeSecs: readOptionalJsonInt(json, 'mobileCascadeSecs') ?? 60,
+      needsYou: readOptionalJsonBool(json, 'needsYou') ?? true,
+      taskComplete: readOptionalJsonBool(json, 'taskComplete') ?? false,
+    );
+  }
+
+  final int desktopSuppressSecs;
+  final bool failures;
+  final int mobileCascadeSecs;
+  final bool needsYou;
+  final bool taskComplete;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'desktopSuppressSecs': desktopSuppressSecs,
+        'failures': failures,
+        'mobileCascadeSecs': mobileCascadeSecs,
+        'needsYou': needsYou,
+        'taskComplete': taskComplete,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotNotifyPolicy &&
+          desktopSuppressSecs == other.desktopSuppressSecs &&
+          failures == other.failures &&
+          mobileCascadeSecs == other.mobileCascadeSecs &&
+          needsYou == other.needsYou &&
+          taskComplete == other.taskComplete);
+
+  @override
+  int get hashCode => Object.hash(
+        desktopSuppressSecs.hashCode,
+        failures.hashCode,
+        mobileCascadeSecs.hashCode,
+        needsYou.hashCode,
+        taskComplete.hashCode,
+      );
+
+  @override
+  String toString() => 'BotNotifyPolicy(desktopSuppressSecs: $desktopSuppressSecs, failures: $failures, mobileCascadeSecs: $mobileCascadeSecs, needsYou: $needsYou, taskComplete: $taskComplete)';
+}
+
+/// Execution history record for a single scheduled Routine slot.
+final class BotRoutineRunSummary {
+  const BotRoutineRunSummary({
+    this.finishedAt,
+    required this.id,
+    required this.routineId,
+    this.runId,
+    required this.scheduledInstant,
+    required this.startedAt,
+    required this.status,
+    this.summary,
+  });
+
+  factory BotRoutineRunSummary.fromJson(Map<String, Object?> json) {
+    return BotRoutineRunSummary(
+      finishedAt: readOptionalJsonString(json, 'finishedAt'),
+      id: readJsonString(json, 'id'),
+      routineId: readJsonString(json, 'routineId'),
+      runId: readOptionalJsonString(json, 'runId'),
+      scheduledInstant: readJsonString(json, 'scheduledInstant'),
+      startedAt: readJsonString(json, 'startedAt'),
+      status: BotRoutineRunStatus.fromJson(readJsonString(json, 'status')),
+      summary: readOptionalJsonString(json, 'summary'),
+    );
+  }
+
+  final String? finishedAt;
+  final BotRoutineRunId id;
+  final BotRoutineId routineId;
+  final RunId? runId;
+  final String scheduledInstant;
+  final String startedAt;
+  final BotRoutineRunStatus status;
+  final String? summary;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (finishedAt != null) 'finishedAt': finishedAt,
+        'id': id,
+        'routineId': routineId,
+        if (runId != null) 'runId': runId,
+        'scheduledInstant': scheduledInstant,
+        'startedAt': startedAt,
+        'status': status.toJson(),
+        if (summary != null) 'summary': summary,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotRoutineRunSummary &&
+          finishedAt == other.finishedAt &&
+          id == other.id &&
+          routineId == other.routineId &&
+          runId == other.runId &&
+          scheduledInstant == other.scheduledInstant &&
+          startedAt == other.startedAt &&
+          status == other.status &&
+          summary == other.summary);
+
+  @override
+  int get hashCode => Object.hash(
+        finishedAt.hashCode,
+        id.hashCode,
+        routineId.hashCode,
+        runId.hashCode,
+        scheduledInstant.hashCode,
+        startedAt.hashCode,
+        status.hashCode,
+        summary.hashCode,
+      );
+
+  @override
+  String toString() => 'BotRoutineRunSummary(finishedAt: $finishedAt, id: $id, routineId: $routineId, runId: $runId, scheduledInstant: $scheduledInstant, startedAt: $startedAt, status: $status, summary: $summary)';
+}
+
+/// Summary of a Host-scheduled Bot Routine.
+final class BotRoutineSummary {
+  const BotRoutineSummary({
+    this.agentId,
+    this.autoPausedReason,
+    required this.botId,
+    required this.consecutiveFailures,
+    this.effort,
+    required this.enabled,
+    required this.hostId,
+    required this.id,
+    this.instanceId,
+    required this.missedRunPolicy,
+    this.modelId,
+    required this.name,
+    this.nextRunAt,
+    this.precheckCmd,
+    required this.prompt,
+    this.quotaHoldUntil,
+    this.scheduleSpec,
+    required this.sessionMode,
+    this.skillRefs = const <SkillRef>[],
+    this.targetProjectId,
+    required this.timezone,
+    required this.triggerKind,
+    this.unattendedOverride,
+    required this.updatedAt,
+  });
+
+  factory BotRoutineSummary.fromJson(Map<String, Object?> json) {
+    return BotRoutineSummary(
+      agentId: readOptionalJsonString(json, 'agentId'),
+      autoPausedReason: readOptionalJsonString(json, 'autoPausedReason'),
+      botId: readJsonString(json, 'botId'),
+      consecutiveFailures: readJsonInt(json, 'consecutiveFailures'),
+      effort: readOptionalJsonString(json, 'effort'),
+      enabled: readJsonBool(json, 'enabled'),
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      instanceId: readOptionalJsonString(json, 'instanceId'),
+      missedRunPolicy: BotRoutineMissedPolicy.fromJson(readJsonString(json, 'missedRunPolicy')),
+      modelId: readOptionalJsonString(json, 'modelId'),
+      name: readJsonString(json, 'name'),
+      nextRunAt: readOptionalJsonString(json, 'nextRunAt'),
+      precheckCmd: readOptionalJsonString(json, 'precheckCmd'),
+      prompt: readJsonString(json, 'prompt'),
+      quotaHoldUntil: readOptionalJsonString(json, 'quotaHoldUntil'),
+      scheduleSpec: readOptionalJsonString(json, 'scheduleSpec'),
+      sessionMode: BotRoutineSessionMode.fromJson(readJsonString(json, 'sessionMode')),
+      skillRefs: readOptionalJsonList<SkillRef>(json, 'skillRefs', (item) => SkillRef.fromJson(coerceJsonObject(item, 'skillRefs'))) ?? const <SkillRef>[],
+      targetProjectId: readOptionalJsonString(json, 'targetProjectId'),
+      timezone: readJsonString(json, 'timezone'),
+      triggerKind: BotRoutineTriggerKind.fromJson(readJsonString(json, 'triggerKind')),
+      unattendedOverride: readOptionalJsonEnum(json, 'unattendedOverride', BotUnattendedPolicy.fromJson),
+      updatedAt: readJsonString(json, 'updatedAt'),
+    );
+  }
+
+  final String? agentId;
+  final String? autoPausedReason;
+  final BotId botId;
+  final int consecutiveFailures;
+  final String? effort;
+  final bool enabled;
+  final HostId hostId;
+  final BotRoutineId id;
+  final String? instanceId;
+  final BotRoutineMissedPolicy missedRunPolicy;
+  final String? modelId;
+  final String name;
+  final String? nextRunAt;
+  final String? precheckCmd;
+  final String prompt;
+  final String? quotaHoldUntil;
+  final String? scheduleSpec;
+  final BotRoutineSessionMode sessionMode;
+  final List<SkillRef> skillRefs;
+  final ProjectId? targetProjectId;
+  final String timezone;
+  final BotRoutineTriggerKind triggerKind;
+  final BotUnattendedPolicy? unattendedOverride;
+  final String updatedAt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (agentId != null) 'agentId': agentId,
+        if (autoPausedReason != null) 'autoPausedReason': autoPausedReason,
+        'botId': botId,
+        'consecutiveFailures': consecutiveFailures,
+        if (effort != null) 'effort': effort,
+        'enabled': enabled,
+        'hostId': hostId,
+        'id': id,
+        if (instanceId != null) 'instanceId': instanceId,
+        'missedRunPolicy': missedRunPolicy.toJson(),
+        if (modelId != null) 'modelId': modelId,
+        'name': name,
+        if (nextRunAt != null) 'nextRunAt': nextRunAt,
+        if (precheckCmd != null) 'precheckCmd': precheckCmd,
+        'prompt': prompt,
+        if (quotaHoldUntil != null) 'quotaHoldUntil': quotaHoldUntil,
+        if (scheduleSpec != null) 'scheduleSpec': scheduleSpec,
+        'sessionMode': sessionMode.toJson(),
+        'skillRefs': skillRefs.map((item) => item.toJson()).toList(),
+        if (targetProjectId != null) 'targetProjectId': targetProjectId,
+        'timezone': timezone,
+        'triggerKind': triggerKind.toJson(),
+        if (unattendedOverride case final value?) 'unattendedOverride': value.toJson(),
+        'updatedAt': updatedAt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotRoutineSummary &&
+          agentId == other.agentId &&
+          autoPausedReason == other.autoPausedReason &&
+          botId == other.botId &&
+          consecutiveFailures == other.consecutiveFailures &&
+          effort == other.effort &&
+          enabled == other.enabled &&
+          hostId == other.hostId &&
+          id == other.id &&
+          instanceId == other.instanceId &&
+          missedRunPolicy == other.missedRunPolicy &&
+          modelId == other.modelId &&
+          name == other.name &&
+          nextRunAt == other.nextRunAt &&
+          precheckCmd == other.precheckCmd &&
+          prompt == other.prompt &&
+          quotaHoldUntil == other.quotaHoldUntil &&
+          scheduleSpec == other.scheduleSpec &&
+          sessionMode == other.sessionMode &&
+          jsonDeepEquals(skillRefs, other.skillRefs) &&
+          targetProjectId == other.targetProjectId &&
+          timezone == other.timezone &&
+          triggerKind == other.triggerKind &&
+          unattendedOverride == other.unattendedOverride &&
+          updatedAt == other.updatedAt);
+
+  @override
+  int get hashCode => Object.hashAll(<Object?>[
+        agentId.hashCode,
+        autoPausedReason.hashCode,
+        botId.hashCode,
+        consecutiveFailures.hashCode,
+        effort.hashCode,
+        enabled.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        instanceId.hashCode,
+        missedRunPolicy.hashCode,
+        modelId.hashCode,
+        name.hashCode,
+        nextRunAt.hashCode,
+        precheckCmd.hashCode,
+        prompt.hashCode,
+        quotaHoldUntil.hashCode,
+        scheduleSpec.hashCode,
+        sessionMode.hashCode,
+        jsonDeepHash(skillRefs),
+        targetProjectId.hashCode,
+        timezone.hashCode,
+        triggerKind.hashCode,
+        unattendedOverride.hashCode,
+        updatedAt.hashCode,
+      ]);
+
+  @override
+  String toString() => 'BotRoutineSummary(agentId: $agentId, autoPausedReason: $autoPausedReason, botId: $botId, consecutiveFailures: $consecutiveFailures, effort: $effort, enabled: $enabled, hostId: $hostId, id: $id, instanceId: $instanceId, missedRunPolicy: $missedRunPolicy, modelId: $modelId, name: $name, nextRunAt: $nextRunAt, precheckCmd: $precheckCmd, prompt: $prompt, quotaHoldUntil: $quotaHoldUntil, scheduleSpec: $scheduleSpec, sessionMode: $sessionMode, skillRefs: $skillRefs, targetProjectId: $targetProjectId, timezone: $timezone, triggerKind: $triggerKind, unattendedOverride: $unattendedOverride, updatedAt: $updatedAt)';
+}
+
+/// Learned Bot-scoped `SKILL.md` stored under `<bot_home>/skills/<slug>/SKILL.md`.
+final class BotSkillSummary {
+  const BotSkillSummary({
+    required this.description,
+    required this.instructions,
+    required this.name,
+    required this.revision,
+    required this.slug,
+    required this.updatedAt,
+  });
+
+  factory BotSkillSummary.fromJson(Map<String, Object?> json) {
+    return BotSkillSummary(
+      description: readJsonString(json, 'description'),
+      instructions: readJsonString(json, 'instructions'),
+      name: readJsonString(json, 'name'),
+      revision: readJsonInt(json, 'revision'),
+      slug: readJsonString(json, 'slug'),
+      updatedAt: readJsonString(json, 'updatedAt'),
+    );
+  }
+
+  final String description;
+  final String instructions;
+  final String name;
+  final int revision;
+  final String slug;
+  final String updatedAt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'description': description,
+        'instructions': instructions,
+        'name': name,
+        'revision': revision,
+        'slug': slug,
+        'updatedAt': updatedAt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotSkillSummary &&
+          description == other.description &&
+          instructions == other.instructions &&
+          name == other.name &&
+          revision == other.revision &&
+          slug == other.slug &&
+          updatedAt == other.updatedAt);
+
+  @override
+  int get hashCode => Object.hash(
+        description.hashCode,
+        instructions.hashCode,
+        name.hashCode,
+        revision.hashCode,
+        slug.hashCode,
+        updatedAt.hashCode,
+      );
+
+  @override
+  String toString() => 'BotSkillSummary(description: $description, instructions: $instructions, name: $name, revision: $revision, slug: $slug, updatedAt: $updatedAt)';
+}
+
+/// Lightweight Bot summary used in fleet lists and change notifications.
+final class BotSummary {
+  const BotSummary({
+    required this.activeTaskCount,
+    required this.avatar,
+    required this.defaultAgentId,
+    this.defaultInstanceId,
+    this.defaultModelId,
+    required this.description,
+    this.homeThreadId,
+    required this.hostId,
+    required this.id,
+    this.lastPreview,
+    required this.mainUnread,
+    required this.name,
+    required this.needsYouCount,
+    required this.paused,
+    required this.permissionLevel,
+    required this.sideUnreadDot,
+    required this.slug,
+    required this.title,
+    required this.updatedAt,
+  });
+
+  factory BotSummary.fromJson(Map<String, Object?> json) {
+    return BotSummary(
+      activeTaskCount: readJsonInt(json, 'activeTaskCount'),
+      avatar: BotAvatarConfig.fromJson(readJsonObject(json, 'avatar')),
+      defaultAgentId: readJsonString(json, 'defaultAgentId'),
+      defaultInstanceId: readOptionalJsonString(json, 'defaultInstanceId'),
+      defaultModelId: readOptionalJsonString(json, 'defaultModelId'),
+      description: readJsonString(json, 'description'),
+      homeThreadId: readOptionalJsonString(json, 'homeThreadId'),
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      lastPreview: readOptionalJsonString(json, 'lastPreview'),
+      mainUnread: readJsonBool(json, 'mainUnread'),
+      name: readJsonString(json, 'name'),
+      needsYouCount: readJsonInt(json, 'needsYouCount'),
+      paused: readJsonBool(json, 'paused'),
+      permissionLevel: BotPermissionLevel.fromJson(readJsonString(json, 'permissionLevel')),
+      sideUnreadDot: readJsonBool(json, 'sideUnreadDot'),
+      slug: readJsonString(json, 'slug'),
+      title: readJsonString(json, 'title'),
+      updatedAt: readJsonString(json, 'updatedAt'),
+    );
+  }
+
+  final int activeTaskCount;
+  final BotAvatarConfig avatar;
+  final String defaultAgentId;
+  final String? defaultInstanceId;
+  final String? defaultModelId;
+  final String description;
+  final ThreadId? homeThreadId;
+  final HostId hostId;
+  final BotId id;
+  final String? lastPreview;
+  final bool mainUnread;
+  final String name;
+  final int needsYouCount;
+  final bool paused;
+  final BotPermissionLevel permissionLevel;
+  final bool sideUnreadDot;
+  final String slug;
+  final String title;
+  final String updatedAt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'activeTaskCount': activeTaskCount,
+        'avatar': avatar.toJson(),
+        'defaultAgentId': defaultAgentId,
+        if (defaultInstanceId != null) 'defaultInstanceId': defaultInstanceId,
+        if (defaultModelId != null) 'defaultModelId': defaultModelId,
+        'description': description,
+        if (homeThreadId != null) 'homeThreadId': homeThreadId,
+        'hostId': hostId,
+        'id': id,
+        if (lastPreview != null) 'lastPreview': lastPreview,
+        'mainUnread': mainUnread,
+        'name': name,
+        'needsYouCount': needsYouCount,
+        'paused': paused,
+        'permissionLevel': permissionLevel.toJson(),
+        'sideUnreadDot': sideUnreadDot,
+        'slug': slug,
+        'title': title,
+        'updatedAt': updatedAt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotSummary &&
+          activeTaskCount == other.activeTaskCount &&
+          avatar == other.avatar &&
+          defaultAgentId == other.defaultAgentId &&
+          defaultInstanceId == other.defaultInstanceId &&
+          defaultModelId == other.defaultModelId &&
+          description == other.description &&
+          homeThreadId == other.homeThreadId &&
+          hostId == other.hostId &&
+          id == other.id &&
+          lastPreview == other.lastPreview &&
+          mainUnread == other.mainUnread &&
+          name == other.name &&
+          needsYouCount == other.needsYouCount &&
+          paused == other.paused &&
+          permissionLevel == other.permissionLevel &&
+          sideUnreadDot == other.sideUnreadDot &&
+          slug == other.slug &&
+          title == other.title &&
+          updatedAt == other.updatedAt);
+
+  @override
+  int get hashCode => Object.hash(
+        activeTaskCount.hashCode,
+        avatar.hashCode,
+        defaultAgentId.hashCode,
+        defaultInstanceId.hashCode,
+        defaultModelId.hashCode,
+        description.hashCode,
+        homeThreadId.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        lastPreview.hashCode,
+        mainUnread.hashCode,
+        name.hashCode,
+        needsYouCount.hashCode,
+        paused.hashCode,
+        permissionLevel.hashCode,
+        sideUnreadDot.hashCode,
+        slug.hashCode,
+        title.hashCode,
+        updatedAt.hashCode,
+      );
+
+  @override
+  String toString() => 'BotSummary(activeTaskCount: $activeTaskCount, avatar: $avatar, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, defaultModelId: $defaultModelId, description: $description, homeThreadId: $homeThreadId, hostId: $hostId, id: $id, lastPreview: $lastPreview, mainUnread: $mainUnread, name: $name, needsYouCount: $needsYouCount, paused: $paused, permissionLevel: $permissionLevel, sideUnreadDot: $sideUnreadDot, slug: $slug, title: $title, updatedAt: $updatedAt)';
+}
+
+/// Summary of a Bot parallel side task thread.
+final class BotTaskSummary {
+  const BotTaskSummary({
+    required this.botId,
+    this.holdReason,
+    required this.hostId,
+    this.projectId,
+    this.routineId,
+    required this.state,
+    required this.threadId,
+    required this.title,
+    required this.unread,
+    required this.updatedAt,
+    this.worktreeId,
+  });
+
+  factory BotTaskSummary.fromJson(Map<String, Object?> json) {
+    return BotTaskSummary(
+      botId: readJsonString(json, 'botId'),
+      holdReason: readOptionalJsonString(json, 'holdReason'),
+      hostId: readJsonString(json, 'hostId'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+      routineId: readOptionalJsonString(json, 'routineId'),
+      state: BotTaskState.fromJson(readJsonString(json, 'state')),
+      threadId: readJsonString(json, 'threadId'),
+      title: readJsonString(json, 'title'),
+      unread: readJsonBool(json, 'unread'),
+      updatedAt: readJsonString(json, 'updatedAt'),
+      worktreeId: readOptionalJsonString(json, 'worktreeId'),
+    );
+  }
+
+  final BotId botId;
+  final String? holdReason;
+  final HostId hostId;
+  final ProjectId? projectId;
+  final BotRoutineId? routineId;
+  final BotTaskState state;
+  final ThreadId threadId;
+  final String title;
+  final bool unread;
+  final String updatedAt;
+  final WorktreeId? worktreeId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        if (holdReason != null) 'holdReason': holdReason,
+        'hostId': hostId,
+        if (projectId != null) 'projectId': projectId,
+        if (routineId != null) 'routineId': routineId,
+        'state': state.toJson(),
+        'threadId': threadId,
+        'title': title,
+        'unread': unread,
+        'updatedAt': updatedAt,
+        if (worktreeId != null) 'worktreeId': worktreeId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotTaskSummary &&
+          botId == other.botId &&
+          holdReason == other.holdReason &&
+          hostId == other.hostId &&
+          projectId == other.projectId &&
+          routineId == other.routineId &&
+          state == other.state &&
+          threadId == other.threadId &&
+          title == other.title &&
+          unread == other.unread &&
+          updatedAt == other.updatedAt &&
+          worktreeId == other.worktreeId);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        holdReason.hashCode,
+        hostId.hashCode,
+        projectId.hashCode,
+        routineId.hashCode,
+        state.hashCode,
+        threadId.hashCode,
+        title.hashCode,
+        unread.hashCode,
+        updatedAt.hashCode,
+        worktreeId.hashCode,
+      );
+
+  @override
+  String toString() => 'BotTaskSummary(botId: $botId, holdReason: $holdReason, hostId: $hostId, projectId: $projectId, routineId: $routineId, state: $state, threadId: $threadId, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
+}
+
+/// Per-Bot third-party MCP server & tool allow/deny grants enforced by Host `BotToolRelay`.
+final class BotToolGrants {
+  const BotToolGrants({
+    this.allowedServers = const <String>[],
+    this.allowedTools = const <String>[],
+    this.deniedServers = const <String>[],
+    this.deniedTools = const <String>[],
+  });
+
+  factory BotToolGrants.fromJson(Map<String, Object?> json) {
+    return BotToolGrants(
+      allowedServers: readOptionalJsonList<String>(json, 'allowedServers', (item) => coerceJsonString(item, 'allowedServers')) ?? const <String>[],
+      allowedTools: readOptionalJsonList<String>(json, 'allowedTools', (item) => coerceJsonString(item, 'allowedTools')) ?? const <String>[],
+      deniedServers: readOptionalJsonList<String>(json, 'deniedServers', (item) => coerceJsonString(item, 'deniedServers')) ?? const <String>[],
+      deniedTools: readOptionalJsonList<String>(json, 'deniedTools', (item) => coerceJsonString(item, 'deniedTools')) ?? const <String>[],
+    );
+  }
+
+  final List<String> allowedServers;
+  final List<String> allowedTools;
+  final List<String> deniedServers;
+  final List<String> deniedTools;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (allowedServers.isNotEmpty) 'allowedServers': allowedServers,
+        if (allowedTools.isNotEmpty) 'allowedTools': allowedTools,
+        if (deniedServers.isNotEmpty) 'deniedServers': deniedServers,
+        if (deniedTools.isNotEmpty) 'deniedTools': deniedTools,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotToolGrants &&
+          jsonDeepEquals(allowedServers, other.allowedServers) &&
+          jsonDeepEquals(allowedTools, other.allowedTools) &&
+          jsonDeepEquals(deniedServers, other.deniedServers) &&
+          jsonDeepEquals(deniedTools, other.deniedTools));
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(allowedServers),
+        jsonDeepHash(allowedTools),
+        jsonDeepHash(deniedServers),
+        jsonDeepHash(deniedTools),
+      );
+
+  @override
+  String toString() => 'BotToolGrants(allowedServers: $allowedServers, allowedTools: $allowedTools, deniedServers: $deniedServers, deniedTools: $deniedTools)';
 }
 
 /// Checkpoint metadata summary.
@@ -3251,37 +5674,37 @@ final class SkillSummary {
 /// Real-time and cumulative context window telemetry for a conversation thread.
 final class ThreadContextUsage {
   const ThreadContextUsage({
-    required this.contextUsedTokens,
+    this.contextUsedTokens = 0,
     this.contextWindow,
-    required this.lastCacheCreationTokens,
-    required this.lastCacheReadTokens,
-    required this.lastInputTokens,
-    required this.lastOutputTokens,
-    required this.lastReasoningTokens,
+    this.lastCacheCreationTokens = 0,
+    this.lastCacheReadTokens = 0,
+    this.lastInputTokens = 0,
+    this.lastOutputTokens = 0,
+    this.lastReasoningTokens = 0,
     this.modelId,
-    required this.source,
+    this.source = ThreadContextUsageSource.live,
     this.totalCostUsd,
-    required this.totalInputTokens,
-    required this.totalOutputTokens,
-    required this.turnCount,
+    this.totalInputTokens = 0,
+    this.totalOutputTokens = 0,
+    this.turnCount = 0,
     this.updatedAtMs,
   });
 
   factory ThreadContextUsage.fromJson(Map<String, Object?> json) {
     return ThreadContextUsage(
-      contextUsedTokens: readJsonInt(json, 'contextUsedTokens'),
+      contextUsedTokens: readOptionalJsonInt(json, 'contextUsedTokens') ?? 0,
       contextWindow: readOptionalJsonInt(json, 'contextWindow'),
-      lastCacheCreationTokens: readJsonInt(json, 'lastCacheCreationTokens'),
-      lastCacheReadTokens: readJsonInt(json, 'lastCacheReadTokens'),
-      lastInputTokens: readJsonInt(json, 'lastInputTokens'),
-      lastOutputTokens: readJsonInt(json, 'lastOutputTokens'),
-      lastReasoningTokens: readJsonInt(json, 'lastReasoningTokens'),
+      lastCacheCreationTokens: readOptionalJsonInt(json, 'lastCacheCreationTokens') ?? 0,
+      lastCacheReadTokens: readOptionalJsonInt(json, 'lastCacheReadTokens') ?? 0,
+      lastInputTokens: readOptionalJsonInt(json, 'lastInputTokens') ?? 0,
+      lastOutputTokens: readOptionalJsonInt(json, 'lastOutputTokens') ?? 0,
+      lastReasoningTokens: readOptionalJsonInt(json, 'lastReasoningTokens') ?? 0,
       modelId: readOptionalJsonString(json, 'modelId'),
-      source: ThreadContextUsageSource.fromJson(readJsonString(json, 'source')),
+      source: readOptionalJsonEnum(json, 'source', ThreadContextUsageSource.fromJson) ?? ThreadContextUsageSource.live,
       totalCostUsd: readOptionalJsonDouble(json, 'totalCostUsd'),
-      totalInputTokens: readJsonInt(json, 'totalInputTokens'),
-      totalOutputTokens: readJsonInt(json, 'totalOutputTokens'),
-      turnCount: readJsonInt(json, 'turnCount'),
+      totalInputTokens: readOptionalJsonInt(json, 'totalInputTokens') ?? 0,
+      totalOutputTokens: readOptionalJsonInt(json, 'totalOutputTokens') ?? 0,
+      turnCount: readOptionalJsonInt(json, 'turnCount') ?? 0,
       updatedAtMs: readOptionalJsonInt(json, 'updatedAtMs'),
     );
   }
@@ -3566,18 +5989,18 @@ final class ThreadSummary {
 /// Per-instance contribution slice inside a `UsageTimeBucket`.
 final class UsageBucketSlice {
   const UsageBucketSlice({
-    required this.costUsd,
+    this.costUsd = 0.0,
     required this.instanceId,
     required this.providerKind,
-    required this.totalTokens,
+    this.totalTokens = 0,
   });
 
   factory UsageBucketSlice.fromJson(Map<String, Object?> json) {
     return UsageBucketSlice(
-      costUsd: readJsonDouble(json, 'costUsd'),
+      costUsd: readOptionalJsonDouble(json, 'costUsd') ?? 0.0,
       instanceId: readJsonString(json, 'instanceId'),
       providerKind: readJsonString(json, 'providerKind'),
-      totalTokens: readJsonInt(json, 'totalTokens'),
+      totalTokens: readOptionalJsonInt(json, 'totalTokens') ?? 0,
     );
   }
 
@@ -3620,18 +6043,18 @@ final class UsageInstanceBreakdown {
     this.accentColor,
     this.avgLatencyMs,
     this.avgOutputTps,
-    required this.cacheCreationTokens,
-    required this.cacheHitRate,
-    required this.cachedInputTokens,
+    this.cacheCreationTokens = 0,
+    this.cacheHitRate = 0.0,
+    this.cachedInputTokens = 0,
     this.costUsd,
     required this.displayName,
-    required this.inputTokens,
+    this.inputTokens = 0,
     required this.instanceId,
-    required this.outputTokens,
+    this.outputTokens = 0,
     required this.providerKind,
-    required this.sharePercent,
-    required this.totalTokens,
-    required this.turns,
+    this.sharePercent = 0.0,
+    this.totalTokens = 0,
+    this.turns = 0,
   });
 
   factory UsageInstanceBreakdown.fromJson(Map<String, Object?> json) {
@@ -3639,18 +6062,18 @@ final class UsageInstanceBreakdown {
       accentColor: readOptionalJsonString(json, 'accentColor'),
       avgLatencyMs: readOptionalJsonDouble(json, 'avgLatencyMs'),
       avgOutputTps: readOptionalJsonDouble(json, 'avgOutputTps'),
-      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
-      cacheHitRate: readJsonDouble(json, 'cacheHitRate'),
-      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
+      cacheCreationTokens: readOptionalJsonInt(json, 'cacheCreationTokens') ?? 0,
+      cacheHitRate: readOptionalJsonDouble(json, 'cacheHitRate') ?? 0.0,
+      cachedInputTokens: readOptionalJsonInt(json, 'cachedInputTokens') ?? 0,
       costUsd: readOptionalJsonDouble(json, 'costUsd'),
       displayName: readJsonString(json, 'displayName'),
-      inputTokens: readJsonInt(json, 'inputTokens'),
+      inputTokens: readOptionalJsonInt(json, 'inputTokens') ?? 0,
       instanceId: readJsonString(json, 'instanceId'),
-      outputTokens: readJsonInt(json, 'outputTokens'),
+      outputTokens: readOptionalJsonInt(json, 'outputTokens') ?? 0,
       providerKind: readJsonString(json, 'providerKind'),
-      sharePercent: readJsonDouble(json, 'sharePercent'),
-      totalTokens: readJsonInt(json, 'totalTokens'),
-      turns: readJsonInt(json, 'turns'),
+      sharePercent: readOptionalJsonDouble(json, 'sharePercent') ?? 0.0,
+      totalTokens: readOptionalJsonInt(json, 'totalTokens') ?? 0,
+      turns: readOptionalJsonInt(json, 'turns') ?? 0,
     );
   }
 
@@ -3737,15 +6160,15 @@ final class UsageKpiSummary {
     this.avgFirstTokenMs,
     this.avgLatencyMs,
     this.avgOutputTps,
-    required this.cacheCreationTokens,
-    required this.cacheHitRate,
-    required this.cachedInputTokens,
+    this.cacheCreationTokens = 0,
+    this.cacheHitRate = 0.0,
+    this.cachedInputTokens = 0,
     this.estimatedCostUsd,
-    required this.inputTokens,
-    required this.outputTokens,
-    required this.reasoningTokens,
-    required this.totalTokens,
-    required this.totalTurns,
+    this.inputTokens = 0,
+    this.outputTokens = 0,
+    this.reasoningTokens = 0,
+    this.totalTokens = 0,
+    this.totalTurns = 0,
   });
 
   factory UsageKpiSummary.fromJson(Map<String, Object?> json) {
@@ -3753,15 +6176,15 @@ final class UsageKpiSummary {
       avgFirstTokenMs: readOptionalJsonDouble(json, 'avgFirstTokenMs'),
       avgLatencyMs: readOptionalJsonDouble(json, 'avgLatencyMs'),
       avgOutputTps: readOptionalJsonDouble(json, 'avgOutputTps'),
-      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
-      cacheHitRate: readJsonDouble(json, 'cacheHitRate'),
-      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
+      cacheCreationTokens: readOptionalJsonInt(json, 'cacheCreationTokens') ?? 0,
+      cacheHitRate: readOptionalJsonDouble(json, 'cacheHitRate') ?? 0.0,
+      cachedInputTokens: readOptionalJsonInt(json, 'cachedInputTokens') ?? 0,
       estimatedCostUsd: readOptionalJsonDouble(json, 'estimatedCostUsd'),
-      inputTokens: readJsonInt(json, 'inputTokens'),
-      outputTokens: readJsonInt(json, 'outputTokens'),
-      reasoningTokens: readJsonInt(json, 'reasoningTokens'),
-      totalTokens: readJsonInt(json, 'totalTokens'),
-      totalTurns: readJsonInt(json, 'totalTurns'),
+      inputTokens: readOptionalJsonInt(json, 'inputTokens') ?? 0,
+      outputTokens: readOptionalJsonInt(json, 'outputTokens') ?? 0,
+      reasoningTokens: readOptionalJsonInt(json, 'reasoningTokens') ?? 0,
+      totalTokens: readOptionalJsonInt(json, 'totalTokens') ?? 0,
+      totalTurns: readOptionalJsonInt(json, 'totalTurns') ?? 0,
     );
   }
 
@@ -3834,9 +6257,9 @@ final class UsageKpiSummary {
 final class UsageLogEntry {
   const UsageLogEntry({
     this.cacheCreationCostUsd,
-    required this.cacheCreationTokens,
+    this.cacheCreationTokens = 0,
     this.cacheReadCostUsd,
-    required this.cachedInputTokens,
+    this.cachedInputTokens = 0,
     this.costUsd,
     required this.createdAtMs,
     this.dataSource,
@@ -3844,24 +6267,24 @@ final class UsageLogEntry {
     this.firstTokenMs,
     required this.id,
     this.inputCostUsd,
-    required this.inputTokens,
+    this.inputTokens = 0,
     required this.instanceId,
     this.latencyMs,
     required this.modelId,
     this.outputCostUsd,
-    required this.outputTokens,
+    this.outputTokens = 0,
     this.outputTps,
     required this.providerKind,
-    required this.reasoningTokens,
+    this.reasoningTokens = 0,
     this.sessionId,
   });
 
   factory UsageLogEntry.fromJson(Map<String, Object?> json) {
     return UsageLogEntry(
       cacheCreationCostUsd: readOptionalJsonDouble(json, 'cacheCreationCostUsd'),
-      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
+      cacheCreationTokens: readOptionalJsonInt(json, 'cacheCreationTokens') ?? 0,
       cacheReadCostUsd: readOptionalJsonDouble(json, 'cacheReadCostUsd'),
-      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
+      cachedInputTokens: readOptionalJsonInt(json, 'cachedInputTokens') ?? 0,
       costUsd: readOptionalJsonDouble(json, 'costUsd'),
       createdAtMs: readJsonInt(json, 'createdAtMs'),
       dataSource: readOptionalJsonString(json, 'dataSource'),
@@ -3869,15 +6292,15 @@ final class UsageLogEntry {
       firstTokenMs: readOptionalJsonInt(json, 'firstTokenMs'),
       id: readJsonString(json, 'id'),
       inputCostUsd: readOptionalJsonDouble(json, 'inputCostUsd'),
-      inputTokens: readJsonInt(json, 'inputTokens'),
+      inputTokens: readOptionalJsonInt(json, 'inputTokens') ?? 0,
       instanceId: readJsonString(json, 'instanceId'),
       latencyMs: readOptionalJsonInt(json, 'latencyMs'),
       modelId: readJsonString(json, 'modelId'),
       outputCostUsd: readOptionalJsonDouble(json, 'outputCostUsd'),
-      outputTokens: readJsonInt(json, 'outputTokens'),
+      outputTokens: readOptionalJsonInt(json, 'outputTokens') ?? 0,
       outputTps: readOptionalJsonDouble(json, 'outputTps'),
       providerKind: readJsonString(json, 'providerKind'),
-      reasoningTokens: readJsonInt(json, 'reasoningTokens'),
+      reasoningTokens: readOptionalJsonInt(json, 'reasoningTokens') ?? 0,
       sessionId: readOptionalJsonString(json, 'sessionId'),
     );
   }
@@ -3988,28 +6411,28 @@ final class UsageModelBreakdown {
   const UsageModelBreakdown({
     this.avgLatencyMs,
     this.avgOutputTps,
-    required this.cacheCreationTokens,
-    required this.cachedInputTokens,
+    this.cacheCreationTokens = 0,
+    this.cachedInputTokens = 0,
     this.costUsd,
-    required this.inputTokens,
+    this.inputTokens = 0,
     required this.modelId,
-    required this.outputTokens,
-    required this.totalTokens,
-    required this.turns,
+    this.outputTokens = 0,
+    this.totalTokens = 0,
+    this.turns = 0,
   });
 
   factory UsageModelBreakdown.fromJson(Map<String, Object?> json) {
     return UsageModelBreakdown(
       avgLatencyMs: readOptionalJsonDouble(json, 'avgLatencyMs'),
       avgOutputTps: readOptionalJsonDouble(json, 'avgOutputTps'),
-      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
-      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
+      cacheCreationTokens: readOptionalJsonInt(json, 'cacheCreationTokens') ?? 0,
+      cachedInputTokens: readOptionalJsonInt(json, 'cachedInputTokens') ?? 0,
       costUsd: readOptionalJsonDouble(json, 'costUsd'),
-      inputTokens: readJsonInt(json, 'inputTokens'),
+      inputTokens: readOptionalJsonInt(json, 'inputTokens') ?? 0,
       modelId: readJsonString(json, 'modelId'),
-      outputTokens: readJsonInt(json, 'outputTokens'),
-      totalTokens: readJsonInt(json, 'totalTokens'),
-      turns: readJsonInt(json, 'turns'),
+      outputTokens: readOptionalJsonInt(json, 'outputTokens') ?? 0,
+      totalTokens: readOptionalJsonInt(json, 'totalTokens') ?? 0,
+      turns: readOptionalJsonInt(json, 'turns') ?? 0,
     );
   }
 
@@ -4074,31 +6497,31 @@ final class UsageModelBreakdown {
 final class UsageTimeBucket {
   const UsageTimeBucket({
     this.byInstance = const <UsageBucketSlice>[],
-    required this.cacheCreationTokens,
-    required this.cachedInputTokens,
-    required this.costUsd,
+    this.cacheCreationTokens = 0,
+    this.cachedInputTokens = 0,
+    this.costUsd = 0.0,
     required this.endMs,
-    required this.inputTokens,
+    this.inputTokens = 0,
     required this.label,
-    required this.outputTokens,
+    this.outputTokens = 0,
     required this.startMs,
-    required this.totalTokens,
-    required this.turns,
+    this.totalTokens = 0,
+    this.turns = 0,
   });
 
   factory UsageTimeBucket.fromJson(Map<String, Object?> json) {
     return UsageTimeBucket(
       byInstance: readOptionalJsonList<UsageBucketSlice>(json, 'byInstance', (item) => UsageBucketSlice.fromJson(coerceJsonObject(item, 'byInstance'))) ?? const <UsageBucketSlice>[],
-      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
-      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
-      costUsd: readJsonDouble(json, 'costUsd'),
+      cacheCreationTokens: readOptionalJsonInt(json, 'cacheCreationTokens') ?? 0,
+      cachedInputTokens: readOptionalJsonInt(json, 'cachedInputTokens') ?? 0,
+      costUsd: readOptionalJsonDouble(json, 'costUsd') ?? 0.0,
       endMs: readJsonInt(json, 'endMs'),
-      inputTokens: readJsonInt(json, 'inputTokens'),
+      inputTokens: readOptionalJsonInt(json, 'inputTokens') ?? 0,
       label: readJsonString(json, 'label'),
-      outputTokens: readJsonInt(json, 'outputTokens'),
+      outputTokens: readOptionalJsonInt(json, 'outputTokens') ?? 0,
       startMs: readJsonInt(json, 'startMs'),
-      totalTokens: readJsonInt(json, 'totalTokens'),
-      turns: readJsonInt(json, 'turns'),
+      totalTokens: readOptionalJsonInt(json, 'totalTokens') ?? 0,
+      turns: readOptionalJsonInt(json, 'turns') ?? 0,
     );
   }
 
@@ -4268,6 +6691,16 @@ sealed class HostEvent {
       'request-pending' => HostEventRequestPending.fromJson(json),
       'request-resolved' => HostEventRequestResolved.fromJson(json),
       'capabilities-changed' => HostEventCapabilitiesChanged.fromJson(json),
+      'bot-changed' => HostEventBotChanged.fromJson(json),
+      'bot-task-changed' => HostEventBotTaskChanged.fromJson(json),
+      'bot-item-changed' => HostEventBotItemChanged.fromJson(json),
+      'bot-routine-run-changed' => HostEventBotRoutineRunChanged.fromJson(json),
+      'bot-estop-changed' => HostEventBotEstopChanged.fromJson(json),
+      'bot-learning-changed' => HostEventBotLearningChanged.fromJson(json),
+      'bot-connector-changed' => HostEventBotConnectorChanged.fromJson(json),
+      'bot-connector-pairing-changed' => HostEventBotConnectorPairingChanged.fromJson(json),
+      'bot-channel-changed' => HostEventBotChannelChanged.fromJson(json),
+      'bot-channel-message-appended' => HostEventBotChannelMessageAppended.fromJson(json),
       _ => HostEventUnknown(
         rawType: tag is String ? tag : 'unknown',
         rawJson: Map<String, Object?>.unmodifiable(json),
@@ -4672,6 +7105,378 @@ final class HostEventCapabilitiesChanged extends HostEvent {
 
   @override
   String toString() => 'HostEventCapabilitiesChanged(kind: $kind, projectId: $projectId)';
+}
+
+final class HostEventBotChanged extends HostEvent {
+  const HostEventBotChanged({
+    required this.bot,
+    this.removed = false,
+  });
+
+  factory HostEventBotChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotChanged(
+      bot: BotSummary.fromJson(readJsonObject(json, 'bot')),
+      removed: readOptionalJsonBool(json, 'removed') ?? false,
+    );
+  }
+
+  @override
+  String get type => 'bot-changed';
+  final BotSummary bot;
+  final bool removed;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-changed',
+        'bot': bot.toJson(),
+        'removed': removed,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotChanged &&
+          bot == other.bot &&
+          removed == other.removed);
+
+  @override
+  int get hashCode => Object.hash(
+        bot.hashCode,
+        removed.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventBotChanged(bot: $bot, removed: $removed)';
+}
+
+final class HostEventBotTaskChanged extends HostEvent {
+  const HostEventBotTaskChanged({
+    required this.task,
+  });
+
+  factory HostEventBotTaskChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotTaskChanged(
+      task: BotTaskSummary.fromJson(readJsonObject(json, 'task')),
+    );
+  }
+
+  @override
+  String get type => 'bot-task-changed';
+  final BotTaskSummary task;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-task-changed',
+        'task': task.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotTaskChanged &&
+          task == other.task);
+
+  @override
+  int get hashCode => task.hashCode;
+
+  @override
+  String toString() => 'HostEventBotTaskChanged(task: $task)';
+}
+
+final class HostEventBotItemChanged extends HostEvent {
+  const HostEventBotItemChanged({
+    required this.item,
+  });
+
+  factory HostEventBotItemChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotItemChanged(
+      item: BotItemSummary.fromJson(readJsonObject(json, 'item')),
+    );
+  }
+
+  @override
+  String get type => 'bot-item-changed';
+  final BotItemSummary item;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-item-changed',
+        'item': item.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotItemChanged &&
+          item == other.item);
+
+  @override
+  int get hashCode => item.hashCode;
+
+  @override
+  String toString() => 'HostEventBotItemChanged(item: $item)';
+}
+
+final class HostEventBotRoutineRunChanged extends HostEvent {
+  const HostEventBotRoutineRunChanged({
+    required this.botId,
+    required this.run,
+  });
+
+  factory HostEventBotRoutineRunChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotRoutineRunChanged(
+      botId: readJsonString(json, 'botId'),
+      run: BotRoutineRunSummary.fromJson(readJsonObject(json, 'run')),
+    );
+  }
+
+  @override
+  String get type => 'bot-routine-run-changed';
+  final BotId botId;
+  final BotRoutineRunSummary run;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-routine-run-changed',
+        'botId': botId,
+        'run': run.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotRoutineRunChanged &&
+          botId == other.botId &&
+          run == other.run);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        run.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventBotRoutineRunChanged(botId: $botId, run: $run)';
+}
+
+final class HostEventBotEstopChanged extends HostEvent {
+  const HostEventBotEstopChanged({
+    required this.estop,
+  });
+
+  factory HostEventBotEstopChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotEstopChanged(
+      estop: BotEstopStatus.fromJson(readJsonObject(json, 'estop')),
+    );
+  }
+
+  @override
+  String get type => 'bot-estop-changed';
+  final BotEstopStatus estop;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-estop-changed',
+        'estop': estop.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotEstopChanged &&
+          estop == other.estop);
+
+  @override
+  int get hashCode => estop.hashCode;
+
+  @override
+  String toString() => 'HostEventBotEstopChanged(estop: $estop)';
+}
+
+final class HostEventBotLearningChanged extends HostEvent {
+  const HostEventBotLearningChanged({
+    required this.proposal,
+  });
+
+  factory HostEventBotLearningChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotLearningChanged(
+      proposal: BotLearningProposal.fromJson(readJsonObject(json, 'proposal')),
+    );
+  }
+
+  @override
+  String get type => 'bot-learning-changed';
+  final BotLearningProposal proposal;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-learning-changed',
+        'proposal': proposal.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotLearningChanged &&
+          proposal == other.proposal);
+
+  @override
+  int get hashCode => proposal.hashCode;
+
+  @override
+  String toString() => 'HostEventBotLearningChanged(proposal: $proposal)';
+}
+
+final class HostEventBotConnectorChanged extends HostEvent {
+  const HostEventBotConnectorChanged({
+    required this.connector,
+    this.removed = false,
+  });
+
+  factory HostEventBotConnectorChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotConnectorChanged(
+      connector: BotConnectorSummary.fromJson(readJsonObject(json, 'connector')),
+      removed: readOptionalJsonBool(json, 'removed') ?? false,
+    );
+  }
+
+  @override
+  String get type => 'bot-connector-changed';
+  final BotConnectorSummary connector;
+  final bool removed;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-connector-changed',
+        'connector': connector.toJson(),
+        'removed': removed,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotConnectorChanged &&
+          connector == other.connector &&
+          removed == other.removed);
+
+  @override
+  int get hashCode => Object.hash(
+        connector.hashCode,
+        removed.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventBotConnectorChanged(connector: $connector, removed: $removed)';
+}
+
+final class HostEventBotConnectorPairingChanged extends HostEvent {
+  const HostEventBotConnectorPairingChanged({
+    required this.request,
+  });
+
+  factory HostEventBotConnectorPairingChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotConnectorPairingChanged(
+      request: BotConnectorPairingSummary.fromJson(readJsonObject(json, 'request')),
+    );
+  }
+
+  @override
+  String get type => 'bot-connector-pairing-changed';
+  final BotConnectorPairingSummary request;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-connector-pairing-changed',
+        'request': request.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotConnectorPairingChanged &&
+          request == other.request);
+
+  @override
+  int get hashCode => request.hashCode;
+
+  @override
+  String toString() => 'HostEventBotConnectorPairingChanged(request: $request)';
+}
+
+final class HostEventBotChannelChanged extends HostEvent {
+  const HostEventBotChannelChanged({
+    required this.channel,
+    this.removed = false,
+  });
+
+  factory HostEventBotChannelChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotChannelChanged(
+      channel: BotChannelSummary.fromJson(readJsonObject(json, 'channel')),
+      removed: readOptionalJsonBool(json, 'removed') ?? false,
+    );
+  }
+
+  @override
+  String get type => 'bot-channel-changed';
+  final BotChannelSummary channel;
+  final bool removed;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-channel-changed',
+        'channel': channel.toJson(),
+        'removed': removed,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotChannelChanged &&
+          channel == other.channel &&
+          removed == other.removed);
+
+  @override
+  int get hashCode => Object.hash(
+        channel.hashCode,
+        removed.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventBotChannelChanged(channel: $channel, removed: $removed)';
+}
+
+final class HostEventBotChannelMessageAppended extends HostEvent {
+  const HostEventBotChannelMessageAppended({
+    required this.message,
+  });
+
+  factory HostEventBotChannelMessageAppended.fromJson(Map<String, Object?> json) {
+    return HostEventBotChannelMessageAppended(
+      message: BotChannelMessage.fromJson(readJsonObject(json, 'message')),
+    );
+  }
+
+  @override
+  String get type => 'bot-channel-message-appended';
+  final BotChannelMessage message;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-channel-message-appended',
+        'message': message.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotChannelMessageAppended &&
+          message == other.message);
+
+  @override
+  int get hashCode => message.hashCode;
+
+  @override
+  String toString() => 'HostEventBotChannelMessageAppended(message: $message)';
 }
 
 /// Forward-compatible fallback for unrecognized `HostEvent` variants.

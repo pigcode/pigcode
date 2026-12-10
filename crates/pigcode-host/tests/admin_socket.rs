@@ -580,6 +580,7 @@ impl AgentAdapter for MockDesktopAdapter {
                         },
                         permission_suggestions: None,
                         is_mode_switch: false,
+                        forbid_auto_approve: false,
                     })
                     .await?;
                 sink.emit(AgentEvent::Delta {
@@ -2686,9 +2687,9 @@ async fn desktop_rpc_management_methods_and_all_37_methods_routed() {
     let fixture = build_test_host_fixture().await;
     let dispatcher = &fixture.dispatcher;
 
-    // Confirm total canonical Desktop method count is exactly 77 (30 shared + 47 desktop-only)
-    assert_eq!(MOBILE_ALLOWED_METHODS.len(), 30);
-    assert_eq!(DESKTOP_ONLY_METHODS.len(), 47);
+    // Confirm total canonical Desktop method count is exactly 120 (50 shared + 70 desktop-only)
+    assert_eq!(MOBILE_ALLOWED_METHODS.len(), 50);
+    assert_eq!(DESKTOP_ONLY_METHODS.len(), 70);
 
     for method in MOBILE_ALLOWED_METHODS
         .iter()

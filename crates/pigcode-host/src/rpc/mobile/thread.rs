@@ -24,8 +24,8 @@ use crate::transport::AuthenticatedPeer;
 
 use super::sidebar::resolve_instance;
 use super::{
-    MobileRpcDispatcher, map_scheduler_error, map_storage_error, parse_required_params, rpc_err,
-    rpc_ok,
+    MobileRpcDispatcher, map_scheduler_error, map_storage_error, parse_required_params,
+    reject_if_bot_channel_thread, rpc_err, rpc_ok,
 };
 
 /// Maximum Unicode scalar characters kept when deriving an initial thread title from user text.
@@ -132,6 +132,11 @@ pub(crate) async fn handle_thread_create(
         }
     }
 
+    if let Some(err) = super::reject_if_bot_home_project(dispatcher, &id, &parsed.project_id).await
+    {
+        return err;
+    }
+
     let project = match inner.storage.get_project(parsed.project_id.clone()).await {
         Ok(Some(proj)) => proj,
         Ok(None) => {
@@ -172,6 +177,20 @@ pub(crate) async fn handle_thread_create(
                 ErrorCode::Conflict,
                 format!("worktree `{}` is deleted", worktree_id.0),
             );
+        }
+        match inner.storage.is_worktree_owned_by_bot(&wt.id).await {
+            Ok(true) => {
+                return rpc_err(
+                    id,
+                    ErrorCode::Forbidden,
+                    format!(
+                        "worktree `{}` is isolated to a Bot and cannot be attached to a user thread",
+                        wt.id.0
+                    ),
+                );
+            }
+            Ok(false) => {}
+            Err(err) => return map_storage_error(id, err),
         }
         Some(wt.id)
     } else {
@@ -269,15 +288,24 @@ pub(crate) async fn handle_thread_create(
             prompt: parsed.text,
             attachments: turn_attachments,
             skill_refs: parsed.skill_refs,
+            pre_resolved_skills: Vec::new(),
             agent_id: Some(resolved.agent_id),
             instance_id: Some(resolved.instance_id),
             model_id: parsed.model_id,
+            preserve_explicit_model_selection: false,
             permission_mode: Some(parsed.permission_mode),
             plan_mode: Some(plan_mode),
             effort,
             launch_config: Some(resolved.launch_config),
             workspace_path: None,
             enable_checkpoints: None,
+            mcp_endpoint_override: None,
+            fresh_session_prefix: None,
+            cancel_controller: None,
+            initiator: None,
+            approval_policy: None,
+            compiled_mcp_rewriter: None,
+            live_plan_mode: None,
         })
         .await
     {
@@ -433,16 +461,72 @@ pub(crate) async fn handle_thread_update(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
+    let mut archived_to_patch = parsed.archived;
+    if let Some(archive_flag) = parsed.archived {
+        match dispatcher
+            .inner()
+            .storage
+            .get_thread_bot_kind(&parsed.thread_id)
+            .await
+        {
+            Ok(Some((
+                _,
+                pigcode_protocol::BotThreadKind::BotHome
+                | pigcode_protocol::BotThreadKind::BotChannel,
+            ))) => {
+                return rpc_err(
+                    id,
+                    ErrorCode::Forbidden,
+                    "a Bot's permanent home or channel thread cannot be archived",
+                );
+            }
+            Ok(Some((
+                Some(bot_id),
+                pigcode_protocol::BotThreadKind::BotSideTask
+                | pigcode_protocol::BotThreadKind::BotRoutine,
+            ))) => {
+                let Some(bot_service) = dispatcher.bot_service() else {
+                    return rpc_err(
+                        id,
+                        ErrorCode::Conflict,
+                        "bot service is not attached; cannot archive Bot thread",
+                    );
+                };
+                if archive_flag {
+                    if let Err(err) = bot_service
+                        .archive_side_task(&bot_id, &parsed.thread_id, None)
+                        .await
+                    {
+                        return super::bots::map_bot_error(id, err);
+                    }
+                    archived_to_patch = None;
+                } else {
+                    if let Err(err) = bot_service
+                        .unarchive_side_task(&bot_id, &parsed.thread_id)
+                        .await
+                    {
+                        return super::bots::map_bot_error(id, err);
+                    }
+                    archived_to_patch = None;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => return map_storage_error(id, err),
+        }
+    }
 
     let inner = dispatcher.inner();
     let record = match inner
         .storage
         .update_thread(
-            parsed.thread_id,
+            parsed.thread_id.clone(),
             ThreadPatch {
                 title,
                 pinned: parsed.pinned,
-                archived: parsed.archived,
+                archived: archived_to_patch,
                 read_seq: parsed.read_seq,
                 ..ThreadPatch::default()
             },
@@ -453,13 +537,29 @@ pub(crate) async fn handle_thread_update(
         Err(err) => return map_storage_error(id, err),
     };
 
-    let summary = record.into_summary(inner.device_store.host_id());
-    if parsed.archived == Some(true) {
-        inner.scheduler.emit_cua_session_closed(&summary.id.0);
+    if archived_to_patch == Some(true) {
+        if let Err(err) = inner.scheduler.interrupt_run(&parsed.thread_id, None).await {
+            tracing::debug!(
+                thread_id = %parsed.thread_id.0,
+                error = %err,
+                "interrupt_run on mobile thread archive ignored"
+            );
+        }
+        inner.scheduler.emit_cua_session_closed(&parsed.thread_id.0);
+        inner.scheduler.revoke_user_mcp_lease(&parsed.thread_id);
     }
+
+    let mut summary = record.into_summary(inner.device_store.host_id());
     dispatcher.publish_event(HostEvent::ThreadChanged {
         thread: summary.clone(),
     });
+
+    if !matches!(
+        inner.storage.get_thread_bot_kind(&summary.id).await,
+        Ok(Some((None, pigcode_protocol::BotThreadKind::User)))
+    ) {
+        summary = super::bots::sanitize_bot_thread_summary_for_mobile(summary);
+    }
 
     let result = ThreadUpdateResult { thread: summary };
     rpc_ok(id, &result)
@@ -481,6 +581,9 @@ pub(crate) async fn handle_thread_subscribe(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
 
     let inner = dispatcher.inner();
     match inner.storage.get_thread(parsed.thread_id.clone()).await {
@@ -494,6 +597,12 @@ pub(crate) async fn handle_thread_subscribe(
         }
         Err(err) => return map_storage_error(id, err),
     }
+
+    let is_bot_thread = match inner.storage.get_thread_bot_kind(&parsed.thread_id).await {
+        Ok(Some((None, pigcode_protocol::BotThreadKind::User))) => false,
+        Ok(_) => true,
+        Err(err) => return map_storage_error(id, err),
+    };
 
     dispatcher
         .subscribe_connection(peer.connection_id, parsed.thread_id.clone())
@@ -524,15 +633,24 @@ pub(crate) async fn handle_thread_subscribe(
 
     let context_usage = match inner
         .storage
-        .get_thread_context_usage(parsed.thread_id)
+        .get_thread_context_usage(parsed.thread_id.clone())
         .await
     {
         Ok(usage) => usage,
         Err(err) => return map_storage_error(id, err),
     };
 
+    let events = if is_bot_thread {
+        page.events
+            .into_iter()
+            .map(super::bots::sanitize_bot_thread_event_for_mobile)
+            .collect()
+    } else {
+        page.events
+    };
+
     let result = ThreadSubscribeResult {
-        events: page.events,
+        events,
         latest_seq: page.latest_seq,
         has_more: page.has_more,
         active_run,
@@ -578,6 +696,20 @@ pub(crate) async fn handle_thread_events(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
+
+    let is_bot_thread = match dispatcher
+        .inner()
+        .storage
+        .get_thread_bot_kind(&parsed.thread_id)
+        .await
+    {
+        Ok(Some((None, pigcode_protocol::BotThreadKind::User))) => false,
+        Ok(_) => true,
+        Err(err) => return map_storage_error(id, err),
+    };
 
     let page = match dispatcher
         .inner()
@@ -594,8 +726,17 @@ pub(crate) async fn handle_thread_events(
         Err(err) => return map_storage_error(id, err),
     };
 
+    let events = if is_bot_thread {
+        page.events
+            .into_iter()
+            .map(super::bots::sanitize_bot_thread_event_for_mobile)
+            .collect()
+    } else {
+        page.events
+    };
+
     let result = ThreadEventsResult {
-        events: page.events,
+        events,
         latest_seq: page.latest_seq,
         has_more: page.has_more,
     };
@@ -614,6 +755,28 @@ pub(crate) async fn handle_thread_rewind(
     };
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
+    }
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
+    match dispatcher
+        .inner()
+        .storage
+        .get_thread_bot_kind(&parsed.thread_id)
+        .await
+    {
+        Ok(Some((_, pigcode_protocol::BotThreadKind::BotRoutine))) => {
+            return rpc_err(id, ErrorCode::Forbidden, "例程内部会话不支持时间线回退");
+        }
+        Ok(Some((Some(bot_id), _))) => match dispatcher.inner().storage.get_bot(&bot_id).await {
+            Ok(Some(b)) if b.archived_at.is_none() => {}
+            Ok(_) => {
+                return rpc_err(id, ErrorCode::Conflict, "已归档 Bot 的会话不支持回退");
+            }
+            Err(err) => return map_storage_error(id, err),
+        },
+        Ok(_) => {}
+        Err(err) => return map_storage_error(id, err),
     }
     match dispatcher
         .inner
@@ -644,6 +807,32 @@ pub(crate) async fn handle_thread_fork(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
+    match dispatcher
+        .inner()
+        .storage
+        .get_thread_bot_kind(&parsed.thread_id)
+        .await
+    {
+        Ok(Some((Some(_), _)))
+        | Ok(Some((
+            _,
+            pigcode_protocol::BotThreadKind::BotHome
+            | pigcode_protocol::BotThreadKind::BotSideTask
+            | pigcode_protocol::BotThreadKind::BotRoutine
+            | pigcode_protocol::BotThreadKind::BotChannel,
+        ))) => {
+            return rpc_err(
+                id,
+                ErrorCode::Forbidden,
+                "手机端不支持直接分叉 Bot 会话，请新建侧线程继续处理",
+            );
+        }
+        Ok(_) => {}
+        Err(err) => return map_storage_error(id, err),
+    }
     match dispatcher
         .inner
         .scheduler
@@ -668,6 +857,9 @@ pub(crate) async fn handle_thread_compact(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
+    if let Some(err) = reject_if_bot_channel_thread(dispatcher, &id, &parsed.thread_id).await {
+        return err;
+    }
 
     let inner = dispatcher.inner();
     let thread = match inner.storage.get_thread(parsed.thread_id.clone()).await {
@@ -679,6 +871,29 @@ pub(crate) async fn handle_thread_compact(
                 format!("thread not found: {}", parsed.thread_id.0),
             );
         }
+        Err(err) => return map_storage_error(id, err),
+    };
+    if thread.archived_at.is_some() {
+        return rpc_err(id, ErrorCode::Conflict, "会话已归档，无法压缩上下文");
+    }
+    let is_bot_thread = match inner.storage.get_thread_bot_kind(&thread.id).await {
+        Ok(Some((Some(bot_id), _))) => {
+            if dispatcher.bot_service().is_none() {
+                return rpc_err(
+                    id,
+                    ErrorCode::Conflict,
+                    "当前主机未启用 Bot 服务，无法压缩 Bot 会话",
+                );
+            }
+            match inner.storage.get_bot(&bot_id).await {
+                Ok(Some(b)) if b.archived_at.is_none() => true,
+                Ok(_) => {
+                    return rpc_err(id, ErrorCode::Conflict, "所属 Bot 已归档，无法压缩其会话");
+                }
+                Err(err) => return map_storage_error(id, err),
+            }
+        }
+        Ok(_) => false,
         Err(err) => return map_storage_error(id, err),
     };
 
@@ -723,6 +938,20 @@ pub(crate) async fn handle_thread_compact(
     req.instance_id = Some(resolved.instance_id);
     req.model_id = thread.last_model_id;
     req.launch_config = Some(resolved.launch_config);
+
+    if is_bot_thread {
+        let Some(bot_service) = dispatcher.bot_service() else {
+            return rpc_err(
+                id,
+                ErrorCode::Conflict,
+                "bot service is not attached; cannot compact Bot thread",
+            );
+        };
+        return match bot_service.compact_bot_thread(req).await {
+            Ok(res) => rpc_ok(id, &res),
+            Err(err) => super::bots::map_bot_error(id, err),
+        };
+    }
 
     match inner.scheduler.compact_thread(req).await {
         Ok(res) => rpc_ok(id, &res),

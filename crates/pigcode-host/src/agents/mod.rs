@@ -23,8 +23,8 @@ pub use adapter::{
     format_prompt_with_attachment_fallback, normalize_cli_version,
 };
 pub use approval::{
-    ApprovalBridge, ApprovalError, BUILTIN_AUTO_APPROVE_TOOLS, InteractionStateHook,
-    InteractionWaitState, is_auto_approved_tool,
+    ApprovalBridge, ApprovalError, ApprovalPolicyDecision, BUILTIN_AUTO_APPROVE_TOOLS,
+    InteractionStateHook, InteractionWaitState, RunApprovalPolicy, is_auto_approved_tool,
 };
 pub use handoff::{
     DEFAULT_HANDOFF_TOKEN_BUDGET, FreshSessionHandoffRequest, HandoffBundle, HandoffConfig,
@@ -35,7 +35,8 @@ pub use mcp_bridge::{
     BUILTIN_TOOL_THREAD_READ, MAX_MCP_REQUEST_BODY_BYTES, MAX_MCP_RESPONSE_BODY_BYTES,
     MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpBridge, McpBridgeEndpoint, McpBridgeError,
     McpBridgeHandle, McpContentBlock, McpSessionLease, McpSubrouteHandler, McpToolDescriptor,
-    McpToolHandler, McpToolOutput, ThreadReadTool, ToolCallContext, validate_dns_rebinding_headers,
+    McpToolEffect, McpToolHandler, McpToolOutput, ThreadReadTool, ToolCallContext,
+    validate_dns_rebinding_headers,
 };
 pub use process_tree::{
     AGENT_PROCESSES_SNAPSHOT_VERSION, AgentProcessesSnapshot, DEFAULT_TERMINATE_GRACE,

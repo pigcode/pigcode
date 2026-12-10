@@ -17,6 +17,43 @@ use crate::admin::{
     HOST_LOCK_STARTUP_GRACE_SECS, HostLockRecord, HostStopParams, HostStopResult,
     UNIX_SOCK_MAX_PATH_BYTES, admin_methods,
 };
+use crate::bots::{
+    BotAvatarConfig, BotBackupModel, BotChangedParams, BotChannelAuthorKind,
+    BotChannelChangedParams, BotChannelCreateParams, BotChannelCreateResult,
+    BotChannelDeleteParams, BotChannelDeleteResult, BotChannelId, BotChannelListParams,
+    BotChannelListResult, BotChannelMessage, BotChannelMessageAppendedParams, BotChannelMessageId,
+    BotChannelMessagesParams, BotChannelMessagesResult, BotChannelSendParams, BotChannelSendResult,
+    BotChannelSummary, BotChannelUpdateParams, BotChannelUpdateResult, BotCodeWorktreeMode,
+    BotConnectorChangedParams, BotConnectorConnectionState, BotConnectorDeleteParams,
+    BotConnectorDeleteResult, BotConnectorDirection, BotConnectorDispatchInboundParams,
+    BotConnectorDispatchInboundResult, BotConnectorEventId, BotConnectorEventStatus,
+    BotConnectorEventSummary, BotConnectorEventsParams, BotConnectorEventsResult, BotConnectorId,
+    BotConnectorKind, BotConnectorListParams, BotConnectorListResult,
+    BotConnectorPairingChangedParams, BotConnectorPairingListParams, BotConnectorPairingListResult,
+    BotConnectorPairingResolveParams, BotConnectorPairingResolveResult, BotConnectorPairingStatus,
+    BotConnectorPairingSummary, BotConnectorSummary, BotConnectorTestParams,
+    BotConnectorTestResult, BotConnectorTransport, BotConnectorUpsertParams,
+    BotConnectorUpsertResult, BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult,
+    BotDetail, BotDocReadParams, BotDocReadResult, BotDocWriteParams, BotDocWriteResult,
+    BotEstopChangedParams, BotEstopSetParams, BotEstopStatus, BotExternalActionPolicy,
+    BotGetParams, BotGetResult, BotId, BotItemAnswerParams, BotItemAnswerResult,
+    BotItemChangedParams, BotItemId, BotItemListParams, BotItemListResult, BotItemQuestion,
+    BotItemSnoozeParams, BotItemSnoozeResult, BotItemStatus, BotItemSummary,
+    BotLearningChangedParams, BotLearningClearGuardsParams, BotLearningClearGuardsResult,
+    BotLearningDecideParams, BotLearningDecideResult, BotLearningId, BotLearningKind,
+    BotLearningListParams, BotLearningListResult, BotLearningProposal, BotLearningReviewParams,
+    BotLearningReviewResult, BotLearningStatus, BotListParams, BotListResult, BotMemoryMode,
+    BotNotifyPolicy, BotPermissionLevel, BotRoutineDeleteResult, BotRoutineId, BotRoutineIdParams,
+    BotRoutineListParams, BotRoutineListResult, BotRoutineMissedPolicy, BotRoutineRunChangedParams,
+    BotRoutineRunId, BotRoutineRunNowResult, BotRoutineRunStatus, BotRoutineRunSummary,
+    BotRoutineSessionMode, BotRoutineSummary, BotRoutineToggleParams, BotRoutineToggleResult,
+    BotRoutineTriggerKind, BotRoutineUpsertParams, BotRoutineUpsertResult, BotSkillDeleteParams,
+    BotSkillDeleteResult, BotSkillListParams, BotSkillListResult, BotSkillSummary, BotSummary,
+    BotTaskArchiveParams, BotTaskArchiveResult, BotTaskChangedParams, BotTaskCreateParams,
+    BotTaskCreateResult, BotTaskListParams, BotTaskListResult, BotTaskState, BotTaskSummary,
+    BotThreadKind, BotToolGrants, BotUnattendedPolicy, BotUpdateParams, BotUpdateResult,
+    HostDesktopActivityParams, HostDesktopActivityResult, InitiatorKind,
+};
 use crate::domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
@@ -476,6 +513,146 @@ struct ProtocolV1Schema {
     admin_response: AdminResponse,
     host_stop_params: HostStopParams,
     host_stop_result: HostStopResult,
+
+    // --- bots.rs ---
+    bot_id: BotId,
+    bot_item_id: BotItemId,
+    bot_routine_id: BotRoutineId,
+    bot_routine_run_id: BotRoutineRunId,
+    bot_permission_level: BotPermissionLevel,
+    bot_external_action_policy: BotExternalActionPolicy,
+    bot_unattended_policy: BotUnattendedPolicy,
+    bot_code_worktree_mode: BotCodeWorktreeMode,
+    bot_memory_mode: BotMemoryMode,
+    bot_thread_kind: BotThreadKind,
+    bot_task_state: BotTaskState,
+    bot_item_status: BotItemStatus,
+    bot_routine_trigger_kind: BotRoutineTriggerKind,
+    bot_routine_session_mode: BotRoutineSessionMode,
+    bot_routine_missed_policy: BotRoutineMissedPolicy,
+    bot_routine_run_status: BotRoutineRunStatus,
+    initiator_kind: InitiatorKind,
+    bot_avatar_config: BotAvatarConfig,
+    bot_backup_model: BotBackupModel,
+    bot_tool_grants: BotToolGrants,
+    bot_notify_policy: BotNotifyPolicy,
+    bot_item_question: BotItemQuestion,
+    bot_summary: BotSummary,
+    bot_detail: BotDetail,
+    bot_task_summary: BotTaskSummary,
+    bot_item_summary: BotItemSummary,
+    bot_routine_summary: BotRoutineSummary,
+    bot_routine_run_summary: BotRoutineRunSummary,
+    bot_estop_status: BotEstopStatus,
+    bot_list_params: BotListParams,
+    bot_list_result: BotListResult,
+    bot_get_params: BotGetParams,
+    bot_get_result: BotGetResult,
+    bot_create_params: BotCreateParams,
+    bot_create_result: BotCreateResult,
+    bot_update_params: BotUpdateParams,
+    bot_update_result: BotUpdateResult,
+    bot_delete_params: BotDeleteParams,
+    bot_delete_result: BotDeleteResult,
+    bot_doc_read_params: BotDocReadParams,
+    bot_doc_read_result: BotDocReadResult,
+    bot_doc_write_params: BotDocWriteParams,
+    bot_doc_write_result: BotDocWriteResult,
+    bot_task_list_params: BotTaskListParams,
+    bot_task_list_result: BotTaskListResult,
+    bot_task_create_params: BotTaskCreateParams,
+    bot_task_create_result: BotTaskCreateResult,
+    bot_task_archive_params: BotTaskArchiveParams,
+    bot_task_archive_result: BotTaskArchiveResult,
+    bot_item_list_params: BotItemListParams,
+    bot_item_list_result: BotItemListResult,
+    bot_item_answer_params: BotItemAnswerParams,
+    bot_item_answer_result: BotItemAnswerResult,
+    bot_item_snooze_params: BotItemSnoozeParams,
+    bot_item_snooze_result: BotItemSnoozeResult,
+    bot_routine_list_params: BotRoutineListParams,
+    bot_routine_list_result: BotRoutineListResult,
+    bot_routine_upsert_params: BotRoutineUpsertParams,
+    bot_routine_upsert_result: BotRoutineUpsertResult,
+    bot_routine_toggle_params: BotRoutineToggleParams,
+    bot_routine_toggle_result: BotRoutineToggleResult,
+    bot_routine_id_params: BotRoutineIdParams,
+    bot_routine_run_now_result: BotRoutineRunNowResult,
+    bot_routine_delete_result: BotRoutineDeleteResult,
+    bot_estop_set_params: BotEstopSetParams,
+    host_desktop_activity_params: HostDesktopActivityParams,
+    host_desktop_activity_result: HostDesktopActivityResult,
+    bot_changed_params: BotChangedParams,
+    bot_task_changed_params: BotTaskChangedParams,
+    bot_item_changed_params: BotItemChangedParams,
+    bot_routine_run_changed_params: BotRoutineRunChangedParams,
+    bot_estop_changed_params: BotEstopChangedParams,
+    bot_learning_id: BotLearningId,
+    bot_learning_kind: BotLearningKind,
+    bot_learning_status: BotLearningStatus,
+    bot_learning_proposal: BotLearningProposal,
+    bot_skill_summary: BotSkillSummary,
+    bot_learning_list_params: BotLearningListParams,
+    bot_learning_list_result: BotLearningListResult,
+    bot_learning_review_params: BotLearningReviewParams,
+    bot_learning_review_result: BotLearningReviewResult,
+    bot_learning_decide_params: BotLearningDecideParams,
+    bot_learning_decide_result: BotLearningDecideResult,
+    bot_learning_clear_guards_params: BotLearningClearGuardsParams,
+    bot_learning_clear_guards_result: BotLearningClearGuardsResult,
+    bot_skill_list_params: BotSkillListParams,
+    bot_skill_list_result: BotSkillListResult,
+    bot_skill_delete_params: BotSkillDeleteParams,
+    bot_skill_delete_result: BotSkillDeleteResult,
+    bot_learning_changed_params: BotLearningChangedParams,
+    bot_connector_id: BotConnectorId,
+    bot_connector_event_id: BotConnectorEventId,
+    bot_connector_kind: BotConnectorKind,
+    bot_connector_transport: BotConnectorTransport,
+    bot_connector_connection_state: BotConnectorConnectionState,
+    bot_connector_pairing_status: BotConnectorPairingStatus,
+    bot_connector_direction: BotConnectorDirection,
+    bot_connector_event_status: BotConnectorEventStatus,
+    bot_connector_summary: BotConnectorSummary,
+    bot_connector_event_summary: BotConnectorEventSummary,
+    bot_connector_pairing_summary: BotConnectorPairingSummary,
+    bot_connector_list_params: BotConnectorListParams,
+    bot_connector_list_result: BotConnectorListResult,
+    bot_connector_upsert_params: BotConnectorUpsertParams,
+    bot_connector_upsert_result: BotConnectorUpsertResult,
+    bot_connector_delete_params: BotConnectorDeleteParams,
+    bot_connector_delete_result: BotConnectorDeleteResult,
+    bot_connector_test_params: BotConnectorTestParams,
+    bot_connector_test_result: BotConnectorTestResult,
+    bot_connector_events_params: BotConnectorEventsParams,
+    bot_connector_events_result: BotConnectorEventsResult,
+    bot_connector_dispatch_inbound_params: BotConnectorDispatchInboundParams,
+    bot_connector_dispatch_inbound_result: BotConnectorDispatchInboundResult,
+    bot_connector_changed_params: BotConnectorChangedParams,
+    bot_connector_pairing_list_params: BotConnectorPairingListParams,
+    bot_connector_pairing_list_result: BotConnectorPairingListResult,
+    bot_connector_pairing_resolve_params: BotConnectorPairingResolveParams,
+    bot_connector_pairing_resolve_result: BotConnectorPairingResolveResult,
+    bot_connector_pairing_changed_params: BotConnectorPairingChangedParams,
+    bot_channel_id: BotChannelId,
+    bot_channel_message_id: BotChannelMessageId,
+    bot_channel_author_kind: BotChannelAuthorKind,
+    bot_channel_summary: BotChannelSummary,
+    bot_channel_message: BotChannelMessage,
+    bot_channel_list_params: BotChannelListParams,
+    bot_channel_list_result: BotChannelListResult,
+    bot_channel_create_params: BotChannelCreateParams,
+    bot_channel_create_result: BotChannelCreateResult,
+    bot_channel_update_params: BotChannelUpdateParams,
+    bot_channel_update_result: BotChannelUpdateResult,
+    bot_channel_delete_params: BotChannelDeleteParams,
+    bot_channel_delete_result: BotChannelDeleteResult,
+    bot_channel_messages_params: BotChannelMessagesParams,
+    bot_channel_messages_result: BotChannelMessagesResult,
+    bot_channel_send_params: BotChannelSendParams,
+    bot_channel_send_result: BotChannelSendResult,
+    bot_channel_changed_params: BotChannelChangedParams,
+    bot_channel_message_appended_params: BotChannelMessageAppendedParams,
 }
 
 /// Builds the canonicalized Draft 2020-12 JSON Schema for all Pigcode v1 protocol types.
@@ -847,7 +1024,57 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AcpProbeCapabilities"
         | "AcpProbeResult"
         | "AcpRegistryEntry"
-        | "HostEvent" => DartModule::Domain,
+        | "HostEvent"
+        | "BotId"
+        | "BotItemId"
+        | "BotRoutineId"
+        | "BotRoutineRunId"
+        | "BotPermissionLevel"
+        | "BotExternalActionPolicy"
+        | "BotUnattendedPolicy"
+        | "BotCodeWorktreeMode"
+        | "BotMemoryMode"
+        | "BotThreadKind"
+        | "BotTaskState"
+        | "BotItemStatus"
+        | "BotRoutineTriggerKind"
+        | "BotRoutineSessionMode"
+        | "BotRoutineMissedPolicy"
+        | "BotRoutineRunStatus"
+        | "InitiatorKind"
+        | "BotAvatarConfig"
+        | "BotBackupModel"
+        | "BotToolGrants"
+        | "BotNotifyPolicy"
+        | "BotItemQuestion"
+        | "BotSummary"
+        | "BotDetail"
+        | "BotTaskSummary"
+        | "BotItemSummary"
+        | "BotRoutineSummary"
+        | "BotRoutineRunSummary"
+        | "BotEstopStatus"
+        | "BotLearningId"
+        | "BotLearningKind"
+        | "BotLearningStatus"
+        | "BotLearningProposal"
+        | "BotSkillSummary"
+        | "BotConnectorId"
+        | "BotConnectorEventId"
+        | "BotConnectorKind"
+        | "BotConnectorTransport"
+        | "BotConnectorConnectionState"
+        | "BotConnectorPairingStatus"
+        | "BotConnectorDirection"
+        | "BotConnectorEventStatus"
+        | "BotConnectorSummary"
+        | "BotConnectorEventSummary"
+        | "BotConnectorPairingSummary"
+        | "BotChannelId"
+        | "BotChannelMessageId"
+        | "BotChannelAuthorKind"
+        | "BotChannelSummary"
+        | "BotChannelMessage" => DartModule::Domain,
 
         "HostStatusResult"
         | "RelayAcknowledgeParams"
@@ -1003,7 +1230,95 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "TerminalCloseParams"
         | "TerminalCloseResult"
         | "TerminalOutputNotification"
-        | "TerminalExitNotification" => DartModule::Methods,
+        | "TerminalExitNotification"
+        | "BotListParams"
+        | "BotListResult"
+        | "BotGetParams"
+        | "BotGetResult"
+        | "BotCreateParams"
+        | "BotCreateResult"
+        | "BotUpdateParams"
+        | "BotUpdateResult"
+        | "BotDeleteParams"
+        | "BotDeleteResult"
+        | "BotDocReadParams"
+        | "BotDocReadResult"
+        | "BotDocWriteParams"
+        | "BotDocWriteResult"
+        | "BotTaskListParams"
+        | "BotTaskListResult"
+        | "BotTaskCreateParams"
+        | "BotTaskCreateResult"
+        | "BotTaskArchiveParams"
+        | "BotTaskArchiveResult"
+        | "BotItemListParams"
+        | "BotItemListResult"
+        | "BotItemAnswerParams"
+        | "BotItemAnswerResult"
+        | "BotItemSnoozeParams"
+        | "BotItemSnoozeResult"
+        | "BotRoutineListParams"
+        | "BotRoutineListResult"
+        | "BotRoutineUpsertParams"
+        | "BotRoutineUpsertResult"
+        | "BotRoutineToggleParams"
+        | "BotRoutineToggleResult"
+        | "BotRoutineIdParams"
+        | "BotRoutineRunNowResult"
+        | "BotRoutineDeleteResult"
+        | "BotEstopSetParams"
+        | "HostDesktopActivityParams"
+        | "HostDesktopActivityResult"
+        | "BotChangedParams"
+        | "BotTaskChangedParams"
+        | "BotItemChangedParams"
+        | "BotRoutineRunChangedParams"
+        | "BotEstopChangedParams"
+        | "BotLearningListParams"
+        | "BotLearningListResult"
+        | "BotLearningReviewParams"
+        | "BotLearningReviewResult"
+        | "BotLearningDecideParams"
+        | "BotLearningDecideResult"
+        | "BotLearningClearGuardsParams"
+        | "BotLearningClearGuardsResult"
+        | "BotSkillListParams"
+        | "BotSkillListResult"
+        | "BotSkillDeleteParams"
+        | "BotSkillDeleteResult"
+        | "BotLearningChangedParams"
+        | "BotConnectorListParams"
+        | "BotConnectorListResult"
+        | "BotConnectorUpsertParams"
+        | "BotConnectorUpsertResult"
+        | "BotConnectorDeleteParams"
+        | "BotConnectorDeleteResult"
+        | "BotConnectorTestParams"
+        | "BotConnectorTestResult"
+        | "BotConnectorEventsParams"
+        | "BotConnectorEventsResult"
+        | "BotConnectorDispatchInboundParams"
+        | "BotConnectorDispatchInboundResult"
+        | "BotConnectorChangedParams"
+        | "BotConnectorPairingListParams"
+        | "BotConnectorPairingListResult"
+        | "BotConnectorPairingResolveParams"
+        | "BotConnectorPairingResolveResult"
+        | "BotConnectorPairingChangedParams"
+        | "BotChannelListParams"
+        | "BotChannelListResult"
+        | "BotChannelCreateParams"
+        | "BotChannelCreateResult"
+        | "BotChannelUpdateParams"
+        | "BotChannelUpdateResult"
+        | "BotChannelDeleteParams"
+        | "BotChannelDeleteResult"
+        | "BotChannelMessagesParams"
+        | "BotChannelMessagesResult"
+        | "BotChannelSendParams"
+        | "BotChannelSendResult"
+        | "BotChannelChangedParams"
+        | "BotChannelMessageAppendedParams" => DartModule::Methods,
 
         "RelayHealthResponse"
         | "RelayProbeStatus"
@@ -1258,7 +1573,7 @@ pub fn generate_dart_files() -> Result<Vec<GeneratedFile>, SchemaExportError> {
 
     for module in DartModule::ALL {
         let defs = by_module.get(&module).map(Vec::as_slice).unwrap_or(&[]);
-        let rendered = render_dart_module(module, defs, &def_kinds)?;
+        let rendered = render_dart_module(module, defs, &def_kinds, &lowered)?;
         files.push(GeneratedFile {
             relative_path: format!("{DART_SRC_RELATIVE_DIR}/{}", module.file_name()),
             contents: rendered,
@@ -2352,6 +2667,32 @@ fn render_dart_constants() -> String {
         ("terminalWrite", shared::TERMINAL_WRITE),
         ("terminalResize", shared::TERMINAL_RESIZE),
         ("terminalClose", shared::TERMINAL_CLOSE),
+        ("botList", shared::BOT_LIST),
+        ("botGet", shared::BOT_GET),
+        ("botTaskList", shared::BOT_TASK_LIST),
+        ("botTaskCreate", shared::BOT_TASK_CREATE),
+        ("botTaskArchive", shared::BOT_TASK_ARCHIVE),
+        ("botItemList", shared::BOT_ITEM_LIST),
+        ("botItemAnswer", shared::BOT_ITEM_ANSWER),
+        ("botItemSnooze", shared::BOT_ITEM_SNOOZE),
+        ("botRoutineList", shared::BOT_ROUTINE_LIST),
+        ("botRoutineRunNow", shared::BOT_ROUTINE_RUN_NOW),
+        ("botRoutineToggle", shared::BOT_ROUTINE_TOGGLE),
+        ("botEstopGet", shared::BOT_ESTOP_GET),
+        ("botEstopSet", shared::BOT_ESTOP_SET),
+        ("botLearningList", shared::BOT_LEARNING_LIST),
+        ("botLearningDecide", shared::BOT_LEARNING_DECIDE),
+        (
+            "botConnectorPairingList",
+            shared::BOT_CONNECTOR_PAIRING_LIST,
+        ),
+        (
+            "botConnectorPairingResolve",
+            shared::BOT_CONNECTOR_PAIRING_RESOLVE,
+        ),
+        ("botChannelList", shared::BOT_CHANNEL_LIST),
+        ("botChannelMessages", shared::BOT_CHANNEL_MESSAGES),
+        ("botChannelSend", shared::BOT_CHANNEL_SEND),
     ];
     writeln!(
         out,
@@ -2394,6 +2735,25 @@ fn render_dart_constants() -> String {
         ("capabilitiesChanged", notifications::CAPABILITIES_CHANGED),
         ("terminalOutput", notifications::TERMINAL_OUTPUT),
         ("terminalExit", notifications::TERMINAL_EXIT),
+        ("botChanged", notifications::BOT_CHANGED),
+        ("botTaskChanged", notifications::BOT_TASK_CHANGED),
+        ("botItemChanged", notifications::BOT_ITEM_CHANGED),
+        (
+            "botRoutineRunChanged",
+            notifications::BOT_ROUTINE_RUN_CHANGED,
+        ),
+        ("botEstopChanged", notifications::BOT_ESTOP_CHANGED),
+        ("botLearningChanged", notifications::BOT_LEARNING_CHANGED),
+        ("botConnectorChanged", notifications::BOT_CONNECTOR_CHANGED),
+        (
+            "botConnectorPairingChanged",
+            notifications::BOT_CONNECTOR_PAIRING_CHANGED,
+        ),
+        ("botChannelChanged", notifications::BOT_CHANNEL_CHANGED),
+        (
+            "botChannelMessageAppended",
+            notifications::BOT_CHANNEL_MESSAGE_APPENDED,
+        ),
     ];
     writeln!(
         out,
@@ -2460,6 +2820,35 @@ fn render_dart_constants() -> String {
         ("usageSummary", desktop_only::USAGE_SUMMARY),
         ("agentDefaultsGet", desktop_only::AGENT_DEFAULTS_GET),
         ("agentDefaultsSet", desktop_only::AGENT_DEFAULTS_SET),
+        ("botCreate", desktop_only::BOT_CREATE),
+        ("botUpdate", desktop_only::BOT_UPDATE),
+        ("botDelete", desktop_only::BOT_DELETE),
+        ("botSoulRead", desktop_only::BOT_SOUL_READ),
+        ("botSoulWrite", desktop_only::BOT_SOUL_WRITE),
+        ("botMemoryRead", desktop_only::BOT_MEMORY_READ),
+        ("botMemoryWrite", desktop_only::BOT_MEMORY_WRITE),
+        ("botRoutineUpsert", desktop_only::BOT_ROUTINE_UPSERT),
+        ("botRoutineDelete", desktop_only::BOT_ROUTINE_DELETE),
+        ("hostDesktopActivity", desktop_only::HOST_DESKTOP_ACTIVITY),
+        ("botLearningReview", desktop_only::BOT_LEARNING_REVIEW),
+        (
+            "botLearningClearGuards",
+            desktop_only::BOT_LEARNING_CLEAR_GUARDS,
+        ),
+        ("botSkillList", desktop_only::BOT_SKILL_LIST),
+        ("botSkillDelete", desktop_only::BOT_SKILL_DELETE),
+        ("botConnectorList", desktop_only::BOT_CONNECTOR_LIST),
+        ("botConnectorUpsert", desktop_only::BOT_CONNECTOR_UPSERT),
+        ("botConnectorDelete", desktop_only::BOT_CONNECTOR_DELETE),
+        ("botConnectorTest", desktop_only::BOT_CONNECTOR_TEST),
+        ("botConnectorEvents", desktop_only::BOT_CONNECTOR_EVENTS),
+        (
+            "botConnectorDispatchInbound",
+            desktop_only::BOT_CONNECTOR_DISPATCH_INBOUND,
+        ),
+        ("botChannelCreate", desktop_only::BOT_CHANNEL_CREATE),
+        ("botChannelUpdate", desktop_only::BOT_CHANNEL_UPDATE),
+        ("botChannelDelete", desktop_only::BOT_CHANNEL_DELETE),
     ];
     writeln!(
         out,
@@ -2593,6 +2982,7 @@ fn render_dart_module(
     module: DartModule,
     defs: &[&IrDef],
     def_kinds: &BTreeMap<String, DefKind>,
+    all_defs: &BTreeMap<String, IrDef>,
 ) -> Result<String, SchemaExportError> {
     let mut imports: BTreeSet<String> = BTreeSet::new();
     let mut body = String::new();
@@ -2662,8 +3052,8 @@ fn render_dart_module(
             }
             IrDef::Enum(e) => render_dart_enum(&mut body, e),
             IrDef::UntaggedUnion(u) => render_dart_untagged_union(&mut body, u),
-            IrDef::Struct(s) => render_dart_struct(&mut body, s, def_kinds),
-            IrDef::TaggedUnion(u) => render_dart_tagged_union(&mut body, u, def_kinds),
+            IrDef::Struct(s) => render_dart_struct(&mut body, s, def_kinds, all_defs),
+            IrDef::TaggedUnion(u) => render_dart_tagged_union(&mut body, u, def_kinds, all_defs),
         }
     }
 
@@ -2786,7 +3176,12 @@ fn render_dart_untagged_union(out: &mut String, spec: &UntaggedUnionSpec) {
     writeln!(out, "}}").unwrap();
 }
 
-fn render_dart_struct(out: &mut String, spec: &StructSpec, def_kinds: &BTreeMap<String, DefKind>) {
+fn render_dart_struct(
+    out: &mut String,
+    spec: &StructSpec,
+    def_kinds: &BTreeMap<String, DefKind>,
+    all_defs: &BTreeMap<String, IrDef>,
+) {
     write_dart_doc(out, spec.doc.as_deref(), "");
     if let Some(parent) = &spec.parent_sealed {
         writeln!(out, "final class {} extends {parent} {{", spec.name).unwrap();
@@ -2800,7 +3195,7 @@ fn render_dart_struct(out: &mut String, spec: &StructSpec, def_kinds: &BTreeMap<
     } else {
         writeln!(out, "  const {}({{", spec.name).unwrap();
         for f in &spec.fields {
-            let param = ctor_param_expr(&spec.name, f);
+            let param = ctor_param_expr(&spec.name, f, all_defs);
             writeln!(out, "    {param},").unwrap();
         }
         writeln!(out, "  }});").unwrap();
@@ -2819,7 +3214,7 @@ fn render_dart_struct(out: &mut String, spec: &StructSpec, def_kinds: &BTreeMap<
     } else {
         writeln!(out, "    return {}(", spec.name).unwrap();
         for f in &spec.fields {
-            let decode_expr = field_from_json_expr(f, def_kinds);
+            let decode_expr = field_from_json_expr(f, def_kinds, all_defs);
             writeln!(out, "      {}: {decode_expr},", f.dart_name).unwrap();
         }
         writeln!(out, "    );").unwrap();
@@ -2864,6 +3259,7 @@ fn render_dart_tagged_union(
     out: &mut String,
     spec: &TaggedUnionSpec,
     def_kinds: &BTreeMap<String, DefKind>,
+    all_defs: &BTreeMap<String, IrDef>,
 ) {
     let unknown_class = format!("{}Unknown", spec.name);
     let tag_prop = &spec.tag_field;
@@ -2917,7 +3313,7 @@ fn render_dart_tagged_union(
         } else {
             writeln!(out, "  const {}({{", v.class_name).unwrap();
             for f in &v.fields {
-                let param = ctor_param_expr(&v.class_name, f);
+                let param = ctor_param_expr(&v.class_name, f, all_defs);
                 writeln!(out, "    {param},").unwrap();
             }
             writeln!(out, "  }});").unwrap();
@@ -2934,7 +3330,7 @@ fn render_dart_tagged_union(
         } else {
             writeln!(out, "    return {}(", v.class_name).unwrap();
             for f in &v.fields {
-                let decode_expr = field_from_json_expr(f, def_kinds);
+                let decode_expr = field_from_json_expr(f, def_kinds, all_defs);
                 writeln!(out, "      {}: {decode_expr},", f.dart_name).unwrap();
             }
             writeln!(out, "    );").unwrap();
@@ -3038,7 +3434,101 @@ fn render_dart_tagged_union(
     writeln!(out, "}}").unwrap();
 }
 
-fn ctor_param_expr(owner_name: &str, f: &FieldSpec) -> String {
+fn dart_field_default_expr(
+    f: &FieldSpec,
+    all_defs: &BTreeMap<String, IrDef>,
+    allow_struct_default: bool,
+) -> Option<String> {
+    if f.nullable || f.deser_required {
+        return None;
+    }
+    match &f.ty {
+        DartType::Bool => {
+            let d = f
+                .default_value
+                .as_ref()
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(d.to_string())
+        }
+        DartType::List(inner) => Some(format!("const <{}>[]", inner.base_dart_name())),
+        DartType::Int => {
+            let num = f.default_value.as_ref()?.as_number()?;
+            if let Some(i) = num.as_i64() {
+                Some(i.to_string())
+            } else {
+                num.as_u64().map(|u| u.to_string())
+            }
+        }
+        DartType::Double => {
+            let d = f.default_value.as_ref()?.as_f64()?;
+            if !d.is_finite() {
+                return None;
+            }
+            if d.fract() == 0.0 {
+                Some(format!("{d:.1}"))
+            } else {
+                Some(d.to_string())
+            }
+        }
+        DartType::String => f.default_value.as_ref()?.as_str().map(dart_string_literal),
+        DartType::Ref(ref_name) => match all_defs.get(ref_name)? {
+            IrDef::TypedefString { .. } => {
+                f.default_value.as_ref()?.as_str().map(dart_string_literal)
+            }
+            IrDef::Enum(enum_spec) => {
+                let wire = f.default_value.as_ref()?.as_str()?;
+                let (dart_ident, _) = enum_spec.variants.iter().find(|(_, w)| w == wire)?;
+                Some(format!("{ref_name}.{dart_ident}"))
+            }
+            IrDef::Struct(struct_spec) if allow_struct_default => {
+                let default_obj = f.default_value.as_ref()?.as_object()?;
+                if struct_matches_const_default_ctor(struct_spec, default_obj, all_defs) {
+                    Some(format!("const {ref_name}()"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        DartType::Any => None,
+    }
+}
+
+fn struct_matches_const_default_ctor(
+    spec: &StructSpec,
+    default_obj: &Map<String, Value>,
+    all_defs: &BTreeMap<String, IrDef>,
+) -> bool {
+    // Every field on the target struct must be optional in its Dart `const` constructor.
+    for sf in &spec.fields {
+        let is_optional = sf.nullable
+            || (sf.ty == DartType::Any && !sf.deser_required)
+            || dart_field_default_expr(sf, all_defs, false).is_some();
+        if !is_optional {
+            return false;
+        }
+    }
+    // Every key present in the schema default object must match the target field's Dart default.
+    for (k, v) in default_obj {
+        let Some(sf) = spec.fields.iter().find(|f| f.json_name == *k) else {
+            return false;
+        };
+        let matches = match v {
+            Value::Null => sf.nullable,
+            Value::Array(arr) if arr.is_empty() => {
+                matches!(sf.ty, DartType::List(_)) && !sf.deser_required
+            }
+            other => sf.default_value.as_ref() == Some(other),
+        };
+        if !matches {
+            return false;
+        }
+    }
+    true
+}
+
+fn ctor_param_expr(owner_name: &str, f: &FieldSpec, all_defs: &BTreeMap<String, IrDef>) -> String {
     // Provide ergonomic defaults for canonical envelope/payload discriminators & versions.
     match (owner_name, f.json_name.as_str()) {
         ("RpcRequest" | "RpcSuccess" | "RpcFailure" | "RpcNotification", "jsonrpc") => {
@@ -3074,32 +3564,20 @@ fn ctor_param_expr(owner_name: &str, f: &FieldSpec) -> String {
         return format!("this.{}", f.dart_name);
     }
 
-    if !f.deser_required {
-        match &f.ty {
-            DartType::Bool => {
-                let d = f
-                    .default_value
-                    .as_ref()
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                return format!("this.{} = {d}", f.dart_name);
-            }
-            DartType::List(inner) => {
-                return format!(
-                    "this.{} = const <{}>[]",
-                    f.dart_name,
-                    inner.base_dart_name()
-                );
-            }
-            _ => {}
-        }
+    if let Some(default_expr) = dart_field_default_expr(f, all_defs, true) {
+        return format!("this.{} = {default_expr}", f.dart_name);
     }
 
     format!("required this.{}", f.dart_name)
 }
 
-fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) -> String {
+fn field_from_json_expr(
+    f: &FieldSpec,
+    def_kinds: &BTreeMap<String, DefKind>,
+    all_defs: &BTreeMap<String, IrDef>,
+) -> String {
     let key = dart_string_literal(&f.json_name);
+    let default_expr = dart_field_default_expr(f, all_defs, true);
     match &f.ty {
         DartType::Any => {
             if f.deser_required {
@@ -3114,6 +3592,8 @@ fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) ->
         DartType::String => {
             if f.nullable {
                 format!("readOptionalJsonString(json, {key})")
+            } else if let Some(d) = default_expr {
+                format!("readOptionalJsonString(json, {key}) ?? {d}")
             } else {
                 format!("readJsonString(json, {key})")
             }
@@ -3121,6 +3601,8 @@ fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) ->
         DartType::Int => {
             if f.nullable {
                 format!("readOptionalJsonInt(json, {key})")
+            } else if let Some(d) = default_expr {
+                format!("readOptionalJsonInt(json, {key}) ?? {d}")
             } else {
                 format!("readJsonInt(json, {key})")
             }
@@ -3128,6 +3610,8 @@ fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) ->
         DartType::Double => {
             if f.nullable {
                 format!("readOptionalJsonDouble(json, {key})")
+            } else if let Some(d) = default_expr {
+                format!("readOptionalJsonDouble(json, {key}) ?? {d}")
             } else {
                 format!("readJsonDouble(json, {key})")
             }
@@ -3135,12 +3619,7 @@ fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) ->
         DartType::Bool => {
             if f.nullable {
                 format!("readOptionalJsonBool(json, {key})")
-            } else if !f.deser_required {
-                let d = f
-                    .default_value
-                    .as_ref()
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+            } else if let Some(d) = default_expr {
                 format!("readOptionalJsonBool(json, {key}) ?? {d}")
             } else {
                 format!("readJsonBool(json, {key})")
@@ -3150,6 +3629,8 @@ fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) ->
             Some(DefKind::TypedefString) => {
                 if f.nullable {
                     format!("readOptionalJsonString(json, {key})")
+                } else if let Some(d) = default_expr {
+                    format!("readOptionalJsonString(json, {key}) ?? {d}")
                 } else {
                     format!("readJsonString(json, {key})")
                 }
@@ -3157,6 +3638,8 @@ fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) ->
             Some(DefKind::Enum) => {
                 if f.nullable {
                     format!("readOptionalJsonEnum(json, {key}, {ref_name}.fromJson)")
+                } else if let Some(d) = default_expr {
+                    format!("readOptionalJsonEnum(json, {key}, {ref_name}.fromJson) ?? {d}")
                 } else {
                     format!("{ref_name}.fromJson(readJsonString(json, {key}))")
                 }
@@ -3164,6 +3647,8 @@ fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) ->
             Some(DefKind::Struct | DefKind::TaggedUnion | DefKind::UntaggedUnion) | None => {
                 if f.nullable {
                     format!("readOptionalJsonModel(json, {key}, {ref_name}.fromJson)")
+                } else if let Some(d) = default_expr {
+                    format!("readOptionalJsonModel(json, {key}, {ref_name}.fromJson) ?? {d}")
                 } else {
                     format!("{ref_name}.fromJson(readJsonObject(json, {key}))")
                 }

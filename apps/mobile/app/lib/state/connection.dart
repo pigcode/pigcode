@@ -650,7 +650,9 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     }
     if (profile.revoked) {
       _manualDisconnect = true;
-      await _teardownActiveConnection(clearHost: false);
+      // R10-P2-9: Transition `linkStatus` out of `ready` BEFORE closing the
+      // active RPC client so listeners such as `ApprovalNotifier` detach
+      // `_boundSessionId` before `rpc.close()` rejects in-flight RPCs.
       if (!_disposed) {
         state = state.copyWith(
           activeHostId: profile.hostId,
@@ -667,6 +669,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
           ),
         );
       }
+      await _teardownActiveConnection(clearHost: false);
       return false;
     }
 
@@ -834,7 +837,10 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     _connectGeneration += 1;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
-    await _teardownActiveConnection(clearHost: false);
+    // R9-P2-13 (D4-P2-3): Transition `linkStatus` to `disconnected` BEFORE
+    // closing the RPC client (matching `connectToHost`) so listeners such as
+    // `ApprovalNotifier` detach `_boundSessionId` before `rpc.close()` rejects
+    // any in-flight approval/question calls with closed-transport errors.
     if (!_disposed) {
       state = state.copyWith(
         linkStatus: SecureLinkStatus.disconnected,
@@ -845,6 +851,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
         reconnectAttempt: 0,
       );
     }
+    await _teardownActiveConnection(clearHost: false);
   }
 
   /// Handles `device.revoked` handshake frames or `DEVICE_REVOKED` RPC errors.
@@ -862,13 +869,11 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     final displayName =
         hostName ?? profile?.hostName ?? shortFingerprint(hostId);
 
-    if (state.activeHostId == hostId) {
-      await _teardownActiveConnection(clearHost: false);
-    }
-    await _closeWatcher(hostId);
-
+    // R10-P2-9: Transition `linkStatus` to `revoked` BEFORE closing RPC /
+    // watcher transports so `ApprovalNotifier` detaches `_boundSessionId`
+    // before `rpc.close()` rejects in-flight approval/question calls.
+    final stillActive = state.activeHostId == hostId;
     if (!_disposed) {
-      final stillActive = state.activeHostId == hostId;
       state = state.copyWith(
         activeHostId: stillActive ? hostId : state.activeHostId,
         activeHostName: stillActive ? displayName : state.activeHostName,
@@ -888,6 +893,11 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
         ),
       );
     }
+
+    if (stillActive) {
+      await _teardownActiveConnection(clearHost: false);
+    }
+    await _closeWatcher(hostId);
   }
 
   /// Dismisses the top-level revoked host alert banner.
@@ -923,6 +933,15 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     final generation = ++_connectGeneration;
+    if (!_disposed) {
+      state = state.copyWith(
+        linkStatus: SecureLinkStatus.connecting,
+        clearActiveChannel: true,
+        clearWelcome: true,
+        clearHostStatus: true,
+        reconnecting: false,
+      );
+    }
     await _teardownActiveConnection(clearHost: false);
 
     if (_disposed ||
@@ -930,6 +949,15 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
         (pairingGeneration != null &&
             (_pairingCancelled || pairingGeneration != _pairingGeneration))) {
       await driver.close('superseded');
+      if (!_disposed && generation == _connectGeneration) {
+        state = state.copyWith(
+          linkStatus: SecureLinkStatus.disconnected,
+          clearActiveChannel: true,
+          clearWelcome: true,
+          clearHostStatus: true,
+          reconnecting: false,
+        );
+      }
       return false;
     }
 
@@ -986,13 +1014,13 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
           handleDeviceRevoked(profile.hostId, hostName: profile.hostName),
         );
       } else if (linkState.status == SecureLinkStatus.incompatible) {
-        unawaited(_teardownActiveConnection(clearHost: false));
         state = state.copyWith(
           linkStatus: SecureLinkStatus.incompatible,
           clearActiveChannel: true,
           reconnecting: false,
           errorMessage: linkState.disconnectReason ?? '协议版本不兼容。',
         );
+        unawaited(_teardownActiveConnection(clearHost: false));
       } else if (linkState.status == SecureLinkStatus.disconnected) {
         _handleUnexpectedDisconnect(
           hostId: profile.hostId,
@@ -1067,7 +1095,6 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     if (_disposed || generation != _connectGeneration || _manualDisconnect) {
       return;
     }
-    unawaited(_teardownActiveConnection(clearHost: false));
     state = state.copyWith(
       linkStatus: SecureLinkStatus.disconnected,
       clearActiveChannel: true,
@@ -1076,6 +1103,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
           ? '连接已断开（$reason），正在尝试重连…'
           : '连接已断开，正在尝试重连…',
     );
+    unawaited(_teardownActiveConnection(clearHost: false));
     _scheduleReconnect(hostId);
   }
 

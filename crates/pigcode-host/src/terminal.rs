@@ -739,6 +739,11 @@ async fn resolve_terminal_cwd(
             project.id.0
         )));
     }
+    if storage.is_project_bot_home(&project.id).await? == Some(true) {
+        return Err(RemoteTerminalError::Forbidden(
+            "cannot open terminal in an internal Bot home project".to_owned(),
+        ));
+    }
 
     let (cwd, cwd_label, resolved_wt) = if let Some(wt_id) = worktree_id {
         let wt = storage
@@ -754,6 +759,12 @@ async fn resolve_terminal_cwd(
         if wt.status != WorktreeStatus::Active {
             return Err(RemoteTerminalError::Conflict(format!(
                 "worktree `{}` is deleted",
+                wt_id.0
+            )));
+        }
+        if storage.is_worktree_owned_by_bot(wt_id).await? {
+            return Err(RemoteTerminalError::Forbidden(format!(
+                "worktree `{}` is isolated to a Bot and cannot be opened in a remote terminal",
                 wt_id.0
             )));
         }
