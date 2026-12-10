@@ -338,6 +338,35 @@ enum BotChannelAuthorKind {
   String toJson() => wireValue;
 }
 
+/// Durable lifecycle status of a single Bot dispatch triggered by a group channel message.
+enum BotChannelDispatchStatus {
+  queued('queued'),
+  running('running'),
+  completed('completed'),
+  failed('failed'),
+  skipped('skipped'),
+  interrupted('interrupted'),
+  unknown('unknown');
+
+  const BotChannelDispatchStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static BotChannelDispatchStatus fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Git Worktree isolation mode for Bot code side tasks bound to a Git project.
 enum BotCodeWorktreeMode {
   auto('auto'),
@@ -2814,6 +2843,111 @@ final class BotBackupModel {
   String toString() => 'BotBackupModel(agentId: $agentId, effort: $effort, instanceId: $instanceId, modelId: $modelId)';
 }
 
+/// Durable per-message, per-Bot dispatch status record inside a multi-Bot group channel.
+final class BotChannelDispatch {
+  const BotChannelDispatch({
+    required this.botId,
+    required this.botName,
+    required this.channelId,
+    required this.createdAt,
+    required this.hostId,
+    required this.id,
+    this.reason,
+    this.replyMessageId,
+    this.runId,
+    required this.sourceMessageId,
+    required this.status,
+    this.threadId,
+    required this.updatedAt,
+  });
+
+  factory BotChannelDispatch.fromJson(Map<String, Object?> json) {
+    return BotChannelDispatch(
+      botId: readJsonString(json, 'botId'),
+      botName: readJsonString(json, 'botName'),
+      channelId: readJsonString(json, 'channelId'),
+      createdAt: readJsonString(json, 'createdAt'),
+      hostId: readJsonString(json, 'hostId'),
+      id: readJsonString(json, 'id'),
+      reason: readOptionalJsonString(json, 'reason'),
+      replyMessageId: readOptionalJsonString(json, 'replyMessageId'),
+      runId: readOptionalJsonString(json, 'runId'),
+      sourceMessageId: readJsonString(json, 'sourceMessageId'),
+      status: BotChannelDispatchStatus.fromJson(readJsonString(json, 'status')),
+      threadId: readOptionalJsonString(json, 'threadId'),
+      updatedAt: readJsonString(json, 'updatedAt'),
+    );
+  }
+
+  final BotId botId;
+  final String botName;
+  final BotChannelId channelId;
+  final String createdAt;
+  final HostId hostId;
+  final String id;
+  final String? reason;
+  final BotChannelMessageId? replyMessageId;
+  final RunId? runId;
+  final BotChannelMessageId sourceMessageId;
+  final BotChannelDispatchStatus status;
+  final ThreadId? threadId;
+  final String updatedAt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        'botName': botName,
+        'channelId': channelId,
+        'createdAt': createdAt,
+        'hostId': hostId,
+        'id': id,
+        if (reason != null) 'reason': reason,
+        if (replyMessageId != null) 'replyMessageId': replyMessageId,
+        if (runId != null) 'runId': runId,
+        'sourceMessageId': sourceMessageId,
+        'status': status.toJson(),
+        if (threadId != null) 'threadId': threadId,
+        'updatedAt': updatedAt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotChannelDispatch &&
+          botId == other.botId &&
+          botName == other.botName &&
+          channelId == other.channelId &&
+          createdAt == other.createdAt &&
+          hostId == other.hostId &&
+          id == other.id &&
+          reason == other.reason &&
+          replyMessageId == other.replyMessageId &&
+          runId == other.runId &&
+          sourceMessageId == other.sourceMessageId &&
+          status == other.status &&
+          threadId == other.threadId &&
+          updatedAt == other.updatedAt);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        botName.hashCode,
+        channelId.hashCode,
+        createdAt.hashCode,
+        hostId.hashCode,
+        id.hashCode,
+        reason.hashCode,
+        replyMessageId.hashCode,
+        runId.hashCode,
+        sourceMessageId.hashCode,
+        status.hashCode,
+        threadId.hashCode,
+        updatedAt.hashCode,
+      );
+
+  @override
+  String toString() => 'BotChannelDispatch(botId: $botId, botName: $botName, channelId: $channelId, createdAt: $createdAt, hostId: $hostId, id: $id, reason: $reason, replyMessageId: $replyMessageId, runId: $runId, sourceMessageId: $sourceMessageId, status: $status, threadId: $threadId, updatedAt: $updatedAt)';
+}
+
 /// Single persisted message inside a multi-Bot group chat channel.
 final class BotChannelMessage {
   const BotChannelMessage({
@@ -2822,6 +2956,7 @@ final class BotChannelMessage {
     required this.authorName,
     required this.channelId,
     required this.createdAt,
+    this.dispatches = const <BotChannelDispatch>[],
     this.handoffDepth = 0,
     required this.hostId,
     required this.id,
@@ -2837,6 +2972,7 @@ final class BotChannelMessage {
       authorName: readJsonString(json, 'authorName'),
       channelId: readJsonString(json, 'channelId'),
       createdAt: readJsonString(json, 'createdAt'),
+      dispatches: readOptionalJsonList<BotChannelDispatch>(json, 'dispatches', (item) => BotChannelDispatch.fromJson(coerceJsonObject(item, 'dispatches'))) ?? const <BotChannelDispatch>[],
       handoffDepth: readOptionalJsonInt(json, 'handoffDepth') ?? 0,
       hostId: readJsonString(json, 'hostId'),
       id: readJsonString(json, 'id'),
@@ -2851,6 +2987,7 @@ final class BotChannelMessage {
   final String authorName;
   final BotChannelId channelId;
   final String createdAt;
+  final List<BotChannelDispatch> dispatches;
   final int handoffDepth;
   final HostId hostId;
   final BotChannelMessageId id;
@@ -2864,6 +3001,7 @@ final class BotChannelMessage {
         'authorName': authorName,
         'channelId': channelId,
         'createdAt': createdAt,
+        if (dispatches.isNotEmpty) 'dispatches': dispatches.map((item) => item.toJson()).toList(),
         'handoffDepth': handoffDepth,
         'hostId': hostId,
         'id': id,
@@ -2881,6 +3019,7 @@ final class BotChannelMessage {
           authorName == other.authorName &&
           channelId == other.channelId &&
           createdAt == other.createdAt &&
+          jsonDeepEquals(dispatches, other.dispatches) &&
           handoffDepth == other.handoffDepth &&
           hostId == other.hostId &&
           id == other.id &&
@@ -2895,6 +3034,7 @@ final class BotChannelMessage {
         authorName.hashCode,
         channelId.hashCode,
         createdAt.hashCode,
+        jsonDeepHash(dispatches),
         handoffDepth.hashCode,
         hostId.hashCode,
         id.hashCode,
@@ -2904,7 +3044,7 @@ final class BotChannelMessage {
       );
 
   @override
-  String toString() => 'BotChannelMessage(authorBotId: $authorBotId, authorKind: $authorKind, authorName: $authorName, channelId: $channelId, createdAt: $createdAt, handoffDepth: $handoffDepth, hostId: $hostId, id: $id, mentionedBotIds: $mentionedBotIds, runId: $runId, text: $text)';
+  String toString() => 'BotChannelMessage(authorBotId: $authorBotId, authorKind: $authorKind, authorName: $authorName, channelId: $channelId, createdAt: $createdAt, dispatches: $dispatches, handoffDepth: $handoffDepth, hostId: $hostId, id: $id, mentionedBotIds: $mentionedBotIds, runId: $runId, text: $text)';
 }
 
 /// Summary & configuration of a multi-Bot group chat channel.
@@ -5441,6 +5581,7 @@ final class ProjectSummary {
     this.archivedAt,
     required this.createdAt,
     required this.id,
+    this.isGit,
     required this.name,
     this.rootPath,
   });
@@ -5450,6 +5591,7 @@ final class ProjectSummary {
       archivedAt: readOptionalJsonString(json, 'archivedAt'),
       createdAt: readJsonString(json, 'createdAt'),
       id: readJsonString(json, 'id'),
+      isGit: readOptionalJsonBool(json, 'isGit'),
       name: readJsonString(json, 'name'),
       rootPath: readOptionalJsonString(json, 'rootPath'),
     );
@@ -5458,6 +5600,7 @@ final class ProjectSummary {
   final String? archivedAt;
   final String createdAt;
   final ProjectId id;
+  final bool? isGit;
   final String name;
   final String? rootPath;
 
@@ -5465,6 +5608,7 @@ final class ProjectSummary {
         if (archivedAt != null) 'archivedAt': archivedAt,
         'createdAt': createdAt,
         'id': id,
+        if (isGit != null) 'isGit': isGit,
         'name': name,
         if (rootPath != null) 'rootPath': rootPath,
       };
@@ -5476,6 +5620,7 @@ final class ProjectSummary {
           archivedAt == other.archivedAt &&
           createdAt == other.createdAt &&
           id == other.id &&
+          isGit == other.isGit &&
           name == other.name &&
           rootPath == other.rootPath);
 
@@ -5484,12 +5629,13 @@ final class ProjectSummary {
         archivedAt.hashCode,
         createdAt.hashCode,
         id.hashCode,
+        isGit.hashCode,
         name.hashCode,
         rootPath.hashCode,
       );
 
   @override
-  String toString() => 'ProjectSummary(archivedAt: $archivedAt, createdAt: $createdAt, id: $id, name: $name, rootPath: $rootPath)';
+  String toString() => 'ProjectSummary(archivedAt: $archivedAt, createdAt: $createdAt, id: $id, isGit: $isGit, name: $name, rootPath: $rootPath)';
 }
 
 /// User answer submitted for a single `QuestionItem`.
@@ -7065,6 +7211,7 @@ sealed class HostEvent {
       'bot-connector-pairing-changed' => HostEventBotConnectorPairingChanged.fromJson(json),
       'bot-channel-changed' => HostEventBotChannelChanged.fromJson(json),
       'bot-channel-message-appended' => HostEventBotChannelMessageAppended.fromJson(json),
+      'bot-channel-dispatch-changed' => HostEventBotChannelDispatchChanged.fromJson(json),
       _ => HostEventUnknown(
         rawType: tag is String ? tag : 'unknown',
         rawJson: Map<String, Object?>.unmodifiable(json),
@@ -7841,6 +7988,40 @@ final class HostEventBotChannelMessageAppended extends HostEvent {
 
   @override
   String toString() => 'HostEventBotChannelMessageAppended(message: $message)';
+}
+
+final class HostEventBotChannelDispatchChanged extends HostEvent {
+  const HostEventBotChannelDispatchChanged({
+    required this.dispatch,
+  });
+
+  factory HostEventBotChannelDispatchChanged.fromJson(Map<String, Object?> json) {
+    return HostEventBotChannelDispatchChanged(
+      dispatch: BotChannelDispatch.fromJson(readJsonObject(json, 'dispatch')),
+    );
+  }
+
+  @override
+  String get type => 'bot-channel-dispatch-changed';
+  final BotChannelDispatch dispatch;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'bot-channel-dispatch-changed',
+        'dispatch': dispatch.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventBotChannelDispatchChanged &&
+          dispatch == other.dispatch);
+
+  @override
+  int get hashCode => dispatch.hashCode;
+
+  @override
+  String toString() => 'HostEventBotChannelDispatchChanged(dispatch: $dispatch)';
 }
 
 /// Forward-compatible fallback for unrecognized `HostEvent` variants.

@@ -92,7 +92,9 @@
       "bot.connector.pairingResolve",
       "bot.channel.list",
       "bot.channel.messages",
-      "bot.channel.send"
+      "bot.channel.send",
+      "bot.topic.new",
+      "bot.channel.retry"
     ],
     "notifications": [
       "project.changed",
@@ -115,7 +117,8 @@
       "bot.connector.changed",
       "bot.connector.pairingChanged",
       "bot.channel.changed",
-      "bot.channel.messageAppended"
+      "bot.channel.messageAppended",
+      "bot.channel.dispatchChanged"
     ],
     "desktopOnly": [
       "project.add",

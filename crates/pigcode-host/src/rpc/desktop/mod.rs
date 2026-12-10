@@ -23,10 +23,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 
 use pigcode_protocol::bots::{
-    BotChangedParams, BotChannelChangedParams, BotChannelMessageAppendedParams,
-    BotConnectorChangedParams, BotConnectorPairingChangedParams, BotEstopChangedParams,
-    BotItemChangedParams, BotLearningChangedParams, BotRoutineRunChangedParams,
-    BotTaskChangedParams,
+    BotChangedParams, BotChannelChangedParams, BotChannelDispatchChangedParams,
+    BotChannelMessageAppendedParams, BotConnectorChangedParams, BotConnectorPairingChangedParams,
+    BotEstopChangedParams, BotItemChangedParams, BotLearningChangedParams,
+    BotRoutineRunChangedParams, BotTaskChangedParams,
 };
 use pigcode_protocol::domain::{CommandId, DeviceId, DeviceRole, HostEvent, HostId, ThreadId};
 use pigcode_protocol::methods::{
@@ -264,7 +264,8 @@ impl DesktopRpcInner {
             | HostEvent::BotConnectorChanged { .. }
             | HostEvent::BotConnectorPairingChanged { .. }
             | HostEvent::BotChannelChanged { .. }
-            | HostEvent::BotChannelMessageAppended { .. } => None,
+            | HostEvent::BotChannelMessageAppended { .. }
+            | HostEvent::BotChannelDispatchChanged { .. } => None,
         };
 
         let recipients: Vec<(Uuid, PeerMessageSender)> = {
@@ -845,6 +846,8 @@ impl DesktopRpcDispatcher {
                 Box::pin(bots::bot_channel_messages(&self.inner, params))
             }
             shared::BOT_CHANNEL_SEND => Box::pin(bots::bot_channel_send(&self.inner, params)),
+            shared::BOT_CHANNEL_RETRY => Box::pin(bots::bot_channel_retry(&self.inner, params)),
+            shared::BOT_TOPIC_NEW => Box::pin(bots::bot_topic_new(&self.inner, params)),
             _ => return None,
         };
         Some(fut)
@@ -1025,6 +1028,12 @@ pub fn host_event_to_notification(event: &HostEvent) -> Result<RpcNotification, 
             notifications::BOT_CHANNEL_MESSAGE_APPENDED,
             &BotChannelMessageAppendedParams {
                 message: message.clone(),
+            },
+        ),
+        HostEvent::BotChannelDispatchChanged { dispatch } => RpcNotification::from_typed(
+            notifications::BOT_CHANNEL_DISPATCH_CHANGED,
+            &BotChannelDispatchChangedParams {
+                dispatch: dispatch.clone(),
             },
         ),
     }

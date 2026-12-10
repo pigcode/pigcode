@@ -17,17 +17,20 @@ use std::time::Duration;
 
 use pigcode_protocol::{
     BotChannelAuthorKind, BotChannelCreateParams, BotChannelCreateResult, BotChannelDeleteParams,
-    BotChannelDeleteResult, BotChannelId, BotChannelListParams, BotChannelListResult,
-    BotChannelMessage, BotChannelMessageId, BotChannelMessagesParams, BotChannelMessagesResult,
-    BotChannelSendParams, BotChannelSendResult, BotChannelSummary, BotChannelUpdateParams,
-    BotChannelUpdateResult, BotId, BotTaskState, BotThreadKind, HostEvent, InitiatorKind,
-    PermissionMode, RunId, ThreadEventPayload, ThreadId,
+    BotChannelDeleteResult, BotChannelDispatch, BotChannelDispatchStatus, BotChannelId,
+    BotChannelListParams, BotChannelListResult, BotChannelMessage, BotChannelMessageId,
+    BotChannelMessagesParams, BotChannelMessagesResult, BotChannelRetryParams,
+    BotChannelRetryResult, BotChannelSendParams, BotChannelSendResult, BotChannelSummary,
+    BotChannelUpdateParams, BotChannelUpdateResult, BotId, BotTaskState, BotThreadKind, HostEvent,
+    InitiatorKind, PermissionMode, RunId, RunStatus, ThreadEventPayload, ThreadId,
 };
 use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::agents::BoxFuture;
-use crate::storage::bot_channels::{NewBotChannel, NewBotChannelMessage, PatchBotChannel};
+use crate::storage::bot_channels::{
+    NewBotChannel, NewBotChannelMessage, PatchBotChannel, UpsertBotChannelDispatch,
+};
 use crate::storage::bots::permission_level_to_thread_mode;
 use crate::storage::{BotRecord, NewBotAuditEvent, NewBotSideThread};
 
@@ -225,14 +228,37 @@ pub fn resolve_channel_mentions(
     }
 
     let mut winners: Vec<(usize, usize)> = Vec::new();
-    for &(s, e, member_idx) in &raw_matches {
+    let mut start_offsets: Vec<usize> = raw_matches.iter().map(|&(s, _, _)| s).collect();
+    start_offsets.sort_unstable();
+    start_offsets.dedup();
+    for s in start_offsets {
         let max_end_at_pos = raw_matches
             .iter()
             .filter(|&&(os, _, _)| os == s)
             .map(|&(_, oe, _)| oe)
             .max()
-            .unwrap_or(e);
-        if e == max_end_at_pos {
+            .unwrap_or(s);
+        let mut tied_members: Vec<usize> = raw_matches
+            .iter()
+            .filter(|&&(os, oe, _)| os == s && oe == max_end_at_pos)
+            .map(|&(_, _, idx)| idx)
+            .collect();
+        tied_members.sort_unstable();
+        tied_members.dedup();
+        // BOT-07: If multiple channel members share the same display name (tied span) and the
+        // caller supplied explicit stable Bot IDs from the `@` picker, disambiguate to the
+        // explicitly selected Bot(s) instead of waking up the wrong same-named duplicate.
+        if tied_members.len() > 1 && !explicit.is_empty() {
+            let explicit_tied: Vec<usize> = tied_members
+                .iter()
+                .copied()
+                .filter(|&idx| explicit.contains(&members[idx].0))
+                .collect();
+            if !explicit_tied.is_empty() {
+                tied_members = explicit_tied;
+            }
+        }
+        for member_idx in tied_members {
             winners.push((s, member_idx));
         }
     }
@@ -590,15 +616,322 @@ impl BotService {
                 params.channel_id.0
             )));
         }
-        let messages = self
+        // Lazily reconcile any orphaned non-terminal dispatches in this channel before returning
+        // history so clients always observe authoritative terminal states after lag/restart.
+        self.reconcile_channel_dispatches(Some(params.channel_id.clone()), false)
+            .await;
+
+        let page = self
             .storage()
-            .list_bot_channel_messages(
+            .list_bot_channel_messages_page(
                 &self.host_id(),
                 params.channel_id,
                 params.limit.unwrap_or(100),
+                params.before_message_id,
             )
             .await?;
-        Ok(BotChannelMessagesResult { messages })
+        Ok(BotChannelMessagesResult {
+            messages: page.messages,
+            has_more: page.has_more,
+            next_before_message_id: page.next_before_message_id,
+        })
+    }
+
+    /// Reconciles durable `queued` / `running` rows in `bot_channel_dispatches` against the
+    /// authoritative `runs` + `thread_events` tables (run on Host startup and lazily on message
+    /// fetch) so crashes, Host restarts, or lagged broadcast events never leave stale "处理中" UI.
+    pub async fn reconcile_channel_dispatches(
+        &self,
+        channel_id: Option<BotChannelId>,
+        is_host_startup: bool,
+    ) {
+        let Ok(active) = self
+            .storage()
+            .list_active_bot_channel_dispatches(&self.host_id(), channel_id)
+            .await
+        else {
+            return;
+        };
+
+        for dispatch in active {
+            if !is_host_startup
+                && let Some(ref tid) = dispatch.thread_id
+                && let Some(ref rid) = dispatch.run_id
+                && self.scheduler().busy_run_for_thread(tid).as_ref() == Some(rid)
+            {
+                continue;
+            }
+
+            let Some(ref rid) = dispatch.run_id else {
+                if let Ok(updated) = self
+                    .storage()
+                    .upsert_bot_channel_dispatch(
+                        &self.host_id(),
+                        UpsertBotChannelDispatch {
+                            id: dispatch.id.clone(),
+                            channel_id: dispatch.channel_id.clone(),
+                            source_message_id: dispatch.source_message_id.clone(),
+                            bot_id: dispatch.bot_id.clone(),
+                            bot_name: dispatch.bot_name.clone(),
+                            thread_id: dispatch.thread_id.clone(),
+                            run_id: None,
+                            reply_message_id: dispatch.reply_message_id.clone(),
+                            status: BotChannelDispatchStatus::Interrupted,
+                            reason: Some("主机已重启，该次派发未启动".to_owned()),
+                        },
+                    )
+                    .await
+                {
+                    self.broadcast_event(HostEvent::BotChannelDispatchChanged {
+                        dispatch: updated,
+                    });
+                }
+                continue;
+            };
+
+            let run_record = self.storage().get_run(rid.clone()).await.ok().flatten();
+            let (next_status, reply_msg_id, reason) = match run_record.as_ref().map(|r| r.status) {
+                Some(RunStatus::Completed) => {
+                    // Check if reply message was already appended for this run.
+                    let existing_reply = self
+                        .storage()
+                        .find_bot_channel_reply_for_run(
+                            &self.host_id(),
+                            dispatch.channel_id.clone(),
+                            rid.clone(),
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(existing) = existing_reply {
+                        (BotChannelDispatchStatus::Completed, Some(existing.id), None)
+                    } else {
+                        let recovered_text = if let Some(ref tid) = dispatch.thread_id {
+                            self.collect_run_assistant_text(tid, rid).await
+                        } else {
+                            String::new()
+                        };
+                        if !recovered_text.is_empty() {
+                            if let Ok((msg, summary)) = self
+                                .storage()
+                                .append_bot_channel_message(
+                                    &self.host_id(),
+                                    NewBotChannelMessage {
+                                        id: BotChannelMessageId(format!(
+                                            "cmsg_{}",
+                                            Uuid::new_v4().simple()
+                                        )),
+                                        channel_id: dispatch.channel_id.clone(),
+                                        author_kind: BotChannelAuthorKind::Bot,
+                                        author_bot_id: Some(dispatch.bot_id.clone()),
+                                        author_name: dispatch.bot_name.clone(),
+                                        text: recovered_text,
+                                        mentioned_bot_ids: Vec::new(),
+                                        handoff_depth: 1,
+                                        run_id: Some(rid.clone()),
+                                    },
+                                )
+                                .await
+                            {
+                                let mid = msg.id.clone();
+                                self.broadcast_event(HostEvent::BotChannelMessageAppended {
+                                    message: msg,
+                                });
+                                if let Some(s) = summary {
+                                    self.broadcast_event(HostEvent::BotChannelChanged {
+                                        channel: s,
+                                        removed: false,
+                                    });
+                                }
+                                (BotChannelDispatchStatus::Completed, Some(mid), None)
+                            } else {
+                                (
+                                    BotChannelDispatchStatus::Completed,
+                                    None,
+                                    Some("已完成".to_owned()),
+                                )
+                            }
+                        } else {
+                            (
+                                BotChannelDispatchStatus::Completed,
+                                None,
+                                Some("已完成（无额外文字回复）".to_owned()),
+                            )
+                        }
+                    }
+                }
+                Some(RunStatus::Failed) => {
+                    let msg = run_record
+                        .as_ref()
+                        .and_then(|r| r.error_message.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "运行失败".to_owned());
+                    (BotChannelDispatchStatus::Failed, None, Some(msg))
+                }
+                Some(RunStatus::Interrupted) => {
+                    let msg = run_record
+                        .as_ref()
+                        .and_then(|r| r.error_message.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "运行已中断".to_owned());
+                    (BotChannelDispatchStatus::Interrupted, None, Some(msg))
+                }
+                _ => (
+                    BotChannelDispatchStatus::Interrupted,
+                    None,
+                    Some("主机已重启或运行已终止".to_owned()),
+                ),
+            };
+
+            if let Ok(Some(updated)) = self
+                .storage()
+                .transition_bot_channel_dispatch_for_run(
+                    &self.host_id(),
+                    dispatch.source_message_id.clone(),
+                    dispatch.bot_id.clone(),
+                    rid.clone(),
+                    next_status,
+                    reply_msg_id,
+                    reason,
+                )
+                .await
+            {
+                self.broadcast_event(HostEvent::BotChannelDispatchChanged { dispatch: updated });
+            }
+        }
+    }
+
+    async fn collect_run_assistant_text(&self, thread_id: &ThreadId, run_id: &RunId) -> String {
+        let mut collected = String::new();
+        let mut after_seq = 0u64;
+        loop {
+            let Ok(page) = self
+                .storage()
+                .catch_up_events(thread_id.clone(), after_seq, Some(200))
+                .await
+            else {
+                break;
+            };
+            if page.events.is_empty() {
+                break;
+            }
+            for ev in page.events {
+                after_seq = ev.seq;
+                if ev.run_id.as_ref() != Some(run_id) {
+                    continue;
+                }
+                if let ThreadEventPayload::MessageAssistant { text, .. } = ev.payload
+                    && !text.is_empty()
+                {
+                    if !collected.is_empty() {
+                        collected.push('\n');
+                    }
+                    collected.push_str(&text);
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+        collected.trim().to_owned()
+    }
+
+    /// Retries failed, skipped, or interrupted Bot dispatches on a channel message without ever
+    /// re-dispatching Bots that already completed or are still running (`bot.channel.retry`).
+    pub async fn retry_bot_channel_dispatch(
+        &self,
+        params: BotChannelRetryParams,
+    ) -> Result<BotChannelRetryResult, BotError> {
+        let Some(channel) = self
+            .storage()
+            .get_bot_channel(&self.host_id(), params.channel_id.clone())
+            .await?
+        else {
+            return Err(BotError::NotFound(format!(
+                "channel `{}` not found",
+                params.channel_id.0
+            )));
+        };
+        let Some(source_msg) = self
+            .storage()
+            .get_bot_channel_message(
+                &self.host_id(),
+                channel.id.clone(),
+                params.message_id.clone(),
+            )
+            .await?
+        else {
+            return Err(BotError::NotFound(format!(
+                "channel message `{}` not found",
+                params.message_id.0
+            )));
+        };
+
+        self.reconcile_channel_dispatches(Some(channel.id.clone()), false)
+            .await;
+
+        let existing_dispatches = self
+            .storage()
+            .list_bot_channel_dispatches_for_message(&self.host_id(), source_msg.id.clone())
+            .await?;
+
+        let target_ids: Vec<BotId> = if let Some(ref specific_bot) = params.bot_id {
+            let Some(existing) = existing_dispatches
+                .iter()
+                .find(|d| &d.bot_id == specific_bot)
+            else {
+                return Err(BotError::NotFound(format!(
+                    "dispatch for bot `{}` on message `{}` not found",
+                    specific_bot.0, source_msg.id.0
+                )));
+            };
+            if !existing.status.can_retry() {
+                return Err(BotError::Conflict(format!(
+                    "bot `{}` 派发状态为 {:?}，无需重试",
+                    existing.bot_name, existing.status
+                )));
+            }
+            vec![specific_bot.clone()]
+        } else {
+            existing_dispatches
+                .iter()
+                .filter(|d| d.status.can_retry())
+                .map(|d| d.bot_id.clone())
+                .collect()
+        };
+
+        if target_ids.is_empty() {
+            return Ok(BotChannelRetryResult {
+                dispatches: existing_dispatches,
+            });
+        }
+
+        let member_records = self.load_channel_member_records(&channel).await?;
+        let roster: Vec<(BotId, String, String)> = member_records
+            .iter()
+            .map(|b| (b.id.clone(), b.slug.clone(), b.name.clone()))
+            .collect();
+
+        let (_dispatched, _skipped, updated_dispatches) = self
+            .dispatch_channel_targets(
+                &channel,
+                &source_msg.id,
+                &member_records,
+                &roster,
+                &target_ids,
+                &source_msg.author_name,
+                &source_msg.text,
+                source_msg.handoff_depth,
+                InitiatorKind::Channel,
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        Ok(BotChannelRetryResult {
+            dispatches: updated_dispatches,
+        })
     }
 
     /// Posts a user message to a multi-Bot group channel and deterministically dispatches runs ONLY
@@ -676,12 +1009,14 @@ impl BotService {
                 skipped_reasons: vec![
                     "未 @ 指定成员 Bot 且频道未设置默认主协调 Bot，消息已记录但未自动广播。".into(),
                 ],
+                dispatches: Vec::new(),
             });
         }
 
-        let (dispatched_bot_ids, skipped_reasons) = self
+        let (dispatched_bot_ids, skipped_reasons, dispatches) = self
             .dispatch_channel_targets(
                 &channel,
+                &message.id,
                 &member_records,
                 &roster,
                 &target_ids,
@@ -695,10 +1030,13 @@ impl BotService {
             )
             .await;
 
+        let mut message = message;
+        message.dispatches = dispatches.clone();
         Ok(BotChannelSendResult {
             message,
             dispatched_bot_ids,
             skipped_reasons,
+            dispatches,
         })
     }
 
@@ -718,9 +1056,55 @@ impl BotService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn record_and_broadcast_dispatch(
+        &self,
+        channel_id: &BotChannelId,
+        source_message_id: &BotChannelMessageId,
+        bot_id: &BotId,
+        bot_name: &str,
+        thread_id: Option<ThreadId>,
+        run_id: Option<RunId>,
+        reply_message_id: Option<BotChannelMessageId>,
+        status: BotChannelDispatchStatus,
+        reason: Option<String>,
+    ) -> Option<BotChannelDispatch> {
+        match self
+            .storage()
+            .upsert_bot_channel_dispatch(
+                &self.host_id(),
+                UpsertBotChannelDispatch {
+                    id: format!("cdsp_{}", Uuid::new_v4().simple()),
+                    channel_id: channel_id.clone(),
+                    source_message_id: source_message_id.clone(),
+                    bot_id: bot_id.clone(),
+                    bot_name: bot_name.to_owned(),
+                    thread_id,
+                    run_id,
+                    reply_message_id,
+                    status,
+                    reason,
+                },
+            )
+            .await
+        {
+            Ok(dispatch) => {
+                self.broadcast_event(HostEvent::BotChannelDispatchChanged {
+                    dispatch: dispatch.clone(),
+                });
+                Some(dispatch)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to persist bot channel dispatch status");
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_channel_targets<'a>(
         &'a self,
         channel: &'a BotChannelSummary,
+        source_message_id: &'a BotChannelMessageId,
         member_records: &'a [BotRecord],
         roster: &'a [(BotId, String, String)],
         target_ids: &'a [BotId],
@@ -731,14 +1115,38 @@ impl BotService {
         root_run_id: Option<RunId>,
         permission_cap: Option<PermissionMode>,
         policy_cap: Option<HandoffPolicyCap>,
-    ) -> BoxFuture<'a, (Vec<BotId>, Vec<String>)> {
+    ) -> BoxFuture<'a, (Vec<BotId>, Vec<String>, Vec<BotChannelDispatch>)> {
         Box::pin(async move {
             let mut dispatched = Vec::new();
             let mut skipped = Vec::new();
+            let mut dispatches = Vec::new();
 
             if self.estop_status().engaged {
-                skipped.push("全局急停 (ESTOP) 已激活，跳过频道派发".into());
-                return (dispatched, skipped);
+                let reason = "全局急停 (ESTOP) 已激活，跳过频道派发".to_owned();
+                skipped.push(reason.clone());
+                for target_id in target_ids {
+                    let bot_name = member_records
+                        .iter()
+                        .find(|b| &b.id == target_id)
+                        .map_or_else(|| target_id.0.clone(), |b| b.name.clone());
+                    if let Some(d) = self
+                        .record_and_broadcast_dispatch(
+                            &channel.id,
+                            source_message_id,
+                            target_id,
+                            &bot_name,
+                            None,
+                            None,
+                            None,
+                            BotChannelDispatchStatus::Skipped,
+                            Some(reason.clone()),
+                        )
+                        .await
+                    {
+                        dispatches.push(d);
+                    }
+                }
+                return (dispatched, skipped, dispatches);
             }
 
             let recent_messages = self
@@ -753,17 +1161,68 @@ impl BotService {
 
             for target_id in target_ids {
                 let Some(bot) = member_records.iter().find(|b| &b.id == target_id) else {
-                    skipped.push(format!("Bot `{}` 不在频道成员中", target_id.0));
+                    let reason = format!("Bot `{}` 不在频道成员中", target_id.0);
+                    skipped.push(reason.clone());
+                    if let Some(d) = self
+                        .record_and_broadcast_dispatch(
+                            &channel.id,
+                            source_message_id,
+                            target_id,
+                            &target_id.0,
+                            None,
+                            None,
+                            None,
+                            BotChannelDispatchStatus::Skipped,
+                            Some(reason),
+                        )
+                        .await
+                    {
+                        dispatches.push(d);
+                    }
                     continue;
                 };
                 if bot.paused {
-                    skipped.push(format!("Bot「{}」已暂停，跳过响应", bot.name));
+                    let reason = format!("Bot「{}」已暂停，跳过响应", bot.name);
+                    skipped.push(reason.clone());
+                    if let Some(d) = self
+                        .record_and_broadcast_dispatch(
+                            &channel.id,
+                            source_message_id,
+                            &bot.id,
+                            &bot.name,
+                            None,
+                            None,
+                            None,
+                            BotChannelDispatchStatus::Skipped,
+                            Some(reason),
+                        )
+                        .await
+                    {
+                        dispatches.push(d);
+                    }
                     continue;
                 }
                 let channel_tid = match self.ensure_channel_member_thread(channel, bot).await {
                     Ok(tid) => tid,
                     Err(err) => {
-                        skipped.push(format!("为「{}」创建群聊独立会话失败：{err}", bot.name));
+                        let reason = format!("为「{}」创建群聊独立会话失败：{err}", bot.name);
+                        skipped.push(reason.clone());
+                        if let Some(d) = self
+                            .record_and_broadcast_dispatch(
+                                &channel.id,
+                                source_message_id,
+                                &bot.id,
+                                &bot.name,
+                                None,
+                                None,
+                                None,
+                                BotChannelDispatchStatus::Failed,
+                                Some(reason),
+                            )
+                            .await
+                        {
+                            dispatches.push(d);
+                        }
                         continue;
                     }
                 };
@@ -808,6 +1267,33 @@ impl BotService {
                 match self.start_bot_run(req).await {
                     Ok(started) => {
                         dispatched.push(bot.id.clone());
+                        let initial_status = match self
+                            .storage()
+                            .get_run(started.run_id.clone())
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|r| r.status)
+                        {
+                            Some(RunStatus::Queued) => BotChannelDispatchStatus::Queued,
+                            _ => BotChannelDispatchStatus::Running,
+                        };
+                        if let Some(d) = self
+                            .record_and_broadcast_dispatch(
+                                &channel.id,
+                                source_message_id,
+                                &bot.id,
+                                &bot.name,
+                                Some(channel_tid_for_watch.clone()),
+                                Some(started.run_id.clone()),
+                                None,
+                                initial_status,
+                                None,
+                            )
+                            .await
+                        {
+                            dispatches.push(d);
+                        }
                         if let Err(err) = self
                             .storage()
                             .append_bot_audit_event(NewBotAuditEvent {
@@ -831,6 +1317,7 @@ impl BotService {
 
                         let svc_clone = self.clone();
                         let ch_id = channel.id.clone();
+                        let src_msg_id = source_message_id.clone();
                         let bot_id_clone = bot.id.clone();
                         let bot_name_clone = bot.name.clone();
                         let run_id_clone = started.run_id.clone();
@@ -840,6 +1327,7 @@ impl BotService {
                                 .watch_channel_bot_reply(
                                     events_rx,
                                     ch_id,
+                                    Some(src_msg_id),
                                     channel_tid_for_watch,
                                     bot_id_clone,
                                     bot_name_clone,
@@ -853,12 +1341,29 @@ impl BotService {
                         }));
                     }
                     Err(err) => {
-                        skipped.push(format!("派发「{}」失败：{err}", bot.name));
+                        let reason = format!("派发「{}」失败：{err}", bot.name);
+                        skipped.push(reason.clone());
+                        if let Some(d) = self
+                            .record_and_broadcast_dispatch(
+                                &channel.id,
+                                source_message_id,
+                                &bot.id,
+                                &bot.name,
+                                Some(channel_tid_for_watch),
+                                None,
+                                None,
+                                BotChannelDispatchStatus::Failed,
+                                Some(reason),
+                            )
+                            .await
+                        {
+                            dispatches.push(d);
+                        }
                     }
                 }
             }
 
-            (dispatched, skipped)
+            (dispatched, skipped, dispatches)
         })
     }
 
@@ -971,6 +1476,7 @@ impl BotService {
         self,
         mut events_rx: tokio::sync::broadcast::Receiver<HostEvent>,
         channel_id: BotChannelId,
+        source_message_id: Option<BotChannelMessageId>,
         thread_id: ThreadId,
         bot_id: BotId,
         _bot_name: String,
@@ -980,9 +1486,15 @@ impl BotService {
         source_effective_mode: PermissionMode,
         source_effective_policy_cap: HandoffPolicyCap,
     ) {
+        enum WatchOutcome {
+            Completed,
+            Failed(String),
+            Interrupted(String),
+        }
+
         let mut collected = String::new();
         let mut last_seen_seq: u64 = 0;
-        let finished = timeout(REPLY_WATCHER_TIMEOUT, async {
+        let outcome = timeout(REPLY_WATCHER_TIMEOUT, async {
             loop {
                 match events_rx.recv().await {
                     Ok(HostEvent::ThreadEvent { event })
@@ -993,15 +1505,43 @@ impl BotService {
                         }
                         last_seen_seq = event.seq;
                         match event.payload {
+                            ThreadEventPayload::RunStarted { .. } => {
+                                if let Some(ref src_id) = source_message_id
+                                    && let Ok(Some(updated)) = self
+                                        .storage()
+                                        .transition_bot_channel_dispatch_for_run(
+                                            &self.host_id(),
+                                            src_id.clone(),
+                                            bot_id.clone(),
+                                            run_id.clone(),
+                                            BotChannelDispatchStatus::Running,
+                                            None,
+                                            None,
+                                        )
+                                        .await
+                                {
+                                    self.broadcast_event(HostEvent::BotChannelDispatchChanged {
+                                        dispatch: updated,
+                                    });
+                                }
+                            }
                             ThreadEventPayload::MessageAssistant { text, .. } => {
                                 if !collected.is_empty() && !text.is_empty() {
                                     collected.push('\n');
                                 }
                                 collected.push_str(&text);
                             }
-                            ThreadEventPayload::RunCompleted { .. } => return true,
-                            ThreadEventPayload::RunFailed { .. }
-                            | ThreadEventPayload::RunInterrupted { .. } => return false,
+                            ThreadEventPayload::RunCompleted { .. } => {
+                                return WatchOutcome::Completed;
+                            }
+                            ThreadEventPayload::RunFailed { message, .. } => {
+                                return WatchOutcome::Failed(message);
+                            }
+                            ThreadEventPayload::RunInterrupted { reason, .. } => {
+                                return WatchOutcome::Interrupted(
+                                    reason.unwrap_or_else(|| "运行已中断".to_owned()),
+                                );
+                            }
                             _ => {}
                         }
                     }
@@ -1035,9 +1575,17 @@ impl BotService {
                                         }
                                         collected.push_str(&text);
                                     }
-                                    ThreadEventPayload::RunCompleted { .. } => return true,
-                                    ThreadEventPayload::RunFailed { .. }
-                                    | ThreadEventPayload::RunInterrupted { .. } => return false,
+                                    ThreadEventPayload::RunCompleted { .. } => {
+                                        return WatchOutcome::Completed;
+                                    }
+                                    ThreadEventPayload::RunFailed { message, .. } => {
+                                        return WatchOutcome::Failed(message);
+                                    }
+                                    ThreadEventPayload::RunInterrupted { reason, .. } => {
+                                        return WatchOutcome::Interrupted(
+                                            reason.unwrap_or_else(|| "运行已中断".to_owned()),
+                                        );
+                                    }
                                     _ => {}
                                 }
                             }
@@ -1049,22 +1597,110 @@ impl BotService {
                         // trailing event in the slice, exit immediately instead of waiting 10 min.
                         if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
                             match run.status {
-                                pigcode_protocol::RunStatus::Completed => return true,
-                                pigcode_protocol::RunStatus::Failed
-                                | pigcode_protocol::RunStatus::Interrupted => return false,
+                                RunStatus::Completed => return WatchOutcome::Completed,
+                                RunStatus::Failed => {
+                                    return WatchOutcome::Failed(
+                                        run.error_message
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| "运行失败".to_owned()),
+                                    );
+                                }
+                                RunStatus::Interrupted => {
+                                    return WatchOutcome::Interrupted(
+                                        run.error_message
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| "运行已中断".to_owned()),
+                                    );
+                                }
                                 _ => {}
                             }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
+                            match run.status {
+                                RunStatus::Completed => return WatchOutcome::Completed,
+                                RunStatus::Failed => {
+                                    return WatchOutcome::Failed(
+                                        run.error_message
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| "运行失败".to_owned()),
+                                    );
+                                }
+                                RunStatus::Interrupted => {
+                                    return WatchOutcome::Interrupted(
+                                        run.error_message
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| "运行已中断".to_owned()),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        return WatchOutcome::Interrupted("事件流已关闭".to_owned());
+                    }
                 }
             }
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or_else(|_| WatchOutcome::Interrupted("等待 Bot 回复超时".to_owned()));
 
-        let reply_text = collected.trim().to_owned();
-        if !finished || reply_text.is_empty() {
+        let finish_dispatch = |status: BotChannelDispatchStatus,
+                               reply_id: Option<BotChannelMessageId>,
+                               reason: Option<String>| {
+            let svc = self.clone();
+            let src_opt = source_message_id.clone();
+            let bid = bot_id.clone();
+            let rid = run_id.clone();
+            async move {
+                if let Some(src) = src_opt
+                    && let Ok(Some(updated)) = svc
+                        .storage()
+                        .transition_bot_channel_dispatch_for_run(
+                            &svc.host_id(),
+                            src,
+                            bid,
+                            rid,
+                            status,
+                            reply_id,
+                            reason,
+                        )
+                        .await
+                {
+                    svc.broadcast_event(HostEvent::BotChannelDispatchChanged { dispatch: updated });
+                }
+            }
+        };
+
+        match outcome {
+            WatchOutcome::Failed(err_msg) => {
+                let reason = if err_msg.trim().is_empty() {
+                    "运行失败".to_owned()
+                } else {
+                    err_msg
+                };
+                finish_dispatch(BotChannelDispatchStatus::Failed, None, Some(reason)).await;
+                return;
+            }
+            WatchOutcome::Interrupted(reason) => {
+                finish_dispatch(BotChannelDispatchStatus::Interrupted, None, Some(reason)).await;
+                return;
+            }
+            WatchOutcome::Completed => {}
+        }
+
+        let mut reply_text = collected.trim().to_owned();
+        if reply_text.is_empty() {
+            // Double-check persisted thread events in case the message event preceded subscription.
+            reply_text = self.collect_run_assistant_text(&thread_id, &run_id).await;
+        }
+        if reply_text.is_empty() {
+            finish_dispatch(
+                BotChannelDispatchStatus::Completed,
+                None,
+                Some("已完成（无额外文字回复）".to_owned()),
+            )
+            .await;
             return;
         }
 
@@ -1073,15 +1709,39 @@ impl BotService {
             .get_bot_channel(&self.host_id(), channel_id.clone())
             .await
         else {
+            finish_dispatch(
+                BotChannelDispatchStatus::Skipped,
+                None,
+                Some("群聊频道已删除".to_owned()),
+            )
+            .await;
             return;
         };
         if !channel.member_bot_ids.contains(&bot_id) {
+            finish_dispatch(
+                BotChannelDispatchStatus::Skipped,
+                None,
+                Some("Bot 已移出群聊成员".to_owned()),
+            )
+            .await;
             return;
         }
         let Ok(Some(live_source_bot)) = self.storage().get_bot(&bot_id).await else {
+            finish_dispatch(
+                BotChannelDispatchStatus::Skipped,
+                None,
+                Some("Bot 已移除".to_owned()),
+            )
+            .await;
             return;
         };
         if live_source_bot.archived_at.is_some() {
+            finish_dispatch(
+                BotChannelDispatchStatus::Skipped,
+                None,
+                Some("Bot 已归档".to_owned()),
+            )
+            .await;
             return;
         }
         let Ok(member_records) = self.load_channel_member_records(&channel).await else {
@@ -1099,12 +1759,30 @@ impl BotService {
             .collect();
         let next_depth = parent_depth.saturating_add(1);
 
-        if self.estop_status().engaged || live_source_bot.paused {
+        if self.estop_status().engaged {
+            finish_dispatch(
+                BotChannelDispatchStatus::Skipped,
+                None,
+                Some("全局急停 (ESTOP) 已激活，跳过回写群聊".to_owned()),
+            )
+            .await;
+            return;
+        }
+        if live_source_bot.paused {
+            finish_dispatch(
+                BotChannelDispatchStatus::Skipped,
+                None,
+                Some(format!(
+                    "Bot「{}」已暂停，跳过回写群聊",
+                    live_source_bot.name
+                )),
+            )
+            .await;
             return;
         }
 
         let live_author_name = live_source_bot.name.clone();
-        if let Ok((msg, summary)) = self
+        let appended_msg_id = if let Ok((msg, summary)) = self
             .storage()
             .append_bot_channel_message(
                 &self.host_id(),
@@ -1117,11 +1795,13 @@ impl BotService {
                     text: reply_text.clone(),
                     mentioned_bot_ids: peer_mentions.clone(),
                     handoff_depth: next_depth,
-                    run_id: Some(run_id),
+                    run_id: Some(run_id.clone()),
                 },
             )
             .await
         {
+            let mid = msg.id.clone();
+            finish_dispatch(BotChannelDispatchStatus::Completed, Some(mid.clone()), None).await;
             self.broadcast_event(HostEvent::BotChannelMessageAppended { message: msg });
             if let Some(s) = summary {
                 self.broadcast_event(HostEvent::BotChannelChanged {
@@ -1129,7 +1809,16 @@ impl BotService {
                     removed: false,
                 });
             }
-        }
+            Some(mid)
+        } else {
+            finish_dispatch(
+                BotChannelDispatchStatus::Failed,
+                None,
+                Some("写入群聊回复失败".to_owned()),
+            )
+            .await;
+            None
+        };
 
         if peer_mentions.is_empty() {
             return;
@@ -1180,9 +1869,13 @@ impl BotService {
             HandoffPolicyCap::from_bot(&live_source_bot),
         );
         let handoff_target = vec![peer_mentions[0].clone()];
-        let (_dispatched, _skipped) = self
+        let Some(handoff_source_id) = appended_msg_id.or(source_message_id) else {
+            return;
+        };
+        let (_dispatched, _skipped, _dispatches) = self
             .dispatch_channel_targets(
                 &channel,
+                &handoff_source_id,
                 &member_records,
                 &roster,
                 &handoff_target,

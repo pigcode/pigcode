@@ -1506,6 +1506,36 @@ final class BotChannelDeleteResult {
   String toString() => 'BotChannelDeleteResult(deleted: $deleted)';
 }
 
+final class BotChannelDispatchChangedParams {
+  const BotChannelDispatchChangedParams({
+    required this.dispatch,
+  });
+
+  factory BotChannelDispatchChangedParams.fromJson(Map<String, Object?> json) {
+    return BotChannelDispatchChangedParams(
+      dispatch: BotChannelDispatch.fromJson(readJsonObject(json, 'dispatch')),
+    );
+  }
+
+  final BotChannelDispatch dispatch;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'dispatch': dispatch.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotChannelDispatchChangedParams &&
+          dispatch == other.dispatch);
+
+  @override
+  int get hashCode => dispatch.hashCode;
+
+  @override
+  String toString() => 'BotChannelDispatchChangedParams(dispatch: $dispatch)';
+}
+
 final class BotChannelListParams {
   const BotChannelListParams();
 
@@ -1588,21 +1618,25 @@ final class BotChannelMessageAppendedParams {
 
 final class BotChannelMessagesParams {
   const BotChannelMessagesParams({
+    this.beforeMessageId,
     required this.channelId,
     this.limit,
   });
 
   factory BotChannelMessagesParams.fromJson(Map<String, Object?> json) {
     return BotChannelMessagesParams(
+      beforeMessageId: readOptionalJsonString(json, 'beforeMessageId'),
       channelId: readJsonString(json, 'channelId'),
       limit: readOptionalJsonInt(json, 'limit'),
     );
   }
 
+  final BotChannelMessageId? beforeMessageId;
   final BotChannelId channelId;
   final int? limit;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (beforeMessageId != null) 'beforeMessageId': beforeMessageId,
         'channelId': channelId,
         if (limit != null) 'limit': limit,
       };
@@ -1611,47 +1645,137 @@ final class BotChannelMessagesParams {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is BotChannelMessagesParams &&
+          beforeMessageId == other.beforeMessageId &&
           channelId == other.channelId &&
           limit == other.limit);
 
   @override
   int get hashCode => Object.hash(
+        beforeMessageId.hashCode,
         channelId.hashCode,
         limit.hashCode,
       );
 
   @override
-  String toString() => 'BotChannelMessagesParams(channelId: $channelId, limit: $limit)';
+  String toString() => 'BotChannelMessagesParams(beforeMessageId: $beforeMessageId, channelId: $channelId, limit: $limit)';
 }
 
 final class BotChannelMessagesResult {
   const BotChannelMessagesResult({
+    this.hasMore = false,
     required this.messages,
+    this.nextBeforeMessageId,
   });
 
   factory BotChannelMessagesResult.fromJson(Map<String, Object?> json) {
     return BotChannelMessagesResult(
+      hasMore: readOptionalJsonBool(json, 'hasMore') ?? false,
       messages: readJsonList<BotChannelMessage>(json, 'messages', (item) => BotChannelMessage.fromJson(coerceJsonObject(item, 'messages'))),
+      nextBeforeMessageId: readOptionalJsonString(json, 'nextBeforeMessageId'),
     );
   }
 
+  final bool hasMore;
   final List<BotChannelMessage> messages;
+  final BotChannelMessageId? nextBeforeMessageId;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        'hasMore': hasMore,
         'messages': messages.map((item) => item.toJson()).toList(),
+        if (nextBeforeMessageId != null) 'nextBeforeMessageId': nextBeforeMessageId,
       };
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is BotChannelMessagesResult &&
-          jsonDeepEquals(messages, other.messages));
+          hasMore == other.hasMore &&
+          jsonDeepEquals(messages, other.messages) &&
+          nextBeforeMessageId == other.nextBeforeMessageId);
 
   @override
-  int get hashCode => jsonDeepHash(messages);
+  int get hashCode => Object.hash(
+        hasMore.hashCode,
+        jsonDeepHash(messages),
+        nextBeforeMessageId.hashCode,
+      );
 
   @override
-  String toString() => 'BotChannelMessagesResult(messages: $messages)';
+  String toString() => 'BotChannelMessagesResult(hasMore: $hasMore, messages: $messages, nextBeforeMessageId: $nextBeforeMessageId)';
+}
+
+final class BotChannelRetryParams {
+  const BotChannelRetryParams({
+    this.botId,
+    required this.channelId,
+    required this.messageId,
+  });
+
+  factory BotChannelRetryParams.fromJson(Map<String, Object?> json) {
+    return BotChannelRetryParams(
+      botId: readOptionalJsonString(json, 'botId'),
+      channelId: readJsonString(json, 'channelId'),
+      messageId: readJsonString(json, 'messageId'),
+    );
+  }
+
+  final BotId? botId;
+  final BotChannelId channelId;
+  final BotChannelMessageId messageId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (botId != null) 'botId': botId,
+        'channelId': channelId,
+        'messageId': messageId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotChannelRetryParams &&
+          botId == other.botId &&
+          channelId == other.channelId &&
+          messageId == other.messageId);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        channelId.hashCode,
+        messageId.hashCode,
+      );
+
+  @override
+  String toString() => 'BotChannelRetryParams(botId: $botId, channelId: $channelId, messageId: $messageId)';
+}
+
+final class BotChannelRetryResult {
+  const BotChannelRetryResult({
+    required this.dispatches,
+  });
+
+  factory BotChannelRetryResult.fromJson(Map<String, Object?> json) {
+    return BotChannelRetryResult(
+      dispatches: readJsonList<BotChannelDispatch>(json, 'dispatches', (item) => BotChannelDispatch.fromJson(coerceJsonObject(item, 'dispatches'))),
+    );
+  }
+
+  final List<BotChannelDispatch> dispatches;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'dispatches': dispatches.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotChannelRetryResult &&
+          jsonDeepEquals(dispatches, other.dispatches));
+
+  @override
+  int get hashCode => jsonDeepHash(dispatches);
+
+  @override
+  String toString() => 'BotChannelRetryResult(dispatches: $dispatches)';
 }
 
 final class BotChannelSendParams {
@@ -1701,6 +1825,7 @@ final class BotChannelSendParams {
 final class BotChannelSendResult {
   const BotChannelSendResult({
     this.dispatchedBotIds = const <BotId>[],
+    this.dispatches = const <BotChannelDispatch>[],
     required this.message,
     this.skippedReasons = const <String>[],
   });
@@ -1708,17 +1833,20 @@ final class BotChannelSendResult {
   factory BotChannelSendResult.fromJson(Map<String, Object?> json) {
     return BotChannelSendResult(
       dispatchedBotIds: readOptionalJsonList<BotId>(json, 'dispatchedBotIds', (item) => coerceJsonString(item, 'dispatchedBotIds')) ?? const <BotId>[],
+      dispatches: readOptionalJsonList<BotChannelDispatch>(json, 'dispatches', (item) => BotChannelDispatch.fromJson(coerceJsonObject(item, 'dispatches'))) ?? const <BotChannelDispatch>[],
       message: BotChannelMessage.fromJson(readJsonObject(json, 'message')),
       skippedReasons: readOptionalJsonList<String>(json, 'skippedReasons', (item) => coerceJsonString(item, 'skippedReasons')) ?? const <String>[],
     );
   }
 
   final List<BotId> dispatchedBotIds;
+  final List<BotChannelDispatch> dispatches;
   final BotChannelMessage message;
   final List<String> skippedReasons;
 
   Map<String, Object?> toJson() => <String, Object?>{
         'dispatchedBotIds': dispatchedBotIds,
+        if (dispatches.isNotEmpty) 'dispatches': dispatches.map((item) => item.toJson()).toList(),
         'message': message.toJson(),
         if (skippedReasons.isNotEmpty) 'skippedReasons': skippedReasons,
       };
@@ -1728,18 +1856,20 @@ final class BotChannelSendResult {
       identical(this, other) ||
       (other is BotChannelSendResult &&
           jsonDeepEquals(dispatchedBotIds, other.dispatchedBotIds) &&
+          jsonDeepEquals(dispatches, other.dispatches) &&
           message == other.message &&
           jsonDeepEquals(skippedReasons, other.skippedReasons));
 
   @override
   int get hashCode => Object.hash(
         jsonDeepHash(dispatchedBotIds),
+        jsonDeepHash(dispatches),
         message.hashCode,
         jsonDeepHash(skippedReasons),
       );
 
   @override
-  String toString() => 'BotChannelSendResult(dispatchedBotIds: $dispatchedBotIds, message: $message, skippedReasons: $skippedReasons)';
+  String toString() => 'BotChannelSendResult(dispatchedBotIds: $dispatchedBotIds, dispatches: $dispatches, message: $message, skippedReasons: $skippedReasons)';
 }
 
 final class BotChannelUpdateParams {
@@ -4602,6 +4732,91 @@ final class BotTaskListResult {
 
   @override
   String toString() => 'BotTaskListResult(tasks: $tasks)';
+}
+
+/// Parameters for `bot.topic.new`: rotates a Bot's main conversation to a fresh clean thread
+/// while archiving the previous non-empty main conversation so it remains revisit-able.
+final class BotTopicNewParams {
+  const BotTopicNewParams({
+    required this.botId,
+    this.title,
+  });
+
+  factory BotTopicNewParams.fromJson(Map<String, Object?> json) {
+    return BotTopicNewParams(
+      botId: readJsonString(json, 'botId'),
+      title: readOptionalJsonString(json, 'title'),
+    );
+  }
+
+  final BotId botId;
+  final String? title;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        if (title != null) 'title': title,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotTopicNewParams &&
+          botId == other.botId &&
+          title == other.title);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        title.hashCode,
+      );
+
+  @override
+  String toString() => 'BotTopicNewParams(botId: $botId, title: $title)';
+}
+
+/// Result of `bot.topic.new`.
+final class BotTopicNewResult {
+  const BotTopicNewResult({
+    this.archivedTopic,
+    required this.bot,
+    required this.homeThreadId,
+  });
+
+  factory BotTopicNewResult.fromJson(Map<String, Object?> json) {
+    return BotTopicNewResult(
+      archivedTopic: readOptionalJsonModel(json, 'archivedTopic', BotTaskSummary.fromJson),
+      bot: BotSummary.fromJson(readJsonObject(json, 'bot')),
+      homeThreadId: readJsonString(json, 'homeThreadId'),
+    );
+  }
+
+  final BotTaskSummary? archivedTopic;
+  final BotSummary bot;
+  final ThreadId homeThreadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (archivedTopic case final value?) 'archivedTopic': value.toJson(),
+        'bot': bot.toJson(),
+        'homeThreadId': homeThreadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotTopicNewResult &&
+          archivedTopic == other.archivedTopic &&
+          bot == other.bot &&
+          homeThreadId == other.homeThreadId);
+
+  @override
+  int get hashCode => Object.hash(
+        archivedTopic.hashCode,
+        bot.hashCode,
+        homeThreadId.hashCode,
+      );
+
+  @override
+  String toString() => 'BotTopicNewResult(archivedTopic: $archivedTopic, bot: $bot, homeThreadId: $homeThreadId)';
 }
 
 final class BotUpdateParams {

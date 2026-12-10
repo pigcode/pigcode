@@ -4875,6 +4875,7 @@ async fn bot_channels_mention_routing_handoff_loop_guard_and_mobile_isolation_e2
         Some(&BotChannelMessagesParams {
             channel_id: ch_id.clone(),
             limit: Some(50),
+            before_message_id: None,
         }),
     )
     .await;
@@ -10585,4 +10586,698 @@ async fn bot_connectors_round10_activity_recovery_replay_approval_outbound_rebin
     timeout(Duration::from_secs(10), runtime3.shutdown())
         .await
         .expect("shutdown Round-10 Boot #3");
+}
+
+#[tokio::test]
+async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
+    use pigcode_host::storage::{NewBotChannelMessage, UpsertBotChannelDispatch};
+    use pigcode_protocol::bots::{
+        BotChannelAuthorKind, BotChannelCreateParams, BotChannelCreateResult, BotChannelDispatch,
+        BotChannelDispatchStatus, BotChannelMessageId, BotChannelMessagesParams,
+        BotChannelMessagesResult, BotChannelRetryParams, BotChannelRetryResult,
+        BotChannelSendParams, BotChannelSendResult, BotDocReadParams, BotDocReadResult,
+        BotTaskCreateParams, BotTaskCreateResult, BotTaskListParams, BotTaskListResult,
+        BotTaskState, BotTopicNewParams, BotTopicNewResult,
+    };
+    use pigcode_protocol::domain::ProjectId;
+    use pigcode_protocol::methods::{ThreadEventsParams, ThreadEventsResult};
+    use uuid::Uuid;
+
+    /// Adapter whose first `send()` fails with a concrete error and subsequent sends succeed.
+    struct FailOnceAdapter {
+        id: String,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl AgentAdapter for FailOnceAdapter {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn display_name(&self) -> &str {
+            "Flaky Bot Agent"
+        }
+        fn features(&self) -> AgentFeatures {
+            AgentFeatures {
+                streaming_text: true,
+                session_resume: true,
+                mcp_http: true,
+                ..AgentFeatures::default()
+            }
+        }
+        fn detect<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
+            Box::pin(async {
+                Ok(AgentDetection {
+                    available: true,
+                    version: Some("1.0.0-flaky".into()),
+                    binary_path: None,
+                    auth: None,
+                    reason: None,
+                })
+            })
+        }
+        fn list_models<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_commands<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn create_session<'a>(
+            &'a self,
+            request: CreateSessionRequest,
+        ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+            Box::pin(async move {
+                Ok(AdapterSessionHandle {
+                    session_id: format!("flaky_{}", Uuid::new_v4().simple()),
+                    native_session_id: request
+                        .resume_native_session_id
+                        .or_else(|| Some(format!("native_flaky_{}", Uuid::new_v4().simple()))),
+                    live_only: false,
+                })
+            })
+        }
+        fn send<'a>(
+            &'a self,
+            request: SendTurnRequest,
+            sink: Arc<dyn RunEventSink>,
+        ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+            let attempts = Arc::clone(&self.attempts);
+            Box::pin(async move {
+                let n = attempts.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    return Err(AgentError::Protocol {
+                        code: Some(-32000),
+                        message: "模拟 Agent 临时不可用：codex MCP 冲突测试".into(),
+                    });
+                }
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: "Flaky Bot 重试后已成功回复".into(),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                Ok(TurnOutcome {
+                    native_session_id: request.native_session_id,
+                    final_text: None,
+                    stop_reason: Some("end_turn".into()),
+                    dispose_after_turn: false,
+                    usage: None,
+                })
+            })
+        }
+        fn interrupt<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _run_id: &'a RunId,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn dispose<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp_profile = TempDir::new().expect("profile dir");
+    let non_git_dir = TempDir::new().expect("non-git project dir");
+    let git_dir = TempDir::new().expect("git project dir");
+    let (git_repo_path, _) = init_temp_git_repo(git_dir.path());
+
+    let ok_adapter = ScriptedBotAdapter::new("mock-ok");
+    let flaky_attempts = Arc::new(AtomicUsize::new(0));
+    let flaky_adapter = Arc::new(FailOnceAdapter {
+        id: "mock-flaky".into(),
+        attempts: Arc::clone(&flaky_attempts),
+    });
+
+    let mut cfg = HostConfig::resolve(Some(tmp_profile.path())).unwrap();
+    cfg.db_path = None;
+    cfg.lan_port = None;
+    let mut opts = HostStartOptions::new(cfg);
+    opts.lan_config_override = Some(None);
+    opts.extra_adapters
+        .push(Arc::clone(&ok_adapter) as Arc<dyn AgentAdapter>);
+    opts.extra_adapters
+        .push(Arc::clone(&flaky_adapter) as Arc<dyn AgentAdapter>);
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start HostRuntime");
+
+    // -----------------------------------------------------------------------
+    // BOT-02: Project `is_git` detection + BotHome / non-Git / Git side tasks
+    // -----------------------------------------------------------------------
+    let non_git_added: ProjectAddResult = call_desktop_ok(
+        &runtime,
+        desktop_only::PROJECT_ADD,
+        Some(&ProjectAddParams {
+            root_path: non_git_dir.path().to_string_lossy().into_owned(),
+            name: Some("plain-notes".into()),
+        }),
+    )
+    .await;
+    let git_added: ProjectAddResult = call_desktop_ok(
+        &runtime,
+        desktop_only::PROJECT_ADD,
+        Some(&ProjectAddParams {
+            root_path: git_repo_path.to_string_lossy().into_owned(),
+            name: Some("git-app".into()),
+        }),
+    )
+    .await;
+    let projects: ProjectListResult =
+        call_desktop_ok(&runtime, shared::PROJECT_LIST, None::<&()>).await;
+    let non_git_proj = projects
+        .projects
+        .iter()
+        .find(|p| p.id == non_git_added.project.id)
+        .expect("non-git project listed");
+    let git_proj = projects
+        .projects
+        .iter()
+        .find(|p| p.id == git_added.project.id)
+        .expect("git project listed");
+    assert_eq!(non_git_proj.is_git, Some(false));
+    assert_eq!(git_proj.is_git, Some(true));
+
+    // Create two Bots with IDENTICAL display names ("值班助手") to also exercise BOT-07 disambiguation!
+    let bot_a_created: BotCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CREATE,
+        Some(&BotCreateParams {
+            name: "值班助手".into(),
+            slug: Some("ops-a".into()),
+            title: "稳定节点".into(),
+            description: String::new(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "mock-ok".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            permission_level: BotPermissionLevel::Workspace,
+            linked_project_ids: vec![non_git_proj.id.clone(), git_proj.id.clone()],
+        }),
+    )
+    .await;
+    let bot_a = bot_a_created.bot.summary.id.clone();
+    let bot_a_home_v1 = bot_a_created
+        .bot
+        .summary
+        .home_thread_id
+        .clone()
+        .expect("home thread v1");
+
+    let bot_b_created: BotCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CREATE,
+        Some(&BotCreateParams {
+            name: "值班助手".into(),
+            slug: Some("ops-b".into()),
+            title: "故障恢复测试节点".into(),
+            description: String::new(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "mock-flaky".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            permission_level: BotPermissionLevel::Workspace,
+            linked_project_ids: Vec::new(),
+        }),
+    )
+    .await;
+    let bot_b = bot_b_created.bot.summary.id.clone();
+
+    // Side task 1: No project (BotHome) + default `use_worktree: None` -> succeeds without worktree!
+    let home_task: BotTaskCreateResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_TASK_CREATE,
+        Some(&BotTaskCreateParams {
+            bot_id: bot_a.clone(),
+            title: "BotHome 轻量任务".into(),
+            prompt: "直接在 BotHome 汇总今日待办".into(),
+            project_id: None,
+            use_worktree: None,
+        }),
+    )
+    .await;
+    assert!(home_task.task.worktree_id.is_none());
+
+    // Side task 2: Non-Git project + `use_worktree: None` -> succeeds directly without worktree!
+    let non_git_task: BotTaskCreateResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_TASK_CREATE,
+        Some(&BotTaskCreateParams {
+            bot_id: bot_a.clone(),
+            title: "非 Git 文档整理".into(),
+            prompt: "整理非 Git 目录中的笔记".into(),
+            project_id: Some(non_git_proj.id.clone()),
+            use_worktree: None,
+        }),
+    )
+    .await;
+    assert!(non_git_task.task.worktree_id.is_none());
+
+    // Side task 3: Git project + `use_worktree: Some(true)` -> creates isolated worktree!
+    let git_task: BotTaskCreateResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_TASK_CREATE,
+        Some(&BotTaskCreateParams {
+            bot_id: bot_a.clone(),
+            title: "Git Worktree 修复".into(),
+            prompt: "在隔离 worktree 中检查代码".into(),
+            project_id: Some(git_proj.id.clone()),
+            use_worktree: Some(true),
+        }),
+    )
+    .await;
+    assert!(git_task.task.worktree_id.is_some());
+    ok_adapter
+        .wait_for_completed_turns(3, Duration::from_secs(5))
+        .await;
+
+    // -----------------------------------------------------------------------
+    // BOT-04: `bot.topic.new` idempotency, real home thread rotation, archive,
+    //         SOUL/MEMORY preservation, and Mobile RPC parity
+    // -----------------------------------------------------------------------
+    // 4a. Calling `bot.topic.new` on an EMPTY main thread is idempotent (no empty archive trash).
+    let noop_topic: BotTopicNewResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_TOPIC_NEW,
+        Some(&BotTopicNewParams {
+            bot_id: bot_a.clone(),
+            title: None,
+        }),
+    )
+    .await;
+    assert_eq!(noop_topic.home_thread_id, bot_a_home_v1);
+    assert!(noop_topic.archived_topic.is_none());
+
+    // The scheduler publishes completion after releasing the busy slot for this run.
+    let scheduler = runtime.scheduler().expect("Host scheduler");
+    let wait_for_run = async |run_id: &RunId| {
+        timeout(Duration::from_secs(10), scheduler.wait_for_run(run_id))
+            .await
+            .expect("run settles")
+            .expect("known run")
+    };
+
+    // 4b. Send a real message into `bot_a_home_v1`, then rotate after the run settles.
+    let home_run: RunStartResult = call_desktop_ok(
+        &runtime,
+        shared::RUN_START,
+        Some(&RunStartParams {
+            thread_id: bot_a_home_v1.clone(),
+            text: "旧话题里的关键问题：排查数据库连接池".into(),
+            command_id: CommandId(format!("cmd_topic_{}", Uuid::new_v4().simple())),
+            attachment_ids: Vec::new(),
+            skill_refs: Vec::new(),
+            instance_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            plan_mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        wait_for_run(&home_run.run_id).await.status,
+        pigcode_protocol::RunStatus::Completed,
+    );
+
+    let rotated: BotTopicNewResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_TOPIC_NEW,
+        Some(&BotTopicNewParams {
+            bot_id: bot_a.clone(),
+            title: None,
+        }),
+    )
+    .await;
+    assert_ne!(rotated.home_thread_id, bot_a_home_v1);
+    let archived = rotated
+        .archived_topic
+        .expect("previous non-empty main thread must be archived");
+    assert_eq!(archived.thread_id, bot_a_home_v1);
+    assert_eq!(archived.state, BotTaskState::Archived);
+
+    // Old topic events remain revisit-able and SOUL/MEMORY remain intact!
+    let old_events: ThreadEventsResult = call_desktop_ok(
+        &runtime,
+        shared::THREAD_EVENTS,
+        Some(&ThreadEventsParams {
+            thread_id: bot_a_home_v1.clone(),
+            after_seq: None,
+            before_seq: None,
+            limit: Some(50),
+        }),
+    )
+    .await;
+    assert!(!old_events.events.is_empty());
+    let tasks_with_archived: BotTaskListResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_TASK_LIST,
+        Some(&BotTaskListParams {
+            bot_id: bot_a.clone(),
+            include_archived: true,
+        }),
+    )
+    .await;
+    assert!(
+        tasks_with_archived
+            .tasks
+            .iter()
+            .any(|t| t.thread_id == bot_a_home_v1 && t.state == BotTaskState::Archived)
+    );
+    let soul: BotDocReadResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_SOUL_READ,
+        Some(&BotDocReadParams {
+            bot_id: bot_a.clone(),
+            topic: None,
+        }),
+    )
+    .await;
+    let mem: BotDocReadResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_MEMORY_READ,
+        Some(&BotDocReadParams {
+            bot_id: bot_a.clone(),
+            topic: None,
+        }),
+    )
+    .await;
+    assert!(!soul.content.is_empty());
+    assert!(!mem.content.is_empty());
+
+    // Mobile RPC also allows `bot.topic.new` (idempotent on empty new home thread).
+    let mobile_peer = AuthenticatedPeer {
+        connection_id: Uuid::new_v4(),
+        device_id: pigcode_protocol::DeviceId("dev_mob_review".into()),
+        device_name: "Review iPhone".into(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Lan,
+        protocol_version: 1,
+        capabilities: Vec::new(),
+    };
+    let mob_topic: BotTopicNewResult = call_mobile_ok(
+        &runtime,
+        &mobile_peer,
+        shared::BOT_TOPIC_NEW,
+        Some(&BotTopicNewParams {
+            bot_id: bot_a.clone(),
+            title: None,
+        }),
+    )
+    .await;
+    assert_eq!(mob_topic.home_thread_id, rotated.home_thread_id);
+
+    // -----------------------------------------------------------------------
+    // BOT-05 & BOT-07: Duplicate-name disambiguation, partial failure ledger,
+    //                  retry ONLY failed Bot, startup reconcile & 315 pagination
+    // -----------------------------------------------------------------------
+    let ch: BotChannelCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CHANNEL_CREATE,
+        Some(&BotChannelCreateParams {
+            name: "双活巡检群".into(),
+            topic: "验证持久派发与重试".into(),
+            member_bot_ids: vec![bot_a.clone(), bot_b.clone()],
+            default_bot_id: None,
+        }),
+    )
+    .await;
+    let ch_id = ch.channel.id.clone();
+
+    // 5a. Duplicate-name disambiguation: text says `@值班助手` (ambiguous), but explicit picks ONLY `bot_a`.
+    ok_adapter.push_hook(Box::new(|_req| {
+        Box::pin(async move { "ops-a 精确命中回复".to_owned() })
+    }));
+    let disambig: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_id.clone(),
+            text: "@值班助手 请只让 ops-a 回复".into(),
+            explicit_mention_bot_ids: vec![bot_a.clone()],
+        }),
+    )
+    .await;
+    assert_eq!(disambig.dispatched_bot_ids, vec![bot_a.clone()]);
+    assert_eq!(flaky_attempts.load(Ordering::Acquire), 0);
+    let first_channel_run = disambig
+        .dispatches
+        .iter()
+        .find(|dispatch| dispatch.bot_id == bot_a)
+        .and_then(|dispatch| dispatch.run_id.as_ref())
+        .expect("Bot A channel run");
+    assert_eq!(
+        wait_for_run(first_channel_run).await.status,
+        pigcode_protocol::RunStatus::Completed,
+    );
+
+    // 5b. Two Bots dispatched together: `bot_a` succeeds, `bot_b` fails on attempt #1.
+    ok_adapter.push_hook(Box::new(|_req| {
+        Box::pin(async move { "Bot A 已完成检查".to_owned() })
+    }));
+    let dual_send: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_id.clone(),
+            text: "@ops-a @ops-b 并行诊断".into(),
+            explicit_mention_bot_ids: vec![bot_a.clone(), bot_b.clone()],
+        }),
+    )
+    .await;
+    let src_msg_id = dual_send.message.id.clone();
+    assert_eq!(dual_send.dispatched_bot_ids.len(), 2);
+
+    // Wait until bot_a dispatch is Completed and bot_b dispatch is Failed.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut final_dispatches: Vec<BotChannelDispatch> = Vec::new();
+    while Instant::now() < deadline {
+        let page: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_id.clone(),
+                limit: Some(20),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        if let Some(m) = page.messages.iter().find(|m| m.id == src_msg_id) {
+            let a_done = m
+                .dispatches
+                .iter()
+                .any(|d| d.bot_id == bot_a && d.status == BotChannelDispatchStatus::Completed);
+            let b_failed = m
+                .dispatches
+                .iter()
+                .any(|d| d.bot_id == bot_b && d.status == BotChannelDispatchStatus::Failed);
+            if a_done && b_failed {
+                final_dispatches = m.dispatches.clone();
+                break;
+            }
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let disp_a = final_dispatches
+        .iter()
+        .find(|d| d.bot_id == bot_a)
+        .expect("bot_a dispatch");
+    let disp_b = final_dispatches
+        .iter()
+        .find(|d| d.bot_id == bot_b)
+        .expect("bot_b dispatch");
+    assert_eq!(disp_a.status, BotChannelDispatchStatus::Completed);
+    assert!(disp_a.reply_message_id.is_some());
+    assert_eq!(disp_b.status, BotChannelDispatchStatus::Failed);
+    assert!(
+        disp_b
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("codex MCP 冲突测试")),
+        "failed dispatch must preserve concrete error reason: {:?}",
+        disp_b.reason
+    );
+
+    // 5c. Retry WITHOUT specifying `bot_id`: MUST retry ONLY failed `bot_b`, NEVER re-dispatch `bot_a`!
+    let failed_run = disp_b.run_id.as_ref().expect("failed Bot B run");
+    assert_eq!(
+        wait_for_run(failed_run).await.status,
+        pigcode_protocol::RunStatus::Failed,
+    );
+    let ok_count_before_retry = ok_adapter.count();
+    let retry_res: BotChannelRetryResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_RETRY,
+        Some(&BotChannelRetryParams {
+            channel_id: ch_id.clone(),
+            message_id: src_msg_id.clone(),
+            bot_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(retry_res.dispatches.len(), 1);
+    assert_eq!(retry_res.dispatches[0].bot_id, bot_b);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut b_completed = false;
+    while Instant::now() < deadline {
+        let page: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_id.clone(),
+                limit: Some(20),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        if let Some(m) = page.messages.iter().find(|m| m.id == src_msg_id)
+            && m.dispatches
+                .iter()
+                .any(|d| d.bot_id == bot_b && d.status == BotChannelDispatchStatus::Completed)
+        {
+            b_completed = true;
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(b_completed, "retried bot_b must reach Completed");
+    assert_eq!(
+        ok_adapter.count(),
+        ok_count_before_retry,
+        "retry must NEVER re-dispatch already-completed bot_a"
+    );
+
+    // 5d. Startup/lazy reconciliation marks orphaned Running dispatches as Interrupted cleanly.
+    let svc = runtime.bot_service().expect("bot service");
+    let host_id = svc.host_id();
+    let orphan_msg_id = BotChannelMessageId("cmsg_orphan_src".into());
+    svc.storage()
+        .append_bot_channel_message(
+            &host_id,
+            NewBotChannelMessage {
+                id: orphan_msg_id.clone(),
+                channel_id: ch_id.clone(),
+                author_kind: BotChannelAuthorKind::User,
+                author_bot_id: None,
+                author_name: "你".into(),
+                text: "orphan test".into(),
+                mentioned_bot_ids: vec![bot_a.clone()],
+                handoff_depth: 0,
+                run_id: None,
+            },
+        )
+        .await
+        .expect("insert orphan source");
+    svc.storage()
+        .upsert_bot_channel_dispatch(
+            &host_id,
+            UpsertBotChannelDispatch {
+                id: "disp_orphan_1".into(),
+                channel_id: ch_id.clone(),
+                source_message_id: orphan_msg_id.clone(),
+                bot_id: bot_a.clone(),
+                bot_name: "值班助手".into(),
+                thread_id: None,
+                run_id: Some(RunId("run_orphan_gone".into())),
+                reply_message_id: None,
+                status: BotChannelDispatchStatus::Running,
+                reason: None,
+            },
+        )
+        .await
+        .expect("insert orphan running dispatch");
+    svc.reconcile_channel_dispatches(Some(ch_id.clone()), true)
+        .await;
+    let orphan_dispatches = svc
+        .storage()
+        .list_bot_channel_dispatches_for_message(&host_id, orphan_msg_id.clone())
+        .await
+        .expect("list reconciled");
+    assert_eq!(orphan_dispatches.len(), 1);
+    assert_eq!(
+        orphan_dispatches[0].status,
+        BotChannelDispatchStatus::Interrupted
+    );
+
+    // 5e. BOT-07: 315-message backward cursor pagination (zero duplicates, zero skips, strict order).
+    let ch_page: BotChannelCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CHANNEL_CREATE,
+        Some(&BotChannelCreateParams {
+            name: "长历史分页频道".into(),
+            topic: "315 条消息分页回归".into(),
+            member_bot_ids: vec![bot_a.clone()],
+            default_bot_id: None,
+        }),
+    )
+    .await;
+    let page_ch_id = ch_page.channel.id.clone();
+    for i in 1..=315u32 {
+        svc.storage()
+            .append_bot_channel_message(
+                &host_id,
+                NewBotChannelMessage {
+                    id: BotChannelMessageId(format!("cmsg_hist_{i:04}")),
+                    channel_id: page_ch_id.clone(),
+                    author_kind: BotChannelAuthorKind::User,
+                    author_bot_id: None,
+                    author_name: "你".into(),
+                    text: format!("history line #{i}"),
+                    mentioned_bot_ids: Vec::new(),
+                    handoff_depth: 0,
+                    run_id: None,
+                },
+            )
+            .await
+            .expect("seed history msg");
+    }
+
+    let mut collected = Vec::new();
+    let mut cursor: Option<BotChannelMessageId> = None;
+    let mut pages_fetched = 0usize;
+    loop {
+        pages_fetched += 1;
+        let res: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: page_ch_id.clone(),
+                limit: Some(100),
+                before_message_id: cursor.clone(),
+            }),
+        )
+        .await;
+        // Prepend older pages ahead of previously collected newer pages.
+        let mut combined = res.messages;
+        combined.extend(collected);
+        collected = combined;
+        if !res.has_more {
+            assert!(res.next_before_message_id.is_none());
+            break;
+        }
+        cursor = res.next_before_message_id;
+        assert!(cursor.is_some());
+        assert!(pages_fetched < 10, "pagination loop guard");
+    }
+    assert_eq!(pages_fetched, 4);
+    assert_eq!(collected.len(), 315);
+    for (idx, msg) in collected.iter().enumerate() {
+        let expected_id = format!("cmsg_hist_{:04}", idx + 1);
+        assert_eq!(msg.id.0, expected_id, "chronological order at index {idx}");
+    }
+
+    // Cleanup: check ProjectId import is used cleanly.
+    let _: ProjectId = git_proj.id;
+    timeout(Duration::from_secs(10), runtime.shutdown())
+        .await
+        .expect("shutdown HostRuntime");
 }

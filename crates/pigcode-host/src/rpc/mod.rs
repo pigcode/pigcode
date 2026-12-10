@@ -881,7 +881,8 @@ async fn run_desktop_to_mobile_event_bridge(
                 | HostEvent::BotConnectorChanged { .. }
                 | HostEvent::BotConnectorPairingChanged { .. }
                 | HostEvent::BotChannelChanged { .. }
-                | HostEvent::BotChannelMessageAppended { .. } => {}
+                | HostEvent::BotChannelMessageAppended { .. }
+                | HostEvent::BotChannelDispatchChanged { .. } => {}
             },
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 warn!(

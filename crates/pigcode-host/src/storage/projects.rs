@@ -45,10 +45,25 @@ struct ProjectCursor {
     id: String,
 }
 
+fn detect_project_is_git(root_path: &str) -> Option<bool> {
+    let path = std::path::Path::new(root_path.trim());
+    if !path.exists() {
+        return None;
+    }
+    Some(
+        path.ancestors()
+            .take(16)
+            .any(|dir| dir.join(".git").exists()),
+    )
+}
+
 fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectSummary> {
+    let root_path: String = row.get(1)?;
+    let is_git = detect_project_is_git(&root_path);
     Ok(ProjectSummary {
         id: ProjectId(row.get(0)?),
-        root_path: Some(row.get(1)?),
+        root_path: Some(root_path),
+        is_git,
         name: row.get(2)?,
         created_at: row.get(3)?,
         archived_at: row.get(4)?,
@@ -82,10 +97,12 @@ pub(crate) fn create_project_conn(
     )
     .map_err(|err| map_sqlite_err(err, "project"))?;
 
+    let is_git = detect_project_is_git(&input.root_path);
     Ok(ProjectSummary {
         id,
         name: input.name,
         root_path: Some(input.root_path),
+        is_git,
         created_at,
         archived_at: None,
     })

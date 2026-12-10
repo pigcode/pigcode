@@ -30,6 +30,7 @@ use pigcode_protocol::{
 };
 use rune::FileHandle;
 
+use crate::bots_types::BotCreateAgentStatus;
 use crate::host_bridge::{BridgeCommand, BridgeEvent};
 use crate::state::{
     BOT_AVATAR_COLORS, BotCreateDraft, BotDrawerPage, BotPermissionConfirm, BotPinnedMessage,
@@ -133,6 +134,19 @@ impl DesktopState {
                 }
                 self.store.bots_mut().set_bot_detail(&host_id, detail);
                 self.sync_bot_identity_edits_from_store(false);
+                if let Some(active_key) = self.current_bot_draft_key()
+                    && self.bots.active_draft_key.as_ref() != Some(&active_key)
+                {
+                    if self.bots.chat_composer_edit.text.is_empty()
+                        && self.bots.composer_images.is_empty()
+                        && self.bots.composer_skills.is_empty()
+                        && self.bots.reply_quote.is_none()
+                    {
+                        self.load_bot_thread_draft(&active_key);
+                    } else {
+                        self.bots.active_draft_key = Some(active_key);
+                    }
+                }
             }
             BridgeEvent::BotCreated {
                 host_id,
@@ -869,7 +883,9 @@ impl DesktopState {
             | BridgeEvent::BotChannelUpdated { .. }
             | BridgeEvent::BotChannelDeleted { .. }
             | BridgeEvent::BotChannelMessagesLoaded { .. }
-            | BridgeEvent::BotChannelSent { .. }) => {
+            | BridgeEvent::BotChannelSent { .. }
+            | BridgeEvent::BotChannelRetried { .. }
+            | BridgeEvent::BotTopicCreated { .. }) => {
                 let _ = self.try_apply_bot_bridge_event(event);
             }
             _ => {}
@@ -1115,7 +1131,7 @@ impl DesktopState {
             .retain(|(hid, _)| hid != host_id);
         self.bots
             .pending_bot_sends
-            .retain(|_, ((hid, _, _), _)| hid != host_id);
+            .retain(|_, snap| &snap.host_id != host_id);
         self.bots
             .queued_messages
             .retain(|(hid, _), _| hid != host_id);
@@ -2824,13 +2840,306 @@ impl DesktopState {
         }
     }
 
-    /// Selects a Bot, resets transient popovers & per-Bot draft/editor state, loads
+    /// Returns the active `(HostId, BotId, ThreadId)` key bound to the Bot chat composer.
+    #[must_use]
+    pub fn current_bot_draft_key(&self) -> Option<(HostId, BotId, ThreadId)> {
+        let (hid, bid) = self.bots.selected_bot.clone()?;
+        let (_, tid) = self.active_bot_thread_id()?;
+        Some((hid, bid, tid))
+    }
+
+    /// Saves the currently visible Bot chat composer draft (text, quote, skills, images) into
+    /// `bots.thread_drafts` under its owning `(HostId, BotId, ThreadId)`.
+    pub fn save_active_bot_thread_draft(&mut self) {
+        let Some(key) = self
+            .bots
+            .active_draft_key
+            .clone()
+            .or_else(|| self.current_bot_draft_key())
+        else {
+            return;
+        };
+        let draft = crate::bots_types::BotThreadDraft {
+            text: self.bots.chat_composer_edit.text.clone(),
+            reply_quote: self.bots.reply_quote.clone(),
+            skills: self.bots.composer_skills.clone(),
+            images: self.bots.composer_images.clone(),
+        };
+        if draft.is_empty() {
+            self.bots.thread_drafts.remove(&key);
+        } else {
+            self.bots.thread_drafts.insert(key, draft);
+        }
+    }
+
+    /// Loads any saved per-thread composer draft for `key` into the live Bot composer (or clears
+    /// the live composer cleanly when `key` has no saved draft), re-caching image preview handles.
+    pub fn load_bot_thread_draft(&mut self, key: &(HostId, BotId, ThreadId)) {
+        self.bots.active_draft_key = Some(key.clone());
+        if let Some(draft) = self.bots.thread_drafts.get(key).cloned() {
+            self.bots.chat_composer_edit.replace_text(&draft.text);
+            self.bots
+                .chat_composer_edit
+                .set_caret(self.bots.chat_composer_edit.text.len());
+            self.bots.reply_quote = draft.reply_quote;
+            self.bots.composer_skills = draft.skills;
+            self.bots.composer_images.clear();
+            for img in draft.images {
+                let _ = self.cache_composer_image_handle(&img);
+                self.bots.composer_images.push(img);
+            }
+        } else {
+            self.bots.chat_composer_edit.replace_text("");
+            self.bots.reply_quote = None;
+            self.bots.composer_skills.clear();
+            self.bots.composer_images.clear();
+        }
+        self.bots.last_persisted_chat_draft =
+            Some((key.clone(), self.bots.chat_composer_edit.text.clone()));
+        self.bots.chat_draft_dirty_since = None;
+    }
+
+    /// Saves the currently visible group channel composer text and explicit mentions.
+    pub fn save_active_channel_draft(&mut self) {
+        let Some(key) = self
+            .bots
+            .active_channel_draft_key
+            .clone()
+            .or_else(|| self.bots.selected_channel.clone())
+        else {
+            return;
+        };
+        let text = self.bots.channel_composer_edit.text.clone();
+        let mentions = self.bots.channel_explicit_mentions.clone();
+        if text.trim().is_empty() && mentions.is_empty() {
+            self.bots.channel_drafts.remove(&key);
+        } else {
+            self.bots.channel_drafts.insert(key, (text, mentions));
+        }
+    }
+
+    /// Loads saved group channel composer text and explicit mentions for `key`.
+    pub fn load_channel_draft(&mut self, key: &(HostId, BotChannelId)) {
+        self.bots.active_channel_draft_key = Some(key.clone());
+        if let Some((text, mentions)) = self.bots.channel_drafts.get(key).cloned() {
+            self.bots.channel_composer_edit.replace_text(&text);
+            self.bots
+                .channel_composer_edit
+                .set_caret(self.bots.channel_composer_edit.text.len());
+            self.bots.channel_explicit_mentions = mentions;
+        } else {
+            self.bots.channel_composer_edit.replace_text("");
+            self.bots.channel_explicit_mentions.clear();
+        }
+        self.bots.last_persisted_channel_draft =
+            Some((key.clone(), self.bots.channel_composer_edit.text.clone()));
+        self.bots.channel_draft_dirty_since = None;
+    }
+
+    /// Flushes active Bot / channel composer drafts to memory and disk when leaving `PrimaryNav::Bots`
+    /// so unsent text typed right before switching pages or closing the app is persisted.
+    pub fn flush_active_bot_drafts_on_leave(&mut self) {
+        if self.nav != crate::state::PrimaryNav::Bots {
+            return;
+        }
+        let mut dirty = false;
+        if let Some(key) = self
+            .bots
+            .active_draft_key
+            .clone()
+            .or_else(|| self.current_bot_draft_key())
+        {
+            let text = self.bots.chat_composer_edit.text.clone();
+            if self.bots.last_persisted_chat_draft.as_ref() != Some(&(key.clone(), text.clone())) {
+                self.save_active_bot_thread_draft();
+                self.bots.last_persisted_chat_draft = Some((key, text));
+                self.bots.chat_draft_dirty_since = None;
+                dirty = true;
+            }
+        }
+        if let Some(key) = self
+            .bots
+            .active_channel_draft_key
+            .clone()
+            .or_else(|| self.bots.selected_channel.clone())
+        {
+            let text = self.bots.channel_composer_edit.text.clone();
+            if self.bots.last_persisted_channel_draft.as_ref() != Some(&(key.clone(), text.clone()))
+            {
+                self.save_active_channel_draft();
+                self.bots.last_persisted_channel_draft = Some((key, text));
+                self.bots.channel_draft_dirty_since = None;
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.persist_ui_prefs();
+        }
+    }
+
+    /// Debounced autosave (~600ms after the user pauses typing) for the active Bot chat or group
+    /// channel composer so quitting the app without switching threads still preserves unsent drafts.
+    pub fn tick_bot_draft_autosave(&mut self, now: std::time::Instant) -> bool {
+        if self.nav != crate::state::PrimaryNav::Bots {
+            return false;
+        }
+        let mut changed = false;
+        if self.bots.selected_channel.is_none()
+            && self.bots.chat_composer_edit.preedit().is_none()
+            && let Some(key) = self
+                .bots
+                .active_draft_key
+                .clone()
+                .or_else(|| self.current_bot_draft_key())
+        {
+            let text = self.bots.chat_composer_edit.text.clone();
+            let current = (key.clone(), text.clone());
+            if self.bots.last_persisted_chat_draft.as_ref() == Some(&current) {
+                self.bots.chat_draft_dirty_since = None;
+            } else if let Some(dirty_at) = self.bots.chat_draft_dirty_since {
+                if now.duration_since(dirty_at) >= std::time::Duration::from_millis(600) {
+                    self.bots.chat_draft_dirty_since = None;
+                    self.save_active_bot_thread_draft();
+                    self.bots.last_persisted_chat_draft = Some(current);
+                    self.persist_ui_prefs();
+                    changed = true;
+                }
+            } else {
+                self.bots.chat_draft_dirty_since = Some(now);
+            }
+        }
+        if self.bots.selected_channel.is_some()
+            && self.bots.channel_composer_edit.preedit().is_none()
+            && let Some(key) = self
+                .bots
+                .active_channel_draft_key
+                .clone()
+                .or_else(|| self.bots.selected_channel.clone())
+        {
+            let text = self.bots.channel_composer_edit.text.clone();
+            let current = (key.clone(), text.clone());
+            if self.bots.last_persisted_channel_draft.as_ref() == Some(&current) {
+                self.bots.channel_draft_dirty_since = None;
+            } else if let Some(dirty_at) = self.bots.channel_draft_dirty_since {
+                if now.duration_since(dirty_at) >= std::time::Duration::from_millis(600) {
+                    self.bots.channel_draft_dirty_since = None;
+                    self.save_active_channel_draft();
+                    self.bots.last_persisted_channel_draft = Some(current);
+                    self.persist_ui_prefs();
+                    changed = true;
+                }
+            } else {
+                self.bots.channel_draft_dirty_since = Some(now);
+            }
+        }
+        changed
+    }
+
+    /// Restores a failed Bot send snapshot (`text + quote + skills + images`) back to its original
+    /// `(host_id, bot_id, thread_id)` without ever overwriting a newer user draft or leaking into
+    /// another thread.
+    pub fn restore_failed_bot_send(&mut self, snap: crate::bots_types::BotPendingSendSnapshot) {
+        let key = (
+            snap.host_id.clone(),
+            snap.bot_id.clone(),
+            snap.thread_id.clone(),
+        );
+        let is_active = self.bots.selected_channel.is_none()
+            && self.current_bot_draft_key().as_ref() == Some(&key);
+
+        if is_active {
+            let active_empty = self.bots.chat_composer_edit.text.trim().is_empty()
+                && self.bots.composer_images.is_empty()
+                && self.bots.composer_skills.is_empty()
+                && self.bots.reply_quote.is_none();
+            if active_empty {
+                self.bots.chat_composer_edit.replace_text(&snap.raw_text);
+                self.bots
+                    .chat_composer_edit
+                    .set_caret(self.bots.chat_composer_edit.text.len());
+                self.bots.reply_quote = snap.reply_quote;
+                self.bots.composer_skills = snap.skills;
+                self.bots.composer_images.clear();
+                for img in snap.images {
+                    let _ = self.cache_composer_image_handle(&img);
+                    self.bots.composer_images.push(img);
+                }
+                self.save_active_bot_thread_draft();
+                self.persist_ui_prefs();
+            } else {
+                self.bots.failed_bot_sends.insert(key, snap);
+            }
+        } else {
+            let saved_empty = self
+                .bots
+                .thread_drafts
+                .get(&key)
+                .is_none_or(crate::bots_types::BotThreadDraft::is_empty);
+            if saved_empty {
+                self.bots.thread_drafts.insert(
+                    key,
+                    crate::bots_types::BotThreadDraft {
+                        text: snap.raw_text,
+                        reply_quote: snap.reply_quote,
+                        skills: snap.skills,
+                        images: snap.images,
+                    },
+                );
+                self.persist_ui_prefs();
+            } else {
+                self.bots.failed_bot_sends.insert(key, snap);
+            }
+        }
+    }
+
+    /// Retries a preserved failed Bot send payload directly onto its original target thread
+    /// without disturbing the user's current composer draft.
+    pub fn retry_failed_bot_send(&mut self, host_id: HostId, bot_id: BotId, thread_id: ThreadId) {
+        let key = (host_id.clone(), bot_id.clone(), thread_id.clone());
+        let Some(snap) = self.bots.failed_bot_sends.remove(&key) else {
+            return;
+        };
+        let text = if let Some(ref quote) = snap.reply_quote {
+            let clean_quote = quote.preview.replace('\n', " ");
+            format!(
+                "> 回复 {}：{clean_quote}\n\n{}",
+                quote.author_name, snap.raw_text
+            )
+        } else {
+            snap.raw_text.clone()
+        };
+        self.dispatch_bot_chat_payload_with_snapshot(
+            host_id,
+            bot_id,
+            thread_id,
+            text,
+            snap.raw_text,
+            snap.reply_quote,
+            snap.skills,
+            snap.images,
+        );
+    }
+
+    pub fn dismiss_failed_bot_send(&mut self, host_id: HostId, bot_id: BotId, thread_id: ThreadId) {
+        self.bots
+            .failed_bot_sends
+            .remove(&(host_id, bot_id, thread_id));
+    }
+
+    /// Selects a Bot, preserves per-thread & per-channel drafts, resets transient popovers, loads
     /// detail/tasks/items/routines, and subscribes to its permanent Main thread (`home_thread_id`).
     pub fn select_bot(&mut self, host_id: HostId, bot_id: BotId) {
+        if self.bots.selected_channel.is_some() {
+            self.save_active_channel_draft();
+        }
+        let changed = self.bots.selected_bot.as_ref() != Some(&(host_id.clone(), bot_id.clone()))
+            || self.bots.selected_channel.is_some();
+        if changed {
+            self.save_active_bot_thread_draft();
+        }
         self.bots.selected_channel = None;
         self.bots.channel_drawer_open = false;
         self.bots.channel_delete_confirm_open = false;
-        let changed = self.bots.selected_bot.as_ref() != Some(&(host_id.clone(), bot_id.clone()));
         self.bots.selected_bot = Some((host_id.clone(), bot_id.clone()));
         if changed {
             self.bots.active_side_thread_id = None;
@@ -2846,9 +3155,6 @@ impl DesktopState {
             self.bots.confirm_delete_connector = None;
             self.bots.confirm_delete_skill = None;
             self.bots.confirm_delete_routine = None;
-            self.bots.reply_quote = None;
-            self.bots.composer_skills.clear();
-            self.bots.composer_images.clear();
             self.bots.clear_history_confirm_open = false;
             self.bots.clear_history_modal_open = false;
             self.bots.soul_edit.replace_text("");
@@ -2875,12 +3181,22 @@ impl DesktopState {
             self.bots.excluded_folder_edit.replace_text("");
             self.bots.reset_routine_draft();
             self.bots.reset_connector_draft();
-            self.bots.chat_composer_edit.replace_text("");
             self.bots.pending_question_selected.clear();
             self.bots.pending_question_custom.clear();
+            self.bots.highlighted_message_key = None;
             self.user_message_menu = None;
             self.close_all_bot_popovers();
             self.sync_bot_identity_edits_from_store(true);
+            if let Some(next_key) = self.current_bot_draft_key() {
+                self.load_bot_thread_draft(&next_key);
+            } else {
+                self.bots.active_draft_key = None;
+                self.bots.chat_composer_edit.replace_text("");
+                self.bots.reply_quote = None;
+                self.bots.composer_skills.clear();
+                self.bots.composer_images.clear();
+            }
+            self.persist_ui_prefs();
         }
 
         if self.host_bridge.is_some() {
@@ -2964,20 +3280,35 @@ impl DesktopState {
         }
     }
 
-    /// Switches the active thread inside the selected Bot chat (`None` = Main, `Some(tid)` = Side).
+    /// Switches the active thread inside the selected Bot chat (`None` = Main, `Some(tid)` = Side),
+    /// saving and restoring per-thread composer drafts so unsent text/images/quotes/skills never leak.
     pub fn select_bot_thread(&mut self, side_thread_id: Option<ThreadId>) {
-        if self.bots.active_side_thread_id != side_thread_id {
+        let changed = self.bots.active_side_thread_id != side_thread_id;
+        if changed {
+            self.save_active_bot_thread_draft();
             self.bot_workbench = None;
         }
         self.bots.active_side_thread_id = side_thread_id;
         self.bots.chat_stick_bottom = true;
-        self.bots.reply_quote = None;
         self.bots.clear_history_confirm_open = false;
         self.bots.clear_history_modal_open = false;
         self.bots.pending_question_selected.clear();
         self.bots.pending_question_custom.clear();
+        self.bots.highlighted_message_key = None;
         self.user_message_menu = None;
         self.close_all_bot_popovers();
+        if changed {
+            if let Some(next_key) = self.current_bot_draft_key() {
+                self.load_bot_thread_draft(&next_key);
+            } else {
+                self.bots.active_draft_key = None;
+                self.bots.chat_composer_edit.replace_text("");
+                self.bots.reply_quote = None;
+                self.bots.composer_skills.clear();
+                self.bots.composer_images.clear();
+            }
+            self.persist_ui_prefs();
+        }
         if self.host_bridge.is_some()
             && let Some((host_id, thread_id)) = self.active_bot_thread_id()
         {
@@ -3107,8 +3438,10 @@ impl DesktopState {
 
     /// Marks the selected Bot's welcome onboarding bubble as skipped (matches OpenBot's `- 已跳过`).
     pub fn dismiss_bot_welcome(&mut self) {
-        if let Some(key) = self.bots.selected_bot.clone() {
-            self.bots.welcome_dismissed_bots.insert(key);
+        if let Some(key) = self.bots.selected_bot.clone()
+            && self.bots.welcome_dismissed_bots.insert(key)
+        {
+            self.persist_ui_prefs();
         }
     }
 
@@ -3137,23 +3470,25 @@ impl DesktopState {
         self.bots.reaction_picker_key = None;
     }
 
-    /// Pins or unpins a message in the active Bot thread.
+    /// Pins or unpins a message in the active Bot thread (persisted per `(HostId, ThreadId)`).
     pub fn toggle_bot_pin_message(
         &mut self,
+        host_id: HostId,
         thread_id: ThreadId,
         msg_key: String,
         author_name: String,
         preview: String,
     ) {
+        let pin_key = (host_id, thread_id);
         let list = self
             .bots
             .pinned_messages
-            .entry(thread_id.clone())
+            .entry(pin_key.clone())
             .or_default();
         if let Some(pos) = list.iter().position(|p| p.message_key == msg_key) {
             let _ = list.remove(pos);
             if list.is_empty() {
-                self.bots.pinned_messages.remove(&thread_id);
+                self.bots.pinned_messages.remove(&pin_key);
                 self.bots.pinned_popover_open = false;
             }
             self.show_toast("已取消置顶消息");
@@ -3166,6 +3501,26 @@ impl DesktopState {
             self.show_toast("已置顶消息");
         }
         self.bots.message_more_menu_key = None;
+        self.persist_ui_prefs();
+    }
+
+    /// Jumps to (and highlights) a persisted pinned message inside `thread_id`, or degrades
+    /// gracefully when the original message is archived or unavailable in the loaded timeline.
+    pub fn jump_to_pinned_bot_message(&mut self, thread_id: ThreadId, msg_key: String) {
+        self.bots.pinned_popover_open = false;
+        let exists_in_timeline = self.store.timeline(&thread_id).is_some_and(|tl| {
+            tl.projected_turns().iter().any(|turn| {
+                format!("bot:{}", turn.key) == msg_key || format!("user:{}", turn.key) == msg_key
+            })
+        });
+        if exists_in_timeline {
+            self.bots.chat_stick_bottom = false;
+            self.bots.highlighted_message_key = Some((thread_id, msg_key));
+            self.show_toast("已定位到置顶消息");
+        } else {
+            self.bots.highlighted_message_key = None;
+            self.show_toast("原消息不在当前已加载视图中（可能已归档或已被清理）");
+        }
     }
 
     /// Attaches a quote-reply reference banner above the Bot chat composer.
@@ -3400,49 +3755,113 @@ impl DesktopState {
         Some(usage)
     }
 
-    /// Triggers context compaction on the active Bot thread (OpenBot-style context management).
+    /// Triggers native context compaction on the active Bot thread WITHOUT hiding history or
+    /// claiming to start a new conversation.
     pub fn compact_active_bot_thread(&mut self) {
         let Some((host_id, thread_id)) = self.active_bot_thread_id() else {
             return;
         };
         self.bots.composer_context_popover_open = false;
+        if self.is_active_bot_thread_archived() {
+            self.show_toast("已归档话题不可压缩上下文");
+            return;
+        }
+        if self.is_active_bot_thread_running() {
+            self.show_toast("请等待当前回合完成后再压缩上下文");
+            return;
+        }
         if self.host_bridge.is_some() {
             self.send_bridge(BridgeCommand::ThreadCompact {
                 host_id,
                 thread_id,
                 instructions: None,
             });
-            self.show_toast("正在压缩当前 Bot 对话上下文…");
+            self.show_toast("正在请求原生压缩当前上下文（保留全部历史消息）…");
         } else {
-            self.show_toast("已模拟压缩当前 Bot 对话上下文");
+            self.show_toast("已模拟压缩当前对话上下文（保留历史记录）");
         }
     }
 
-    /// Clears the visible message history of the active Bot thread and resets session context.
-    pub fn clear_active_bot_chat_history(&mut self) {
-        let Some((host_id, thread_id)) = self.active_bot_thread_id() else {
+    /// Starts a genuinely clean new Main conversation topic for the selected Bot (`bot.topic.new`),
+    /// archiving the previous non-empty main conversation so it stays revisit-able across restarts
+    /// and Mobile devices while keeping SOUL, MEMORY.md, and Work Items intact.
+    pub fn start_new_bot_topic(&mut self) {
+        if self.bots.starting_new_topic {
+            return;
+        }
+        let Some((host_id, bot_id)) = self.bots.selected_bot.clone() else {
             return;
         };
-        let latest_seq = self
+        if let Some(home_tid) = self
             .store
-            .timeline(&thread_id)
-            .map(|tl| tl.latest_seq)
-            .unwrap_or(0);
-        self.bots
-            .cleared_before_seq
-            .insert(thread_id.clone(), latest_seq);
-        self.bots.pinned_messages.remove(&thread_id);
-        self.bots.reply_quote = None;
-        self.bots.clear_history_confirm_open = false;
-        self.close_all_bot_popovers();
-        if self.host_bridge.is_some() {
-            self.send_bridge(BridgeCommand::ThreadCompact {
-                host_id,
-                thread_id,
-                instructions: None,
-            });
+            .bots()
+            .bot(&host_id, &bot_id)
+            .and_then(|b| b.home_thread_id.clone())
+            && self
+                .store
+                .thread(&home_tid)
+                .is_some_and(|th| matches!(th.status, pigcode_protocol::ThreadStatus::Running))
+        {
+            self.show_toast("当前主对话仍在运行中，请先停止或等待完成后再开启新话题");
+            return;
         }
-        self.show_toast("已清空当前对话视图并开启全新上下文");
+
+        self.save_active_bot_thread_draft();
+        self.bots.clear_history_confirm_open = false;
+        self.bots.clear_history_modal_open = false;
+        self.close_all_bot_popovers();
+
+        if self.host_bridge.is_some() {
+            self.bots.starting_new_topic = true;
+            self.send_bridge(BridgeCommand::BotTopicNew {
+                host_id,
+                bot_id,
+                title: None,
+            });
+        } else if let Some(mut bot) = self.store.bots().bot(&host_id, &bot_id).cloned() {
+            let old_tid = bot.home_thread_id.clone();
+            let old_has_events = old_tid
+                .as_ref()
+                .and_then(|tid| self.store.timeline(tid))
+                .is_some_and(|tl| tl.latest_seq > 0);
+            if !old_has_events {
+                self.bots.active_side_thread_id = None;
+                self.show_toast("当前已是全新的空白话题");
+                return;
+            }
+            let new_tid = ThreadId(format!("th_bot_{}", uuid::Uuid::new_v4().simple()));
+            let now = chrono::Utc::now().to_rfc3339();
+            if let Some(prev_tid) = old_tid {
+                let archived = BotTaskSummary {
+                    thread_id: prev_tid,
+                    bot_id: bot_id.clone(),
+                    host_id: host_id.clone(),
+                    title: format!("历史话题 · {}", chrono::Local::now().format("%m-%d %H:%M")),
+                    state: BotTaskState::Archived,
+                    hold_reason: None,
+                    project_id: None,
+                    worktree_id: None,
+                    routine_id: None,
+                    unread: false,
+                    updated_at: now.clone(),
+                };
+                self.store
+                    .bots_mut()
+                    .apply_event(&host_id, &HostEvent::BotTaskChanged { task: archived });
+            }
+            bot.home_thread_id = Some(new_tid.clone());
+            bot.updated_at = now;
+            self.store.bots_mut().apply_event(
+                &host_id,
+                &HostEvent::BotChanged {
+                    bot,
+                    removed: false,
+                },
+            );
+            self.bots.active_side_thread_id = None;
+            self.load_bot_thread_draft(&(host_id, bot_id, new_tid));
+            self.show_toast("已开启新话题，原话题已归档可随时回访");
+        }
     }
 
     /// Toggles an option for a Bot thread's pending `AskUserQuestion` card (isolated from Home).
@@ -4188,29 +4607,40 @@ impl DesktopState {
             .map(|h| h.0.clone())
             .or_else(|| self.hosts.first().map(|h| h.id.clone()))
             .unwrap_or_else(|| self.selected_host_id.clone());
-        let mut draft = BotCreateDraft {
+        self.bots.create_draft = BotCreateDraft {
             open: true,
             host_id,
             ..BotCreateDraft::default()
         };
-        if let Some(inst) = self
-            .store
-            .host_slot(&HostId(draft.host_id.clone()))
-            .and_then(|slot| {
-                slot.agents
-                    .iter()
-                    .find(|a| a.enabled && a.available)
-                    .or_else(|| slot.agents.iter().find(|a| a.enabled))
-            })
-        {
-            draft.agent_id = inst.agent_id.clone();
-            draft.instance_id = Some(inst.id.clone());
-            draft.model_id = inst
-                .default_model_id
+    }
+
+    pub(crate) fn bot_create_target_host(&self) -> HostId {
+        let draft_host = &self.bots.create_draft.host_id;
+        if draft_host.is_empty() {
+            self.local_host_id
                 .clone()
-                .filter(|m| !inst.hidden_models.iter().any(|h| h == m));
+                .unwrap_or_else(|| HostId(self.selected_host_id.clone()))
+        } else {
+            HostId(draft_host.clone())
         }
-        self.bots.create_draft = draft;
+    }
+
+    pub(crate) fn bot_create_agent_options(&self) -> &[AgentInstanceOption] {
+        self.store
+            .host_slot(&self.bot_create_target_host())
+            .map_or(&[][..], |slot| slot.agents.as_slice())
+    }
+
+    pub(crate) fn bot_create_selected_agent(&self) -> Option<&AgentInstanceOption> {
+        let mut enabled = self
+            .bot_create_agent_options()
+            .iter()
+            .filter(|agent| agent.enabled);
+        if let Some(id) = &self.bots.create_draft.instance_id {
+            enabled.find(|agent| &agent.id == id)
+        } else {
+            enabled.find(|agent| BotCreateAgentStatus::from_instance(agent).can_create())
+        }
     }
 
     pub fn submit_create_bot(&mut self) {
@@ -4222,14 +4652,20 @@ impl DesktopState {
             self.bots.create_draft.error = Some("请输入 Bot 名称".into());
             return;
         }
-        let host_id = HostId(if self.bots.create_draft.host_id.is_empty() {
-            self.local_host_id
-                .as_ref()
-                .map(|h| h.0.clone())
-                .unwrap_or_else(|| self.selected_host_id.clone())
-        } else {
-            self.bots.create_draft.host_id.clone()
-        });
+        let Some(agent) = self.bot_create_selected_agent() else {
+            self.bots.create_draft.error = Some("请选择当前主机可用的 Agent".into());
+            return;
+        };
+        let status = BotCreateAgentStatus::from_instance(agent);
+        if !status.can_create() {
+            self.bots.create_draft.error = Some(format!(
+                "「{}」{}，请更换 Agent 或前往 Agent 设置",
+                agent.display_name,
+                status.label(),
+            ));
+            return;
+        }
+        let host_id = self.bot_create_target_host();
         let params = BotCreateParams {
             name: name.clone(),
             slug: None,
@@ -4241,9 +4677,12 @@ impl DesktopState {
                 glyph: None,
                 chat_color_hex: None,
             },
-            default_agent_id: self.bots.create_draft.agent_id.clone(),
-            default_instance_id: self.bots.create_draft.instance_id.clone(),
-            default_model_id: self.bots.create_draft.model_id.clone(),
+            default_agent_id: agent.agent_id.clone(),
+            default_instance_id: Some(agent.id.clone()),
+            default_model_id: agent
+                .default_model_id
+                .clone()
+                .filter(|model| !agent.hidden_models.contains(model)),
             permission_level: self.bots.create_draft.permission_level,
             linked_project_ids: self.bots.create_draft.linked_project_ids.clone(),
         };
@@ -4302,6 +4741,50 @@ impl DesktopState {
         }
     }
 
+    /// Returns whether `project_id` on `host_id` is a valid Git repository that supports isolated
+    /// Git Worktree execution for Bot side threads (`None` = BotHome always returns `false`).
+    #[must_use]
+    pub fn side_task_project_supports_worktree(
+        &self,
+        host_id: &HostId,
+        project_id: Option<&ProjectId>,
+    ) -> bool {
+        let Some(pid) = project_id else {
+            return false;
+        };
+        if let Some(proj) = self
+            .projects
+            .iter()
+            .find(|p| p.host_id == host_id.0 && p.id == pid.0)
+        {
+            return proj.is_git;
+        }
+        self.store
+            .project(pid)
+            .and_then(|p| p.is_git)
+            .unwrap_or(false)
+    }
+
+    /// Updates the target project inside the side-task creation modal and synchronizes
+    /// `use_worktree` so BotHome and non-Git directories never send an invalid worktree request.
+    pub fn set_side_task_project(&mut self, project_id: Option<ProjectId>) {
+        self.bots.side_task_draft.project_id = project_id.clone();
+        self.bots.side_task_draft.error = None;
+        let Some((host_id, _)) = self.bots.selected_bot.clone() else {
+            self.bots.side_task_draft.use_worktree = false;
+            return;
+        };
+        let supports_wt = self.side_task_project_supports_worktree(&host_id, project_id.as_ref());
+        if !supports_wt {
+            self.bots.side_task_draft.use_worktree = false;
+        } else {
+            let auto_wt = self
+                .selected_bot_detail()
+                .is_none_or(|d| d.code_task_worktree_mode == BotCodeWorktreeMode::Auto);
+            self.bots.side_task_draft.use_worktree = auto_wt;
+        }
+    }
+
     pub fn open_create_side_task_modal(&mut self) {
         self.close_all_bot_popovers();
         self.bots.clear_confirmations();
@@ -4311,8 +4794,24 @@ impl DesktopState {
             ..BotSideTaskDraft::default()
         };
         if let Some(detail) = self.selected_bot_detail() {
-            draft.project_id = detail.linked_project_ids.first().cloned();
-            draft.use_worktree = detail.code_task_worktree_mode == BotCodeWorktreeMode::Auto;
+            let host_id = detail.summary.host_id.clone();
+            let auto_wt = detail.code_task_worktree_mode == BotCodeWorktreeMode::Auto;
+            draft.project_id = detail
+                .linked_project_ids
+                .iter()
+                .find(|pid| {
+                    self.store.project_host(pid) == Some(&host_id)
+                        && self
+                            .store
+                            .project(pid)
+                            .is_some_and(|p| p.archived_at.is_none())
+                })
+                .cloned();
+            let supports_wt =
+                self.side_task_project_supports_worktree(&host_id, draft.project_id.as_ref());
+            draft.use_worktree = supports_wt && auto_wt;
+        } else {
+            draft.use_worktree = false;
         }
         self.bots.side_task_draft = draft;
     }
@@ -4330,12 +4829,18 @@ impl DesktopState {
             self.bots.side_task_draft.error = Some("请填写任务标题与指令".into());
             return;
         }
+        let project_id = self.bots.side_task_draft.project_id.clone();
+        let supports_wt = self.side_task_project_supports_worktree(&host_id, project_id.as_ref());
+        let effective_use_worktree = supports_wt.then_some(self.bots.side_task_draft.use_worktree);
+        if !supports_wt {
+            self.bots.side_task_draft.use_worktree = false;
+        }
         let params = BotTaskCreateParams {
             bot_id: bot_id.clone(),
             title: title.clone(),
             prompt: prompt.clone(),
-            project_id: self.bots.side_task_draft.project_id.clone(),
-            use_worktree: Some(self.bots.side_task_draft.use_worktree),
+            project_id,
+            use_worktree: effective_use_worktree,
         };
         if self.host_bridge.is_some() {
             self.bots.side_task_draft.submitting = true;
@@ -5537,6 +6042,7 @@ impl DesktopState {
                     mentioned_bot_ids: vec![bot_code_id.clone()],
                     handoff_depth: 0,
                     run_id: None,
+                    dispatches: Vec::new(),
                     created_at: "2026-12-06T09:48:00.000Z".into(),
                 },
                 BotChannelMessage {
@@ -5550,6 +6056,7 @@ impl DesktopState {
                     mentioned_bot_ids: vec![bot_research_id.clone()],
                     handoff_depth: 1,
                     run_id: None,
+                    dispatches: Vec::new(),
                     created_at: "2026-12-06T09:49:12.000Z".into(),
                 },
                 BotChannelMessage {
@@ -5563,6 +6070,7 @@ impl DesktopState {
                     mentioned_bot_ids: Vec::new(),
                     handoff_depth: 2,
                     run_id: None,
+                    dispatches: Vec::new(),
                     created_at: "2026-12-06T09:50:05.000Z".into(),
                 },
             ],

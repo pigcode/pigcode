@@ -116,6 +116,8 @@ abstract final class RpcMethods {
   static const String botChannelList = 'bot.channel.list';
   static const String botChannelMessages = 'bot.channel.messages';
   static const String botChannelSend = 'bot.channel.send';
+  static const String botTopicNew = 'bot.topic.new';
+  static const String botChannelRetry = 'bot.channel.retry';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -170,6 +172,8 @@ abstract final class RpcMethods {
     'bot.channel.list',
     'bot.channel.messages',
     'bot.channel.send',
+    'bot.topic.new',
+    'bot.channel.retry',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.
@@ -211,6 +215,7 @@ abstract final class RpcNotifications {
   static const String botConnectorPairingChanged = 'bot.connector.pairingChanged';
   static const String botChannelChanged = 'bot.channel.changed';
   static const String botChannelMessageAppended = 'bot.channel.messageAppended';
+  static const String botChannelDispatchChanged = 'bot.channel.dispatchChanged';
 }
 
 /// Desktop-only full-control JSON-RPC 2.0 methods (rejected with `FORBIDDEN` for Mobile).

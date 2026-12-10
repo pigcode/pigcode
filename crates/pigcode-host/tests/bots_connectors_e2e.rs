@@ -1493,6 +1493,7 @@ async fn ssrf_rejection_sealed_url_migration_webhook_hardening_and_mobile_sync_e
         Some(&BotChannelMessagesParams {
             channel_id: created_ch.channel.id.clone(),
             limit: Some(20),
+            before_message_id: None,
         }),
     )
     .await;

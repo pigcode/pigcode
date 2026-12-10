@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use pigcode_protocol::bots::{
-    BotChangedParams, BotChannelChangedParams, BotChannelMessageAppendedParams,
-    BotConnectorChangedParams, BotConnectorPairingChangedParams, BotEstopChangedParams,
-    BotItemChangedParams, BotLearningChangedParams, BotRoutineRunChangedParams,
-    BotTaskChangedParams,
+    BotChangedParams, BotChannelChangedParams, BotChannelDispatchChangedParams,
+    BotChannelMessageAppendedParams, BotConnectorChangedParams, BotConnectorPairingChangedParams,
+    BotEstopChangedParams, BotItemChangedParams, BotLearningChangedParams,
+    BotRoutineRunChangedParams, BotTaskChangedParams,
 };
 use pigcode_protocol::framing::{
     FrameReassembler, FramingError, encode_frames, encode_json_for_role,
@@ -718,6 +718,12 @@ pub fn notification_to_host_event(notification: &RpcNotification) -> Option<Host
             let p: BotChannelMessageAppendedParams = serde_json::from_value(params).ok()?;
             Some(HostEvent::BotChannelMessageAppended { message: p.message })
         }
+        notifications::BOT_CHANNEL_DISPATCH_CHANGED => {
+            let p: BotChannelDispatchChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::BotChannelDispatchChanged {
+                dispatch: p.dispatch,
+            })
+        }
         _ => None,
     }
 }
@@ -1300,6 +1306,7 @@ mod tests {
             mentioned_bot_ids: vec![],
             handoff_depth: 0,
             run_id: None,
+            dispatches: Vec::new(),
             created_at: "2026-12-05T11:32:00Z".into(),
         };
 

@@ -6,7 +6,10 @@
 //!   OpenBot grouped bordered cards (`settings_group_section` on `t.pane_bg`).
 //! - Centered "新建群聊频道" modal.
 
-use pigcode_protocol::{BotChannelAuthorKind, BotChannelMessage, BotChannelSummary, BotSummary};
+use pigcode_protocol::{
+    BotChannelAuthorKind, BotChannelDispatch, BotChannelDispatchStatus, BotChannelMessage,
+    BotChannelSummary, BotSummary,
+};
 use rune::{Color, El, Key, ScrollSpec, col, el, hairline, icon, row, text};
 use rune_kit::{Switch, TextArea, scrim};
 
@@ -165,6 +168,29 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         );
     }
 
+    let has_older = state
+        .store
+        .bots()
+        .channel_has_more(&channel.host_id, &channel.id);
+    let loading_older = state
+        .bots
+        .channel_loading_older
+        .contains(&(channel.host_id.clone(), channel.id.clone()));
+    if has_older {
+        stream_col = stream_col.child(row().w_full().justify_center().child(pill_secondary_btn(
+            "bot-channel-load-older-btn",
+            if loading_older {
+                "正在加载更早消息…"
+            } else {
+                "加载更早消息"
+            },
+            None,
+            loading_older,
+            t,
+            |s| s.load_older_channel_messages(),
+        )));
+    }
+
     if messages.is_empty() {
         stream_col = stream_col.child(
             col()
@@ -192,7 +218,7 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
     }
 
     let scroll_stage = col()
-        .key("bot-channel-transcript")
+        .key(format!("bot-channel-transcript-{}", channel.id.0))
         .w_full()
         .grow(1.0)
         .shrink()
@@ -200,10 +226,23 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         .px(24.0)
         .py(18.0)
         .items_center()
-        .scroll(ScrollSpec { stick_bottom: true })
+        .scroll(ScrollSpec {
+            stick_bottom: state.bots.channel_stick_bottom,
+        })
+        .on_at_bottom_if(|s: &mut DesktopState, at| {
+            let changed = s.bots.channel_stick_bottom != at;
+            s.bots.channel_stick_bottom = at;
+            changed
+        })
         .child(stream_col);
 
-    // 3. Bottom Composer with `@mention` quick-insert bar.
+    // 3. Bottom Composer with `@mention` quick-insert bar & live recipient preview (BOT-07).
+    let mut name_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for mb in &member_bots {
+        *name_counts.entry(mb.name.to_lowercase()).or_default() += 1;
+    }
+
     let mut mention_bar = row()
         .key("bot-channel-mention-bar")
         .w_full()
@@ -213,12 +252,27 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         .child(text("快捷点名：").font(t.ty_small).color(t.text_muted));
     for mb in &member_bots {
         let dot_col = bot_avatar_color(&mb.avatar, &mb.slug);
-        let handle = mb.name.clone();
+        let duplicate_name = name_counts
+            .get(&mb.name.to_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1;
+        let display_label = if duplicate_name {
+            format!("@{} (@{})", mb.name, mb.slug)
+        } else {
+            format!("@{}", mb.name)
+        };
+        let insert_handle = if duplicate_name {
+            mb.slug.clone()
+        } else {
+            mb.name.clone()
+        };
+        let bot_id_pick = mb.id.clone();
         let pill = instant_interactive(
             row()
                 .key(format!("bot-channel-mention-pill-{}", mb.id.0))
                 .role("button")
-                .label(format!("@{}", mb.name))
+                .label(display_label.clone())
                 .cursor(t.interactive_cursor())
                 .h(24.0)
                 .px(8.0)
@@ -228,16 +282,62 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
                 .fill(t.field_bg)
                 .hover(t.hover)
                 .press(t.selected)
-                .on_press(move |s: &mut DesktopState| s.insert_channel_mention(&handle))
+                .on_press(move |s: &mut DesktopState| {
+                    s.insert_channel_mention_bot(bot_id_pick.clone(), &insert_handle);
+                })
                 .child(el().size(6.0, 6.0).radius(3.0).fill(dot_col))
-                .child(
-                    text(format!("@{}", mb.name))
-                        .font(t.ty_small)
-                        .color(t.text_secondary),
-                ),
+                .child(text(display_label).font(t.ty_small).color(t.text_secondary)),
         );
         mention_bar = mention_bar.child(pill);
     }
+
+    let (preview_targets, is_default_fallback) =
+        state.preview_channel_recipients(&channel, &member_bots);
+    let recipient_preview_text = if preview_targets.is_empty() {
+        "发送对象：未点名且无默认协调者 · 仅记录消息（不唤醒任何 Bot）".to_owned()
+    } else {
+        let target_labels: Vec<String> = preview_targets
+            .iter()
+            .map(|b| {
+                let dup = name_counts
+                    .get(&b.name.to_lowercase())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+                let base = if dup {
+                    format!("@{} (@{})", b.name, b.slug)
+                } else {
+                    format!("@{}", b.name)
+                };
+                if b.paused {
+                    format!("{base}（已暂停，将跳过）")
+                } else {
+                    base
+                }
+            })
+            .collect();
+        if is_default_fallback {
+            format!("默认将唤醒协调者：{}", target_labels.join("、"))
+        } else {
+            format!("点名将唤醒：{}", target_labels.join("、"))
+        }
+    };
+    let recipient_preview_bar = row()
+        .key("bot-channel-recipient-preview")
+        .w_full()
+        .px(4.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(recipient_preview_text)
+                .font(t.ty_small)
+                .color(if preview_targets.is_empty() {
+                    t.text_muted
+                } else {
+                    t.text_secondary
+                })
+                .wrap(),
+        );
 
     let channel_sending = state
         .bots
@@ -312,19 +412,43 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
             (cnt > 0).then(|| (mb.clone(), cnt))
         })
         .collect();
-    let pending_ids = state
-        .bots
-        .channel_pending_bots
-        .get(&(channel.host_id.clone(), channel.id.clone()));
-    let working_names: Vec<String> = member_bots
-        .iter()
-        .filter(|mb| {
-            !mb.paused
-                && pending_ids.is_some_and(|ids| ids.contains(&mb.id))
-                && !attention_members.iter().any(|(ab, _)| ab.id == mb.id)
-        })
-        .map(|mb| mb.name.clone())
-        .collect();
+    // Drive live working status from durable Host `BotChannelDispatch` records (BOT-05) with
+    // fallback to local pending IDs ONLY when no durable dispatch records have arrived yet.
+    let active_dispatches = state
+        .store
+        .bots()
+        .active_channel_dispatches(&channel.host_id, &channel.id);
+    let working_names: Vec<String> = if !active_dispatches.is_empty() {
+        let mut names = Vec::new();
+        for d in active_dispatches {
+            if attention_members.iter().any(|(ab, _)| ab.id == d.bot_id) {
+                continue;
+            }
+            let state_tag = if d.status == BotChannelDispatchStatus::Queued {
+                format!("{}（排队中）", d.bot_name)
+            } else {
+                d.bot_name.clone()
+            };
+            if !names.contains(&state_tag) {
+                names.push(state_tag);
+            }
+        }
+        names
+    } else {
+        let pending_ids = state
+            .bots
+            .channel_pending_bots
+            .get(&(channel.host_id.clone(), channel.id.clone()));
+        member_bots
+            .iter()
+            .filter(|mb| {
+                !mb.paused
+                    && pending_ids.is_some_and(|ids| ids.contains(&mb.id))
+                    && !attention_members.iter().any(|(ab, _)| ab.id == mb.id)
+            })
+            .map(|mb| mb.name.clone())
+            .collect()
+    };
 
     let mut status_strip_rows: Vec<El> = Vec::new();
     for (mb, cnt) in &attention_members {
@@ -404,7 +528,7 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
     if !member_bots.is_empty() {
         composer_dock = composer_dock.child(mention_bar);
     }
-    composer_dock = composer_dock.child(input_box);
+    composer_dock = composer_dock.child(recipient_preview_bar).child(input_box);
 
     col()
         .key("bot-channel-pane")
@@ -448,36 +572,41 @@ fn build_channel_message_row(
                         .wrap(),
                 ),
             ),
-        BotChannelAuthorKind::User => row()
-            .key(format!("bot-channel-msg-{}", msg.id.0))
-            .w_full()
-            .justify_end()
-            .child(
-                col()
-                    .max_w(GROUP_USER_BUBBLE_MAX_W)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .items_end()
-                    .child(
-                        col()
-                            .max_w(GROUP_USER_BUBBLE_MAX_W)
-                            .min_w(44.0)
-                            .shrink()
-                            .px(14.0)
-                            .py(9.5)
-                            .radius(18.0)
-                            .fill(t.cv_user_fill)
-                            .child(
-                                text(msg.text.clone())
-                                    .font(t.ty_cv_ui)
-                                    .color(t.text_primary)
-                                    .wrap()
-                                    .selectable(true),
-                            ),
-                    )
-                    .child(text(time_str).font(t.ty_small).color(t.text_muted)),
-            ),
+        BotChannelAuthorKind::User => {
+            let mut bubble_col = col()
+                .max_w(GROUP_USER_BUBBLE_MAX_W)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .items_end()
+                .child(
+                    col()
+                        .max_w(GROUP_USER_BUBBLE_MAX_W)
+                        .min_w(44.0)
+                        .shrink()
+                        .px(14.0)
+                        .py(9.5)
+                        .radius(18.0)
+                        .fill(t.cv_user_fill)
+                        .child(
+                            text(msg.text.clone())
+                                .font(t.ty_cv_ui)
+                                .color(t.text_primary)
+                                .wrap()
+                                .selectable(true),
+                        ),
+                )
+                .child(text(time_str).font(t.ty_small).color(t.text_muted));
+            if !msg.dispatches.is_empty() {
+                bubble_col =
+                    bubble_col.child(build_channel_dispatches_strip(msg, channel, state, true, t));
+            }
+            row()
+                .key(format!("bot-channel-msg-{}", msg.id.0))
+                .w_full()
+                .justify_end()
+                .child(bubble_col)
+        }
         BotChannelAuthorKind::Bot => {
             let author_bot = msg
                 .author_bot_id
@@ -522,32 +651,154 @@ fn build_channel_message_row(
             }
             meta_row = meta_row.child(text(time_str).font(t.ty_small).color(t.text_muted));
 
+            let mut bot_col = col()
+                .max_w(GROUP_BOT_BUBBLE_MAX_W)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(meta_row)
+                .child(el().px(14.0).py(10.0).radius(16.0).fill(bubble_fill).child(
+                    render_styled_markdown(
+                        format!("bot-ch-md-{}", msg.id.0),
+                        &msg.text,
+                        GROUP_BOT_BUBBLE_MAX_W - 28.0,
+                        false,
+                        state,
+                        t,
+                    ),
+                ));
+            if !msg.dispatches.is_empty() {
+                bot_col = bot_col.child(build_channel_dispatches_strip(
+                    msg, channel, state, false, t,
+                ));
+            }
+
             row()
                 .key(format!("bot-channel-msg-{}", msg.id.0))
                 .w_full()
                 .gap(10.0)
                 .items_start()
                 .child(avatar)
-                .child(
-                    col()
-                        .max_w(GROUP_BOT_BUBBLE_MAX_W)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .child(meta_row)
-                        .child(el().px(14.0).py(10.0).radius(16.0).fill(bubble_fill).child(
-                            render_styled_markdown(
-                                format!("bot-ch-md-{}", msg.id.0),
-                                &msg.text,
-                                GROUP_BOT_BUBBLE_MAX_W - 28.0,
-                                false,
-                                state,
-                                t,
-                            ),
-                        )),
-                )
+                .child(bot_col)
         }
     }
+}
+
+fn channel_dispatch_status_meta(
+    status: BotChannelDispatchStatus,
+    t: &PigcodeTheme,
+) -> (&'static str, Color) {
+    match status {
+        BotChannelDispatchStatus::Queued => ("排队中", t.warning),
+        BotChannelDispatchStatus::Running => ("处理中", t.primary_bg),
+        BotChannelDispatchStatus::Completed => ("已完成", t.success),
+        BotChannelDispatchStatus::Failed => ("失败", t.danger),
+        BotChannelDispatchStatus::Skipped => ("已跳过", t.text_muted),
+        BotChannelDispatchStatus::Interrupted => ("已中断", t.warning),
+    }
+}
+
+fn build_channel_dispatches_strip(
+    msg: &BotChannelMessage,
+    channel: &BotChannelSummary,
+    state: &DesktopState,
+    align_end: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let retrying = state.bots.channel_retrying.contains(&(
+        channel.host_id.clone(),
+        channel.id.clone(),
+        msg.id.clone(),
+    ));
+    let mut wrap = col().gap(4.0);
+    if align_end {
+        wrap = wrap.items_end();
+    }
+    for d in &msg.dispatches {
+        wrap = wrap.child(build_single_dispatch_badge(d, channel, msg, retrying, t));
+    }
+    wrap.key(format!("bot-channel-dispatches-{}", msg.id.0))
+}
+
+fn build_single_dispatch_badge(
+    dispatch: &BotChannelDispatch,
+    channel: &BotChannelSummary,
+    msg: &BotChannelMessage,
+    retrying: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let (status_label, accent) = channel_dispatch_status_meta(dispatch.status, t);
+    let summary = match dispatch
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(reason) => format!("{} · {}：{}", dispatch.bot_name, status_label, reason),
+        None => format!("{} · {}", dispatch.bot_name, status_label),
+    };
+    let mut badge = row()
+        .key(format!(
+            "bot-channel-dispatch-{}-{}",
+            msg.id.0, dispatch.bot_id.0
+        ))
+        .px(9.0)
+        .py(4.0)
+        .gap(6.0)
+        .center_y()
+        .radius(9.0)
+        .fill(accent.alpha(if t.dark { 0.16 } else { 0.09 }))
+        .border(0.5, accent.alpha(0.32))
+        .child(el().size(5.5, 5.5).radius(2.75).fill(accent).a11y_hidden())
+        .child(
+            text(summary)
+                .font(t.ty_small)
+                .color(if dispatch.status == BotChannelDispatchStatus::Skipped {
+                    t.text_secondary
+                } else {
+                    accent
+                })
+                .wrap()
+                .max_w(420.0),
+        );
+    if dispatch.status.can_retry() {
+        let hid = channel.host_id.clone();
+        let cid = channel.id.clone();
+        let mid = msg.id.clone();
+        let bid = dispatch.bot_id.clone();
+        badge = badge.child(instant_interactive(
+            el().key(format!(
+                "bot-channel-dispatch-retry-{}-{}",
+                msg.id.0, dispatch.bot_id.0
+            ))
+            .role("button")
+            .label(format!("重试 {}", dispatch.bot_name))
+            .cursor(t.interactive_cursor())
+            .h(20.0)
+            .px(7.0)
+            .radius(10.0)
+            .center()
+            .fill(accent.alpha(if t.dark { 0.24 } else { 0.14 }))
+            .hover(accent.alpha(if t.dark { 0.34 } else { 0.22 }))
+            .press(accent.alpha(0.3))
+            .on_press(move |s: &mut DesktopState| {
+                if !retrying {
+                    s.retry_bot_channel_dispatch(
+                        hid.clone(),
+                        cid.clone(),
+                        mid.clone(),
+                        Some(bid.clone()),
+                    );
+                }
+            })
+            .child(
+                text(if retrying { "重试中…" } else { "重试" })
+                    .font(t.ty_small)
+                    .color(accent),
+            ),
+        ));
+    }
+    badge
 }
 
 /// Builds the collapsible right flat-hairline Channel Settings Drawer (`320px`).

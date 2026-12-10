@@ -298,6 +298,7 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
   int _lastRenderedMessageCount = 0;
   bool _hasAutoScrolledInitial = false;
   bool _initialHistoryLoaded = false;
+  bool _isPreservingPrependScroll = false;
 
   @override
   void initState() {
@@ -439,6 +440,112 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
     });
   }
 
+  Future<void> _loadOlderHistory() async {
+    if (!mounted) {
+      return;
+    }
+    final oldMax = _scrollController.hasClients
+        ? _scrollController.position.maxScrollExtent
+        : 0.0;
+    final oldPixels = _scrollController.hasClients
+        ? _scrollController.position.pixels
+        : 0.0;
+    _isPreservingPrependScroll = true;
+    final loaded = await ref
+        .read(botsProvider.notifier)
+        .loadOlderChannelMessages(widget.channelId);
+    if (!mounted) {
+      _isPreservingPrependScroll = false;
+      return;
+    }
+    if (loaded) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _isPreservingPrependScroll = false;
+        if (!mounted || !_scrollController.hasClients) {
+          return;
+        }
+        final newMax = _scrollController.position.maxScrollExtent;
+        final delta = newMax - oldMax;
+        if (delta > 0) {
+          final target = (oldPixels + delta).clamp(
+            0.0,
+            _scrollController.position.maxScrollExtent,
+          );
+          _scrollController.jumpTo(target);
+        }
+      });
+    } else {
+      _isPreservingPrependScroll = false;
+    }
+  }
+
+  /// Computes which member Bots will receive the current input text before
+  /// sending (`explicit` mentions + text `@mentions`, falling back to the
+  /// channel's default coordinator or record-only).
+  ({List<BotSummary> recipients, bool isDefaultCoordinator})
+  _previewRecipients(BotChannelSummary channel, List<BotSummary> memberBots) {
+    final text = _inputController.text.trim();
+    final allTokens = _allMemberTokens(memberBots);
+    final seen = <BotId>{};
+    final matched = <BotSummary>[];
+    for (final botId in _selectedMentionBotIds) {
+      for (final bot in memberBots) {
+        if (bot.id == botId && seen.add(bot.id)) {
+          matched.add(bot);
+        }
+      }
+    }
+    if (text.isNotEmpty) {
+      for (final bot in memberBots) {
+        if (seen.contains(bot.id)) {
+          continue;
+        }
+        final slugToken = bot.slug.isNotEmpty ? '@${bot.slug}' : '';
+        final nameToken = '@${bot.name}';
+        final hitSlug =
+            slugToken.isNotEmpty &&
+            BotChannelPage.containsMentionToken(
+              text,
+              slugToken,
+              longerTokens: allTokens,
+            );
+        final hitName = BotChannelPage.containsMentionToken(
+          text,
+          nameToken,
+          longerTokens: allTokens,
+        );
+        if (hitSlug || hitName) {
+          seen.add(bot.id);
+          matched.add(bot);
+        }
+      }
+    }
+    if (matched.isNotEmpty) {
+      return (recipients: matched, isDefaultCoordinator: false);
+    }
+    final defaultId = channel.defaultBotId;
+    if (defaultId != null) {
+      for (final bot in memberBots) {
+        if (bot.id == defaultId) {
+          return (recipients: <BotSummary>[bot], isDefaultCoordinator: true);
+        }
+      }
+    }
+    return (recipients: const <BotSummary>[], isDefaultCoordinator: false);
+  }
+
+  static Set<String> _duplicateNames(List<BotSummary> memberBots) {
+    final counts = <String, int>{};
+    for (final bot in memberBots) {
+      final key = bot.name.trim().toLowerCase();
+      counts[key] = (counts[key] ?? 0) + 1;
+    }
+    return <String>{
+      for (final entry in counts.entries)
+        if (entry.value > 1) entry.key,
+    };
+  }
+
   Future<void> _send() async {
     final trimmed = _inputController.text.trim();
     if (trimmed.isEmpty) {
@@ -500,11 +607,16 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
     }
 
     final messages = botsState.channelMessages(channel.id);
+    final hasMoreOlder = botsState.channelHasMore(channel.id);
     final isLoading = botsState.isLoadingChannel(channel.id);
+    final isLoadingOlder = botsState.isLoadingOlderChannel(channel.id);
     final isSending = botsState.isSendingChannel(channel.id);
+    final activeDispatches = botsState.activeChannelDispatches(channel.id);
     final memberBots = <BotSummary>[
       for (final botId in channel.memberBotIds) ?botsState.findBot(botId),
     ];
+    final duplicateNames = _duplicateNames(memberBots);
+    final recipientPreview = _previewRecipients(channel, memberBots);
 
     final lastMessageId = messages.isEmpty ? null : messages.last.id;
     final messageCount = messages.length;
@@ -513,6 +625,9 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
       _lastRenderedMessageId = lastMessageId;
       _lastRenderedMessageCount = messageCount;
       _scrollToBottom(animate: false);
+    } else if (_isPreservingPrependScroll) {
+      _lastRenderedMessageId = lastMessageId;
+      _lastRenderedMessageCount = messageCount;
     } else if (lastMessageId != null &&
         lastMessageId != _lastRenderedMessageId) {
       final nearBottom =
@@ -527,9 +642,6 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
       }
     } else if (lastMessageId != null &&
         messageCount > _lastRenderedMessageCount) {
-      // Older history messages were prepended ahead of a pre-cached live tail
-      // message on initial open: anchor at the latest bottom message unless the
-      // user has already scrolled away after initial history loaded.
       final atBottomBeforePrepend =
           !_initialHistoryLoaded ||
           !_scrollController.hasClients ||
@@ -730,22 +842,121 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
                       controller: _scrollController,
                       physics: const AlwaysScrollableScrollPhysics(),
                       padding: const EdgeInsets.fromLTRB(16, 14, 16, 18),
-                      itemCount: messages.length,
+                      itemCount: messages.length + (hasMoreOlder ? 1 : 0),
                       itemBuilder: (context, index) {
-                        final msg = messages[index];
+                        if (hasMoreOlder && index == 0) {
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Center(
+                              child: OutlinedButton.icon(
+                                key: const ValueKey<String>(
+                                  'bot-channel-load-older-button',
+                                ),
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: c.textPrimary,
+                                  side: BorderSide(
+                                    color: c.controlBorder,
+                                    width: 0.6,
+                                  ),
+                                  minimumSize: const Size(0, 32),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 4,
+                                  ),
+                                ),
+                                onPressed:
+                                    (!connection.isReady || isLoadingOlder)
+                                    ? null
+                                    : () {
+                                        unawaited(_loadOlderHistory());
+                                      },
+                                icon: isLoadingOlder
+                                    ? SizedBox(
+                                        width: 12,
+                                        height: 12,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 1.6,
+                                          color: c.textSecondary,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.history_rounded,
+                                        size: 15,
+                                      ),
+                                label: Text(
+                                  isLoadingOlder ? '正在加载更早消息…' : '加载更早消息',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            ),
+                          );
+                        }
+                        final msg = messages[hasMoreOlder ? index - 1 : index];
                         final bot = msg.authorBotId != null
                             ? botsState.findBot(msg.authorBotId!)
                             : null;
+                        final isRetrying = botsState.isRetryingChannelMessage(
+                          channel.id,
+                          msg.id,
+                        );
                         return _ChannelMessageTile(
                           key: ValueKey<String>('bot-channel-msg-${msg.id}'),
                           message: msg,
                           bot: bot,
                           now: now,
+                          canRetry: connection.isReady && !isRetrying,
+                          onRetryDispatch: (dispatch) {
+                            unawaited(
+                              ref
+                                  .read(botsProvider.notifier)
+                                  .retryChannelDispatch(
+                                    channelId: channel.id,
+                                    messageId: msg.id,
+                                    botId: dispatch.botId,
+                                  ),
+                            );
+                          },
                         );
                       },
                     ),
             ),
           ),
+          if (activeDispatches.isNotEmpty)
+            Container(
+              key: const ValueKey<String>('bot-channel-working-strip'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              decoration: BoxDecoration(
+                color: c.field,
+                border: Border(top: BorderSide(color: c.hairline, width: 0.5)),
+              ),
+              child: Row(
+                children: <Widget>[
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.6,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      activeDispatches
+                          .map(
+                            (d) =>
+                                '${d.botName}（${d.status == BotChannelDispatchStatus.running ? '处理中' : '排队中'}）',
+                          )
+                          .join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           const PigcodeHairline(),
           SafeArea(
             top: false,
@@ -774,6 +985,13 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
                                     .contains(bot.id);
                                 final chipEnabled =
                                     connection.isReady && !isSending;
+                                final isDup = duplicateNames.contains(
+                                  bot.name.trim().toLowerCase(),
+                                );
+                                final displayLabel =
+                                    isDup && bot.slug.isNotEmpty
+                                    ? '@${bot.name} (@${bot.slug})'
+                                    : '@${bot.name}';
                                 return InkWell(
                                   key: ValueKey<String>(
                                     'bot-channel-mention-${bot.id}',
@@ -804,8 +1022,8 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
                                       alignment: Alignment.center,
                                       child: Text(
                                         bot.paused
-                                            ? '@${bot.name}（已暂停）'
-                                            : '@${bot.name}',
+                                            ? '$displayLabel（已暂停）'
+                                            : displayLabel,
                                         style: TextStyle(
                                           fontSize: 12,
                                           fontWeight: FontWeight.w500,
@@ -823,8 +1041,24 @@ class _BotChannelPageState extends ConsumerState<BotChannelPage> {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 6),
                   ],
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      key: const ValueKey<String>(
+                        'bot-channel-recipient-preview',
+                      ),
+                      recipientPreview.recipients.isEmpty
+                          ? '接收者预览：仅记录到频道，不会自动触发 Bot 回复'
+                          : recipientPreview.isDefaultCoordinator
+                          ? '接收者预览：默认由协调者处理（${recipientPreview.recipients.map((b) => '@${b.name}').join('、')}）'
+                          : '接收者预览：将发送给 ${recipientPreview.recipients.map((b) => duplicateNames.contains(b.name.trim().toLowerCase()) && b.slug.isNotEmpty ? '@${b.name} (@${b.slug})' : '@${b.name}').join('、')}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11.5, color: c.textMuted),
+                    ),
+                  ),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: <Widget>[
@@ -891,11 +1125,142 @@ class _ChannelMessageTile extends StatelessWidget {
     required this.message,
     required this.bot,
     required this.now,
+    required this.canRetry,
+    required this.onRetryDispatch,
   });
 
   final BotChannelMessage message;
   final BotSummary? bot;
   final DateTime now;
+  final bool canRetry;
+  final ValueChanged<BotChannelDispatch> onRetryDispatch;
+
+  static String _dispatchStatusLabel(BotChannelDispatchStatus status) {
+    return switch (status) {
+      BotChannelDispatchStatus.queued => '排队中',
+      BotChannelDispatchStatus.running => '处理中',
+      BotChannelDispatchStatus.completed => '已完成',
+      BotChannelDispatchStatus.failed => '失败',
+      BotChannelDispatchStatus.skipped => '已跳过',
+      BotChannelDispatchStatus.interrupted => '已中断',
+      BotChannelDispatchStatus.unknown => '未知',
+    };
+  }
+
+  static bool _isRetryable(BotChannelDispatchStatus status) {
+    return status == BotChannelDispatchStatus.failed ||
+        status == BotChannelDispatchStatus.skipped ||
+        status == BotChannelDispatchStatus.interrupted;
+  }
+
+  Widget _buildDispatchChips(BuildContext context, PigcodeColors c) {
+    if (message.dispatches.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        alignment: WrapAlignment.end,
+        children: <Widget>[
+          for (final dispatch in message.dispatches)
+            Builder(
+              builder: (context) {
+                final isError =
+                    dispatch.status == BotChannelDispatchStatus.failed ||
+                    dispatch.status == BotChannelDispatchStatus.interrupted;
+                final isSkipped =
+                    dispatch.status == BotChannelDispatchStatus.skipped;
+                final isDone =
+                    dispatch.status == BotChannelDispatchStatus.completed;
+                final bg = isError
+                    ? c.dangerTint
+                    : isSkipped
+                    ? c.warningTint
+                    : isDone
+                    ? c.successTint
+                    : c.field;
+                final fg = isError
+                    ? c.danger
+                    : isSkipped
+                    ? c.warning
+                    : isDone
+                    ? c.success
+                    : c.textSecondary;
+                final border = isError
+                    ? c.dangerBorder
+                    : isSkipped
+                    ? c.warningBorder
+                    : c.hairline;
+                final reason = dispatch.reason?.trim();
+                final label =
+                    '${dispatch.botName} · ${_dispatchStatusLabel(dispatch.status)}'
+                    '${reason != null && reason.isNotEmpty ? '（$reason）' : ''}';
+                return Container(
+                  key: ValueKey<String>(
+                    'bot-channel-dispatch-${message.id}-${dispatch.botId}',
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: bg,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: border, width: 0.5),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Flexible(
+                        child: Text(
+                          label,
+                          style: TextStyle(fontSize: 11.5, color: fg),
+                        ),
+                      ),
+                      if (_isRetryable(dispatch.status)) ...<Widget>[
+                        const SizedBox(width: 6),
+                        GestureDetector(
+                          key: ValueKey<String>(
+                            'bot-channel-retry-${message.id}-${dispatch.botId}',
+                          ),
+                          onTap: canRetry
+                              ? () => onRetryDispatch(dispatch)
+                              : null,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.canvas,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: c.controlBorder,
+                                width: 0.5,
+                              ),
+                            ),
+                            child: Text(
+                              '重试',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: canRetry ? c.textPrimary : c.textMuted,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -950,6 +1315,7 @@ class _ChannelMessageTile extends StatelessWidget {
                 ),
               ),
             ),
+            _buildDispatchChips(context, c),
           ],
         ),
       );

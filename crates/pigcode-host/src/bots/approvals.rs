@@ -396,6 +396,7 @@ impl BotService {
                     .watch_channel_bot_reply(
                         events_rx,
                         ch_id,
+                        None,
                         origin_thread_id,
                         bot_id_watch,
                         bot_name_watch,

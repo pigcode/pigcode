@@ -75,6 +75,8 @@ pub mod shared {
     pub const BOT_CHANNEL_LIST: &str = "bot.channel.list";
     pub const BOT_CHANNEL_MESSAGES: &str = "bot.channel.messages";
     pub const BOT_CHANNEL_SEND: &str = "bot.channel.send";
+    pub const BOT_TOPIC_NEW: &str = "bot.topic.new";
+    pub const BOT_CHANNEL_RETRY: &str = "bot.channel.retry";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -100,6 +102,7 @@ pub mod notifications {
     pub const BOT_CONNECTOR_PAIRING_CHANGED: &str = "bot.connector.pairingChanged";
     pub const BOT_CHANNEL_CHANGED: &str = "bot.channel.changed";
     pub const BOT_CHANNEL_MESSAGE_APPENDED: &str = "bot.channel.messageAppended";
+    pub const BOT_CHANNEL_DISPATCH_CHANGED: &str = "bot.channel.dispatchChanged";
 }
 
 /// Desktop-only full-control method names (strictly rejected with `FORBIDDEN` for Mobile).
@@ -232,6 +235,8 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::BOT_CHANNEL_LIST,
     shared::BOT_CHANNEL_MESSAGES,
     shared::BOT_CHANNEL_SEND,
+    shared::BOT_TOPIC_NEW,
+    shared::BOT_CHANNEL_RETRY,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.

@@ -5,12 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use pigcode_protocol::{
-    BotChannelId, BotConnectorId, BotConnectorKind, BotConnectorTransport, BotId, BotItemId,
-    BotLearningId, BotPermissionLevel, BotRoutineId, BotRoutineMissedPolicy, BotRoutineSessionMode,
-    BotRoutineTriggerKind, BotUnattendedPolicy, HostId, ProjectId, SkillRef, SkillSummary,
-    ThreadId,
+    AgentAuthState, AgentInstanceOption, BotChannelId, BotChannelMessageId, BotConnectorId,
+    BotConnectorKind, BotConnectorTransport, BotId, BotItemId, BotLearningId, BotPermissionLevel,
+    BotRoutineId, BotRoutineMissedPolicy, BotRoutineSessionMode, BotRoutineTriggerKind,
+    BotUnattendedPolicy, HostId, ProjectId, SkillRef, SkillSummary, ThreadId,
 };
 use rune::TextEdit;
+use serde::{Deserialize, Serialize};
 
 use crate::state::{BOT_AVATAR_COLORS, RunningSendMode};
 
@@ -48,12 +49,47 @@ pub struct BotReplyQuote {
     pub preview: String,
 }
 
-/// Pinned message entry surfaced in the Bot thread's pinned bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Pinned message entry surfaced in the Bot thread's pinned bar (persisted in `DesktopUiPrefs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BotPinnedMessage {
     pub message_key: String,
     pub author_name: String,
     pub preview: String,
+}
+
+/// Complete per-thread Bot chat draft isolated by `(HostId, BotId, ThreadId)` so switching
+/// between Main, Side Threads, or different Bots never leaks or destroys unsent content.
+#[derive(Debug, Clone, Default)]
+pub struct BotThreadDraft {
+    pub text: String,
+    pub reply_quote: Option<BotReplyQuote>,
+    pub skills: Vec<SkillRef>,
+    pub images: Vec<crate::composer::ComposerImageDraft>,
+}
+
+impl BotThreadDraft {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.reply_quote.is_none()
+            && self.skills.is_empty()
+            && self.images.is_empty()
+    }
+}
+
+/// Complete snapshot of an in-flight or failed Bot message send so offline/upload/RPC failures can
+/// restore text + images + quote + skills without clobbering new user drafts or leaking across threads.
+#[derive(Debug, Clone)]
+pub struct BotPendingSendSnapshot {
+    pub host_id: HostId,
+    pub bot_id: BotId,
+    pub thread_id: ThreadId,
+    pub raw_text: String,
+    pub reply_quote: Option<BotReplyQuote>,
+    pub skills: Vec<SkillRef>,
+    pub images: Vec<crate::composer::ComposerImageDraft>,
+    pub error: Option<String>,
 }
 
 /// Message queued while a Bot thread is actively running (`RunningSendMode::Queue` / `Steer`).
@@ -380,6 +416,50 @@ pub struct BotPermissionConfirm {
     pub kind: BotPolicyConfirmKind,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BotCreateAgentStatus {
+    Ready,
+    AuthUnverified,
+    NeedsAuth,
+    MissingCli,
+    Unavailable,
+}
+
+impl BotCreateAgentStatus {
+    pub(crate) fn from_instance(agent: &AgentInstanceOption) -> Self {
+        if !agent.available {
+            return if agent
+                .config_summary
+                .as_ref()
+                .is_some_and(|config| config.resolved_binary_path.is_none())
+            {
+                Self::MissingCli
+            } else {
+                Self::Unavailable
+            };
+        }
+        match agent.auth_state {
+            Some(AgentAuthState::Authenticated | AgentAuthState::Configured) => Self::Ready,
+            Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth) => Self::NeedsAuth,
+            Some(AgentAuthState::Unknown) | None => Self::AuthUnverified,
+        }
+    }
+
+    pub(crate) const fn can_create(self) -> bool {
+        matches!(self, Self::Ready | Self::AuthUnverified)
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "可用",
+            Self::AuthUnverified => "登录状态未知",
+            Self::NeedsAuth => "待认证",
+            Self::MissingCli => "未安装",
+            Self::Unavailable => "不可用",
+        }
+    }
+}
+
 /// Draft form state for the "新建 Bot" modal.
 #[derive(Debug, Clone)]
 pub struct BotCreateDraft {
@@ -389,9 +469,7 @@ pub struct BotCreateDraft {
     pub title_edit: TextEdit,
     pub desc_edit: TextEdit,
     pub avatar_hex: String,
-    pub agent_id: String,
     pub instance_id: Option<String>,
-    pub model_id: Option<String>,
     pub permission_level: BotPermissionLevel,
     pub linked_project_ids: Vec<ProjectId>,
     pub submitting: bool,
@@ -407,9 +485,7 @@ impl Default for BotCreateDraft {
             title_edit: TextEdit::new(""),
             desc_edit: TextEdit::new(""),
             avatar_hex: BOT_AVATAR_COLORS[0].to_owned(),
-            agent_id: "claude".to_owned(),
             instance_id: None,
-            model_id: None,
             permission_level: BotPermissionLevel::Workspace,
             linked_project_ids: Vec::new(),
             submitting: false,
@@ -673,7 +749,17 @@ pub struct BotsUiState {
     pub host_item_list_gen: HashMap<HostId, u64>,
     pub bot_item_list_gen: HashMap<(HostId, BotId), u64>,
     pub item_list_fetch_seqs: std::collections::BTreeMap<u64, (HostId, Option<BotId>, u64)>,
-    pub pending_bot_sends: HashMap<u64, ((HostId, BotId, ThreadId), String)>,
+    pub pending_bot_sends: HashMap<u64, BotPendingSendSnapshot>,
+    /// Per-thread full composer drafts isolated by `(HostId, BotId, ThreadId)`.
+    pub thread_drafts: HashMap<(HostId, BotId, ThreadId), BotThreadDraft>,
+    /// Key of the thread currently bound to the live `chat_composer_edit` / images / skills / quote.
+    pub active_draft_key: Option<(HostId, BotId, ThreadId)>,
+    /// Last persisted Bot chat draft `(key, text)` and debounce timestamp for auto-persisting unsent drafts.
+    pub last_persisted_chat_draft: Option<((HostId, BotId, ThreadId), String)>,
+    pub chat_draft_dirty_since: Option<Instant>,
+    /// Failed send payloads that could not be silently dropped into the composer because the user
+    /// already typed a new draft (surfaced as a dedicated retry bar on the original target thread).
+    pub failed_bot_sends: HashMap<(HostId, BotId, ThreadId), BotPendingSendSnapshot>,
     pub pending_question_selected: HashMap<String, Vec<String>>,
     pub pending_question_custom: HashMap<String, TextEdit>,
     pub excluded_folder_edit: TextEdit,
@@ -694,7 +780,8 @@ pub struct BotsUiState {
     pub welcome_dismissed_bots: HashSet<(HostId, BotId)>,
     pub reply_quote: Option<BotReplyQuote>,
     pub reactions: HashMap<(ThreadId, String), Vec<String>>,
-    pub pinned_messages: HashMap<ThreadId, Vec<BotPinnedMessage>>,
+    pub pinned_messages: HashMap<(HostId, ThreadId), Vec<BotPinnedMessage>>,
+    pub highlighted_message_key: Option<(ThreadId, String)>,
     pub pinned_popover_open: bool,
     pub reaction_picker_key: Option<String>,
     pub message_more_menu_key: Option<String>,
@@ -719,7 +806,7 @@ pub struct BotsUiState {
     pub confirm_delete_routine: Option<(HostId, BotId, BotRoutineId, String)>,
     pub clear_history_confirm_open: bool,
     pub clear_history_modal_open: bool,
-    pub cleared_before_seq: HashMap<ThreadId, u64>,
+    pub starting_new_topic: bool,
     /// Pillar 1 Auto-Learning UI busy states (scoped per Host).
     pub learning_reviewing: HashSet<(HostId, BotId)>,
     pub deciding_learning_ids: HashSet<(HostId, BotLearningId)>,
@@ -731,6 +818,14 @@ pub struct BotsUiState {
     /// Pillar 3 Multi-Bot Group Channels UI state.
     pub selected_channel: Option<(HostId, BotChannelId)>,
     pub channel_composer_edit: TextEdit,
+    pub channel_explicit_mentions: Vec<BotId>,
+    pub channel_drafts: HashMap<(HostId, BotChannelId), (String, Vec<BotId>)>,
+    pub active_channel_draft_key: Option<(HostId, BotChannelId)>,
+    pub last_persisted_channel_draft: Option<((HostId, BotChannelId), String)>,
+    pub channel_draft_dirty_since: Option<Instant>,
+    pub channel_stick_bottom: bool,
+    pub channel_loading_older: HashSet<(HostId, BotChannelId)>,
+    pub channel_retrying: HashSet<(HostId, BotChannelId, BotChannelMessageId)>,
     pub channel_drawer_open: bool,
     pub channel_name_edit: TextEdit,
     pub channel_topic_edit: TextEdit,
@@ -804,6 +899,11 @@ impl Default for BotsUiState {
             bot_item_list_gen: HashMap::new(),
             item_list_fetch_seqs: std::collections::BTreeMap::new(),
             pending_bot_sends: HashMap::new(),
+            thread_drafts: HashMap::new(),
+            active_draft_key: None,
+            last_persisted_chat_draft: None,
+            chat_draft_dirty_since: None,
+            failed_bot_sends: HashMap::new(),
             pending_question_selected: HashMap::new(),
             pending_question_custom: HashMap::new(),
             excluded_folder_edit: TextEdit::new(""),
@@ -824,6 +924,7 @@ impl Default for BotsUiState {
             reply_quote: None,
             reactions: HashMap::new(),
             pinned_messages: HashMap::new(),
+            highlighted_message_key: None,
             pinned_popover_open: false,
             reaction_picker_key: None,
             message_more_menu_key: None,
@@ -847,7 +948,7 @@ impl Default for BotsUiState {
             confirm_delete_routine: None,
             clear_history_confirm_open: false,
             clear_history_modal_open: false,
-            cleared_before_seq: HashMap::new(),
+            starting_new_topic: false,
             learning_reviewing: HashSet::new(),
             deciding_learning_ids: HashSet::new(),
             connector_draft: BotConnectorDraft::default(),
@@ -856,6 +957,14 @@ impl Default for BotsUiState {
             confirm_delete_connector: None,
             selected_channel: None,
             channel_composer_edit: TextEdit::new(""),
+            channel_explicit_mentions: Vec::new(),
+            channel_drafts: HashMap::new(),
+            active_channel_draft_key: None,
+            last_persisted_channel_draft: None,
+            channel_draft_dirty_since: None,
+            channel_stick_bottom: true,
+            channel_loading_older: HashSet::new(),
+            channel_retrying: HashSet::new(),
             channel_drawer_open: false,
             channel_name_edit: TextEdit::new(""),
             channel_topic_edit: TextEdit::new(""),

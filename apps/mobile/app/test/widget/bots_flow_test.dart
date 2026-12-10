@@ -2602,5 +2602,393 @@ void main() {
         disposeOnce();
       },
     );
+
+    testWidgets(
+      'BOT-02/04/05/07: side-task dir hint + non-Git, BotDetail new topic & compact, BotChannel pagination, preview, duplicate-name chips & retry',
+      (tester) async {
+        tester.view.physicalSize = const Size(430, 1050);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 118);
+        final hostId = await hostKey.fingerprintHex();
+        final transport = FakeRpcTransport();
+        final botA = BotSummary(
+          id: 'bot_dup_a',
+          hostId: hostId,
+          slug: 'dup-alpha',
+          name: '同名巡检员',
+          defaultAgentId: 'codex',
+          permissionLevel: BotPermissionLevel.workspace,
+          avatar: const BotAvatarConfig(emoji: '🤖'),
+          title: '主节点',
+          description: '',
+          homeThreadId: 'th_dup_home_1',
+          activeTaskCount: 0,
+          needsYouCount: 0,
+          mainUnread: false,
+          sideUnreadDot: false,
+          paused: false,
+          updatedAt: fixedTestNow.toIso8601String(),
+        );
+        final botB = BotSummary(
+          id: 'bot_dup_b',
+          hostId: hostId,
+          slug: 'dup-beta',
+          name: '同名巡检员',
+          defaultAgentId: 'codex',
+          permissionLevel: BotPermissionLevel.workspace,
+          avatar: const BotAvatarConfig(emoji: '⚡'),
+          title: '备节点',
+          description: '',
+          homeThreadId: 'th_dup_home_2',
+          activeTaskCount: 0,
+          needsYouCount: 0,
+          mainUnread: false,
+          sideUnreadDot: false,
+          paused: false,
+          updatedAt: fixedTestNow.toIso8601String(),
+        );
+        final channel = BotChannelSummary(
+          id: 'chn_ui_review',
+          hostId: hostId,
+          name: 'qa-review',
+          topic: '端到端验收',
+          memberBotIds: <BotId>[botA.id, botB.id],
+          defaultBotId: botA.id,
+          messageCount: 2,
+          createdAt: fixedTestNow.toIso8601String(),
+          updatedAt: fixedTestNow.toIso8601String(),
+        );
+        final nonGitProj = ProjectSummary(
+          id: 'proj_nongit',
+          name: 'DocsOnly',
+          rootPath: '/tmp/docs-only',
+          isGit: false,
+          createdAt: fixedTestNow.toIso8601String(),
+        );
+
+        BotTaskCreateParams? capturedTaskCreate;
+        BotChannelRetryParams? capturedRetry;
+        var compactCalled = false;
+        var loadedOlder = false;
+
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '测试主机',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.projectList:
+              t.respondSuccess(
+                req.id,
+                ProjectListResult(
+                  projects: <ProjectSummary>[nonGitProj],
+                ).toJson(),
+              );
+            case RpcMethods.threadList:
+              t.respondSuccess(
+                req.id,
+                const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+              );
+            case RpcMethods.botList:
+              t.respondSuccess(
+                req.id,
+                BotListResult(
+                  bots: <BotSummary>[botA, botB],
+                  estop: const BotEstopStatus(engaged: false),
+                ).toJson(),
+              );
+            case RpcMethods.botItemList:
+              t.respondSuccess(
+                req.id,
+                const BotItemListResult(items: <BotItemSummary>[]).toJson(),
+              );
+            case RpcMethods.botTaskList:
+              t.respondSuccess(
+                req.id,
+                const BotTaskListResult(tasks: <BotTaskSummary>[]).toJson(),
+              );
+            case RpcMethods.botRoutineList:
+              t.respondSuccess(
+                req.id,
+                const BotRoutineListResult(
+                  routines: <BotRoutineSummary>[],
+                  recentRuns: <BotRoutineRunSummary>[],
+                ).toJson(),
+              );
+            case RpcMethods.botLearningList:
+              t.respondSuccess(
+                req.id,
+                const BotLearningListResult(
+                  proposals: <BotLearningProposal>[],
+                  forgottenCount: 0,
+                ).toJson(),
+              );
+            case RpcMethods.botConnectorPairingList:
+              t.respondSuccess(
+                req.id,
+                const BotConnectorPairingListResult(
+                  requests: <BotConnectorPairingSummary>[],
+                ).toJson(),
+              );
+            case RpcMethods.botChannelList:
+              t.respondSuccess(
+                req.id,
+                BotChannelListResult(
+                  channels: <BotChannelSummary>[channel],
+                ).toJson(),
+              );
+            case RpcMethods.botTaskCreate:
+              capturedTaskCreate = BotTaskCreateParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              t.respondSuccess(
+                req.id,
+                BotTaskCreateResult(
+                  task: BotTaskSummary(
+                    threadId: 'th_side_created',
+                    botId: botA.id,
+                    hostId: hostId,
+                    title: capturedTaskCreate!.title,
+                    state: BotTaskState.running,
+                    unread: false,
+                    updatedAt: fixedTestNow.toIso8601String(),
+                  ),
+                ).toJson(),
+              );
+            case RpcMethods.threadCompact:
+              compactCalled = true;
+              t.respondSuccess(
+                req.id,
+                const ThreadCompactResult(
+                  compacted: false,
+                  mode: 'noop',
+                  message: '当前上下文暂无可压缩内容',
+                ).toJson(),
+              );
+            case RpcMethods.botChannelMessages:
+              final p = BotChannelMessagesParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              if (p.beforeMessageId != null) {
+                loadedOlder = true;
+                t.respondSuccess(
+                  req.id,
+                  BotChannelMessagesResult(
+                    hasMore: false,
+                    messages: <BotChannelMessage>[
+                      BotChannelMessage(
+                        id: 'cmsg_old_1',
+                        channelId: channel.id,
+                        hostId: hostId,
+                        authorKind: BotChannelAuthorKind.user,
+                        authorName: '你',
+                        text: '更早的一条历史消息',
+                        createdAt: fixedTestNow
+                            .subtract(const Duration(minutes: 10))
+                            .toIso8601String(),
+                      ),
+                    ],
+                  ).toJson(),
+                );
+              } else {
+                t.respondSuccess(
+                  req.id,
+                  BotChannelMessagesResult(
+                    hasMore: true,
+                    nextBeforeMessageId: 'cmsg_latest_1',
+                    messages: <BotChannelMessage>[
+                      BotChannelMessage(
+                        id: 'cmsg_latest_1',
+                        channelId: channel.id,
+                        hostId: hostId,
+                        authorKind: BotChannelAuthorKind.user,
+                        authorName: '你',
+                        text: '@dup-beta 排查日志',
+                        dispatches: <BotChannelDispatch>[
+                          BotChannelDispatch(
+                            id: 'disp_ui_fail',
+                            hostId: hostId,
+                            channelId: channel.id,
+                            sourceMessageId: 'cmsg_latest_1',
+                            botId: botB.id,
+                            botName: botB.name,
+                            status: BotChannelDispatchStatus.failed,
+                            reason: '网络超时',
+                            createdAt: fixedTestNow.toIso8601String(),
+                            updatedAt: fixedTestNow.toIso8601String(),
+                          ),
+                        ],
+                        createdAt: fixedTestNow.toIso8601String(),
+                      ),
+                    ],
+                  ).toJson(),
+                );
+              }
+            case RpcMethods.botChannelRetry:
+              capturedRetry = BotChannelRetryParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              t.respondSuccess(
+                req.id,
+                BotChannelRetryResult(
+                  dispatches: <BotChannelDispatch>[
+                    BotChannelDispatch(
+                      id: 'disp_ui_fail',
+                      hostId: hostId,
+                      channelId: channel.id,
+                      sourceMessageId: 'cmsg_latest_1',
+                      botId: botB.id,
+                      botName: botB.name,
+                      status: BotChannelDispatchStatus.running,
+                      createdAt: fixedTestNow.toIso8601String(),
+                      updatedAt: fixedTestNow
+                          .add(const Duration(seconds: 5))
+                          .toIso8601String(),
+                    ),
+                  ],
+                ).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(transport: transport),
+        );
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            clockProvider.overrideWithValue(() => fixedTestNow),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok',
+            );
+        await container
+            .read(connectionProvider.notifier)
+            .connectToHost(hostId);
+        await container.read(sidebarProvider.notifier).refresh();
+        await container.read(botsProvider.notifier).refresh();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 40)),
+        );
+
+        // 1. Verify BotDetailPage: BOT-04 buttons + BOT-02 BotHome default dir hint & `useWorktree == null`.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: BotDetailPage(botId: botA.id, hostId: hostId),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(ValueKey<String>('bot-detail-new-topic-${botA.id}')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(ValueKey<String>('bot-detail-compact-home-${botA.id}')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(ValueKey<String>('bot-detail-compact-home-${botA.id}')),
+        );
+        await tester.pumpAndSettle();
+        expect(compactCalled, isTrue);
+        expect(find.text('当前上下文暂无可压缩内容'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(ValueKey<String>('bot-detail-new-task-${botA.id}')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('create-side-task-dir-hint')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('BotHome'), findsOneWidget);
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-title-input')),
+          'BotHome 巡检',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-prompt-input')),
+          '汇总待办事项',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('create-side-task-submit-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(capturedTaskCreate?.projectId, isNull);
+        expect(capturedTaskCreate?.useWorktree, isNull);
+
+        // 2. Verify BotChannelPage: duplicate-name `@name (@slug)` chips, recipient preview, load-older & dispatch retry!
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              key: const ValueKey<String>('bot-channel-app'),
+              theme: PigcodeTheme.light(),
+              home: BotChannelPage(hostId: hostId, channelId: channel.id),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('@同名巡检员 (@dup-alpha)'), findsOneWidget);
+        expect(find.text('@同名巡检员 (@dup-beta)'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('bot-channel-recipient-preview')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('默认由协调者处理'), findsOneWidget);
+        expect(find.textContaining('网络超时'), findsOneWidget);
+
+        // Tap top "加载更早消息" button -> loads older message without crash.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('bot-channel-load-older-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(loadedOlder, isTrue);
+        expect(find.text('更早的一条历史消息'), findsOneWidget);
+
+        // Tap per-Bot retry button -> emits `bot.channel.retry` and surfaces live working strip!
+        final retryBtn = find.byKey(
+          ValueKey<String>('bot-channel-retry-cmsg_latest_1-${botB.id}'),
+        );
+        await tester.ensureVisible(retryBtn);
+        await tester.tap(retryBtn);
+        // Active working strip renders a spinning CircularProgressIndicator, so pump a bounded frame.
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(capturedRetry?.messageId, equals('cmsg_latest_1'));
+        expect(capturedRetry?.botId, equals(botB.id));
+        expect(
+          find.byKey(const ValueKey<String>('bot-channel-working-strip')),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }

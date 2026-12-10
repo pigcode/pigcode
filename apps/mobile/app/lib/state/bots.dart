@@ -40,6 +40,8 @@ final class HostBotsSnapshot {
     this.pairings = const <BotConnectorPairingSummary>[],
     this.channels = const <BotChannelSummary>[],
     this.channelMessagesById = const <BotChannelId, List<BotChannelMessage>>{},
+    this.channelHasMoreById = const <BotChannelId, bool>{},
+    this.channelNextBeforeById = const <BotChannelId, BotChannelMessageId>{},
     this.estop = const BotEstopStatus(engaged: false),
     this.hasLoadedItems = false,
     this.hasLoadedChannels = false,
@@ -54,6 +56,8 @@ final class HostBotsSnapshot {
   final List<BotConnectorPairingSummary> pairings;
   final List<BotChannelSummary> channels;
   final Map<BotChannelId, List<BotChannelMessage>> channelMessagesById;
+  final Map<BotChannelId, bool> channelHasMoreById;
+  final Map<BotChannelId, BotChannelMessageId> channelNextBeforeById;
   final BotEstopStatus estop;
   final bool hasLoadedItems;
   final bool hasLoadedChannels;
@@ -73,6 +77,8 @@ final class BotsState {
     this.pairings = const <BotConnectorPairingSummary>[],
     this.channels = const <BotChannelSummary>[],
     this.channelMessagesById = const <BotChannelId, List<BotChannelMessage>>{},
+    this.channelHasMoreById = const <BotChannelId, bool>{},
+    this.channelNextBeforeById = const <BotChannelId, BotChannelMessageId>{},
     this.estop = const BotEstopStatus(engaged: false),
     this.focusedItemId,
     this.hasLoadedItems = false,
@@ -85,11 +91,15 @@ final class BotsState {
     this.runningRoutineIds = const <BotRoutineId>{},
     this.loadingBotIds = const <BotId>{},
     this.creatingTaskBotIds = const <BotId>{},
+    this.startingTopicBotIds = const <BotId>{},
+    this.compactingThreadIds = const <ThreadId>{},
     this.archivingThreadIds = const <ThreadId>{},
     this.decidingLearningIds = const <BotLearningId>{},
     this.resolvingPairingCodes = const <String>{},
     this.loadingChannelIds = const <BotChannelId>{},
+    this.loadingOlderChannelIds = const <BotChannelId>{},
     this.sendingChannelIds = const <BotChannelId>{},
+    this.retryingChannelMessageKeys = const <String>{},
     this.errorMessage,
     this.cachedByHost = const <HostId, HostBotsSnapshot>{},
   });
@@ -103,6 +113,8 @@ final class BotsState {
   final List<BotConnectorPairingSummary> pairings;
   final List<BotChannelSummary> channels;
   final Map<BotChannelId, List<BotChannelMessage>> channelMessagesById;
+  final Map<BotChannelId, bool> channelHasMoreById;
+  final Map<BotChannelId, BotChannelMessageId> channelNextBeforeById;
   final BotEstopStatus estop;
   final BotItemId? focusedItemId;
   final bool hasLoadedItems;
@@ -118,11 +130,15 @@ final class BotsState {
   final Set<BotRoutineId> runningRoutineIds;
   final Set<BotId> loadingBotIds;
   final Set<BotId> creatingTaskBotIds;
+  final Set<BotId> startingTopicBotIds;
+  final Set<ThreadId> compactingThreadIds;
   final Set<ThreadId> archivingThreadIds;
   final Set<BotLearningId> decidingLearningIds;
   final Set<String> resolvingPairingCodes;
   final Set<BotChannelId> loadingChannelIds;
+  final Set<BotChannelId> loadingOlderChannelIds;
   final Set<BotChannelId> sendingChannelIds;
+  final Set<String> retryingChannelMessageKeys;
   final String? errorMessage;
   final Map<HostId, HostBotsSnapshot> cachedByHost;
 
@@ -258,6 +274,25 @@ final class BotsState {
   List<BotChannelMessage> channelMessages(BotChannelId channelId) =>
       channelMessagesById[channelId] ?? const <BotChannelMessage>[];
 
+  bool channelHasMore(BotChannelId channelId) =>
+      channelHasMoreById[channelId] ?? false;
+
+  BotChannelMessageId? channelNextBeforeMessageId(BotChannelId channelId) =>
+      channelNextBeforeById[channelId];
+
+  List<BotChannelDispatch> activeChannelDispatches(BotChannelId channelId) {
+    final active = <BotChannelDispatch>[];
+    for (final msg in channelMessages(channelId)) {
+      for (final d in msg.dispatches) {
+        if (d.status == BotChannelDispatchStatus.queued ||
+            d.status == BotChannelDispatchStatus.running) {
+          active.add(d);
+        }
+      }
+    }
+    return List<BotChannelDispatch>.unmodifiable(active);
+  }
+
   bool isDecidingLearning(BotLearningId proposalId) =>
       decidingLearningIds.contains(proposalId);
 
@@ -266,8 +301,21 @@ final class BotsState {
   bool isLoadingChannel(BotChannelId channelId) =>
       loadingChannelIds.contains(channelId);
 
+  bool isLoadingOlderChannel(BotChannelId channelId) =>
+      loadingOlderChannelIds.contains(channelId);
+
   bool isSendingChannel(BotChannelId channelId) =>
       sendingChannelIds.contains(channelId);
+
+  bool isRetryingChannelMessage(
+    BotChannelId channelId,
+    BotChannelMessageId messageId,
+  ) => retryingChannelMessageKeys.contains('$channelId:$messageId');
+
+  bool isStartingNewTopic(BotId botId) => startingTopicBotIds.contains(botId);
+
+  bool isCompactingThread(ThreadId threadId) =>
+      compactingThreadIds.contains(threadId);
 
   BotSummary? findBot(BotId botId) {
     for (final bot in bots) {
@@ -377,6 +425,8 @@ final class BotsState {
     List<BotConnectorPairingSummary>? pairings,
     List<BotChannelSummary>? channels,
     Map<BotChannelId, List<BotChannelMessage>>? channelMessagesById,
+    Map<BotChannelId, bool>? channelHasMoreById,
+    Map<BotChannelId, BotChannelMessageId>? channelNextBeforeById,
     BotEstopStatus? estop,
     BotItemId? focusedItemId,
     bool clearFocusedItemId = false,
@@ -390,11 +440,15 @@ final class BotsState {
     Set<BotRoutineId>? runningRoutineIds,
     Set<BotId>? loadingBotIds,
     Set<BotId>? creatingTaskBotIds,
+    Set<BotId>? startingTopicBotIds,
+    Set<ThreadId>? compactingThreadIds,
     Set<ThreadId>? archivingThreadIds,
     Set<BotLearningId>? decidingLearningIds,
     Set<String>? resolvingPairingCodes,
     Set<BotChannelId>? loadingChannelIds,
+    Set<BotChannelId>? loadingOlderChannelIds,
     Set<BotChannelId>? sendingChannelIds,
+    Set<String>? retryingChannelMessageKeys,
     String? errorMessage,
     bool clearErrorMessage = false,
     Map<HostId, HostBotsSnapshot>? cachedByHost,
@@ -409,6 +463,9 @@ final class BotsState {
       pairings: pairings ?? this.pairings,
       channels: channels ?? this.channels,
       channelMessagesById: channelMessagesById ?? this.channelMessagesById,
+      channelHasMoreById: channelHasMoreById ?? this.channelHasMoreById,
+      channelNextBeforeById:
+          channelNextBeforeById ?? this.channelNextBeforeById,
       estop: estop ?? this.estop,
       focusedItemId: clearFocusedItemId
           ? null
@@ -423,12 +480,18 @@ final class BotsState {
       runningRoutineIds: runningRoutineIds ?? this.runningRoutineIds,
       loadingBotIds: loadingBotIds ?? this.loadingBotIds,
       creatingTaskBotIds: creatingTaskBotIds ?? this.creatingTaskBotIds,
+      startingTopicBotIds: startingTopicBotIds ?? this.startingTopicBotIds,
+      compactingThreadIds: compactingThreadIds ?? this.compactingThreadIds,
       archivingThreadIds: archivingThreadIds ?? this.archivingThreadIds,
       decidingLearningIds: decidingLearningIds ?? this.decidingLearningIds,
       resolvingPairingCodes:
           resolvingPairingCodes ?? this.resolvingPairingCodes,
       loadingChannelIds: loadingChannelIds ?? this.loadingChannelIds,
+      loadingOlderChannelIds:
+          loadingOlderChannelIds ?? this.loadingOlderChannelIds,
       sendingChannelIds: sendingChannelIds ?? this.sendingChannelIds,
+      retryingChannelMessageKeys:
+          retryingChannelMessageKeys ?? this.retryingChannelMessageKeys,
       errorMessage: clearErrorMessage
           ? null
           : (errorMessage ?? this.errorMessage),
@@ -648,6 +711,17 @@ final class BotsNotifier extends Notifier<BotsState> {
           Map<BotChannelId, List<BotChannelMessage>>.unmodifiable(
             mergedChannelMessages,
           ),
+      channelHasMoreById: Map<BotChannelId, bool>.unmodifiable(<BotChannelId, bool>{
+        if (existing != null) ...existing.channelHasMoreById,
+        ...snapshot.channelHasMoreById,
+      }),
+      channelNextBeforeById:
+          Map<BotChannelId, BotChannelMessageId>.unmodifiable(
+            <BotChannelId, BotChannelMessageId>{
+              if (existing != null) ...existing.channelNextBeforeById,
+              ...snapshot.channelNextBeforeById,
+            },
+          ),
       estop: snapshot.estop,
       hasLoadedItems: snapshot.hasLoadedItems,
       hasLoadedChannels: authoritativeChannels
@@ -668,6 +742,8 @@ final class BotsNotifier extends Notifier<BotsState> {
         pairings: entry.pairings,
         channels: entry.channels,
         channelMessagesById: entry.channelMessagesById,
+        channelHasMoreById: entry.channelHasMoreById,
+        channelNextBeforeById: entry.channelNextBeforeById,
         estop: entry.estop,
         hasLoadedItems: entry.hasLoadedItems,
         hasLoadedChannels: entry.hasLoadedChannels,
@@ -783,6 +859,11 @@ final class BotsNotifier extends Notifier<BotsState> {
           channelMessagesById:
               restored?.channelMessagesById ??
               const <BotChannelId, List<BotChannelMessage>>{},
+          channelHasMoreById:
+              restored?.channelHasMoreById ?? const <BotChannelId, bool>{},
+          channelNextBeforeById:
+              restored?.channelNextBeforeById ??
+              const <BotChannelId, BotChannelMessageId>{},
           estop: restored?.estop ?? const BotEstopStatus(engaged: false),
           hasLoadedItems: restored?.hasLoadedItems ?? false,
           hasLoadedChannels: restored?.hasLoadedChannels ?? false,
@@ -810,11 +891,15 @@ final class BotsNotifier extends Notifier<BotsState> {
           runningRoutineIds: const <BotRoutineId>{},
           loadingBotIds: const <BotId>{},
           creatingTaskBotIds: const <BotId>{},
+          startingTopicBotIds: const <BotId>{},
+          compactingThreadIds: const <ThreadId>{},
           archivingThreadIds: const <ThreadId>{},
           decidingLearningIds: const <BotLearningId>{},
           resolvingPairingCodes: const <String>{},
           loadingChannelIds: const <BotChannelId>{},
+          loadingOlderChannelIds: const <BotChannelId>{},
           sendingChannelIds: const <BotChannelId>{},
+          retryingChannelMessageKeys: const <String>{},
           clearErrorMessage: true,
         );
       }
@@ -1010,6 +1095,8 @@ final class BotsNotifier extends Notifier<BotsState> {
         pairings: current.pairings,
         channels: current.channels,
         channelMessagesById: current.channelMessagesById,
+        channelHasMoreById: current.channelHasMoreById,
+        channelNextBeforeById: current.channelNextBeforeById,
         estop: current.estop,
         hasLoadedItems: current.hasLoadedItems,
         hasLoadedChannels: current.hasLoadedChannels,
@@ -1515,12 +1602,27 @@ final class BotsNotifier extends Notifier<BotsState> {
         for (final entry in state.channelMessagesById.entries)
           if (validChannelIds.contains(entry.key)) entry.key: entry.value,
       };
+      final prunedHasMore = <BotChannelId, bool>{
+        for (final entry in state.channelHasMoreById.entries)
+          if (validChannelIds.contains(entry.key)) entry.key: entry.value,
+      };
+      final prunedNextBefore = <BotChannelId, BotChannelMessageId>{
+        for (final entry in state.channelNextBeforeById.entries)
+          if (validChannelIds.contains(entry.key)) entry.key: entry.value,
+      };
       _commitState(
         state.copyWith(
           channels: fetched,
           channelMessagesById:
               Map<BotChannelId, List<BotChannelMessage>>.unmodifiable(
                 prunedMessages,
+              ),
+          channelHasMoreById: Map<BotChannelId, bool>.unmodifiable(
+            prunedHasMore,
+          ),
+          channelNextBeforeById:
+              Map<BotChannelId, BotChannelMessageId>.unmodifiable(
+                prunedNextBefore,
               ),
           hasLoadedChannels: true,
         ),
@@ -1743,12 +1845,86 @@ final class BotsNotifier extends Notifier<BotsState> {
     }
   }
 
+  static int _dispatchStatusRank(BotChannelDispatchStatus status) {
+    return switch (status) {
+      BotChannelDispatchStatus.queued => 0,
+      BotChannelDispatchStatus.running => 1,
+      BotChannelDispatchStatus.completed ||
+      BotChannelDispatchStatus.failed ||
+      BotChannelDispatchStatus.skipped ||
+      BotChannelDispatchStatus.interrupted => 2,
+      BotChannelDispatchStatus.unknown => 0,
+    };
+  }
+
+  static bool _shouldReplaceDispatch(
+    BotChannelDispatch existing,
+    BotChannelDispatch incoming,
+  ) {
+    final cmp = incoming.updatedAt.compareTo(existing.updatedAt);
+    if (cmp != 0) {
+      return cmp > 0;
+    }
+    return _dispatchStatusRank(incoming.status) >=
+        _dispatchStatusRank(existing.status);
+  }
+
+  static List<BotChannelDispatch> _mergeDispatches(
+    List<BotChannelDispatch> existing,
+    List<BotChannelDispatch> incoming,
+  ) {
+    if (incoming.isEmpty) {
+      return existing;
+    }
+    if (existing.isEmpty) {
+      return List<BotChannelDispatch>.unmodifiable(incoming);
+    }
+    final byKey = <String, BotChannelDispatch>{
+      for (final d in existing) '${d.sourceMessageId}:${d.botId}': d,
+    };
+    for (final d in incoming) {
+      final key = '${d.sourceMessageId}:${d.botId}';
+      final cur = byKey[key];
+      if (cur == null || _shouldReplaceDispatch(cur, d)) {
+        byKey[key] = d;
+      }
+    }
+    final merged = byKey.values.toList()
+      ..sort((a, b) {
+        final byCreated = a.createdAt.compareTo(b.createdAt);
+        return byCreated != 0 ? byCreated : a.botId.compareTo(b.botId);
+      });
+    return List<BotChannelDispatch>.unmodifiable(merged);
+  }
+
+  static BotChannelMessage _copyChannelMessageWithDispatches(
+    BotChannelMessage msg,
+    List<BotChannelDispatch> dispatches,
+  ) {
+    return BotChannelMessage(
+      authorBotId: msg.authorBotId,
+      authorKind: msg.authorKind,
+      authorName: msg.authorName,
+      channelId: msg.channelId,
+      createdAt: msg.createdAt,
+      dispatches: dispatches,
+      handoffDepth: msg.handoffDepth,
+      hostId: msg.hostId,
+      id: msg.id,
+      mentionedBotIds: msg.mentionedBotIds,
+      runId: msg.runId,
+      text: msg.text,
+    );
+  }
+
   /// Loads chronological messages for a multi-Bot group channel via
-  /// `bot.channel.messages`. Returns `true` only when the RPC succeeded and
-  /// committed for the active session.
+  /// `bot.channel.messages`. Supports cursor-based backward pagination via
+  /// [beforeMessageId] without duplicating, reordering, or truncating older
+  /// history. Returns `true` only when the RPC succeeded and committed.
   Future<bool> loadChannelMessages(
     BotChannelId channelId, {
     int limit = 100,
+    BotChannelMessageId? beforeMessageId,
   }) async {
     final connection = ref.read(connectionProvider);
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
@@ -1766,17 +1942,34 @@ final class BotsNotifier extends Notifier<BotsState> {
     if (requestSessionId <= 0) {
       return false;
     }
-    final nextLoading = <BotChannelId>{...state.loadingChannelIds, channelId};
-    state = state.copyWith(
-      loadingChannelIds: Set<BotChannelId>.unmodifiable(nextLoading),
-      clearErrorMessage: true,
-    );
+    if (beforeMessageId != null) {
+      if (state.isLoadingOlderChannel(channelId)) {
+        return false;
+      }
+      final nextLoadingOlder = <BotChannelId>{
+        ...state.loadingOlderChannelIds,
+        channelId,
+      };
+      state = state.copyWith(
+        loadingOlderChannelIds: Set<BotChannelId>.unmodifiable(
+          nextLoadingOlder,
+        ),
+        clearErrorMessage: true,
+      );
+    } else {
+      final nextLoading = <BotChannelId>{...state.loadingChannelIds, channelId};
+      state = state.copyWith(
+        loadingChannelIds: Set<BotChannelId>.unmodifiable(nextLoading),
+        clearErrorMessage: true,
+      );
+    }
     try {
       final res = await rpc.callTyped<BotChannelMessagesResult>(
         RpcMethods.botChannelMessages,
         params: BotChannelMessagesParams(
           channelId: channelId,
           limit: limit,
+          beforeMessageId: beforeMessageId,
         ).toJson(),
         fromJson: BotChannelMessagesResult.fromJson,
       );
@@ -1787,19 +1980,51 @@ final class BotsNotifier extends Notifier<BotsState> {
           state.channelMessagesById[channelId] ?? const <BotChannelMessage>[];
       final byId = <BotChannelMessageId, BotChannelMessage>{
         for (final msg in existing) msg.id: msg,
-        for (final msg in res.messages) msg.id: msg,
       };
+      for (final incoming in res.messages) {
+        final cur = byId[incoming.id];
+        if (cur == null) {
+          byId[incoming.id] = incoming;
+        } else {
+          final mergedDispatches = _mergeDispatches(
+            cur.dispatches,
+            incoming.dispatches,
+          );
+          byId[incoming.id] = _copyChannelMessageWithDispatches(
+            incoming,
+            mergedDispatches,
+          );
+        }
+      }
       final merged = byId.values.toList()..sort(compareChannelMessages);
-      final trimmed = merged.length > 500
-          ? merged.sublist(merged.length - 500)
-          : merged;
       final nextMap = Map<BotChannelId, List<BotChannelMessage>>.of(
         state.channelMessagesById,
-      )..[channelId] = List<BotChannelMessage>.unmodifiable(trimmed);
+      )..[channelId] = List<BotChannelMessage>.unmodifiable(merged);
+      final nextHasMore = Map<BotChannelId, bool>.of(state.channelHasMoreById);
+      final nextBefore = Map<BotChannelId, BotChannelMessageId>.of(
+        state.channelNextBeforeById,
+      );
+      final alreadyLoadedOlder =
+          beforeMessageId == null &&
+          existing.isNotEmpty &&
+          res.messages.isNotEmpty &&
+          compareChannelMessages(existing.first, res.messages.first) < 0;
+      if (beforeMessageId != null || !alreadyLoadedOlder) {
+        nextHasMore[channelId] = res.hasMore;
+        final cursor = res.nextBeforeMessageId;
+        if (res.hasMore && cursor != null && cursor.isNotEmpty) {
+          nextBefore[channelId] = cursor;
+        } else {
+          nextBefore.remove(channelId);
+        }
+      }
       _commitState(
         state.copyWith(
           channelMessagesById:
               Map<BotChannelId, List<BotChannelMessage>>.unmodifiable(nextMap),
+          channelHasMoreById: Map<BotChannelId, bool>.unmodifiable(nextHasMore),
+          channelNextBeforeById:
+              Map<BotChannelId, BotChannelMessageId>.unmodifiable(nextBefore),
         ),
       );
       return true;
@@ -1811,13 +2036,46 @@ final class BotsNotifier extends Notifier<BotsState> {
       return false;
     } finally {
       if (_isCurrentSession(requestHostId, requestSessionId)) {
-        final cleared = Set<BotChannelId>.of(state.loadingChannelIds)
-          ..remove(channelId);
-        state = state.copyWith(
-          loadingChannelIds: Set<BotChannelId>.unmodifiable(cleared),
-        );
+        if (beforeMessageId != null) {
+          final cleared = Set<BotChannelId>.of(state.loadingOlderChannelIds)
+            ..remove(channelId);
+          state = state.copyWith(
+            loadingOlderChannelIds: Set<BotChannelId>.unmodifiable(cleared),
+          );
+        } else {
+          final cleared = Set<BotChannelId>.of(state.loadingChannelIds)
+            ..remove(channelId);
+          state = state.copyWith(
+            loadingChannelIds: Set<BotChannelId>.unmodifiable(cleared),
+          );
+        }
       }
     }
+  }
+
+  /// Loads the next older page of messages for [channelId] using the persisted
+  /// `nextBeforeMessageId` cursor (or oldest loaded message id).
+  Future<bool> loadOlderChannelMessages(
+    BotChannelId channelId, {
+    int limit = 100,
+  }) async {
+    if (!state.channelHasMore(channelId) ||
+        state.isLoadingOlderChannel(channelId)) {
+      return false;
+    }
+    final cursor =
+        state.channelNextBeforeMessageId(channelId) ??
+        (state.channelMessages(channelId).isNotEmpty
+            ? state.channelMessages(channelId).first.id
+            : null);
+    if (cursor == null || cursor.isEmpty) {
+      return false;
+    }
+    return loadChannelMessages(
+      channelId,
+      limit: limit,
+      beforeMessageId: cursor,
+    );
   }
 
   /// Sends a user message to a multi-Bot group channel via `bot.channel.send`.
@@ -1855,7 +2113,11 @@ final class BotsNotifier extends Notifier<BotsState> {
       if (!_isCurrentSession(requestHostId, requestSessionId)) {
         return null;
       }
-      _appendChannelMessage(res.message);
+      final hydrated = _copyChannelMessageWithDispatches(
+        res.message,
+        _mergeDispatches(res.message.dispatches, res.dispatches),
+      );
+      _appendChannelMessage(hydrated);
       return res;
     } catch (err) {
       await _handleRpcFailure(err, requestHostId: requestHostId);
@@ -1869,6 +2131,174 @@ final class BotsNotifier extends Notifier<BotsState> {
           ..remove(channelId);
         state = state.copyWith(
           sendingChannelIds: Set<BotChannelId>.unmodifiable(cleared),
+        );
+      }
+    }
+  }
+
+  /// Retries failed, skipped, or interrupted Bot dispatches for a specific
+  /// group channel message via `bot.channel.retry` without re-dispatching Bots
+  /// that already completed or are currently running.
+  Future<BotChannelRetryResult?> retryChannelDispatch({
+    required BotChannelId channelId,
+    required BotChannelMessageId messageId,
+    BotId? botId,
+  }) async {
+    final busyKey = '$channelId:$messageId';
+    if (state.retryingChannelMessageKeys.contains(busyKey)) {
+      return null;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId =
+        state.hostId ?? ref.read(connectionProvider).activeHostId;
+    final requestSessionId = _boundSessionId;
+    if (rpc == null || requestHostId == null || requestSessionId <= 0) {
+      return null;
+    }
+    final nextRetrying = <String>{...state.retryingChannelMessageKeys, busyKey};
+    state = state.copyWith(
+      retryingChannelMessageKeys: Set<String>.unmodifiable(nextRetrying),
+      clearErrorMessage: true,
+    );
+    try {
+      final res = await rpc.callTyped<BotChannelRetryResult>(
+        RpcMethods.botChannelRetry,
+        params: BotChannelRetryParams(
+          channelId: channelId,
+          messageId: messageId,
+          botId: botId,
+        ).toJson(),
+        fromJson: BotChannelRetryResult.fromJson,
+      );
+      if (!_isCurrentSession(requestHostId, requestSessionId)) {
+        return null;
+      }
+      for (final d in res.dispatches) {
+        _upsertChannelDispatch(d);
+      }
+      return res;
+    } catch (err) {
+      await _handleRpcFailure(err, requestHostId: requestHostId);
+      if (_isCurrentSession(requestHostId, requestSessionId)) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    } finally {
+      if (_isCurrentSession(requestHostId, requestSessionId)) {
+        final cleared = Set<String>.of(state.retryingChannelMessageKeys)
+          ..remove(busyKey);
+        state = state.copyWith(
+          retryingChannelMessageKeys: Set<String>.unmodifiable(cleared),
+        );
+      }
+    }
+  }
+
+  /// Starts a real new main topic for [botId] via `bot.topic.new`, archiving
+  /// the previous non-empty main thread so its history stays revisit-able while
+  /// preserving SOUL/MEMORY/BotItems.
+  Future<BotTopicNewResult?> startNewTopic(
+    BotId botId, {
+    String? title,
+  }) async {
+    if (state.isStartingNewTopic(botId)) {
+      return null;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId =
+        state.hostId ?? ref.read(connectionProvider).activeHostId;
+    final requestSessionId = _boundSessionId;
+    if (rpc == null || requestHostId == null || requestSessionId <= 0) {
+      return null;
+    }
+    final nextBusy = <BotId>{...state.startingTopicBotIds, botId};
+    state = state.copyWith(
+      startingTopicBotIds: Set<BotId>.unmodifiable(nextBusy),
+      clearErrorMessage: true,
+    );
+    try {
+      final trimmedTitle = title?.trim();
+      final res = await rpc.callTyped<BotTopicNewResult>(
+        RpcMethods.botTopicNew,
+        params: BotTopicNewParams(
+          botId: botId,
+          title: (trimmedTitle == null || trimmedTitle.isEmpty)
+              ? null
+              : trimmedTitle,
+        ).toJson(),
+        fromJson: BotTopicNewResult.fromJson,
+      );
+      if (!_isCurrentSession(requestHostId, requestSessionId)) {
+        return null;
+      }
+      _applyBotChanged(BotChangedParams(bot: res.bot, removed: false));
+      if (res.archivedTopic != null) {
+        _upsertTask(res.archivedTopic!);
+      }
+      return res;
+    } catch (err) {
+      await _handleRpcFailure(err, requestHostId: requestHostId);
+      if (_isCurrentSession(requestHostId, requestSessionId)) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    } finally {
+      if (_isCurrentSession(requestHostId, requestSessionId)) {
+        final cleared = Set<BotId>.of(state.startingTopicBotIds)..remove(botId);
+        state = state.copyWith(
+          startingTopicBotIds: Set<BotId>.unmodifiable(cleared),
+        );
+      }
+    }
+  }
+
+  /// Compacts the context of an existing Bot thread via `thread.compact`.
+  /// Never hides local messages or fakes a cleared view on noop or failure.
+  Future<ThreadCompactResult?> compactThread(
+    ThreadId threadId, {
+    String? instructions,
+  }) async {
+    if (state.isCompactingThread(threadId)) {
+      return null;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId =
+        state.hostId ?? ref.read(connectionProvider).activeHostId;
+    final requestSessionId = _boundSessionId;
+    if (rpc == null || requestHostId == null || requestSessionId <= 0) {
+      return null;
+    }
+    final nextBusy = <ThreadId>{...state.compactingThreadIds, threadId};
+    state = state.copyWith(
+      compactingThreadIds: Set<ThreadId>.unmodifiable(nextBusy),
+      clearErrorMessage: true,
+    );
+    try {
+      final trimmed = instructions?.trim();
+      final res = await rpc.callTyped<ThreadCompactResult>(
+        RpcMethods.threadCompact,
+        params: ThreadCompactParams(
+          threadId: threadId,
+          instructions: (trimmed == null || trimmed.isEmpty) ? null : trimmed,
+        ).toJson(),
+        fromJson: ThreadCompactResult.fromJson,
+      );
+      if (!_isCurrentSession(requestHostId, requestSessionId)) {
+        return null;
+      }
+      return res;
+    } catch (err) {
+      await _handleRpcFailure(err, requestHostId: requestHostId);
+      if (_isCurrentSession(requestHostId, requestSessionId)) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+      return null;
+    } finally {
+      if (_isCurrentSession(requestHostId, requestSessionId)) {
+        final cleared = Set<ThreadId>.of(state.compactingThreadIds)
+          ..remove(threadId);
+        state = state.copyWith(
+          compactingThreadIds: Set<ThreadId>.unmodifiable(cleared),
         );
       }
     }
@@ -2425,6 +2855,9 @@ final class BotsNotifier extends Notifier<BotsState> {
         case RpcNotifications.botChannelMessageAppended:
           final params = BotChannelMessageAppendedParams.fromJson(rawParams);
           _appendChannelMessage(params.message);
+        case RpcNotifications.botChannelDispatchChanged:
+          final params = BotChannelDispatchChangedParams.fromJson(rawParams);
+          _upsertChannelDispatch(params.dispatch);
       }
     } catch (_) {
       // Ignore malformed notification frames cleanly without crashing state.
@@ -2675,11 +3108,19 @@ final class BotsNotifier extends Notifier<BotsState> {
       final nextMsgs = Map<BotChannelId, List<BotChannelMessage>>.of(
         state.channelMessagesById,
       )..remove(params.channel.id);
+      final nextHasMore = Map<BotChannelId, bool>.of(state.channelHasMoreById)
+        ..remove(params.channel.id);
+      final nextBefore = Map<BotChannelId, BotChannelMessageId>.of(
+        state.channelNextBeforeById,
+      )..remove(params.channel.id);
       _commitState(
         state.copyWith(
           channels: List<BotChannelSummary>.unmodifiable(nextChannels),
           channelMessagesById:
               Map<BotChannelId, List<BotChannelMessage>>.unmodifiable(nextMsgs),
+          channelHasMoreById: Map<BotChannelId, bool>.unmodifiable(nextHasMore),
+          channelNextBeforeById:
+              Map<BotChannelId, BotChannelMessageId>.unmodifiable(nextBefore),
         ),
       );
       return;
@@ -2700,17 +3141,57 @@ final class BotsNotifier extends Notifier<BotsState> {
     final existing =
         state.channelMessagesById[message.channelId] ??
         const <BotChannelMessage>[];
-    final nextList = <BotChannelMessage>[
-      for (final m in existing)
-        if (m.id != message.id) m,
-      message,
-    ]..sort(compareChannelMessages);
-    final trimmed = nextList.length > 500
-        ? nextList.sublist(nextList.length - 500)
-        : nextList;
+    BotChannelMessage mergedMessage = message;
+    final nextList = <BotChannelMessage>[];
+    for (final m in existing) {
+      if (m.id == message.id) {
+        mergedMessage = _copyChannelMessageWithDispatches(
+          message,
+          _mergeDispatches(m.dispatches, message.dispatches),
+        );
+      } else {
+        nextList.add(m);
+      }
+    }
+    nextList
+      ..add(mergedMessage)
+      ..sort(compareChannelMessages);
     final nextMap = Map<BotChannelId, List<BotChannelMessage>>.of(
       state.channelMessagesById,
-    )..[message.channelId] = List<BotChannelMessage>.unmodifiable(trimmed);
+    )..[message.channelId] = List<BotChannelMessage>.unmodifiable(nextList);
+    _commitState(
+      state.copyWith(
+        channelMessagesById:
+            Map<BotChannelId, List<BotChannelMessage>>.unmodifiable(nextMap),
+      ),
+    );
+  }
+
+  void _upsertChannelDispatch(BotChannelDispatch dispatch) {
+    final existing = state.channelMessagesById[dispatch.channelId];
+    if (existing == null || existing.isEmpty) {
+      return;
+    }
+    var changed = false;
+    final nextList = <BotChannelMessage>[
+      for (final msg in existing)
+        if (msg.id == dispatch.sourceMessageId)
+          () {
+            changed = true;
+            return _copyChannelMessageWithDispatches(
+              msg,
+              _mergeDispatches(msg.dispatches, <BotChannelDispatch>[dispatch]),
+            );
+          }()
+        else
+          msg,
+    ];
+    if (!changed) {
+      return;
+    }
+    final nextMap = Map<BotChannelId, List<BotChannelMessage>>.of(
+      state.channelMessagesById,
+    )..[dispatch.channelId] = List<BotChannelMessage>.unmodifiable(nextList);
     _commitState(
       state.copyWith(
         channelMessagesById:

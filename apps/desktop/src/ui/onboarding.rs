@@ -229,7 +229,7 @@ fn build_step_welcome(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
         .child(feature_row(
             &icons::SMARTPHONE,
             "手机端远程协同",
-            "局域网直连或端到端加密中继随时查看会话、审批执行、打开受限终端与接收离线推送。",
+            "配置端到端加密中继后即可生成手机配对邀请，配对完成后支持局域网直连或中继访问、审批执行与离线推送。",
         ))
         .child(hairline(t.hairline).w_full())
         .child(status_strip);

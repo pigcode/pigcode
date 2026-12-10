@@ -711,6 +711,22 @@ impl DesktopState {
                             }
                         }
                     }
+                    HostEvent::BotChannelDispatchChanged { dispatch } => {
+                        let key = (host_id.clone(), dispatch.channel_id.clone());
+                        if dispatch.status.is_terminal() {
+                            if let Some(pending) = self.bots.channel_pending_bots.get_mut(&key) {
+                                pending.retain(|bid| bid != &dispatch.bot_id);
+                                if pending.is_empty() {
+                                    self.bots.channel_pending_bots.remove(&key);
+                                }
+                            }
+                        } else {
+                            let entry = self.bots.channel_pending_bots.entry(key).or_default();
+                            if !entry.contains(&dispatch.bot_id) {
+                                entry.push(dispatch.bot_id.clone());
+                            }
+                        }
+                    }
                     HostEvent::BotEstopChanged { estop } => {
                         if estop.engaged {
                             self.bots
@@ -878,7 +894,7 @@ impl DesktopState {
                 if let Some((hid, tid)) = bot_thread_accepted {
                     self.bots
                         .pending_bot_sends
-                        .retain(|_, ((h, _, t), _)| !(h == &hid && t == &tid));
+                        .retain(|_, snap| !(snap.host_id == hid && snap.thread_id == tid));
                 }
                 if let Some(ref removed_key) = bot_removed_key {
                     self.bots.identity_last_applied_gen.remove(removed_key);
@@ -1217,7 +1233,17 @@ impl DesktopState {
                 if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
                     self.composer_context_popover_open = false;
                 }
-                self.show_toast(result.message);
+                if self.active_bot_thread_id().as_ref().map(|(_, tid)| tid) == Some(&thread_id) {
+                    self.bots.composer_context_popover_open = false;
+                }
+                let toast_msg = if result.compacted {
+                    result.message
+                } else if result.message.trim().is_empty() {
+                    "当前上下文暂无需压缩或该 Agent 暂不支持原生压缩，历史记录未改动".to_owned()
+                } else {
+                    format!("{}（历史记录未改动）", result.message)
+                };
+                self.show_toast(toast_msg);
             }
             BridgeEvent::AttachmentsUploaded { uploaded } => {
                 for (att_id, payload) in uploaded {
@@ -2499,17 +2525,9 @@ impl DesktopState {
                 }
             }
             BridgeEvent::SendFailed { local_id, error } => {
-                if let Some(((hid, bid, tid), draft_text)) =
-                    self.bots.pending_bot_sends.remove(&local_id)
-                    && self.bots.selected_bot.as_ref() == Some(&(hid.clone(), bid))
-                    && self.active_bot_thread_id().as_ref() == Some(&(hid, tid))
-                    && self.bots.chat_composer_edit.text.is_empty()
-                    && !draft_text.is_empty()
-                {
-                    self.bots.chat_composer_edit.replace_text(&draft_text);
-                    self.bots
-                        .chat_composer_edit
-                        .set_caret(self.bots.chat_composer_edit.text.len());
+                if let Some(mut snap) = self.bots.pending_bot_sends.remove(&local_id) {
+                    snap.error = Some(error.clone());
+                    self.restore_failed_bot_send(snap);
                 }
                 let removed = self
                     .pending_live_sends
@@ -2648,7 +2666,9 @@ impl DesktopState {
             | BridgeEvent::BotChannelUpdated { .. }
             | BridgeEvent::BotChannelDeleted { .. }
             | BridgeEvent::BotChannelMessagesLoaded { .. }
-            | BridgeEvent::BotChannelSent { .. }) => {
+            | BridgeEvent::BotChannelSent { .. }
+            | BridgeEvent::BotChannelRetried { .. }
+            | BridgeEvent::BotTopicCreated { .. }) => {
                 self.apply_bot_bridge_event(event);
             }
             BridgeEvent::Toast(msg) => self.show_toast(msg),
@@ -2752,7 +2772,10 @@ impl DesktopState {
                     .store
                     .threads()
                     .any(|th| th.project_id == p.id && th.worktree_id.is_some());
-                let is_git = probed.is_some_and(|(g, _)| *g) || has_worktrees || has_wt_thread;
+                let is_git = probed.is_some_and(|(g, _)| *g)
+                    || p.is_git.unwrap_or(false)
+                    || has_worktrees
+                    || has_wt_thread;
                 let default_branch = probed.and_then(|(_, b)| b.clone());
                 ProjectUiItem {
                     id: p.id.0.clone(),
@@ -6453,6 +6476,61 @@ impl DesktopState {
             .collect();
         let mut favorite_models: Vec<String> = self.favorite_models.iter().cloned().collect();
         favorite_models.sort();
+        let mut bot_chat_drafts: std::collections::HashMap<String, String> = self
+            .bots
+            .thread_drafts
+            .iter()
+            .filter_map(|((hid, bid, tid), draft)| {
+                let txt = draft.text.trim();
+                (!txt.is_empty()).then(|| {
+                    (
+                        format!("{}\x1f{}\x1f{}", hid.0, bid.0, tid.0),
+                        draft.text.clone(),
+                    )
+                })
+            })
+            .collect();
+        if let Some((hid, bid, tid)) = self.current_bot_draft_key() {
+            let key = format!("{}\x1f{}\x1f{}", hid.0, bid.0, tid.0);
+            if self.bots.chat_composer_edit.text.trim().is_empty() {
+                bot_chat_drafts.remove(&key);
+            } else {
+                bot_chat_drafts.insert(key, self.bots.chat_composer_edit.text.clone());
+            }
+        }
+        let mut bot_channel_drafts: std::collections::HashMap<String, String> = self
+            .bots
+            .channel_drafts
+            .iter()
+            .filter(|(_, (txt, _))| !txt.trim().is_empty())
+            .map(|((hid, cid), (txt, _))| (format!("{}\x1f{}", hid.0, cid.0), txt.clone()))
+            .collect();
+        if let Some((hid, cid)) = self.bots.selected_channel.as_ref() {
+            let key = format!("{}\x1f{}", hid.0, cid.0);
+            if self.bots.channel_composer_edit.text.trim().is_empty() {
+                bot_channel_drafts.remove(&key);
+            } else {
+                bot_channel_drafts.insert(key, self.bots.channel_composer_edit.text.clone());
+            }
+        }
+        let bot_pinned_messages: std::collections::HashMap<
+            String,
+            Vec<crate::bots_types::BotPinnedMessage>,
+        > = self
+            .bots
+            .pinned_messages
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|((hid, tid), list)| (format!("{}\x1f{}", hid.0, tid.0), list.clone()))
+            .collect();
+        let mut bot_welcome_dismissed: Vec<String> = self
+            .bots
+            .welcome_dismissed_bots
+            .iter()
+            .map(|(hid, bid)| format!("{}\x1f{}", hid.0, bid.0))
+            .collect();
+        bot_welcome_dismissed.sort();
+
         self.send_bridge(BridgeCommand::SaveUiPrefs(Box::new(DesktopUiPrefs {
             theme_mode: Some(format!("{:?}", self.theme_mode)),
             accent: Some(format!("{:?}", self.accent)),
@@ -6470,6 +6548,10 @@ impl DesktopState {
             usage_ring_instance_id: self.usage_ring_instance_id.clone(),
             show_cua_composer_entry: Some(self.settings.show_cua_composer_entry),
             workbench_layout: None,
+            bot_chat_drafts,
+            bot_channel_drafts,
+            bot_pinned_messages,
+            bot_welcome_dismissed,
         })));
     }
 
@@ -6562,6 +6644,70 @@ impl DesktopState {
             };
             self.host_colors.insert(k, dot);
         }
+        for (raw_key, text) in prefs.bot_chat_drafts {
+            let mut parts = raw_key.splitn(3, '\x1f');
+            if let (Some(hid), Some(bid), Some(tid)) = (parts.next(), parts.next(), parts.next())
+                && !text.trim().is_empty()
+            {
+                let key = (
+                    HostId(hid.to_owned()),
+                    pigcode_protocol::BotId(bid.to_owned()),
+                    ThreadId(tid.to_owned()),
+                );
+                let entry = self.bots.thread_drafts.entry(key).or_default();
+                if entry.text.trim().is_empty() {
+                    entry.text = text;
+                }
+            }
+        }
+        for (raw_key, text) in prefs.bot_channel_drafts {
+            let mut parts = raw_key.splitn(2, '\x1f');
+            if let (Some(hid), Some(cid)) = (parts.next(), parts.next())
+                && !text.trim().is_empty()
+            {
+                let key = (
+                    HostId(hid.to_owned()),
+                    pigcode_protocol::BotChannelId(cid.to_owned()),
+                );
+                let entry = self.bots.channel_drafts.entry(key).or_default();
+                if entry.0.trim().is_empty() {
+                    entry.0 = text;
+                }
+            }
+        }
+        for (raw_key, list) in prefs.bot_pinned_messages {
+            let mut parts = raw_key.splitn(2, '\x1f');
+            if let (Some(hid), Some(tid)) = (parts.next(), parts.next())
+                && !list.is_empty()
+            {
+                self.bots
+                    .pinned_messages
+                    .insert((HostId(hid.to_owned()), ThreadId(tid.to_owned())), list);
+            }
+        }
+        for raw_key in prefs.bot_welcome_dismissed {
+            let mut parts = raw_key.splitn(2, '\x1f');
+            if let (Some(hid), Some(bid)) = (parts.next(), parts.next()) {
+                self.bots.welcome_dismissed_bots.insert((
+                    HostId(hid.to_owned()),
+                    pigcode_protocol::BotId(bid.to_owned()),
+                ));
+            }
+        }
+        if let Some(active_key) = self.current_bot_draft_key()
+            && self.bots.chat_composer_edit.text.is_empty()
+            && self.bots.composer_images.is_empty()
+            && self.bots.composer_skills.is_empty()
+            && self.bots.reply_quote.is_none()
+        {
+            self.load_bot_thread_draft(&active_key);
+        }
+        if let Some(ch_key) = self.bots.selected_channel.clone()
+            && self.bots.channel_composer_edit.text.is_empty()
+        {
+            self.load_channel_draft(&ch_key);
+        }
+
         let dark_slot = self.theme_mode == ThemeMode::Dark;
         self.settings.appearance_editing_dark = dark_slot;
         self.sync_appearance_inputs(dark_slot);
@@ -11045,6 +11191,7 @@ impl DesktopState {
 
     /// Navigates to the dedicated full-width「用量」page and refreshes telemetry + limits.
     pub fn open_usage_page(&mut self) {
+        self.flush_active_bot_drafts_on_leave();
         self.nav = PrimaryNav::Usage;
         self.workbench.browser_pane.handle_focus_change(false);
         self.sync_cua_pip_overlays();

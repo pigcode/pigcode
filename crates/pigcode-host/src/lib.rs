@@ -641,6 +641,7 @@ impl HostRuntime {
         );
         bot_service.set_master_key(master_key.clone());
         register_builtin_bot_tools(&mcp_bridge.handle(), bot_service.clone());
+        bot_service.reconcile_channel_dispatches(None, true).await;
         match migrate_legacy_desktop_schedules(&config.profile_dir, &bot_service).await {
             Ok(report) if report.imported > 0 => {
                 info!(

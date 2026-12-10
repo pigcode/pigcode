@@ -2687,8 +2687,8 @@ async fn desktop_rpc_management_methods_and_all_37_methods_routed() {
     let fixture = build_test_host_fixture().await;
     let dispatcher = &fixture.dispatcher;
 
-    // Confirm total canonical Desktop method count is exactly 124 (51 shared + 73 desktop-only)
-    assert_eq!(MOBILE_ALLOWED_METHODS.len(), 51);
+    // Confirm total canonical Desktop method count is exactly 126 (53 shared + 73 desktop-only)
+    assert_eq!(MOBILE_ALLOWED_METHODS.len(), 53);
     assert_eq!(DESKTOP_ONLY_METHODS.len(), 73);
 
     for method in MOBILE_ALLOWED_METHODS
@@ -2844,6 +2844,7 @@ async fn desktop_rpc_management_methods_and_all_37_methods_routed() {
                 id: ProjectId("proj_test".to_owned()),
                 name: "Unredacted".to_owned(),
                 root_path: Some("/Users/dev/secret-repo".to_owned()),
+                is_git: None,
                 created_at: "2026-11-30T00:00:00Z".to_owned(),
                 archived_at: None,
             },

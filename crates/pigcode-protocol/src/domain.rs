@@ -327,6 +327,8 @@ pub struct ProjectSummary {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_git: Option<bool>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
@@ -2470,5 +2472,8 @@ pub enum HostEvent {
     },
     BotChannelMessageAppended {
         message: crate::bots::BotChannelMessage,
+    },
+    BotChannelDispatchChanged {
+        dispatch: crate::bots::BotChannelDispatch,
     },
 }

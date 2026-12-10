@@ -793,6 +793,93 @@ fn bots_c2_transcript_user_menu_omits_home_mutating_actions() {
 }
 
 #[test]
+fn bots_create_rejects_unavailable_and_signed_out_agents() {
+    use crate::host_bridge::{BridgeCommand, HostBridge};
+    use pigcode_protocol::AgentInstanceOption;
+
+    let agent = |id, agent_id, name, available, auth_state| -> AgentInstanceOption {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "agentId": agent_id,
+            "displayName": name,
+            "available": available,
+            "authState": auth_state,
+        }))
+        .expect("Agent fixture")
+    };
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let (host_id, _) = state.bots.selected_bot.clone().expect("sample local Bot");
+    state.local_host_id = Some(host_id.clone());
+    state.store.set_host_agents(
+        &host_id,
+        vec![
+            agent("kiro-acp", "acp", "Kiro", false, "unknown"),
+            agent("signed-out", "claude", "Claude", true, "unauthenticated"),
+            agent("ready-codex", "codex", "Codex", true, "authenticated"),
+            agent("custom-acp", "acp", "Custom ACP", true, "unknown"),
+        ],
+        Some("ready-codex".into()),
+    );
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    state.host_bridge = Some(bridge);
+    state.open_create_bot_modal();
+    state.bots.create_draft.name_edit.replace_text("值班助手");
+
+    let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
+    rt.click("bot-create-agent-kiro-acp");
+    assert_ne!(
+        rt.state.bots.create_draft.instance_id.as_deref(),
+        Some("kiro-acp"),
+        "an unavailable CLI must be inert in the create modal"
+    );
+    rt.click("bot-create-agent-signed-out");
+    assert_ne!(
+        rt.state.bots.create_draft.instance_id.as_deref(),
+        Some("signed-out"),
+        "an instance that requires sign-in cannot be selected"
+    );
+
+    rt.click("bot-create-agent-ready-codex");
+    rt.update(|s, _| {
+        let mut refreshed = s
+            .store
+            .host_slot(&host_id)
+            .expect("host slot")
+            .agents
+            .clone();
+        refreshed
+            .iter_mut()
+            .find(|agent| agent.id == "ready-codex")
+            .expect("Codex")
+            .available = false;
+        s.store.set_host_agents(&host_id, refreshed, None);
+        s.submit_create_bot();
+    });
+    assert!(rt.state.bots.create_draft.error.is_some());
+    assert_eq!(rt.state.bots.create_draft.name_edit.text, "值班助手");
+    assert!(
+        rx.try_recv().is_err(),
+        "a stale selection must not reach Host"
+    );
+
+    rt.click("bot-create-agent-custom-acp");
+    rt.click("bot-create-submit-btn");
+    let Ok(BridgeCommand::BotCreate {
+        host_id: target,
+        params,
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("a CLI with unverified credentials can still be chosen explicitly");
+    };
+    assert_eq!(target, host_id);
+    assert_eq!(params.name, "值班助手");
+    assert_eq!(params.default_instance_id.as_deref(), Some("custom-acp"));
+}
+
+#[test]
 fn bots_c3_modal_interior_clicks_do_not_dismiss_while_scrim_does() {
     use pigcode_protocol::BotPermissionLevel;
 
@@ -5173,6 +5260,7 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
             host_id: hid.clone(),
             channel_id: ch_id.clone(),
             text: "@代码巡检官 请检查".into(),
+            explicit_mention_bot_ids: vec![bid.clone()],
             result: Ok(BotChannelSendResult {
                 message: BotChannelMessage {
                     id: BotChannelMessageId("cmsg_1".into()),
@@ -5185,10 +5273,12 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
                     mentioned_bot_ids: vec![bid.clone()],
                     handoff_depth: 0,
                     run_id: None,
+                    dispatches: Vec::new(),
                     created_at: "2026-12-10T13:00:00Z".into(),
                 },
                 dispatched_bot_ids: vec![bid.clone()],
                 skipped_reasons: Vec::new(),
+                dispatches: Vec::new(),
             }),
         });
     });
@@ -5504,4 +5594,428 @@ fn bots_round2_qa_regressions_routine_interval_seconds_and_drawer_items_reviewab
             .is_some(),
         "Inline NeedsYou card must wrap prompt in bounded scrollable container"
     );
+}
+
+#[test]
+fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
+    use crate::bots_types::{BotPendingSendSnapshot, BotPinnedMessage, BotReplyQuote};
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, DesktopUiPrefs};
+    use crate::state::SettingsSection;
+    use crate::ui::bots::transcript::classify_bot_turn_error;
+    use pigcode_protocol::methods::ThreadCompactResult;
+    use pigcode_protocol::{
+        BotChannelAuthorKind, BotChannelDispatch, BotChannelDispatchStatus, BotChannelId,
+        BotChannelMessage, BotChannelMessageId, BotChannelMessagesResult, BotChannelSummary,
+        BotCodeWorktreeMode, BotTaskState, BotTaskSummary, BotTopicNewResult, HostEvent, ProjectId,
+        ProjectSummary, RunId, SkillRef, ThreadId,
+    };
+
+    // BOT-01: Actionable Chinese error diagnostics
+    let (mcp_title, mcp_hint, mcp_nav) =
+        classify_bot_turn_error("failed to load configuration: url is not supported for stdio");
+    assert!(mcp_title.contains("MCP"));
+    assert!(mcp_hint.is_some());
+    assert!(mcp_nav.is_some());
+    let (_, _, auth_nav) = classify_bot_turn_error("401 unauthorized invalid api key");
+    assert!(auth_nav.is_some());
+
+    // BOT-02: Side-thread modal defaults (BotHome / non-Git / Git) & preserve on error
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let (hid, bid) = state.bots.selected_bot.clone().expect("selected bot");
+    let home_tid = state.active_bot_thread_id().expect("home tid").1;
+
+    let non_git_pid = ProjectId("proj_plain".into());
+    let git_pid = ProjectId("proj_git".into());
+    state.store.set_host_projects(
+        &hid,
+        vec![
+            ProjectSummary {
+                id: non_git_pid.clone(),
+                name: "PlainNotes".into(),
+                root_path: Some("/tmp/plain-notes".into()),
+                is_git: Some(false),
+                archived_at: None,
+                created_at: "2026-12-10T00:00:00Z".into(),
+            },
+            ProjectSummary {
+                id: git_pid.clone(),
+                name: "GitRepo".into(),
+                root_path: Some("/tmp/git-repo".into()),
+                is_git: Some(true),
+                archived_at: None,
+                created_at: "2026-12-10T00:00:00Z".into(),
+            },
+        ],
+    );
+
+    state.open_create_side_task_modal();
+    assert!(state.bots.side_task_draft.open);
+    assert!(state.bots.side_task_draft.project_id.is_none());
+    assert!(!state.bots.side_task_draft.use_worktree);
+
+    state.set_side_task_project(Some(non_git_pid.clone()));
+    assert!(!state.side_task_project_supports_worktree(&hid, Some(&non_git_pid)));
+    assert!(!state.bots.side_task_draft.use_worktree);
+
+    if let Some(mut detail) = state.store.bots().bot_detail(&hid, &bid).cloned() {
+        detail.code_task_worktree_mode = BotCodeWorktreeMode::Auto;
+        state.store.bots_mut().set_bot_detail(&hid, detail);
+    }
+    state.set_side_task_project(Some(git_pid.clone()));
+    assert!(state.side_task_project_supports_worktree(&hid, Some(&git_pid)));
+    assert!(state.bots.side_task_draft.use_worktree);
+
+    state
+        .bots
+        .side_task_draft
+        .title_edit
+        .replace_text("检查发版");
+    state
+        .bots
+        .side_task_draft
+        .prompt_edit
+        .replace_text("逐项核对 checklist");
+    let draft_submit_gen = state.bots.side_task_draft_gen;
+    state.apply_bridge_event(BridgeEvent::BotTaskCreated {
+        host_id: hid.clone(),
+        bot_id: bid.clone(),
+        draft_submit_gen,
+        result: Err("模拟网络错误".into()),
+    });
+    assert!(state.bots.side_task_draft.open);
+    assert_eq!(state.bots.side_task_draft.title_edit.text, "检查发版");
+    assert_eq!(
+        state.bots.side_task_draft.prompt_edit.text,
+        "逐项核对 checklist"
+    );
+    state.bots.dismiss_side_task_modal();
+
+    // BOT-03 & BOT-10: Per-thread draft isolation, UiPrefs restart roundtrip,
+    // non-destructive send-failure recovery & persisted pins
+    let side_tid_1 = ThreadId("th_side_iso_1".into());
+    state.store.bots_mut().apply_event(
+        &hid,
+        &HostEvent::BotTaskChanged {
+            task: BotTaskSummary {
+                thread_id: side_tid_1.clone(),
+                bot_id: bid.clone(),
+                host_id: hid.clone(),
+                title: "侧线程 1".into(),
+                state: BotTaskState::Idle,
+                project_id: None,
+                worktree_id: None,
+                routine_id: None,
+                hold_reason: None,
+                unread: false,
+                updated_at: "2026-12-10T10:00:00Z".into(),
+            },
+        },
+    );
+
+    state.bots.chat_composer_edit.replace_text("主线程草稿");
+    state.bots.reply_quote = Some(BotReplyQuote {
+        message_key: "bot:m1".into(),
+        author_name: "Bot".into(),
+        preview: "引用预览".into(),
+    });
+    state.bots.composer_skills.push(SkillRef {
+        id: "sk_1".into(),
+        name: "lint".into(),
+    });
+    state.select_bot_thread(Some(side_tid_1.clone()));
+    assert_eq!(state.bots.chat_composer_edit.text, "");
+    assert!(state.bots.reply_quote.is_none());
+    assert!(state.bots.composer_skills.is_empty());
+
+    state.bots.chat_composer_edit.replace_text("侧线程1草稿");
+    state.select_bot_thread(None);
+    assert_eq!(state.bots.chat_composer_edit.text, "主线程草稿");
+    assert!(state.bots.reply_quote.is_some());
+    assert_eq!(state.bots.composer_skills.len(), 1);
+
+    state.restore_failed_bot_send(BotPendingSendSnapshot {
+        host_id: hid.clone(),
+        bot_id: bid.clone(),
+        thread_id: home_tid.clone(),
+        raw_text: "旧失败消息".into(),
+        reply_quote: None,
+        skills: Vec::new(),
+        images: Vec::new(),
+        error: Some("离线发送失败".into()),
+    });
+    assert_eq!(state.bots.chat_composer_edit.text, "主线程草稿");
+    assert!(state.bots.failed_bot_sends.contains_key(&(
+        hid.clone(),
+        bid.clone(),
+        home_tid.clone()
+    )));
+
+    state.toggle_bot_pin_message(
+        hid.clone(),
+        home_tid.clone(),
+        "bot:m_pin_1".into(),
+        "Bot".into(),
+        "关键决策结论".into(),
+    );
+    state.dismiss_bot_welcome();
+
+    let mut restored = DesktopState::default();
+    restored.populate_sample_bots();
+    restored.open_bots_page();
+    let mut prefs = DesktopUiPrefs::default();
+    prefs.bot_chat_drafts.insert(
+        format!("{}\x1f{}\x1f{}", hid.0, bid.0, home_tid.0),
+        "重启前未发草稿".into(),
+    );
+    prefs.bot_pinned_messages.insert(
+        format!("{}\x1f{}", hid.0, home_tid.0),
+        vec![BotPinnedMessage {
+            message_key: "bot:m_pin_1".into(),
+            author_name: "Bot".into(),
+            preview: "关键决策结论".into(),
+        }],
+    );
+    prefs
+        .bot_welcome_dismissed
+        .push(format!("{}\x1f{}", hid.0, bid.0));
+    restored.apply_ui_prefs(prefs);
+    assert_eq!(restored.bots.chat_composer_edit.text, "重启前未发草稿");
+    assert!(
+        restored
+            .bots
+            .pinned_messages
+            .get(&(hid.clone(), home_tid.clone()))
+            .is_some_and(|list| list.len() == 1)
+    );
+    assert!(
+        restored
+            .bots
+            .welcome_dismissed_bots
+            .contains(&(hid.clone(), bid.clone()))
+    );
+
+    restored.jump_to_pinned_bot_message(home_tid.clone(), "bot:missing_archived_key".to_owned());
+    assert!(
+        restored
+            .toast_message
+            .as_deref()
+            .is_some_and(|m| m.contains("归档") || m.contains("暂不在当前")),
+        "missing pinned message must surface graceful degradation toast: {:?}",
+        restored.toast_message
+    );
+
+    // BOT-04: `BotTopicCreated` updates real `home_thread_id`; `ThreadCompacted` is honest
+    let new_home_tid = ThreadId("th_bot_topic_v2".into());
+    let mut updated_bot = state.store.bots().bot(&hid, &bid).expect("bot").clone();
+    updated_bot.home_thread_id = Some(new_home_tid.clone());
+    state.apply_bridge_event(BridgeEvent::BotTopicCreated {
+        host_id: hid.clone(),
+        bot_id: bid.clone(),
+        result: Ok(BotTopicNewResult {
+            bot: updated_bot,
+            home_thread_id: new_home_tid.clone(),
+            archived_topic: Some(BotTaskSummary {
+                thread_id: home_tid.clone(),
+                bot_id: bid.clone(),
+                host_id: hid.clone(),
+                title: "归档旧话题".into(),
+                state: BotTaskState::Archived,
+                project_id: None,
+                worktree_id: None,
+                routine_id: None,
+                hold_reason: None,
+                unread: false,
+                updated_at: "2026-12-10T10:05:00Z".into(),
+            }),
+        }),
+    });
+    assert_eq!(
+        state.active_bot_thread_id().map(|(_, t)| t),
+        Some(new_home_tid.clone())
+    );
+    state.apply_bridge_event(BridgeEvent::ThreadCompacted {
+        thread_id: new_home_tid.clone(),
+        result: ThreadCompactResult {
+            compacted: false,
+            mode: "noop".into(),
+            summary_tokens: None,
+            message: "当前上下文较短，无需压缩".into(),
+        },
+    });
+    assert!(
+        state
+            .toast_message
+            .as_deref()
+            .is_some_and(|m| m.contains("当前上下文较短，无需压缩") && m.contains("历史记录未改动")),
+        "noop compact must honestly state history is untouched: {:?}",
+        state.toast_message
+    );
+
+    // BOT-05 & BOT-07: Recipient preview, duplicate names, durable dispatches,
+    // retry button, and upward pagination without jump-to-bottom
+    let bots = state.store.bots().bots_for_host(&hid);
+    assert!(bots.len() >= 2);
+    let mut dup_a = bots[0].clone();
+    let mut dup_b = bots[1].clone();
+    dup_a.name = "同名专员".into();
+    dup_a.slug = "dup-alpha".into();
+    dup_b.name = "同名专员".into();
+    dup_b.slug = "dup-beta".into();
+    state.store.bots_mut().apply_event(
+        &hid,
+        &HostEvent::BotChanged {
+            bot: dup_a.clone(),
+            removed: false,
+        },
+    );
+    state.store.bots_mut().apply_event(
+        &hid,
+        &HostEvent::BotChanged {
+            bot: dup_b.clone(),
+            removed: false,
+        },
+    );
+    let ch_id = BotChannelId("chn_review_01".into());
+    let ch_summary = BotChannelSummary {
+        id: ch_id.clone(),
+        host_id: hid.clone(),
+        name: "review-channel".into(),
+        topic: "测试频道".into(),
+        member_bot_ids: vec![dup_a.id.clone(), dup_b.id.clone()],
+        default_bot_id: Some(dup_a.id.clone()),
+        last_message_preview: None,
+        last_message_at: None,
+        message_count: 2,
+        created_at: "2026-12-10T09:00:00Z".into(),
+        updated_at: "2026-12-10T09:00:00Z".into(),
+    };
+    state.store.bots_mut().apply_event(
+        &hid,
+        &HostEvent::BotChannelChanged {
+            channel: ch_summary.clone(),
+            removed: false,
+        },
+    );
+    state.select_bot_channel(hid.clone(), ch_id.clone());
+
+    let (preview_default, is_default) =
+        state.preview_channel_recipients(&ch_summary, &[dup_a.clone(), dup_b.clone()]);
+    assert!(is_default);
+    assert_eq!(preview_default.len(), 1);
+    assert_eq!(preview_default[0].id, dup_a.id);
+
+    state.insert_channel_mention_bot(dup_b.id.clone(), &dup_b.slug);
+    let (preview_explicit, is_default_after) =
+        state.preview_channel_recipients(&ch_summary, &[dup_a.clone(), dup_b.clone()]);
+    assert!(!is_default_after);
+    assert_eq!(preview_explicit.len(), 1);
+    assert_eq!(preview_explicit[0].id, dup_b.id);
+
+    let msg_id = BotChannelMessageId("cmsg_disp_1".into());
+    state.apply_bridge_event(BridgeEvent::BotChannelMessagesLoaded {
+        host_id: hid.clone(),
+        channel_id: ch_id.clone(),
+        before_message_id: None,
+        result: Ok(BotChannelMessagesResult {
+            messages: vec![BotChannelMessage {
+                id: msg_id.clone(),
+                channel_id: ch_id.clone(),
+                host_id: hid.clone(),
+                author_kind: BotChannelAuthorKind::User,
+                author_bot_id: None,
+                author_name: "你".into(),
+                text: "@dup-beta 检查日志".into(),
+                mentioned_bot_ids: vec![dup_b.id.clone()],
+                handoff_depth: 0,
+                run_id: None,
+                dispatches: vec![BotChannelDispatch {
+                    id: "disp_fail_1".into(),
+                    host_id: hid.clone(),
+                    channel_id: ch_id.clone(),
+                    source_message_id: msg_id.clone(),
+                    bot_id: dup_b.id.clone(),
+                    bot_name: dup_b.name.clone(),
+                    run_id: Some(RunId("run_fail_1".into())),
+                    thread_id: None,
+                    reply_message_id: None,
+                    status: BotChannelDispatchStatus::Failed,
+                    reason: Some("Agent 进程退出".into()),
+                    created_at: "2026-12-10T10:00:00Z".into(),
+                    updated_at: "2026-12-10T10:00:05Z".into(),
+                }],
+                created_at: "2026-12-10T10:00:00Z".into(),
+            }],
+            has_more: true,
+            next_before_message_id: Some(msg_id.clone()),
+        }),
+    });
+    state.apply_bridge_event(BridgeEvent::BotChannelMessagesLoaded {
+        host_id: hid.clone(),
+        channel_id: ch_id.clone(),
+        before_message_id: Some(msg_id.clone()),
+        result: Ok(BotChannelMessagesResult {
+            messages: vec![BotChannelMessage {
+                id: BotChannelMessageId("cmsg_older_0".into()),
+                channel_id: ch_id.clone(),
+                host_id: hid.clone(),
+                author_kind: BotChannelAuthorKind::User,
+                author_bot_id: None,
+                author_name: "你".into(),
+                text: "更早的一条历史消息".into(),
+                mentioned_bot_ids: Vec::new(),
+                handoff_depth: 0,
+                run_id: None,
+                dispatches: Vec::new(),
+                created_at: "2026-12-10T09:50:00Z".into(),
+            }],
+            has_more: false,
+            next_before_message_id: None,
+        }),
+    });
+    assert!(!state.bots.channel_stick_bottom);
+    assert_eq!(state.store.bots().channel_messages(&hid, &ch_id).len(), 2);
+
+    let mut rt = Runtime::new(state, view, (1366.0, 864.0), Env::default());
+    rt.frame(0.0);
+    assert!(
+        rt.find("bot-channel-recipient-preview").is_some(),
+        "Group Channel must render pre-send recipient preview strip"
+    );
+    assert!(
+        rt.find(&format!(
+            "bot-channel-dispatch-retry-{}-{}",
+            msg_id.0, dup_b.id.0
+        ))
+        .is_some(),
+        "Failed Bot dispatch must render per-Bot retry button"
+    );
+
+    // BOT-09 Desktop: Mobile pairing modal shows Relay prerequisite jump & navigates to Daemon when clicked
+    rt.update(|s, _| {
+        s.live_mode = true;
+        s.open_settings(SettingsSection::RemoteHosts);
+        s.settings.pairing_role_mobile = true;
+        s.settings.relay_view = None;
+        s.settings.active_pairing = None;
+        s.settings.remote_host_dialog = Some(crate::state::RemoteHostDialog::ShareComputer);
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("pairing-copy-code").is_some(),
+        "Mobile pairing modal must render Relay prerequisite jump button"
+    );
+    rt.click("pairing-copy-code");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.settings.section,
+        SettingsSection::Daemon,
+        "Clicking Relay prerequisite CTA must jump straight to Daemon/Relay settings"
+    );
+    let _ = BridgeCommand::BotTopicNew {
+        host_id: hid,
+        bot_id: bid,
+        title: None,
+    };
 }

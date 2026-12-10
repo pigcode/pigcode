@@ -1870,6 +1870,109 @@
       ],
       "type": "object"
     },
+    "BotChannelDispatch": {
+      "description": "Durable per-message, per-Bot dispatch status record inside a multi-Bot group channel.",
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "botName": {
+          "type": "string"
+        },
+        "channelId": {
+          "$ref": "#/$defs/BotChannelId"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replyMessageId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotChannelMessageId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceMessageId": {
+          "$ref": "#/$defs/BotChannelMessageId"
+        },
+        "status": {
+          "$ref": "#/$defs/BotChannelDispatchStatus"
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "botId",
+        "botName",
+        "channelId",
+        "createdAt",
+        "hostId",
+        "id",
+        "sourceMessageId",
+        "status",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotChannelDispatchChangedParams": {
+      "properties": {
+        "dispatch": {
+          "$ref": "#/$defs/BotChannelDispatch"
+        }
+      },
+      "required": [
+        "dispatch"
+      ],
+      "type": "object"
+    },
+    "BotChannelDispatchStatus": {
+      "description": "Durable lifecycle status of a single Bot dispatch triggered by a group channel message.",
+      "enum": [
+        "queued",
+        "running",
+        "completed",
+        "failed",
+        "skipped",
+        "interrupted"
+      ],
+      "type": "string"
+    },
     "BotChannelId": {
       "description": "Unique identifier for a multi-Bot collaboration group channel (`chn_<uuid>`).",
       "type": "string"
@@ -1915,6 +2018,12 @@
         },
         "createdAt": {
           "type": "string"
+        },
+        "dispatches": {
+          "items": {
+            "$ref": "#/$defs/BotChannelDispatch"
+          },
+          "type": "array"
         },
         "handoffDepth": {
           "default": 0,
@@ -1977,6 +2086,16 @@
     },
     "BotChannelMessagesParams": {
       "properties": {
+        "beforeMessageId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotChannelMessageId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "channelId": {
           "$ref": "#/$defs/BotChannelId"
         },
@@ -1996,15 +2115,68 @@
     },
     "BotChannelMessagesResult": {
       "properties": {
+        "hasMore": {
+          "default": false,
+          "type": "boolean"
+        },
         "messages": {
           "items": {
             "$ref": "#/$defs/BotChannelMessage"
           },
           "type": "array"
+        },
+        "nextBeforeMessageId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotChannelMessageId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "messages"
+      ],
+      "type": "object"
+    },
+    "BotChannelRetryParams": {
+      "properties": {
+        "botId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "channelId": {
+          "$ref": "#/$defs/BotChannelId"
+        },
+        "messageId": {
+          "$ref": "#/$defs/BotChannelMessageId"
+        }
+      },
+      "required": [
+        "channelId",
+        "messageId"
+      ],
+      "type": "object"
+    },
+    "BotChannelRetryResult": {
+      "properties": {
+        "dispatches": {
+          "items": {
+            "$ref": "#/$defs/BotChannelDispatch"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dispatches"
       ],
       "type": "object"
     },
@@ -2035,6 +2207,12 @@
           "default": [],
           "items": {
             "$ref": "#/$defs/BotId"
+          },
+          "type": "array"
+        },
+        "dispatches": {
+          "items": {
+            "$ref": "#/$defs/BotChannelDispatch"
           },
           "type": "array"
         },
@@ -4858,6 +5036,50 @@
       },
       "type": "object"
     },
+    "BotTopicNewParams": {
+      "description": "Parameters for `bot.topic.new`: rotates a Bot's main conversation to a fresh clean thread\nwhile archiving the previous non-empty main conversation so it remains revisit-able.",
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "botId"
+      ],
+      "type": "object"
+    },
+    "BotTopicNewResult": {
+      "description": "Result of `bot.topic.new`.",
+      "properties": {
+        "archivedTopic": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotTaskSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bot": {
+          "$ref": "#/$defs/BotSummary"
+        },
+        "homeThreadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "bot",
+        "homeThreadId"
+      ],
+      "type": "object"
+    },
     "BotUnattendedPolicy": {
       "description": "Policy applied when an unattended initiator (Routine / Channel / Handoff) hits an approval gate.",
       "enum": [
@@ -6367,6 +6589,22 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "dispatch": {
+              "$ref": "#/$defs/BotChannelDispatch"
+            },
+            "type": {
+              "const": "bot-channel-dispatch-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "dispatch",
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -7754,6 +7992,12 @@
         },
         "id": {
           "$ref": "#/$defs/ProjectId"
+        },
+        "isGit": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "name": {
           "type": "string"
@@ -12441,6 +12685,15 @@
     "botChannelDeleteResult": {
       "$ref": "#/$defs/BotChannelDeleteResult"
     },
+    "botChannelDispatch": {
+      "$ref": "#/$defs/BotChannelDispatch"
+    },
+    "botChannelDispatchChangedParams": {
+      "$ref": "#/$defs/BotChannelDispatchChangedParams"
+    },
+    "botChannelDispatchStatus": {
+      "$ref": "#/$defs/BotChannelDispatchStatus"
+    },
     "botChannelId": {
       "$ref": "#/$defs/BotChannelId"
     },
@@ -12464,6 +12717,12 @@
     },
     "botChannelMessagesResult": {
       "$ref": "#/$defs/BotChannelMessagesResult"
+    },
+    "botChannelRetryParams": {
+      "$ref": "#/$defs/BotChannelRetryParams"
+    },
+    "botChannelRetryResult": {
+      "$ref": "#/$defs/BotChannelRetryResult"
     },
     "botChannelSendParams": {
       "$ref": "#/$defs/BotChannelSendParams"
@@ -12809,6 +13068,12 @@
     },
     "botToolGrants": {
       "$ref": "#/$defs/BotToolGrants"
+    },
+    "botTopicNewParams": {
+      "$ref": "#/$defs/BotTopicNewParams"
+    },
+    "botTopicNewResult": {
+      "$ref": "#/$defs/BotTopicNewResult"
     },
     "botUnattendedPolicy": {
       "$ref": "#/$defs/BotUnattendedPolicy"
@@ -13570,6 +13835,9 @@
     "botChannelCreateResult",
     "botChannelDeleteParams",
     "botChannelDeleteResult",
+    "botChannelDispatch",
+    "botChannelDispatchChangedParams",
+    "botChannelDispatchStatus",
     "botChannelId",
     "botChannelListParams",
     "botChannelListResult",
@@ -13578,6 +13846,8 @@
     "botChannelMessageId",
     "botChannelMessagesParams",
     "botChannelMessagesResult",
+    "botChannelRetryParams",
+    "botChannelRetryResult",
     "botChannelSendParams",
     "botChannelSendResult",
     "botChannelSummary",
@@ -13693,6 +13963,8 @@
     "botTaskSummary",
     "botThreadKind",
     "botToolGrants",
+    "botTopicNewParams",
+    "botTopicNewResult",
     "botUnattendedPolicy",
     "botUpdateParams",
     "botUpdateResult",

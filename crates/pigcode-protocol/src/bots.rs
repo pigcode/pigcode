@@ -1551,6 +1551,68 @@ pub struct BotChannelSummary {
     pub updated_at: String,
 }
 
+/// Durable lifecycle status of a single Bot dispatch triggered by a group channel message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BotChannelDispatchStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Skipped,
+    Interrupted,
+}
+
+impl BotChannelDispatchStatus {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Skipped | Self::Interrupted
+        )
+    }
+
+    #[must_use]
+    pub const fn can_retry(self) -> bool {
+        matches!(self, Self::Failed | Self::Skipped | Self::Interrupted)
+    }
+}
+
+/// Durable per-message, per-Bot dispatch status record inside a multi-Bot group channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChannelDispatch {
+    pub id: String,
+    pub channel_id: BotChannelId,
+    pub host_id: HostId,
+    pub source_message_id: BotChannelMessageId,
+    pub bot_id: BotId,
+    pub bot_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_message_id: Option<BotChannelMessageId>,
+    pub status: BotChannelDispatchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl BotChannelDispatch {
+    #[must_use]
+    pub fn for_role(&self, role: DeviceRole) -> Self {
+        let mut out = self.clone();
+        if role == DeviceRole::Mobile {
+            out.bot_name = sanitize_host_paths_for_mobile(&out.bot_name);
+            out.reason = out.reason.as_deref().map(sanitize_host_paths_for_mobile);
+        }
+        out
+    }
+}
+
 /// Single persisted message inside a multi-Bot group chat channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1569,6 +1631,8 @@ pub struct BotChannelMessage {
     pub handoff_depth: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatches: Vec<BotChannelDispatch>,
     pub created_at: String,
 }
 
@@ -1595,6 +1659,7 @@ impl BotChannelMessage {
         if role == DeviceRole::Mobile {
             out.author_name = sanitize_host_paths_for_mobile(&out.author_name);
             out.text = sanitize_host_paths_for_mobile(&out.text);
+            out.dispatches = out.dispatches.iter().map(|d| d.for_role(role)).collect();
         }
         out
     }
@@ -1668,12 +1733,18 @@ pub struct BotChannelMessagesParams {
     pub channel_id: BotChannelId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_message_id: Option<BotChannelMessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BotChannelMessagesResult {
     pub messages: Vec<BotChannelMessage>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_message_id: Option<BotChannelMessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1693,6 +1764,23 @@ pub struct BotChannelSendResult {
     pub dispatched_bot_ids: Vec<BotId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatches: Vec<BotChannelDispatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChannelRetryParams {
+    pub channel_id: BotChannelId,
+    pub message_id: BotChannelMessageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChannelRetryResult {
+    pub dispatches: Vec<BotChannelDispatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1707,4 +1795,53 @@ pub struct BotChannelChangedParams {
 #[serde(rename_all = "camelCase")]
 pub struct BotChannelMessageAppendedParams {
     pub message: BotChannelMessage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChannelDispatchChangedParams {
+    pub dispatch: BotChannelDispatch,
+}
+
+/// Parameters for `bot.topic.new`: rotates a Bot's main conversation to a fresh clean thread
+/// while archiving the previous non-empty main conversation so it remains revisit-able.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTopicNewParams {
+    pub bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Result of `bot.topic.new`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTopicNewResult {
+    pub bot: BotSummary,
+    pub home_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_topic: Option<BotTaskSummary>,
+}
+
+impl BotTopicNewResult {
+    #[must_use]
+    pub fn for_role(&self, role: DeviceRole) -> Self {
+        let mut out = self.clone();
+        if role == DeviceRole::Mobile {
+            out.bot.description = sanitize_host_paths_for_mobile(&out.bot.description);
+            out.bot.last_preview = out
+                .bot
+                .last_preview
+                .as_deref()
+                .map(sanitize_host_paths_for_mobile);
+            if let Some(ref mut topic) = out.archived_topic {
+                topic.title = sanitize_host_paths_for_mobile(&topic.title);
+                topic.hold_reason = topic
+                    .hold_reason
+                    .as_deref()
+                    .map(sanitize_host_paths_for_mobile);
+            }
+        }
+        out
+    }
 }

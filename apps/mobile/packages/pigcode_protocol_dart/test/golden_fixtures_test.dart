@@ -190,6 +190,7 @@ void main() {
           RpcNotifications.botConnectorPairingChanged,
           RpcNotifications.botChannelChanged,
           RpcNotifications.botChannelMessageAppended,
+          RpcNotifications.botChannelDispatchChanged,
         ]),
       );
       expect(

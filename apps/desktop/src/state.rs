@@ -6449,6 +6449,7 @@ impl Default for DesktopState {
             id: ProjectId("proj_pigcode".into()),
             name: "pigcode".into(),
             root_path: Some("~/workspace/rust/pigcode".into()),
+            is_git: Some(true),
             created_at: "2026-12-01T00:00:00Z".into(),
             archived_at: None,
         };
@@ -6456,6 +6457,7 @@ impl Default for DesktopState {
             id: ProjectId("proj_relay".into()),
             name: "pigcode-relay".into(),
             root_path: Some("/srv/pigcode/relay".into()),
+            is_git: Some(true),
             created_at: "2026-12-01T00:00:00Z".into(),
             archived_at: None,
         };
@@ -6463,6 +6465,7 @@ impl Default for DesktopState {
             id: ProjectId("proj_homelab".into()),
             name: "homelab-ops".into(),
             root_path: Some("/volume1/homelab-ops".into()),
+            is_git: Some(false),
             created_at: "2026-12-01T00:00:00Z".into(),
             archived_at: None,
         };
@@ -7630,6 +7633,7 @@ impl DesktopState {
             self.request_home_schedule_back();
             return;
         }
+        self.flush_active_bot_drafts_on_leave();
         self.nav = PrimaryNav::Home;
         self.bots.clear_confirmations();
         self.home_view = HomeView::Schedules;
@@ -7755,6 +7759,7 @@ impl DesktopState {
         if self.onboarding.open {
             self.complete_onboarding();
         }
+        self.flush_active_bot_drafts_on_leave();
         self.nav = PrimaryNav::Home;
         self.bots.clear_confirmations();
         self.home_view = HomeView::Thread(thread_id.to_owned());
@@ -7916,6 +7921,7 @@ impl DesktopState {
     }
 
     pub fn open_settings(&mut self, section: SettingsSection) {
+        self.flush_active_bot_drafts_on_leave();
         self.nav = PrimaryNav::Settings;
         self.bots.clear_confirmations();
         self.sidebar_open = true;
@@ -8477,6 +8483,9 @@ impl DesktopState {
         {
             self.bots.identity_dirty_since = None;
             self.save_bot_identity();
+            changed = true;
+        }
+        if self.tick_bot_draft_autosave(now) {
             changed = true;
         }
         changed

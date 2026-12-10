@@ -2975,6 +2975,19 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     .color(t.text_muted)
                     .wrap(),
             );
+    } else if state.live_mode && state.settings.pairing_role_mobile && !relay_configured {
+        right_col = right_col
+            .child(
+                text("首次手机端配对需先配置盲转中继")
+                    .font(t.ty_ui_medium)
+                    .color(t.warning),
+            )
+            .child(
+                text("请先在「守护进程、中继与识别色」填写中继地址并测试连通性；配置完成后即可生成手机配对二维码，配对后支持局域网直连或中继访问。")
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
+            );
     } else {
         right_col = right_col
             .child(
@@ -2990,6 +3003,8 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             );
     }
 
+    let mobile_missing_relay =
+        state.live_mode && state.settings.pairing_role_mobile && !relay_configured;
     let mut action_row = row().gap(8.0).center_y().child(
         el().key("pairing-copy-code")
             .role("button")
@@ -3000,7 +3015,10 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             .center()
             .fill(t.primary_bg)
             .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                if s.live_mode && s.settings.active_pairing.is_none() {
+                if mobile_missing_relay {
+                    s.close_remote_host_dialog(true);
+                    s.open_settings(SettingsSection::Daemon);
+                } else if s.live_mode && s.settings.active_pairing.is_none() {
                     let role = if s.settings.pairing_role_mobile {
                         DeviceRole::Mobile
                     } else {
@@ -3013,7 +3031,9 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 }
             })
             .child(
-                text(if state.live_mode && active_pairing.is_none() {
+                text(if mobile_missing_relay {
+                    "前往配置中继 →"
+                } else if state.live_mode && active_pairing.is_none() {
                     "生成访问链接"
                 } else if state.live_mode {
                     "复制访问链接"
