@@ -43,6 +43,18 @@ use crate::ui::transcript::{
 
 pub(super) const TAB_BAR_HEIGHT: f32 = 36.0;
 
+/// Use the visible span for overlays without changing the preferred split width.
+pub(super) fn effective_workbench_width(state: &DesktopState) -> f32 {
+    let panel = state.current_workbench();
+    if panel.maximized || state.workbench_uses_overlay() {
+        state.workbench_full_avail()
+    } else if panel.rendered_width > 60.0 && (panel.rendered_width - panel.width).abs() <= 24.0 {
+        panel.rendered_width
+    } else {
+        panel.width
+    }
+}
+
 pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let tab_bar = build_workbench_tab_bar(state, t);
     let dirty_guard = build_dirty_close_guard(state, t);
@@ -80,7 +92,12 @@ pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .h_full()
         .min_w(0.0)
         .clip_rounded(0.0)
-        .fill(t.pane_bg)
+        .fill(if state.workbench_uses_overlay() {
+            // The compact pane covers a live conversation, including selectable text.
+            t.elevated_bg.alpha(1.0)
+        } else {
+            t.pane_bg
+        })
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[2] > 60.0 {
                 s.current_workbench_mut().rendered_width = rect[2];
@@ -257,6 +274,11 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .center_y()
         .scroll_x()
         .scroll_edge_fade(12.0)
+        .on_layout_tx(|s: &mut DesktopState, rect, tx| {
+            if rect[2] > 0.0 && s.show_workbench() {
+                reveal_workbench_tab(s, tx);
+            }
+        })
         .child(tab_list);
 
     // Direct zero-click `+` launcher opening a monochrome `"新标签页"` tab immediately.
@@ -371,6 +393,18 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(trailing_controls)
 }
 
+fn reveal_workbench_tab(state: &DesktopState, tx: &mut Tx) {
+    let panel = state.current_workbench();
+    if state.nav != PrimaryNav::Bots
+        && panel.maximized
+        && panel.full_view_chat.surface == FullViewSurface::Conversation
+    {
+        tx.scroll_into_view_in("workbench-tab-strip", "wb-tab-fullview-conversation");
+    } else if let Some(active) = &panel.active_tab_id {
+        tx.scroll_into_view_in("workbench-tab-strip", format!("wb-tab-{active}"));
+    }
+}
+
 fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &PigcodeTheme) -> El {
     let select_id = tab.id.clone();
     let pin_id = tab.id.clone();
@@ -383,7 +417,14 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &Pigco
         t.text_secondary
     };
 
-    let leading_icon = icon(tab_icon(&tab.kind), 13.0).color(icon_color);
+    let mut leading_icon = icon(tab_icon(&tab.kind), 13.0).color(icon_color);
+    if active {
+        // Remount only the selected icon, so a tab switch reveals it once without
+        // fighting a user's subsequent horizontal scroll.
+        leading_icon = leading_icon
+            .key("wb-selected-icon")
+            .on_mount(|s: &mut DesktopState, tx| reveal_workbench_tab(s, tx));
+    }
     let display_title = tab.title.clone();
     let max_tab_w = 168.0;
 
@@ -458,6 +499,7 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &Pigco
             .key(format!("wb-tab-close-{}", tab.id))
             .role("button")
             .label(format!("关闭 {}", tab.title))
+            .cursor(t.interactive_cursor())
             .size(16.0, 16.0)
             .radius(4.0)
             .center()
@@ -1268,13 +1310,8 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
                 ),
         );
 
-    let available_width = if workbench.maximized {
-        state.workbench_full_avail()
-    } else {
-        workbench.width
-    };
     let single_row_width = if has_checkpoints { 530.0 } else { 380.0 };
-    let summary_bar = if state.nav == PrimaryNav::Bots && available_width < single_row_width {
+    let summary_bar = if effective_workbench_width(state) < single_row_width {
         col()
             .w_full()
             .px(10.0)
@@ -4411,6 +4448,97 @@ mod tests {
     use pigcode_protocol::{
         DelegatedTaskStatus, DelegatedTaskView, DelegatedTaskWorkState, HostId, ThreadId,
     };
+
+    fn check_compact_toolbar(mut state: DesktopState, keys: &[&str]) {
+        use rune::{Env, Runtime};
+        state.workbench.width = 350.0;
+        let mut rt = Runtime::new(state, crate::view, (1005.0, 620.0), Env::new(false, 1.0));
+        for (width, pane) in [
+            (1005.0, 350.0),
+            (1152.0, 300.0),
+            (1360.0, 580.0),
+            (960.0, 350.0),
+        ] {
+            rt.set_viewport((width, 620.0), 1.0);
+            rt.update(|s, _| s.workbench.width = pane);
+            for _ in 0..3 {
+                rt.frame(0.1);
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            let (panel, _) = rt.presented("right-workbench").unwrap();
+            for &key in keys {
+                let (item, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
+                assert!(
+                    item[0] >= panel[0] - 0.5
+                        && item[0] + item[2] <= panel[0] + panel[2] + 0.5
+                        && item[2] >= 16.0,
+                    "{key} {item:?} outside {panel:?} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_toolbar_keeps_diff_actions_inside_the_workbench() {
+        let mut state = DesktopState::default();
+        crate::scene_active_thread_light(&mut state);
+        state.workbench.diff_added = 12345;
+        state.workbench.diff_removed = 12345;
+        check_compact_toolbar(
+            state,
+            &[
+                "wb-diff-scope-toggle",
+                "wb-diff-wrap-toggle",
+                "wb-diff-prev-hunk",
+                "wb-diff-next-hunk",
+                "wb-diff-refresh",
+                "wb-diff-mode-toggle",
+            ],
+        );
+    }
+
+    #[test]
+    fn compact_toolbar_keeps_file_actions_and_paths_inside_the_workbench() {
+        let mut state = DesktopState::default();
+        crate::scene_workbench_code_and_checkpoints(&mut state);
+        state.workbench.files.selected_lines = Some((12, 125));
+        check_compact_toolbar(
+            state,
+            &[
+                "wb-files-breadcrumbs",
+                "wb-files-line-badge",
+                "wb-files-edit-btn",
+                "wb-files-find-btn",
+                "wb-files-wrap-btn",
+                "wb-files-reveal-btn",
+                "wb-files-open-tab",
+            ],
+        );
+    }
+
+    #[test]
+    fn compact_toolbar_reveals_the_selected_tab_without_losing_the_close_button() {
+        use rune::{Env, Runtime};
+        let mut state = DesktopState::default();
+        crate::scene_workbench_terminal(&mut state);
+        let active = state.workbench.active_tab_id.clone().unwrap();
+        let mut rt = Runtime::new(state, crate::view, (1005.0, 620.0), Env::new(false, 1.0));
+        for id in [&active[..], "tab:files", &active[..]] {
+            rt.update(|s, _| s.workbench.select_tab(id));
+            for _ in 0..4 {
+                rt.frame(0.1);
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            let (strip, _) = rt.presented("workbench-tab-strip").unwrap();
+            let (tab, _) = rt.presented(&format!("wb-tab-{id}")).unwrap();
+            assert!(
+                tab[0] >= strip[0] - 0.5 && tab[0] + tab[2] <= strip[0] + strip[2] + 0.5,
+                "{tab:?} outside {strip:?}"
+            );
+        }
+    }
 
     #[test]
     fn bare_domains_normalize_to_https_while_code_paths_stay_file_queries() {

@@ -33,29 +33,13 @@ use crate::state::{DesktopState, SplitterId};
 use crate::ui::icons;
 use crate::ui::theme::PigcodeTheme;
 use crate::ui::transcript;
+use crate::ui::workbench::effective_workbench_width;
 use crate::workspace_fs::{
     DirEntryInfo, FILE_EXPLORER_DEFAULT_W, FileKind, FindMatch, LoadedFile, format_byte_size,
     is_code_path, is_image_path, is_text_doc_path,
 };
 
 const FILES_SPLIT_BREAKPOINT: f32 = 390.0;
-
-#[must_use]
-fn effective_workbench_width(state: &DesktopState) -> f32 {
-    if state.current_workbench().maximized {
-        state
-            .current_workbench()
-            .rendered_width
-            .max(state.current_workbench().width)
-    } else if state.current_workbench().rendered_width > 60.0
-        && (state.current_workbench().rendered_width - state.current_workbench().width).abs()
-            <= 24.0
-    {
-        state.current_workbench().rendered_width
-    } else {
-        state.current_workbench().width
-    }
-}
 
 #[must_use]
 fn is_showing_code_source(file: &LoadedFile, preview_enabled: bool) -> bool {
@@ -339,8 +323,8 @@ fn build_file_toolbar(
     let showing_source =
         !is_editing && loaded.is_some_and(|f| is_showing_code_source(f, preview_mode));
 
+    let mut info_row = None;
     let mut bar = row()
-        .key("wb-files-toolbar")
         .w_full()
         .h(34.0)
         .px(8.0)
@@ -474,15 +458,33 @@ fn build_file_toolbar(
     if let Some(file) = loaded {
         let meta_text = format_file_metadata(path, file, files);
         bar = bar.child(
-            text(meta_text)
+            text(meta_text.clone())
+                .help(meta_text)
                 .key("wb-files-meta")
                 .font(TextStyle {
                     features: "'tnum' 1",
                     ..t.ty_small
                 })
                 .color(t.text_muted)
-                .single_line(),
+                .shrink()
+                .truncate(),
         );
+
+        // Keep a readable path and put file actions below it when the two groups
+        // cannot share one row (especially with a selected line range or edit controls).
+        if effective_workbench_width(state) < 520.0 {
+            info_row = Some(bar);
+            bar = row()
+                .w_full()
+                .min_h(30.0)
+                .px(8.0)
+                .pb(4.0)
+                .gap(4.0)
+                .center_y()
+                .flex_wrap()
+                .justify_end()
+                .instant_changes();
+        }
 
         // `预览 / 源码` toggle for Markdown, SVG, and CSV/TSV (hidden while editing raw text).
         if !is_editing && file.kind.supports_preview_toggle() && file.error.is_none() {
@@ -819,7 +821,11 @@ fn build_file_toolbar(
         bar = bar.child(open_tab_btn);
     }
 
-    bar
+    match info_row {
+        Some(info) => col().w_full().instant_changes().child(info).child(bar),
+        None => bar,
+    }
+    .key("wb-files-toolbar")
 }
 
 fn format_file_metadata(
