@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pigcode_client::{HostChannel, ThreadTimeline};
+use pigcode_protocol::domain::DefaultAgentSlot;
 use pigcode_protocol::methods::{
     AcpRegistryInstallParams, AcpRegistryUninstallParams, AgentDefaultsSetParams, AgentProbeParams,
     McpImportParams, McpToggleParams, McpUpsertParams, SkillDeleteParams, SkillImportParams,
@@ -3030,33 +3031,25 @@ impl DesktopState {
         let Some(slot) = self.store.host_slot(&host_id) else {
             return;
         };
-        if slot.agents.is_empty() {
-            return;
-        }
-        let chosen = self
+        let selected = self
             .selected_instance_id
             .as_deref()
-            .and_then(|id| {
-                slot.agents
-                    .iter()
-                    .find(|a| a.id == id && a.enabled && a.available)
-            })
-            .or_else(|| {
-                slot.default_instance_id.as_deref().and_then(|id| {
-                    slot.agents
-                        .iter()
-                        .find(|a| a.id == id && a.enabled && a.available)
+            .and_then(|id| slot.agents.iter().find(|agent| agent.id == id));
+        let chosen = if matches!(self.home_view, HomeView::Thread(_)) {
+            selected
+        } else {
+            selected
+                .filter(|agent| agent.is_selectable())
+                .or_else(|| {
+                    slot.default_instance_id.as_deref().and_then(|id| {
+                        slot.agents
+                            .iter()
+                            .find(|agent| agent.id == id && agent.is_selectable())
+                    })
                 })
-            })
-            .or_else(|| slot.agents.iter().find(|a| a.enabled && a.available))
-            .or_else(|| {
-                self.selected_instance_id
-                    .as_deref()
-                    .and_then(|id| slot.agents.iter().find(|a| a.id == id && a.enabled))
-            })
-            .or_else(|| slot.agents.iter().find(|a| a.enabled))
-            .or_else(|| slot.agents.first())
-            .cloned();
+                .or_else(|| slot.agents.iter().find(|agent| agent.is_selectable()))
+        }
+        .cloned();
 
         if let Some(inst) = chosen {
             let is_visible_model = |mid: &str| {
@@ -3113,6 +3106,11 @@ impl DesktopState {
             } else {
                 self.reconcile_selected_effort_for_current_model(true);
             }
+        } else if matches!(self.home_view, HomeView::NewThread) {
+            self.selected_instance_id = None;
+            self.selected_model_id = None;
+            self.selected_effort = None;
+            self.selected_agent_label = "暂无可用 Agent".into();
         }
     }
 
@@ -3526,7 +3524,7 @@ impl DesktopState {
     pub fn enabled_composer_agent_options(&self) -> Vec<AgentInstanceOption> {
         self.composer_agent_options()
             .iter()
-            .filter(|a| a.enabled && a.available)
+            .filter(|a| a.is_selectable())
             .cloned()
             .collect()
     }
@@ -3621,18 +3619,18 @@ impl DesktopState {
     /// Resolves the currently selected Agent instance metadata for rendering brand icons & controls.
     #[must_use]
     pub fn selected_composer_agent(&self) -> Option<&AgentInstanceOption> {
-        let opts = self.composer_agent_options();
-        self.selected_instance_id
+        let options = self.composer_agent_options();
+        let selected = self
+            .selected_instance_id
             .as_deref()
-            .and_then(|id| opts.iter().find(|a| a.id == id && a.enabled && a.available))
-            .or_else(|| opts.iter().find(|a| a.enabled && a.available))
-            .or_else(|| {
-                self.selected_instance_id
-                    .as_deref()
-                    .and_then(|id| opts.iter().find(|a| a.id == id && a.enabled))
-            })
-            .or_else(|| opts.iter().find(|a| a.enabled))
-            .or_else(|| opts.first())
+            .and_then(|id| options.iter().find(|agent| agent.id == id));
+        if matches!(self.home_view, HomeView::Thread(_)) {
+            selected
+        } else {
+            selected
+                .filter(|agent| agent.is_selectable())
+                .or_else(|| options.iter().find(|agent| agent.is_selectable()))
+        }
     }
 
     /// Resolves the active `AgentModelOption` for `(selected_instance_id, selected_model_id)`,
@@ -4637,6 +4635,12 @@ impl DesktopState {
                     self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
                     return;
                 }
+                let Some(instance_id) =
+                    self.selected_composer_agent().map(|agent| agent.id.clone())
+                else {
+                    self.show_toast("当前主机没有就绪的 Agent，请先在设置中安装或登录");
+                    return;
+                };
                 let local_id = self.allocate_local_send_id();
                 self.pending_live_sends.push(OptimisticUserMessage {
                     id: local_id,
@@ -4659,10 +4663,6 @@ impl DesktopState {
                 self.reset_transcript_follow_bottom();
                 let row_key = format!("u-local-{local_id}");
                 self.launch_sent_bubble(&row_key, true, tx);
-                let instance_id = self
-                    .selected_instance_id
-                    .clone()
-                    .unwrap_or_else(|| "claude".into());
                 let effort = self.effective_selected_effort();
                 self.send_bridge(BridgeCommand::ThreadCreate {
                     local_send_id: local_id,
@@ -12147,6 +12147,55 @@ impl DesktopState {
         };
     }
 
+    /// Enables the default CLI instance on the selected Host.
+    pub fn activate_default_agent(&mut self, slot: DefaultAgentSlot) {
+        self.close_add_agent_wizard();
+        if self
+            .settings
+            .agents
+            .iter()
+            .any(|agent| agent.id == slot.id && agent.enabled)
+        {
+            self.select_agent_instance(slot.id);
+            return;
+        }
+        if !self.live_mode {
+            if let Some(agent) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|agent| agent.id == slot.id)
+            {
+                agent.enabled = true;
+                agent.customized = true;
+            } else {
+                self.settings.agents.push(AgentConfigItem {
+                    id: slot.id.into(),
+                    agent_id: slot.agent_id.into(),
+                    name: slot.display_name.into(),
+                    enabled: true,
+                    origin: Some(AgentInstanceOrigin::BuiltinDefault),
+                    binary_path: slot.cli.into(),
+                    preset_id: slot.preset_id.map(ToOwned::to_owned),
+                    customized: true,
+                    ..AgentConfigItem::default()
+                });
+            }
+            self.sync_sample_agent_to_store(slot.id);
+            self.select_agent_instance(slot.id);
+            return;
+        }
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id: self.settings_target_host_id(),
+            instance_id: Some(slot.id.into()),
+            agent_id: slot.agent_id.into(),
+            display_name: None,
+            config: serde_json::json!({ "enabled": true }),
+            silent: false,
+            select_after_save: true,
+        });
+    }
+
     /// Closes the `添加 Agent` modal wizard cleanly, cancelling any in-progress Step 4 login.
     pub fn close_add_agent_wizard(&mut self) {
         if self.settings.add_agent_wizard.step == AddAgentWizardStep::Authenticate {
@@ -12325,6 +12374,10 @@ impl DesktopState {
                 .trim()
                 .to_ascii_lowercase();
             if !raw_id.is_empty() {
+                if DefaultAgentSlot::find(&raw_id).is_some() {
+                    self.settings.new_instance_draft.error = Some("此 ID 保留给默认实例".into());
+                    return;
+                }
                 if !is_valid_instance_slug(&raw_id) {
                     self.settings.new_instance_draft.error = Some(
                         "实例 ID 仅支持小写英文字母、数字、连字符（-）与下划线（_），且需以字母或数字开头"
@@ -12662,6 +12715,7 @@ impl DesktopState {
     /// losslessly via `agent.configure`.
     pub fn save_agent_launch_config(&mut self) {
         let instance_id = self.settings.agent_detail.instance_id.clone();
+
         let Some(agent) = self
             .settings
             .agents
@@ -12680,6 +12734,32 @@ impl DesktopState {
             .to_owned();
         if display_name.is_empty() {
             self.settings.agent_detail.error = Some("显示名称不能为空".into());
+            return;
+        }
+        if DefaultAgentSlot::find(&instance_id).is_some() {
+            if !self.live_mode {
+                if let Some(agent) = self
+                    .settings
+                    .agents
+                    .iter_mut()
+                    .find(|a| a.id == instance_id)
+                {
+                    agent.name = display_name;
+                    agent.customized = true;
+                }
+                self.sync_sample_agent_to_store(&instance_id);
+                self.sync_agent_detail_from_item(&instance_id, true);
+                return;
+            }
+            self.send_bridge(BridgeCommand::AgentConfigure {
+                host_id: self.settings_target_host_id(),
+                instance_id: Some(instance_id),
+                agent_id: agent.agent_id,
+                display_name: Some(display_name),
+                config: serde_json::json!({}),
+                silent: false,
+                select_after_save: true,
+            });
             return;
         }
         let command = self
@@ -13101,138 +13181,73 @@ impl DesktopState {
         });
     }
 
-    /// Resets a customized built-in / auto-discovered default instance back to clean defaults, or
-    /// deletes/uninstalls any custom/registry instance via `agent.delete`.
+    /// Resets a built-in slot or removes a configured independent instance.
     pub fn reset_or_delete_agent(&mut self, instance_id: &str, remove_registry_files: bool) {
         self.settings.pending_confirm_delete_agent_id = None;
-        let existing = self
-            .settings
-            .agents
-            .iter()
-            .find(|a| a.id == instance_id)
-            .cloned();
-        let is_builtin = matches!(instance_id, "claude" | "claude-default")
-            || existing
-                .as_ref()
-                .is_some_and(|a| matches!(a.origin, Some(AgentInstanceOrigin::BuiltinDefault)));
-        let is_autodiscovered = !is_builtin
-            && existing
-                .as_ref()
-                .is_some_and(|a| matches!(a.origin, Some(AgentInstanceOrigin::AutoDiscovered)));
-        if is_builtin || is_autodiscovered {
-            let customized = existing.as_ref().is_some_and(|a| a.customized);
-            if !customized {
-                self.show_toast(if is_builtin {
-                    "内置默认 Claude 已处于默认配置"
-                } else {
-                    "自动发现的默认实例已处于默认配置"
+        let slot = DefaultAgentSlot::find(instance_id);
+        if self.live_mode {
+            let host_id = self.settings_target_host_id();
+            if let Some(slot) = slot {
+                self.send_bridge(BridgeCommand::AgentConfigure {
+                    host_id,
+                    instance_id: Some(slot.id.into()),
+                    agent_id: slot.agent_id.into(),
+                    display_name: None,
+                    config: serde_json::json!({ "resetToDefault": true }),
+                    silent: false,
+                    select_after_save: false,
                 });
-                return;
-            }
-        }
-        if !self.live_mode {
-            if is_builtin || is_autodiscovered {
-                if let Some(a) = self
-                    .settings
-                    .agents
-                    .iter_mut()
-                    .find(|a| a.id == instance_id)
-                {
-                    if is_builtin {
-                        a.name = "Claude Code".into();
-                    } else if let Some(provider) = MultiInstanceProvider::from_agent(a) {
-                        a.name = provider.display_name().into();
-                    }
-                    a.enabled = true;
-                    a.accent_color = None;
-                    a.config_dir.clear();
-                    a.shadow_home = None;
-                    a.gcp_project = None;
-                    a.gcp_location = None;
-                    a.custom_models.clear();
-                    a.hidden_models.clear();
-                    a.models.retain(|m| !m.is_custom);
-                    for m in &mut a.models {
-                        m.enabled = true;
-                    }
-                    a.customized = false;
-                }
-                self.sync_sample_agent_to_store(instance_id);
-                self.sync_agent_detail_from_item(instance_id, true);
-                self.show_toast("已重置默认配置");
             } else {
-                self.settings.agents.retain(|a| a.id != instance_id);
-                self.settings.agent_probes.remove(instance_id);
-                if self
-                    .settings
-                    .agent_auth_flow
-                    .as_ref()
-                    .is_some_and(|f| f.instance_id == instance_id)
-                {
-                    self.settings.agent_auth_flow = None;
-                }
-                let host_id = HostId(self.settings.active_host_id.clone());
-                if let Some(slot) = self.store.host_slot_mut(&host_id) {
-                    slot.agents.retain(|a| a.id != instance_id);
-                }
-                if let Some(first) = self.settings.agents.first().map(|a| a.id.clone()) {
-                    self.select_agent_instance(&first);
-                } else {
-                    self.settings.selected_agent_id = None;
-                }
-                self.ensure_selected_agent_valid();
-                self.show_toast(if remove_registry_files {
-                    format!("已卸载 Agent「{instance_id}」")
-                } else {
-                    format!("已删除 Agent「{instance_id}」")
+                self.send_bridge(BridgeCommand::AgentDelete {
+                    host_id,
+                    instance_id: instance_id.to_owned(),
+                    remove_registry_files,
                 });
             }
             return;
         }
-        let host_id = self.settings_target_host_id();
-        if is_autodiscovered {
-            // Reset overrides via `agent.configure` so the auto-discovered preset stays visible
-            // instead of being dismissed into `dismissedPresets`.
-            let agent_id = existing
-                .as_ref()
-                .map_or_else(|| "acp".to_owned(), |a| a.agent_id.clone());
-            let default_name = existing
-                .as_ref()
-                .and_then(MultiInstanceProvider::from_agent)
-                .map(|p| p.display_name().to_owned());
-            let mut cfg = serde_json::Map::new();
-            cfg.insert("enabled".into(), serde_json::json!(true));
-            cfg.insert("accentColor".into(), serde_json::Value::Null);
-            cfg.insert("configDir".into(), serde_json::Value::Null);
-            cfg.insert("shadowHome".into(), serde_json::Value::Null);
-            cfg.insert("gcpProject".into(), serde_json::Value::Null);
-            cfg.insert("gcpLocation".into(), serde_json::Value::Null);
-            cfg.insert("defaultModelId".into(), serde_json::Value::Null);
-            cfg.insert("env".into(), serde_json::json!({}));
-            cfg.insert("customModels".into(), serde_json::json!([]));
-            cfg.insert("hiddenModels".into(), serde_json::json!([]));
-            if let Some(ref name) = default_name {
-                cfg.insert("displayName".into(), serde_json::json!(name));
+
+        if let Some(slot) = slot.filter(|slot| slot.enabled_by_default) {
+            if let Some(agent) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                agent.name = slot.display_name.into();
+                agent.enabled = true;
+                agent.accent_color = None;
+                agent.config_dir.clear();
+                agent.shadow_home = None;
+                agent.gcp_project = None;
+                agent.gcp_location = None;
+                agent.custom_models.clear();
+                agent.hidden_models.clear();
+                agent.models.retain(|m| !m.is_custom);
+                for model in &mut agent.models {
+                    model.enabled = true;
+                }
+                agent.customized = false;
             }
-            self.send_bridge(BridgeCommand::AgentConfigure {
-                host_id,
-                instance_id: Some(instance_id.to_owned()),
-                agent_id,
-                display_name: default_name,
-                config: serde_json::Value::Object(cfg),
-                silent: false,
-                select_after_save: false,
-            });
-            return;
+            self.sync_sample_agent_to_store(instance_id);
+            self.sync_agent_detail_from_item(instance_id, true);
+        } else {
+            self.settings.agents.retain(|agent| agent.id != instance_id);
+            self.settings.agent_probes.remove(instance_id);
+            let host_id = HostId(self.settings.active_host_id.clone());
+            if let Some(host) = self.store.host_slot_mut(&host_id) {
+                host.agents.retain(|agent| agent.id != instance_id);
+            }
+            self.ensure_selected_agent_valid();
         }
-        self.send_bridge(BridgeCommand::AgentDelete {
-            host_id,
-            instance_id: instance_id.to_owned(),
-            remove_registry_files,
+        self.show_toast(if slot.is_some() {
+            "已重置默认配置"
+        } else if remove_registry_files {
+            "已卸载 Agent"
+        } else {
+            "已删除 Agent"
         });
     }
-
-    // ---- Per-Instance Interactive Authentication & Credentials actions ----
 
     /// Starts an interactive CLI authentication session (`agent.authStart`) for `instance_id`.
     pub fn start_agent_auth(&mut self, instance_id: &str) {

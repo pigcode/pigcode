@@ -497,11 +497,13 @@ final class PigcodeRpcClient {
   }
 
   Future<ThreadDraftOptionsResult> threadDraftOptions({
+    ThreadDraftOptionsParams? params,
     Duration? timeout,
     RpcCancelToken? cancelToken,
   }) {
     return callTyped(
       RpcMethods.threadDraftOptions,
+      params: params?.toJson(),
       fromJson: ThreadDraftOptionsResult.fromJson,
       timeout: timeout,
       cancelToken: cancelToken,

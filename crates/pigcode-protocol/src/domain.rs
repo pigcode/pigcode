@@ -788,6 +788,67 @@ pub enum AgentInstanceOrigin {
     Custom,
 }
 
+/// A fixed instance that runs the selected Host's CLI with its own configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultAgentSlot {
+    pub id: &'static str,
+    pub agent_id: &'static str,
+    pub preset_id: Option<&'static str>,
+    pub display_name: &'static str,
+    pub cli: &'static str,
+    pub enabled_by_default: bool,
+}
+
+impl DefaultAgentSlot {
+    pub const ALL: [Self; 6] = [
+        Self::native("codex", "Codex"),
+        Self::native("claude", "Claude Code"),
+        Self::acp("antigravity", "antigravity-acp", "Antigravity", "agy", true),
+        Self::acp(
+            "opencode-acp",
+            "opencode-acp",
+            "OpenCode",
+            "opencode",
+            false,
+        ),
+        Self::acp("kiro-acp", "kiro-acp", "Kiro", "kiro-cli", false),
+        Self::acp("goose-acp", "goose-acp", "Goose", "goose", false),
+    ];
+
+    const fn native(id: &'static str, display_name: &'static str) -> Self {
+        Self {
+            id,
+            agent_id: id,
+            preset_id: None,
+            display_name,
+            cli: id,
+            enabled_by_default: true,
+        }
+    }
+
+    const fn acp(
+        id: &'static str,
+        preset_id: &'static str,
+        display_name: &'static str,
+        cli: &'static str,
+        enabled_by_default: bool,
+    ) -> Self {
+        Self {
+            id,
+            agent_id: "acp",
+            preset_id: Some(preset_id),
+            display_name,
+            cli,
+            enabled_by_default,
+        }
+    }
+
+    #[must_use]
+    pub fn find(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|slot| slot.id == id)
+    }
+}
+
 /// Observed authentication state of an Agent instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -1383,6 +1444,16 @@ pub struct AgentInstanceOption {
 }
 
 impl AgentInstanceOption {
+    #[must_use]
+    pub fn is_selectable(&self) -> bool {
+        self.enabled
+            && self.available
+            && !matches!(
+                self.auth_state,
+                Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+            )
+    }
+
     /// Projects this agent instance option for `role`, preserving `accent_color` and `preset_id`
     /// while stripping host filesystem paths, auth summaries, and Desktop-only management metadata
     /// (`config_summary`, `version_info`, `usage_limits`, `auth_summary`, `can_sign_in`,

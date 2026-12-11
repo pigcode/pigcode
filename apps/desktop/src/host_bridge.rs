@@ -2633,6 +2633,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             select_after_save,
         } => {
             ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
+            let resetting_default =
+                config.get("resetToDefault").and_then(Value::as_bool) == Some(true);
             let res: Result<AgentConfigureResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
@@ -2647,6 +2649,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
             match res {
+                Ok(_) if resetting_default => {
+                    ctx.emitter
+                        .send(BridgeEvent::Toast("已重置默认配置".into()));
+                    spawn_agent_list_refresh(ctx, &host_id, false);
+                }
                 Ok(cfg) => {
                     if !silent {
                         ctx.emitter.send(BridgeEvent::Toast(format!(
@@ -2683,27 +2690,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
             match res {
-                Ok(_) => {
-                    let is_builtin_slot = matches!(
-                        instance_id.as_str(),
-                        "claude"
-                            | "claude-default"
-                            | "codex"
-                            | "codex-default"
-                            | "opencode-acp"
-                            | "antigravity-acp"
-                            | "kiro-acp"
-                            | "goose-acp"
-                    );
-                    let toast = if matches!(instance_id.as_str(), "claude" | "claude-default") {
-                        "已恢复内置 Claude 默认配置".to_owned()
-                    } else if is_builtin_slot {
-                        format!("已恢复默认 Agent「{instance_id}」配置")
-                    } else {
-                        format!("已删除 Agent「{instance_id}」")
-                    };
-                    ctx.emitter.send(BridgeEvent::Toast(toast));
-                    if !is_builtin_slot {
+                Ok(result) => {
+                    if result.deleted {
+                        ctx.emitter
+                            .send(BridgeEvent::Toast(format!("已删除 Agent「{instance_id}」")));
                         ctx.emitter.send(BridgeEvent::AgentDeleted {
                             host_id: host_id.clone(),
                             instance_id: instance_id.clone(),

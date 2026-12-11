@@ -996,6 +996,24 @@ impl InstanceAuthManager {
                 }
                 base
             }
+            InstanceProviderKind::Codex => {
+                let auth_state = cli_account_state(Some(base.auth_state), claude_auth)
+                    .unwrap_or(base.auth_state);
+                let auth_summary = match auth_state {
+                    AgentAuthState::Authenticated if auth_state != base.auth_state => {
+                        Some("已登录".to_owned())
+                    }
+                    AgentAuthState::Unauthenticated if auth_state != base.auth_state => {
+                        Some("未登录".to_owned())
+                    }
+                    _ => base.auth_summary,
+                };
+                InstanceAuthInspection {
+                    auth_state,
+                    auth_summary,
+                    ..base
+                }
+            }
             InstanceProviderKind::Antigravity => {
                 if !is_isolated && base.auth_state == AgentAuthState::Unknown && models_discovered {
                     return InstanceAuthInspection {
@@ -3375,6 +3393,25 @@ fn compute_instance_launch_fingerprint(
     hex::encode(hasher.finalize())
 }
 
+/// Combines the configured credential state with the CLI's own login check.
+pub(crate) fn cli_account_state(
+    configured: Option<AgentAuthState>,
+    probe: Option<&AgentAuthStatus>,
+) -> Option<AgentAuthState> {
+    if configured == Some(AgentAuthState::Configured) {
+        return configured;
+    }
+    probe
+        .map(|probe| {
+            if probe.logged_in {
+                AgentAuthState::Authenticated
+            } else {
+                AgentAuthState::Unauthenticated
+            }
+        })
+        .or(configured)
+}
+
 pub(crate) fn find_executable_in_path(
     binary_name: &str,
     search_path: Option<&std::ffi::OsStr>,
@@ -3596,6 +3633,23 @@ fn decode_jwt_identity_claims(jwt: &str) -> Option<(Option<String>, Option<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_probe_recognizes_codex_without_a_chatgpt_auth_file() {
+        let probe = AgentAuthStatus {
+            logged_in: true,
+            ..AgentAuthStatus::default()
+        };
+        assert_eq!(
+            cli_account_state(Some(AgentAuthState::Unauthenticated), Some(&probe)),
+            Some(AgentAuthState::Authenticated),
+        );
+        let signed_out = AgentAuthStatus::default();
+        assert_eq!(
+            cli_account_state(Some(AgentAuthState::Configured), Some(&signed_out)),
+            Some(AgentAuthState::Configured),
+        );
+    }
+
     use super::*;
     use tempfile::TempDir;
 

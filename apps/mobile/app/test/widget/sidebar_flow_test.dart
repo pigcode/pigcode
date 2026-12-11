@@ -40,6 +40,7 @@ void main() {
           ),
         ];
         ThreadCreateParams? createdParams;
+        ProjectId? draftProjectId;
 
         transport.onRequest = (req, t) {
           switch (req.method) {
@@ -109,6 +110,11 @@ void main() {
                 ThreadUpdateResult(thread: updated).toJson(),
               );
             case RpcMethods.threadDraftOptions:
+              if (req.params case final Map<String, Object?> params) {
+                draftProjectId = ThreadDraftOptionsParams.fromJson(
+                  params,
+                ).projectId;
+              }
               t.respondSuccess(req.id, buildTestDraftOptions().toJson());
             case RpcMethods.threadCreate:
               createdParams = ThreadCreateParams.fromJson(
@@ -236,6 +242,7 @@ void main() {
         expect(createdParams, isNotNull);
         expect(createdParams!.commandId, equals('uuid-ui-create-1'));
         expect(createdParams!.projectId, equals('proj-1'));
+        expect(draftProjectId, equals('proj-1'));
         expect(createdParams!.instanceId, equals('claude-default'));
         expect(createdParams!.planMode, isTrue);
         expect(createdParams!.text, equals('编写端到端回归测试'));
@@ -261,6 +268,7 @@ void main() {
               agentId: 'antigravity',
               displayName: 'Antigravity (ACP)',
               available: true,
+              enabled: true,
               defaultModelId: 'gemini-4-neon',
               supportsPlanMode: false,
               models: <AgentModelOption>[

@@ -426,6 +426,13 @@ exit 0
 "#,
     );
 
+    let _: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "opencode-acp", "agentId": "acp", "config": {"enabled": true}})),
+    )
+    .await;
+
     // 1. `agent.list` MUST NEVER block on network; it populates local install method + Unknown status.
     let initial: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
@@ -455,7 +462,7 @@ exit 0
         desktop_only::AGENT_VERSION_CHECK,
         Some(
             serde_json::to_value(AgentVersionCheckParams {
-                instance_id: Some("antigravity-acp".to_owned()),
+                instance_id: Some("antigravity".to_owned()),
                 force_refresh: false,
             })
             .expect("params"),
@@ -463,7 +470,7 @@ exit 0
     )
     .await;
     assert_eq!(single.versions.len(), 1);
-    let agy_vi = &single.versions["antigravity-acp"];
+    let agy_vi = &single.versions["antigravity"];
     assert_eq!(agy_vi.current_version.as_deref(), Some("1.5.23"));
     assert_eq!(agy_vi.latest_version.as_deref(), Some("1.6.0"));
     assert_eq!(agy_vi.status, AgentVersionStatus::UpdateAvailable);
@@ -565,7 +572,7 @@ exit 0
         ),
     )
     .await;
-    assert!(refreshed.versions.contains_key("antigravity-acp"));
+    assert!(refreshed.versions.contains_key("antigravity"));
     assert!(refreshed.versions.contains_key("antigravity-work"));
     assert_eq!(
         server.hit_count("/antigravity/darwin_arm64.json"),
@@ -751,7 +758,7 @@ exit 0
         desktop_only::AGENT_VERSION_UPDATE,
         Some(
             serde_json::to_value(AgentVersionUpdateParams {
-                instance_id: "antigravity-acp".to_owned(),
+                instance_id: "antigravity".to_owned(),
                 target_version: Some("1.5.0".to_owned()),
             })
             .expect("agy pin params"),
@@ -1030,6 +1037,13 @@ exit 1
         )
     );
 
+    let _: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "opencode-acp", "agentId": "acp", "config": {"enabled": true}})),
+    )
+    .await;
+
     // 2. Homebrew formula check uses `brew info --json=v2 opencode` and upgrade invokes `brew upgrade opencode`.
     let brew_check: AgentVersionCheckResult = call_ok(
         &fixture.dispatcher,
@@ -1154,14 +1168,14 @@ exit 0
         desktop_only::AGENT_VERSION_CHECK,
         Some(
             serde_json::to_value(AgentVersionCheckParams {
-                instance_id: Some("antigravity-acp".to_owned()),
+                instance_id: Some("antigravity".to_owned()),
                 force_refresh: false,
             })
             .expect("first params"),
         ),
     )
     .await;
-    let first_agy = &first.versions["antigravity-acp"];
+    let first_agy = &first.versions["antigravity"];
     assert_eq!(first_agy.status, AgentVersionStatus::Unknown);
     assert!(first_agy.latest_version.is_none());
     assert!(
@@ -1184,7 +1198,7 @@ exit 0
         desktop_only::AGENT_VERSION_CHECK,
         Some(
             serde_json::to_value(AgentVersionCheckParams {
-                instance_id: Some("antigravity-acp".to_owned()),
+                instance_id: Some("antigravity".to_owned()),
                 force_refresh: false,
             })
             .expect("second params"),
@@ -1196,7 +1210,7 @@ exit 0
         2,
         "failed check must not be cached for 1h; next non-forced check must retry"
     );
-    let second_agy = &second.versions["antigravity-acp"];
+    let second_agy = &second.versions["antigravity"];
     assert_eq!(second_agy.latest_version.as_deref(), Some("1.6.0"));
     assert_eq!(second_agy.status, AgentVersionStatus::UpdateAvailable);
 
@@ -1213,7 +1227,7 @@ exit 0
         desktop_only::AGENT_VERSION_CHECK,
         Some(
             serde_json::to_value(AgentVersionCheckParams {
-                instance_id: Some("antigravity-acp".to_owned()),
+                instance_id: Some("antigravity".to_owned()),
                 force_refresh: true,
             })
             .expect("forced fail params"),
@@ -1221,14 +1235,14 @@ exit 0
     )
     .await;
     assert_eq!(server.hit_count("/antigravity/darwin_arm64.json"), 3);
-    assert!(failed_forced.versions["antigravity-acp"].message.is_some());
+    assert!(failed_forced.versions["antigravity"].message.is_some());
 
     let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     let cached_agy = listed
         .instances
         .iter()
-        .find(|i| i.id == "antigravity-acp")
+        .find(|i| i.id == "antigravity")
         .expect("antigravity-acp listed");
     assert_eq!(
         cached_agy
@@ -1253,7 +1267,7 @@ exit 0
         desktop_only::AGENT_VERSION_UPDATE,
         Some(
             serde_json::to_value(AgentVersionUpdateParams {
-                instance_id: "antigravity-acp".to_owned(),
+                instance_id: "antigravity".to_owned(),
                 target_version: None,
             })
             .expect("noop latest params"),

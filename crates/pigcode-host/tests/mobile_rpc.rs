@@ -532,6 +532,7 @@ async fn project_list_notifications_and_draft_options_zero_host_path_leak() {
             default_model_id: Some("mock-sonnet".to_owned()),
             accent_color: Some("#0F766E".to_owned()),
             preset_id: Some("claude".to_owned()),
+            auth_state: None,
             launch_config: launch,
         }],
         default_instance_id: Some("claude-work".to_owned()),

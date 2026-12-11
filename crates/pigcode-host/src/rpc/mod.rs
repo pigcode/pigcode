@@ -4,7 +4,7 @@
 pub mod desktop;
 pub mod mobile;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
@@ -12,33 +12,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use pigcode_protocol::domain::{
-    CapabilityChangeKind, CheckpointPhase, DeviceRole, HostEvent, ThreadEventPayload, ThreadSummary,
+    CapabilityChangeKind, CheckpointPhase, DefaultAgentSlot, DeviceRole, HostEvent,
+    ThreadEventPayload, ThreadSummary,
 };
 use pigcode_protocol::methods::desktop_only;
 use pigcode_protocol::rpc::{
     ErrorCode, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest,
 };
-use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::agents::acp::{builtin_acp_presets, find_acp_preset};
-use crate::agents::claude::CLAUDE_ADAPTER_ID;
-use crate::agents::codex::CODEX_ADAPTER_ID;
+use crate::agents::acp::ACP_ADAPTER_ID;
 use crate::agents::{AgentLaunchConfig, ProcessTreeRegistry, RunScheduler};
-use crate::capabilities::instance_auth::find_executable_in_path;
-use crate::capabilities::{
-    CapabilitySecretStore, InstanceAuthManager, InstanceLaunchAuthInput,
-    extract_installed_registry_info,
-};
+use crate::capabilities::{CapabilitySecretStore, InstanceAuthManager, InstanceLaunchAuthInput};
 use crate::crypto::AgentSecretStore;
 use crate::rpc::desktop::management::{
-    KEY_AGENT_INSTANCES, KEY_DISMISSED_PRESETS, StoredAgentInstanceConfig, extract_preset_id,
-    filter_default_model_placeholder, is_builtin_default_claude_id, is_builtin_default_codex_id,
-    is_legacy_bare_acp_placeholder, normalize_legacy_preset_display_name, registry_matches_preset,
-    stored_record_from_preset,
+    KEY_AGENT_INSTANCES, StoredAgentInstanceConfig, default_acp_binary, extract_preset_id,
+    filter_default_model_placeholder, normalize_legacy_preset_display_name, visible_agent_records,
 };
 use crate::settings::SettingsStore;
 use crate::transport::{AuthenticatedPeer, BoxFuture, PeerMessageSender, ReadySessionHandler};
@@ -74,12 +66,7 @@ pub struct InstanceSyncConfig {
     pub disable_ambient_cli_discovery: bool,
 }
 
-/// Loads configured Agent instances from `settings.json["agents.instances"]`, unsealing any
-/// `local:v1:` secret slots, applying per-instance isolated profiles (`CLAUDE_CONFIG_DIR`,
-/// Codex Shadow Home `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, Antigravity `--gemini-dir` /
-/// `SSH_CONNECTION` / `env_remove`) + auth fingerprints, synthesizing the default `claude` slot
-/// when absent, filtering disabled entries and legacy bare `"acp"` placeholders, and projecting
-/// them into [`AgentInstanceConfig`] entries suitable for [`MobileRpcDispatcher`].
+/// Projects the enabled instances of this Host into Mobile's launch catalog.
 #[must_use]
 pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstanceConfig> {
     let auth_mgr = sync.instance_auth.clone().unwrap_or_else(|| {
@@ -90,82 +77,52 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         )
     });
 
-    let (stored, dismissed_presets): (Vec<StoredAgentInstanceConfig>, HashSet<String>) = match sync
-        .settings_store
-        .load()
-    {
-        Ok(outcome) => {
-            let list = match outcome
-                .document
-                .get_typed::<Vec<StoredAgentInstanceConfig>>(KEY_AGENT_INSTANCES)
-            {
-                Ok(Some(mut list)) => {
-                    for record in &mut list {
-                        normalize_legacy_preset_display_name(record);
-                    }
-                    list
+    let stored = match sync.settings_store.load() {
+        Ok(outcome) => match outcome
+            .document
+            .get_typed::<Vec<StoredAgentInstanceConfig>>(KEY_AGENT_INSTANCES)
+        {
+            Ok(Some(mut records)) => {
+                for record in &mut records {
+                    normalize_legacy_preset_display_name(record);
                 }
-                Ok(None) => Vec::new(),
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "failed to decode settings.json[agents.instances] while syncing mobile Agent instances"
-                    );
-                    Vec::new()
-                }
-            };
-            let dismissed = match outcome
-                .document
-                .get_typed::<Vec<String>>(KEY_DISMISSED_PRESETS)
-            {
-                Ok(Some(items)) => items.into_iter().collect(),
-                Ok(None) => HashSet::new(),
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "failed to decode settings.json[agents.dismissedPresets] while syncing mobile Agent instances"
-                    );
-                    HashSet::new()
-                }
-            };
-            (list, dismissed)
-        }
+                records
+            }
+            Ok(None) => Vec::new(),
+            Err(err) => {
+                warn!(error = %err, "failed to decode Agent instances for mobile");
+                Vec::new()
+            }
+        },
         Err(err) => {
-            warn!(
-                error = %err,
-                "failed to load settings.json while syncing mobile Agent instances"
-            );
-            (Vec::new(), HashSet::new())
+            warn!(error = %err, "failed to load Agent instances for mobile");
+            Vec::new()
         }
     };
 
-    let mut instances = Vec::with_capacity(stored.len().saturating_add(2));
-    let mut has_default_claude = false;
-    let mut has_default_codex = false;
-    let mut covered_preset_ids: HashSet<String> = HashSet::new();
-    let mut covered_registry_ids: HashSet<String> = HashSet::new();
-
-    for entry in stored {
-        // Ignore legacy bare `"acp"` placeholder records lacking a concrete command/preset.
-        if is_legacy_bare_acp_placeholder(&entry) {
+    let mut records = visible_agent_records(stored);
+    records.sort_by_key(|(record, _)| {
+        DefaultAgentSlot::ALL
+            .iter()
+            .position(|slot| slot.id == record.instance_id)
+            .unwrap_or(usize::MAX)
+    });
+    let mut instances = Vec::with_capacity(records.len());
+    for (mut entry, _) in records {
+        if !entry.enabled
+            || (sync.disable_ambient_cli_discovery
+                && entry.agent_id == ACP_ADAPTER_ID
+                && entry.binary_path.is_none())
+        {
             continue;
         }
-        if is_builtin_default_claude_id(&entry.instance_id) && entry.agent_id == CLAUDE_ADAPTER_ID {
-            has_default_claude = true;
-        }
-        if is_builtin_default_codex_id(&entry.instance_id) && entry.agent_id == CODEX_ADAPTER_ID {
-            has_default_codex = true;
-        }
-        // Only suppress auto-discovery of `preset.id` when the default preset slot itself is
-        // stored; extra multi-instances (e.g. `opencode-work`) MUST coexist side-by-side!
-        if find_acp_preset(&entry.instance_id).is_some_and(|p| p.id == entry.instance_id) {
-            covered_preset_ids.insert(entry.instance_id.clone());
-        }
-        if let Some(info) = extract_installed_registry_info(&entry.instance_id, &entry.extra) {
-            covered_registry_ids.insert(info.registry_id);
-        }
-        if !entry.enabled {
-            continue;
+        if DefaultAgentSlot::find(&entry.instance_id).is_some_and(|slot| slot.preset_id.is_some()) {
+            let Some(binary) =
+                default_acp_binary(&entry.instance_id, sync.effective_path.as_deref())
+            else {
+                continue;
+            };
+            entry.binary_path = Some(binary);
         }
 
         let api_key = match &entry.secret_slot_id {
@@ -225,11 +182,7 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             }
         };
 
-        let preset_id = extract_preset_id(&entry.extra).or_else(|| {
-            find_acp_preset(&entry.instance_id)
-                .filter(|p| p.id == entry.instance_id)
-                .map(|p| p.id)
-        });
+        let preset_id = extract_preset_id(&entry.extra);
         let launch_config = AgentLaunchConfig {
             instance_id: Some(entry.instance_id.clone()),
             binary_path: entry.binary_path,
@@ -255,148 +208,30 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             default_model_id: filter_default_model_placeholder(entry.default_model_id),
             accent_color: entry.accent_color,
             preset_id,
+            auth_state: Some(resolved_auth.inspection.auth_state),
             launch_config,
         });
     }
 
-    // Synthesize built-in default `codex` and `claude` slots when absent from `agents.instances`
-    // so Mobile always receives canonical native entries instead of falling back to bare registry.
-    for (present, adapter_id) in [
-        (has_default_codex, CODEX_ADAPTER_ID),
-        (has_default_claude, CLAUDE_ADAPTER_ID),
-    ] {
-        if present {
-            continue;
-        }
-        let empty_env = BTreeMap::new();
-        let empty_extra = Value::Object(Map::new());
-        let resolved_auth = auth_mgr
-            .resolve_instance_launch(&InstanceLaunchAuthInput {
-                agent_id: adapter_id,
-                instance_id: adapter_id,
-                binary_path: None,
-                launch_args: &[],
-                config_dir: None,
-                shadow_home: None,
-                gcp_project: None,
-                gcp_location: None,
-                plain_env: &empty_env,
-                secret_env: &empty_env,
-                legacy_api_key: None,
-                extra: &empty_extra,
-            })
-            .ok();
-        instances.insert(
-            0,
-            AgentInstanceConfig {
-                id: adapter_id.to_owned(),
-                agent_id: adapter_id.to_owned(),
-                display_name: None,
-                default_model_id: None,
-                accent_color: None,
-                preset_id: None,
-                launch_config: AgentLaunchConfig {
-                    instance_id: Some(adapter_id.to_owned()),
-                    binary_path: None,
-                    launch_args: Vec::new(),
-                    env: resolved_auth
-                        .as_ref()
-                        .map(|r| r.env.clone())
-                        .unwrap_or_default(),
-                    env_remove: resolved_auth
-                        .as_ref()
-                        .map(|r| r.env_remove.clone())
-                        .unwrap_or_default(),
-                    api_key: None,
-                    effective_path: sync.effective_path.clone(),
-                    profile_dir: Some(sync.profile_dir.clone()),
-                    account_fingerprint: resolved_auth.map(|r| r.auth_fingerprint),
-                    extra: empty_extra,
-                    ..AgentLaunchConfig::default()
-                },
-            },
-        );
-    }
-
-    // Include auto-discovered local runnable ACP presets (respecting `agents.dismissedPresets` and
-    // deduplicating against stored presets/registry entries) so Mobile `thread.draftOptions` and
-    // `thread.create` receive their live discovered models too.
-    if !sync.disable_ambient_cli_discovery {
-        let search_path = sync
-            .effective_path
-            .clone()
-            .or_else(|| std::env::var_os("PATH"));
-        let empty_env = BTreeMap::new();
-        for preset in builtin_acp_presets() {
-            if dismissed_presets.contains(&preset.id)
-                || covered_preset_ids.contains(&preset.id)
-                || covered_registry_ids
-                    .iter()
-                    .any(|reg_id| registry_matches_preset(reg_id, &preset.id))
-            {
-                continue;
-            }
-            let Some(found_path) = preset
-                .binary_candidates
-                .iter()
-                .find_map(|candidate| find_executable_in_path(candidate, search_path.as_deref()))
-            else {
-                continue;
-            };
-
-            let mut transient = stored_record_from_preset(&preset);
-            transient.binary_path = Some(found_path);
-            let resolved_auth = auth_mgr
-                .resolve_instance_launch(&InstanceLaunchAuthInput {
-                    agent_id: &transient.agent_id,
-                    instance_id: &transient.instance_id,
-                    binary_path: transient.binary_path.as_deref(),
-                    launch_args: &transient.launch_args,
-                    config_dir: None,
-                    shadow_home: None,
-                    gcp_project: None,
-                    gcp_location: None,
-                    plain_env: &empty_env,
-                    secret_env: &empty_env,
-                    legacy_api_key: None,
-                    extra: &transient.extra,
-                })
-                .ok();
-
-            instances.push(AgentInstanceConfig {
-                id: transient.instance_id.clone(),
-                agent_id: transient.agent_id,
-                display_name: transient.display_name,
-                default_model_id: None,
-                accent_color: transient.accent_color,
-                preset_id: Some(preset.id.clone()),
-                launch_config: AgentLaunchConfig {
-                    instance_id: Some(transient.instance_id),
-                    binary_path: transient.binary_path,
-                    launch_args: resolved_auth
-                        .as_ref()
-                        .map(|r| r.launch_args.clone())
-                        .unwrap_or(transient.launch_args),
-                    env: resolved_auth
-                        .as_ref()
-                        .map(|r| r.env.clone())
-                        .unwrap_or_default(),
-                    env_remove: resolved_auth
-                        .as_ref()
-                        .map(|r| r.env_remove.clone())
-                        .unwrap_or_default(),
-                    api_key: None,
-                    effective_path: sync.effective_path.clone(),
-                    profile_dir: Some(sync.profile_dir.clone()),
-                    account_fingerprint: resolved_auth.map(|r| r.auth_fingerprint),
-                    extra: transient.extra,
-                    ..AgentLaunchConfig::default()
-                },
-            });
-        }
-    }
-
     instances
+}
+
+fn sync_mobile_agent_catalog(mobile: &MobileRpcDispatcher, sync: &InstanceSyncConfig) {
+    let defaults = sync
+        .settings_store
+        .load()
+        .ok()
+        .and_then(|outcome| {
+            outcome
+                .document
+                .get_typed::<pigcode_protocol::AgentDefaultsConfig>(
+                    crate::rpc::desktop::management::KEY_AGENT_DEFAULTS,
+                )
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default();
+    mobile.set_host_agent_catalog(load_mobile_agent_instances(sync), defaults);
 }
 
 struct AttachedDispatchers {
@@ -565,25 +400,7 @@ impl RoleRpcDispatcher {
         let Some(sync) = attached.instance_sync.as_ref() else {
             return;
         };
-        let instances = load_mobile_agent_instances(sync);
-        let default_instance_id = sync
-            .settings_store
-            .load()
-            .ok()
-            .and_then(|outcome| {
-                outcome
-                    .document
-                    .get_typed::<pigcode_protocol::AgentDefaultsConfig>(
-                        crate::rpc::desktop::management::KEY_AGENT_DEFAULTS,
-                    )
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|d| d.default_selection)
-            .map(|s| s.instance_id);
-        attached
-            .mobile
-            .set_instances(instances, default_instance_id);
+        sync_mobile_agent_catalog(&attached.mobile, sync);
     }
 
     /// Dispatches a local (in-process embedded desktop) JSON-RPC 2.0 request and synchronizes
@@ -830,8 +647,7 @@ async fn run_desktop_to_mobile_event_bridge(
                     ..
                 } => {
                     if let Some(ref sync) = instance_sync {
-                        let instances = load_mobile_agent_instances(sync);
-                        mobile.set_instances(instances, None);
+                        sync_mobile_agent_catalog(&mobile, sync);
                     }
                     mobile.publish_event(event);
                 }

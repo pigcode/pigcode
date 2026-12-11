@@ -14,7 +14,7 @@ use pigcode_protocol::domain::{
     AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState, AgentConfigSummary,
     AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOption,
     AgentInstanceOrigin, AgentModelOption, AgentModelSelection, AgentUsageWindow,
-    AgentVersionStatus, CapabilityChangeKind, HostEvent,
+    AgentVersionStatus, CapabilityChangeKind, DefaultAgentSlot, HostEvent,
 };
 use pigcode_protocol::methods::{
     AgentAuthCancelParams, AgentAuthLogoutParams, AgentAuthRespondParams, AgentAuthStartParams,
@@ -35,9 +35,7 @@ use serde_json::{Map, Value};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::agents::acp::{
-    ACP_ADAPTER_ID, AcpAgentPreset, builtin_acp_presets, find_acp_preset, probe_acp_launch,
-};
+use crate::agents::acp::{ACP_ADAPTER_ID, AcpAgentPreset, find_acp_preset, probe_acp_launch};
 use crate::agents::claude::CLAUDE_ADAPTER_ID;
 use crate::agents::claude::detect::detect_claude;
 use crate::agents::claude::models::probe_claude_initialize;
@@ -69,9 +67,6 @@ use crate::storage::UsageInstanceMeta;
 
 /// Top-level `settings.json` key persisting configured Agent instances (without plaintext secrets).
 pub const KEY_AGENT_INSTANCES: &str = "agents.instances";
-
-/// Top-level `settings.json` key persisting dismissed auto-discovered ACP preset IDs (RFC 06 §4.1).
-pub const KEY_DISMISSED_PRESETS: &str = "agents.dismissedPresets";
 
 /// Top-level `settings.json` key persisting global/project default Agent selection & quota fallback (RFC 07 §4.2).
 pub const KEY_AGENT_DEFAULTS: &str = "agents.defaults";
@@ -657,6 +652,40 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let slot = DefaultAgentSlot::find(&instance_id);
+    if config_map.contains_key("resetToDefault") {
+        let Some(slot) = slot.filter(|slot| {
+            slot.agent_id == agent_id
+                && config_map.len() == 1
+                && config_map.get("resetToDefault") == Some(&Value::Bool(true))
+                && top_display_name.is_none()
+        }) else {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "resetToDefault requires a matching built-in Agent slot",
+            ));
+        };
+        return reset_default_agent(inner, slot, adapter.as_ref()).await;
+    }
+    if let Some(slot) = slot
+        && (slot.agent_id != agent_id
+            || config_map.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "enabled"
+                        | "displayName"
+                        | "accentColor"
+                        | "defaultModelId"
+                        | "customModels"
+                        | "hiddenModels"
+                )
+            }))
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "默认实例跟随主机 CLI，请使用多开配置独立账号或启动参数",
+        ));
+    }
     let parsed_patch = parse_agent_config_patch(config_map)?;
 
     let stored = {
@@ -665,6 +694,16 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut instances = load_stored_instances(inner)?;
+        if let Some(slot) = slot
+            && !slot.enabled_by_default
+            && !instances.iter().any(|entry| entry.instance_id == slot.id)
+            && config_map.get("enabled") != Some(&Value::Bool(true))
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "请先启用此 Agent 的默认实例",
+            ));
+        }
         let requested_preset = if agent_id == ACP_ADAPTER_ID {
             extract_preset_id(&Value::Object(parsed_patch.extra_patch.clone()))
                 .and_then(|pid| find_acp_preset(&pid))
@@ -676,6 +715,8 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             .iter()
             .find(|item| item.instance_id == instance_id)
             .cloned()
+            .map(effective_agent_record)
+            .or_else(|| slot.map(default_agent_record))
             .or_else(|| {
                 // Seed newly configured preset slots AND new multi-instances referencing a
                 // built-in `presetId` (e.g. `opencode-work` with `presetId: "opencode-acp"`)
@@ -1027,28 +1068,10 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
                 .then_with(|| a.instance_id.cmp(&b.instance_id))
         });
 
-        // If re-adding or configuring a previously dismissed default preset slot, remove it from
-        // `dismissedPresets` (extra multi-instances with distinct IDs never alter default dismissal).
-        let preset_to_undismiss = find_acp_preset(&record.instance_id)
-            .filter(|p| p.id == record.instance_id)
-            .map(|p| p.id);
-        let mut dismissed = load_dismissed_presets(inner)?;
-        let dismissed_changed = preset_to_undismiss
-            .as_deref()
-            .is_some_and(|pid| dismissed.remove(pid));
-
         let (save_res, _) = inner
             .deps
             .settings_store
-            .update(|doc| {
-                doc.set_typed(KEY_AGENT_INSTANCES, &instances)?;
-                if dismissed_changed {
-                    let mut list: Vec<String> = dismissed.into_iter().collect();
-                    list.sort();
-                    doc.set_typed(KEY_DISMISSED_PRESETS, &list)?;
-                }
-                Ok::<(), crate::settings::SettingsError>(())
-            })
+            .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &instances))
             .map_err(|err| {
                 RpcError::new(
                     ErrorCode::InternalError,
@@ -1088,9 +1111,7 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
     encode_result(&AgentConfigureResult { instance: option })
 }
 
-/// `agent.delete` — resets custom overrides on built-in `claude`, dismisses auto-discovered
-/// presets into `agents.dismissedPresets`, or deletes custom/registry instances with secret,
-/// managed isolated directory, and optional registry file cleanup.
+/// `agent.delete` — deletes a custom or registry instance with its managed configuration.
 pub(crate) async fn agent_delete(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
     let parsed: AgentDeleteParams = decode_required_params(params)?;
     let (deleted, removed_registry_files) =
@@ -1100,6 +1121,52 @@ pub(crate) async fn agent_delete(inner: &DesktopRpcInner, params: Option<Value>)
         deleted,
         removed_registry_files,
     })
+}
+
+async fn reset_default_agent(
+    inner: &DesktopRpcInner,
+    slot: DefaultAgentSlot,
+    adapter: &dyn AgentAdapter,
+) -> RpcResult {
+    if inner.deps.scheduler.has_active_run_for_instance(slot.id) {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!("agent instance `{}` has active or queued runs", slot.id),
+        ));
+    }
+    {
+        let _lock = inner
+            .agent_config_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut records = load_stored_instances(inner)?;
+        records.retain(|entry| entry.instance_id != slot.id);
+        let (saved, _) = inner
+            .deps
+            .settings_store
+            .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &records))
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+        saved.map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
+    }
+
+    let record = default_agent_record(slot);
+    let mut instance = build_instance_option(
+        adapter,
+        record.instance_id.clone(),
+        record.display_name.clone(),
+        &AgentDetection::default(),
+        Vec::new(),
+        None,
+    );
+    enrich_option_from_stored(&mut instance, &record, None, None);
+    instance.customized = false;
+    adapter.invalidate_model_cache(None);
+    inner.deps.agent_usage.invalidate_instance(slot.id);
+    inner.emit_host_event(HostEvent::CapabilitiesChanged {
+        kind: CapabilityChangeKind::Agents,
+        project_id: None,
+    });
+    encode_result(&AgentConfigureResult { instance })
 }
 
 /// Shared deletion helper used by both `agent.delete` and `acp.registry.uninstall`.
@@ -1113,6 +1180,12 @@ pub(crate) async fn delete_agent_instance_inner(
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
             "instanceId must not be empty",
+        ));
+    }
+    if DefaultAgentSlot::find(instance_id).is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("cannot delete built-in default agent instance `{instance_id}`"),
         ));
     }
     if inner
@@ -1134,65 +1207,37 @@ pub(crate) async fn delete_agent_instance_inner(
         .await;
     inner.deps.agent_usage.invalidate_instance(instance_id);
 
-    let is_builtin_default = is_builtin_default_slot_id(instance_id);
-    let preset_match = find_acp_preset(instance_id).filter(|p| p.id == instance_id);
-
-    let (removed, dismissed_added) = {
+    let removed = {
         let _lock = inner
             .agent_config_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut instances = load_stored_instances(inner)?;
-        let pos = instances
+        let Some(pos) = instances
             .iter()
-            .position(|item| item.instance_id == instance_id);
-
-        if is_builtin_default && pos.is_none() {
-            // Uncustomized built-in default slots cannot be deleted (can be disabled or customized).
+            .position(|item| item.instance_id == instance_id)
+        else {
+            return Ok((false, false));
+        };
+        if remove_registry_files
+            && let Some(installed) =
+                extract_installed_registry_info(&instances[pos].instance_id, &instances[pos].extra)
+            && instances.iter().enumerate().any(|(index, entry)| {
+                index != pos
+                    && extract_installed_registry_info(&entry.instance_id, &entry.extra)
+                        .is_some_and(|info| info.registry_id == installed.registry_id)
+            })
+        {
             return Err(RpcError::new(
-                ErrorCode::InvalidParams,
-                format!("cannot delete built-in default agent instance `{instance_id}`"),
+                ErrorCode::Conflict,
+                "此运行时仍被其他实例使用，可以单独删除实例",
             ));
         }
-
-        let removed = pos.map(|idx| instances.remove(idx));
-
-        // Determine whether this deletion should record a dismissed preset (ONLY when deleting the
-        // auto-discovered default preset slot itself, i.e. `instance_id == preset.id`, and NOT a
-        // Registry-installed instance or extra multi-instance such as `opencode-work`).
-        let is_registry = removed
-            .as_ref()
-            .and_then(|r| extract_installed_registry_info(&r.instance_id, &r.extra))
-            .is_some();
-        let dismiss_preset_id = if !is_builtin_default && !is_registry {
-            preset_match.map(|p| p.id)
-        } else {
-            None
-        };
-
-        let mut dismissed = load_dismissed_presets(inner)?;
-        let dismissed_added = dismiss_preset_id
-            .as_deref()
-            .is_some_and(|pid| dismissed.insert(pid.to_owned()));
-
-        if removed.is_none() && !dismissed_added {
-            return Ok((false, false));
-        }
-
+        let removed = instances.remove(pos);
         let (save_res, _) = inner
             .deps
             .settings_store
-            .update(|doc| {
-                if removed.is_some() {
-                    doc.set_typed(KEY_AGENT_INSTANCES, &instances)?;
-                }
-                if dismissed_added {
-                    let mut list: Vec<String> = dismissed.into_iter().collect();
-                    list.sort();
-                    doc.set_typed(KEY_DISMISSED_PRESETS, &list)?;
-                }
-                Ok::<(), crate::settings::SettingsError>(())
-            })
+            .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &instances))
             .map_err(|err| {
                 RpcError::new(
                     ErrorCode::InternalError,
@@ -1206,75 +1251,65 @@ pub(crate) async fn delete_agent_instance_inner(
             )
         })?;
 
-        (removed, dismissed_added)
+        removed
     };
 
     let mut removed_registry_files = false;
-    if let Some(removed) = removed {
-        if let Some(slot_id) = removed.secret_slot_id.as_deref()
-            && let Err(err) = inner.deps.secret_store.delete_slot(slot_id)
-        {
-            warn!(
-                instance_id,
-                slot_id,
-                error = %err,
-                "failed to delete legacy apiKey secret slot for removed agent instance"
-            );
-        }
-        if let Some(slot_id) = removed.secret_env_slot_id.as_deref()
-            && let Err(err) = inner.deps.capability_secret_store.delete_slot(slot_id)
-        {
-            warn!(
-                instance_id,
-                slot_id,
-                error = %err,
-                "failed to delete secretEnv slot for removed agent instance"
-            );
-        }
-
-        if !is_builtin_default {
-            for managed_dir in [
-                removed.config_dir.as_deref(),
-                removed.shadow_home.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Err(err) =
-                    remove_managed_instance_dir_safely(&inner.deps.profile_dir, managed_dir)
-                {
-                    warn!(
-                        instance_id,
-                        dir = %managed_dir.display(),
-                        error = %err,
-                        "failed to remove Host-managed isolated directory for deleted agent instance"
-                    );
-                }
-            }
-        }
-
-        if remove_registry_files
-            && let Some(info) =
-                extract_installed_registry_info(&removed.instance_id, &removed.extra)
-        {
-            removed_registry_files = inner
-                .deps
-                .acp_registry
-                .uninstall_registry_files(&info.registry_id)
-                .map_err(|err| {
-                    RpcError::new(
-                        ErrorCode::InternalError,
-                        format!(
-                            "failed to remove ACP registry files for `{}`: {err}",
-                            info.registry_id
-                        ),
-                    )
-                })?;
-        }
-    } else if !dismissed_added {
-        return Ok((false, false));
+    if let Some(slot_id) = removed.secret_slot_id.as_deref()
+        && let Err(err) = inner.deps.secret_store.delete_slot(slot_id)
+    {
+        warn!(
+            instance_id,
+            slot_id,
+            error = %err,
+            "failed to delete legacy apiKey secret slot for removed agent instance"
+        );
+    }
+    if let Some(slot_id) = removed.secret_env_slot_id.as_deref()
+        && let Err(err) = inner.deps.capability_secret_store.delete_slot(slot_id)
+    {
+        warn!(
+            instance_id,
+            slot_id,
+            error = %err,
+            "failed to delete secretEnv slot for removed agent instance"
+        );
     }
 
+    for managed_dir in [
+        removed.config_dir.as_deref(),
+        removed.shadow_home.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Err(err) = remove_managed_instance_dir_safely(&inner.deps.profile_dir, managed_dir) {
+            warn!(
+                instance_id,
+                dir = %managed_dir.display(),
+                error = %err,
+                "failed to remove Host-managed isolated directory for deleted agent instance"
+            );
+        }
+    }
+
+    if remove_registry_files
+        && let Some(info) = extract_installed_registry_info(&removed.instance_id, &removed.extra)
+    {
+        removed_registry_files = inner
+            .deps
+            .acp_registry
+            .uninstall_registry_files(&info.registry_id)
+            .map_err(|err| {
+                RpcError::new(
+                    ErrorCode::InternalError,
+                    format!(
+                        "failed to remove ACP registry files for `{}`: {err}",
+                        info.registry_id
+                    ),
+                )
+            })?;
+    }
     for adapter in inner.deps.scheduler.registry().list() {
         adapter.invalidate_model_cache(None);
     }
@@ -1306,6 +1341,13 @@ pub(crate) async fn agent_auth_start(
         ));
     }
 
+    if DefaultAgentSlot::find(&instance_id).is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "默认实例跟随主机 CLI，请在该主机管理 CLI 登录",
+        ));
+    }
+
     let (target, persisted_allocation) = {
         let _lock = inner
             .agent_config_lock
@@ -1316,18 +1358,13 @@ pub(crate) async fn agent_auth_start(
             .iter()
             .position(|item| item.instance_id == instance_id);
 
-        let mut record = if let Some(pos) = existing_pos {
-            instances[pos].clone()
-        } else if let Some(preset) = find_acp_preset(&instance_id).filter(|p| p.id == instance_id) {
-            stored_record_from_preset(&preset)
-        } else if let Some(native_adapter) = builtin_default_native_adapter_id(&instance_id) {
-            default_native_stored_record(&instance_id, native_adapter)
-        } else {
+        let Some(pos) = existing_pos else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
                 format!("agent instance `{instance_id}` not found"),
             ));
         };
+        let mut record = instances[pos].clone();
 
         let provider = detect_instance_provider(
             &record.agent_id,
@@ -1338,25 +1375,14 @@ pub(crate) async fn agent_auth_start(
         );
 
         let mut persisted = false;
-        // Clicking sign-in on an un-isolated Antigravity instance auto-allocates and persists an
-        // isolated profile directory under `<profileDir>/instances/antigravity/<slug>` first!
         if provider == InstanceProviderKind::Antigravity && record.config_dir.is_none() {
             record.config_dir = Some(
                 inner
                     .deps
                     .instance_auth
-                    .allocate_instance_dir(InstanceProviderKind::Antigravity, &record.instance_id),
+                    .allocate_instance_dir(provider, &instance_id),
             );
-            if let Some(pos) = existing_pos {
-                instances[pos] = record.clone();
-            } else {
-                instances.push(record.clone());
-                instances.sort_by(|a, b| {
-                    a.agent_id
-                        .cmp(&b.agent_id)
-                        .then_with(|| a.instance_id.cmp(&b.instance_id))
-                });
-            }
+            instances[pos] = record.clone();
             let (save_res, _) = inner
                 .deps
                 .settings_store
@@ -1492,6 +1518,13 @@ pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Va
         ));
     }
 
+    if DefaultAgentSlot::find(&instance_id).is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "默认实例跟随主机 CLI，请在该主机管理 CLI 登录",
+        ));
+    }
+
     let target = {
         let _lock = inner
             .agent_config_lock
@@ -1501,15 +1534,6 @@ pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Va
         let record = instances
             .into_iter()
             .find(|item| item.instance_id == instance_id)
-            .or_else(|| {
-                find_acp_preset(&instance_id)
-                    .filter(|p| p.id == instance_id)
-                    .map(|p| stored_record_from_preset(&p))
-            })
-            .or_else(|| {
-                builtin_default_native_adapter_id(&instance_id)
-                    .map(|aid| default_native_stored_record(&instance_id, aid))
-            })
             .ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
@@ -1833,15 +1857,8 @@ fn build_usage_probe_target(
         .iter()
         .find(|item| item.instance_id == opt.id)
         .cloned()
-        .or_else(|| {
-            find_acp_preset(&opt.id)
-                .filter(|p| p.id == opt.id)
-                .map(|p| stored_record_from_preset(&p))
-        })
-        .or_else(|| {
-            builtin_default_native_adapter_id(&opt.id)
-                .map(|aid| default_native_stored_record(&opt.id, aid))
-        });
+        .map(effective_agent_record)
+        .or_else(|| DefaultAgentSlot::find(&opt.id).map(default_agent_record));
 
     let resolved_binary = opt
         .config_summary
@@ -2470,7 +2487,7 @@ pub(crate) fn exhausted_usage_window<'a>(
 
 /// Resolves the effective `(instance_id, model_id, fallback_notice)` for a new thread draft:
 /// 1. Project override (`defaults.project_overrides[project_id]`) -> global `defaults.default_selection`
-///    -> first `enabled && available` instance (or first enabled when none are available).
+///    -> first selectable default slot or configured instance.
 /// 2. If the primary instance has an exhausted quota window and `defaults.fallback_selection`
 ///    points to a distinct `enabled && available` non-exhausted instance, switches to it and emits
 ///    an [`AgentFallbackNotice`].
@@ -2481,33 +2498,31 @@ pub(crate) fn resolve_new_thread_selection(
     project_id: Option<&str>,
     now_ms: i64,
 ) -> ResolvedDraftSelection {
-    let preferred = project_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|pid| defaults.project_overrides.get(pid))
-        .or(defaults.default_selection.as_ref());
-
-    let primary_pair = preferred
-        .and_then(|sel| {
-            instances
-                .iter()
-                .find(|inst| inst.id == sel.instance_id && inst.enabled && inst.available)
-                .map(|inst| {
-                    (
-                        inst,
-                        sel.model_id
-                            .clone()
-                            .or_else(|| inst.default_model_id.clone()),
-                    )
-                })
+    let project = project_id.and_then(|id| defaults.project_overrides.get(id.trim()));
+    let primary_pair = [project, defaults.default_selection.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|selection| {
+            let instance = instances.iter().find(|instance| {
+                instance.id == selection.instance_id && instance.is_selectable()
+            })?;
+            let model = selection
+                .model_id
+                .clone()
+                .or_else(|| instance.default_model_id.clone());
+            Some((instance, model))
         })
         .or_else(|| {
-            instances
-                .iter()
-                .find(|inst| inst.enabled && inst.available)
-                .or_else(|| instances.iter().find(|inst| inst.enabled))
-                .or_else(|| instances.first())
-                .map(|inst| (inst, inst.default_model_id.clone()))
+            DefaultAgentSlot::ALL
+                .into_iter()
+                .filter(|slot| slot.enabled_by_default)
+                .find_map(|slot| {
+                    instances
+                        .iter()
+                        .find(|instance| instance.id == slot.id && instance.is_selectable())
+                })
+                .or_else(|| instances.iter().find(|instance| instance.is_selectable()))
+                .map(|instance| (instance, instance.default_model_id.clone()))
         });
 
     let Some((primary, primary_model)) = primary_pair else {
@@ -2521,7 +2536,7 @@ pub(crate) fn resolve_new_thread_selection(
     if let Some(exhausted_win) = exhausted_usage_window(primary, primary_model.as_deref(), now_ms)
         && let Some(fb_sel) = defaults.fallback_selection.as_ref()
         && let Some(fb_inst) = instances.iter().find(|inst| {
-            inst.id == fb_sel.instance_id && inst.id != primary.id && inst.enabled && inst.available
+            inst.id == fb_sel.instance_id && inst.id != primary.id && inst.is_selectable()
         })
     {
         let fb_model = fb_sel
@@ -2563,6 +2578,16 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
 
     let is_draft_probe = parsed.draft_config.is_some();
     let (target_agent_id, launch_cfg) = if let Some(draft_val) = parsed.draft_config {
+        if requested_instance_id
+            .as_deref()
+            .and_then(DefaultAgentSlot::find)
+            .is_some()
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "默认实例跟随主机 CLI",
+            ));
+        }
         let Some(draft_map) = draft_val.as_object() else {
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
@@ -2600,8 +2625,8 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             .or_else(|| {
                 requested_instance_id
                     .as_deref()
-                    .and_then(builtin_default_native_adapter_id)
-                    .map(ToOwned::to_owned)
+                    .and_then(DefaultAgentSlot::find)
+                    .map(|slot| slot.agent_id.to_owned())
             })
             .unwrap_or_else(|| ACP_ADAPTER_ID.to_owned());
 
@@ -3084,6 +3109,13 @@ pub(crate) fn upsert_registry_installed_instance(
             }
         };
 
+        if DefaultAgentSlot::find(&instance_id).is_some() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "内置默认实例使用主机 CLI，ACP 目录需要独立实例 ID",
+            ));
+        }
+
         let existing = instances
             .iter()
             .find(|item| item.instance_id == instance_id)
@@ -3177,54 +3209,26 @@ pub(crate) fn upsert_registry_installed_instance(
     Ok((stored, launch_cfg))
 }
 
-/// Probes all configured instances, native built-in defaults (NEVER synthesizing phantom `acp`),
-/// and fast `PATH`-discovered local ACP presets (RFC 06 §4.1).
+/// Lists configured instances and the default slots enabled on a new Host.
 pub(crate) async fn collect_agent_instances(
     inner: &DesktopRpcInner,
 ) -> Result<Vec<AgentInstanceOption>, RpcError> {
-    let (stored, dismissed_presets) = {
+    let stored = {
         let _lock = inner
             .agent_config_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            load_stored_instances(inner)?,
-            load_dismissed_presets(inner)?,
-        )
+        load_stored_instances(inner)?
     };
 
     let registry = inner.deps.scheduler.registry();
-    let mut configured_agents: HashSet<String> = HashSet::new();
-    let mut has_default_claude = false;
-    let mut has_default_codex = false;
-    let mut covered_preset_ids: HashSet<String> = HashSet::new();
-    let mut covered_registry_ids: HashSet<String> = HashSet::new();
+    let mut configured_agents = HashSet::new();
     let mut results = Vec::new();
     let mut pending_probes: Vec<Pin<Box<dyn Future<Output = AgentInstanceOption> + Send + '_>>> =
         Vec::new();
 
-    for entry in stored {
-        // Ignore legacy bare `instance_id == "acp"` placeholders without any launch spec.
-        if is_legacy_bare_acp_placeholder(&entry) {
-            continue;
-        }
+    for (entry, customized) in visible_agent_records(stored) {
         configured_agents.insert(entry.agent_id.clone());
-        if is_builtin_default_claude_id(&entry.instance_id) && entry.agent_id == CLAUDE_ADAPTER_ID {
-            has_default_claude = true;
-        }
-        if is_builtin_default_codex_id(&entry.instance_id) && entry.agent_id == CODEX_ADAPTER_ID {
-            has_default_codex = true;
-        }
-        // Only suppress auto-discovery of `preset.id` when the default preset slot itself
-        // (`entry.instance_id == preset.id`) is stored; extra multi-instances (e.g.
-        // `opencode-work` with `extra.presetId == "opencode-acp"`) MUST coexist side-by-side!
-        if find_acp_preset(&entry.instance_id).is_some_and(|p| p.id == entry.instance_id) {
-            covered_preset_ids.insert(entry.instance_id.clone());
-        }
-        if let Some(info) = extract_installed_registry_info(&entry.instance_id, &entry.extra) {
-            covered_registry_ids.insert(info.registry_id);
-        }
-
         let Some(adapter) = registry.get(&entry.agent_id) else {
             continue;
         };
@@ -3249,326 +3253,42 @@ pub(crate) async fn collect_agent_instances(
                     entry.default_model_id.clone(),
                 );
                 enrich_option_from_stored(&mut option, &entry, None, None);
+                option.customized = customized;
                 results.push(option);
                 continue;
             }
         };
         pending_probes.push(Box::pin(async move {
-            build_probed_stored_option_inner(
+            let mut option = build_probed_stored_option_inner(
                 inner,
                 adapter.as_ref(),
                 &entry,
                 &launch_cfg,
                 Some(resolved_auth),
             )
-            .await
-        }));
-    }
-
-    // Synthesize built-in native default slots (NEVER for generic `ACP_ADAPTER_ID`).
-    for adapter in registry.list() {
-        if adapter.id() == ACP_ADAPTER_ID {
-            continue;
-        }
-        if adapter.id() == CLAUDE_ADAPTER_ID || adapter.id() == CODEX_ADAPTER_ID {
-            let native_id: &'static str = if adapter.id() == CLAUDE_ADAPTER_ID {
-                CLAUDE_ADAPTER_ID
-            } else {
-                CODEX_ADAPTER_ID
-            };
-            if (native_id == CLAUDE_ADAPTER_ID && has_default_claude)
-                || (native_id == CODEX_ADAPTER_ID && has_default_codex)
-            {
-                continue;
-            }
-            let empty_env = BTreeMap::new();
-            let empty_extra = Value::Object(Map::new());
-            let resolved_auth = inner
-                .deps
-                .instance_auth
-                .resolve_instance_launch(&InstanceLaunchAuthInput {
-                    agent_id: native_id,
-                    instance_id: native_id,
-                    binary_path: None,
-                    launch_args: &[],
-                    config_dir: None,
-                    shadow_home: None,
-                    gcp_project: None,
-                    gcp_location: None,
-                    plain_env: &empty_env,
-                    secret_env: &empty_env,
-                    legacy_api_key: None,
-                    extra: &empty_extra,
-                })
-                .ok();
-            let mut launch_cfg = default_launch_config(inner, native_id);
-            if let Some(ref auth) = resolved_auth {
-                launch_cfg.env = auth.env.clone();
-                launch_cfg.env_remove = auth.env_remove.clone();
-                launch_cfg.account_fingerprint = Some(auth.auth_fingerprint.clone());
-            }
-            if inner.deps.disable_ambient_cli_discovery {
-                let mut option = build_instance_option(
-                    adapter.as_ref(),
-                    native_id.to_owned(),
-                    None,
-                    &AgentDetection {
-                        available: false,
-                        reason: Some("未检测到本机 CLI，请安装后重新探测".to_owned()),
-                        ..AgentDetection::default()
-                    },
-                    Vec::new(),
-                    None,
-                );
-                option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
-                option.customized = false;
-                if let Some(auth) = resolved_auth {
-                    let refined = inner.deps.instance_auth.refine_inspection_with_probe(
-                        auth.provider,
-                        auth.inspection,
-                        false,
-                        None,
-                        false,
-                    );
-                    option.auth_state = Some(refined.auth_state);
-                    option.auth_summary = refined.auth_summary;
-                    option.can_sign_in = refined.can_sign_in;
-                    option.can_sign_out = refined.can_sign_out;
-                }
-                option.config_summary = Some(AgentConfigSummary::default());
-                results.push(option);
-                continue;
-            }
-            pending_probes.push(Box::pin(async move {
-                let (mut option, detection) = probe_adapter_option_with_detection(
-                    adapter.as_ref(),
-                    native_id.to_owned(),
-                    None,
-                    None,
-                    &launch_cfg,
-                )
-                .await;
-                option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
-                option.customized = false;
-                if let Some(auth) = resolved_auth {
-                    let refined = inner.deps.instance_auth.refine_inspection_with_probe(
-                        auth.provider,
-                        auth.inspection,
-                        false,
-                        detection.auth.as_ref(),
-                        !option.models.is_empty(),
-                    );
-                    option.auth_state = Some(refined.auth_state);
-                    option.auth_summary = refined.auth_summary;
-                    option.can_sign_in = refined.can_sign_in;
-                    option.can_sign_out = refined.can_sign_out;
-                }
-                option.config_summary = Some(AgentConfigSummary {
-                    resolved_binary_path: detection
-                        .binary_path
-                        .map(|p| p.to_string_lossy().into_owned()),
-                    ..AgentConfigSummary::default()
-                });
-                option
-            }));
-            continue;
-        }
-
-        if configured_agents.contains(adapter.id()) {
-            continue;
-        }
-        let launch_cfg = default_launch_config(inner, adapter.id());
-        pending_probes.push(Box::pin(async move {
-            let (mut option, detection) = probe_adapter_option_with_detection(
-                adapter.as_ref(),
-                adapter.id().to_owned(),
-                None,
-                None,
-                &launch_cfg,
-            )
             .await;
-            option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
-            option.config_summary = Some(AgentConfigSummary {
-                resolved_binary_path: detection
-                    .binary_path
-                    .map(|p| p.to_string_lossy().into_owned()),
-                ..AgentConfigSummary::default()
-            });
+            option.customized = customized;
             option
         }));
     }
 
-    // Synthesize built-in ACP default slots (T3 Layer 1: always visible even when CLI is absent
-    // from `PATH`, non-deletable, editable with reset-to-default; `claude-acp` remains optional).
-    if let Some(acp_adapter) = registry.get(ACP_ADAPTER_ID) {
-        let search_path = inner
-            .deps
-            .effective_path
-            .clone()
-            .or_else(|| std::env::var_os("PATH"));
-        for preset in builtin_acp_presets() {
-            let is_builtin_slot = is_builtin_default_acp_preset_id(&preset.id);
-            if covered_preset_ids.contains(&preset.id)
-                || covered_registry_ids
-                    .iter()
-                    .any(|reg_id| registry_matches_preset(reg_id, &preset.id))
-            {
-                continue;
-            }
-            if !is_builtin_slot && dismissed_presets.contains(&preset.id) {
-                continue;
-            }
-
-            let found_path = if inner.deps.disable_ambient_cli_discovery {
-                None
-            } else {
-                preset.binary_candidates.iter().find_map(|candidate| {
-                    find_executable_in_path(candidate, search_path.as_deref())
-                })
-            };
-
-            let Some(found_path) = found_path else {
-                if !is_builtin_slot {
-                    continue;
-                }
-                let transient = stored_record_from_preset(&preset);
-                let resolved_auth = build_launch_config_with_auth(inner, &transient)
-                    .ok()
-                    .map(|(_, auth)| auth);
-                results.push(AgentInstanceOption {
-                    id: preset.id.clone(),
-                    agent_id: ACP_ADAPTER_ID.to_owned(),
-                    display_name: preset.display_name.clone(),
-                    available: false,
-                    enabled: true,
-                    origin: Some(AgentInstanceOrigin::BuiltinDefault),
-                    version: None,
-                    status_message: Some("未检测到本机 CLI，请安装后重新探测".to_owned()),
-                    auth_state: resolved_auth.as_ref().map(|a| a.inspection.auth_state),
-                    auth_summary: resolved_auth
-                        .as_ref()
-                        .and_then(|a| a.inspection.auth_summary.clone()),
-                    can_sign_in: resolved_auth
-                        .as_ref()
-                        .is_some_and(|a| a.inspection.can_sign_in),
-                    can_sign_out: resolved_auth
-                        .as_ref()
-                        .is_some_and(|a| a.inspection.can_sign_out),
-                    accent_color: None,
-                    preset_id: Some(preset.id.clone()),
-                    registry_id: None,
-                    registry_version: None,
-                    models: Vec::new(),
-                    default_model_id: None,
-                    custom_models: Vec::new(),
-                    hidden_models: Vec::new(),
-                    customized: false,
-                    supported_permission_modes: acp_adapter.execution_modes(),
-                    supports_plan_mode: acp_adapter.features().plan_mode,
-                    config_summary: Some(AgentConfigSummary {
-                        command: preset.binary_candidates.first().cloned(),
-                        args: preset.default_args.clone(),
-                        resolved_binary_path: None,
-                        ..AgentConfigSummary::default()
-                    }),
-                    version_info: None,
-                    usage_limits: None,
-                });
-                continue;
-            };
-
-            let mut transient = stored_record_from_preset(&preset);
-            transient.binary_path = Some(found_path.clone());
-            let (launch_cfg, resolved_auth) = match build_launch_config_with_auth(inner, &transient)
-            {
-                Ok((cfg, auth)) => (cfg, Some(auth)),
-                Err(_) => (default_launch_config(inner, &preset.id), None),
-            };
-            let acp_adapter = std::sync::Arc::clone(&acp_adapter);
-
-            pending_probes.push(Box::pin(async move {
-                let (det_res, models_res) = tokio::join!(
-                    acp_adapter.detect(&launch_cfg),
-                    acp_adapter.list_models(&launch_cfg)
-                );
-                let version = det_res.ok().and_then(|det| det.version);
-                let models = match models_res {
-                    Ok(models) => models,
-                    Err(err) => {
-                        warn!(
-                            preset_id = %preset.id,
-                            error = %err,
-                            "built-in ACP preset model discovery failed; returning empty model list"
-                        );
-                        Vec::new()
-                    }
-                };
-                let default_model_id = models
-                    .iter()
-                    .find(|m| !m.id.eq_ignore_ascii_case("default"))
-                    .map(|m| m.id.clone());
-
-                let refined_auth = resolved_auth.map(|auth| {
-                    inner.deps.instance_auth.refine_inspection_with_probe(
-                        auth.provider,
-                        auth.inspection,
-                        false,
-                        None,
-                        !models.is_empty(),
-                    )
-                });
-
-                AgentInstanceOption {
-                    id: preset.id.clone(),
-                    agent_id: ACP_ADAPTER_ID.to_owned(),
-                    display_name: preset.display_name.clone(),
-                    available: true,
-                    enabled: true,
-                    origin: Some(if is_builtin_slot {
-                        AgentInstanceOrigin::BuiltinDefault
-                    } else {
-                        AgentInstanceOrigin::AutoDiscovered
-                    }),
-                    version,
-                    status_message: Some(if is_builtin_slot {
-                        "已检测到本机 CLI".to_owned()
-                    } else {
-                        "已自动发现本机 CLI".to_owned()
-                    }),
-                    auth_state: refined_auth.as_ref().map(|a| a.auth_state),
-                    auth_summary: refined_auth.as_ref().and_then(|a| a.auth_summary.clone()),
-                    can_sign_in: refined_auth.as_ref().is_some_and(|a| a.can_sign_in),
-                    can_sign_out: refined_auth.as_ref().is_some_and(|a| a.can_sign_out),
-                    accent_color: None,
-                    preset_id: Some(preset.id.clone()),
-                    registry_id: None,
-                    registry_version: None,
-                    models,
-                    default_model_id,
-                    custom_models: Vec::new(),
-                    hidden_models: Vec::new(),
-                    customized: false,
-                    supported_permission_modes: acp_adapter.execution_modes(),
-                    supports_plan_mode: acp_adapter.features().plan_mode,
-                    config_summary: Some(AgentConfigSummary {
-                        command: preset.binary_candidates.first().cloned(),
-                        args: preset.default_args.clone(),
-                        env: BTreeMap::new(),
-                        secret_env_keys: Vec::new(),
-                        auth_method_id: preset.auth_method_id.clone(),
-                        live_only: preset.live_only_default,
-                        config_dir: None,
-                        shadow_home: None,
-                        gcp_project: None,
-                        gcp_location: None,
-                        has_api_key: false,
-                        resolved_binary_path: Some(found_path.to_string_lossy().into_owned()),
-                    }),
-                    version_info: None,
-                    usage_limits: None,
-                }
-            }));
+    // Other registered adapters can provide an instance directly.
+    for adapter in registry.list() {
+        if adapter.id() == ACP_ADAPTER_ID || configured_agents.contains(adapter.id()) {
+            continue;
         }
+        let launch = default_launch_config(inner, adapter.id());
+        pending_probes.push(Box::pin(async move {
+            let (option, _) = probe_adapter_option_with_detection(
+                adapter.as_ref(),
+                adapter.id().to_owned(),
+                None,
+                None,
+                &launch,
+            )
+            .await;
+            option
+        }));
     }
 
     results.extend(join_all(pending_probes).await);
@@ -3688,7 +3408,10 @@ pub(crate) fn resolve_agent_instance(
     };
 
     let registry = inner.deps.scheduler.registry();
-    if let Some(entry) = stored.into_iter().find(|item| item.instance_id == trimmed) {
+    if let Some((entry, _)) = visible_agent_records(stored)
+        .into_iter()
+        .find(|(entry, _)| entry.instance_id == trimmed)
+    {
         if !registry.contains(&entry.agent_id) {
             return Err(RpcError::new(
                 ErrorCode::AgentUnavailable,
@@ -3696,6 +3419,14 @@ pub(crate) fn resolve_agent_instance(
             ));
         }
         let (launch_config, _) = build_launch_config_with_auth(inner, &entry)?;
+        if DefaultAgentSlot::find(trimmed).is_some_and(|slot| slot.preset_id.is_some())
+            && launch_config.binary_path.is_none()
+        {
+            return Err(RpcError::new(
+                ErrorCode::AgentUnavailable,
+                "所选主机没有安装此 Agent 的 CLI",
+            ));
+        }
         return Ok(ResolvedAgentInstance {
             agent_id: entry.agent_id,
             instance_id: entry.instance_id,
@@ -3705,50 +3436,11 @@ pub(crate) fn resolve_agent_instance(
         });
     }
 
-    // Auto-discovered built-in ACP preset (e.g. `opencode-acp`, `antigravity-acp`, `codex-acp`).
-    if registry.contains(ACP_ADAPTER_ID)
-        && let Some(preset) = find_acp_preset(trimmed).filter(|p| p.id == trimmed)
+    if trimmed != ACP_ADAPTER_ID
+        && DefaultAgentSlot::find(trimmed).is_none()
+        && registry.contains(trimmed)
     {
-        let transient = stored_record_from_preset(&preset);
-        let (launch_config, _) = build_launch_config_with_auth(inner, &transient)?;
-        return Ok(ResolvedAgentInstance {
-            agent_id: ACP_ADAPTER_ID.to_owned(),
-            instance_id: preset.id,
-            enabled: true,
-            default_model_id: None,
-            launch_config,
-        });
-    }
-
-    if registry.contains(trimmed) {
-        let mut launch_config = default_launch_config(inner, trimmed);
-        if trimmed == CLAUDE_ADAPTER_ID || trimmed == CODEX_ADAPTER_ID {
-            let empty_env = BTreeMap::new();
-            let empty_extra = Value::Object(Map::new());
-            if let Ok(resolved) =
-                inner
-                    .deps
-                    .instance_auth
-                    .resolve_instance_launch(&InstanceLaunchAuthInput {
-                        agent_id: trimmed,
-                        instance_id: trimmed,
-                        binary_path: None,
-                        launch_args: &[],
-                        config_dir: None,
-                        shadow_home: None,
-                        gcp_project: None,
-                        gcp_location: None,
-                        plain_env: &empty_env,
-                        secret_env: &empty_env,
-                        legacy_api_key: None,
-                        extra: &empty_extra,
-                    })
-            {
-                launch_config.env = resolved.env;
-                launch_config.env_remove = resolved.env_remove;
-                launch_config.account_fingerprint = Some(resolved.auth_fingerprint);
-            }
-        }
+        let launch_config = default_launch_config(inner, trimmed);
         return Ok(ResolvedAgentInstance {
             agent_id: trimmed.to_owned(),
             instance_id: trimmed.to_owned(),
@@ -3904,13 +3596,15 @@ async fn build_probed_stored_option_inner(
     launch_cfg: &AgentLaunchConfig,
     resolved_auth: Option<ResolvedInstanceLaunchAuth>,
 ) -> AgentInstanceOption {
+    let missing_default_cli = DefaultAgentSlot::find(&stored.instance_id)
+        .is_some_and(|slot| slot.preset_id.is_some() && launch_cfg.binary_path.is_none());
     let skip_ambient_probe = inner.deps.disable_ambient_cli_discovery
         && stored.binary_path.is_none()
         && matches!(
             stored.agent_id.as_str(),
             CLAUDE_ADAPTER_ID | CODEX_ADAPTER_ID | ACP_ADAPTER_ID
         );
-    let (mut option, detection) = if skip_ambient_probe {
+    let (mut option, detection) = if missing_default_cli || skip_ambient_probe {
         let detection = AgentDetection {
             available: false,
             reason: Some("未检测到本机 CLI，请安装后重新探测".to_owned()),
@@ -3976,28 +3670,16 @@ fn enrich_option_from_stored(
             .map(|p| p.id)
     });
 
-    let is_default_preset_slot = preset_id
-        .as_deref()
-        .is_some_and(|pid| pid == stored.instance_id);
-
+    let is_builtin = DefaultAgentSlot::find(&stored.instance_id).is_some();
+    option.customized = true;
     if let Some(info) = registry_info {
         option.origin = Some(AgentInstanceOrigin::Registry);
         option.registry_id = Some(info.registry_id);
         option.registry_version = Some(info.installed_version);
-        option.customized = true;
-    } else if (is_builtin_default_claude_id(&stored.instance_id)
-        && stored.agent_id == CLAUDE_ADAPTER_ID)
-        || (is_builtin_default_codex_id(&stored.instance_id) && stored.agent_id == CODEX_ADAPTER_ID)
-        || is_builtin_default_acp_preset_id(&stored.instance_id)
-    {
+    } else if is_builtin {
         option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
-        option.customized = true;
-    } else if is_default_preset_slot {
-        option.origin = Some(AgentInstanceOrigin::AutoDiscovered);
-        option.customized = true;
     } else {
         option.origin = Some(AgentInstanceOrigin::Custom);
-        option.customized = true;
     }
     option.preset_id = preset_id;
 
@@ -4032,6 +3714,10 @@ fn enrich_option_from_stored(
         option.can_sign_out = auth.can_sign_out;
     }
 
+    if is_builtin {
+        option.can_sign_in = false;
+        option.can_sign_out = false;
+    }
     option.config_summary = Some(build_agent_config_summary(stored, resolved_binary_path));
 }
 
@@ -4134,26 +3820,6 @@ fn load_stored_instances(
     Ok(records)
 }
 
-fn load_dismissed_presets(inner: &DesktopRpcInner) -> Result<HashSet<String>, RpcError> {
-    let outcome = inner.deps.settings_store.load().map_err(|err| {
-        RpcError::new(
-            ErrorCode::InternalError,
-            format!("failed to load settings.json: {err}"),
-        )
-    })?;
-    let list = outcome
-        .document
-        .get_typed::<Vec<String>>(KEY_DISMISSED_PRESETS)
-        .map_err(|err| {
-            RpcError::new(
-                ErrorCode::InternalError,
-                format!("failed to decode agents.dismissedPresets: {err}"),
-            )
-        })?
-        .unwrap_or_default();
-    Ok(list.into_iter().collect())
-}
-
 fn default_launch_config(inner: &DesktopRpcInner, instance_id: &str) -> AgentLaunchConfig {
     AgentLaunchConfig {
         instance_id: Some(instance_id.to_owned()),
@@ -4174,6 +3840,11 @@ fn build_launch_config_with_auth(
     inner: &DesktopRpcInner,
     stored: &StoredAgentInstanceConfig,
 ) -> Result<(AgentLaunchConfig, ResolvedInstanceLaunchAuth), RpcError> {
+    let binary_path = stored.binary_path.clone().or_else(|| {
+        (!inner.deps.disable_ambient_cli_discovery)
+            .then(|| default_acp_binary(&stored.instance_id, inner.deps.effective_path.as_deref()))
+            .flatten()
+    });
     let api_key = match &stored.secret_slot_id {
         Some(slot_id) => inner
             .deps
@@ -4209,7 +3880,7 @@ fn build_launch_config_with_auth(
         .resolve_instance_launch(&InstanceLaunchAuthInput {
             agent_id: &stored.agent_id,
             instance_id: &stored.instance_id,
-            binary_path: stored.binary_path.as_deref(),
+            binary_path: binary_path.as_deref(),
             launch_args: &stored.launch_args,
             config_dir: stored.config_dir.as_deref(),
             shadow_home: stored.shadow_home.as_deref(),
@@ -4224,7 +3895,7 @@ fn build_launch_config_with_auth(
 
     let cfg = AgentLaunchConfig {
         instance_id: Some(stored.instance_id.clone()),
-        binary_path: stored.binary_path.clone(),
+        binary_path,
         launch_args: resolved.launch_args.clone(),
         env: resolved.env.clone(),
         env_remove: resolved.env_remove.clone(),
@@ -4278,22 +3949,64 @@ pub(crate) fn stored_record_from_preset(preset: &AcpAgentPreset) -> StoredAgentI
     }
 }
 
-pub(crate) fn is_builtin_default_claude_id(id: &str) -> bool {
-    matches!(id, "claude" | "claude-default")
+fn default_agent_record(slot: DefaultAgentSlot) -> StoredAgentInstanceConfig {
+    let mut record = slot.preset_id.and_then(find_acp_preset).map_or_else(
+        || default_native_stored_record(slot.id, slot.agent_id),
+        |preset| stored_record_from_preset(&preset),
+    );
+    record.instance_id = slot.id.to_owned();
+    record.display_name = Some(slot.display_name.to_owned());
+    record.binary_path = None;
+    record.enabled = slot.enabled_by_default;
+    record
 }
 
-pub(crate) fn is_builtin_default_codex_id(id: &str) -> bool {
-    matches!(id, "codex" | "codex-default")
+fn effective_agent_record(stored: StoredAgentInstanceConfig) -> StoredAgentInstanceConfig {
+    let Some(slot) = DefaultAgentSlot::find(&stored.instance_id) else {
+        return stored;
+    };
+    let mut record = default_agent_record(slot);
+    record.enabled = stored.enabled;
+    record.display_name = stored.display_name.or(record.display_name);
+    record.accent_color = stored.accent_color;
+    record.default_model_id = stored.default_model_id;
+    record.custom_models = stored.custom_models;
+    record.hidden_models = stored.hidden_models;
+    record
 }
 
-fn builtin_default_native_adapter_id(id: &str) -> Option<&'static str> {
-    if is_builtin_default_claude_id(id) {
-        Some(CLAUDE_ADAPTER_ID)
-    } else if is_builtin_default_codex_id(id) {
-        Some(CODEX_ADAPTER_ID)
-    } else {
-        None
+pub(crate) fn visible_agent_records(
+    stored: Vec<StoredAgentInstanceConfig>,
+) -> Vec<(StoredAgentInstanceConfig, bool)> {
+    let mut records: Vec<_> = stored
+        .into_iter()
+        .filter(|entry| !is_legacy_bare_acp_placeholder(entry))
+        .map(|entry| (effective_agent_record(entry), true))
+        .collect();
+    for slot in DefaultAgentSlot::ALL
+        .into_iter()
+        .filter(|slot| slot.enabled_by_default)
+    {
+        if !records
+            .iter()
+            .any(|(record, _)| record.instance_id == slot.id)
+        {
+            records.push((default_agent_record(slot), false));
+        }
     }
+    records
+}
+
+pub(crate) fn default_acp_binary(
+    instance_id: &str,
+    effective_path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let slot = DefaultAgentSlot::find(instance_id)?;
+    slot.preset_id?;
+    let path = effective_path
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var_os("PATH"));
+    find_executable_in_path(slot.cli, path.as_deref())
 }
 
 fn default_native_stored_record(instance_id: &str, agent_id: &str) -> StoredAgentInstanceConfig {
@@ -4318,24 +4031,6 @@ fn default_native_stored_record(instance_id: &str, agent_id: &str) -> StoredAgen
         secret_env_keys: Vec::new(),
         extra: Value::Object(Map::new()),
     }
-}
-
-/// Canonical built-in ACP preset IDs promoted to permanent `BuiltinDefault` slots (RFC 07 §4.1).
-/// Both `claude-acp` and `codex-acp` are intentionally excluded so they do not duplicate
-/// native `claude` (`ClaudeAdapter`) and native `codex` (`CodexAdapter` over `codex app-server`).
-pub(crate) fn is_builtin_default_acp_preset_id(id: &str) -> bool {
-    matches!(
-        id,
-        "opencode-acp" | "antigravity-acp" | "kiro-acp" | "goose-acp"
-    )
-}
-
-/// True for any permanent `BuiltinDefault` Agent slot (native `claude`, native `codex`,
-/// or canonical ACP presets).
-pub(crate) fn is_builtin_default_slot_id(id: &str) -> bool {
-    is_builtin_default_claude_id(id)
-        || is_builtin_default_codex_id(id)
-        || is_builtin_default_acp_preset_id(id)
 }
 
 fn has_acp_launch_spec(entry: &StoredAgentInstanceConfig) -> bool {
@@ -4375,22 +4070,6 @@ pub(crate) fn extract_preset_id(extra: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-}
-
-pub(crate) fn registry_matches_preset(registry_id: &str, preset_id: &str) -> bool {
-    let reg = registry_id.trim().to_ascii_lowercase();
-    match preset_id {
-        "codex-acp" => matches!(reg.as_str(), "codex-acp" | "codex"),
-        "claude-acp" => matches!(reg.as_str(), "claude-acp" | "claude-agent-acp" | "claude"),
-        "opencode-acp" => matches!(reg.as_str(), "opencode" | "opencode-acp" | "opencode-v2"),
-        "antigravity-acp" => matches!(
-            reg.as_str(),
-            "antigravity-acp" | "antigravity" | "google-antigravity" | "agy"
-        ),
-        "goose-acp" => matches!(reg.as_str(), "goose" | "goose-acp"),
-        "kiro-acp" => matches!(reg.as_str(), "kiro" | "kiro-cli" | "kiro-acp"),
-        _ => reg == preset_id,
-    }
 }
 
 enum FieldPatch<T> {

@@ -125,6 +125,12 @@ pub(crate) async fn run_start(
         .unwrap_or_else(|| thread.default_agent_id.clone());
 
     let resolved_agent = resolve_agent_instance(inner, &target_instance_key)?;
+    if !resolved_agent.enabled {
+        return Err(RpcError::new(
+            ErrorCode::AgentUnavailable,
+            "会话选择的 Agent 实例当前未启用",
+        ));
+    }
 
     let committed_attachments = if parsed.attachment_ids.is_empty() {
         Vec::new()

@@ -2135,6 +2135,17 @@ mod tests {
         let (_dir, mut runtime) = boot_test_host(adapter).await;
         let mobile_peer = test_mobile_peer();
 
+        let _: pigcode_protocol::methods::AgentConfigureResult = call_desktop_ok(
+            &runtime,
+            desktop_only::AGENT_CONFIGURE,
+            Some(&serde_json::json!({
+                "instanceId": "mock",
+                "agentId": "mock",
+                "config": { "enabled": true }
+            })),
+        )
+        .await;
+
         let created: BotCreateResult = call_desktop_ok(
             &runtime,
             desktop_only::BOT_CREATE,

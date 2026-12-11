@@ -2329,7 +2329,7 @@ pub(crate) fn sample_effort_options(levels: &[&str]) -> Vec<ModelEffortOption> {
 }
 
 /// Concrete Agent instance item inside Settings -> Agent (T3 Code per-instance model).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AgentConfigItem {
     pub id: String,
     pub agent_id: String,

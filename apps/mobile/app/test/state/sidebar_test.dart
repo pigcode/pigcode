@@ -395,7 +395,7 @@ void main() {
         final staleDraft = await draftFuture;
         final staleArchive = await archiveFuture;
         expect(stalePin?.id, equals('th-host-a'));
-        expect(staleDraft?.defaultInstanceId, equals('claude-default'));
+        expect(staleDraft, isNull);
         expect(staleArchive, isNull);
 
         final stateB = container.read(sidebarProvider);

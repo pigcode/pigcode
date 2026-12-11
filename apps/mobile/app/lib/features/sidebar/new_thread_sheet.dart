@@ -28,6 +28,10 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   String? _selectedInstanceId;
   String? _selectedModelId;
   String? _selectedEffort;
+  ThreadDraftOptionsResult? _projectDraftOptions;
+  HostId? _draftHostId;
+  int _draftRequest = 0;
+  bool _pickedInstance = false;
   final Map<String, String?> _modelEffortPrefs = <String, String?>{};
   final List<StagedImageAttachment> _stagedAttachments =
       <StagedImageAttachment>[];
@@ -46,17 +50,44 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
         (projects.isNotEmpty ? projects.first.id : null);
     _applyDraftOptionsDefaults(sidebar.draftOptions);
 
-    Future<void>.microtask(() async {
-      final loaded = await ref
-          .read(sidebarProvider.notifier)
-          .loadDraftOptions();
-      if (mounted && loaded != null) {
-        setState(() {
-          _applyDraftOptionsDefaults(loaded);
-        });
+    unawaited(Future<void>.microtask(_loadProjectDraftOptions));
+  }
+
+  Future<void> _loadProjectDraftOptions() async {
+    final request = ++_draftRequest;
+    final requestedHost = ref.read(connectionProvider).activeHostId;
+    final loaded = await ref
+        .read(sidebarProvider.notifier)
+        .loadDraftOptions(projectId: _selectedProjectId);
+    if (!mounted || request != _draftRequest || loaded == null) {
+      return;
+    }
+    setState(() {
+      _projectDraftOptions = loaded;
+      _draftHostId = requestedHost;
+      if (!_pickedInstance) {
+        _selectedInstanceId = null;
+        _selectedModelId = loaded.defaultModelId;
       }
+      _applyDraftOptionsDefaults(loaded);
     });
   }
+
+  ThreadDraftOptionsResult? _draftOptionsFor(SidebarState sidebar) {
+    final activeHost = ref.read(connectionProvider).activeHostId;
+    if (sidebar.hostId != activeHost) {
+      return null;
+    }
+    return _draftHostId == activeHost
+        ? _projectDraftOptions ?? sidebar.draftOptions
+        : sidebar.draftOptions;
+  }
+
+  static bool _isSelectable(AgentInstanceOption instance) =>
+      instance.enabled &&
+      instance.available &&
+      instance.authState != AgentAuthState.unauthenticated &&
+      instance.authState != AgentAuthState.needsReauth;
 
   @override
   void dispose() {
@@ -71,31 +102,33 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
     AgentInstanceOption? selected;
     if (_selectedInstanceId != null) {
       for (final inst in options.instances) {
-        if (inst.id == _selectedInstanceId) {
+        if (inst.id == _selectedInstanceId && _isSelectable(inst)) {
           selected = inst;
           break;
         }
       }
     }
     selected ??= _findDefaultInstance(options);
-    _selectedInstanceId = selected.id;
-    _syncFieldsForInstance(selected);
+    _selectedInstanceId = selected?.id;
+    if (selected != null) {
+      _syncFieldsForInstance(selected);
+    }
   }
 
-  AgentInstanceOption _findDefaultInstance(ThreadDraftOptionsResult options) {
+  AgentInstanceOption? _findDefaultInstance(ThreadDraftOptionsResult options) {
     if (options.defaultInstanceId != null) {
       for (final inst in options.instances) {
-        if (inst.id == options.defaultInstanceId) {
+        if (inst.id == options.defaultInstanceId && _isSelectable(inst)) {
           return inst;
         }
       }
     }
     for (final inst in options.instances) {
-      if (inst.available) {
+      if (_isSelectable(inst)) {
         return inst;
       }
     }
-    return options.instances.first;
+    return null;
   }
 
   static String _effortPrefKey(String instanceId, String modelId) =>
@@ -195,7 +228,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
       return null;
     }
     for (final inst in options.instances) {
-      if (inst.id == _selectedInstanceId) {
+      if (inst.id == _selectedInstanceId && _isSelectable(inst)) {
         return inst;
       }
     }
@@ -328,9 +361,12 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
         (text.isEmpty && uploadedIds.isEmpty)) {
       return;
     }
-    final currentInstance = _currentInstance(
-      ref.read(sidebarProvider).draftOptions,
-    );
+    final sidebar = ref.read(sidebarProvider);
+    final currentInstance = _currentInstance(_draftOptionsFor(sidebar));
+    if (currentInstance == null ||
+        !sidebar.activeProjects.any((project) => project.id == projectId)) {
+      return;
+    }
     final currentModel = _currentModel(currentInstance);
     final result = await ref
         .read(sidebarProvider.notifier)
@@ -354,8 +390,10 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
     final c = PigcodeColors.of(context);
     final sidebar = ref.watch(sidebarProvider);
     final projects = sidebar.activeProjects;
-    final options = sidebar.draftOptions;
-    final instances = options?.instances ?? const <AgentInstanceOption>[];
+    final options = _draftOptionsFor(sidebar);
+    final instances =
+        options?.instances.where(_isSelectable).toList() ??
+        const <AgentInstanceOption>[];
     final currentInstance = _currentInstance(options);
     final models = currentInstance?.models ?? const <AgentModelOption>[];
     final currentModel = _currentModel(currentInstance);
@@ -379,7 +417,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
         !sidebar.isCreatingThread &&
         !hasUploading &&
         _selectedProjectId != null &&
-        _selectedInstanceId != null &&
+        currentInstance != null &&
         (_promptController.text.trim().isNotEmpty || hasReadyAttachments);
 
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
@@ -476,7 +514,12 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                         onChanged: (value) {
                           setState(() {
                             _selectedProjectId = value;
+                            _projectDraftOptions = null;
+                            _pickedInstance = false;
+                            _selectedInstanceId = null;
+                            _selectedModelId = null;
                           });
+                          unawaited(_loadProjectDraftOptions());
                         },
                       ),
                       const PigcodeHairline(),
@@ -523,6 +566,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                           );
                           setState(() {
                             _saveEffortPref(currentInstance);
+                            _pickedInstance = true;
                             _selectedInstanceId = value;
                             _syncFieldsForInstance(matched);
                           });
@@ -552,6 +596,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                           onChanged: (value) {
                             setState(() {
                               _saveEffortPref(currentInstance);
+                              _pickedInstance = true;
                               _selectedModelId = value;
                               _reconcileEffortForModel(currentInstance);
                             });

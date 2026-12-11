@@ -374,6 +374,18 @@ pub(crate) async fn acp_registry_install(
     params: Option<Value>,
 ) -> RpcResult {
     let parsed: AcpRegistryInstallParams = decode_required_params(params)?;
+    if parsed
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .and_then(pigcode_protocol::domain::DefaultAgentSlot::find)
+        .is_some()
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "ACP 目录需要独立实例 ID",
+        ));
+    }
     let Some(adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) else {
         return Err(RpcError::new(
             ErrorCode::AgentUnavailable,

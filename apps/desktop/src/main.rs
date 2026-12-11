@@ -12760,8 +12760,8 @@ new file mode 100644
         });
         rt.frame(0.1);
         assert!(
-            rt.find("agent-delete-codex").is_some(),
-            "non-builtin ACP must have delete/uninstall when selected"
+            rt.find("agent-delete-codex").is_none(),
+            "the default Codex slot is protected"
         );
         rt.update(|s, _| {
             s.open_add_agent_wizard();
@@ -14001,13 +14001,21 @@ new file mode 100644
             "blank API key on save must preserve existing secret"
         );
 
-        // 6. Codex Per-Instance Auth: Shadow Home row + device-code flow (`agent-auth-user-code`).
+        // Independent Codex instances expose the device-code flow.
         rt.update(|s, _| {
-            if let Some(c) = s.settings.agents.iter_mut().find(|a| a.id == "codex") {
-                c.models.clear();
-            }
-            s.select_agent_instance("codex");
-            s.start_agent_auth("codex");
+            let mut work = s
+                .settings
+                .agents
+                .iter()
+                .find(|a| a.id == "codex")
+                .unwrap()
+                .clone();
+            work.id = "codex-work".into();
+            work.origin = Some(pigcode_protocol::AgentInstanceOrigin::Custom);
+            work.models.clear();
+            s.settings.agents.push(work);
+            s.select_agent_instance("codex-work");
+            s.start_agent_auth("codex-work");
         });
         rt.frame(0.4);
         assert!(rt.find("agent-detail-shadow-home-row").is_some());
@@ -14318,7 +14326,7 @@ new file mode 100644
         );
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
-            s.select_agent_instance("claude");
+            s.select_agent_instance("claude-glm");
             s.settings.agent_detail.advanced_open = true;
             s.add_agent_detail_env_row();
         });
@@ -15135,8 +15143,7 @@ new file mode 100644
             "sample registry entries must not contain Gemini CLI or (ACP) suffix"
         );
 
-        // 3. AutoDiscovered default `opencode` has `+ 多开` and NO delete button; `opencode-company`
-        //    (Custom) has both `+ 多开` and `删除`.
+        // Both independent OpenCode instances expose multiple-instance and delete actions.
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
             s.select_agent_instance("opencode");
@@ -15144,8 +15151,8 @@ new file mode 100644
         rt.frame(0.05);
         assert!(rt.find("agent-detail-duplicate-opencode").is_some());
         assert!(
-            rt.find("agent-delete-opencode").is_none(),
-            "AutoDiscovered default instance must not expose delete button"
+            rt.find("agent-delete-opencode").is_some(),
+            "the independent OpenCode instance can be deleted"
         );
 
         rt.update(|s, _| {

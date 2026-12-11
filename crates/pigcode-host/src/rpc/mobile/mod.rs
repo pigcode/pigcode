@@ -29,7 +29,9 @@ use pigcode_protocol::bots::{
     BotItemChangedParams, BotLearningChangedParams, BotRoutineRunChangedParams,
     BotTaskChangedParams,
 };
-use pigcode_protocol::domain::{AttachmentId, DeviceRole, HostEvent, HostId, ThreadId};
+use pigcode_protocol::domain::{
+    AgentAuthState, AgentDefaultsConfig, AttachmentId, DeviceRole, HostEvent, HostId, ThreadId,
+};
 use pigcode_protocol::methods::{
     CapabilitiesChangedParams, HostStatusResult, McpListParams, McpListResult,
     ProjectChangedParams, RequestPendingParams, RequestResolvedParams, SkillListParams,
@@ -89,6 +91,7 @@ pub struct AgentInstanceConfig {
     pub default_model_id: Option<String>,
     pub accent_color: Option<String>,
     pub preset_id: Option<String>,
+    pub auth_state: Option<AgentAuthState>,
     pub launch_config: AgentLaunchConfig,
 }
 
@@ -108,6 +111,7 @@ impl AgentInstanceConfig {
             default_model_id: None,
             accent_color: None,
             preset_id: None,
+            auth_state: None,
             launch_config,
         }
     }
@@ -152,6 +156,7 @@ impl Default for MobileRpcConfig {
 pub(crate) struct InstanceCatalog {
     pub(crate) instances: Vec<AgentInstanceConfig>,
     pub(crate) default_instance_id: Option<String>,
+    pub(crate) host_defaults: Option<AgentDefaultsConfig>,
 }
 
 #[derive(Default)]
@@ -343,6 +348,7 @@ impl MobileRpcDispatcher {
             catalog: RwLock::new(InstanceCatalog {
                 instances: config.instances,
                 default_instance_id: config.default_instance_id,
+                host_defaults: None,
             }),
             mcp_manager: RwLock::new(initial_mcp_manager),
             skills_manager: RwLock::new(initial_skills_manager),
@@ -388,6 +394,20 @@ impl MobileRpcDispatcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.instances = instances;
         guard.default_instance_id = default_instance_id;
+    }
+
+    pub(crate) fn set_host_agent_catalog(
+        &self,
+        instances: Vec<AgentInstanceConfig>,
+        defaults: AgentDefaultsConfig,
+    ) {
+        let mut catalog = self
+            .inner
+            .catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        catalog.instances = instances;
+        catalog.host_defaults = Some(defaults);
     }
 
     /// Returns a snapshot of the currently synced Agent instance catalog.
@@ -782,7 +802,9 @@ impl MobileRpcDispatcher {
             shared::THREAD_LIST_SUBAGENTS => {
                 sidebar::handle_thread_list_subagents(self, id, params).await
             }
-            shared::THREAD_DRAFT_OPTIONS => sidebar::handle_thread_draft_options(self, id).await,
+            shared::THREAD_DRAFT_OPTIONS => {
+                sidebar::handle_thread_draft_options(self, id, params).await
+            }
             shared::THREAD_CREATE => thread::handle_thread_create(self, peer, id, params).await,
             shared::THREAD_UPDATE => thread::handle_thread_update(self, id, params).await,
             shared::THREAD_SUBSCRIBE => {

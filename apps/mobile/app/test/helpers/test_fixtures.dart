@@ -136,6 +136,7 @@ ThreadDraftOptionsResult buildTestDraftOptions() {
         agentId: 'claude',
         displayName: 'Claude Code',
         available: true,
+        enabled: true,
         defaultModelId: 'claude-sonnet-4-5',
         supportsPlanMode: true,
         models: <AgentModelOption>[

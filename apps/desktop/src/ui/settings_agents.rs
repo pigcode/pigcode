@@ -8,6 +8,7 @@
 //! - `+ 添加 Agent` / `+ 多开` open the centered T3 Code step-by-step Modal Wizard (`w(560.0)`):
 //!   `1 选择类型` › `2 命名与标识` › `3 认证与配置` (› `4 登录认证` for seamless in-modal OAuth).
 
+use pigcode_protocol::domain::DefaultAgentSlot;
 use pigcode_protocol::{
     AcpDistributionKind, AcpProbeResult, AcpRegistryEntry, AgentAuthPhase, AgentAuthState,
     AgentInstanceOrigin, AgentVersionStatus,
@@ -179,11 +180,10 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .gap(3.0)
                 .child(text("Agent").font(t.ty_page_title).color(t.text_primary))
                 .child(
-                    text(
-                        "管理已安装的 Agent 实例、独立登录凭证、版本更新、模型偏好与官方 ACP 目录",
-                    )
-                    .font(t.ty_caption)
-                    .color(t.text_secondary),
+                    text("管理主机上的 Agent 实例和模型")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .wrap(),
                 ),
         )
         .child(header_btns);
@@ -487,12 +487,13 @@ fn build_agent_detail_pane(
     };
 
     let cursor = t.interactive_cursor();
-    let is_builtin = matches!(agent.origin, Some(AgentInstanceOrigin::BuiltinDefault))
-        || matches!(agent.id.as_str(), "claude" | "claude-default");
-    let is_autodiscovered =
-        !is_builtin && matches!(agent.origin, Some(AgentInstanceOrigin::AutoDiscovered));
-    let is_registry =
-        matches!(agent.origin, Some(AgentInstanceOrigin::Registry)) || agent.registry_id.is_some();
+    let is_builtin = DefaultAgentSlot::find(&agent.id).is_some();
+    let remove_registry_files =
+        agent.registry_id.as_ref().is_some_and(|registry_id| {
+            !state.settings.agents.iter().any(|other| {
+                other.id != agent.id && other.registry_id.as_ref() == Some(registry_id)
+            })
+        });
     let probing = state.settings.agent_probing_ids.contains(&agent.id);
     let probe = state.settings.agent_probes.get(&agent.id);
 
@@ -600,7 +601,7 @@ fn build_agent_detail_pane(
             .key(format!("agent-enable-switch-{}", agent.id)),
     );
 
-    if is_builtin || is_autodiscovered {
+    if is_builtin {
         if agent.customized {
             header_actions = header_actions.child(quiet_text_btn(
                 format!("agent-reset-{}", agent.id),
@@ -614,13 +615,13 @@ fn build_agent_detail_pane(
         header_actions = header_actions
             .child(pill_primary_btn(
                 format!("agent-delete-confirm-{}", agent.id),
-                if is_registry {
+                if remove_registry_files {
                     "确认卸载"
                 } else {
                     "确认删除"
                 },
                 t,
-                move |s| s.reset_or_delete_agent(&id_delete_confirm, is_registry),
+                move |s| s.reset_or_delete_agent(&id_delete_confirm, remove_registry_files),
             ))
             .child(quiet_text_btn(
                 format!("agent-delete-cancel-{}", agent.id),
@@ -632,7 +633,11 @@ fn build_agent_detail_pane(
     } else {
         header_actions = header_actions.child(quiet_text_btn(
             format!("agent-delete-{}", agent.id),
-            if is_registry { "卸载" } else { "删除" },
+            if remove_registry_files {
+                "卸载"
+            } else {
+                "删除"
+            },
             t.danger,
             t,
             move |s| {
@@ -723,6 +728,34 @@ fn build_agent_auth_section(
     t: &PigcodeTheme,
     cursor: rune::Cursor,
 ) -> Option<El> {
+    if let Some(slot) = DefaultAgentSlot::find(&agent.id) {
+        let description = if !agent.installed {
+            format!("请在所选主机安装 {} 后重新扫描。", slot.cli)
+        } else if matches!(
+            agent.auth_state,
+            Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+        ) {
+            format!("请在所选主机的 {} 中完成登录后重新扫描。", slot.cli)
+        } else {
+            "账号和运行配置由所选主机的 CLI 管理。".to_owned()
+        };
+        let status = agent.auth_summary.as_deref().unwrap_or("跟随主机 CLI");
+        let section = settings_flat_row(
+            "跟随主机 CLI",
+            description,
+            text(status)
+                .max_w(180.0)
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+            t,
+        );
+        return Some(
+            settings_group_section("认证与登录", None, section, t)
+                .key("settings-agent-auth-section"),
+        );
+    }
+
     let provider = MultiInstanceProvider::from_agent(agent)?;
     if !matches!(
         provider,
@@ -1753,9 +1786,9 @@ fn build_agent_identity_section(
         .w_full()
         .child(settings_flat_row(
             "显示名称",
-            "在侧栏、消息栏与模型选择器中展示的实例名称",
+            "显示在侧栏和模型选择器",
             settings_field_input(
-                Some(240.0),
+                Some(170.0),
                 8.0,
                 &state.settings.agent_detail.display_name_edit,
                 "实例显示名称",
@@ -1768,7 +1801,7 @@ fn build_agent_identity_section(
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "标识色",
-            "多开并行时作为图标右下角徽标色，在侧栏、消息栏与模型选择器中区分实例",
+            "区分同一 Agent 的多个实例",
             dots,
             t,
         ));
@@ -2676,6 +2709,38 @@ fn build_agent_launch_section(
     t: &PigcodeTheme,
     cursor: rune::Cursor,
 ) -> El {
+    if let Some(slot) = DefaultAgentSlot::find(&agent.id) {
+        let mut section = settings_flat_row(
+            "CLI 路径",
+            agent.resolved_binary_path.as_deref().unwrap_or(slot.cli),
+            el(),
+            t,
+        );
+        if let Some(error) = &state.settings.agent_detail.error {
+            section = col().w_full().child(section).child(
+                text(error.clone())
+                    .font(t.ty_caption)
+                    .color(t.danger)
+                    .wrap()
+                    .px(16.0)
+                    .py(8.0),
+            );
+        }
+        return settings_group_section(
+            "启动与环境",
+            Some(pill_secondary_btn(
+                "settings-save-agent-btn",
+                "保存名称",
+                None,
+                false,
+                t,
+                |s| s.save_agent_launch_config(),
+            )),
+            section,
+            t,
+        )
+        .key("settings-agent-launch-section");
+    }
     let draft = &state.settings.agent_detail;
     let is_acp = agent.agent_id == "acp";
     let dirty = state.is_agent_detail_dirty();
@@ -3050,7 +3115,9 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                 .child(icon(&icons::CLOSE, 14.0).color(t.text_secondary)),
         ));
 
-    let breadcrumb = build_wizard_breadcrumb(state, t, cursor);
+    let breadcrumb = (wizard.launched_from_duplicate
+        || wizard.step != AddAgentWizardStep::SelectType)
+        .then(|| build_wizard_breadcrumb(state, t, cursor));
 
     let (step_body, footer) = match wizard.step {
         AddAgentWizardStep::SelectType => build_wizard_step_select_type(state, t, cursor),
@@ -3063,7 +3130,7 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
         .key("add-agent-wizard-body")
         .w_full()
         .child(header)
-        .child(breadcrumb)
+        .children(breadcrumb)
         .child(hairline(t.hairline).w_full())
         .child(col().w_full().px(22.0).py(18.0).gap(14.0).child(step_body))
         .child(hairline(t.hairline).w_full())
@@ -3290,6 +3357,37 @@ fn build_wizard_step_select_type(
                 .child(make_tile(MultiInstanceProvider::GRID_ORDER[3])),
         );
 
+    let mut optional_rows = col().w_full();
+    let extra_slots = DefaultAgentSlot::ALL.into_iter().filter(|slot| {
+        !MultiInstanceProvider::GRID_ORDER
+            .into_iter()
+            .any(|provider| {
+                slot.agent_id == provider.agent_id() && slot.preset_id == provider.preset_id()
+            })
+    });
+    for (index, slot) in extra_slots.enumerate() {
+        if index > 0 {
+            optional_rows = optional_rows.child(hairline(t.hairline).w_full());
+        }
+        let active = state
+            .settings
+            .agents
+            .iter()
+            .any(|agent| agent.id == slot.id && agent.enabled);
+        optional_rows = optional_rows.child(settings_flat_row(
+            slot.display_name,
+            "跟随主机 CLI",
+            pill_secondary_btn(
+                format!("wizard-activate-{}", slot.id),
+                if active { "查看" } else { "启用" },
+                None,
+                false,
+                t,
+                move |s| s.activate_default_agent(slot),
+            ),
+            t,
+        ));
+    }
     let more_open = wizard.more_sources_open;
     let more_toggle = instant_interactive(
         row()
@@ -3327,12 +3425,18 @@ fn build_wizard_step_select_type(
         .w_full()
         .gap(12.0)
         .child(
-            text("选择要添加的 Agent 类型，每个实例均可独立命名、着色并隔离凭证")
+            text("选择使用主机 CLI 的默认实例")
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .wrap(),
         )
         .child(grid)
+        .child(settings_group_section(
+            "其他主机 CLI",
+            None,
+            optional_rows,
+            t,
+        ))
         .child(hairline(t.hairline).w_full())
         .child(more_toggle);
 
@@ -3372,10 +3476,41 @@ fn build_wizard_step_select_type(
         ))
         .child(el().grow(1.0));
 
-    if !showing_custom_cmd {
+    if !showing_custom_cmd && wizard.launched_from_duplicate {
         footer = footer.child(pill_primary_btn("wizard-next-btn", "下一步", t, |s| {
             s.wizard_advance_from_select_type()
         }));
+    } else if !showing_custom_cmd {
+        let slot = DefaultAgentSlot::ALL.into_iter().find(|slot| {
+            slot.agent_id == selected.agent_id() && slot.preset_id == selected.preset_id()
+        });
+        if let Some(slot) = slot {
+            let active = state
+                .settings
+                .agents
+                .iter()
+                .any(|agent| agent.id == slot.id && agent.enabled);
+            if active {
+                footer = footer.child(pill_secondary_btn(
+                    "wizard-new-independent-btn",
+                    "多开",
+                    None,
+                    false,
+                    t,
+                    |s| s.wizard_advance_from_select_type(),
+                ));
+            }
+            footer = footer.child(pill_primary_btn(
+                "wizard-next-btn",
+                if active {
+                    "查看默认实例"
+                } else {
+                    "启用默认实例"
+                },
+                t,
+                move |s| s.activate_default_agent(slot),
+            ));
+        }
     }
 
     (body, footer)

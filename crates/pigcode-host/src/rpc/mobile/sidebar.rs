@@ -7,14 +7,15 @@ use pigcode_protocol::PROTOCOL_VERSION;
 use pigcode_protocol::domain::{AgentInstanceOption, DeviceRole};
 use pigcode_protocol::methods::{
     HostStatusResult, ProjectListParams, ProjectListResult, RelayAcknowledgeParams,
-    ThreadDraftOptionsResult, ThreadListParams, ThreadListResult, ThreadListSubagentsParams,
-    ThreadListSubagentsResult,
+    ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadListParams, ThreadListResult,
+    ThreadListSubagentsParams, ThreadListSubagentsResult,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError, RpcMessage};
 use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::agents::{AgentDetection, AgentLaunchConfig, build_instance_option};
+use crate::rpc::desktop::management::resolve_new_thread_selection;
 use crate::storage::{ProjectListQuery, ThreadListQuery};
 use crate::transport::AuthenticatedPeer;
 
@@ -207,7 +208,12 @@ pub(crate) async fn handle_thread_list_subagents(
 pub(crate) async fn handle_thread_draft_options(
     dispatcher: &MobileRpcDispatcher,
     id: String,
+    params: Option<Value>,
 ) -> RpcMessage {
+    let parsed: ThreadDraftOptionsParams = match parse_optional_params(&id, params) {
+        Ok(parsed) => parsed,
+        Err(error) => return error,
+    };
     let inner = dispatcher.inner();
     let catalog = inner
         .catalog
@@ -216,16 +222,17 @@ pub(crate) async fn handle_thread_draft_options(
         .clone();
 
     let registry = inner.scheduler.registry();
-    let configs: Vec<AgentInstanceConfig> = if catalog.instances.is_empty() {
-        registry
-            .list()
-            .into_iter()
-            .filter(|adapter| adapter.id() != crate::agents::acp::ACP_ADAPTER_ID)
-            .map(|adapter| AgentInstanceConfig::new(adapter.id(), adapter.id()))
-            .collect()
-    } else {
-        catalog.instances
-    };
+    let configs: Vec<AgentInstanceConfig> =
+        if catalog.instances.is_empty() && catalog.host_defaults.is_none() {
+            registry
+                .list()
+                .into_iter()
+                .filter(|adapter| adapter.id() != crate::agents::acp::ACP_ADAPTER_ID)
+                .map(|adapter| AgentInstanceConfig::new(adapter.id(), adapter.id()))
+                .collect()
+        } else {
+            catalog.instances
+        };
 
     let disable_ambient = inner.disable_ambient_cli_discovery;
     let probe_futs = configs.into_iter().map(|cfg| async move {
@@ -310,6 +317,10 @@ pub(crate) async fn handle_thread_draft_options(
             );
             option.accent_color = cfg.accent_color;
             option.preset_id = cfg.preset_id;
+            option.auth_state = crate::capabilities::instance_auth::cli_account_state(
+                cfg.auth_state,
+                detection.auth.as_ref(),
+            );
             option.for_role(DeviceRole::Mobile)
         } else {
             AgentInstanceOption {
@@ -344,6 +355,23 @@ pub(crate) async fn handle_thread_draft_options(
     });
     let instances = futures_util::future::join_all(probe_futs).await;
 
+    if let Some(defaults) = catalog.host_defaults {
+        let selection = resolve_new_thread_selection(
+            &instances,
+            &defaults,
+            parsed.project_id.as_ref().map(|id| id.0.as_str()),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        return rpc_ok(
+            id,
+            &ThreadDraftOptionsResult {
+                instances,
+                default_instance_id: selection.instance_id,
+                default_model_id: selection.model_id,
+                fallback_notice: selection.fallback_notice,
+            },
+        );
+    }
     let default_instance_id = catalog
         .default_instance_id
         .filter(|target| instances.iter().any(|inst| &inst.id == target))
@@ -404,7 +432,7 @@ pub(crate) fn resolve_instance(
         });
     }
 
-    if registry.contains(trimmed) {
+    if catalog.host_defaults.is_none() && registry.contains(trimmed) {
         let launch_config = AgentLaunchConfig {
             instance_id: Some(trimmed.to_owned()),
             ..AgentLaunchConfig::default()

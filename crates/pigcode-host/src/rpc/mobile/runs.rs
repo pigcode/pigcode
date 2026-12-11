@@ -122,8 +122,22 @@ pub(crate) async fn handle_run_start(
         return rpc_err(id, ErrorCode::Conflict, "会话已归档，无法继续运行");
     }
 
-    let (agent_id, instance_id, launch_config) = match parsed.instance_id.as_deref() {
-        Some(requested_instance_id) => match resolve_instance(dispatcher, requested_instance_id) {
+    let host_catalog = inner
+        .catalog
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .host_defaults
+        .is_some();
+    let requested_instance = parsed.instance_id.as_deref().or_else(|| {
+        host_catalog.then(|| {
+            thread
+                .default_instance_id
+                .as_deref()
+                .unwrap_or(thread.default_agent_id.as_str())
+        })
+    });
+    let (agent_id, instance_id, launch_config) = match requested_instance {
+        Some(instance) => match resolve_instance(dispatcher, instance) {
             Ok(resolved) => (
                 Some(resolved.agent_id),
                 Some(resolved.instance_id),

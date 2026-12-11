@@ -540,7 +540,9 @@ final class SidebarNotifier extends Notifier<SidebarState> {
   }
 
   /// Fetches available Agent instances and models via `thread.draftOptions`.
-  Future<ThreadDraftOptionsResult?> loadDraftOptions() async {
+  Future<ThreadDraftOptionsResult?> loadDraftOptions({
+    ProjectId? projectId,
+  }) async {
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final requestHostId =
         state.hostId ?? ref.read(connectionProvider).activeHostId;
@@ -554,12 +556,18 @@ final class SidebarNotifier extends Notifier<SidebarState> {
       );
     }
     try {
-      final options = await rpc.threadDraftOptions();
-      if (_disposed || state.hostId != requestHostId) {
-        return options;
+      final options = await rpc.threadDraftOptions(
+        params: projectId == null
+            ? null
+            : ThreadDraftOptionsParams(projectId: projectId),
+      );
+      if (_disposed ||
+          state.hostId != requestHostId ||
+          ref.read(connectionProvider).activeHostId != requestHostId) {
+        return null;
       }
       state = state.copyWith(
-        draftOptions: options,
+        draftOptions: projectId == null ? options : state.draftOptions,
         isLoadingDraftOptions: false,
       );
       return options;

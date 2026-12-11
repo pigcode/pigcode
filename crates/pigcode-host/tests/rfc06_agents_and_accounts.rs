@@ -36,7 +36,7 @@ use pigcode_host::rpc::{
     RoleRpcDispatcher, load_mobile_agent_instances,
 };
 use pigcode_host::settings::SettingsStore;
-use pigcode_host::storage::StorageHandle;
+use pigcode_host::storage::{NewThread, StorageHandle};
 use pigcode_host::transport::{
     AuthenticatedPeer, PeerMessageSender, ReadySessionHandler, TransportConfig, TransportService,
 };
@@ -46,11 +46,10 @@ use pigcode_protocol::domain::{
     DeviceId, DevicePlatform, DeviceRole, PermissionMode,
 };
 use pigcode_protocol::methods::{
-    AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
-    AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
-    AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
-    AgentProbeResult, ProjectAddParams, ProjectAddResult, ThreadCreateParams,
-    ThreadDraftOptionsResult, desktop_only, shared,
+    AgentAuthLogoutParams, AgentAuthLogoutResult, AgentAuthRespondParams, AgentAuthStartParams,
+    AgentAuthStatusParams, AgentConfigureParams, AgentConfigureResult, AgentDeleteParams,
+    AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult, ProjectAddParams,
+    ProjectAddResult, ThreadCreateParams, ThreadDraftOptionsResult, desktop_only, shared,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError, RpcFailure, RpcMessage, RpcRequest};
 use serde::de::DeserializeOwned;
@@ -319,33 +318,18 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
 
     let initial: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    assert_eq!(
-        initial.instances.len(),
-        6,
-        "all 6 canonical BuiltinDefault slots should be returned even when PATH is empty: {:?}",
-        initial.instances
-    );
-    let claude = &initial.instances[0];
-    assert_eq!(claude.id, "claude");
-    assert_eq!(claude.origin, Some(AgentInstanceOrigin::BuiltinDefault));
-    assert!(!claude.customized);
-    assert!(claude.can_sign_in);
-    assert!(!claude.can_sign_out);
-    for slot_id in [
-        "codex",
-        "opencode-acp",
-        "antigravity-acp",
-        "kiro-acp",
-        "goose-acp",
-    ] {
+    assert_eq!(initial.instances.len(), 3);
+    for slot_id in ["codex", "claude", "antigravity"] {
         let slot = initial
             .instances
             .iter()
             .find(|i| i.id == slot_id)
-            .expect("canonical built-in slot must exist");
+            .expect("default slot");
         assert_eq!(slot.origin, Some(AgentInstanceOrigin::BuiltinDefault));
         assert!(!slot.available);
         assert!(!slot.customized);
+        assert!(!slot.can_sign_in);
+        assert!(!slot.can_sign_out);
     }
     assert!(!initial.instances.iter().any(|i| i.id == "acp"));
 
@@ -368,8 +352,7 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
 
     let after_legacy: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    assert_eq!(after_legacy.instances.len(), 6);
-    assert_eq!(after_legacy.instances[0].id, "claude");
+    assert_eq!(after_legacy.instances.len(), 3);
     assert!(!after_legacy.instances.iter().any(|i| i.id == "acp"));
 
     // Legacy persisted `"<Preset> (ACP)"` names in `settings.json` must normalize cleanly on read
@@ -472,154 +455,145 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
+async fn default_cli_slots_require_explicit_activation_and_keep_their_identity() {
     let fixture = Rfc06Fixture::new(None).await;
+    for (command, version) in [
+        ("opencode", "1.2.3"),
+        ("agy", "1.5.29"),
+        ("goose", "1.0.0"),
+        ("kiro-cli", "1.0.0"),
+    ] {
+        write_executable(
+            &fixture.bin_dir.join(command),
+            &format!("#!/bin/sh\necho {command} {version}\n"),
+        );
+    }
 
-    // Place mock `opencode`, `agy`, and `gemini` executables in the isolated PATH.
-    // `opencode` and `agy` must auto-discover with clean protocol-free names + versions, while
-    // `gemini` must NOT auto-discover because `gemini-acp` was removed from built-in presets.
-    let opencode_bin = fixture.bin_dir.join("opencode");
-    let agy_bin = fixture.bin_dir.join("agy");
-    let gemini_bin = fixture.bin_dir.join("gemini");
-    write_executable(&opencode_bin, "#!/bin/sh\necho opencode v1.2.3\n");
-    write_executable(&agy_bin, "#!/bin/sh\necho agy 0.9.0\n");
-    write_executable(&gemini_bin, "#!/bin/sh\necho gemini 0.9.0\n");
-
-    let discovered: AgentListResult =
-        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    let oc = discovered
+    let fresh: AgentListResult = call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let mut ids = fresh
         .instances
         .iter()
-        .find(|i| i.id == "opencode-acp")
-        .expect("opencode-acp should be present as BuiltinDefault");
-    assert_eq!(oc.origin, Some(AgentInstanceOrigin::BuiltinDefault));
-    assert_eq!(oc.display_name, "OpenCode");
-    assert_eq!(oc.preset_id.as_deref(), Some("opencode-acp"));
-    assert_eq!(oc.version.as_deref(), Some("1.2.3"));
-    assert!(oc.available);
-    assert_eq!(
-        oc.config_summary
-            .as_ref()
-            .and_then(|c| c.resolved_binary_path.as_deref()),
-        Some(opencode_bin.to_string_lossy().as_ref())
-    );
-    let agy = discovered
-        .instances
-        .iter()
-        .find(|i| i.id == "antigravity-acp")
-        .expect("antigravity-acp should be present as BuiltinDefault");
-    assert_eq!(agy.origin, Some(AgentInstanceOrigin::BuiltinDefault));
-    assert_eq!(agy.display_name, "Antigravity");
-    assert_eq!(agy.version.as_deref(), Some("0.9.0"));
+        .map(|instance| instance.id.as_str())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, ["antigravity", "claude", "codex"]);
     assert!(
-        !discovered.instances.iter().any(|i| i.id == "gemini-acp"),
-        "gemini-acp must NOT be synthesized even when `gemini` is in PATH"
+        fresh.instances.iter().all(|instance| instance.enabled
+            && instance.origin == Some(AgentInstanceOrigin::BuiltinDefault))
     );
+    let antigravity = fresh
+        .instances
+        .iter()
+        .find(|instance| instance.id == "antigravity")
+        .unwrap();
+    let launch = antigravity.config_summary.as_ref().unwrap();
+    assert_eq!(launch.args, ["acp"]);
+    assert!(launch.config_dir.is_none());
+    assert!(!antigravity.can_sign_in);
 
-    // Uncustomized built-in default slots (`opencode-acp`) cannot be deleted.
-    let del_err = call_err(
-        &fixture.dispatcher,
-        desktop_only::AGENT_DELETE,
-        Some(
-            serde_json::to_value(AgentDeleteParams {
-                instance_id: "opencode-acp".to_owned(),
-                remove_registry_files: false,
-            })
-            .expect("delete params"),
-        ),
-    )
-    .await;
-    assert_eq!(del_err, ErrorCode::InvalidParams);
-
-    // Customizing `opencode-acp` promotes it to `agents.instances` (`customized = true`) while
-    // preserving `BuiltinDefault` origin and preset launch command.
-    let readded: AgentConfigureResult = call_ok(
+    let activate = || {
+        serde_json::to_value(AgentConfigureParams {
+            agent_id: "acp".into(),
+            instance_id: Some("opencode-acp".into()),
+            display_name: None,
+            config: json!({"enabled": true}),
+        })
+        .unwrap()
+    };
+    let activated: AgentConfigureResult = call_ok(
         &fixture.dispatcher,
         desktop_only::AGENT_CONFIGURE,
-        Some(
-            serde_json::to_value(AgentConfigureParams {
-                agent_id: "acp".to_owned(),
-                instance_id: Some("opencode-acp".to_owned()),
-                display_name: None,
-                config: json!({
-                    "accentColor": "#2563EB"
-                }),
-            })
-            .expect("configure params"),
-        ),
+        Some(activate()),
     )
     .await;
-    assert_eq!(readded.instance.id, "opencode-acp");
+    assert_eq!(activated.instance.id, "opencode-acp");
     assert_eq!(
-        readded.instance.origin,
+        activated.instance.origin,
         Some(AgentInstanceOrigin::BuiltinDefault)
     );
-    assert!(readded.instance.customized);
-    assert_eq!(readded.instance.accent_color.as_deref(), Some("#2563EB"));
-    assert_eq!(
-        readded
+    assert_eq!(activated.instance.version.as_deref(), Some("1.2.3"));
+    assert!(activated.instance.enabled);
+    assert!(
+        activated
             .instance
             .config_summary
             .as_ref()
-            .and_then(|c| c.command.as_deref()),
-        Some("opencode")
+            .unwrap()
+            .config_dir
+            .is_none()
     );
-
-    // Calling `agent.delete` on a customized built-in default resets it back to clean default!
-    let reset: AgentDeleteResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::AGENT_DELETE,
-        Some(
-            serde_json::to_value(AgentDeleteParams {
-                instance_id: "opencode-acp".to_owned(),
-                remove_registry_files: false,
-            })
-            .expect("reset params"),
-        ),
-    )
-    .await;
-    assert!(reset.deleted);
-    let after_reset: AgentListResult =
-        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    let oc_reset = after_reset
-        .instances
-        .iter()
-        .find(|i| i.id == "opencode-acp")
-        .expect("reset built-in slot must remain present");
-    assert_eq!(oc_reset.origin, Some(AgentInstanceOrigin::BuiltinDefault));
-    assert!(!oc_reset.customized);
-    assert!(oc_reset.accent_color.is_none());
-    // Re-apply customization so downstream assertions in this test remain valid.
-    let _reapplied: AgentConfigureResult = call_ok(
+    let _: AgentConfigureResult = call_ok(
         &fixture.dispatcher,
         desktop_only::AGENT_CONFIGURE,
-        Some(
-            serde_json::to_value(AgentConfigureParams {
-                agent_id: "acp".to_owned(),
-                instance_id: Some("opencode-acp".to_owned()),
-                display_name: None,
-                config: json!({ "accentColor": "#2563EB" }),
-            })
-            .expect("reapply params"),
-        ),
+        Some(activate()),
     )
     .await;
+    let listed: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     assert_eq!(
-        readded
-            .instance
-            .config_summary
-            .as_ref()
-            .map(|c| c.args.clone()),
-        Some(vec!["acp".to_owned()])
+        listed
+            .instances
+            .iter()
+            .filter(|i| i.id == "opencode-acp")
+            .count(),
+        1
     );
 
-    let after_readd: AgentListResult =
+    let error = call_err(
+        &fixture.dispatcher,
+        desktop_only::AGENT_DELETE,
+        Some(json!({"instanceId": "opencode-acp", "removeRegistryFiles": false})),
+    )
+    .await;
+    assert_eq!(error, ErrorCode::InvalidParams);
+    let copy: AgentConfigureResult = call_ok(&fixture.dispatcher, desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "opencode-work", "agentId": "acp", "config": {"presetId": "opencode-acp"}}))).await;
+    assert_eq!(copy.instance.origin, Some(AgentInstanceOrigin::Custom));
+
+    let disabled: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "opencode-acp", "agentId": "acp", "config": {"enabled": false}})),
+    )
+    .await;
+    assert!(!disabled.instance.enabled);
+    let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     assert!(
-        after_readd.instances.iter().any(|i| i.id == "opencode-acp"),
-        "re-configured preset must reappear in agent.list"
+        listed
+            .instances
+            .iter()
+            .any(|i| i.id == "opencode-acp" && !i.enabled)
     );
-
+    let reset: AgentConfigureResult = call_ok(&fixture.dispatcher, desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "opencode-acp", "agentId": "acp", "config": {"resetToDefault": true}}))).await;
+    assert!(!reset.instance.enabled);
+    let listed: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    assert!(!listed.instances.iter().any(|i| i.id == "opencode-acp"));
+    assert!(listed.instances.iter().any(|i| i.id == "opencode-work"));
+    let deleted: AgentDeleteResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_DELETE,
+        Some(json!({"instanceId": "opencode-work", "removeRegistryFiles": false})),
+    )
+    .await;
+    assert!(deleted.deleted);
+    let _: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(activate()),
+    )
+    .await;
+    let listed: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    assert!(
+        listed
+            .instances
+            .iter()
+            .any(|i| i.id == "opencode-acp" && i.enabled)
+    );
+    assert!(!listed.instances.iter().any(|i| i.id == "opencode-work"));
     fixture.shutdown().await;
 }
 
@@ -646,7 +620,7 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
     .await;
     assert_eq!(bad_color_err, ErrorCode::InvalidParams);
 
-    // Customize built-in `claude` with env, secretEnv, accentColor, customModels, hiddenModels,
+    // Customize the built-in Claude appearance and model preferences,
     // and literal `"default"` as defaultModelId (which must be filtered out).
     let configured: AgentConfigureResult = call_ok(
         &fixture.dispatcher,
@@ -658,8 +632,6 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
                 display_name: Some("Claude Main".to_owned()),
                 config: json!({
                     "accentColor": "#16a34a",
-                    "env": { "FOO_FLAG": "enabled" },
-                    "secretEnv": { "PRIVATE_TOKEN": "top-secret-xyz" },
                     "customModels": ["my-custom-sonnet"],
                     "hiddenModels": ["haiku"],
                     "defaultModelId": "default"
@@ -687,21 +659,9 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
         "literal `default` must be filtered out of default_model_id"
     );
 
-    // Verify plaintext secret NEVER lands in `settings.json` or `configSummary.env`.
-    let raw_settings =
-        fs::read_to_string(fixture.profile_path.join("settings.json")).expect("read settings.json");
-    assert!(!raw_settings.contains("top-secret-xyz"));
-    let summary = configured
-        .instance
-        .config_summary
-        .as_ref()
-        .expect("config summary");
-    assert_eq!(
-        summary.env.get("FOO_FLAG").map(String::as_str),
-        Some("enabled")
-    );
-    assert!(!summary.env.contains_key("PRIVATE_TOKEN"));
-    assert_eq!(summary.secret_env_keys, vec!["PRIVATE_TOKEN"]);
+    let invalid = call_err(&fixture.dispatcher, desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId":"claude","agentId":"claude","config":{"env":{"FOO_FLAG":"enabled"}}}))).await;
+    assert_eq!(invalid, ErrorCode::InvalidParams);
 
     // Partial patch setting ONLY `enabled: false` must preserve all other fields losslessly!
     let disabled: AgentConfigureResult = call_ok(
@@ -723,17 +683,6 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
     assert_eq!(disabled.instance.accent_color.as_deref(), Some("#16A34A"));
     assert_eq!(disabled.instance.custom_models, vec!["my-custom-sonnet"]);
     assert_eq!(disabled.instance.hidden_models, vec!["haiku"]);
-    let disabled_summary = disabled
-        .instance
-        .config_summary
-        .as_ref()
-        .expect("config summary");
-    assert_eq!(
-        disabled_summary.env.get("FOO_FLAG").map(String::as_str),
-        Some("enabled")
-    );
-    assert_eq!(disabled_summary.secret_env_keys, vec!["PRIVATE_TOKEN"]);
-
     // `thread.create` using a disabled instance MUST be rejected with AgentUnavailable!
     let proj_dir = fixture._temp_dir.path().join("proj");
     fs::create_dir_all(&proj_dir).expect("create project dir");
@@ -756,7 +705,7 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
         Some(
             serde_json::to_value(ThreadCreateParams {
                 command_id: CommandId("cmd-disabled-agent".to_owned()),
-                project_id: proj.project.id,
+                project_id: proj.project.id.clone(),
                 worktree_id: None,
                 instance_id: "claude".to_owned(),
                 model_id: None,
@@ -773,20 +722,37 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
     .await;
     assert_eq!(create_err, ErrorCode::AgentUnavailable);
 
-    // Deleting customized built-in `claude` resets overrides (`deleted: true`, `customized: false`).
-    let reset: AgentDeleteResult = call_ok(
+    let thread = fixture
+        .storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: proj.project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Paused agent".into(),
+            default_agent_id: "claude".into(),
+            default_instance_id: Some("claude".into()),
+            permission_mode: PermissionMode::ApprovalRequired,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("create bound thread");
+    let run_error = call_err(
         &fixture.dispatcher,
-        desktop_only::AGENT_DELETE,
-        Some(
-            serde_json::to_value(AgentDeleteParams {
-                instance_id: "claude".to_owned(),
-                remove_registry_files: false,
-            })
-            .expect("params"),
-        ),
+        shared::RUN_START,
+        Some(json!({"commandId": "cmd-disabled-continuation", "threadId": thread.id, "text": "Continue"})),
+    ).await;
+    assert_eq!(run_error, ErrorCode::AgentUnavailable);
+
+    let reset: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId":"claude","agentId":"claude","config":{"resetToDefault": true}})),
     )
     .await;
-    assert!(reset.deleted);
+    assert!(reset.instance.enabled);
 
     let after_reset: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
@@ -1034,14 +1000,14 @@ for raw in sys.stdin:
     let default_agy = before_login
         .instances
         .iter()
-        .find(|i| i.id == "antigravity-acp")
-        .expect("default antigravity-acp coexists");
+        .find(|i| i.id == "antigravity")
+        .expect("default antigravity coexists");
     assert_eq!(
         default_agy.auth_summary.as_deref(),
         Some("沿用本机 agy 登录")
     );
     assert_eq!(default_agy.auth_state, Some(AgentAuthState::Authenticated));
-    assert!(default_agy.can_sign_in);
+    assert!(!default_agy.can_sign_in);
     assert!(!default_agy.can_sign_out);
     let work_before = before_login
         .instances
@@ -1231,7 +1197,7 @@ for raw in sys.stdin:
 
 #[cfg(unix)]
 #[tokio::test]
-async fn antigravity_api_key_mode_and_default_sign_in_auto_allocation() {
+async fn antigravity_api_key_mode_and_default_cli_login_remain_separate() {
     let fixture = Rfc06Fixture::new(None).await;
     let agy_log = fixture._temp_dir.path().join("agy-apikey.jsonl");
     let agy_py = fixture._temp_dir.path().join("mock_agy_apikey.py");
@@ -1382,48 +1348,29 @@ for raw in sys.stdin:
         "expected ACP spawn with GEMINI_API_KEY and no SSH_CONNECTION, got {log_entries:?}"
     );
 
-    // 2. Clicking `agent.authStart` on default un-isolated `antigravity-acp` auto-allocates &
-    //    persists an isolated `configDir`, then returns `AwaitingCode`; cancelling cleans up!
-    let started: AgentAuthStatusResult = call_ok(
+    let error = call_err(
         &fixture.dispatcher,
         desktop_only::AGENT_AUTH_START,
-        Some(
-            serde_json::to_value(AgentAuthStartParams {
-                instance_id: "antigravity-acp".to_owned(),
-            })
-            .expect("default authStart params"),
-        ),
+        Some(json!({"instanceId": "antigravity"})),
     )
     .await;
-    assert_eq!(started.phase, AgentAuthPhase::AwaitingCode);
-    let cancelled: AgentAuthCancelResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::AGENT_AUTH_CANCEL,
-        Some(
-            serde_json::to_value(AgentAuthCancelParams {
-                login_session_id: started.login_session_id.clone(),
-            })
-            .expect("cancel params"),
-        ),
-    )
-    .await;
-    assert!(cancelled.cancelled);
-
-    let after_default_start: AgentListResult =
+    assert_eq!(error, ErrorCode::InvalidParams);
+    let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    let default_agy = after_default_start
+    let default_agy = listed
         .instances
         .iter()
-        .find(|i| i.id == "antigravity-acp")
-        .expect("antigravity-acp persisted");
+        .find(|i| i.id == "antigravity")
+        .unwrap();
+    assert!(!default_agy.can_sign_in);
+    let summary = default_agy.config_summary.as_ref().unwrap();
+    assert!(summary.config_dir.is_none());
+    assert_eq!(summary.args, ["acp"]);
     assert!(
-        default_agy
-            .config_summary
-            .as_ref()
-            .and_then(|c| c.config_dir.as_deref())
-            .is_some_and(|p| p.contains("instances/antigravity/antigravity-acp")),
-        "signing in on default antigravity-acp must persist auto-allocated isolated configDir: {:?}",
-        default_agy.config_summary
+        !fixture
+            .profile_path
+            .join("instances/antigravity/antigravity")
+            .exists()
     );
 
     fixture.shutdown().await;
@@ -2312,6 +2259,12 @@ exit 0
 "#,
     );
 
+    let _: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId":"opencode-acp","agentId":"acp","config":{"enabled":true}})),
+    )
+    .await;
     // 1. Desktop `agent.list` concurrently discovers models & default_model_id for both presets.
     let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
@@ -2319,7 +2272,7 @@ exit 0
         .instances
         .iter()
         .find(|i| i.id == "opencode-acp")
-        .expect("opencode-acp should be auto-discovered");
+        .expect("opencode-acp should be enabled");
     assert_eq!(oc.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(oc.display_name, "OpenCode");
     assert_eq!(oc.version.as_deref(), Some("2.4.1"));
@@ -2341,8 +2294,8 @@ exit 0
     let agy = listed
         .instances
         .iter()
-        .find(|i| i.id == "antigravity-acp")
-        .expect("antigravity-acp should be auto-discovered");
+        .find(|i| i.id == "antigravity")
+        .expect("antigravity default CLI slot");
     assert_eq!(agy.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(agy.display_name, "Antigravity");
     assert_eq!(agy.version.as_deref(), Some("1.5.23"));
@@ -2426,8 +2379,8 @@ exit 0
     let mob_agy = draft
         .instances
         .iter()
-        .find(|i| i.id == "antigravity-acp")
-        .expect("Mobile draftOptions should include antigravity-acp");
+        .find(|i| i.id == "antigravity")
+        .expect("Mobile draftOptions includes the Antigravity default");
     assert_eq!(mob_agy.models.len(), 2);
     assert!(mob_agy.config_summary.is_none());
 
@@ -2497,7 +2450,7 @@ fn write_python_wrapper(bin_path: &std::path::Path, py_path: &std::path::Path, p
 
 #[cfg(unix)]
 #[tokio::test]
-async fn opencode_auto_discovery_passes_single_acp_arg_and_discovers_per_model_efforts() {
+async fn opencode_default_slot_passes_single_acp_arg_and_discovers_per_model_efforts() {
     let fixture = Rfc06Fixture::new(None).await;
     let invocations_log = fixture._temp_dir.path().join("opencode-invocations.jsonl");
     let opencode_py = fixture._temp_dir.path().join("mock_opencode.py");
@@ -2600,13 +2553,19 @@ for raw in sys.stdin:
         ),
     );
 
+    let _: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "opencode-acp", "agentId": "acp", "config": {"enabled": true}})),
+    )
+    .await;
     let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     let oc = listed
         .instances
         .iter()
         .find(|i| i.id == "opencode-acp")
-        .expect("opencode-acp should be auto-discovered");
+        .expect("opencode-acp should be enabled");
     assert_eq!(oc.display_name, "OpenCode");
     assert_eq!(oc.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(oc.version.as_deref(), Some("2.5.0"));
@@ -2911,7 +2870,13 @@ for raw in sys.stdin:
         Some(vec!["acp".to_owned()])
     );
 
-    // 2. Desktop `agent.list` keeps BOTH auto-discovered defaults AND custom multi-instances side by side.
+    let _: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "opencode-acp", "agentId": "acp", "config": {"enabled": true}})),
+    )
+    .await;
+    // The active defaults and independent instances coexist.
     let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     let oc_default = listed
@@ -2941,8 +2906,8 @@ for raw in sys.stdin:
     let agy_default = listed
         .instances
         .iter()
-        .find(|i| i.id == "antigravity-acp")
-        .expect("default antigravity-acp must coexist alongside antigravity-work");
+        .find(|i| i.id == "antigravity")
+        .expect("default antigravity must coexist alongside antigravity-work");
     assert_eq!(
         agy_default.origin,
         Some(AgentInstanceOrigin::BuiltinDefault)
@@ -3090,7 +3055,7 @@ for raw in sys.stdin:
     for expected_id in [
         "opencode-acp",
         "opencode-work",
-        "antigravity-acp",
+        "antigravity",
         "antigravity-work",
     ] {
         assert!(
