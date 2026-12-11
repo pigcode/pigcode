@@ -566,6 +566,57 @@ void main() {
     );
 
     test(
+      'a cold notification shares the in-flight startup connection to its host',
+      () async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 50);
+        final hostId = await hostKey.fingerprintHex();
+        final startupStarted = Completer<void>();
+        final handshake = Completer<void>();
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (index) {
+            if (index == 0) {
+              startupStarted.complete();
+            }
+            return FakeHostConnectionDriver(
+              transport: FakeRpcTransport(),
+              connectGate: handshake,
+            );
+          },
+        );
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-cold-start',
+            );
+
+        final notifier = container.read(connectionProvider.notifier);
+        await notifier.bootstrap();
+        await startupStarted.future;
+        final connectionForNotification = notifier.connectToHost(hostId);
+        await Future<void>.delayed(Duration.zero);
+        handshake.complete();
+
+        expect(await connectionForNotification, isTrue);
+        expect(factory.createdDrivers, hasLength(1));
+        expect(factory.createdDrivers.single.connectCalls, equals(1));
+        expect(container.read(connectionProvider).isReady, isTrue);
+      },
+    );
+
+    test(
       'connectToHost superseded by disconnect closes stale driver without attaching',
       () async {
         final store = InMemorySecureStore();

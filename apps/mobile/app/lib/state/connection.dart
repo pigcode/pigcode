@@ -233,6 +233,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
 
   Timer? _reconnectTimer;
   int _connectGeneration = 0;
+  ({HostId hostId, Future<bool> result})? _pendingConnect;
   bool _manualDisconnect = false;
   bool _disposed = false;
 
@@ -261,6 +262,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
 
     ref.onDispose(() {
       _disposed = true;
+      _pendingConnect = null;
       _reconnectTimer?.cancel();
       _reconnectTimer = null;
       unawaited(_teardownActiveConnection(clearHost: false));
@@ -635,7 +637,24 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
   }
 
   /// Connects to an already-paired Host using LAN concurrent head-start + Relay fallback.
-  Future<bool> connectToHost(HostId hostId) async {
+  Future<bool> connectToHost(HostId hostId, {bool restart = false}) async {
+    final pending = _pendingConnect;
+    if (!restart && pending != null && pending.hostId == hostId) {
+      return pending.result;
+    }
+
+    final result = _connectToHost(hostId);
+    _pendingConnect = (hostId: hostId, result: result);
+    try {
+      return await result;
+    } finally {
+      if (_pendingConnect?.result == result) {
+        _pendingConnect = null;
+      }
+    }
+  }
+
+  Future<bool> _connectToHost(HostId hostId) async {
     await ref.read(hostProfilesProvider.notifier).initialize();
     if (_disposed) {
       return false;
@@ -815,7 +834,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     if (target == null) {
       return false;
     }
-    return connectToHost(target);
+    return connectToHost(target, restart: true);
   }
 
   /// Attempts to hot-switch an active Relay connection onto direct LAN.
@@ -834,6 +853,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
   /// Disconnects cleanly and cancels automatic reconnection.
   Future<void> disconnect() async {
     _manualDisconnect = true;
+    _pendingConnect = null;
     _connectGeneration += 1;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
@@ -859,6 +879,9 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     final isActive = state.activeHostId == hostId;
     if (isActive) {
       _manualDisconnect = true;
+      if (_pendingConnect?.hostId == hostId) {
+        _pendingConnect = null;
+      }
       _connectGeneration += 1;
       _reconnectTimer?.cancel();
       _reconnectTimer = null;
@@ -930,6 +953,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     int? pairingGeneration,
   }) async {
     _manualDisconnect = false;
+    _pendingConnect = null;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     final generation = ++_connectGeneration;

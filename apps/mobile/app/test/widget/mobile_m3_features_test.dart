@@ -856,7 +856,7 @@ void main() {
     );
 
     testWidgets(
-      'Pillar 3 cold-start: AppShell awaits autoBootstrap & hostProfiles before routing initial APNs deep-link',
+      'Pillar 3 cold-start: an initial APNs tap opens the archived thread on its paired host',
       (tester) async {
         final store = InMemorySecureStore();
         final hostKeyA = await testHostKeyPair(seedByte: 145);
@@ -923,27 +923,24 @@ void main() {
               case RpcMethods.threadList:
                 t.respondSuccess(
                   req.id,
-                  ThreadListResult(
-                    threads: <ThreadSummary>[
-                      if (hostId == hostIdB)
-                        buildTestThread(
-                          id: 'th-cold-b',
-                          hostId: hostId,
-                          projectId: 'proj-b',
-                          title: '冷启动直达会话 B',
-                        ),
-                    ],
-                  ).toJson(),
+                  const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
                 );
               case RpcMethods.threadDraftOptions:
                 t.respondSuccess(req.id, buildTestDraftOptions().toJson());
               case RpcMethods.threadSubscribe:
                 t.respondSuccess(
                   req.id,
-                  const ThreadSubscribeResult(
+                  ThreadSubscribeResult(
                     latestSeq: 0,
                     hasMore: false,
-                    events: <ThreadEvent>[],
+                    events: const <ThreadEvent>[],
+                    thread: buildTestThread(
+                      id: 'th-cold-b',
+                      hostId: hostId,
+                      projectId: 'proj-b',
+                      title: '冷启动直达归档 B',
+                      archived: true,
+                    ),
                   ).toJson(),
                 );
               case RpcMethods.threadUnsubscribe:
@@ -1012,6 +1009,15 @@ void main() {
         );
         expect(find.byType(ThreadPage), findsOneWidget);
         expect(container.read(threadProvider).threadId, equals('th-cold-b'));
+        expect(find.text('冷启动直达归档 B'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('thread-archived-readonly-banner')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('thread-composer-input')),
+          findsNothing,
+        );
       },
     );
   });

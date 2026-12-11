@@ -8,7 +8,7 @@ import UserNotifications
   private var apnsChannel: FlutterMethodChannel?
   private var isDartReady = false
   private var cachedDeviceToken: String?
-  private var pendingNotificationTap: [String: String]?
+  private var notificationTaps = NotificationTapBuffer()
 
   override func application(
     _ application: UIApplication,
@@ -16,10 +16,9 @@ import UserNotifications
   ) -> Bool {
     UNUserNotificationCenter.current().delegate = self
     if let remoteNotification =
-      launchOptions?[.remoteNotification] as? [AnyHashable: Any],
-      let payload = extractPigcodePayload(from: remoteNotification)
+      launchOptions?[.remoteNotification] as? [AnyHashable: Any]
     {
-      pendingNotificationTap = payload
+      forwardNotificationTap(remoteNotification)
     }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
@@ -32,6 +31,7 @@ import UserNotifications
     )
     apnsChannel = channel
     isDartReady = false
+    notificationTaps.prepareForFlutterEngine()
     channel.setMethodCallHandler { [weak self] call, result in
       self?.handleApnsMethodCall(call, result: result)
     }
@@ -74,9 +74,7 @@ import UserNotifications
       }
     case "getInitialNotificationTap":
       isDartReady = true
-      let tap = pendingNotificationTap
-      pendingNotificationTap = nil
-      result(tap)
+      result(notificationTaps.takeInitialTap())
       if let token = cachedDeviceToken {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.isDartReady else { return }
@@ -162,15 +160,28 @@ import UserNotifications
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
-    let userInfo = response.notification.request.content.userInfo
-    if let payload = extractPigcodePayload(from: userInfo) {
-      if isDartReady, let channel = apnsChannel {
-        channel.invokeMethod("onNotificationTap", arguments: payload)
-      } else {
-        pendingNotificationTap = payload
-      }
+    DispatchQueue.main.async {
+      self.forwardNotificationResponse(response)
+      completionHandler()
     }
-    completionHandler()
+  }
+
+  func forwardNotificationResponse(_ response: UNNotificationResponse) {
+    let notification = response.notification
+    let request = notification.request
+    forwardNotificationTap(
+      request.content.userInfo,
+      delivery: .init(requestID: request.identifier, date: notification.date)
+    )
+  }
+
+  private func forwardNotificationTap(
+    _ userInfo: [AnyHashable: Any],
+    delivery: NotificationTapBuffer.Delivery? = nil
+  ) {
+    if let tap = notificationTaps.receive(userInfo, delivery: delivery) {
+      apnsChannel?.invokeMethod("onNotificationTap", arguments: tap)
+    }
   }
 
   private func currentApnsEnvironment() -> String {
@@ -179,6 +190,47 @@ import UserNotifications
     #else
       return "production"
     #endif
+  }
+}
+
+/// Buffers a notification tap until Dart subscribes and reads the initial tap.
+struct NotificationTapBuffer {
+  struct Delivery: Equatable {
+    let requestID: String
+    // APNs can reuse the request ID for later notifications about the same thread.
+    let date: Date
+  }
+
+  private var initialTap: [String: String]?
+  private var lastDelivery: Delivery?
+  private var flutterReady = false
+
+  mutating func prepareForFlutterEngine() {
+    flutterReady = false
+  }
+
+  mutating func takeInitialTap() -> [String: String]? {
+    flutterReady = true
+    let tap = initialTap
+    initialTap = nil
+    return tap
+  }
+
+  /// Returns a tap for immediate Flutter delivery, or holds it for the initial read.
+  mutating func receive(
+    _ userInfo: [AnyHashable: Any],
+    delivery: Delivery? = nil
+  ) -> [String: String]? {
+    guard let tap = extractPigcodePayload(from: userInfo) else { return nil }
+    if let delivery {
+      guard delivery != lastDelivery else { return nil }
+      lastDelivery = delivery
+    }
+    if flutterReady {
+      return tap
+    }
+    initialTap = tap
+    return nil
   }
 
   private func extractPigcodePayload(from userInfo: [AnyHashable: Any]) -> [String: String]? {
