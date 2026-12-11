@@ -832,11 +832,12 @@ fn make_test_service_config(lan: Option<LanServerConfig>) -> TransportConfig {
             handshake_timeout: Duration::from_secs(3),
             tls_config: None,
         },
+        // Pairing tests persist credentials on disk. Use the negotiated heartbeat timing here;
+        // the dedicated heartbeat test sets short deadlines on its own relay client.
         relay_timing: RelayTimingConfig {
-            heartbeat_interval_override: Some(Duration::from_millis(120)),
-            heartbeat_timeout_override: Some(Duration::from_millis(350)),
             backoff_initial: Some(Duration::from_millis(30)),
             backoff_max: Some(Duration::from_millis(120)),
+            ..RelayTimingConfig::default()
         },
         handshake_step_timeout: Duration::from_secs(3),
     }
