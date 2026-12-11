@@ -55,13 +55,17 @@ pub(super) fn effective_workbench_width(state: &DesktopState) -> f32 {
     }
 }
 
+fn conversation_tab_selected(state: &DesktopState) -> bool {
+    state.nav != PrimaryNav::Bots
+        && state.workbench.maximized
+        && state.workbench.full_view_chat.surface == FullViewSurface::Conversation
+}
+
 pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let tab_bar = build_workbench_tab_bar(state, t);
     let dirty_guard = build_dirty_close_guard(state, t);
     let home_maximized = state.nav != PrimaryNav::Bots && state.workbench.maximized;
-    let full_view_conversation =
-        home_maximized && state.workbench.full_view_chat.surface == FullViewSurface::Conversation;
-    let content = if full_view_conversation {
+    let content = if conversation_tab_selected(state) {
         crate::ui::thread::build_home_main(state, t, layer)
     } else {
         let pane_body = build_active_tab_content(state, t, layer);
@@ -193,8 +197,7 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
     let active_id = workbench.active_tab_id.as_deref();
     let maximized = workbench.maximized;
     let home_maximized = state.nav != PrimaryNav::Bots && maximized;
-    let conv_surface_active = home_maximized
-        && state.current_workbench().full_view_chat.surface == FullViewSurface::Conversation;
+    let conv_surface_active = conversation_tab_selected(state);
 
     let mut tab_list = row().key("workbench-tab-list").h_full().gap(2.0).center_y();
 
@@ -230,13 +233,11 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
                 tx.instant();
                 s.open_full_view_conversation_tab();
             })
-            .child(
-                icon(&icons::MESSAGE_SQUARE, 13.0).color(if conv_surface_active {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }),
-            )
+            .child(panel_tab_icon(
+                &icons::MESSAGE_SQUARE,
+                conv_surface_active,
+                t,
+            ))
             .child(
                 text(conv_title)
                     .font(t.ty_caption)
@@ -394,15 +395,23 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
 }
 
 fn reveal_workbench_tab(state: &DesktopState, tx: &mut Tx) {
-    let panel = state.current_workbench();
-    if state.nav != PrimaryNav::Bots
-        && panel.maximized
-        && panel.full_view_chat.surface == FullViewSurface::Conversation
-    {
+    if conversation_tab_selected(state) {
         tx.scroll_into_view_in("workbench-tab-strip", "wb-tab-fullview-conversation");
-    } else if let Some(active) = &panel.active_tab_id {
+    } else if let Some(active) = &state.current_workbench().active_tab_id {
         tx.scroll_into_view_in("workbench-tab-strip", format!("wb-tab-{active}"));
     }
+}
+
+fn panel_tab_icon(glyph: &'static Icon, active: bool, t: &PigcodeTheme) -> El {
+    if !active {
+        return icon(glyph, 13.0).color(t.text_secondary);
+    }
+    // Remount only the selected icon, so a tab switch reveals it once without
+    // fighting a user's subsequent horizontal scroll.
+    icon(glyph, 13.0)
+        .color(t.text_primary)
+        .key("wb-selected-icon")
+        .on_mount(|s: &mut DesktopState, tx| reveal_workbench_tab(s, tx))
 }
 
 fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &PigcodeTheme) -> El {
@@ -411,20 +420,7 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &Pigco
     let mid_id = tab.id.clone();
     let close_id = tab.id.clone();
 
-    let icon_color = if active {
-        t.text_primary
-    } else {
-        t.text_secondary
-    };
-
-    let mut leading_icon = icon(tab_icon(&tab.kind), 13.0).color(icon_color);
-    if active {
-        // Remount only the selected icon, so a tab switch reveals it once without
-        // fighting a user's subsequent horizontal scroll.
-        leading_icon = leading_icon
-            .key("wb-selected-icon")
-            .on_mount(|s: &mut DesktopState, tx| reveal_workbench_tab(s, tx));
-    }
+    let leading_icon = panel_tab_icon(tab_icon(&tab.kind), active, t);
     let display_title = tab.title.clone();
     let max_tab_w = 168.0;
 
@@ -4538,6 +4534,33 @@ mod tests {
                 "{tab:?} outside {strip:?}"
             );
         }
+    }
+
+    #[test]
+    fn compact_toolbar_reveals_the_pinned_conversation_from_an_overflowing_strip() {
+        use rune::{Env, Runtime};
+        let mut state = DesktopState::default();
+        crate::scene_workbench_maximized(&mut state);
+        for _ in 0..12 {
+            state.workbench.open_new_tab();
+        }
+        let mut rt = Runtime::new(state, crate::view, (1005.0, 620.0), Env::new(false, 1.0));
+        for _ in 0..5 {
+            rt.frame(0.1);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+        let (strip, _) = rt.presented("workbench-tab-strip").unwrap();
+        let (before, _) = rt.presented("wb-tab-fullview-conversation").unwrap();
+        assert!(before[0] < strip[0], "expected the last tab to be selected");
+        rt.update(|s, _| s.open_full_view_conversation_tab());
+        for _ in 0..5 {
+            rt.frame(0.1);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+        let (after, _) = rt.presented("wb-tab-fullview-conversation").unwrap();
+        assert!(after[0] >= strip[0] - 0.5, "{after:?} outside {strip:?}");
     }
 
     #[test]

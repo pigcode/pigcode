@@ -2877,7 +2877,7 @@ fn build_agent_launch_section(
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
-            "启动启动参数",
+            "启动参数",
             "空格分隔的附加命令行参数，含空格的参数可用双引号包裹",
             settings_field_input(
                 Some(260.0),
@@ -3132,12 +3132,13 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
     let draft = &state.settings.new_instance_draft;
     let cursor = t.interactive_cursor();
 
+    let compact = state.window_size[1] < 680.0;
     let header = row()
         .key("add-agent-wizard-header")
         .w_full()
         .px(22.0)
-        .pt(18.0)
-        .pb(10.0)
+        .pt(if compact { 14.0 } else { 18.0 })
+        .pb(if compact { 8.0 } else { 10.0 })
         .center_y()
         .gap(12.0)
         .child(
@@ -3190,7 +3191,14 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(col().w_full().px(22.0).py(18.0).child(step_body)),
+                .scroll_edge_fade(12.0)
+                .child(
+                    col()
+                        .w_full()
+                        .px(22.0)
+                        .py(if compact { 12.0 } else { 18.0 })
+                        .child(step_body),
+                ),
         )
         .child(hairline(t.hairline).w_full())
         .child(
@@ -3420,7 +3428,7 @@ fn build_wizard_step_select_type(
         let body = col()
             .key("wizard-more-sources")
             .w_full()
-            .gap(12.0)
+            .gap(8.0)
             .child(nav)
             .child(content);
         return (body, footer);
@@ -4805,37 +4813,36 @@ fn build_wizard_step_authenticate(
 fn build_inline_custom_acp_form(state: &DesktopState, t: &PigcodeTheme) -> El {
     let draft = &state.settings.custom_acp;
 
-    let mut env_section = col().w_full().py(8.0).gap(6.0).child(
-        row()
-            .w_full()
-            .center_y()
-            .child(
-                text("环境变量（可选）")
-                    .font(t.ty_caption)
-                    .color(t.text_secondary)
-                    .grow(1.0),
-            )
-            .child(quiet_text_btn(
-                "custom-acp-add-env",
-                "+ 添加变量",
-                t.text_secondary,
-                t,
-                |s| s.add_custom_acp_env_row(),
-            )),
+    let add_variable = quiet_text_btn(
+        "custom-acp-add-env",
+        "+ 添加变量",
+        t.text_secondary,
+        t,
+        DesktopState::add_custom_acp_env_row,
     );
-    for (idx, kv) in draft.env_rows.iter().enumerate() {
-        env_section = env_section.child(build_env_kv_row(
-            "custom-acp-env",
-            idx,
-            kv,
-            t,
-            |s, i| &mut s.settings.custom_acp.env_rows[i].key_edit,
-            |s, i| &mut s.settings.custom_acp.env_rows[i].value_edit,
-            |s, id| s.toggle_custom_acp_env_secret(id),
-            |s, id| s.toggle_custom_acp_env_clear_secret(id),
-            |s, id| s.remove_custom_acp_env_row(id),
-        ));
-    }
+    let env_section = if draft.env_rows.is_empty() {
+        super::settings::settings_group_header("环境变量（可选）", Some(add_variable), t)
+    } else {
+        let mut variables = col().w_full();
+        for (idx, kv) in draft.env_rows.iter().enumerate() {
+            if idx > 0 {
+                variables = variables.child(hairline(t.hairline).w_full());
+            }
+            let inputs = build_env_kv_row(
+                "custom-acp-env",
+                idx,
+                kv,
+                t,
+                |s, i| &mut s.settings.custom_acp.env_rows[i].key_edit,
+                |s, i| &mut s.settings.custom_acp.env_rows[i].value_edit,
+                |s, id| s.toggle_custom_acp_env_secret(id),
+                |s, id| s.toggle_custom_acp_env_clear_secret(id),
+                |s, id| s.remove_custom_acp_env_row(id),
+            );
+            variables = variables.child(inputs.min_h(54.0).px(16.0).py(11.0));
+        }
+        settings_group_section("环境变量（可选）", Some(add_variable), variables, t)
+    };
 
     let fields = col()
         .w_full()
@@ -4901,7 +4908,7 @@ fn build_inline_custom_acp_form(state: &DesktopState, t: &PigcodeTheme) -> El {
     let mut form = col()
         .key("settings-custom-acp-modal")
         .w_full()
-        .gap(12.0)
+        .gap(20.0)
         .child(super::settings::settings_group_card(fields, t))
         .child(env_section);
 
