@@ -3328,6 +3328,9 @@ async fn bot_connectors_http_webhook_hmac_dedup_feishu_outbound_policy_and_mobil
 
     // 4c. Fix #6 (Atomic pre-dispatch webhook dedup under concurrency):
     //     Two simultaneous HTTP deliveries with the exact same `eventId` must execute ONLY 1 turn!
+    let mut dedup_events = svc_check.events_tx().subscribe();
+    const DEDUP_REPLY: &str = "CONCURRENT_WEBHOOK_DEDUP_REPLY";
+    adapter.push_hook(Box::new(|_| Box::pin(async { DEDUP_REPLY.to_owned() })));
     let concurrent_payload =
         r#"{"eventId":"evt_http_race_1","sender":"github-actions","text":"并发重试去重检查"}"#;
     let (concurrent_sig_ts, concurrent_sig) =
@@ -3383,6 +3386,31 @@ async fn bot_connectors_http_webhook_hmac_dedup_feishu_outbound_policy_and_mobil
         .wait_for_completed_turns(2, Duration::from_secs(5))
         .await;
     assert_eq!(adapter.count(), 2);
+
+    // Resolve the dedup turn's auto-reply while the Ask policy still applies.
+    let Some(HostEvent::BotItemChanged { item }) =
+        wait_for_host_event(&mut dedup_events, Duration::from_secs(5), |event| {
+            matches!(event, HostEvent::BotItemChanged { item }
+                if item.bot_id == bot_id
+                    && item.status == BotItemStatus::NeedsYou
+                    && item.question.as_ref().is_some_and(|question| question.prompt.ends_with(DEDUP_REPLY)))
+        })
+        .await
+    else {
+        panic!("deduplicated webhook turn must park exactly one reply for approval");
+    };
+    let _: BotItemAnswerResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_ITEM_ANSWER,
+        Some(&BotItemAnswerParams {
+            item_id: item.id,
+            expected_version: Some(item.version),
+            selected_option_index: Some(1),
+            text: None,
+        }),
+    )
+    .await;
+    assert_eq!(received_outbound.lock().unwrap().len(), 1);
 
     // 4d. Fix #2 (`auto_reply` under `Auto` policy): switch Bot external_action_policy to Auto
     //     and confirm the Bot's real reply is automatically POSTed to `outbound_url`.
