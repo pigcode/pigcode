@@ -308,10 +308,32 @@ impl BotHome {
         slug: &str,
         name: &str,
     ) -> Result<Self, BotError> {
+        Self::provision_with_description(profile_dir, bot_id, slug, name, "")
+    }
+
+    pub(crate) fn provision_with_description(
+        profile_dir: &Path,
+        bot_id: &BotId,
+        slug: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<Self, BotError> {
         validate_bot_id(bot_id)?;
         let slug = validate_bot_slug(slug)?;
         if profile_dir.as_os_str().is_empty() {
             return Err(ConfigError::EmptyProfileDir.into());
+        }
+
+        let display_name = if name.trim().is_empty() {
+            slug.clone()
+        } else {
+            name.trim().to_owned()
+        };
+        let soul = default_soul_template(&display_name, description.trim());
+        if soul.len() > MAX_SOUL_BYTES {
+            return Err(BotError::InvalidInput(
+                "助手描述太长，无法初始化职责".into(),
+            ));
         }
 
         let bots_root = profile_dir.join(BOTS_DIR_NAME);
@@ -369,15 +391,6 @@ impl BotHome {
         ensure_non_symlink_private_dir(&bot_dir)?;
         let canonical_bot_dir = verify_contained_bot_dir(&canonical_bots_root, &bot_dir, &slug)?;
 
-        let display_name = {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                slug.clone()
-            } else {
-                trimmed.to_owned()
-            }
-        };
-
         // Write `bot.json` immediately after creating `bot_dir` (before creating subdirectories or
         // docs) so an interrupted provision can never leave an unowned non-empty directory.
         let manifest = BotManifest {
@@ -408,7 +421,7 @@ impl BotHome {
         ensure_non_symlink_private_dir(&skills_dir)?;
 
         let soul_path = canonical_bot_dir.join(SOUL_FILE_NAME);
-        create_doc_if_missing(&soul_path, &default_soul_template(&display_name))?;
+        create_doc_if_missing(&soul_path, &soul)?;
 
         let memory_path = canonical_bot_dir.join(MEMORY_FILE_NAME);
         create_doc_if_missing(&memory_path, DEFAULT_MEMORY_TEMPLATE)?;
@@ -1527,15 +1540,20 @@ impl BotHome {
 
 const DEFAULT_MEMORY_TEMPLATE: &str = "# Memory\n\n<!-- Persistent reference facts (data only). Keep concise (<= 80 lines / 8 KiB). -->\n";
 
-fn default_soul_template(display_name: &str) -> String {
+fn default_soul_template(display_name: &str, description: &str) -> String {
     let clean_name = sanitize_single_line(display_name);
     let heading = if clean_name.is_empty() {
         "Bot".to_owned()
     } else {
         clean_name
     };
+    let role = if description.is_empty() {
+        "Describe this Bot's mission, scope, and working style here."
+    } else {
+        description
+    };
     format!(
-        "# {heading}\n\n## Role\nDescribe this Bot's mission, scope, and working style here.\n\n## Guidelines\n- Be concise, factual, and transparent about actions taken.\n- Ask the owner before irreversible or externally visible actions.\n"
+        "# {heading}\n\n## Role\n{role}\n\n## Guidelines\n- Be concise, factual, and transparent about actions taken.\n- Ask the owner before irreversible or externally visible actions.\n"
     )
 }
 

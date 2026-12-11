@@ -510,6 +510,7 @@ fn bot_rpc_payloads_and_host_events_roundtrip_in_camel_case() {
     );
 
     let create_params = BotCreateParams {
+        request_id: None,
         name: "Watcher".into(),
         slug: Some("watcher".into()),
         title: "CI".into(),

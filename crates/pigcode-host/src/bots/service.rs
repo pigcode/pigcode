@@ -972,18 +972,33 @@ impl BotService {
             ));
         }
 
-        let linked_project_ids = self
-            .validate_linked_projects(params.linked_project_ids)
-            .await?;
+        let creation_id = match params.request_id.as_deref() {
+            Some(value) => Uuid::parse_str(value).map_err(|_| {
+                BotError::InvalidInput("bot creation request id must be a UUID".into())
+            })?,
+            None => Uuid::new_v4(),
+        };
+        let bot_id = BotId(format!("bot_{creation_id}"));
 
         let record = {
             let _create_guard = self.inner.create_bot_lock.lock().await;
+            if let Some(existing) = self.inner.storage.get_bot(&bot_id).await? {
+                return Ok(existing.into_detail(self.host_id()));
+            }
+            let linked_project_ids = self
+                .validate_linked_projects(params.linked_project_ids)
+                .await?;
             let slug = self
                 .resolve_unique_slug(params.slug.as_deref(), &name)
                 .await?;
 
-            let bot_id = BotId(format!("bot_{}", Uuid::new_v4()));
-            let home = BotHome::provision(&self.inner.profile_dir, &bot_id, &slug, &name)?;
+            let home = BotHome::provision_with_description(
+                &self.inner.profile_dir,
+                &bot_id,
+                &slug,
+                &name,
+                &params.description,
+            )?;
             let home_dir = home.root().to_string_lossy().into_owned();
 
             match self
@@ -1554,6 +1569,49 @@ impl BotService {
             .into_iter()
             .map(|task| task.into_summary(host_id.clone()))
             .collect())
+    }
+
+    /// Opens a topic in BotHome without allocating a run or taking a concurrency slot.
+    pub async fn open_topic(
+        &self,
+        bot_id: &BotId,
+        title: &str,
+    ) -> Result<BotTaskSummary, BotError> {
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > MAX_BOT_TASK_TITLE_CHARS {
+            return Err(BotError::InvalidInput("话题名称无效".into()));
+        }
+        let lock = self.side_task_lock(bot_id);
+        let _guard = lock.lock().await;
+        let bot = self.load_bot(bot_id).await?;
+        ensure_bot_not_archived(&bot)?;
+        let project_id = bot
+            .home_project_id
+            .clone()
+            .ok_or_else(|| BotError::Conflict(format!("bot `{}` has no home project", bot.id.0)))?;
+        let task = self
+            .storage()
+            .create_bot_side_thread(NewBotSideThread {
+                id: None,
+                bot_id: bot.id.clone(),
+                project_id,
+                parent_thread_id: bot.home_thread_id.clone(),
+                worktree_id: None,
+                title: title.to_owned(),
+                default_agent_id: bot.default_agent_id.clone(),
+                default_instance_id: bot.default_instance_id.clone(),
+                permission_mode: permission_level_to_thread_mode(bot.permission_level),
+                thread_kind: BotThreadKind::BotSideTask,
+                task_state: BotTaskState::Idle,
+                hold_reason: None,
+                routine_id: None,
+                silent_unread: false,
+                created_at: None,
+            })
+            .await?;
+        let summary = task.into_summary(self.host_id());
+        self.emit_task_changed(&summary);
+        Ok(summary)
     }
 
     /// Starts a new parallel side task thread for a Bot, enforcing concurrency admission BEFORE
@@ -5954,6 +6012,7 @@ mod tests {
 
     fn base_create_params(name: &str) -> BotCreateParams {
         BotCreateParams {
+            request_id: None,
             name: name.to_owned(),
             slug: None,
             title: "Engineer".to_owned(),
@@ -6071,6 +6130,68 @@ mod tests {
             out.push(evt);
         }
         out
+    }
+
+    #[tokio::test]
+    async fn bot_creation_retries_preserve_the_original_soul_and_blank_topic_is_idle() {
+        let env = TestEnv::new().await;
+        let mut params = base_create_params("Workspace assistant");
+        params.request_id = Some(Uuid::new_v4().to_string());
+        params.description = "负责检查代码发布".into();
+        let bot = env.service.create_bot(params.clone()).await.unwrap();
+        assert!(
+            env.service
+                .read_soul(&bot.summary.id)
+                .await
+                .unwrap()
+                .content
+                .contains("负责检查代码发布")
+        );
+        env.service
+            .write_soul(&bot.summary.id, "只执行明确的发布检查")
+            .await
+            .unwrap();
+        let repeated = env.service.create_bot(params).await.unwrap();
+        assert_eq!(repeated.summary.id, bot.summary.id);
+        assert_eq!(
+            env.service
+                .read_soul(&bot.summary.id)
+                .await
+                .unwrap()
+                .content,
+            "只执行明确的发布检查"
+        );
+        let first = env
+            .service
+            .open_topic(&bot.summary.id, "新话题")
+            .await
+            .unwrap();
+        let second = env
+            .service
+            .open_topic(&bot.summary.id, "新话题")
+            .await
+            .unwrap();
+        assert_ne!(first.thread_id, second.thread_id);
+        assert_eq!(first.state, BotTaskState::Idle);
+        assert_eq!(second.state, BotTaskState::Idle);
+        assert_eq!(
+            env.service
+                .list_tasks(&bot.summary.id, false)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            env.service
+                .get_bot(&bot.summary.id)
+                .await
+                .unwrap()
+                .summary
+                .home_thread_id,
+            bot.summary.home_thread_id
+        );
+        env.shutdown().await;
     }
 
     #[tokio::test]
@@ -8144,6 +8265,7 @@ mod tests {
         let archived_bot = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "Archive Target".to_owned(),
                 slug: Some("archive-target".to_owned()),
                 title: String::new(),
@@ -8235,6 +8357,7 @@ mod tests {
         let active_bot = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "Active Bounds".to_owned(),
                 slug: Some("active-bounds".to_owned()),
                 title: String::new(),
@@ -8572,6 +8695,7 @@ mod tests {
         let created = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "RelayBot".to_owned(),
                 slug: Some("relay-bot".to_owned()),
                 title: "Ops".to_owned(),
@@ -9794,6 +9918,7 @@ mod tests {
         let src_detail = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "源Bot".into(),
                 slug: None,
                 title: String::new(),
@@ -9821,6 +9946,7 @@ mod tests {
         let dst_detail = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "目标Bot".into(),
                 slug: None,
                 title: String::new(),
@@ -10125,6 +10251,7 @@ mod tests {
         let detail = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "R4 Guard Bot".into(),
                 slug: None,
                 title: String::new(),
@@ -10694,6 +10821,7 @@ mod tests {
         let detail = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "R5 Security Bot".into(),
                 slug: None,
                 title: String::new(),
@@ -11069,6 +11197,7 @@ mod tests {
         let bot_a = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "Bot Alpha R6".into(),
                 slug: Some("bot-alpha-r6".into()),
                 title: String::new(),
@@ -11097,6 +11226,7 @@ mod tests {
         let bot_b = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "Bot Beta R6".into(),
                 slug: Some("bot-beta-r6".into()),
                 title: String::new(),
@@ -13689,6 +13819,7 @@ mod tests {
         let created = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "频道审批复盘 Bot".into(),
                 slug: None,
                 title: "审核员".into(),
@@ -13914,6 +14045,7 @@ mod tests {
         let created = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "Sec Audit Bot".into(),
                 slug: Some("sec-audit-bot".into()),
                 title: String::new(),

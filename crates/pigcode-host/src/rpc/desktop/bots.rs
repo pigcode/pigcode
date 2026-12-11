@@ -109,6 +109,16 @@ pub(crate) async fn bot_task_create(
     let parsed: BotTaskCreateParams = decode_required_params(params)?;
     require_non_empty_id(&parsed.bot_id.0, "botId")?;
     let service = require_bot_service(inner)?;
+    if parsed.prompt.trim().is_empty()
+        && parsed.project_id.is_none()
+        && parsed.use_worktree != Some(true)
+    {
+        let task = service
+            .open_topic(&parsed.bot_id, &parsed.title)
+            .await
+            .map_err(map_bot_error)?;
+        return encode_result(&BotTaskCreateResult { task });
+    }
     let initiator_ref = Some(ctx.device_id.as_ref().map_or_else(
         || "rpc:desktop".to_owned(),
         |d| format!("rpc:desktop:{}", d.0),
@@ -1072,6 +1082,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Sentinel".to_owned(),
                 slug: Some("sentinel".to_owned()),
                 title: "Release Watcher".to_owned(),
@@ -1739,6 +1750,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Architect".to_owned(),
                 slug: Some("architect".to_owned()),
                 title: "Design".to_owned(),
@@ -1960,6 +1972,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Scoped Bot".to_owned(),
                 slug: Some("scoped-bot".to_owned()),
                 title: String::new(),
@@ -1984,6 +1997,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Ask Bot".to_owned(),
                 slug: Some("ask-bot".to_owned()),
                 title: String::new(),

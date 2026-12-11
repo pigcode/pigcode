@@ -589,6 +589,7 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                     let mut newly_created_bot_id: Option<pigcode_protocol::BotId> = None;
                     if resolved_existing_bot_id.is_none() {
                         let base_create = pigcode_protocol::BotCreateParams {
+                            request_id: None,
                             name: "定时助手".to_owned(),
                             slug: Some("scheduled-assistant".to_owned()),
                             title: "定时任务助手".to_owned(),

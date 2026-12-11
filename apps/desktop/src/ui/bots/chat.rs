@@ -449,15 +449,15 @@ fn build_chat_top_bar(
     let new_side_btn = instant_interactive(
         el().key("bot-new-side-task-btn")
             .role("button")
-            .label("新建并行侧线程")
-            .help("新建并行侧线程")
+            .label("新建话题")
+            .help("新建话题")
             .cursor(t.interactive_cursor())
             .size(26.0, 26.0)
             .radius(7.0)
             .center()
             .hover(t.hover)
             .press(t.selected)
-            .on_press(|s: &mut DesktopState| s.open_create_side_task_modal())
+            .on_press(|s: &mut DesktopState| s.open_blank_bot_topic())
             .child(icon(&icons::PLUS, 13.0).color(t.text_secondary)),
     );
     tabs_bar = tabs_bar.child(new_side_btn);
@@ -2032,7 +2032,7 @@ fn mount_bot_composer_add_menu(t: &PigcodeTheme, layer: &mut Vec<El>) {
                 })
                 .child(icon(&icons::GIT_BRANCH, 14.0).color(t.text_secondary))
                 .child(
-                    text("新建并行侧线程")
+                    text("新建项目话题")
                         .font(t.ty_caption)
                         .color(t.text_primary),
                 ),
@@ -2057,7 +2057,11 @@ fn mount_bot_composer_add_menu(t: &PigcodeTheme, layer: &mut Vec<El>) {
                     s.bots.clear_history_modal_open = true;
                 })
                 .child(icon(&icons::REFRESH, 13.5).color(t.text_secondary))
-                .child(text("开启新话题").font(t.ty_caption).color(t.text_primary)),
+                .child(
+                    text("归档主对话并新建")
+                        .font(t.ty_caption)
+                        .color(t.text_primary),
+                ),
         ));
 
     let surface = popover::raised(&t.kit, menu, 10.0)

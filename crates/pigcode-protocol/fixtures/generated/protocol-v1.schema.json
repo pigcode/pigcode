@@ -3270,6 +3270,13 @@
           "$ref": "#/$defs/BotPermissionLevel",
           "default": "workspace"
         },
+        "requestId": {
+          "description": "A client-generated UUID reused when retrying the same creation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "slug": {
           "type": [
             "string",

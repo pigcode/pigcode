@@ -828,20 +828,10 @@ fn bots_create_rejects_unavailable_and_signed_out_agents() {
     state.bots.create_draft.name_edit.replace_text("值班助手");
 
     let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
-    rt.click("bot-create-agent-kiro-acp");
-    assert_ne!(
-        rt.state.bots.create_draft.instance_id.as_deref(),
-        Some("kiro-acp"),
-        "an unavailable CLI must be inert in the create modal"
-    );
-    rt.click("bot-create-agent-signed-out");
-    assert_ne!(
-        rt.state.bots.create_draft.instance_id.as_deref(),
-        Some("signed-out"),
-        "an instance that requires sign-in cannot be selected"
-    );
-
-    rt.click("bot-create-agent-ready-codex");
+    rt.click("bot-create-model-trigger");
+    assert!(rt.find("bot-create-model-rail-agent-kiro-acp").is_none());
+    assert!(rt.find("bot-create-model-rail-agent-signed-out").is_none());
+    rt.click("bot-create-model-ready-codex");
     rt.update(|s, _| {
         let mut refreshed = s
             .store
@@ -864,7 +854,10 @@ fn bots_create_rejects_unavailable_and_signed_out_agents() {
         "a stale selection must not reach Host"
     );
 
-    rt.click("bot-create-agent-custom-acp");
+    rt.click("bot-create-avatar-1");
+    rt.click("bot-create-model-trigger");
+    rt.click("bot-create-model-rail-agent-custom-acp");
+    rt.click("bot-create-model-custom-acp");
     rt.click("bot-create-submit-btn");
     let Ok(BridgeCommand::BotCreate {
         host_id: target,
@@ -877,6 +870,8 @@ fn bots_create_rejects_unavailable_and_signed_out_agents() {
     assert_eq!(target, host_id);
     assert_eq!(params.name, "值班助手");
     assert_eq!(params.default_instance_id.as_deref(), Some("custom-acp"));
+    assert!(params.avatar.emoji.is_some());
+    assert!(params.request_id.is_some());
 }
 
 #[test]
@@ -902,13 +897,10 @@ fn bots_c3_modal_interior_clicks_do_not_dismiss_while_scrim_does() {
         "clicking inside bot-create-dialog must absorb pointer hit and stay open"
     );
 
-    // Clicking outside on scrim (10, 10) MUST dismiss.
-    rt.pointer_down(10.0, 10.0);
-    rt.pointer_up(10.0, 10.0);
-    rt.frame(0.0);
+    rt.click("bot-create-cancel-btn");
     assert!(
         !rt.state.bots.create_draft.open,
-        "clicking scrim outside modal must close bot-create-dialog"
+        "cancel returns from the inline creation page"
     );
 
     // Repeat for permission widening confirmation modal.

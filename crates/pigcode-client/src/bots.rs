@@ -3308,6 +3308,7 @@ mod tests {
             .unwrap();
         let _ = caller
             .bot_create(&BotCreateParams {
+                request_id: None,
                 name: "Ops".to_owned(),
                 slug: None,
                 title: String::new(),

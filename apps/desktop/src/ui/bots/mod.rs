@@ -22,17 +22,17 @@ use crate::state::{
     BOT_AVATAR_COLORS, BotPolicyConfirmKind, DesktopState, PrimaryNav, SettingsSection,
 };
 use crate::ui::icons;
-use crate::ui::settings::{
-    build_inline_choice_pill, instant_interactive, pill_primary_btn, pill_secondary_btn,
-};
+use crate::ui::settings::{instant_interactive, pill_primary_btn, pill_secondary_btn};
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 /// Main right-of-sidebar area for `PrimaryNav::Bots`:
 /// Center Bot Chat pane + optional collapsible right macOS-bordered Bot Settings Drawer (`320px`).
 pub fn build_bots_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    if state.bots.create_draft.open {
+        return build_create_bot_page(state, t, layer);
+    }
     mount_permission_confirm_modal(state, t, layer);
     mount_clear_history_confirm_modal(state, t, layer);
-    mount_create_bot_modal(state, t, layer);
     mount_create_side_task_modal(state, t, layer);
     channels::mount_create_channel_modal(state, t, layer);
 
@@ -562,266 +562,169 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
 }
 
 /// Modal form for creating a new persistent Bot (`+` button in left Bot list).
-fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    use crate::state::BOT_AVATAR_EMOJIS;
+    use crate::ui::model_picker::{BotModelPickerMode, mount_bot_model_picker_popover};
     let draft = &state.bots.create_draft;
-    if !draft.open {
-        return;
-    }
-    let scrim_alpha = if t.dark { 0.56 } else { 0.34 };
-    layer.push(
-        scrim::<DesktopState>("bot-create-scrim", |s| {
-            s.bots.dismiss_create_bot_modal();
-        })
-        .fill(Color::BLACK.alpha(scrim_alpha)),
-    );
-
-    let target_hid = state.bot_create_target_host();
-    let host_agents = state.bot_create_agent_options();
-    let selected_agent = state.bot_create_selected_agent();
+    let agent = state.bot_create_selected_agent();
     let can_submit = !draft.submitting
-        && selected_agent
-            .is_some_and(|agent| BotCreateAgentStatus::from_instance(agent).can_create());
-
-    let host_projects: Vec<(ProjectId, String)> = state
-        .projects
-        .iter()
-        .filter(|p| p.host_id == target_hid.0)
-        .map(|p| (ProjectId(p.id.clone()), p.name.clone()))
-        .collect();
-
-    let mut host_picker: Option<El> = None;
-    if state.hosts.len() > 1 {
-        let mut h_bar = row().w_full().gap(4.0).center_y().flex_wrap();
-        for host in &state.hosts {
-            let active = draft.host_id == host.id;
-            let hid_str = host.id.clone();
-            let mut chip = row()
-                .key(format!("bot-create-host-{}", host.id))
+        && !draft.name_edit.text.trim().is_empty()
+        && agent.is_some_and(|agent| BotCreateAgentStatus::from_instance(agent).can_create());
+    let logo = |emoji: Option<&str>, size: f32| match emoji {
+        Some(value) => text(value.to_owned()).font(rune::TextStyle::new(size, 500.0)),
+        None => icon(&icons::BOT, size).color(Color::WHITE),
+    };
+    let preview_color = parse_hex_rgb(&draft.avatar_hex)
+        .map(|(r, g, b)| hex_rgb(r, g, b))
+        .unwrap_or(t.primary_bg);
+    let mut avatars = row().justify_center().center_y().gap(6.0).flex_wrap();
+    for (i, glyph) in std::iter::once(None)
+        .chain(BOT_AVATAR_EMOJIS.iter().copied().map(Some))
+        .enumerate()
+    {
+        let selected = draft.avatar_emoji.as_deref() == glyph;
+        avatars = avatars.child(instant_interactive(
+            el().key(format!("bot-create-avatar-{i}"))
                 .role("button")
+                .label(glyph.map_or("默认头像".into(), |value| format!("头像 {value}")))
                 .cursor(t.interactive_cursor())
-                .h(28.0)
-                .px(10.0)
-                .gap(5.0)
-                .radius(8.0)
-                .center_y()
-                .fill(if active {
-                    t.selected
+                .size(36.0, 36.0)
+                .radius(9.0)
+                .fill(if selected {
+                    preview_color
                 } else {
-                    Color::TRANSPARENT
+                    t.settings_control_bg
                 })
+                .center()
                 .on_press(move |s: &mut DesktopState| {
-                    let draft = &mut s.bots.create_draft;
-                    if !draft.submitting && draft.host_id != hid_str {
-                        draft.host_id = hid_str.clone();
-                        draft.linked_project_ids.clear();
-                        draft.instance_id = None;
-                        draft.error = None;
-                    }
+                    s.bots.create_draft.avatar_emoji = glyph.map(str::to_owned)
                 })
-                .child(el().size(6.0, 6.0).radius(3.0).fill(host.dot.color(t.dark)))
-                .child(text(host.name.clone()).font(t.ty_caption).color(if active {
-                    t.text_primary
+                .child(if glyph.is_none() && !selected {
+                    icon(&icons::BOT, 18.0).color(t.text_secondary)
                 } else {
-                    t.text_muted
-                }));
-            if !active {
-                chip = chip.hover(t.hover).press(t.selected);
-            }
-            h_bar = h_bar.child(instant_interactive(chip));
-        }
-        host_picker = Some(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(text("所属主机").font(t.ty_caption).color(t.text_muted))
-                .child(h_bar),
-        );
+                    logo(glyph, 19.0)
+                }),
+        ));
     }
-
-    let mut color_row = row().gap(8.0).center_y();
-    for (idx, &hex) in BOT_AVATAR_COLORS.iter().enumerate() {
+    let mut colors = row().justify_center().center_y().gap(9.0).flex_wrap();
+    for (i, &hex) in BOT_AVATAR_COLORS.iter().enumerate() {
+        let (r, g, b) = parse_hex_rgb(hex).unwrap_or((224, 82, 82));
         let selected = draft.avatar_hex.eq_ignore_ascii_case(hex);
-        let (r, g, b) = parse_hex_rgb(hex).unwrap_or((0xE0, 0x52, 0x52));
-        let hex_owned = hex.to_owned();
-        let dot = instant_interactive(
-            el().key(format!("bot-create-color-{idx}"))
+        colors = colors.child(instant_interactive(
+            el().key(format!("bot-create-color-{i}"))
                 .role("button")
-                .label(format!("选择配色 {hex}"))
+                .label(format!("颜色 {hex}"))
                 .cursor(t.interactive_cursor())
-                .size(22.0, 22.0)
-                .radius(11.0)
+                .size(25.0, 25.0)
+                .radius(13.0)
+                .center()
                 .border(
-                    if selected { 1.5 } else { 0.0 },
+                    1.0,
                     if selected {
                         t.text_primary
                     } else {
                         Color::TRANSPARENT
                     },
                 )
-                .center()
                 .on_press(move |s: &mut DesktopState| {
-                    s.bots.create_draft.avatar_hex = hex_owned.clone();
+                    s.bots.create_draft.avatar_hex = hex.to_owned()
                 })
-                .child(el().size(14.0, 14.0).radius(7.0).fill(hex_rgb(r, g, b))),
-        );
-        color_row = color_row.child(dot);
+                .child(el().size(17.0, 17.0).radius(9.0).fill(hex_rgb(r, g, b))),
+        ));
     }
 
-    let mut agents_bar = row().w_full().gap(4.0).center_y().flex_wrap();
-    for agent in host_agents.iter().filter(|agent| agent.enabled) {
-        let status = BotCreateAgentStatus::from_instance(agent);
-        let active = selected_agent.is_some_and(|selected| selected.id == agent.id);
-        let selectable = status.can_create() && !draft.submitting;
-        let instance_id = agent.id.clone();
-        let label = if matches!(status, BotCreateAgentStatus::Ready) {
-            agent.display_name.clone()
-        } else {
-            format!("{} · {}", agent.display_name, status.label())
-        };
-        let mut chip = el()
-            .key(format!("bot-create-agent-{instance_id}"))
-            .role("button")
-            .label(label.clone())
-            .disabled(!selectable)
-            .h(28.0)
-            .px(10.0)
-            .radius(8.0)
-            .center()
-            .fill(if active {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .child(text(label).font(t.ty_caption).color(if active {
-                t.text_primary
-            } else {
-                t.text_muted
-            }));
-
-        if selectable {
-            chip = chip
-                .cursor(t.interactive_cursor())
-                .on_press(move |s: &mut DesktopState| {
-                    let draft = &mut s.bots.create_draft;
-                    draft.instance_id = Some(instance_id.clone());
-                    draft.error = None;
-                });
-            if !active {
-                chip = chip.hover(t.hover).press(t.selected);
-            }
-        }
-        agents_bar = agents_bar.child(instant_interactive(chip));
-    }
-    let agents_header = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text("默认 Agent")
-                .font(t.ty_caption)
-                .color(t.text_muted)
-                .grow(1.0),
-        )
-        .children((!draft.submitting).then(|| {
-            pill_secondary_btn(
-                "bot-create-agent-settings",
-                "Agent 设置",
-                None,
-                false,
-                t,
-                |s| {
-                    let host_id = s.bot_create_target_host().0;
-                    let host_name = s.host_meta(&host_id).map(|host| host.name.clone());
-                    if host_id != s.settings.active_host_id
-                        && let Some(host_name) = host_name
-                    {
-                        s.select_settings_host(host_id, host_name);
-                    }
-                    s.bots.dismiss_create_bot_modal();
-                    s.open_settings(SettingsSection::Agents);
-                },
-            )
-        }));
-
-    let perm_pill = build_inline_choice_pill(
-        "bot-create-perm-pill",
-        &[
-            ("工作区", BotPermissionLevel::Workspace),
-            ("询问", BotPermissionLevel::Ask),
-            ("完全", BotPermissionLevel::Full),
-        ],
-        draft.permission_level,
-        t,
-        |s, lvl| s.bots.create_draft.permission_level = lvl,
+    let model_label = agent.map_or_else(
+        || "选择模型".to_owned(),
+        |agent| {
+            let model = state.bot_create_model_id(agent);
+            let label = model
+                .as_deref()
+                .and_then(|id| agent.models.iter().find(|model| model.id == id))
+                .map(|model| model.display_name.as_str())
+                .unwrap_or("跟随 CLI 默认");
+            format!("{} · {label}", agent.display_name)
+        },
     );
-
-    let mut projects_col = col().w_full().gap(4.0);
-    if host_projects.is_empty() {
-        projects_col = projects_col.child(
-            text("当前主机暂无项目，Bot 仍可在专属 BotHome 目录中工作")
-                .font(t.ty_caption)
-                .color(t.text_muted),
+    let current_host = state.bot_create_target_host();
+    let host_label = state
+        .hosts
+        .iter()
+        .find(|host| host.id == current_host.0)
+        .map(|host| host.name.as_str());
+    let model_trigger = instant_interactive(
+        row()
+            .key("bot-create-model-trigger")
+            .role("button")
+            .label("选择助手模型")
+            .cursor(t.interactive_cursor())
+            .w_full()
+            .min_h(44.0)
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .radius(10.0)
+            .border(0.5, t.settings_card_border)
+            .fill(t.settings_card_bg)
+            .hover(t.hover)
+            .on_press(|s: &mut DesktopState| {
+                let open = s.bots.create_draft.model_menu_open;
+                s.close_all_bot_popovers();
+                s.bots.create_draft.model_menu_open = !open;
+                s.bots.model_picker_tab = s
+                    .bot_create_selected_agent()
+                    .map_or(String::new(), |a| a.id.clone());
+            })
+            .child(text("模型").font(t.ty_ui_medium).color(t.text_primary))
+            .child(
+                text(model_label)
+                    .font(t.ty_ui)
+                    .color(t.text_primary)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 14.0).color(t.text_muted)),
+    );
+    if draft.model_menu_open {
+        mount_bot_model_picker_popover(
+            BotModelPickerMode::Create {
+                anchor_key: "bot-create-model-trigger",
+            },
+            state,
+            t,
+            layer,
         );
-    } else {
-        for (pid, pname) in host_projects {
-            let linked = draft.linked_project_ids.contains(&pid);
-            let pid_cb = pid.clone();
-            projects_col = projects_col.child(
-                row()
-                    .key(format!("bot-create-proj-{}", pid.0))
-                    .w_full()
-                    .h(32.0)
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        text(pname)
-                            .font(t.ty_caption)
-                            .color(t.text_primary)
-                            .grow(1.0)
-                            .truncate(),
-                    )
-                    .child(
-                        Switch::new(linked)
-                            .flat()
-                            .label("关联项目")
-                            .hide_label()
-                            .on_toggle(move |s: &mut DesktopState| {
-                                if let Some(pos) = s
-                                    .bots
-                                    .create_draft
-                                    .linked_project_ids
-                                    .iter()
-                                    .position(|x| x == &pid_cb)
-                                {
-                                    let _ = s.bots.create_draft.linked_project_ids.remove(pos);
-                                } else {
-                                    s.bots.create_draft.linked_project_ids.push(pid_cb.clone());
-                                }
-                            })
-                            .build(&t.kit),
-                    ),
-            );
-        }
     }
 
-    let mut body = col()
+    let mut form = col()
         .w_full()
-        .max_h(520.0)
-        .gap(12.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .children(host_picker)
+        .max_w(492.0)
+        .gap(14.0)
         .child(
             col()
                 .w_full()
-                .gap(5.0)
-                .child(text("名称").font(t.ty_caption).color(t.text_muted))
+                .items_center()
+                .gap(12.0)
+                .child(
+                    el().size(68.0, 68.0)
+                        .radius(22.0)
+                        .fill(preview_color)
+                        .center()
+                        .child(logo(draft.avatar_emoji.as_deref(), 35.0)),
+                )
+                .child(avatars)
+                .child(colors),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("名称").font(t.ty_ui_medium).color(t.text_primary))
                 .child(bot_col_field_input(
                     10.0,
                     &draft.name_edit,
-                    "Bot 名称",
-                    "例如：代码值班助手",
+                    "助手名称",
+                    "例如代码值班助手",
                     t,
                     |s| &mut s.bots.create_draft.name_edit,
                 )),
@@ -829,86 +732,74 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .child(
             col()
                 .w_full()
-                .gap(5.0)
-                .child(text("称号（可选）").font(t.ty_caption).color(t.text_muted))
-                .child(bot_col_field_input(
-                    10.0,
-                    &draft.title_edit,
-                    "Bot 称号",
-                    "例如：CI 巡检与 PR 审查",
-                    t,
-                    |s| &mut s.bots.create_draft.title_edit,
-                )),
+                .gap(6.0)
+                .child(text("助手描述").font(t.ty_ui_medium).color(t.text_primary))
+                .child(
+                    el().w_full()
+                        .min_h(82.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(10.0)
+                        .fill(t.settings_input_bg)
+                        .border(0.5, t.control_border)
+                        .child(
+                            TextArea::new(&draft.desc_edit)
+                                .plain()
+                                .label("助手描述")
+                                .placeholder("这个助手要帮你做什么？")
+                                .width(None)
+                                .rows(3)
+                                .on_edit(|s: &mut DesktopState| &mut s.bots.create_draft.desc_edit)
+                                .build(&t.kit),
+                        ),
+                ),
         )
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(text("描述（可选）").font(t.ty_caption).color(t.text_muted))
-                .child(bot_col_field_input(
-                    10.0,
-                    &draft.desc_edit,
-                    "Bot 描述",
-                    "例如：夜间巡检仓库并在独立 Worktree 修复告警",
-                    t,
-                    |s| &mut s.bots.create_draft.desc_edit,
-                )),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(text("识别色").font(t.ty_caption).color(t.text_muted))
-                .child(color_row),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(agents_header)
-                .child(agents_bar)
-                .children((!draft.submitting && !can_submit).then(|| {
-                    text("请先选择可用 Agent，或在设置中完成安装与认证。")
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .wrap()
-                })),
-        )
-        .child(
+        .child(model_trigger)
+        .children(
+            host_label.map(|host| text(host.to_owned()).font(t.ty_caption).color(t.text_muted)),
+        );
+    if agent.is_none_or(|a| !BotCreateAgentStatus::from_instance(a).can_create()) {
+        form = form.child(
             row()
                 .w_full()
                 .center_y()
-                .gap(12.0)
+                .gap(8.0)
+                .flex_wrap()
                 .child(
-                    text("权限等级")
+                    text("请先为目标主机配置可用的模型。")
                         .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .grow(1.0),
+                        .color(t.text_muted),
                 )
-                .child(perm_pill),
-        )
-        .child(hairline(t.hairline).w_full())
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(text("关联项目").font(t.ty_caption).color(t.text_muted))
-                .child(projects_col),
+                .child(pill_secondary_btn(
+                    "bot-create-agent-settings-btn",
+                    "Agent 设置",
+                    None,
+                    false,
+                    t,
+                    |s| {
+                        s.close_all_bot_popovers();
+                        s.open_settings(SettingsSection::Agents);
+                    },
+                )),
         );
-
-    if let Some(err) = &draft.error {
-        body = body.child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
     }
-
-    let submit_button = if can_submit {
-        pill_primary_btn("bot-create-submit-btn", "创建", t, |s| {
+    if let Some(error) = &draft.error {
+        form = form.child(
+            text(error.clone())
+                .font(t.ty_caption)
+                .color(t.danger)
+                .wrap(),
+        );
+    }
+    let submit = if can_submit {
+        pill_primary_btn("bot-create-submit-btn", "创建助手", t, |s| {
             s.submit_create_bot()
         })
     } else {
         let label = if draft.submitting {
             "创建中…"
         } else {
-            "创建"
+            "创建助手"
         };
         el().key("bot-create-submit-btn")
             .role("button")
@@ -922,51 +813,28 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             .child(text(label).font(t.ty_caption).color(t.text_muted))
     };
 
-    let dialog = col()
+    col()
         .key("bot-create-dialog")
-        .role("dialog")
-        .label("新建 Bot")
-        .w(440.0)
-        .padding(20.0)
-        .gap(14.0)
-        .radius(14.0)
-        .fill(t.elevated_bg)
-        .border(0.5, t.control_border)
-        .box_shadow(t.overlay_shadow_key)
-        .on_press(|_: &mut DesktopState| {})
+        .role("group")
+        .label("新建助手")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(t.pane_bg)
         .child(
             row()
                 .w_full()
+                .px(18.0)
+                .h(44.0)
                 .center_y()
                 .child(
-                    text("新建 Bot")
-                        .font(t.ty_ui_semibold)
+                    text("新建助手")
+                        .font(t.ty_page_title)
                         .color(t.text_primary)
                         .grow(1.0),
                 )
-                .child(instant_interactive(
-                    el().key("bot-create-close-btn")
-                        .role("button")
-                        .label("关闭")
-                        .cursor(t.interactive_cursor())
-                        .size(26.0, 26.0)
-                        .radius(6.0)
-                        .center()
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .on_press(|s: &mut DesktopState| s.bots.dismiss_create_bot_modal())
-                        .child(icon(&icons::CLOSE, 14.0).color(t.text_muted)),
-                )),
-        )
-        .child(hairline(t.hairline).w_full())
-        .child(body)
-        .child(hairline(t.hairline).w_full())
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .center_y()
                 .child(pill_secondary_btn(
                     "bot-create-cancel-btn",
                     "取消",
@@ -974,16 +842,25 @@ fn mount_create_bot_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     false,
                     t,
                     |s| s.bots.dismiss_create_bot_modal(),
-                ))
-                .child(submit_button),
-        );
-
-    layer.push(
-        el().key("bot-create-wrap")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .center()
-            .child(dialog),
-    );
+                )),
+        )
+        .child(hairline(t.hairline).w_full())
+        .child(
+            col()
+                .key("bot-create-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .padding(18.0)
+                .items_center()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(form),
+        )
+        .child(hairline(t.hairline).w_full())
+        .child(row().w_full().px(18.0).py(10.0).justify_end().child(submit))
 }
 
 /// Modal form for launching a new parallel side thread on the selected Bot.

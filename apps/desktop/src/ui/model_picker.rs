@@ -2156,6 +2156,9 @@ fn select_schedule_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
 
 /// Target mode for the two-pane searchable Bot Settings model picker popover.
 pub enum BotModelPickerMode<'a> {
+    Create {
+        anchor_key: &'static str,
+    },
     Primary {
         bot: &'a BotSummary,
         anchor_key: &'static str,
@@ -2194,10 +2197,20 @@ pub fn mount_bot_model_picker_popover(
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
+    let is_create = matches!(mode, BotModelPickerMode::Create { .. });
     let (bot, backups_slice, anchor_key, is_backup, scrim_key, popover_key, key_prefix) = match mode
     {
+        BotModelPickerMode::Create { anchor_key } => (
+            None,
+            &[][..],
+            anchor_key,
+            false,
+            "bot-create-model-scrim",
+            "bot-create-model-popover",
+            "bot-create-model",
+        ),
         BotModelPickerMode::Primary { bot, anchor_key } => (
-            bot,
+            Some(bot),
             &[][..],
             anchor_key,
             false,
@@ -2210,7 +2223,7 @@ pub fn mount_bot_model_picker_popover(
             backups,
             anchor_key,
         } => (
-            bot,
+            Some(bot),
             backups,
             anchor_key,
             true,
@@ -2224,13 +2237,35 @@ pub fn mount_bot_model_picker_popover(
         s.close_all_bot_popovers();
     }));
 
-    let options = state.home_schedule_agent_options_for_host(&bot.host_id.0);
-    let effective_iid = bot.default_instance_id.as_deref().or_else(|| {
-        options
+    let options = if let Some(bot) = bot {
+        state.home_schedule_agent_options_for_host(&bot.host_id.0)
+    } else {
+        state
+            .bot_create_agent_options()
             .iter()
-            .find(|a| a.agent_id == bot.default_agent_id)
-            .map(|a| a.id.as_str())
-    });
+            .filter(|agent| {
+                crate::bots_types::BotCreateAgentStatus::from_instance(agent).can_create()
+            })
+            .cloned()
+            .collect()
+    };
+    let creation_agent = is_create
+        .then(|| state.bot_create_selected_agent())
+        .flatten();
+    let effective_iid = if let Some(bot) = bot {
+        bot.default_instance_id.as_deref().or_else(|| {
+            options
+                .iter()
+                .find(|a| a.agent_id == bot.default_agent_id)
+                .map(|a| a.id.as_str())
+        })
+    } else {
+        creation_agent.map(|agent| agent.id.as_str())
+    };
+    let creation_model = creation_agent.and_then(|agent| state.bot_create_model_id(agent));
+    let current_model = bot
+        .and_then(|bot| bot.default_model_id.as_deref())
+        .or(creation_model.as_deref());
     let active_tab = resolve_bot_picker_tab(state, &options, effective_iid);
 
     let fav_gold = if t.dark {
@@ -2465,8 +2500,8 @@ pub fn mount_bot_model_picker_popover(
                         && b.model_id == candidate_backup.model_id
                 })
             } else {
-                bot.default_instance_id.as_deref() == Some(item.instance_id.as_str())
-                    && bot.default_model_id == item.model_id
+                effective_iid == Some(item.instance_id.as_str())
+                    && current_model == item.model_id.as_deref()
             };
 
             let fav_model_key = item.model_id.as_deref().unwrap_or(DEFAULT_FAV_MODEL_KEY);
@@ -2571,7 +2606,11 @@ pub fn mount_bot_model_picker_popover(
                     Color::TRANSPARENT
                 })
                 .on_press(move |s: &mut DesktopState| {
-                    if is_backup {
+                    if is_create {
+                        s.bots.create_draft.instance_id = iid_choose.clone();
+                        s.bots.create_draft.model_id = mid_choose.clone();
+                        s.bots.create_draft.model_menu_open = false;
+                    } else if is_backup {
                         s.add_bot_backup_model(candidate_backup.clone());
                     } else {
                         s.set_bot_primary_model(
@@ -2723,6 +2762,29 @@ pub fn mount_bot_model_picker_popover(
         .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
         .child(right_pane);
 
+    let body = if is_create && state.hosts.len() > 1 {
+        let mut hosts = row().w_full().px(8.0).py(6.0).gap(4.0).flex_wrap();
+        for host in &state.hosts {
+            let host_id = host.id.clone();
+            let active = host_id == state.bots.create_draft.host_id;
+            hosts = hosts.child(crate::ui::settings::pill_secondary_btn(
+                format!("bot-create-host-{host_id}"),
+                host.name.clone(),
+                None,
+                active,
+                t,
+                move |s| {
+                    s.bots.create_draft.host_id = host_id.clone();
+                    s.bots.create_draft.instance_id = None;
+                    s.bots.create_draft.model_id = None;
+                    s.bots.model_picker_tab.clear();
+                },
+            ));
+        }
+        col().w(380.0).child(hosts).child(body)
+    } else {
+        body
+    };
     let surface = popover::raised(&t.kit, body, 10.0)
         .key(popover_key)
         .on_press(|_: &mut DesktopState| {});

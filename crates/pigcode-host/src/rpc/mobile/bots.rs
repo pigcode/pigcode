@@ -1615,6 +1615,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Mobile Watcher".to_owned(),
                 slug: Some("mobile-watcher".to_owned()),
                 title: "Alert Bot".to_owned(),
@@ -1968,6 +1969,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Dedup Bot".to_owned(),
                 slug: Some("dedup-bot".to_owned()),
                 title: "Verifier".to_owned(),
@@ -2150,6 +2152,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Mobile Runner".to_owned(),
                 slug: Some("mobile-runner".to_owned()),
                 title: "Helper".to_owned(),
@@ -2301,6 +2304,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Mobile Scoped".to_owned(),
                 slug: Some("mobile-scoped".to_owned()),
                 title: String::new(),
@@ -2325,6 +2329,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Mobile Ask".to_owned(),
                 slug: Some("mobile-ask".to_owned()),
                 title: String::new(),
@@ -2489,6 +2494,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Path Guard".to_owned(),
                 slug: Some("path-guard".to_owned()),
                 title: String::new(),
@@ -2897,6 +2903,7 @@ mod tests {
             &runtime,
             desktop_only::BOT_CREATE,
             Some(&BotCreateParams {
+                request_id: None,
                 name: "Precheck Mobile Guard".to_owned(),
                 slug: Some("precheck-mobile-guard".to_owned()),
                 title: "Precheck Guard".to_owned(),

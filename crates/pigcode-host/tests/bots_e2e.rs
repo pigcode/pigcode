@@ -745,6 +745,7 @@ async fn unattended_mcp_action_waits_for_mobile_approval_and_executes_only_once(
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Policy Bot".to_owned(),
             slug: None,
             title: String::new(),
@@ -958,6 +959,7 @@ async fn parked_side_task_resumes_after_host_restart() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Queue restart Bot".to_owned(),
             slug: None,
             title: String::new(),
@@ -1105,6 +1107,7 @@ async fn bot_reminder_deadlines_and_delivery_survive_host_restart() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: PRIVATE_BOT.to_owned(),
             slug: None,
             title: String::new(),
@@ -1390,6 +1393,7 @@ async fn bots_phase1_full_six_step_acceptance_gate_end_to_end() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Release Guardian".to_owned(),
             slug: Some("release-guardian".to_owned()),
             title: "CI & Release Assistant".to_owned(),
@@ -2095,6 +2099,7 @@ async fn bots_phase1_full_six_step_acceptance_gate_end_to_end() {
         &mobile_peer,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Unauthorized Mobile Bot".to_owned(),
             slug: None,
             title: String::new(),
@@ -2361,6 +2366,7 @@ async fn bot_learning_review_readd_guard_and_skill_distillation_e2e() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Learning Sentinel".to_owned(),
             slug: Some("learning-sentinel".to_owned()),
             title: "Auto Learning QA".to_owned(),
@@ -3091,6 +3097,7 @@ async fn bot_connectors_http_webhook_hmac_dedup_feishu_outbound_policy_and_mobil
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Webhook Sentinel".to_owned(),
             slug: Some("webhook-sentinel".to_owned()),
             title: "Connector QA".to_owned(),
@@ -4557,6 +4564,7 @@ async fn bot_channels_mention_routing_handoff_loop_guard_and_mobile_isolation_e2
                 rt,
                 desktop_only::BOT_CREATE,
                 Some(&BotCreateParams {
+                    request_id: None,
                     name,
                     slug: Some(slug),
                     title: "Channel Member".into(),
@@ -5102,6 +5110,7 @@ async fn bot_connectors_round4_redaction_legacy_fingerprint_and_mobile_broadcast
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Round4 P1 Guard".to_owned(),
             slug: Some("round4-p1-guard".to_owned()),
             title: "Guard".to_owned(),
@@ -5716,6 +5725,7 @@ async fn bot_connectors_round4_inbound_and_outbound_crash_boundaries_e2e() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Crash Boundary Bot".to_owned(),
             slug: Some("crash-boundary-bot".to_owned()),
             title: "CrashGuard".to_owned(),
@@ -6218,6 +6228,7 @@ async fn bot_connectors_round5_legacy_url_bot_channel_item_and_real_restart_e2e(
         &runtime1,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Round5 Restart Bot".to_owned(),
             slug: Some("round5-restart-bot".to_owned()),
             title: "Resilient".to_owned(),
@@ -6972,6 +6983,7 @@ async fn bot_connectors_round6_consecutive_crash_replay_scrubbed_body_and_channe
         &runtime1,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Round6 Guard Bot".to_owned(),
             slug: Some("round6-guard-bot".to_owned()),
             title: "Guard6".to_owned(),
@@ -7665,6 +7677,7 @@ async fn bot_connectors_round7_pre_progress_shutdown_never_prematurely_dispatche
         &runtime1a,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "P11A Bot".to_owned(),
             slug: Some("p11a-bot".to_owned()),
             title: "P11A".to_owned(),
@@ -7799,6 +7812,7 @@ async fn bot_connectors_round7_pre_progress_shutdown_never_prematurely_dispatche
         &runtime1b,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "P11B Bot".to_owned(),
             slug: Some("p11b-bot".to_owned()),
             title: "P11B".to_owned(),
@@ -8041,6 +8055,7 @@ async fn bot_connectors_round7_graceful_shutdown_normal_url_case_redaction_delet
         &runtime1,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Round7 Guard Bot".to_owned(),
             slug: Some("round7-guard-bot".to_owned()),
             title: "Guard7".to_owned(),
@@ -8634,6 +8649,7 @@ async fn bot_connectors_round8_all_p1_regressions_e2e() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Round8 Bot".to_owned(),
             slug: Some("round8-bot".to_owned()),
             title: "R8".to_owned(),
@@ -9209,6 +9225,7 @@ async fn bot_connectors_round9_ambiguous_handoff_half_run_rebind_autoreply_and_m
         &runtime1,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Round9 Bot".to_owned(),
             slug: Some("round9-bot".to_owned()),
             title: "R9".to_owned(),
@@ -9946,6 +9963,7 @@ async fn bot_connectors_round10_activity_recovery_replay_approval_outbound_rebin
         &runtime1,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "Round10 Bot".to_owned(),
             slug: Some("round10-bot".to_owned()),
             title: "R10".to_owned(),
@@ -10770,6 +10788,7 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "值班助手".into(),
             slug: Some("ops-a".into()),
             title: "稳定节点".into(),
@@ -10795,6 +10814,7 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "值班助手".into(),
             slug: Some("ops-b".into()),
             title: "故障恢复测试节点".into(),
@@ -11423,6 +11443,7 @@ async fn channel_retry_versioned_cas_prevents_stale_claim_after_fast_fail() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "快速失败测试".into(),
             slug: Some("fast-fail".into()),
             title: "Fast Fail Bot".into(),
@@ -11819,6 +11840,7 @@ async fn channel_reply_watcher_survives_interval_expiry_across_queued_running_an
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "长等待监听测试".into(),
             slug: Some("phased-watch".into()),
             title: "Phased Watch Bot".into(),
@@ -12518,6 +12540,7 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "排队助手".into(),
             slug: Some("queue-bot".into()),
             title: "Queue Test".into(),
@@ -12679,6 +12702,7 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "提问助手".into(),
             slug: Some("ask-origin".into()),
             title: "Ask Origin".into(),
@@ -12698,6 +12722,7 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "中继全权".into(),
             slug: Some("full-mid".into()),
             title: "Mid Full".into(),
@@ -12717,6 +12742,7 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
         &runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: "终审全权".into(),
             slug: Some("full-leaf".into()),
             title: "Leaf Full".into(),

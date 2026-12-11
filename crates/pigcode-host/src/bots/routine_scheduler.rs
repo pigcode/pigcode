@@ -2600,6 +2600,7 @@ pub async fn migrate_legacy_desktop_schedules(
         existing.id
     } else {
         let base_params = BotCreateParams {
+            request_id: None,
             name: "定时助手".to_owned(),
             slug: Some("scheduled-assistant".to_owned()),
             title: "定时例程助手".to_owned(),
@@ -3567,6 +3568,7 @@ mod tests {
         async fn create_default_bot(&self, name: &str) -> BotId {
             self.service
                 .create_bot(BotCreateParams {
+                    request_id: None,
                     name: name.to_owned(),
                     slug: None,
                     title: "Routine Bot".to_owned(),
@@ -3639,6 +3641,7 @@ mod tests {
         let bot = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "Reviewable precheck".to_owned(),
                 slug: None,
                 title: String::new(),
@@ -6021,6 +6024,7 @@ mod tests {
         let bot = env
             .service
             .create_bot(BotCreateParams {
+                request_id: None,
                 name: "ACP Bot".to_owned(),
                 slug: None,
                 title: "ACP".to_owned(),

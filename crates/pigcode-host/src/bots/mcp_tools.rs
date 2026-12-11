@@ -2404,6 +2404,7 @@ mod tests {
 
     fn base_create_params(name: &str) -> BotCreateParams {
         BotCreateParams {
+            request_id: None,
             name: name.to_owned(),
             slug: None,
             title: "Assistant".to_owned(),

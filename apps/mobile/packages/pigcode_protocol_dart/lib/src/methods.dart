@@ -2806,6 +2806,7 @@ final class BotCreateParams {
     this.linkedProjectIds = const <ProjectId>[],
     required this.name,
     this.permissionLevel = BotPermissionLevel.workspace,
+    this.requestId,
     this.slug,
     this.title = '',
   });
@@ -2820,6 +2821,7 @@ final class BotCreateParams {
       linkedProjectIds: readOptionalJsonList<ProjectId>(json, 'linkedProjectIds', (item) => coerceJsonString(item, 'linkedProjectIds')) ?? const <ProjectId>[],
       name: readJsonString(json, 'name'),
       permissionLevel: readOptionalJsonEnum(json, 'permissionLevel', BotPermissionLevel.fromJson) ?? BotPermissionLevel.workspace,
+      requestId: readOptionalJsonString(json, 'requestId'),
       slug: readOptionalJsonString(json, 'slug'),
       title: readOptionalJsonString(json, 'title') ?? '',
     );
@@ -2833,6 +2835,7 @@ final class BotCreateParams {
   final List<ProjectId> linkedProjectIds;
   final String name;
   final BotPermissionLevel permissionLevel;
+  final String? requestId;
   final String? slug;
   final String title;
 
@@ -2845,6 +2848,7 @@ final class BotCreateParams {
         'linkedProjectIds': linkedProjectIds,
         'name': name,
         'permissionLevel': permissionLevel.toJson(),
+        if (requestId != null) 'requestId': requestId,
         if (slug != null) 'slug': slug,
         'title': title,
       };
@@ -2861,6 +2865,7 @@ final class BotCreateParams {
           jsonDeepEquals(linkedProjectIds, other.linkedProjectIds) &&
           name == other.name &&
           permissionLevel == other.permissionLevel &&
+          requestId == other.requestId &&
           slug == other.slug &&
           title == other.title);
 
@@ -2874,12 +2879,13 @@ final class BotCreateParams {
         jsonDeepHash(linkedProjectIds),
         name.hashCode,
         permissionLevel.hashCode,
+        requestId.hashCode,
         slug.hashCode,
         title.hashCode,
       );
 
   @override
-  String toString() => 'BotCreateParams(avatar: $avatar, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, defaultModelId: $defaultModelId, description: $description, linkedProjectIds: $linkedProjectIds, name: $name, permissionLevel: $permissionLevel, slug: $slug, title: $title)';
+  String toString() => 'BotCreateParams(avatar: $avatar, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, defaultModelId: $defaultModelId, description: $description, linkedProjectIds: $linkedProjectIds, name: $name, permissionLevel: $permissionLevel, requestId: $requestId, slug: $slug, title: $title)';
 }
 
 final class BotCreateResult {

@@ -499,13 +499,13 @@ impl DesktopState {
                                 self.bots.side_task_draft_gen.wrapping_add(1);
                             self.select_bot_thread(Some(tid));
                         }
-                        self.show_toast(format!("已启动侧线程「{title}」"));
+                        self.show_toast(format!("已新建话题「{title}」"));
                     }
                     Err(err) => {
                         if is_selected && matches_draft {
                             self.bots.side_task_draft.error = Some(err.clone());
                         }
-                        self.show_toast(format!("创建侧线程失败: {err}"));
+                        self.show_toast(format!("新建话题失败：{err}"));
                     }
                 }
             }
@@ -2757,6 +2757,7 @@ impl DesktopState {
 
     /// Closes every mutually-exclusive Bot popover (archived threads, snooze menu, model pickers).
     pub fn close_all_bot_popovers(&mut self) {
+        self.bots.create_draft.model_menu_open = false;
         self.bots.archived_popover_open = false;
         self.bots.snooze_menu_item_id = None;
         self.bots.model_menu_open = false;
@@ -4809,6 +4810,28 @@ impl DesktopState {
         }
     }
 
+    pub(crate) fn bot_create_model_id(&self, agent: &AgentInstanceOption) -> Option<String> {
+        let visible = |id: &str| {
+            !id.eq_ignore_ascii_case("default")
+                && !agent.hidden_models.iter().any(|item| item == id)
+                && agent.models.iter().any(|model| model.id == id)
+        };
+        self.bots
+            .create_draft
+            .model_id
+            .as_deref()
+            .filter(|id| visible(id))
+            .or_else(|| agent.default_model_id.as_deref().filter(|id| visible(id)))
+            .or_else(|| {
+                agent
+                    .models
+                    .iter()
+                    .find(|model| visible(&model.id))
+                    .map(|model| model.id.as_str())
+            })
+            .map(str::to_owned)
+    }
+
     pub fn submit_create_bot(&mut self) {
         if self.bots.create_draft.submitting {
             return;
@@ -4833,24 +4856,22 @@ impl DesktopState {
         }
         let host_id = self.bot_create_target_host();
         let params = BotCreateParams {
+            request_id: Some(self.bots.create_draft.request_id.to_string()),
             name: name.clone(),
             slug: None,
-            title: self.bots.create_draft.title_edit.text.trim().to_owned(),
+            title: String::new(),
             description: self.bots.create_draft.desc_edit.text.trim().to_owned(),
             avatar: BotAvatarConfig {
                 accent_hex: Some(self.bots.create_draft.avatar_hex.clone()),
-                emoji: None,
+                emoji: self.bots.create_draft.avatar_emoji.clone(),
                 glyph: None,
                 chat_color_hex: None,
             },
             default_agent_id: agent.agent_id.clone(),
             default_instance_id: Some(agent.id.clone()),
-            default_model_id: agent
-                .default_model_id
-                .clone()
-                .filter(|model| !agent.hidden_models.contains(model)),
-            permission_level: self.bots.create_draft.permission_level,
-            linked_project_ids: self.bots.create_draft.linked_project_ids.clone(),
+            default_model_id: self.bot_create_model_id(agent),
+            permission_level: pigcode_protocol::BotPermissionLevel::Workspace,
+            linked_project_ids: Vec::new(),
         };
         if self.host_bridge.is_some() {
             self.bots.create_draft.submitting = true;
@@ -5008,6 +5029,31 @@ impl DesktopState {
             project_id,
             use_worktree: effective_use_worktree,
         };
+        self.submit_bot_topic(host_id, params);
+    }
+
+    pub fn open_blank_bot_topic(&mut self) {
+        if self.bots.side_task_draft.submitting {
+            return;
+        }
+        let Some((host_id, bot_id)) = self.bots.selected_bot.clone() else {
+            return;
+        };
+        self.close_all_bot_popovers();
+        self.bots.dismiss_side_task_modal();
+        self.submit_bot_topic(
+            host_id,
+            BotTaskCreateParams {
+                bot_id,
+                title: "新话题".into(),
+                prompt: String::new(),
+                project_id: None,
+                use_worktree: None,
+            },
+        );
+    }
+
+    fn submit_bot_topic(&mut self, host_id: HostId, params: BotTaskCreateParams) {
         if self.host_bridge.is_some() {
             self.bots.side_task_draft.submitting = true;
             self.bots.side_task_draft.error = None;
@@ -5021,16 +5067,17 @@ impl DesktopState {
             let tid = ThreadId(format!("th_side_{}", uuid::Uuid::new_v4().simple()));
             let task = BotTaskSummary {
                 thread_id: tid.clone(),
-                bot_id,
+                bot_id: params.bot_id,
                 host_id: host_id.clone(),
-                title,
-                state: BotTaskState::Running,
+                title: params.title,
+                state: if params.prompt.is_empty() {
+                    BotTaskState::Idle
+                } else {
+                    BotTaskState::Running
+                },
                 hold_reason: None,
                 project_id: params.project_id,
-                worktree_id: self
-                    .bots
-                    .side_task_draft
-                    .use_worktree
+                worktree_id: (params.use_worktree == Some(true))
                     .then(|| WorktreeId(format!("wt_{}", uuid::Uuid::new_v4().simple()))),
                 routine_id: None,
                 is_archived_topic: false,

@@ -305,6 +305,7 @@ async fn create_auto_bot(runtime: &HostRuntime, name: &str, agent_id: &str) -> B
         runtime,
         desktop_only::BOT_CREATE,
         Some(&BotCreateParams {
+            request_id: None,
             name: name.to_owned(),
             slug: None,
             title: "Connector E2E".into(),

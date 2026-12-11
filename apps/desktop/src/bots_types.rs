@@ -471,18 +471,19 @@ impl BotCreateAgentStatus {
     }
 }
 
-/// Draft form state for the "新建 Bot" modal.
+/// Draft form state for creating an assistant.
 #[derive(Debug, Clone)]
 pub struct BotCreateDraft {
     pub open: bool,
     pub host_id: String,
     pub name_edit: TextEdit,
-    pub title_edit: TextEdit,
     pub desc_edit: TextEdit,
     pub avatar_hex: String,
+    pub avatar_emoji: Option<String>,
     pub instance_id: Option<String>,
-    pub permission_level: BotPermissionLevel,
-    pub linked_project_ids: Vec<ProjectId>,
+    pub model_id: Option<String>,
+    pub model_menu_open: bool,
+    pub request_id: uuid::Uuid,
     pub submitting: bool,
     pub error: Option<String>,
 }
@@ -493,12 +494,13 @@ impl Default for BotCreateDraft {
             open: false,
             host_id: String::new(),
             name_edit: TextEdit::new(""),
-            title_edit: TextEdit::new(""),
             desc_edit: TextEdit::new(""),
             avatar_hex: BOT_AVATAR_COLORS[0].to_owned(),
+            avatar_emoji: None,
             instance_id: None,
-            permission_level: BotPermissionLevel::Workspace,
-            linked_project_ids: Vec::new(),
+            model_id: None,
+            model_menu_open: false,
+            request_id: uuid::Uuid::new_v4(),
             submitting: false,
             error: None,
         }
@@ -994,6 +996,7 @@ impl BotsUiState {
     /// from an abandoned submission is ignored.
     pub fn dismiss_create_bot_modal(&mut self) {
         self.create_draft.open = false;
+        self.create_draft.model_menu_open = false;
         self.create_draft.submitting = false;
         self.create_draft_gen = self.create_draft_gen.wrapping_add(1);
     }
