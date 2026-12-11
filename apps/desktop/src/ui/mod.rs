@@ -30,7 +30,7 @@ pub mod workbench;
 
 use rune::{
     Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, SystemMaterial, TextStyle, Transition, Tx,
-    col, el, row, text,
+    col, el, icon, row, text,
 };
 use rune_kit::{Preview, TooltipAppearance, TooltipStyle, scrim};
 
@@ -331,28 +331,71 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     mount_automation_pip_capsule(state, &t, &mut layer);
 
     if let Some(msg) = &state.toast_message {
+        // Only the close button handles clicks so the workspace controls stay usable.
+        let close = settings::instant_interactive(
+            t.kit.focus_ring(
+                el().key("desktop-toast-close")
+                    .role("button")
+                    .label("关闭提示")
+                    .focusable(true)
+                    .cursor(t.interactive_cursor())
+                    .size(22.0, 22.0)
+                    .center()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(|s: &mut DesktopState| {
+                        s.toast_message = None;
+                        s.toast_expires_at = None;
+                    })
+                    .child(icon(&icons::CLOSE, 12.0).color(t.text_muted).a11y_hidden()),
+                1.0,
+                1.0,
+            ),
+        );
         let toast = el()
             .key("desktop-toast-wrap")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .pb(18.0)
-            .pr(18.0)
+            .px(18.0)
             .justify_end()
             .items_end()
             .child(
-                el().key("desktop-toast")
+                row()
+                    .key("desktop-toast")
                     .role("status")
-                    .px(12.0)
-                    .py(7.0)
-                    .radius(8.0)
-                    .fill(t.tooltip_bg)
+                    .label(msg.clone())
+                    .min_w(0.0)
+                    .max_w(364.0)
+                    .pl(11.0)
+                    .pr(7.0)
+                    .py(9.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(t.elevated_bg)
+                    .border(1.0, t.settings_card_border)
                     .box_shadow(t.overlay_shadow_key)
-                    .on_press(|s: &mut DesktopState| {
-                        s.toast_message = None;
-                        s.toast_expires_at = None;
-                    })
-                    .child(text(msg.clone()).font(t.ty_caption).color(t.tooltip_fg)),
+                    .child(
+                        el().size(24.0, 24.0)
+                            .center()
+                            .radius(7.0)
+                            .fill(t.settings_badge_bg)
+                            .a11y_hidden()
+                            .child(icon(&icons::INFO_CIRCLE, 16.0).color(t.text_secondary)),
+                    )
+                    .child(
+                        text(msg.clone())
+                            .font(t.ty_ui)
+                            .color(t.text_primary)
+                            .wrap_anywhere()
+                            .max_lines(4)
+                            .shrink()
+                            .a11y_hidden(),
+                    )
+                    .child(close),
             );
         layer.push(toast);
     }
