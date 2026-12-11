@@ -5902,7 +5902,7 @@ fn build_composer_cua_entry_btn(
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .press_motion(Anim::INSTANT, Anim::INSTANT);
 
-    if compact {
+    if compact || super::transcript::effective_transcript_stage_width(state) < 420.0 {
         btn = btn
             .size(26.0, 26.0)
             .child(icon(&icons::MONITOR_COG, 14.0).color(fg));

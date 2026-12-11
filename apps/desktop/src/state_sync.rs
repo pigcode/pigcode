@@ -163,9 +163,48 @@ impl DesktopState {
         true
     }
 
+    fn poll_visible_file_tree(&mut self) -> bool {
+        let panel = self.current_workbench();
+        if !self.show_workbench()
+            || !panel.files.explorer_open
+            || panel.files.root.as_os_str().is_empty()
+            || !panel
+                .active_tab()
+                .is_some_and(|tab| tab.kind == WorkbenchTabKind::Files)
+            || (panel.maximized
+                && panel.full_view_chat.surface == crate::state::FullViewSurface::Conversation)
+        {
+            self.visible_tree_watch = None;
+            return false;
+        }
+        if !self
+            .visible_tree_watch
+            .as_ref()
+            .is_some_and(|watch| watch.matches(&panel.files))
+        {
+            let Some(wake) = self.wake_cb.clone() else {
+                return false;
+            };
+            self.visible_tree_watch = Some(crate::workspace_fs::VisibleTreeWatch::start(
+                &panel.files,
+                wake,
+            ));
+        }
+        if !self
+            .visible_tree_watch
+            .as_ref()
+            .is_some_and(|watch| watch.take_change())
+        {
+            return false;
+        }
+        self.current_workbench_mut().files.refresh_tree();
+        true
+    }
+
     /// Unified Rune `spec.poll` hook draining both live PTY terminals and async HostBridge events.
     pub fn poll_runtime(&mut self) -> bool {
         let mut changed = self.poll_terminals();
+        changed |= self.poll_visible_file_tree();
         if self.poll_host_bridge() {
             changed = true;
         }
@@ -5997,20 +6036,16 @@ impl DesktopState {
     // ---- Wave 15: Non-blocking Local Dev Preview Probe ----
 
     pub fn probe_local_preview_url(&mut self) {
-        let raw = self.workbench.browser_url_edit.text.trim();
-        let url = if raw.is_empty() {
-            "http://localhost:3000".to_owned()
-        } else if raw.starts_with("http://") || raw.starts_with("https://") {
-            raw.to_owned()
-        } else {
-            format!("http://{raw}")
-        };
-        if let Ok(mut guard) = self.workbench.browser_probe.lock() {
-            *guard = LocalPreviewProbeStatus::Checking;
+        let panel = self.current_workbench_mut();
+        let raw = panel.browser_url_edit.text.trim();
+        if raw.is_empty() || raw == "about:blank" {
+            return;
         }
-        self.workbench.browser_probe_snapshot = LocalPreviewProbeStatus::Checking;
-
-        let shared = Arc::clone(&self.workbench.browser_probe);
+        let url = crate::ui::workbench::normalize_browser_url(raw);
+        // Keep probes local to this panel and ignore stale results after a new navigation.
+        let shared = Arc::new(std::sync::Mutex::new(LocalPreviewProbeStatus::Checking));
+        panel.browser_probe = Arc::clone(&shared);
+        panel.browser_probe_snapshot = LocalPreviewProbeStatus::Checking;
         let wake = self.wake_cb.clone();
         std::thread::spawn(move || {
             let result = probe_url_blocking(&url);
@@ -6024,11 +6059,12 @@ impl DesktopState {
     }
 
     pub fn poll_browser_probe(&mut self) -> bool {
-        let Ok(guard) = self.workbench.browser_probe.lock() else {
+        let panel = self.current_workbench_mut();
+        let Ok(guard) = panel.browser_probe.lock() else {
             return false;
         };
-        if *guard != self.workbench.browser_probe_snapshot {
-            self.workbench.browser_probe_snapshot = guard.clone();
+        if *guard != panel.browser_probe_snapshot {
+            panel.browser_probe_snapshot = guard.clone();
             return true;
         }
         false
@@ -8131,8 +8167,6 @@ impl DesktopState {
                 .browser_url_edit
                 .replace_text(target);
             self.current_workbench_mut().browser_pane.navigate(target);
-        }
-        if self.nav != PrimaryNav::Bots {
             self.probe_local_preview_url();
         }
     }

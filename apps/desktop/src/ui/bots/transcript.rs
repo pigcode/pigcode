@@ -614,6 +614,14 @@ fn build_bot_assistant_row(
         .map(|a| a.text.as_str())
         .unwrap_or("")
         .trim();
+    // Some CLIs repeat the same API failure as assistant text, a failed run,
+    // and a rate_limit notice. Preserve any partial answer and the raw event log.
+    let duplicate_error = turn.status == TurnStatus::Failed
+        && turn
+            .error
+            .as_deref()
+            .is_some_and(|err| is_repeated_api_error(answer_text, err));
+    let answer_text = if duplicate_error { "" } else { answer_text };
     let answer_streaming = turn.answer.as_ref().is_some_and(|a| a.streaming);
     let is_live = !turn.status.is_ended();
 
@@ -926,7 +934,18 @@ fn build_bot_assistant_row(
                         .child(action_cluster),
                 );
         }
-    } else if step_count > 0 || duration_secs.is_some() {
+    } else if duplicate_error && step_count > 0 {
+        let toggle_key = turn_step_key.clone();
+        container = container.child(build_step_pill_button(
+            format!("bot-step-pill-{}", turn.key),
+            step_count,
+            duration_secs,
+            is_live,
+            steps_expanded,
+            t,
+            move |s| s.toggle_bot_turn_steps(toggle_key.clone()),
+        ));
+    } else if !duplicate_error && (step_count > 0 || duration_secs.is_some()) {
         container = container.child(
             row()
                 .key(format!("bot-im-actions-only-{}", turn.key))
@@ -1032,13 +1051,18 @@ fn build_bot_assistant_row(
             turn,
             err,
             bubble_max_w,
-            is_live,
+            state,
             t,
         ));
     }
 
     // 6. Turn notices (warnings/errors) kept visible cleanly below the bubble.
     for notice in &turn.notices {
+        if notice.message.trim().eq_ignore_ascii_case("rate_limit")
+            && turn.error.as_deref().is_some_and(is_quota_error)
+        {
+            continue;
+        }
         let accent = match notice.level {
             NoticeLevel::Error => t.danger,
             NoticeLevel::Warning => t.warning,
@@ -1611,6 +1635,18 @@ pub(crate) enum BotErrorNavAction {
     OpenBotSettings,
 }
 
+pub(crate) fn is_repeated_api_error(answer: &str, err: &str) -> bool {
+    answer.starts_with("API Error:") && err.trim().ends_with(answer)
+}
+
+fn is_quota_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("free usage limit")
+}
+
 pub(crate) fn classify_bot_turn_error(
     err: &str,
 ) -> (
@@ -1664,10 +1700,18 @@ pub(crate) fn classify_bot_turn_error(
             Some("在右侧设置抽屉恢复运行后即可重试"),
             Some(BotErrorNavAction::OpenBotSettings),
         )
+    } else if is_quota_error(err) {
+        (
+            if lower.contains("free usage limit") {
+                "免费额度已用完"
+            } else {
+                "模型请求受限"
+            },
+            Some("可以切换模型后重试，或稍后再试"),
+            None,
+        )
     } else if lower.contains("timeout")
         || lower.contains("timed out")
-        || lower.contains("429")
-        || lower.contains("rate limit")
         || lower.contains("connection")
         || err.contains("超时")
     {
@@ -1687,16 +1731,23 @@ fn build_bot_turn_error_card(
     turn: &ProjectedTurn,
     err: &str,
     bubble_max_w: f32,
-    is_live: bool,
+    state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
     let (headline, hint, nav_action) = classify_bot_turn_error(err);
-    let mut details = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(text(headline).font(t.ty_ui_medium).color(t.danger).wrap());
+    let accent = if is_quota_error(err) {
+        t.warning
+    } else {
+        t.danger
+    };
+    let expanded_key = format!("error:{}:{}", thread_id.0, turn.key);
+    let expanded = state.bots.expanded_step_turns.contains(&expanded_key);
+    let mut details = col().grow(1.0).shrink().min_w(0.0).gap(4.0).child(
+        text(headline)
+            .font(t.ty_ui_medium)
+            .color(t.text_primary)
+            .wrap(),
+    );
     if let Some(hint_text) = hint {
         details = details.child(
             text(hint_text)
@@ -1705,14 +1756,6 @@ fn build_bot_turn_error_card(
                 .wrap(),
         );
     }
-    details = details.child(
-        text(format!("详情：{err}"))
-            .font(t.ty_small)
-            .color(t.danger.alpha(0.9))
-            .wrap()
-            .selectable(true),
-    );
-
     let retry_text = turn
         .user_text
         .as_deref()
@@ -1722,12 +1765,10 @@ fn build_bot_turn_error_card(
     let retry_skills = turn.user_skill_refs.clone();
 
     let mut actions = row().gap(6.0).pt(2.0).center_y().flex_wrap();
-    let mut has_actions = false;
 
     if let Some(prompt_text) = retry_text.clone()
-        && !is_live
+        && turn.status.is_ended()
     {
-        has_actions = true;
         let hid = bot.host_id.clone();
         let bid = bot.id.clone();
         let tid = thread_id.clone();
@@ -1742,9 +1783,9 @@ fn build_bot_turn_error_card(
                 .px(9.0)
                 .radius(12.0)
                 .center()
-                .fill(t.danger.alpha(if t.dark { 0.24 } else { 0.14 }))
-                .hover(t.danger.alpha(if t.dark { 0.34 } else { 0.22 }))
-                .press(t.danger.alpha(0.3))
+                .fill(accent.alpha(if t.dark { 0.24 } else { 0.14 }))
+                .hover(accent.alpha(if t.dark { 0.34 } else { 0.22 }))
+                .press(accent.alpha(0.3))
                 .on_press(move |s: &mut DesktopState| {
                     s.retry_bot_turn_message(
                         hid.clone(),
@@ -1754,7 +1795,7 @@ fn build_bot_turn_error_card(
                         skills.clone(),
                     );
                 })
-                .child(text("重试").font(t.ty_small).color(t.danger)),
+                .child(text("重试").font(t.ty_small).color(accent)),
         ));
 
         let txt_restore = prompt_text;
@@ -1779,7 +1820,6 @@ fn build_bot_turn_error_card(
     }
 
     if let Some(nav) = nav_action {
-        has_actions = true;
         let (btn_label, btn_key_suffix) = match nav {
             BotErrorNavAction::OpenAgentSettings => ("前往 Agent 设置", "agent-settings"),
             BotErrorNavAction::OpenBotSettings => ("打开 Bot 设置", "bot-settings"),
@@ -1808,8 +1848,47 @@ fn build_bot_turn_error_card(
         ));
     }
 
-    if has_actions {
-        details = details.child(actions);
+    let disclosure = if expanded {
+        "收起详情"
+    } else {
+        "查看详情"
+    };
+    actions = actions.child(instant_interactive(
+        row()
+            .key(format!("bot-turn-details-{}", turn.key))
+            .role("button")
+            .label(disclosure)
+            .cursor(t.interactive_cursor())
+            .h(24.0)
+            .gap(3.0)
+            .px(6.0)
+            .center_y()
+            .radius(6.0)
+            .hover(t.hover)
+            .on_press(move |s: &mut DesktopState| s.toggle_bot_turn_steps(expanded_key.clone()))
+            .child(text(disclosure).font(t.ty_small).color(t.text_secondary))
+            .child(
+                icon(
+                    if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    10.0,
+                )
+                .color(t.text_muted),
+            ),
+    ));
+    details = details.child(actions);
+    if expanded {
+        details = details.child(
+            text(err.to_owned())
+                .key(format!("bot-turn-details-text-{}", turn.key))
+                .font(t.ty_small)
+                .color(t.text_secondary)
+                .wrap_anywhere()
+                .selectable(true),
+        );
     }
 
     row()
@@ -1822,11 +1901,11 @@ fn build_bot_turn_error_card(
         .gap(8.0)
         .items_start()
         .radius(12.0)
-        .fill(t.danger.alpha(if t.dark { 0.16 } else { 0.08 }))
-        .border(0.5, t.danger.alpha(0.32))
+        .fill(accent.alpha(if t.dark { 0.1 } else { 0.045 }))
+        .border(0.5, accent.alpha(0.22))
         .child(
             el().pt(2.0)
-                .child(icon(&icons::SHIELD_ALERT, 13.5).color(t.danger)),
+                .child(icon(&icons::SHIELD_ALERT, 13.5).color(accent)),
         )
         .child(details)
 }

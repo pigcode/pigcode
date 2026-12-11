@@ -665,12 +665,12 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
     let search_bar = row()
         .key("wb-new-tab-search-wrap")
         .w_full()
-        .h(38.0)
+        .h(36.0)
         .px(12.0)
         .gap(8.0)
         .center_y()
         .radius(10.0)
-        .fill(t.field_bg)
+        .fill(t.settings_input_bg)
         .border(0.5, t.control_border)
         .child(icon(&icons::SEARCH, 14.0).color(t.text_muted))
         .child(
@@ -678,7 +678,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
                 TextInput::new(&panel.new_tab_query)
                     .plain()
                     .label("搜索文件或输入 URL")
-                    .placeholder("搜索文件或输入 URL…")
+                    .placeholder("搜索文件或输入网址")
                     .width(None)
                     .on_edit(|s: &mut DesktopState| &mut s.current_workbench_mut().new_tab_query)
                     .on_change(|s: &mut DesktopState, _tx| {
@@ -692,7 +692,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             ),
         );
 
-    let mut inner = col().w_full().max_w(420.0).gap(18.0).child(search_bar);
+    let mut inner = col().w_full().max_w(396.0).gap(14.0).child(search_bar);
 
     if is_url {
         let target_url = normalize_browser_url(query);
@@ -783,16 +783,20 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
         inner = inner.child(results);
     }
 
-    let mut tools = vec![
-        new_tab_surface_card(
+    use super::theme::hex_rgb;
+    let shortcuts = row().w_full().gap(8.0).children([
+        launch_shortcut(
             if assistant {
                 "bot-wb-launch-files"
             } else {
                 "wb-launch-files"
             },
-            &icons::FOLDER,
+            icon(&icons::LAUNCH_FILES, 31.0).color(if t.dark {
+                hex_rgb(108, 183, 255)
+            } else {
+                hex_rgb(60, 147, 235)
+            }),
             "文件",
-            None,
             t,
             |s| {
                 if s.nav == PrimaryNav::Bots {
@@ -809,35 +813,44 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
                 }
             },
         ),
-        new_tab_surface_card(
+        launch_shortcut(
             if assistant {
                 "bot-wb-launch-browser"
             } else {
                 "wb-launch-browser"
             },
-            &icons::GLOBE,
+            icon(&icons::LAUNCH_BROWSER, 31.0).color(browser_ink(t)),
             "浏览器",
-            None,
             t,
             |s| s.open_workbench_browser(None),
         ),
-        new_tab_surface_card(
+        launch_shortcut(
             if assistant {
                 "bot-wb-launch-terminal"
             } else {
                 "wb-launch-terminal"
             },
-            &icons::TERMINAL,
+            el().size(31.0, 31.0).center().child(
+                el().size(28.0, 23.0)
+                    .radius(5.0)
+                    .center()
+                    .fill(if t.dark {
+                        hex_rgb(90, 94, 118)
+                    } else {
+                        hex_rgb(58, 60, 78)
+                    })
+                    .child(icon(&icons::TERMINAL, 21.0).color(hex_rgb(255, 255, 255))),
+            ),
             "终端",
-            None,
             t,
             |s| {
                 s.open_new_workbench_terminal();
             },
         ),
-    ];
+    ]);
+    let mut tools = col().w_full().gap(2.0);
     if assistant {
-        tools.push(new_tab_surface_card(
+        tools = tools.child(launch_row(
             "bot-wb-launch-topics",
             &icons::MESSAGE_SQUARE,
             "话题",
@@ -845,7 +858,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
             |s| s.open_bot_workbench_tool(WorkbenchTabKind::BotTopics),
         ));
-        tools.push(new_tab_surface_card(
+        tools = tools.child(launch_row(
             "bot-wb-launch-settings",
             &icons::SETTINGS,
             "助手设置",
@@ -855,7 +868,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
         ));
     } else {
         let diff_badge = (panel.diff_file_count > 0).then(|| panel.diff_file_count.to_string());
-        tools.push(new_tab_surface_card(
+        tools = tools.child(launch_row(
             "wb-launch-diff",
             &icons::DIFF_PM,
             "改动",
@@ -863,7 +876,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
             |s| s.open_diff_for_turn_or_session(None),
         ));
-        tools.push(new_tab_surface_card(
+        tools = tools.child(launch_row(
             "wb-launch-checkpoints",
             &icons::CLOCK,
             "检查点",
@@ -881,63 +894,21 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             },
         ));
     }
-    let mut group = col()
-        .w_full()
-        .radius(12.0)
-        .clip_rounded(12.0)
-        .fill(t.settings_card_bg);
-    for (index, tool) in tools.into_iter().enumerate() {
-        if index > 0 {
-            group = group.child(hairline(t.hairline).w_full());
-        }
-        group = group.child(tool);
-    }
-    inner = inner.child(
-        group.child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(12.0)
-                .border(0.5, t.control_border)
-                .a11y_hidden(),
-        ),
-    );
-
+    inner = inner.child(shortcuts).child(tools);
     if let Some(last) = panel.recently_closed.last() {
-        let title = last.title.clone();
         inner = inner.child(
             col()
                 .w_full()
-                .gap(8.0)
+                .gap(6.0)
                 .child(hairline(t.hairline).w_full())
-                .child(text("最近关闭").font(t.ty_small).color(t.text_muted))
-                .child(
-                    row()
-                        .key("wb-launch-reopen")
-                        .role("button")
-                        .w_full()
-                        .h(34.0)
-                        .px(10.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(8.0)
-                        .border(0.5, t.hairline)
-                        .fill(t.content_bg)
-                        .cursor(t.interactive_cursor())
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                        .press_motion(Anim::INSTANT, Anim::INSTANT)
-                        .on_press(|s: &mut DesktopState| s.reopen_last_closed_workbench_tab())
-                        .child(icon(&icons::REFRESH, 13.0).color(t.text_muted))
-                        .child(
-                            text(format!("重新打开「{title}」"))
-                                .font(t.ty_caption)
-                                .color(t.text_secondary)
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                        ),
-                ),
+                .child(launch_row(
+                    "wb-launch-reopen",
+                    &icons::REFRESH,
+                    &format!("重新打开「{}」", last.title),
+                    None,
+                    t,
+                    |s| s.reopen_last_closed_workbench_tab(),
+                )),
         );
     }
 
@@ -956,15 +927,54 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             stick_bottom: false,
         })
         .items_center()
-        .px(14.0)
-        .py(16.0)
+        .px(16.0)
+        .py(20.0)
         .child(inner)
 }
 
-fn new_tab_surface_card(
+fn browser_ink(t: &PigcodeTheme) -> Color {
+    use super::theme::hex_rgb;
+    if t.dark {
+        hex_rgb(77, 207, 194)
+    } else {
+        hex_rgb(18, 139, 138)
+    }
+}
+
+fn launch_shortcut(
+    key: &'static str,
+    glyph: El,
+    title: &'static str,
+    t: &PigcodeTheme,
+    on_press: fn(&mut DesktopState),
+) -> El {
+    col()
+        .key(key)
+        .role("button")
+        .label(title)
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(82.0)
+        .gap(7.0)
+        .center()
+        .radius(12.0)
+        .fill(t.settings_card_bg)
+        .border(0.5, t.hairline)
+        .cursor(t.interactive_cursor())
+        .hover(t.hover)
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(on_press)
+        .child(glyph)
+        .child(text(title).font(t.ty_caption).color(t.text_primary))
+}
+
+fn launch_row(
     key: &'static str,
     glyph: &'static Icon,
-    title: &'static str,
+    title: &str,
     badge: Option<&str>,
     t: &PigcodeTheme,
     on_press: fn(&mut DesktopState),
@@ -972,13 +982,15 @@ fn new_tab_surface_card(
     row()
         .key(key)
         .role("button")
-        .label(title)
+        .label(title.to_owned())
         .w_full()
         .min_w(0.0)
-        .h(42.0)
-        .px(13.0)
+        .h(36.0)
+        .px(10.0)
         .gap(10.0)
         .center_y()
+        .radius(8.0)
+        .hover_group_pointer()
         .cursor(t.interactive_cursor())
         .hover(t.hover)
         .press(t.selected)
@@ -987,15 +999,20 @@ fn new_tab_surface_card(
         .on_press(on_press)
         .child(icon(glyph, 16.0).color(t.text_secondary))
         .child(
-            text(title)
-                .font(t.ty_ui_medium)
+            text(title.to_owned())
+                .font(t.ty_ui)
                 .color(t.text_primary)
                 .grow(1.0)
                 .shrink()
+                .min_w(0.0)
                 .truncate(),
         )
         .children(badge.map(|n| text(n.to_owned()).font(t.ty_caption).color(t.text_muted)))
-        .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(t.text_muted))
+        .child(
+            icon(&icons::CHEVRON_RIGHT, 12.0)
+                .color(t.text_muted)
+                .group_opacity(0.45, 1.0),
+        )
 }
 
 fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
@@ -1522,6 +1539,202 @@ fn build_terminal_tab_body(seq: usize, state: &DesktopState, t: &PigcodeTheme) -
 // Browser & Checkpoints Tabs
 // ============================================================================
 
+fn browser_start_page(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    display_url: &str,
+    probe: &LocalPreviewProbeStatus,
+) -> El {
+    let panel = state.current_workbench();
+    let bp = &panel.browser_pane;
+    let offline = matches!(probe, LocalPreviewProbeStatus::Offline { .. });
+    let status = if bp.is_loading {
+        Some(format!("正在加载 {}…", bp.url))
+    } else {
+        match probe {
+            LocalPreviewProbeStatus::Online {
+                status_code,
+                latency_ms,
+                title,
+            } => Some(format!(
+                "{} · {} · {latency_ms} ms",
+                title.as_deref().unwrap_or("服务已就绪"),
+                status_code.map_or_else(|| "TCP".into(), |code| format!("HTTP {code}"))
+            )),
+            LocalPreviewProbeStatus::Checking => Some("正在检测页面状态…".to_owned()),
+            LocalPreviewProbeStatus::Offline { reason } => Some(reason.clone()),
+            LocalPreviewProbeStatus::Idle
+                if !(bp.cef_dynamic_lib_present && bp.cef_runtime_linked) =>
+            {
+                Some("未检测到内置浏览器运行时，请安装完整发布包".to_owned())
+            }
+            LocalPreviewProbeStatus::Idle => None,
+        }
+    };
+    let mut content = col()
+        .key("wb-browser-status-card")
+        .w_full()
+        .max_w(304.0)
+        .items_center()
+        .gap(10.0)
+        .child(icon(&icons::BROWSER_COMPASS, 62.0).color(browser_ink(t)))
+        .child(
+            text(if offline {
+                "暂时无法连接"
+            } else {
+                "打开网页"
+            })
+            .font(t.ty_heading)
+            .color(t.text_primary),
+        );
+    if let Some(message) = status {
+        content = content.child(
+            text(message)
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    let launch_url = display_url.to_owned();
+    let active_input = !panel.browser_url_edit.text.trim().is_empty();
+    content = content.child(
+        row()
+            .key("wb-browser-launch-osr")
+            .role("button")
+            .label(format!("打开 {display_url}"))
+            .help(display_url.to_owned())
+            .max_w(260.0)
+            .h(30.0)
+            .px(11.0)
+            .gap(6.0)
+            .center_y()
+            .radius(9.0)
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .press(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                let panel = s.current_workbench_mut();
+                panel.browser_url_edit.replace_text(&launch_url);
+                panel.browser_pane.navigate(&launch_url);
+                s.probe_local_preview_url();
+            })
+            .child(
+                icon(
+                    if active_input {
+                        &icons::GLOBE
+                    } else {
+                        &icons::HOME
+                    },
+                    14.0,
+                )
+                .color(t.text_secondary),
+            )
+            .child(
+                text(if active_input {
+                    display_url.to_owned()
+                } else {
+                    "访问主页".into()
+                })
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(t.text_muted)),
+    );
+    let mut ports = col().w_full().gap(8.0).pt(16.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .pb(2.0)
+            .child(text("本地预览").font(t.ty_caption).color(t.text_secondary))
+            .child(hairline(t.hairline).grow(1.0))
+            .child(text("localhost").font(t.ty_cv_mono_sm).color(t.text_muted)),
+    );
+    for pair in [[3000, 5173], [8080, 4000]] {
+        let mut line = row().w_full().gap(8.0);
+        for port in pair {
+            let url = format!("http://localhost:{port}");
+            let active = display_url.trim_end_matches('/') == url;
+            let mut tile = row()
+                .key(format!("wb-browser-port-{port}"))
+                .role("button")
+                .label(format!("localhost:{port}"))
+                .help(url.clone())
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(40.0)
+                .px(12.0)
+                .gap(5.0)
+                .center_y()
+                .radius(10.0)
+                .fill(if active {
+                    t.selected
+                } else {
+                    t.settings_card_bg
+                })
+                .border(0.5, t.hairline)
+                .cursor(t.interactive_cursor())
+                .hover_group_pointer()
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    let panel = s.current_workbench_mut();
+                    panel.browser_url_edit.replace_text(&url);
+                    panel.browser_pane.navigate(&url);
+                    s.probe_local_preview_url();
+                })
+                .child(
+                    text(format!(":{port}"))
+                        .font(t.ty_mono)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .child(
+                    icon(&icons::CHEVRON_RIGHT, 12.0)
+                        .color(t.text_muted)
+                        .group_opacity(0.5, 1.0),
+                );
+            if !active {
+                tile = tile.hover(t.hover).press(t.selected);
+            }
+            line = line.child(tile);
+        }
+        ports = ports.child(line);
+    }
+    content = content.child(ports);
+    if offline {
+        content = content.child(launch_row(
+            "wb-browser-start-terminal",
+            &icons::TERMINAL,
+            "在终端启动开发服务",
+            None,
+            t,
+            |s| {
+                s.open_new_workbench_terminal();
+            },
+        ));
+    }
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .shrink()
+        .px(20.0)
+        .py(16.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .items_center()
+        .child(el().grow(1.0))
+        .child(content)
+        .child(el().grow(1.0))
+}
+
 fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     if state.nav == PrimaryNav::Bots
         && let Some(pane) = &state.bot_workbench
@@ -1543,14 +1756,20 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
 
     let bp = &state.current_workbench().browser_pane;
     let raw_url = state.current_workbench().browser_url_edit.text.trim();
-    let display_url = if raw_url.is_empty() {
+    let panel = state.current_workbench();
+    let compact_bar = !panel.maximized && panel.width < 400.0;
+    let button_size = if compact_bar { 24.0 } else { 28.0 };
+    let display_url = if raw_url.is_empty() && (bp.url.is_empty() || bp.url == "about:blank") {
+        bp.effective_homepage()
+    } else if raw_url.is_empty() {
         bp.url.clone()
     } else {
         normalize_browser_url(raw_url)
     };
     let copy_url = display_url.clone();
     let open_url = display_url.clone();
-    let launch_url = display_url.clone();
+    let reload_url = display_url.clone();
+    let submit_url = display_url.clone();
     let probe = &state.current_workbench().browser_probe_snapshot;
     let err_count = bp.diagnostic_error_count();
     let more_open = state.current_workbench().browser_more_menu_open;
@@ -1561,7 +1780,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             .role("button")
             .label(label)
             .help(tip)
-            .size(28.0, 28.0)
+            .size(button_size, button_size)
             .radius(6.0)
             .center()
             .cursor(cursor)
@@ -1601,12 +1820,14 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         );
 
     let refresh_btn = icon_btn("wb-browser-probe-btn", "刷新页面并检测服务状态", "刷新页面")
-        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
             if s.current_workbench_mut().browser_url_edit.focused {
                 tx.blur();
             }
-            let target =
-                normalize_browser_url(s.current_workbench_mut().browser_url_edit.text.trim());
+            let target = reload_url.clone();
+            s.current_workbench_mut()
+                .browser_url_edit
+                .replace_text(&target);
             if s.current_workbench_mut().browser_pane.connected
                 && s.current_workbench_mut().browser_pane.url == target
             {
@@ -1621,27 +1842,31 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
     let url_pill = row()
         .grow(1.0)
         .shrink()
-        .min_w(120.0)
+        .min_w(0.0)
         .h(30.0)
-        .px(11.0)
-        .gap(7.0)
+        .px(9.0)
+        .gap(5.0)
         .center_y()
-        .radius(15.0)
-        .fill(t.field_bg)
+        .radius(9.0)
+        .fill(t.settings_input_bg)
         .border(0.5, t.control_border)
-        .child(icon(&icons::GLOBE, 13.0).color(t.text_muted))
+        .children((!compact_bar).then(|| icon(&icons::GLOBE, 13.0).color(t.text_muted)))
         .child(
             el().grow(1.0).shrink().min_w(0.0).child(
                 TextInput::new(&state.current_workbench().browser_url_edit)
                     .plain()
                     .label("内置浏览器地址栏")
-                    .placeholder("输入网址（如 localhost:3000）按回车打开")
+                    .placeholder("输入网址")
+                    .text_style(t.ty_caption)
                     .width(None)
                     .on_edit(|s: &mut DesktopState| &mut s.current_workbench_mut().browser_url_edit)
-                    .on_submit(|s: &mut DesktopState, tx: &mut Tx| {
-                        let target = normalize_browser_url(
-                            s.current_workbench_mut().browser_url_edit.text.trim(),
-                        );
+                    .on_submit(move |s: &mut DesktopState, tx: &mut Tx| {
+                        let raw = s.current_workbench().browser_url_edit.text.trim();
+                        let target = if raw.is_empty() {
+                            submit_url.clone()
+                        } else {
+                            normalize_browser_url(raw)
+                        };
                         s.current_workbench_mut()
                             .browser_url_edit
                             .replace_text(&target);
@@ -1668,7 +1893,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         } else {
             "自由尺寸视口（1280×720 / 手机预设 / 适应窗口）"
         })
-        .size(28.0, 28.0)
+        .size(button_size, button_size)
         .radius(6.0)
         .center()
         .fill(if responsive_active {
@@ -1712,7 +1937,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .role("button")
         .label("更多浏览器操作")
         .help("更多操作（复制地址、系统浏览器打开、Profile、录制、诊断）")
-        .size(28.0, 28.0)
+        .size(button_size, button_size)
         .radius(6.0)
         .center()
         .fill(if more_open {
@@ -1919,8 +2144,8 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .key("wb-browser-toolbar")
         .w_full()
         .h(42.0)
-        .px(10.0)
-        .gap(5.0)
+        .px(6.0)
+        .gap(if compact_bar { 1.0 } else { 3.0 })
         .center_y()
         .child(nav_back)
         .child(nav_forward)
@@ -2616,153 +2841,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             canvas
         }
     } else {
-        let is_offline = matches!(probe, LocalPreviewProbeStatus::Offline { .. });
-        let subtitle = if bp.is_loading {
-            format!("正在加载 {}…", bp.url)
-        } else {
-            match probe {
-                LocalPreviewProbeStatus::Online {
-                    status_code,
-                    latency_ms,
-                    title,
-                } => format!(
-                    "本地服务已就绪（HTTP {} · {}ms）{}",
-                    status_code.map_or_else(|| "TCP".into(), |c| c.to_string()),
-                    latency_ms,
-                    title
-                        .as_deref()
-                        .map(|tt| format!(" · {tt}"))
-                        .unwrap_or_default()
-                ),
-                LocalPreviewProbeStatus::Checking => "正在检测页面状态…".to_owned(),
-                LocalPreviewProbeStatus::Offline { reason } => reason.clone(),
-                LocalPreviewProbeStatus::Idle => {
-                    if bp.cef_dynamic_lib_present && bp.cef_runtime_linked {
-                        "在上方地址栏输入网址，或选择常用本地开发端口".to_owned()
-                    } else {
-                        "未检测到内置浏览器运行时，请安装完整发布包".to_owned()
-                    }
-                }
-            }
-        };
-
-        let mut quick_ports = row().gap(6.0).center_y().wrap();
-        for port in [3000u16, 5173, 8080, 4000] {
-            let chip_url = format!("http://localhost:{port}");
-            let active = display_url.trim_end_matches('/') == chip_url;
-            let click_url = chip_url.clone();
-            let mut chip = el()
-                .key(format!("wb-browser-port-{port}"))
-                .role("button")
-                .h(26.0)
-                .px(10.0)
-                .radius(13.0)
-                .center()
-                .border(0.5, t.hairline)
-                .fill(if active { t.surface_active } else { t.field_bg })
-                .cursor(cursor)
-                .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                .on_press(move |s: &mut DesktopState| {
-                    s.current_workbench_mut()
-                        .browser_url_edit
-                        .replace_text(&click_url);
-                    s.current_workbench_mut().browser_pane.navigate(&click_url);
-                    s.probe_local_preview_url();
-                })
-                .child(
-                    text(format!("localhost:{port}"))
-                        .font(t.ty_small)
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        })
-                        .single_line(),
-                );
-            if !active {
-                chip = chip.hover(t.hover);
-            }
-            quick_ports = quick_ports.child(chip);
-        }
-
-        let mut actions = row().gap(8.0).pt(4.0).center_y().child(
-            row()
-                .key("wb-browser-launch-osr")
-                .role("button")
-                .h(30.0)
-                .px(14.0)
-                .gap(6.0)
-                .center_y()
-                .radius(15.0)
-                .fill(t.text_primary)
-                .cursor(cursor)
-                .on_press(move |s: &mut DesktopState| {
-                    s.current_workbench_mut()
-                        .browser_url_edit
-                        .replace_text(&launch_url);
-                    s.current_workbench_mut().browser_pane.navigate(&launch_url);
-                    s.probe_local_preview_url();
-                })
-                .child(icon(&icons::GLOBE, 12.5).color(t.content_bg))
-                .child(
-                    text(if bp.is_loading {
-                        "加载中…"
-                    } else {
-                        "打开当前网址"
-                    })
-                    .font(t.ty_caption)
-                    .color(t.content_bg),
-                ),
-        );
-        if is_offline {
-            actions = actions.child(
-                row()
-                    .key("wb-browser-start-terminal")
-                    .role("button")
-                    .h(30.0)
-                    .px(12.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(15.0)
-                    .border(0.5, t.control_border)
-                    .cursor(cursor)
-                    .hover(t.hover)
-                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press(|s: &mut DesktopState| {
-                        let _ = s.open_new_workbench_terminal();
-                    })
-                    .child(icon(&icons::TERMINAL, 12.5).color(t.text_secondary))
-                    .child(
-                        text("在终端启动开发服务")
-                            .font(t.ty_caption)
-                            .color(t.text_primary),
-                    ),
-            );
-        }
-
-        col().w_full().grow(1.0).center().px(24.0).py(24.0).child(
-            col()
-                .key("wb-browser-status-card")
-                .w_full()
-                .max_w(380.0)
-                .items_center()
-                .gap(12.0)
-                .child(
-                    el().size(40.0, 40.0)
-                        .radius(20.0)
-                        .center()
-                        .fill(t.field_bg)
-                        .child(icon(&icons::GLOBE, 18.0).color(t.text_secondary)),
-                )
-                .child(
-                    text("内置浏览器")
-                        .font(t.ty_ui_medium)
-                        .color(t.text_primary),
-                )
-                .child(text(subtitle).font(t.ty_caption).color(t.text_muted).wrap())
-                .child(quick_ports)
-                .child(actions),
-        )
+        browser_start_page(state, t, &display_url, probe)
     };
 
     let mut viewport = col()

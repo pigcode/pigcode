@@ -451,6 +451,10 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             tx.live_only();
         })
         .on_paste_content(|s: &mut DesktopState, content, tx| {
+            if let Some(terminal) = s.focused_terminal_mut() {
+                terminal.paste(content.text());
+                return;
+            }
             let was_expanded = s.composer.is_expanded(false);
             if s.handle_composer_paste(content) && s.composer.is_expanded(false) != was_expanded {
                 tx.focus_when_shown("composer_input", false);
@@ -918,6 +922,15 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         if state.app_menu.open {
             state.app_menu.open = false;
             state.app_menu.submenu = None;
+            return true;
+        }
+        if state.nav == PrimaryNav::Bots
+            && state
+                .bot_topic_rename
+                .as_ref()
+                .is_some_and(|(_, edit)| edit.focused)
+        {
+            state.bot_topic_rename = None;
             return true;
         }
         if state.workbench.files.pending_close_dirty_tab.is_some() {

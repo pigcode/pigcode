@@ -279,7 +279,21 @@ fn assistant_identity_group_menu_and_settings_use_the_workbench() {
     assert!(rt.state.bots.channel_create_draft.open);
     rt.click("bot-channel-create-cancel");
     assert!(!rt.state.bots.channel_create_draft.open);
-    rt.click("bot-tab-side-th_bot_side_ci");
+    let close = "bot-tab-close-th_bot_side_ci";
+    let tab = "bot-tab-side-th_bot_side_ci";
+    rt.pointer_move(40.0, 20.0);
+    rt.frame(0.35);
+    let (pre, opacity) = rt.presented(close).unwrap();
+    assert!(opacity < 0.01);
+    let (x, y) = rt.find(tab).unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    let (post, opacity) = rt.presented(close).unwrap();
+    assert!(opacity > 0.99);
+    assert_eq!(pre, post);
+    let (bounds, _) = rt.presented(tab).unwrap();
+    assert!(post[0] + post[2] <= bounds[0] + bounds[2]);
+    rt.click(tab);
     assert_eq!(
         rt.state
             .bots
@@ -621,7 +635,57 @@ fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
         rt.click("workbench-add-tab-btn");
         rt.click("bot-wb-launch-topics");
     }
-    assert!(rt.find(&format!("bot-topic-{}", thread.0)).is_some());
+    let row_key = format!("bot-topic-{}", thread.0);
+    let actions = format!("bot-topic-actions-{}", thread.0);
+    assert!(rt.find("bot-topics-project-new").is_none());
+    rt.pointer_move(200.0, 10.0);
+    rt.frame(0.35);
+    assert!(rt.presented(&actions).unwrap().1 < 0.01);
+    let (x, y) = rt.find(&row_key).unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.presented(&actions).unwrap().1 > 0.99,
+        "topic {:?} actions {:?} pointer {x} {y}",
+        rt.presented(&row_key),
+        rt.presented(&actions)
+    );
+    rt.click(&format!("bot-topic-rename-{}", thread.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("bot-topic-rename-input").is_some());
+    rt.key(key(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.bot_topic_rename.is_none());
+    assert!(rt.find("bot-topic-rename-input").is_none());
+    rt.update(|s, _| {
+        s.bot_workbench
+            .as_mut()
+            .unwrap()
+            .topic_search
+            .replace_text("NoSuchTopic5678")
+    });
+    rt.frame(0.0);
+    assert!(rt.find(&row_key).is_none());
+    rt.click("bot-topic-search-clear");
+    assert!(rt.find(&row_key).is_some());
+    rt.update(|s, _| {
+        s.bot_workbench
+            .as_mut()
+            .unwrap()
+            .topic_search
+            .replace_text("这个话题")
+    });
+    rt.click("bot-tab-main");
+    rt.click(&format!("bot-tab-side-{}", thread.0));
+    assert!(
+        rt.state
+            .bot_workbench
+            .as_ref()
+            .unwrap()
+            .topic_search
+            .text
+            .is_empty()
+    );
     rt.click(&format!("bot-tab-close-{}", thread.0));
     assert!(rt.find(&format!("bot-tab-side-{}", thread.0)).is_none());
     rt.click(&format!("bot-topic-{}", thread.0));
@@ -6083,6 +6147,16 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
     assert!(mcp_nav.is_some());
     let (_, _, auth_nav) = classify_bot_turn_error("401 unauthorized invalid api key");
     assert!(auth_nav.is_some());
+    let quota = "API Error: Request rejected (429) · Free usage limit reached.";
+    let err = format!("agent protocol error (code None): {quota}");
+    assert_eq!(classify_bot_turn_error(&err).0, "免费额度已用完");
+    assert!(crate::ui::bots::transcript::is_repeated_api_error(
+        quota, &err
+    ));
+    assert!(!crate::ui::bots::transcript::is_repeated_api_error(
+        "partial answer",
+        &err
+    ));
 
     // BOT-02: Side-thread modal defaults (BotHome / non-Git / Git) & preserve on error
     let mut state = DesktopState::default();
@@ -7247,6 +7321,38 @@ fn p2_5_bot_chat_header_distinguishes_no_session_starting_fallback_and_completed
         "completed run with adapter-reported model must display actual executed model, got: {}",
         d4.label
     );
+
+    let planned = "opencode-go/deepseek-v4.1-flash";
+    if let ThreadEventPayload::RunStarted { model_id, .. } =
+        &mut state.store.timeline_mut(&home_tid).events[0].payload
+    {
+        *model_id = Some(planned.into());
+    }
+    for (reported, fallback) in [
+        ("deepseek-v4.1-flash", false),
+        ("deepseek-v4.1-flash-free", true),
+        ("other/deepseek-v4.1-flash", true),
+    ] {
+        state.store.apply_event_for_host(
+            &hid,
+            HostEvent::ThreadChanged {
+                thread: make_thread(
+                    ThreadStatus::Completed,
+                    Some(run1.clone()),
+                    Some(reported),
+                    Some(reported),
+                    Some(run1.clone()),
+                ),
+            },
+        );
+        let display = resolve_bot_header_model_display(&state, &bot);
+        assert_eq!(
+            display.help.contains("已回退"),
+            fallback,
+            "{reported}: {}",
+            display.help
+        );
+    }
 
     // 4b. Subsequent new turn `run2` starts on native default (`model_id: None`) while
     //     `observed_model_run_id` is still stale `run1`: must NOT falsely display `run1`'s model!

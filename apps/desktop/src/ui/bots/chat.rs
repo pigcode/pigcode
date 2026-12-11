@@ -376,8 +376,11 @@ fn build_chat_top_bar(
     } else {
         0.0
     };
-    let tab_room = (width - title_w - model_w - 158.0).max(44.0);
-    let capacity = (tab_room / 105.0).floor().max(1.0) as usize;
+    // Keep the close affordance inside the hit area, with room for the fixed
+    // assistant, model controls and overflow menu before shrinking titles.
+    let controls_w = if state.show_workbench() { 162.0 } else { 192.0 };
+    let tab_room = (width - title_w - model_w - controls_w).max(66.0);
+    let capacity = (tab_room / 116.0).floor().max(1.0) as usize;
     let overflow = open.len() > capacity;
     let drafts: Vec<_> = tasks
         .iter()
@@ -401,7 +404,7 @@ fn build_chat_top_bar(
     {
         visible[0] = *active;
     }
-    let label_w = (tab_room / visible.len().max(1) as f32 - 45.0).clamp(30.0, 124.0);
+    let tab_w = (tab_room / visible.len().max(1) as f32 - 3.0).clamp(64.0, 174.0);
     for task in visible {
         let topic = &task.thread_id;
         let active = state.bots.active_side_thread_id.as_ref() == Some(topic);
@@ -420,11 +423,15 @@ fn build_chat_top_bar(
             .label(task.title.clone())
             .help(task.title.clone())
             .cursor(t.interactive_cursor())
-            .h(26.0)
-            .px(6.0)
+            .h(28.0)
+            .max_w(tab_w)
+            .pl(9.0)
+            .pr(4.0)
+            .hover_group_pointer()
+            .hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT)
             .gap(4.0)
             .center_y()
-            .radius(6.0)
+            .radius(7.0)
             .on_press(move |s: &mut DesktopState| s.select_bot_thread(Some(select.clone())))
             .children(accent.map(|color| el().size(5.0, 5.0).radius(2.5).fill(color)))
             .child(
@@ -436,7 +443,8 @@ fn build_chat_top_bar(
                         t.text_secondary
                     })
                     .truncate()
-                    .max_w(label_w),
+                    .shrink()
+                    .min_w(0.0),
             );
         if task.worktree_id.is_some() {
             tab = tab.child(
@@ -445,36 +453,32 @@ fn build_chat_top_bar(
                     .color(t.success),
             );
         }
-        if !active {
-            tab = tab.hover(t.hover).press(t.selected);
-        }
-        strip = strip.child(
-            row()
-                .key(format!("bot-tab-slot-{}", topic.0))
-                .h(28.0)
-                .gap(1.0)
-                .center_y()
-                .radius(7.0)
-                .fill(if active {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .child(instant_interactive(tab))
-                .child(instant_interactive(
-                    el().key(format!("bot-tab-close-{}", topic.0))
-                        .role("button")
-                        .label(format!("关闭话题标签 · {}", task.title))
-                        .help("关闭标签")
-                        .size(20.0, 22.0)
-                        .center()
-                        .radius(5.0)
-                        .cursor(t.interactive_cursor())
-                        .hover(t.hover)
-                        .on_press(move |s: &mut DesktopState| s.close_bot_topic_tab(&close))
-                        .child(icon(&icons::CLOSE, 10.0).color(t.text_muted)),
-                )),
+        let middle = topic.clone();
+        let mut dismiss = instant_interactive(
+            el().key(format!("bot-tab-close-{}", topic.0))
+                .role("button")
+                .label(format!("关闭 {}", task.title))
+                .help("关闭标签页")
+                .size(18.0, 18.0)
+                .center()
+                .radius(5.0)
+                .cursor(t.interactive_cursor())
+                .hover(t.selected)
+                .on_press(move |s: &mut DesktopState| s.close_bot_topic_tab(&close))
+                .child(icon(&icons::CLOSE, 11.0).color(t.text_secondary)),
         );
+        if active {
+            tab = tab.fill(t.selected);
+        } else {
+            tab = tab.hover(t.hover).press(t.selected);
+            dismiss = dismiss.group_opacity(0.0, 1.0);
+        }
+        strip = strip.child(instant_interactive(
+            tab.on_middle_press(move |s: &mut DesktopState, _tx: &mut rune::Tx| {
+                s.close_bot_topic_tab(&middle)
+            })
+            .child(dismiss),
+        ));
     }
 
     let add = instant_interactive(
@@ -2491,6 +2495,20 @@ fn build_bot_composer(
     wrapper
 }
 
+/// Claude Code can report an OpenCode Go model without its provider namespace.
+/// Keep other providers and the free variants distinct.
+fn matches_execution_model(planned: &str, actual: &str) -> bool {
+    let short_form = |qualified: &str, bare: &str| {
+        !bare.contains('/')
+            && qualified.split_once('/').is_some_and(|(provider, name)| {
+                provider.eq_ignore_ascii_case("opencode-go") && name.eq_ignore_ascii_case(bare)
+            })
+    };
+    planned.eq_ignore_ascii_case(actual)
+        || short_form(planned, actual)
+        || short_form(actual, planned)
+}
+
 /// Resolved label + tooltip for the Bot chat header model chip (`P2-5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BotHeaderModelDisplay {
@@ -2608,23 +2626,23 @@ pub(crate) fn resolve_bot_header_model_display(
     });
 
     if let Some(actual_id) = observed_for_latest {
+        let planned = latest_planned_model.as_deref();
+        let matching = planned.filter(|id| matches_execution_model(id, actual_id));
+        let display_id = matching.filter(|id| id.contains('/')).unwrap_or(actual_id);
         let actual_name = state.resolve_bot_model_display_name(
             &bot.host_id,
             effective_agent_id,
             effective_instance_id,
-            Some(actual_id),
+            Some(display_id),
         );
-        let fallback_from = latest_planned_model
-            .as_deref()
-            .filter(|planned| !planned.eq_ignore_ascii_case(actual_id))
-            .map(|planned| {
-                state.resolve_bot_model_display_name(
-                    &bot.host_id,
-                    effective_agent_id,
-                    effective_instance_id,
-                    Some(planned),
-                )
-            });
+        let fallback_from = planned.filter(|_| matching.is_none()).map(|planned| {
+            state.resolve_bot_model_display_name(
+                &bot.host_id,
+                effective_agent_id,
+                effective_instance_id,
+                Some(planned),
+            )
+        });
         let help = if let Some(planned_name) = fallback_from {
             format!(
                 "实际执行模型：{actual_name}（启动计划：{planned_name}，运行时已回退；点击选择模型）"

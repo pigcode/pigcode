@@ -3251,6 +3251,16 @@ fn scene_bots_collapsed_dark(s: &mut DesktopState) {
     configure_bots_scene(s, true, false, crate::state::BotDrawerPage::Root);
 }
 
+fn scene_bots_topics_light(s: &mut DesktopState) {
+    scene_bots_collapsed_light(s);
+    s.open_bot_workbench_tool(crate::state::WorkbenchTabKind::BotTopics);
+}
+
+fn scene_browser_start_dark(s: &mut DesktopState) {
+    scene_wave13_workbench_newtab_dark(s);
+    s.open_workbench_browser(None);
+}
+
 fn scene_bots_drawer_light(s: &mut DesktopState) {
     configure_bots_scene(s, false, true, crate::state::BotDrawerPage::Root);
 }
@@ -3836,6 +3846,8 @@ fn main() {
         ("p0-1-diff-approval-light", scene_p0_1_diff_approval_light),
         ("bots-collapsed-light", scene_bots_collapsed_light),
         ("bots-collapsed-dark", scene_bots_collapsed_dark),
+        ("bots-topics-light", scene_bots_topics_light),
+        ("browser-start-dark", scene_browser_start_dark),
         ("bots-drawer-light", scene_bots_drawer_light),
         ("bots-drawer-dark", scene_bots_drawer_dark),
         ("bots-drawer-subpage-light", scene_bots_drawer_subpage_light),
@@ -4141,6 +4153,120 @@ mod tests {
             .expect("submitted message");
         assert_eq!(last.pills.len(), 1);
         assert!(rt.state.composer.edit.text.is_empty());
+    }
+
+    #[test]
+    fn file_tree_catches_terminal_writes_on_entry_and_while_visible_without_losing_drafts() {
+        use std::{fs, time::Duration};
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().join("draft-workspace");
+        fs::create_dir(&root).unwrap();
+        let mut state = DesktopState::new_live();
+        state.local_profile_dir = Some(profile.path().to_owned());
+        state.wake_cb = Some(std::sync::Arc::new(|| {}));
+        state.workbench.files = crate::workspace_fs::WorkspaceFilesState::from_root(root.clone());
+        state.workbench.open_new_tab();
+        state.workbench.open = true;
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
+        let wait_for = |rt: &mut Runtime<DesktopState>, file: &str| {
+            assert!(
+                poll_until(rt, Duration::from_secs(5), |s| {
+                    s.workbench
+                        .files
+                        .visible_tree_rows()
+                        .iter()
+                        .any(|(entry, _)| entry.rel_path == file)
+                }),
+                "missing file {file}"
+            );
+        };
+        fs::write(root.join("first.txt"), "saved").unwrap();
+        rt.click("wb-launch-files");
+        wait_for(&mut rt, "first.txt");
+        rt.update(|s, _| {
+            let files = &mut s.workbench.files;
+            assert!(files.start_editing("first.txt"));
+            files
+                .drafts
+                .get_mut("first.txt")
+                .unwrap()
+                .edit
+                .replace_text("unsaved");
+            files.sync_draft_dirty("first.txt");
+        });
+        fs::write(root.join("second.txt"), "from another terminal").unwrap();
+        wait_for(&mut rt, "second.txt");
+        rt.click("workbench-add-tab-btn");
+        rt.update(|s, _| {
+            s.poll_runtime();
+        });
+        assert!(rt.state.visible_tree_watch.is_none());
+        fs::write(root.join("third.txt"), "while hidden").unwrap();
+        rt.click("wb-tab-tab:files");
+        wait_for(&mut rt, "third.txt");
+        let draft = &rt.state.workbench.files.drafts["first.txt"];
+        assert!(draft.dirty);
+        assert_eq!(draft.edit.text, "unsaved");
+        assert_eq!(fs::read_to_string(root.join("first.txt")).unwrap(), "saved");
+    }
+
+    #[test]
+    fn paste_reaches_only_the_visible_focused_terminal() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::default(),
+        );
+        rt.click("terminal_surface");
+        rt.paste("echo 测试");
+        rt.frame(0.0);
+        let bottom = rt.state.active_bottom_terminal().unwrap();
+        assert_eq!(
+            bottom.sent_bytes_log.last().unwrap(),
+            "echo 测试".as_bytes()
+        );
+        let mut seq = 0;
+        rt.update(|s, _| seq = s.open_new_workbench_terminal());
+        rt.frame(0.3);
+        rt.click(&format!("wb_terminal_surface_{seq}"));
+        rt.update(|s, _| {
+            let term = s.workbench.terminals.get_mut(&seq).unwrap();
+            if let crate::terminal_view::TerminalBackend::InMemory(emu) = &mut term.backend {
+                emu.feed(b"\x1b[?2004h");
+            }
+            term.refresh_snapshot();
+        });
+        rt.paste("one\r\ntwo\x1b[201~");
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.workbench.terminals[&seq]
+                .sent_bytes_log
+                .last()
+                .unwrap(),
+            b"\x1b[200~one\ntwo[201~\x1b[201~"
+        );
+        assert_eq!(
+            rt.state
+                .active_bottom_terminal()
+                .unwrap()
+                .sent_bytes_log
+                .len(),
+            1
+        );
+        rt.click("workbench-right-toggle");
+        rt.frame(0.3);
+        rt.paste("should not be sent to a hidden terminal");
+        rt.frame(0.0);
+        assert_eq!(rt.state.workbench.terminals[&seq].sent_bytes_log.len(), 1);
+        assert_eq!(
+            rt.state
+                .active_bottom_terminal()
+                .unwrap()
+                .sent_bytes_log
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -19781,6 +19907,18 @@ new file mode 100644
         assert!(rt.find("wb-launch-browser").is_some());
         assert!(rt.find("wb-launch-files").is_some());
         assert!(rt.find("wb-launch-computer-use").is_none());
+        rt.click("wb-launch-browser");
+        rt.frame(0.35);
+        assert!(rt.state.workbench.browser_url_edit.text.is_empty());
+        assert!(matches!(
+            rt.state.workbench.browser_probe_snapshot,
+            crate::state::LocalPreviewProbeStatus::Idle
+        ));
+        let (first, _) = rt.presented("wb-browser-port-3000").unwrap();
+        let (next, _) = rt.presented("wb-browser-port-5173").unwrap();
+        let (below, _) = rt.presented("wb-browser-port-8080").unwrap();
+        assert!(first[0] + first[2] <= next[0]);
+        assert!(first[1] + first[3] <= below[1]);
     }
 
     struct MockLiveStreamHandle {

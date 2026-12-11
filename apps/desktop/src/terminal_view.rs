@@ -287,6 +287,20 @@ impl TerminalViewState {
         }
     }
 
+    pub fn paste(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.snapshot.bracketed_paste {
+            // Keep embedded escape sequences from ending the paste early.
+            let body = normalized.replace(['\x1b', '\u{9b}'], "");
+            self.send_bytes(format!("\x1b[200~{body}\x1b[201~").as_bytes());
+        } else {
+            self.send_bytes(normalized.replace('\n', "\r").as_bytes());
+        }
+    }
+
     pub fn send_special_key(&mut self, key: SpecialKey) {
         let encoded = encode_special_key(key, self.snapshot.app_cursor_mode);
         self.send_bytes(&encoded);
@@ -329,6 +343,9 @@ impl TerminalViewState {
             return true;
         }
 
+        if !cfg!(target_os = "macos") && ev.mods.ctrl && matches!(ev.key, Key::Command('v')) {
+            return false; // Let Rune request the native clipboard.
+        }
         if ev.mods.ctrl && !ev.mods.cmd {
             match &ev.key {
                 Key::Text(s) if s.len() == 1 => {
@@ -836,6 +853,11 @@ where
         .min_h(0.0)
         .fill(term_bg)
         .clip_soft(0.0)
+        .on_focus_change(move |s: &mut S, focused, _| {
+            if let Some(term) = get(s) {
+                term.focused = focused;
+            }
+        })
         .on_press_tx(move |s: &mut S, tx| on_focus_terminal(s, tx))
         .on_key(move |s: &mut S, ev, tx| get(s).is_some_and(|t| t.handle_key(ev, tx)))
         .on_wheel(move |s: &mut S, wheel, _tx| get(s).is_some_and(|t| t.handle_wheel(wheel)))

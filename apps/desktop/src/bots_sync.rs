@@ -3825,6 +3825,9 @@ impl DesktopState {
             return false;
         };
         let open = pane.panel.open;
+        // Search and rename belong to the visible list, not a parked topic's tools.
+        pane.topic_search = rune::TextEdit::new("");
+        self.bot_topic_rename = None;
         pane.panel.browser_pane.handle_focus_change(false);
         self.bot_workbenches.insert(
             (
@@ -3930,6 +3933,7 @@ impl DesktopState {
             remote_home_label: None,
             home_entries: Vec::new(),
             topic_entries: Vec::new(),
+            topic_search: rune::TextEdit::new(""),
             panel,
             diff_request_id: None,
             diff_error: None,

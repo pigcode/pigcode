@@ -1745,6 +1745,7 @@ pub struct BotWorkbench {
     pub remote_home_label: Option<String>,
     pub home_entries: Vec<crate::workspace_fs::DirEntryInfo>,
     pub topic_entries: Vec<crate::workspace_fs::DirEntryInfo>,
+    pub topic_search: TextEdit,
     pub panel: WorkbenchState,
     pub diff_request_id: Option<uuid::Uuid>,
     pub diff_error: Option<String>,
@@ -1816,7 +1817,7 @@ impl WorkbenchState {
             add_menu_open: false,
             new_tab_query: TextEdit::new(""),
             next_new_tab_seq: 1,
-            browser_url_edit: TextEdit::new("http://localhost:3000"),
+            browser_url_edit: TextEdit::new(""),
             browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
             browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
             browser_pane: BrowserPaneState::default(),
@@ -1881,7 +1882,7 @@ impl WorkbenchState {
             add_menu_open: false,
             new_tab_query: TextEdit::new(""),
             next_new_tab_seq: 1,
-            browser_url_edit: TextEdit::new("http://localhost:3000"),
+            browser_url_edit: TextEdit::new(""),
             browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
             browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
             browser_pane: BrowserPaneState::default(),
@@ -6380,6 +6381,7 @@ pub struct DesktopState {
         Arc<Mutex<VecDeque<Result<pigcode_browser_engine::ChromeImportReport, String>>>>,
     /// Active file-tree right-click context menu (`(rel_path, [x, y])`).
     pub file_tree_context_menu: Option<(String, [f32; 2])>,
+    pub(crate) visible_tree_watch: Option<crate::workspace_fs::VisibleTreeWatch>,
     /// Lazy loopback HTTP preview server for workspace `.html` files opened in the built-in browser.
     pub local_html_previews: HashMap<PathBuf, crate::local_html_preview::LocalHtmlPreviewServer>,
     pub pending_restore_thread_id: Option<String>,
@@ -6917,6 +6919,7 @@ impl Default for DesktopState {
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_chrome_import_results: Arc::new(Mutex::new(VecDeque::new())),
             file_tree_context_menu: None,
+            visible_tree_watch: None,
             local_html_previews: HashMap::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
@@ -7179,6 +7182,7 @@ impl DesktopState {
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_chrome_import_results: Arc::new(Mutex::new(VecDeque::new())),
             file_tree_context_menu: None,
+            visible_tree_watch: None,
             local_html_previews: HashMap::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
@@ -8557,6 +8561,39 @@ impl DesktopState {
             }
         }
         changed
+    }
+
+    pub(crate) fn focused_terminal_mut(&mut self) -> Option<&mut TerminalViewState> {
+        if self.palette.open || self.onboarding.open || self.image_lightbox.is_some() {
+            return None;
+        }
+        if self.show_workbench()
+            && !(self.current_workbench().maximized
+                && self.current_workbench().full_view_chat.surface == FullViewSurface::Conversation)
+            && let Some(WorkbenchTabKind::Terminal(seq)) =
+                self.current_workbench().active_tab().map(|tab| &tab.kind)
+            && self
+                .current_workbench()
+                .terminals
+                .get(seq)
+                .is_some_and(|term| term.focused)
+            && (self.nav != PrimaryNav::Bots || !self.is_active_bot_thread_archived())
+        {
+            let seq = *seq;
+            return self.current_workbench_mut().terminals.get_mut(&seq);
+        }
+        if self.nav == PrimaryNav::Home
+            && self.terminal_drawer_open
+            && !(self.show_workbench()
+                && (self.workbench_uses_overlay()
+                    || (self.workbench.maximized
+                        && self.workbench.full_view_chat.surface == FullViewSurface::SidePane)))
+        {
+            return self
+                .active_bottom_terminal_mut()
+                .filter(|term| term.focused);
+        }
+        None
     }
 
     pub fn on_ime(&mut self, ime: &Ime, _tx: &mut Tx) -> bool {

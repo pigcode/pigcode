@@ -308,6 +308,12 @@ impl Drop for AdmissionSlotGuard {
     }
 }
 
+#[derive(Default)]
+struct ThreadLocks {
+    state: tokio::sync::Mutex<()>,
+    title: tokio::sync::Mutex<()>,
+}
+
 pub(super) struct BotServiceInner {
     host_id: HostId,
     profile_dir: PathBuf,
@@ -325,7 +331,7 @@ pub(super) struct BotServiceInner {
     in_flight_admissions: Mutex<HashMap<BotId, u32>>,
     in_flight_channel_dispatch_runs: Mutex<HashSet<RunId>>,
     channel_watch_check_interval_ms: std::sync::atomic::AtomicU64,
-    thread_state_locks: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
+    thread_state_locks: Mutex<HashMap<ThreadId, Arc<ThreadLocks>>>,
     active_leases: Mutex<HashMap<RunId, ActiveBotRunLease>>,
     quiet_runs: Mutex<HashMap<RunId, QuietRunEntry>>,
     topic_title_slots: tokio::sync::Semaphore,
@@ -595,9 +601,9 @@ impl BotService {
             ));
         }
 
-        let thread_lock = self.thread_state_lock(&thread_id);
+        let thread_lock = self.thread_locks(&thread_id);
         let (result, spawned_run_id) = {
-            let _state_guard = thread_lock.lock().await;
+            let _state_guard = thread_lock.state.lock().await;
 
             let bot = self
                 .storage()
@@ -1626,8 +1632,8 @@ impl BotService {
         if title.is_empty() || title.chars().count() > MAX_BOT_TASK_TITLE_CHARS {
             return Err(BotError::InvalidInput("话题名称无效".into()));
         }
-        let lock = self.thread_state_lock(&params.thread_id);
-        let _guard = lock.lock().await;
+        let lock = self.thread_locks(&params.thread_id);
+        let _guard = lock.state.lock().await;
         let task = self
             .storage()
             .get_bot_task(&params.thread_id)
@@ -2373,9 +2379,9 @@ impl BotService {
             );
         }
 
-        let thread_lock = self.thread_state_lock(thread_id);
+        let thread_lock = self.thread_locks(thread_id);
         let updated = {
-            let _state_guard = thread_lock.lock().await;
+            let _state_guard = thread_lock.state.lock().await;
             let live_task = self
                 .inner
                 .storage
@@ -2508,9 +2514,9 @@ impl BotService {
             )));
         }
 
-        let thread_lock = self.thread_state_lock(thread_id);
+        let thread_lock = self.thread_locks(thread_id);
         let updated = {
-            let _state_guard = thread_lock.lock().await;
+            let _state_guard = thread_lock.state.lock().await;
             let live_task = self
                 .inner
                 .storage
@@ -2963,9 +2969,9 @@ impl BotService {
         opts: BotRunDispatchOptions,
     ) -> Result<(StartedRun, McpBridgeEndpoint), BotError> {
         let thread_id = request.thread_id.clone();
-        let thread_lock = self.thread_state_lock(&thread_id);
+        let thread_lock = self.thread_locks(&thread_id);
         let (started, session_endpoint) = {
-            let _state_guard = thread_lock.lock().await;
+            let _state_guard = thread_lock.state.lock().await;
 
             let live_bot = self.load_bot(&opts.bot_id).await?;
             ensure_bot_not_archived(&live_bot)?;
@@ -3233,9 +3239,9 @@ impl BotService {
                 .as_ref()
                 .filter(|task| {
                     opts.initiator_kind == InitiatorKind::Person
-                        && !task.has_conversation
                         && task.thread_kind == BotThreadKind::BotSideTask
-                        && task.title == "新话题"
+                        && (task.needs_topic_title
+                            || (!task.has_conversation && task.title == "新话题"))
                 })
                 .and_then(|_| self.inner.scheduler.registry().get(&effective_agent_id))
                 .map(|adapter| super::topic_title::TopicTitleRequest {
@@ -3270,18 +3276,25 @@ impl BotService {
                 }
             };
 
+            let retry_title = live_side_task
+                .as_ref()
+                .is_some_and(|task| task.needs_topic_title);
             let title_request = if let Some(naming) = title_request {
-                let preview = super::topic_title::preview(&naming.prompt);
-                match self
-                    .storage()
-                    .claim_topic_title(started.thread_id.clone(), preview)
-                    .await
-                {
-                    Ok(true) => Some(naming),
-                    Ok(false) => None,
-                    Err(err) => {
-                        warn!(%err, "could not reserve assistant topic title");
-                        None
+                if retry_title {
+                    Some(naming)
+                } else {
+                    let preview = super::topic_title::preview(&naming.prompt);
+                    match self
+                        .storage()
+                        .claim_topic_title(started.thread_id.clone(), preview)
+                        .await
+                    {
+                        Ok(true) => Some(naming),
+                        Ok(false) => None,
+                        Err(err) => {
+                            warn!(%err, "could not reserve assistant topic title");
+                            None
+                        }
                     }
                 }
             } else {
@@ -3345,29 +3358,19 @@ impl BotService {
             if let Some(naming) = title_request {
                 let service = self.clone();
                 let thread_id = started.thread_id.clone();
+                let retry_after = retry_title.then(|| started.run_id.clone());
                 tokio::spawn(async move {
-                    let Ok(permit) = service.inner.topic_title_slots.acquire().await else {
-                        return;
-                    };
-                    let title = naming.generate().await;
-                    drop(permit);
-                    if let Some(title) = title {
-                        // Publish renames and generated titles in the same order as their commits.
-                        let lock = service.thread_state_lock(&thread_id);
-                        let _guard = lock.lock().await;
-                        match service
-                            .storage()
-                            .set_generated_topic_title(thread_id, title)
+                    if let Some(run_id) = retry_after
+                        && !service
+                            .scheduler()
+                            .wait_for_run(&run_id)
                             .await
-                        {
-                            Ok(Some(task)) => {
-                                let id = task.thread_id.clone();
-                                service.emit_task_changed(&task.into_summary(service.host_id()));
-                                service.inner.scheduler.emit_thread_changed(&id).await;
-                            }
-                            Ok(None) => {}
-                            Err(err) => warn!(%err, "could not save assistant topic title"),
-                        }
+                            .is_some_and(|report| report.status == RunStatus::Completed)
+                    {
+                        return;
+                    }
+                    if let Err(err) = service.generate_topic_title(thread_id, naming).await {
+                        warn!(%err, "could not update assistant topic title");
                     }
                 });
             }
@@ -3382,6 +3385,31 @@ impl BotService {
 
         self.emit_bot_changed(&opts.bot_id).await;
         Ok((started, session_endpoint))
+    }
+
+    async fn generate_topic_title(
+        &self,
+        id: ThreadId,
+        mut request: super::topic_title::TopicTitleRequest,
+    ) -> Result<(), BotError> {
+        // Serialize only naming work. Chat, archive and manual rename remain responsive.
+        let locks = self.thread_locks(&id);
+        let _title = locks.title.lock().await;
+        let Ok(permit) = self.inner.topic_title_slots.acquire().await else {
+            return Ok(());
+        };
+        let Some(original) = self.storage().unresolved_topic_prompt(id.clone()).await? else {
+            return Ok(());
+        };
+        request.prompt = original;
+        let title = request.generate().await;
+        drop(permit);
+        let _state = locks.state.lock().await;
+        if let Some(task) = self.storage().finish_topic_title(id.clone(), title).await? {
+            self.emit_task_changed(&task.into_summary(self.host_id()));
+            self.scheduler().emit_thread_changed(&id).await;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -4710,17 +4738,13 @@ impl BotService {
         }
     }
 
-    fn thread_state_lock(&self, thread_id: &ThreadId) -> Arc<tokio::sync::Mutex<()>> {
+    fn thread_locks(&self, thread_id: &ThreadId) -> Arc<ThreadLocks> {
         let mut guard = self
             .inner
             .thread_state_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(
-            guard
-                .entry(thread_id.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        Arc::clone(guard.entry(thread_id.clone()).or_default())
     }
 
     pub(crate) fn remove_thread_state_lock(&self, thread_id: &ThreadId) {
@@ -4741,9 +4765,9 @@ impl BotService {
         silent_unread: bool,
         transition_idle_if_not_busy: bool,
     ) -> Result<Option<BotTaskRecord>, BotError> {
-        let thread_lock = self.thread_state_lock(thread_id);
+        let thread_lock = self.thread_locks(thread_id);
         let updated = {
-            let _state_guard = thread_lock.lock().await;
+            let _state_guard = thread_lock.state.lock().await;
             let Some(task) = self.inner.storage.get_bot_task(thread_id).await? else {
                 return Ok(None);
             };
@@ -5014,9 +5038,9 @@ impl BotService {
                 warn!(%err, item_id = %item_id.0, "could not close Bot policy approval");
             }
 
-            let thread_lock = service.thread_state_lock(&thread_id);
+            let thread_lock = service.thread_locks(&thread_id);
             {
-                let _state_guard = thread_lock.lock().await;
+                let _state_guard = thread_lock.state.lock().await;
                 if !service.inner.scheduler.is_thread_busy(&thread_id) {
                     match service.inner.storage.get_bot_task(&thread_id).await {
                         Ok(Some(task))
@@ -6396,6 +6420,85 @@ mod tests {
                 .home_thread_id,
             bot.summary.home_thread_id
         );
+        env.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_successful_retry_names_the_original_topic_after_a_failed_first_turn() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let titles = calls.clone();
+        let adapter = TestMockAdapter::new(
+            "mock",
+            Arc::new(move |request, sink| {
+                let titles = titles.clone();
+                Box::pin(async move {
+                    let text = if request.thread_id.0.starts_with("title_") {
+                        assert!(request.prompt.contains("冷萃咖啡的水温"));
+                        assert!(!request.prompt.contains("接着说"));
+                        if titles.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                            return Err(AgentError::Unavailable {
+                                message: "429".into(),
+                            });
+                        }
+                        r#"{"title":"冷萃咖啡水温"}"#
+                    } else if request.prompt.contains("冷萃咖啡的水温")
+                        && !request.prompt.contains("接着说")
+                    {
+                        return Err(AgentError::Unavailable {
+                            message: "429".into(),
+                        });
+                    } else {
+                        "低温萃取"
+                    };
+                    sink.emit(AgentEvent::MessageAssistant {
+                        text: text.into(),
+                        parent_tool_use_id: None,
+                    })
+                    .await?;
+                    Ok(TurnOutcome::default())
+                })
+            }),
+        );
+        let env = TestEnv::new_with_adapter(Arc::new(adapter), Default::default()).await;
+        let bot = env
+            .service
+            .create_bot(base_create_params("命名重试"))
+            .await
+            .unwrap()
+            .summary;
+        let id = env
+            .service
+            .open_topic(&bot.id, "新话题")
+            .await
+            .unwrap()
+            .thread_id;
+        for (prompt, status) in [
+            ("冷萃咖啡的水温", RunStatus::Failed),
+            ("接着说", RunStatus::Completed),
+        ] {
+            let run = env
+                .service
+                .start_external_thread_run(StartRunRequest::new(id.clone(), prompt), None, None)
+                .await
+                .unwrap();
+            let result = env
+                .service
+                .scheduler()
+                .wait_for_run(&run.run_id)
+                .await
+                .unwrap();
+            assert_eq!(result.status, status);
+        }
+        wait_for_condition(Duration::from_secs(5), || async {
+            env.service
+                .list_tasks(&bot.id, false)
+                .await
+                .unwrap()
+                .iter()
+                .any(|task| task.title == "冷萃咖啡水温")
+        })
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         env.shutdown().await;
     }
 

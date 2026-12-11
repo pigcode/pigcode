@@ -883,6 +883,7 @@ pub struct BotTaskRecord {
     pub routine_id: Option<BotRoutineId>,
     pub is_archived_topic: bool,
     pub has_conversation: bool,
+    pub(crate) needs_topic_title: bool,
     pub silent_unread: bool,
     pub read_seq: u64,
     pub latest_seq: u64,
@@ -1337,7 +1338,8 @@ const BOT_TASK_SELECT_COLUMNS: &str = "
     t.parent_thread_id,
     (t.bot_topic_started = 1 OR t.last_run_id IS NOT NULL OR t.routine_id IS NOT NULL OR t.worktree_id IS NOT NULL OR (t.thread_kind = 'bot-side-task' AND p.is_bot_home = 0) OR COALESCE(t.task_state, 'idle') IN ('running', 'queued') OR EXISTS (
         SELECT 1 FROM thread_events e WHERE e.thread_id = t.id AND e.kind IN ('message-user', 'message-assistant')
-    )) AS has_conversation
+    )) AS has_conversation,
+    COALESCE(t.bot_title_source IN ('pending', 'retry'), 0) AS needs_topic_title
 ";
 
 fn row_to_bot_task_record(row: &Row<'_>) -> Result<BotTaskRecord, StorageError> {
@@ -1384,6 +1386,7 @@ fn row_to_bot_task_record(row: &Row<'_>) -> Result<BotTaskRecord, StorageError> 
         routine_id,
         is_archived_topic,
         has_conversation: row.get(18)?,
+        needs_topic_title: row.get(19)?,
         silent_unread: i64_to_bool(silent_unread_raw, "threads.silent_unread")?,
         read_seq: i64_to_u64(read_seq_raw, "threads.read_seq")?,
         latest_seq: i64_to_u64(latest_seq_raw, "thread_events.latest_seq")?,
@@ -4111,20 +4114,44 @@ impl StorageHandle {
         }).await
     }
 
-    /// Apply a model title only while the first-prompt placeholder still belongs to this topic.
-    pub(crate) async fn set_generated_topic_title(
+    /// A previous attempt can be unfinished after a disconnect or a host restart.
+    /// Use the first accepted user message even when the next turn is a follow-up.
+    pub(crate) async fn unresolved_topic_prompt(
         &self,
         id: ThreadId,
-        title: String,
+    ) -> Result<Option<String>, StorageError> {
+        self.run(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT substr(json_extract(e.payload_json, '$.text'),1,2000)
+                 FROM threads t JOIN thread_events e ON e.thread_id=t.id
+                 WHERE t.id=?1 AND t.thread_kind='bot-side-task' AND t.archived_at IS NULL
+                    AND t.bot_title_source IN ('pending','retry') AND e.kind='message-user'
+                 ORDER BY e.seq LIMIT 1",
+                    params![id.0],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Apply a model title only while the first-prompt placeholder still belongs to this topic.
+    pub(crate) async fn finish_topic_title(
+        &self,
+        id: ThreadId,
+        title: Option<String>,
     ) -> Result<Option<BotTaskRecord>, StorageError> {
         self.run(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = tx.execute(
-                "UPDATE threads SET title=?2, bot_title_source='agent', updated_at=?3 WHERE id=?1
-                AND thread_kind='bot-side-task' AND bot_title_source='pending'",
+                "UPDATE threads SET title=COALESCE(?2,title),
+                    bot_title_source=CASE WHEN ?2 IS NULL THEN 'retry' ELSE 'agent' END,
+                    updated_at=CASE WHEN ?2 IS NULL THEN updated_at ELSE ?3 END
+                 WHERE id=?1 AND thread_kind='bot-side-task' AND bot_title_source IN ('pending','retry')",
                 params![id.0, title, now_utc_iso8601()],
             )?;
-            let task = if changed == 1 {
+            let task = if changed == 1 && title.is_some() {
                 get_bot_task_conn(&tx, &id)?
             } else {
                 None

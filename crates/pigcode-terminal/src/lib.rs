@@ -109,6 +109,7 @@ pub struct TerminalSnapshot {
     pub bytes_processed: u64,
     pub exited: bool,
     pub app_cursor_mode: bool,
+    pub bracketed_paste: bool,
 }
 
 impl TerminalSnapshot {
@@ -544,6 +545,7 @@ impl TerminalEmulator {
             bytes_processed: self.bytes_processed,
             exited: self.exited,
             app_cursor_mode: self.app_cursor_mode(),
+            bracketed_paste: self.term.mode().contains(TermMode::BRACKETED_PASTE),
         }
     }
 }

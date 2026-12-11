@@ -109,6 +109,75 @@ pub struct FileDraft {
     pub dirty: bool,
 }
 
+/// Lives only while a local file tree is visible. Dropping the sender stops
+/// the metadata worker, so parked assistants never keep polling their folders.
+pub(crate) struct VisibleTreeWatch {
+    root: PathBuf,
+    expanded: HashSet<String>,
+    changed: Arc<std::sync::atomic::AtomicBool>,
+    _stop: std::sync::mpsc::Sender<()>,
+}
+
+impl VisibleTreeWatch {
+    pub fn matches(&self, files: &WorkspaceFilesState) -> bool {
+        self.root == files.root && self.expanded == files.expanded_dirs
+    }
+
+    pub fn take_change(&self) -> bool {
+        self.changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn start(files: &WorkspaceFilesState, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        use std::sync::mpsc;
+        let mut dirs = vec![files.root.clone()];
+        dirs.extend(
+            files
+                .expanded_dirs
+                .iter()
+                .filter(|dir| files.stays_in_assistant_root(dir))
+                .map(|dir| files.root.join(dir)),
+        );
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dirty = changed.clone();
+        let (stop, stopped) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("pigcode-file-tree".into())
+            .spawn(move || {
+                let timestamps = || {
+                    dirs.iter()
+                        .map(|dir| fs::metadata(dir).and_then(|m| m.modified()).ok())
+                        .collect::<Vec<_>>()
+                };
+                let mut last = timestamps();
+                // Pair the first sample with a refresh so changes made while hidden
+                // or while the watch was being attached are also observed.
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+                wake();
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(std::time::Duration::from_millis(600))
+                {
+                    let next = timestamps();
+                    if next != last {
+                        last = next;
+                        dirty.store(true, std::sync::atomic::Ordering::Release);
+                        wake();
+                    }
+                }
+            });
+        if worker.is_err() {
+            // Still refresh once on entry if the OS cannot start another worker.
+            changed.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Self {
+            root: files.root.clone(),
+            expanded: files.expanded_dirs.clone(),
+            changed,
+            _stop: stop,
+        }
+    }
+}
+
 pub struct WorkspaceFilesState {
     pub root: PathBuf,
     pub root_name: String,
@@ -277,18 +346,27 @@ impl WorkspaceFilesState {
         self.wake_cb.clone()
     }
 
-    /// Re-reads the workspace directory cache and currently open file from disk.
-    pub fn refresh(&mut self) {
+    /// Re-read directory membership without replacing editor buffers or the visible preview.
+    pub fn refresh_tree(&mut self) {
+        if self.root.as_os_str().is_empty() {
+            return;
+        }
         self.dir_cache.clear();
         self.all_files_index.clear();
-        self.file_cache.clear();
-        self.image_handles.clear();
-
         let _ = self.load_dir("");
         let expanded: Vec<String> = self.expanded_dirs.iter().cloned().collect();
         for dir in expanded {
             let _ = self.load_dir(&dir);
         }
+        if !self.search_edit.text.trim().is_empty() {
+            self.ensure_search_index();
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.refresh_tree();
+        self.file_cache.clear();
+        self.image_handles.clear();
         if let Some(path) = self.selected_path.clone() {
             self.ensure_loaded(&path);
         }
@@ -710,7 +788,7 @@ impl WorkspaceFilesState {
     }
 
     pub fn ensure_search_index(&mut self) {
-        if !self.all_files_index.is_empty() {
+        if self.root.as_os_str().is_empty() || !self.all_files_index.is_empty() {
             return;
         }
         let mut out = Vec::new();

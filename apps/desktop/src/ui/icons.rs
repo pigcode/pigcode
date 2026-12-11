@@ -92,6 +92,26 @@ pub static SLIDERS: Icon = Icon {
     body: r#"<path d="M3 7.8h3.3m4.8 0H21M3 16.2h10m4.9 0H21" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><g fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="8.7" cy="7.8" r="2.4"/><circle cx="15.4" cy="16.2" r="2.4"/></g>"#,
 };
 
+// Larger two-tone marks for the workbench shortcuts. The small toolbar
+// icons stay monochrome so they remain legible at 13–16 px.
+pub static LAUNCH_FILES: Icon = Icon {
+    name: "pigcode-launch-files",
+    view: 32.0,
+    body: r#"<path fill="currentColor" d="M2 8a3 3 0 0 1 3-3h6.5c1.3 0 2 .6 2.8 1.4L16 8h10a3 3 0 0 1 3 3v11H2Z" opacity=".64"/><path fill="currentColor" d="M2 14.5c0-1 .7-1.5 1.7-1.5h24.6c1.2 0 1.8.7 1.7 1.8l-.9 9.2a3 3 0 0 1-3 2.8H5.8a3 3 0 0 1-3-2.8Z"/>"#,
+};
+
+pub static LAUNCH_BROWSER: Icon = Icon {
+    name: "pigcode-launch-browser",
+    view: 32.0,
+    body: r#"<circle cx="16" cy="16" r="14" fill="currentColor" opacity=".14"/><g stroke="currentColor" fill="none" stroke-width="1.8"><circle cx="16" cy="16" r="12.6"/><path d="M4 16h24m-22-7q10 5 20 0M6 23q10-5 20 0M16 3.5C8.4 8 8.4 24 16 28.5 23.6 24 23.6 8 16 3.5Z"/></g>"#,
+};
+
+pub static BROWSER_COMPASS: Icon = Icon {
+    name: "pigcode-browser-compass",
+    view: 64.0,
+    body: r#"<circle cx="32" cy="32" r="30" fill="currentColor" opacity=".075"/><g stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"><circle cx="32" cy="32" r="24"/><path opacity=".6" d="M32 12v3m0 34v3M12 32h3m34 0h3M18 18l1.8 1.8M46 46l-1.8-1.8M24.4 13.5l.8 1.9m13.6 33.2.8 1.9M13.5 24.4l1.9.8m33.2 13.6 1.9.8M24.4 50.5l.8-1.9m13.6-33.2.8-1.9M13.5 39.6l1.9-.8m33.2-13.6 1.9-.8"/></g><path d="M45.8 18.2 36.6 36.6 27.4 27.4Z" fill="currentColor"/><path d="M18.2 45.8 36.6 36.6 27.4 27.4Z" opacity=".38" fill="currentColor"/>"#,
+};
+
 pub static FOLDER: Icon = Icon {
     name: "pigcode-folder",
     view: 24.0,
