@@ -15,7 +15,7 @@ use pigcode_protocol::methods::{
     RunInterruptResult, RunSteerResult, ThreadCompactResult, ThreadForkResult, ThreadRewindResult,
 };
 use pigcode_protocol::{
-    CheckpointId, CheckpointPhase, ErrorCode, HostEvent, HostId, ImageAttachmentRef,
+    CheckpointId, CheckpointPhase, DeltaKind, ErrorCode, HostEvent, HostId, ImageAttachmentRef,
     MAX_MESSAGE_ATTACHMENTS, NoticeLevel, PermissionMode, ProjectId, RunId, RunStatus, SkillRef,
     ThreadContextUsage, ThreadContextUsageSource, ThreadEventPayload, ThreadId,
 };
@@ -3417,6 +3417,9 @@ impl RunScheduler {
             fp_parts.push(format!("acct:{acct_fp}"));
         }
         let capabilities_fingerprint = fp_parts.join("|");
+        // A fresh native session can retry the same run. Clients deduplicate by
+        // (run_id, revision), so the counter must survive replacement of the sink.
+        let delta_revision = Arc::new(AtomicU64::new(0));
 
         loop {
             if job.cancel.is_cancelled() {
@@ -3510,7 +3513,7 @@ impl RunScheduler {
                         host_session_id: current_session.id.clone(),
                         attribution: attribution.clone(),
                         stall_tx: stall_tx.clone(),
-                        delta_revision: AtomicU64::new(0),
+                        delta_revision: Arc::clone(&delta_revision),
                         emitted_assistant_message: Mutex::new(false),
                         observed_model_id: Mutex::new(None),
                         compacted_context_used: Mutex::new(None),
@@ -4418,7 +4421,7 @@ struct SchedulerEventSink {
     host_session_id: String,
     attribution: ItemAttribution,
     stall_tx: watch::Sender<StallState>,
-    delta_revision: AtomicU64,
+    delta_revision: Arc<AtomicU64>,
     emitted_assistant_message: Mutex<bool>,
     observed_model_id: Mutex<Option<String>>,
     compacted_context_used: Mutex<Option<u64>>,
@@ -4603,8 +4606,18 @@ impl RunEventSink for SchedulerEventSink {
                     kind,
                     delta,
                     tool_id,
-                    parent_tool_use_id: _,
+                    parent_tool_use_id,
                 } => {
+                    // ThreadDelta v1 has no parent identifier. Publishing nested
+                    // prose here would append it to the main answer. The completed
+                    // child events retain their parent ids in the durable timeline.
+                    if matches!(kind, DeltaKind::Text | DeltaKind::Reasoning)
+                        && parent_tool_use_id
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty())
+                    {
+                        return Ok(());
+                    }
                     let revision = self.delta_revision.fetch_add(1, Ordering::AcqRel) + 1;
                     if self
                         .inner

@@ -3432,3 +3432,99 @@ async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enab
 
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn stream_handoff_keeps_run_revisions_and_separates_subagent_output() {
+    let harness = TestHarness::new(false).await;
+    let registry = AgentRegistry::new();
+    let attempts = AtomicUsize::new(0);
+    registry.register(Arc::new(MockAdapter::new(
+        "stream",
+        Arc::new(move |_, sink| {
+            let first = attempts.fetch_add(1, Ordering::Relaxed) == 0;
+            Box::pin(async move {
+                if first {
+                    sink.emit(AgentEvent::Delta {
+                        kind: DeltaKind::Reasoning,
+                        delta: "first".into(),
+                        tool_id: None,
+                        parent_tool_use_id: None,
+                    })
+                    .await?;
+                    return Err(AgentError::SessionNotFound {
+                        native_session_id: None,
+                        message: "resume failed".into(),
+                    });
+                }
+                sink.emit(AgentEvent::Delta {
+                    kind: DeltaKind::Text,
+                    delta: "parent".into(),
+                    tool_id: None,
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                for kind in [DeltaKind::Text, DeltaKind::Reasoning] {
+                    sink.emit(AgentEvent::Delta {
+                        kind,
+                        delta: "nested".into(),
+                        tool_id: None,
+                        parent_tool_use_id: Some("child".into()),
+                    })
+                    .await?;
+                }
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: "child reply".into(),
+                    parent_tool_use_id: Some("child".into()),
+                })
+                .await?;
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: "parent reply".into(),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                Ok(Default::default())
+            })
+        }),
+    )));
+    let scheduler = RunScheduler::new(
+        harness.storage.clone(),
+        harness.checkpoints.clone(),
+        registry,
+        SchedulerConfig::default(),
+    );
+    let thread = harness
+        .create_thread("handoff", "stream", PermissionMode::ApprovalRequired, false)
+        .await;
+    let mut events = scheduler.subscribe_events();
+    let run = scheduler
+        .start_run(StartRunRequest::new(thread.clone(), "stream"))
+        .await
+        .unwrap();
+    let report = scheduler.wait_for_run(&run.run_id).await.unwrap();
+    assert_eq!(report.status, RunStatus::Completed);
+    assert_eq!(report.handoff_retries, 1);
+    let mut chunks = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let HostEvent::ThreadDelta {
+            revision,
+            delta,
+            run_id,
+            ..
+        } = event
+        {
+            assert_eq!(run_id, run.run_id);
+            chunks.push((revision, delta));
+        }
+    }
+    assert_eq!(chunks, [(1, "first".to_owned()), (2, "parent".to_owned())]);
+    let history = harness
+        .storage
+        .history_events(thread, None, None)
+        .await
+        .unwrap();
+    assert!(history.events.iter().any(|event| matches!(
+        &event.payload, ThreadEventPayload::MessageAssistant {text, parent_tool_use_id: Some(id)}
+        if text == "child reply" && id == "child"
+    )));
+    harness.storage.shutdown().await.unwrap();
+}
