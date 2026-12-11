@@ -97,7 +97,8 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let show_workbench = state.show_workbench();
     let workbench_width = state.current_workbench().width;
     let maximized = show_workbench && state.current_workbench().maximized;
-    let show_wb_splitter = show_workbench && !maximized;
+    let compact_workbench = state.workbench_uses_overlay();
+    let show_wb_splitter = show_workbench && !maximized && !compact_workbench;
     let workbench_divider =
         build_vertical_divider(SplitterId::Workbench, show_wb_splitter, state, &t);
 
@@ -143,7 +144,17 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     if let Some(pane) = main_pane {
         panes_row = panes_row.child(pane).child(workbench_divider);
     }
-    panes_row = panes_row.child(workbench_shell);
+    let workbench_overlay = if compact_workbench {
+        Some(
+            workbench_shell
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .w(state.workbench_full_avail())
+                .fill(t.elevated_bg),
+        )
+    } else {
+        panes_row = panes_row.child(workbench_shell);
+        None
+    };
 
     // Paint splitter handles in an unoccluded overlay track AFTER all panes (matching `rune_kit::SplitPane`)
     // so adjacent panes never steal hover or cursor hits from the resize grips.
@@ -172,7 +183,11 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             .a11y_hidden()
     } else {
         el().key("splitter-spacer-workbench")
-            .w(if show_workbench { workbench_width } else { 0.0 })
+            .w(if show_wb_splitter {
+                workbench_width
+            } else {
+                0.0
+            })
             .min_w(0.0)
             .h_full()
             .a11y_hidden()
@@ -201,7 +216,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .child(main_spacer)
         .child(build_vertical_splitter_anchor(
             SplitterId::Workbench,
-            show_workbench,
+            show_workbench && !compact_workbench,
             maximized,
             state,
             &t,
@@ -240,6 +255,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             }
         })
         .child(panes_row)
+        .children(workbench_overlay)
         .child(splitter_track)
         .child(container_border_rim)
         .children(in_app_cua_pips);
@@ -794,6 +810,7 @@ fn build_vertical_splitter_anchor(
                 SplitterId::Workbench => {
                     s.current_workbench_mut().maximized = false;
                     s.current_workbench_mut().width_user_customized = false;
+                    s.current_workbench_mut().preferred_width = None;
                     let target = s.workbench_default_expanded_width();
                     s.current_workbench_mut().width = target;
                     s.clamp_panes_to_content_width();

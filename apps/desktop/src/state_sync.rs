@@ -10711,6 +10711,7 @@ impl DesktopState {
 
     /// Selects an Agent instance inside the Settings -> Agent Master-Detail pane.
     pub fn select_agent_instance(&mut self, instance_id: &str) {
+        self.settings.agent_compact_list = false;
         self.settings.pending_confirm_delete_agent_id = None;
         self.settings.agent_version_picker_open = false;
         self.settings.agent_version_target_input.replace_text("");

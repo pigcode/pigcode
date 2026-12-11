@@ -1700,6 +1700,7 @@ pub struct WorkbenchState {
     pub width: f32,
     pub width_user_customized: bool,
     pub rendered_width: f32,
+    pub preferred_width: Option<f32>,
     pub full_view_chat: FullViewChatState,
     pub tabs: Vec<WorkbenchTab>,
     pub active_tab_id: Option<String>,
@@ -1774,6 +1775,7 @@ impl WorkbenchState {
             width: WORKBENCH_DEFAULT_W,
             width_user_customized: false,
             rendered_width: WORKBENCH_DEFAULT_W,
+            preferred_width: None,
             full_view_chat: FullViewChatState::default(),
             tabs: vec![
                 WorkbenchTab {
@@ -1863,6 +1865,7 @@ impl WorkbenchState {
             width: WORKBENCH_DEFAULT_W,
             width_user_customized: false,
             rendered_width: WORKBENCH_DEFAULT_W,
+            preferred_width: None,
             full_view_chat: FullViewChatState::default(),
             tabs: Vec::new(),
             active_tab_id: None,
@@ -3285,6 +3288,7 @@ pub struct SettingsState {
     pub active_host_id: String,
     pub selected_agent_idx: usize,
     pub selected_agent_id: Option<String>,
+    pub agent_compact_list: bool,
     pub agent_auth_flow: Option<AgentAuthFlowUiState>,
     /// Non-panicking scratch target for queued IME/focus callbacks if `agent_auth_flow` closes mid-edit.
     pub agent_auth_scratch_edit: TextEdit,
@@ -4528,6 +4532,7 @@ impl SettingsState {
             active_host_id: "host_local".into(),
             selected_agent_idx: 0,
             selected_agent_id: Some("claude".into()),
+            agent_compact_list: false,
             agent_auth_flow: None,
             agent_auth_scratch_edit: TextEdit::new(""),
             agent_auth_busy_id: None,
@@ -7295,6 +7300,12 @@ impl DesktopState {
         (self.content_width - left_used - MAIN_MIN_W - 1.0).max(WORKBENCH_MIN_W)
     }
 
+    pub fn workbench_uses_overlay(&self) -> bool {
+        self.show_workbench()
+            && !self.current_workbench().maximized
+            && self.workbench_full_avail() < MAIN_MIN_W + BOT_DRAWER_W + 1.0
+    }
+
     /// Clamps sidebar width while guaranteeing the center (or maximized workbench) pane keeps minimum room.
     pub fn set_sidebar_width(&mut self, width: f32) {
         let right_used = if self.show_workbench() {
@@ -7341,6 +7352,7 @@ impl DesktopState {
         let avail_max = self.workbench_split_max();
         let workbench = self.current_workbench_mut();
         workbench.width = width.clamp(WORKBENCH_MIN_W, avail_max);
+        workbench.preferred_width = Some(workbench.width);
         workbench.width_user_customized = true;
     }
 
@@ -7371,6 +7383,7 @@ impl DesktopState {
                 let workbench = self.current_workbench_mut();
                 workbench.maximized = false;
                 workbench.width = requested.clamp(WORKBENCH_MIN_W, split_max);
+                workbench.preferred_width = Some(workbench.width);
                 workbench.width_user_customized = true;
             }
             if !is_bot_nav && was_maximized {
@@ -7389,7 +7402,9 @@ impl DesktopState {
             return;
         }
         let split_max = self.workbench_split_max();
-        if self.nav == PrimaryNav::Bots {
+        if let Some(preferred) = self.current_workbench().preferred_width {
+            self.current_workbench_mut().width = preferred.clamp(WORKBENCH_MIN_W, split_max);
+        } else if self.nav == PrimaryNav::Bots {
             let workbench = self.current_workbench_mut();
             workbench.width = workbench.width.clamp(WORKBENCH_MIN_W, split_max);
         } else if !self.workbench.width_user_customized

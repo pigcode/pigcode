@@ -222,13 +222,15 @@ pub(crate) fn settings_flat_row(
         .min_h(54.0)
         .px(16.0)
         .py(11.0)
-        .gap(16.0)
+        .gaps(8.0, 16.0)
         .center_y()
+        .flex_wrap()
+        .justify_end()
         .child(
             col()
                 .grow(1.0)
                 .shrink()
-                .min_w(0.0)
+                .min_w(152.0)
                 .gap(2.0)
                 .child(
                     text(title.into())
@@ -242,7 +244,7 @@ pub(crate) fn settings_flat_row(
                         .wrap(),
                 ),
         )
-        .child(control)
+        .child(control.shrink())
 }
 
 /// Disables hover/press/fill transition animations on Settings interactive controls so tab/filter

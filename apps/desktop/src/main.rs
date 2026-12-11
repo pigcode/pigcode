@@ -12730,6 +12730,21 @@ new file mode 100644
     }
 
     #[test]
+    fn narrow_bot_settings_preserves_chat_width_and_draft() {
+        let mut state = DesktopState::default();
+        scene_bots_drawer_light(&mut state);
+        state.bots.chat_composer_edit.replace_text("保留这条草稿");
+        let mut rt = Runtime::new(state, view, (960.0, 620.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        rt.frame(0.3);
+        assert!(rt.find("bot-settings-drawer").is_some());
+        let (chat, _) = rt.presented("bots-chat-pane").expect("chat under settings");
+        assert!(chat[2] >= 340.0, "settings squeezed chat to {chat:?}");
+        rt.click("bot-drawer-close-btn");
+        assert_eq!(rt.state.bots.chat_composer_edit.text, "保留这条草稿");
+    }
+
+    #[test]
     fn settings_navigation_uses_one_page_transition() {
         use crate::ui::theme::MotionPref;
 
@@ -12776,9 +12791,10 @@ new file mode 100644
         state.select_agent_instance(instance_id);
 
         let mut rt = Runtime::new(state, view, (960.0, 620.0), Env::new(false, 2.0));
-        for (width, actions_wrap) in [(1360.0, false), (960.0, true)] {
+        for width in [1360.0, 960.0] {
             rt.set_viewport((width, 620.0), 2.0);
             rt.frame(0.0);
+            rt.frame(0.2);
             let (header, _) = rt
                 .presented("settings-agent-header-opencode-company")
                 .expect("detail header");
@@ -12790,17 +12806,10 @@ new file mode 100644
                 .expect("header actions");
             assert!(name[2] > 0.0);
             assert!(actions[0] + actions[2] <= header[0] + header[2] + 0.5);
-            if actions_wrap {
-                assert!(
-                    name[1] + name[3] <= actions[1],
-                    "expected actions below the name at {width}px: {header:?} {name:?} {actions:?}"
-                );
-            } else {
-                assert!(
-                    name[0] + name[2] <= actions[0],
-                    "expected actions beside the name at {width}px: {header:?} {name:?} {actions:?}"
-                );
-            }
+            assert!(
+                name[1] + name[3] <= actions[1] || name[0] + name[2] <= actions[0],
+                "the name and actions overlap at {width}px: {header:?} {name:?} {actions:?}"
+            );
         }
 
         let name = rt

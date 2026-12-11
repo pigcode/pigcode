@@ -47,15 +47,12 @@ pub fn build_bots_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
             .fill(t.pane_bg)
             .child(channel_pane);
         if state.bots.channel_drawer_open && state.selected_bot_channel_summary().is_some() {
-            container = container
-                .child(
-                    el().w(1.0)
-                        .min_w(1.0)
-                        .h_full()
-                        .fill(t.hairline)
-                        .a11y_hidden(),
-                )
-                .child(channels::build_bot_channel_drawer(state, t));
+            container = attach_bot_drawer(
+                container,
+                channels::build_bot_channel_drawer(state, t),
+                state,
+                t,
+            );
         }
         return container;
     }
@@ -72,18 +69,38 @@ pub fn build_bots_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .child(chat_pane);
 
     if state.bots.drawer_open && state.selected_bot_summary().is_some() {
-        container = container
-            .child(
-                el().w(1.0)
-                    .min_w(1.0)
-                    .h_full()
-                    .fill(t.hairline)
-                    .a11y_hidden(),
-            )
-            .child(drawer::build_bot_settings_drawer(state, t, layer));
+        container = attach_bot_drawer(
+            container,
+            drawer::build_bot_settings_drawer(state, t, layer),
+            state,
+            t,
+        );
     }
 
     container
+}
+
+fn attach_bot_drawer(container: El, drawer: El, state: &DesktopState, t: &PigcodeTheme) -> El {
+    use crate::state::{BOT_DRAWER_W, MAIN_MIN_W};
+    if state.workbench_full_avail() < MAIN_MIN_W + BOT_DRAWER_W + 1.0 {
+        return container
+            .child(
+                scrim::<DesktopState>("bot-drawer-compact-scrim", |s| {
+                    if s.bots.selected_channel.is_some() {
+                        s.bots.channel_drawer_open = false;
+                    } else {
+                        s.toggle_bot_drawer();
+                    }
+                })
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::BLACK.alpha(if t.dark { 0.42 } else { 0.22 })),
+            )
+            .child(drawer.pin(None, Some(0.0), Some(0.0), Some(0.0)));
+    }
+
+    container
+        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+        .child(drawer)
 }
 
 /// Resolves a Bot's accent tile color from `BotAvatarConfig::accent_hex` or deterministic slug fallback.

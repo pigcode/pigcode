@@ -58,7 +58,7 @@ pub(crate) fn format_display_version(raw: &str) -> Option<String> {
 }
 
 pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let left_pane = build_master_pane(state, t);
+    let compact = state.workbench_full_avail() < 690.0;
     let selected_id = state
         .settings
         .selected_agent_id
@@ -66,7 +66,8 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .filter(|id| state.settings.agents.iter().any(|a| a.id == *id))
         .or_else(|| state.settings.agents.first().map(|a| a.id.as_str()));
 
-    let right_content = match selected_id {
+    let show_list = compact && (state.settings.agent_compact_list || selected_id.is_none());
+    let right_content = match selected_id.filter(|_| !show_list) {
         Some(id) => build_agent_detail_pane(state, id, t, layer),
         None => col()
             .key("settings-agent-detail-empty")
@@ -98,31 +99,51 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         mount_add_agent_wizard_modal(state, t, layer);
     }
 
-    let right_pane = col()
+    let mut right_pane = col()
         .key("settings-agents-detail-scroll")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .pl(24.0)
+        .pl(if compact { 0.0 } else { 24.0 })
         .pr(6.0)
         .pt(14.0)
         .pb(32.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .child(right_content);
+        });
+    if compact {
+        right_pane = right_pane.child(super::settings::settings_back_btn(
+            "settings-agent-back-to-list",
+            "返回 Agent 列表",
+            t,
+            |s| {
+                s.settings.agent_compact_list = true;
+                s.settings.agent_version_picker_open = false;
+            },
+        ));
+    }
+    right_pane = right_pane.child(right_content);
 
-    let body = row()
+    let mut body = row()
         .key("settings-agents-master-detail")
         .w_full()
         .grow(1.0)
         .shrink()
-        .min_h(0.0)
-        .child(left_pane)
-        .child(el().w(0.5).h_full().fill(t.hairline).a11y_hidden())
-        .child(right_pane);
+        .min_h(0.0);
+    if compact {
+        body = if show_list {
+            body.child(build_master_pane(state, t).w_full().pr(0.0))
+        } else {
+            body.child(right_pane)
+        };
+    } else {
+        body = body
+            .child(build_master_pane(state, t))
+            .child(el().w(0.5).h_full().fill(t.hairline).a11y_hidden())
+            .child(right_pane);
+    }
 
     let updatable_count = state.dedup_updatable_agent_ids().len();
     let mut header_btns = row().gap(8.0).center_y();
