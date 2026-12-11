@@ -907,7 +907,11 @@ async fn approval_bridge_handles_auto_approve_decisions_questions_and_host_shutd
         Arc::new(move |req, sink| {
             let outcomes = Arc::clone(&outcomes_clone);
             Box::pin(async move {
-                // 1. Built-in `thread_read` (bare and MCP-namespaced) MUST auto-approve without waiting!
+                // 1. Register this session's mounted Host built-in MCP bridge identity (P1-3),
+                //    then built-in `thread_read` (bare and bound MCP server) MUST auto-approve!
+                req.interactions.register_builtin_mcp_bridge_server(Some(
+                    pigcode_host::agents::MCP_SERVER_NAME.to_owned(),
+                ));
                 let auto1 = req
                     .interactions
                     .request_approval(ApprovalRequest {
@@ -932,7 +936,11 @@ async fn approval_bridge_handles_auto_approve_decisions_questions_and_host_shutd
                     .request_approval(ApprovalRequest {
                         agent_request_id: Some("a-auto-2".to_owned()),
                         payload: ApprovalPayload {
-                            tool_name: "mcp__pigcode__thread_read".to_owned(),
+                            tool_name: format!(
+                                "mcp__{}__{}",
+                                pigcode_host::agents::MCP_SERVER_NAME,
+                                BUILTIN_TOOL_THREAD_READ
+                            ),
                             summary: None,
                             command: None,
                             input: None,

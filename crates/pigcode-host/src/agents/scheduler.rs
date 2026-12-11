@@ -3756,6 +3756,42 @@ impl RunScheduler {
                     } else if let Some(usage) = outcome.usage
                         && usage.has_data()
                     {
+                        if let Some(usage_model) = usage
+                            .model_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                            && observed_model_id.as_deref() != Some(usage_model)
+                        {
+                            match self
+                                .inner
+                                .storage
+                                .update_thread(
+                                    job.thread_id.clone(),
+                                    ThreadPatch {
+                                        last_model_id: Some(Some(usage_model.to_owned())),
+                                        observed_model_id: Some(Some(usage_model.to_owned())),
+                                        observed_model_run_id: Some(Some(job.run_id.clone())),
+                                        ..ThreadPatch::default()
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(updated) => {
+                                    self.broadcast_event(HostEvent::ThreadChanged {
+                                        thread: updated
+                                            .into_summary(self.inner.config.host_id.clone()),
+                                    });
+                                }
+                                Err(err) => {
+                                    debug!(
+                                        thread_id = %job.thread_id.0,
+                                        error = %err,
+                                        "best-effort observed_model_id update from TurnOutcome.usage failed"
+                                    );
+                                }
+                            }
+                        }
                         let effective_instance_id = job
                             .instance_id
                             .clone()
@@ -4434,6 +4470,62 @@ impl SchedulerEventSink {
             .clone()
     }
 
+    async fn record_observed_model(&self, raw_model: &str) {
+        let model = raw_model.trim();
+        if model.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut guard = self
+                .observed_model_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.as_deref() == Some(model) {
+                false
+            } else {
+                *guard = Some(model.to_owned());
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        match self
+            .inner
+            .storage
+            .update_thread(
+                self.thread_id.clone(),
+                ThreadPatch {
+                    last_model_id: Some(Some(model.to_owned())),
+                    observed_model_id: Some(Some(model.to_owned())),
+                    observed_model_run_id: Some(Some(self.run_id.clone())),
+                    ..ThreadPatch::default()
+                },
+            )
+            .await
+        {
+            Ok(updated) => {
+                if self
+                    .inner
+                    .events_tx
+                    .send(HostEvent::ThreadChanged {
+                        thread: updated.into_summary(self.inner.config.host_id.clone()),
+                    })
+                    .is_err()
+                {
+                    debug!("no subscribers for observed_model_id thread update");
+                }
+            }
+            Err(err) => {
+                debug!(
+                    thread_id = %self.thread_id.0,
+                    error = %err,
+                    "best-effort observed_model_id update failed"
+                );
+            }
+        }
+    }
+
     fn compacted_context_used(&self) -> Option<u64> {
         *self
             .compacted_context_used
@@ -4499,31 +4591,7 @@ impl RunEventSink for SchedulerEventSink {
                             message: err.to_string(),
                         })?;
                     if let Some(model) = model_id {
-                        {
-                            let mut guard = self
-                                .observed_model_id
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            *guard = Some(model.clone());
-                        }
-                        if let Err(err) = self
-                            .inner
-                            .storage
-                            .update_thread(
-                                self.thread_id.clone(),
-                                ThreadPatch {
-                                    last_model_id: Some(Some(model)),
-                                    ..ThreadPatch::default()
-                                },
-                            )
-                            .await
-                        {
-                            debug!(
-                                thread_id = %self.thread_id.0,
-                                error = %err,
-                                "best-effort last_model_id update failed"
-                            );
-                        }
+                        self.record_observed_model(&model).await;
                     }
                     Ok(())
                 }
@@ -4853,6 +4921,9 @@ impl RunEventSink for SchedulerEventSink {
                     Ok(())
                 }
                 AgentEvent::ContextUsageUpdated(stats) => {
+                    if let Some(ref model) = stats.model_id {
+                        self.record_observed_model(model).await;
+                    }
                     let prior = self.prior_context_usage.as_ref();
                     let last_input = stats.last_input_tokens.unwrap_or(stats.input_tokens);
                     let last_cache_creation = stats

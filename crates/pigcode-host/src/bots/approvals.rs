@@ -1491,12 +1491,19 @@ impl RunApprovalPolicy for BotRunApprovalPolicy {
     ) -> BoxFuture<'a, ApprovalPolicyDecision> {
         Box::pin(async move {
             let normalized = request.payload.tool_name.trim().to_ascii_lowercase();
+            let trusted_bridge = self
+                .service
+                .scheduler()
+                .approvals()
+                .builtin_mcp_bridge_server_for_run(run_id);
             let builtin_bot_tool = normalized
                 .strip_prefix("mcp__")
                 .and_then(|rest| rest.split_once("__"))
                 .and_then(|(server, suffix)| {
-                    (crate::agents::codex::is_codex_builtin_mcp_bridge_server_name(server)
-                        && BUILTIN_BOT_TOOL_NAMES.contains(&suffix))
+                    (crate::agents::approval::matches_builtin_mcp_bridge_server(
+                        server,
+                        trusted_bridge.as_deref(),
+                    ) && BUILTIN_BOT_TOOL_NAMES.contains(&suffix))
                     .then_some(suffix)
                 });
             if let Some(suffix) = builtin_bot_tool {

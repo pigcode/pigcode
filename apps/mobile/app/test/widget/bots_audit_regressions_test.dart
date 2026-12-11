@@ -4348,5 +4348,457 @@ void main() {
         expect(submittedUseWorktree, equals(<bool?>[false, true]));
       },
     );
+
+    testWidgets(
+      'a509a06 retest P2-1 & P2-3: archived main topic is read-only until restored, and unloaded/failed bot.get never submits guessed useWorktree=true',
+      (WidgetTester tester) async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 118);
+        final hostId = await hostKey.fingerprintHex();
+        final transport = FakeRpcTransport();
+        final nowIso = fixedTestNow.toIso8601String();
+
+        final botShared = BotSummary(
+          id: 'bot_retest_shared',
+          hostId: hostId,
+          slug: 'retest-shared',
+          name: '复测共享策略 Bot',
+          title: 'Shared Bot',
+          description: '验证历史主话题只读与 Worktree 延迟/失败策略',
+          avatar: const BotAvatarConfig(),
+          defaultAgentId: 'claude',
+          permissionLevel: BotPermissionLevel.workspace,
+          paused: false,
+          needsYouCount: 0,
+          activeTaskCount: 0,
+          mainUnread: false,
+          sideUnreadDot: false,
+          homeThreadId: 'th_retest_home_v2',
+          updatedAt: nowIso,
+        );
+        const gitProject = ProjectSummary(
+          id: 'proj_retest_git',
+          name: 'Git Repo',
+          rootPath: '/repo/git',
+          isGit: true,
+          createdAt: '2026-12-10T00:00:00.000Z',
+        );
+        var archivedTopicState = BotTaskState.archived;
+        const archivedTopicFlag = true;
+        final submittedUseWorktree = <bool?>[];
+        final restoreCalls = <Map<String, Object?>>[];
+
+        // Modes for `bot.get`: 'hold' (delayed), 'fail' (error), 'shared' (loaded).
+        var botGetMode = 'hold';
+        final heldBotGetReqIds = <String>[];
+
+        void respondBotGetShared(String reqId) {
+          transport.respondSuccess(
+            reqId,
+            BotGetResult(
+              bot: BotDetail(
+                summary: botShared,
+                linkedProjectIds: <ProjectId>[gitProject.id],
+                externalActionPolicy: BotExternalActionPolicy.ask,
+                unattendedPolicy: BotUnattendedPolicy.failClosed,
+                codeTaskWorktreeMode: BotCodeWorktreeMode.shared,
+                maxConcurrentTasks: 2,
+                memoryMode: BotMemoryMode.review,
+                notifyPolicy: const BotNotifyPolicy(),
+                createdAt: nowIso,
+              ),
+            ).toJson(),
+          );
+        }
+
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '本地主机',
+                  protocolVersion: ProtocolConstants.protocolVersion,
+                  runtime: 'pigcode-host',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.projectList:
+              t.respondSuccess(
+                req.id,
+                const ProjectListResult(
+                  projects: <ProjectSummary>[gitProject],
+                ).toJson(),
+              );
+            case RpcMethods.threadList:
+              t.respondSuccess(
+                req.id,
+                const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+              );
+            case RpcMethods.threadDraftOptions:
+              t.respondSuccess(req.id, buildTestDraftOptions().toJson());
+            case RpcMethods.botList:
+              t.respondSuccess(
+                req.id,
+                BotListResult(
+                  bots: <BotSummary>[botShared],
+                  estop: const BotEstopStatus(engaged: false),
+                ).toJson(),
+              );
+            case RpcMethods.botItemList:
+              t.respondSuccess(
+                req.id,
+                const BotItemListResult(items: <BotItemSummary>[]).toJson(),
+              );
+            case RpcMethods.botConnectorPairingList:
+              t.respondSuccess(
+                req.id,
+                const BotConnectorPairingListResult(
+                  requests: <BotConnectorPairingSummary>[],
+                ).toJson(),
+              );
+            case RpcMethods.botChannelList:
+              t.respondSuccess(
+                req.id,
+                const BotChannelListResult(
+                  channels: <BotChannelSummary>[],
+                ).toJson(),
+              );
+            case RpcMethods.botLearningList:
+              t.respondSuccess(
+                req.id,
+                const BotLearningListResult(
+                  proposals: <BotLearningProposal>[],
+                  forgottenCount: 0,
+                ).toJson(),
+              );
+            case RpcMethods.botGet:
+              if (botGetMode == 'hold') {
+                heldBotGetReqIds.add(req.id);
+              } else if (botGetMode == 'fail') {
+                t.respondFailure(
+                  req.id,
+                  code: ErrorCode.internalError,
+                  message: 'bot.get 暂时不可用',
+                );
+              } else {
+                respondBotGetShared(req.id);
+              }
+            case RpcMethods.botTaskList:
+              t.respondSuccess(
+                req.id,
+                BotTaskListResult(
+                  tasks: <BotTaskSummary>[
+                    BotTaskSummary(
+                      threadId: 'th_bot_legacy_qa_main_old',
+                      botId: botShared.id,
+                      hostId: hostId,
+                      title: 'QA-MAIN-OLD',
+                      state: archivedTopicState,
+                      isArchivedTopic: archivedTopicFlag,
+                      unread: false,
+                      updatedAt: nowIso,
+                    ),
+                  ],
+                ).toJson(),
+              );
+            case RpcMethods.botRoutineList:
+              t.respondSuccess(
+                req.id,
+                const BotRoutineListResult(
+                  routines: <BotRoutineSummary>[],
+                  recentRuns: <BotRoutineRunSummary>[],
+                ).toJson(),
+              );
+            case RpcMethods.botTaskArchive:
+              final p = req.params! as Map<String, Object?>;
+              restoreCalls.add(p);
+              final archived = p['archived'] as bool? ?? true;
+              archivedTopicState = archived
+                  ? BotTaskState.archived
+                  : BotTaskState.idle;
+              t.respondSuccess(
+                req.id,
+                BotTaskArchiveResult(
+                  task: BotTaskSummary(
+                    threadId: 'th_bot_legacy_qa_main_old',
+                    botId: botShared.id,
+                    hostId: hostId,
+                    title: 'QA-MAIN-OLD',
+                    state: archivedTopicState,
+                    isArchivedTopic: archivedTopicFlag,
+                    unread: false,
+                    updatedAt: nowIso,
+                  ),
+                ).toJson(),
+              );
+            case RpcMethods.botTaskCreate:
+              final p = req.params! as Map<String, Object?>;
+              submittedUseWorktree.add(p['useWorktree'] as bool?);
+              t.respondSuccess(
+                req.id,
+                BotTaskCreateResult(
+                  task: BotTaskSummary(
+                    threadId: 'th_side_${submittedUseWorktree.length}',
+                    botId: botShared.id,
+                    hostId: hostId,
+                    title: p['title'] as String? ?? '侧线程',
+                    state: BotTaskState.running,
+                    projectId: p['projectId'] as String?,
+                    unread: false,
+                    updatedAt: nowIso,
+                  ),
+                ).toJson(),
+              );
+            case RpcMethods.threadSubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadSubscribeResult(
+                  latestSeq: 0,
+                  hasMore: false,
+                  events: <ThreadEvent>[],
+                ).toJson(),
+              );
+            case RpcMethods.threadUnsubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadUnsubscribeResult(unsubscribed: true).toJson(),
+              );
+            default:
+              t.respondFailure(
+                req.id,
+                code: ErrorCode.methodNotFound,
+                message: 'unused: ${req.method}',
+              );
+          }
+        };
+
+        final driver = FakeHostConnectionDriver(transport: transport);
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => driver,
+        );
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            clockProvider.overrideWithValue(() => fixedTestNow),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '本地主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-retest',
+            );
+        container.read(sidebarProvider);
+        container.read(botsProvider);
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: BotDetailPage(botId: botShared.id),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // -----------------------------------------------------------------
+        // P2-1 Mobile: Archived main topic `QA-MAIN-OLD` opens strictly
+        // read-only (no composer / no send button) until explicitly restored!
+        // -----------------------------------------------------------------
+        final archivedExpansion = find.text('历史话题与已归档');
+        await tester.scrollUntilVisible(archivedExpansion, 200);
+        await tester.tap(archivedExpansion);
+        await tester.pumpAndSettle();
+        expect(find.text('历史主话题（点按只读回访）'), findsOneWidget);
+        await tester.tap(find.text('QA-MAIN-OLD'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('thread-archived-readonly-banner')),
+          findsOneWidget,
+          reason: 'P2-1: archived main topic must display read-only banner on entry',
+        );
+        expect(
+          find.byKey(const ValueKey<String>('thread-composer-input')),
+          findsNothing,
+          reason: 'P2-1: archived main topic must NOT render an editable composer before restore',
+        );
+        expect(
+          find.byKey(const ValueKey<String>('thread-send-button')),
+          findsNothing,
+        );
+
+        // Tap explicit restore button -> calls bot.task.archive(archived: false) and unlocks composer!
+        await tester.tap(
+          find.byKey(const ValueKey<String>('thread-archived-restore-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(restoreCalls, hasLength(1));
+        expect(restoreCalls.first['archived'], isFalse);
+        expect(
+          find.byKey(const ValueKey<String>('thread-archived-readonly-banner')),
+          findsNothing,
+          reason: 'P2-1: restoring topic must clear read-only banner',
+        );
+        expect(
+          find.byKey(const ValueKey<String>('thread-composer-input')),
+          findsOneWidget,
+          reason: 'P2-1: composer must appear only after explicit restore',
+        );
+
+        // Return to BotDetailPage for P2-3 Worktree checks.
+        Navigator.of(tester.element(find.byType(Scaffold))).pop();
+        await tester.pumpAndSettle();
+
+        // -----------------------------------------------------------------
+        // P2-3 Case A: Delayed `bot.get` (still in-flight!) on Shared Bot:
+        // must NOT guess `useWorktree: true`; submits `useWorktree: null`!
+        // -----------------------------------------------------------------
+        await tester.scrollUntilVisible(
+          find.byKey(ValueKey<String>('bot-detail-new-task-${botShared.id}')),
+          -200,
+        );
+        await tester.tap(
+          find.byKey(ValueKey<String>('bot-detail-new-task-${botShared.id}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-title-input')),
+          '迟到策略任务',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-prompt-input')),
+          '验证策略未到达时不猜 true',
+        );
+        await tester.tap(find.byType(DropdownButtonFormField<ProjectId?>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Git Repo').last);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byType(SwitchListTile),
+          findsNothing,
+          reason: 'P2-3: must not show guessed Switch(true) while bot.get is pending',
+        );
+        expect(
+          find.byKey(
+            const ValueKey<String>('create-side-task-worktree-policy-pending'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('create-side-task-submit-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          submittedUseWorktree,
+          equals(<bool?>[null]),
+          reason: 'P2-3: pending bot.get must submit useWorktree=null so Host applies Shared policy',
+        );
+
+        // Pop pushed ThreadPage back to BotDetailPage.
+        Navigator.of(tester.element(find.byType(Scaffold))).pop();
+        await tester.pumpAndSettle();
+
+        // -----------------------------------------------------------------
+        // P2-3 Case B: Failed `bot.get` on Shared Bot -> must STILL submit
+        // `useWorktree: null` (NEVER `true`), and explicit manual override works!
+        // -----------------------------------------------------------------
+        botGetMode = 'fail';
+        // Fail any previously held `bot.get` requests so loading state clears.
+        for (final rid in List<String>.of(heldBotGetReqIds)) {
+          transport.respondFailure(
+            rid,
+            code: ErrorCode.internalError,
+            message: 'bot.get failed',
+          );
+        }
+        heldBotGetReqIds.clear();
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(ValueKey<String>('bot-detail-new-task-${botShared.id}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-title-input')),
+          '失败策略任务',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-prompt-input')),
+          '验证 bot.get 失败时不提交猜测 true',
+        );
+        await tester.tap(find.byType(DropdownButtonFormField<ProjectId?>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Git Repo').last);
+        await tester.pumpAndSettle();
+        expect(find.byType(SwitchListTile), findsNothing);
+        await tester.tap(
+          find.byKey(const ValueKey<String>('create-side-task-submit-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          submittedUseWorktree,
+          equals(<bool?>[null, null]),
+          reason: 'P2-3: failed bot.get must submit useWorktree=null (never guessed true)',
+        );
+        Navigator.of(tester.element(find.byType(Scaffold))).pop();
+        await tester.pumpAndSettle();
+
+        // -----------------------------------------------------------------
+        // P2-3 Case C: Late `bot.get(shared)` arrives WHILE sheet is already
+        // open on a Git project -> reactively flips to Switch(false) + Shared dir!
+        // -----------------------------------------------------------------
+        botGetMode = 'hold';
+        await tester.tap(
+          find.byKey(ValueKey<String>('bot-detail-new-task-${botShared.id}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-title-input')),
+          '迟到回填策略任务',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-prompt-input')),
+          '等待 bot.get 到达后自动同步 Shared',
+        );
+        await tester.tap(find.byType(DropdownButtonFormField<ProjectId?>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Git Repo').last);
+        await tester.pumpAndSettle();
+        expect(find.byType(SwitchListTile), findsNothing);
+
+        // Now deliver the delayed `bot.get(shared)` response while the sheet stays open!
+        for (final rid in List<String>.of(heldBotGetReqIds)) {
+          respondBotGetShared(rid);
+        }
+        heldBotGetReqIds.clear();
+        await tester.pumpAndSettle();
+
+        final lateSharedSwitch = tester.widget<SwitchListTile>(
+          find.byType(SwitchListTile),
+        );
+        expect(
+          lateSharedSwitch.value,
+          isFalse,
+          reason: 'P2-3: delayed bot.get(shared) must reactively sync toggle to false',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('create-side-task-submit-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(submittedUseWorktree, equals(<bool?>[null, null, false]));
+      },
+    );
   });
 }

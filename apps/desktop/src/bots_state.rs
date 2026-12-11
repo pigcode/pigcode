@@ -2484,6 +2484,19 @@ impl DesktopState {
         if self.bots.channel_retrying.contains(&key) {
             return;
         }
+        let (expected_attempt, expected_run_id, expected_updated_at) =
+            if let Some(ref target_bot) = bot_id {
+                self.store
+                    .bots()
+                    .channel_messages(&host_id, &channel_id)
+                    .iter()
+                    .find(|m| m.id == message_id)
+                    .and_then(|m| m.dispatches.iter().find(|d| &d.bot_id == target_bot))
+                    .map(|d| (d.attempt, d.run_id.clone(), Some(d.updated_at.clone())))
+                    .unwrap_or((None, None, None))
+            } else {
+                (None, None, None)
+            };
         if self.host_bridge.is_some() {
             self.bots.channel_retrying.insert(key);
             self.send_bridge(BridgeCommand::BotChannelRetry {
@@ -2492,6 +2505,9 @@ impl DesktopState {
                     channel_id,
                     message_id,
                     bot_id,
+                    expected_attempt,
+                    expected_run_id,
+                    expected_updated_at,
                 },
             });
         }

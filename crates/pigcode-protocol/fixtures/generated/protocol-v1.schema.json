@@ -1873,6 +1873,15 @@
     "BotChannelDispatch": {
       "description": "Durable per-message, per-Bot dispatch status record inside a multi-Bot group channel.",
       "properties": {
+        "attempt": {
+          "description": "Monotonic dispatch attempt counter (1 for the initial dispatch, incremented atomically on\nevery accepted retry) used for compare-and-swap retry deduplication.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "botId": {
           "$ref": "#/$defs/BotId"
         },
@@ -2164,6 +2173,33 @@
         },
         "channelId": {
           "$ref": "#/$defs/BotChannelId"
+        },
+        "expectedAttempt": {
+          "description": "Optional expected dispatch attempt version observed by the caller before clicking Retry.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expectedRunId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional expected previous `runId` observed by the caller on the failed dispatch."
+        },
+        "expectedUpdatedAt": {
+          "description": "Optional expected `updatedAt` timestamp observed by the caller on the failed dispatch.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "messageId": {
           "$ref": "#/$defs/BotChannelMessageId"
@@ -11490,6 +11526,24 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "observedModelId": {
+          "description": "Actual model ID reported by the Agent adapter for [`Self::observed_model_run_id`] (never\npopulated from planned `RunStarted.model_id` or Bot default configuration).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedModelRunId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Run ID whose Adapter reported [`Self::observed_model_id`], allowing clients to distinguish\nthe current run's confirmed actual model from a previous turn's model or planned start model."
         },
         "parentThreadId": {
           "anyOf": [

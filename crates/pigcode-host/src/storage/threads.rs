@@ -42,6 +42,8 @@ pub struct ThreadRecord {
     pub last_agent_id: Option<String>,
     pub last_instance_id: Option<String>,
     pub last_model_id: Option<String>,
+    pub observed_model_id: Option<String>,
+    pub observed_model_run_id: Option<RunId>,
     pub permission_mode: PermissionMode,
     pub plan_mode: bool,
     pub pinned: bool,
@@ -90,6 +92,8 @@ impl ThreadRecord {
             default_instance_id: self.default_instance_id,
             last_agent_id: self.last_agent_id,
             last_model_id: self.last_model_id,
+            observed_model_id: self.observed_model_id,
+            observed_model_run_id: self.observed_model_run_id,
             permission_mode: self.permission_mode,
             plan_mode: self.plan_mode,
             last_run_id: self.last_run_id,
@@ -126,6 +130,8 @@ pub struct ThreadPatch {
     pub last_agent_id: Option<Option<String>>,
     pub last_instance_id: Option<Option<String>>,
     pub last_model_id: Option<Option<String>>,
+    pub observed_model_id: Option<Option<String>>,
+    pub observed_model_run_id: Option<Option<RunId>>,
     pub permission_mode: Option<PermissionMode>,
     pub plan_mode: Option<bool>,
     pub pinned: Option<bool>,
@@ -196,7 +202,9 @@ const THREAD_SELECT_COLUMNS: &str = "
         (SELECT r.status FROM runs r WHERE r.thread_id = t.id ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1)
     ) AS latest_run_status,
     (SELECT p.kind FROM pending_requests p WHERE p.thread_id = t.id AND p.status = 'pending' ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1) AS pending_kind,
-    (SELECT dt.parent_thread_id FROM delegated_tasks dt WHERE dt.child_thread_id = t.id LIMIT 1) AS delegated_parent_thread_id
+    (SELECT dt.parent_thread_id FROM delegated_tasks dt WHERE dt.child_thread_id = t.id LIMIT 1) AS delegated_parent_thread_id,
+    t.observed_model_id,
+    t.observed_model_run_id
 ";
 
 fn row_to_thread_record(row: &Row<'_>) -> Result<ThreadRecord, StorageError> {
@@ -208,6 +216,8 @@ fn row_to_thread_record(row: &Row<'_>) -> Result<ThreadRecord, StorageError> {
     let latest_run_status_raw: Option<String> = row.get(20)?;
     let pending_kind_raw: Option<String> = row.get(21)?;
     let delegated_parent_thread_id = row.get::<_, Option<String>>(22)?.map(ThreadId);
+    let observed_model_id: Option<String> = row.get(23)?;
+    let observed_model_run_id = row.get::<_, Option<String>>(24)?.map(RunId);
 
     let status = match latest_run_status_raw {
         Some(raw) => run_status_from_str(&raw)?.to_thread_status(),
@@ -230,6 +240,8 @@ fn row_to_thread_record(row: &Row<'_>) -> Result<ThreadRecord, StorageError> {
         last_agent_id: row.get(7)?,
         last_instance_id: row.get(8)?,
         last_model_id: row.get(9)?,
+        observed_model_id,
+        observed_model_run_id,
         permission_mode: permission_mode_from_str(&permission_raw)?,
         plan_mode: i64_to_bool(plan_mode_raw, "threads.plan_mode")?,
         pinned: i64_to_bool(pinned_raw, "threads.pinned")?,
@@ -440,6 +452,12 @@ pub(crate) fn update_thread_in_tx(
     let last_model_id = patch
         .last_model_id
         .unwrap_or_else(|| existing.last_model_id.clone());
+    let observed_model_id = patch
+        .observed_model_id
+        .unwrap_or_else(|| existing.observed_model_id.clone());
+    let observed_model_run_id = patch
+        .observed_model_run_id
+        .unwrap_or_else(|| existing.observed_model_run_id.clone());
     let permission_mode = patch.permission_mode.unwrap_or(existing.permission_mode);
     let plan_mode = patch.plan_mode.unwrap_or(existing.plan_mode);
     let pinned = patch.pinned.unwrap_or(existing.pinned);
@@ -466,6 +484,8 @@ pub(crate) fn update_thread_in_tx(
         || last_agent_id != existing.last_agent_id
         || last_instance_id != existing.last_instance_id
         || last_model_id != existing.last_model_id
+        || observed_model_id != existing.observed_model_id
+        || observed_model_run_id != existing.observed_model_run_id
         || permission_mode != existing.permission_mode
         || plan_mode != existing.plan_mode
         || pinned != existing.pinned
@@ -485,14 +505,16 @@ pub(crate) fn update_thread_in_tx(
              last_agent_id = ?5,
              last_instance_id = ?6,
              last_model_id = ?7,
-             permission_mode = ?8,
-             plan_mode = ?9,
-             pinned = ?10,
-             read_seq = ?11,
-             read_at = ?12,
-             updated_at = ?13,
-             archived_at = ?14
-         WHERE id = ?15",
+             observed_model_id = ?8,
+             observed_model_run_id = ?9,
+             permission_mode = ?10,
+             plan_mode = ?11,
+             pinned = ?12,
+             read_seq = ?13,
+             read_at = ?14,
+             updated_at = ?15,
+             archived_at = ?16
+         WHERE id = ?17",
         params![
             title,
             worktree_id.as_ref().map(|w| w.0.as_str()),
@@ -501,6 +523,8 @@ pub(crate) fn update_thread_in_tx(
             last_agent_id,
             last_instance_id,
             last_model_id,
+            observed_model_id,
+            observed_model_run_id.as_ref().map(|r| r.0.as_str()),
             permission_mode_to_str(permission_mode),
             bool_to_i64(plan_mode),
             bool_to_i64(pinned),

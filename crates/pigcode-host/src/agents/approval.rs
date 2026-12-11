@@ -25,7 +25,7 @@ use crate::agents::delegation::{
     TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK, TOOL_ORCHESTRATOR_CAPABILITIES,
     TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS,
 };
-use crate::agents::mcp_bridge::BUILTIN_TOOL_THREAD_READ;
+use crate::agents::mcp_bridge::{BUILTIN_TOOL_THREAD_READ, MCP_SERVER_NAME};
 use crate::storage::{
     ItemAttribution, NewPendingRequest, NewThreadEvent, PendingRequestStatus, RunStatusUpdate,
     StorageError, StorageHandle,
@@ -55,12 +55,40 @@ const DELEGATION_AUTO_APPROVE_TOOLS: &[&str] = &[
     TOOL_CHILD_QUESTION_RESPOND,
 ];
 
-/// Returns `true` if `tool_name` refers specifically to Pigcode's built-in read-only `thread_read`
-/// tool (exact `thread_read`, canonical `mcp__pigcode-mcp-bridge__thread_read`, isolated Codex
-/// alias `mcp__pigcode_bot_pigcode-mcp-bridge__thread_read` / `mcp__pigcode_mcp_pigcode-mcp-bridge__thread_read`,
-/// or legacy reserved `mcp__pigcode__thread_read` — never third-party `*__thread_read`).
+/// Returns `true` if `server` matches the exact trusted built-in MCP bridge wire server name
+/// mounted by the Host for the current session (`None` always returns `false`, never falling back
+/// to wildcard prefix or shape matching).
 #[must_use]
-pub fn is_thread_read_auto_approved_tool(tool_name: &str) -> bool {
+pub fn matches_builtin_mcp_bridge_server(
+    server: &str,
+    trusted_bridge_server: Option<&str>,
+) -> bool {
+    let Some(expected) = trusted_bridge_server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    server.trim().eq_ignore_ascii_case(expected)
+}
+
+/// Returns `true` if `tool_name` refers specifically to Pigcode's built-in read-only `thread_read`
+/// tool bound to the exact Host-mounted built-in MCP bridge identity registered for this session.
+///
+/// When `trusted_bridge_server` is `None` (no Host bridge mounted or unverified session), this
+/// always returns `false` so third-party servers with colliding names can NEVER gain built-in
+/// auto-approval.
+#[must_use]
+pub fn is_thread_read_auto_approved_tool_for_bridge(
+    tool_name: &str,
+    trusted_bridge_server: Option<&str>,
+) -> bool {
+    let Some(expected_bridge) = trusted_bridge_server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
     let normalized = tool_name.trim().to_ascii_lowercase();
     if normalized == BUILTIN_TOOL_THREAD_READ {
         return true;
@@ -69,19 +97,27 @@ pub fn is_thread_read_auto_approved_tool(tool_name: &str) -> bool {
         .strip_prefix("mcp__")
         .and_then(|rest| rest.split_once("__"))
         && tool == BUILTIN_TOOL_THREAD_READ
-        && crate::agents::codex::is_codex_builtin_mcp_bridge_server_name(server)
+        && matches_builtin_mcp_bridge_server(server, Some(expected_bridge))
     {
         return true;
     }
     for sep in ["__", ".", "/"] {
         if let Some((server, tool)) = normalized.split_once(sep)
             && tool == BUILTIN_TOOL_THREAD_READ
-            && crate::agents::codex::is_codex_builtin_mcp_bridge_server_name(server)
+            && matches_builtin_mcp_bridge_server(server, Some(expected_bridge))
         {
             return true;
         }
     }
     false
+}
+
+/// Convenience wrapper checking `thread_read` strictly against canonical `MCP_SERVER_NAME`
+/// (`"pigcode-mcp-bridge"`). Runtime approval gates MUST use
+/// [`is_thread_read_auto_approved_tool_for_bridge`] with the current session's registered bridge.
+#[must_use]
+pub fn is_thread_read_auto_approved_tool(tool_name: &str) -> bool {
+    is_thread_read_auto_approved_tool_for_bridge(tool_name, Some(MCP_SERVER_NAME))
 }
 
 /// Returns `true` if `tool_name` refers specifically to one of Pigcode's cross-agent delegation
@@ -101,10 +137,22 @@ pub fn is_delegation_auto_approved_tool(tool_name: &str) -> bool {
 }
 
 /// Returns `true` if `tool_name` refers to a Host-owned built-in tool eligible for automatic
-/// approval (`thread_read` or `pigcode-orchestrator` delegation tools).
+/// approval bound to the active session's registered built-in MCP bridge (`trusted_bridge_server`).
+#[must_use]
+pub fn is_auto_approved_tool_for_bridge(
+    tool_name: &str,
+    trusted_bridge_server: Option<&str>,
+) -> bool {
+    is_thread_read_auto_approved_tool_for_bridge(tool_name, trusted_bridge_server)
+        || is_delegation_auto_approved_tool(tool_name)
+}
+
+/// Convenience wrapper checking built-in tools strictly against canonical `MCP_SERVER_NAME`.
+/// Runtime approval paths MUST use [`is_auto_approved_tool_for_bridge`] with the session's
+/// registered bridge identity.
 #[must_use]
 pub fn is_auto_approved_tool(tool_name: &str) -> bool {
-    is_thread_read_auto_approved_tool(tool_name) || is_delegation_auto_approved_tool(tool_name)
+    is_auto_approved_tool_for_bridge(tool_name, Some(MCP_SERVER_NAME))
 }
 
 /// Interactive wait state transitions reported to the scheduler so stall timers pause while
@@ -224,6 +272,9 @@ struct BridgeState {
     run_hooks: HashMap<RunId, InteractionStateHook>,
     /// Active per-run approval policy hooks registered via [`ApprovalBridge::for_run_with_policy`].
     run_policies: HashMap<RunId, Arc<dyn RunApprovalPolicy>>,
+    /// Exact Host-mounted built-in MCP bridge wire server name registered per active run by the
+    /// adapter that launched the session (never inferred from tool-name shape).
+    run_builtin_mcp_servers: HashMap<RunId, String>,
 }
 
 /// Central bridge mapping persisted `pending_requests.id` (`req_<uuid>`) rows to in-flight
@@ -427,6 +478,37 @@ impl ApprovalBridge {
         state_hook: Option<InteractionStateHook>,
     ) -> Arc<dyn AgentInteractionHandler> {
         self.for_run_with_policy(thread_id, run_id, attribution, cancel, state_hook, None)
+    }
+
+    /// Registers the exact Host-mounted built-in MCP bridge wire server name for `run_id`,
+    /// or clears it when `server_name` is `None`/blank.
+    pub fn register_builtin_mcp_bridge_server(&self, run_id: &RunId, server_name: Option<String>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match server_name
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => {
+                guard.run_builtin_mcp_servers.insert(run_id.clone(), name);
+            }
+            None => {
+                guard.run_builtin_mcp_servers.remove(run_id);
+            }
+        }
+    }
+
+    /// Returns the exact Host-mounted built-in MCP bridge wire server name registered for `run_id`
+    /// by the active adapter session, or `None` if no Host bridge was registered.
+    #[must_use]
+    pub fn builtin_mcp_bridge_server_for_run(&self, run_id: &RunId) -> Option<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.run_builtin_mcp_servers.get(run_id).cloned()
     }
 
     /// Creates a per-run [`AgentInteractionHandler`] with an optional [`RunApprovalPolicy`] hook.
@@ -674,14 +756,19 @@ impl ApprovalBridge {
                 false
             };
 
-        // Built-in read-only tools (`thread_read`) auto-approve on non-policy runs (or after
-        // passing run policy without denial) unless this is a mode switch, plan-mode
+        // Built-in read-only tools (`thread_read`) auto-approve on non-policy runs ONLY when the
+        // tool matches the exact Host-mounted built-in MCP bridge registered for this session
+        // (never by tool-name shape alone), unless this is a mode switch, plan-mode
         // forbid-auto-approve request, or an explicit Host-originated interactive approval.
+        let trusted_bridge = self.builtin_mcp_bridge_server_for_run(run_id);
         if !skip_run_policy
             && !has_run_policy
             && !request.is_mode_switch
             && !request.forbid_auto_approve
-            && is_auto_approved_tool(&request.payload.tool_name)
+            && is_auto_approved_tool_for_bridge(
+                &request.payload.tool_name,
+                trusted_bridge.as_deref(),
+            )
         {
             return Ok(ApprovalResolution::auto_allow());
         }
@@ -1869,23 +1956,27 @@ struct RunInteractionHandle {
 
 impl Drop for RunInteractionHandle {
     fn drop(&mut self) {
-        if self.state_hook.is_some() || self.has_policy {
-            let mut guard = self
-                .bridge
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.state_hook.is_some() {
-                guard.run_hooks.remove(&self.run_id);
-            }
-            if self.has_policy {
-                guard.run_policies.remove(&self.run_id);
-            }
+        let mut guard = self
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.state_hook.is_some() {
+            guard.run_hooks.remove(&self.run_id);
         }
+        if self.has_policy {
+            guard.run_policies.remove(&self.run_id);
+        }
+        guard.run_builtin_mcp_servers.remove(&self.run_id);
     }
 }
 
 impl AgentInteractionHandler for RunInteractionHandle {
+    fn register_builtin_mcp_bridge_server(&self, server_name: Option<String>) {
+        self.bridge
+            .register_builtin_mcp_bridge_server(&self.run_id, server_name);
+    }
+
     fn request_approval<'a>(
         &'a self,
         request: ApprovalRequest,
@@ -1935,14 +2026,62 @@ mod tests {
 
     #[test]
     fn auto_approved_tool_matcher_accepts_thread_read_variants_and_rejects_others() {
+        // Without a registered session bridge (`None`), NO `thread_read` variant auto-approves!
+        assert!(!is_auto_approved_tool_for_bridge("thread_read", None));
+        assert!(!is_auto_approved_tool_for_bridge(
+            "mcp__pigcode-mcp-bridge__thread_read",
+            None
+        ));
+        assert!(!is_auto_approved_tool_for_bridge(
+            "mcp__pigcode_bot_pigcode-mcp-bridge__thread_read",
+            None
+        ));
+        assert!(!is_auto_approved_tool_for_bridge(
+            "mcp__pigcode_mcp_pigcode-mcp-bridge__thread_read",
+            None
+        ));
+        assert!(!is_auto_approved_tool_for_bridge(
+            "mcp__pigcode__thread_read",
+            None
+        ));
+
+        // With canonical `pigcode-mcp-bridge` registered (Claude / ACP / non-colliding Codex):
+        // ONLY exact canonical server matches; Codex alias shapes and legacy `pigcode` are rejected!
         assert!(is_auto_approved_tool("thread_read"));
         assert!(is_auto_approved_tool("THREAD_READ"));
-        assert!(is_auto_approved_tool("mcp__pigcode__thread_read"));
         assert!(is_auto_approved_tool(
             "mcp__pigcode-mcp-bridge__thread_read"
         ));
+        assert!(!is_auto_approved_tool("mcp__pigcode__thread_read"));
+        assert!(!is_auto_approved_tool(
+            "mcp__pigcode_bot_pigcode-mcp-bridge__thread_read"
+        ));
+        assert!(!is_auto_approved_tool(
+            "mcp__pigcode_mcp_pigcode-mcp-bridge__thread_read"
+        ));
         assert!(!is_auto_approved_tool("mcp__evil__thread_read"));
         assert!(!is_auto_approved_tool("mcp__third_party__thread_read"));
+
+        // With a Codex collision-isolated alias registered (`pigcode_bot_pigcode-mcp-bridge_2`):
+        // ONLY that exact registered alias auto-approves; colliding canonical & `_1` names are rejected!
+        let codex_alias = Some("pigcode_bot_pigcode-mcp-bridge_2");
+        assert!(is_auto_approved_tool_for_bridge(
+            "mcp__pigcode_bot_pigcode-mcp-bridge_2__thread_read",
+            codex_alias
+        ));
+        assert!(!is_auto_approved_tool_for_bridge(
+            "mcp__pigcode-mcp-bridge__thread_read",
+            codex_alias
+        ));
+        assert!(!is_auto_approved_tool_for_bridge(
+            "mcp__pigcode_bot_pigcode-mcp-bridge__thread_read",
+            codex_alias
+        ));
+        assert!(!is_auto_approved_tool_for_bridge(
+            "mcp__pigcode_mcp_pigcode-mcp-bridge__thread_read",
+            codex_alias
+        ));
+
         assert!(is_auto_approved_tool("delegate_task"));
         assert!(is_auto_approved_tool(
             "mcp__pigcode-orchestrator__delegate_task"

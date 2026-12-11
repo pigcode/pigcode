@@ -131,13 +131,12 @@ fn is_channel_strictly_newer(candidate: &BotChannelSummary, baseline: &BotChanne
 }
 
 fn compare_channel_messages(a: &BotChannelMessage, b: &BotChannelMessage) -> std::cmp::Ordering {
-    match (a.seq, b.seq) {
-        (Some(sa), Some(sb)) => sa.cmp(&sb).then_with(|| a.id.cmp(&b.id)),
-        _ => a
-            .created_at
-            .cmp(&b.created_at)
-            .then_with(|| a.id.cmp(&b.id)),
-    }
+    // Strict total order across both legacy (`seq == None`) and sequenced (`seq == Some(_)`)
+    // messages: lexicographic `(created_at, seq [None < Some], id)`.
+    a.created_at
+        .cmp(&b.created_at)
+        .then_with(|| a.seq.cmp(&b.seq))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 fn sort_tasks(tasks: &mut [BotTaskSummary]) {
@@ -1975,34 +1974,44 @@ impl BotsState {
             self.channel_history_expanded.insert(key.clone());
         }
 
-        // Detect disjoint reconnect gap: when refreshing the latest page (`!is_older_page`) and
-        // more older pages exist on the Host (`has_more`), if NONE of the incoming messages overlap
-        // `existing`, retaining the older disconnected island in `existing` would create a silent
-        // permanent hole in the middle and freeze the old cursor. Reset the window to the
-        // authoritative latest page while keeping any strictly-newer in-flight live appends.
-        let incoming_ids: BTreeSet<&BotChannelMessageId> = messages.iter().map(|m| &m.id).collect();
-        let overlaps_existing = existing.iter().any(|m| incoming_ids.contains(&m.id));
-        let disjoint_reconnect_gap = !is_older_page
-            && !existing.is_empty()
-            && !messages.is_empty()
-            && !overlaps_existing
-            && has_more;
+        // Detect disconnected older island on latest-page refresh (`!is_older_page && has_more`):
+        // Checking mere `overlaps_existing` is insufficient because a live event (`#200`) can
+        // arrive on reconnect BEFORE the latest page (`101..=200`) returns on top of cached
+        // `1..=50`, leaving a permanent unreachable gap (`51..=100`). Instead verify boundary
+        // continuity right at `incoming_oldest`: older cached messages (`< incoming_oldest`) are
+        // contiguous ONLY if `max_seq(older) + 1 >= incoming_oldest.seq` (when both carry `seq`)
+        // OR `existing` explicitly contains `incoming_oldest.id` (legacy `seq == None` fallback).
+        let incoming_oldest = messages
+            .iter()
+            .min_by(|a, b| compare_channel_messages(a, b));
+        let older_existing_max = incoming_oldest.and_then(|inc_oldest| {
+            existing
+                .iter()
+                .filter(|old| compare_channel_messages(old, inc_oldest) == std::cmp::Ordering::Less)
+                .max_by(|a, b| compare_channel_messages(a, b))
+        });
+        let existing_has_incoming_oldest = incoming_oldest
+            .is_some_and(|inc_oldest| existing.iter().any(|old| old.id == inc_oldest.id));
+        let older_is_contiguous = match (older_existing_max, incoming_oldest) {
+            (None, _) | (_, None) => true,
+            (Some(max_old), Some(inc_oldest)) => match (max_old.seq, inc_oldest.seq) {
+                (Some(old_seq), Some(inc_seq)) => old_seq.saturating_add(1) >= inc_seq,
+                _ => existing_has_incoming_oldest,
+            },
+        };
+        let has_older_existing = older_existing_max.is_some();
+        let disjoint_reconnect_gap =
+            !is_older_page && has_older_existing && !older_is_contiguous && has_more;
         if disjoint_reconnect_gap {
             self.channel_history_expanded.remove(&key);
         }
 
-        let incoming_newest = messages
-            .iter()
-            .max_by(|a, b| compare_channel_messages(a, b));
-        let incoming_oldest = messages
-            .iter()
-            .min_by(|a, b| compare_channel_messages(a, b));
         let kept_existing: Vec<BotChannelMessage> = if disjoint_reconnect_gap {
             existing
                 .into_iter()
                 .filter(|old| {
-                    incoming_newest.is_some_and(|newest| {
-                        compare_channel_messages(old, newest) == std::cmp::Ordering::Greater
+                    incoming_oldest.is_some_and(|oldest| {
+                        compare_channel_messages(old, oldest) != std::cmp::Ordering::Less
                     })
                 })
                 .collect()
@@ -2010,16 +2019,8 @@ impl BotsState {
             existing
         };
 
-        let existing_had_older = !is_older_page
-            && !disjoint_reconnect_gap
-            && overlaps_existing
-            && kept_existing
-                .iter()
-                .min_by(|a, b| compare_channel_messages(a, b))
-                .zip(incoming_oldest)
-                .is_some_and(|(old, inc)| {
-                    compare_channel_messages(old, inc) == std::cmp::Ordering::Less
-                });
+        let existing_had_older =
+            !is_older_page && !disjoint_reconnect_gap && has_older_existing && older_is_contiguous;
 
         let mut by_id: BTreeMap<String, BotChannelMessage> = BTreeMap::new();
         for mut msg in kept_existing {
@@ -5225,6 +5226,7 @@ mod tests {
                     reply_message_id: None,
                     status,
                     reason: reason.map(ToOwned::to_owned),
+                    attempt: Some(1),
                     created_at: "2026-12-10T10:00:00.000Z".into(),
                     updated_at: ts.into(),
                 }
@@ -5438,6 +5440,120 @@ mod tests {
                 Some((idx + 1) as u64),
                 "same-ms messages must preserve exact Host rowid/seq order at index {idx}"
             );
+        }
+
+        // 3. P2-2: Reconnect where early live event `#200` (and `#201`) arrive BEFORE latest page
+        //    `101..=200` on cached `1..=50`. Single-item overlap at `#200` MUST NOT trick the
+        //    reducer into retaining disconnected `1..=50` with frozen `has_more = false`!
+        let mut live_first = BotsState::new();
+        live_first.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all_200[0..50].to_vec(),
+            false,
+            None,
+            false,
+        );
+        // Live #200 and #201 arrive before the latest-page hydration RPC completes!
+        let msg_201 = make_msg(201, "cmsg_0201".into(), "2026-12-11T00:00:00.000Z");
+        live_first.apply_event(
+            &host,
+            &HostEvent::BotChannelMessageAppended {
+                message: all_200[199].clone(),
+            },
+        );
+        live_first.apply_event(
+            &host,
+            &HostEvent::BotChannelMessageAppended {
+                message: msg_201.clone(),
+            },
+        );
+        assert_eq!(live_first.channel_messages(&host, &ch_id).len(), 52);
+        // Latest page 101..=200 arrives with `has_more = true, next_before = cmsg_0101`.
+        live_first.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all_200[100..200].to_vec(),
+            true,
+            Some(BotChannelMessageId("cmsg_0101".into())),
+            false,
+        );
+        assert_eq!(
+            live_first.channel_messages(&host, &ch_id).len(),
+            101,
+            "P2-2: disconnected 1..=50 must be dropped while keeping 101..=200 + live #201"
+        );
+        assert!(
+            live_first.channel_has_more(&host, &ch_id),
+            "P2-2: has_more must reset to true so 51..=100 remain reachable"
+        );
+        assert_eq!(
+            live_first.channel_next_before_message_id(&host, &ch_id),
+            Some(&BotChannelMessageId("cmsg_0101".into()))
+        );
+        // Loading older page 1..=100 recovers ALL 201 contiguous messages!
+        live_first.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all_200[0..100].to_vec(),
+            false,
+            None,
+            true,
+        );
+        let all_recovered = live_first.channel_messages(&host, &ch_id);
+        assert_eq!(all_recovered.len(), 201);
+        for (idx, msg) in all_recovered.iter().enumerate() {
+            assert_eq!(msg.seq, Some((idx + 1) as u64));
+        }
+
+        // 4. P2-2: Strict total order across mixed legacy (`seq: None`) and sequenced (`seq: Some`)
+        //    messages sharing the exact same millisecond timestamp — verify reflexivity,
+        //    antisymmetry, and transitivity across every triple!
+        let mixed = vec![
+            BotChannelMessage {
+                seq: Some(10),
+                ..make_msg(10, "a_id".into(), "2026-12-11T02:00:00.000Z")
+            },
+            BotChannelMessage {
+                seq: None,
+                ..make_msg(0, "b_id".into(), "2026-12-11T02:00:00.000Z")
+            },
+            BotChannelMessage {
+                seq: Some(5),
+                ..make_msg(5, "c_id".into(), "2026-12-11T02:00:00.000Z")
+            },
+            BotChannelMessage {
+                seq: None,
+                ..make_msg(0, "a_id_legacy".into(), "2026-12-11T02:00:00.000Z")
+            },
+            BotChannelMessage {
+                seq: Some(1),
+                ..make_msg(1, "z_id".into(), "2026-12-11T02:00:01.000Z")
+            },
+        ];
+        for a in &mixed {
+            assert_eq!(compare_channel_messages(a, a), std::cmp::Ordering::Equal);
+            for b in &mixed {
+                assert_eq!(
+                    compare_channel_messages(a, b),
+                    compare_channel_messages(b, a).reverse()
+                );
+                for c in &mixed {
+                    let ab = compare_channel_messages(a, b);
+                    let bc = compare_channel_messages(b, c);
+                    let ac = compare_channel_messages(a, c);
+                    if ab != std::cmp::Ordering::Greater && bc != std::cmp::Ordering::Greater {
+                        assert_ne!(
+                            ac,
+                            std::cmp::Ordering::Greater,
+                            "P2-2: comparator violated transitivity on ({:?}, {:?}, {:?})",
+                            a.id,
+                            b.id,
+                            c.id
+                        );
+                    }
+                }
+            }
         }
     }
 }

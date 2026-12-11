@@ -3119,8 +3119,12 @@ impl DesktopState {
             }
         };
 
+        // P1-4: Always preserve an independent recoverable record in `failed_bot_sends` even when
+        // the composer or saved draft is currently empty, so editing the composer into message B
+        // and sending B can never erase failed message A (including its images, quote, and skills).
+        push_failed(self, snap.clone());
+
         if has_existing_failed {
-            push_failed(self, snap);
             return;
         }
 
@@ -3143,8 +3147,6 @@ impl DesktopState {
                 }
                 self.save_active_bot_thread_draft();
                 self.persist_ui_prefs();
-            } else {
-                push_failed(self, snap);
             }
         } else {
             let saved_empty = self
@@ -3163,8 +3165,6 @@ impl DesktopState {
                     },
                 );
                 self.persist_ui_prefs();
-            } else {
-                push_failed(self, snap);
             }
         }
     }
@@ -3178,16 +3178,17 @@ impl DesktopState {
         thread_id: ThreadId,
         send_id: u64,
     ) {
+        if send_id == 0 {
+            return;
+        }
         let key = (host_id.clone(), bot_id.clone(), thread_id.clone());
         let snap = {
             let Some(list) = self.bots.failed_bot_sends.get_mut(&key) else {
                 return;
             };
-            let pos = list
-                .iter()
-                .position(|s| s.send_id == send_id)
-                .or_else(|| (!list.is_empty()).then_some(0));
-            let Some(idx) = pos else {
+            // P1-4: Strict exact `send_id` match — stale/repeated button clicks MUST be a no-op
+            // and never fall back to sending list[0].
+            let Some(idx) = list.iter().position(|s| s.send_id == send_id) else {
                 return;
             };
             let item = list.remove(idx);
@@ -3224,6 +3225,9 @@ impl DesktopState {
         thread_id: ThreadId,
         send_id: u64,
     ) {
+        if send_id == 0 {
+            return;
+        }
         let key = (host_id, bot_id, thread_id);
         if let Some(list) = self.bots.failed_bot_sends.get_mut(&key) {
             if let Some(idx) = list.iter().position(|s| s.send_id == send_id) {

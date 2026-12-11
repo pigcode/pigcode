@@ -1190,6 +1190,11 @@ async fn can_use_tool_three_approval_decisions_and_updated_permissions_via_appro
     let adapter = ClaudeAdapter::new();
     let policy = ExecutionPolicySnapshot::new(PermissionMode::ApprovalRequired, false);
 
+    let bridge_endpoint = pigcode_host::agents::McpBridgeEndpoint {
+        addr: "127.0.0.1:4199".parse().expect("loopback addr"),
+        path: "/mcp/s/test_claude_tok".to_owned(),
+        url: "http://127.0.0.1:4199/mcp/s/test_claude_tok".to_owned(),
+    };
     let handle = adapter
         .create_session(CreateSessionRequest {
             host_session_id: "as_appr".to_owned(),
@@ -1199,7 +1204,7 @@ async fn can_use_tool_three_approval_decisions_and_updated_permissions_via_appro
             fork_session: false,
             policy: policy.clone(),
             launch_config: mock_launch_config("approvals_three_decisions", &capture, None),
-            mcp_endpoint: None,
+            mcp_endpoint: Some(bridge_endpoint.clone()),
             compiled_mcp: Vec::new(),
             claude_settings_json: None,
             capabilities_fingerprint: String::new(),
@@ -1272,7 +1277,7 @@ async fn can_use_tool_three_approval_decisions_and_updated_permissions_via_appro
                 attachments: Vec::new(),
                 skill_refs: Vec::new(),
                 policy,
-                mcp_endpoint: None,
+                mcp_endpoint: Some(bridge_endpoint),
                 compiled_mcp: Vec::new(),
                 claude_settings_json: None,
                 capabilities_fingerprint: String::new(),

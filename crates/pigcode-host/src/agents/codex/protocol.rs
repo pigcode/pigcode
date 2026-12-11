@@ -47,33 +47,13 @@ pub const BOT_CODEX_MCP_PROXY_PREFIX: &str = "pigcode_bot_";
 /// collides with a native `config.toml` entry of a different transport (e.g., HTTP over stdio).
 pub const PIGCODE_CODEX_MCP_ALIAS_PREFIX: &str = "pigcode_mcp_";
 
-/// Returns `true` if `server` is Pigcode's built-in MCP bridge server name (`MCP_SERVER_NAME`),
-/// legacy `"pigcode"`, or an isolated Codex alias minted by
-/// [`build_thread_mcp_config_with_native`] (`pigcode_bot_pigcode-mcp-bridge[_N]` or
-/// `pigcode_mcp_pigcode-mcp-bridge[_N]`).
-#[must_use]
-pub fn is_codex_builtin_mcp_bridge_server_name(server: &str) -> bool {
-    let lower = server.trim().to_ascii_lowercase();
-    let canonical = MCP_SERVER_NAME.to_ascii_lowercase();
-    if lower == canonical || lower == "pigcode" {
-        return true;
-    }
-    for prefix in [BOT_CODEX_MCP_PROXY_PREFIX, PIGCODE_CODEX_MCP_ALIAS_PREFIX] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            if rest == canonical {
-                return true;
-            }
-            if let Some(suffix) = rest
-                .strip_prefix(&canonical)
-                .and_then(|s| s.strip_prefix('_'))
-                && !suffix.is_empty()
-                && suffix.bytes().all(|b| b.is_ascii_digit())
-            {
-                return true;
-            }
-        }
-    }
-    false
+/// Output of [`build_thread_mcp_config_plan`]: the Codex `config.mcp_servers` JSON payload plus
+/// the exact wire key under which Pigcode's Host-owned built-in MCP bridge was mounted for this
+/// session (if `mcp_endpoint` was provided).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexMcpConfigPlan {
+    pub config: Option<Value>,
+    pub builtin_bridge_server_name: Option<String>,
 }
 
 /// Transport category discovered in a native Codex `config.toml` `[mcp_servers.<key>]` table.
@@ -456,14 +436,36 @@ pub fn build_thread_mcp_config_with_native(
     native_mcp_servers: &BTreeMap<String, NativeCodexMcpKind>,
     isolate_native_mcp: bool,
 ) -> Option<Value> {
+    build_thread_mcp_config_plan(
+        mcp_endpoint,
+        compiled_mcp,
+        native_mcp_servers,
+        isolate_native_mcp,
+    )
+    .config
+}
+
+/// Builds the Codex `config.mcp_servers` override payload AND records the exact wire key under
+/// which Pigcode's Host-owned built-in MCP bridge (`mcp_endpoint`) was mounted for this session.
+#[must_use]
+pub fn build_thread_mcp_config_plan(
+    mcp_endpoint: Option<&McpBridgeEndpoint>,
+    compiled_mcp: &[CompiledMcpServer],
+    native_mcp_servers: &BTreeMap<String, NativeCodexMcpKind>,
+    isolate_native_mcp: bool,
+) -> CodexMcpConfigPlan {
     if mcp_endpoint.is_none()
         && compiled_mcp.is_empty()
         && (!isolate_native_mcp || native_mcp_servers.is_empty())
     {
-        return None;
+        return CodexMcpConfigPlan {
+            config: None,
+            builtin_bridge_server_name: None,
+        };
     }
 
     let mut servers = Map::new();
+    let mut builtin_bridge_server_name = None;
     if isolate_native_mcp {
         for native_key in native_mcp_servers.keys() {
             servers.insert(native_key.clone(), json!({ "enabled": false }));
@@ -477,6 +479,7 @@ pub fn build_thread_mcp_config_with_native(
             .cloned()
             .collect();
         if colliding_native_keys.is_empty() {
+            builtin_bridge_server_name = Some(MCP_SERVER_NAME.to_owned());
             servers.insert(
                 MCP_SERVER_NAME.to_owned(),
                 json!({
@@ -498,6 +501,7 @@ pub fn build_thread_mcp_config_with_native(
                 native_mcp_servers,
                 &servers,
             );
+            builtin_bridge_server_name = Some(bridge_key.clone());
             servers.insert(
                 bridge_key,
                 json!({
@@ -612,10 +616,14 @@ pub fn build_thread_mcp_config_with_native(
         servers.entry(wire_key).or_insert(entry);
     }
 
-    if servers.is_empty() {
+    let config = if servers.is_empty() {
         None
     } else {
         Some(json!({ "mcp_servers": Value::Object(servers) }))
+    };
+    CodexMcpConfigPlan {
+        config,
+        builtin_bridge_server_name,
     }
 }
 
@@ -1819,8 +1827,8 @@ command = "false"
         };
 
         // Bot (isolated) run disables native colliding entries and allocates _2 alias.
-        let bot_cfg = build_thread_mcp_config_with_native(Some(&ep), &[], &native, true)
-            .expect("isolated bot mcp config");
+        let bot_plan = build_thread_mcp_config_plan(Some(&ep), &[], &native, true);
+        let bot_cfg = bot_plan.config.expect("isolated bot mcp config");
         let bot_servers = bot_cfg["mcp_servers"].as_object().expect("mcp_servers");
         assert_eq!(bot_servers[MCP_SERVER_NAME], json!({ "enabled": false }));
         assert_eq!(
@@ -1832,12 +1840,15 @@ command = "false"
             bot_servers[&expected_bot_alias],
             json!({ "enabled": true, "url": ep.url })
         );
-        assert!(is_codex_builtin_mcp_bridge_server_name(&expected_bot_alias));
+        assert_eq!(
+            bot_plan.builtin_bridge_server_name.as_deref(),
+            Some(expected_bot_alias.as_str())
+        );
 
         // Regular Home (non-isolated) run also disables colliding native `pigcode-mcp-bridge` and
         // mounts under `pigcode_mcp_` alias.
-        let home_cfg = build_thread_mcp_config_with_native(Some(&ep), &[], &native, false)
-            .expect("home mcp config");
+        let home_plan = build_thread_mcp_config_plan(Some(&ep), &[], &native, false);
+        let home_cfg = home_plan.config.expect("home mcp config");
         let home_servers = home_cfg["mcp_servers"].as_object().expect("mcp_servers");
         assert_eq!(home_servers[MCP_SERVER_NAME], json!({ "enabled": false }));
         let expected_home_alias = format!("{PIGCODE_CODEX_MCP_ALIAS_PREFIX}{MCP_SERVER_NAME}");
@@ -1845,13 +1856,14 @@ command = "false"
             home_servers[&expected_home_alias],
             json!({ "enabled": true, "url": ep.url })
         );
-        assert!(is_codex_builtin_mcp_bridge_server_name(
-            &expected_home_alias
-        ));
-        assert!(!is_codex_builtin_mcp_bridge_server_name("evil_server"));
-        assert!(!is_codex_builtin_mcp_bridge_server_name(
-            "pigcode_bot_evil_server"
-        ));
+        assert_eq!(
+            home_plan.builtin_bridge_server_name.as_deref(),
+            Some(expected_home_alias.as_str())
+        );
+
+        // When no `mcp_endpoint` is provided, no built-in bridge identity is registered!
+        let no_bridge_plan = build_thread_mcp_config_plan(None, &[], &native, true);
+        assert_eq!(no_bridge_plan.builtin_bridge_server_name, None);
     }
 
     #[tokio::test]

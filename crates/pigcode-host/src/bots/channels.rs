@@ -13,7 +13,6 @@
 //!   emits a `System` loop-guard notice and stops further fan-out.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use pigcode_protocol::{
     BotChannelAuthorKind, BotChannelCreateParams, BotChannelCreateResult, BotChannelDeleteParams,
@@ -30,10 +29,10 @@ use uuid::Uuid;
 use crate::agents::BoxFuture;
 use crate::storage::bot_channels::{
     BotChannelDispatchProvenance, ClaimNewBotChannelDispatch, NewBotChannel, NewBotChannelMessage,
-    PatchBotChannel,
+    PatchBotChannel, RetryDispatchExpectation,
 };
 use crate::storage::bots::permission_level_to_thread_mode;
-use crate::storage::{BotRecord, NewBotAuditEvent, NewBotSideThread};
+use crate::storage::{BotRecord, NewBotAuditEvent, NewBotSideThread, PendingRequestStatus};
 
 use super::BotError;
 use super::approvals::HandoffPolicyCap;
@@ -46,7 +45,6 @@ const MAX_CHANNEL_NAME_CHARS: usize = 80;
 const MAX_CHANNEL_TOPIC_CHARS: usize = 240;
 const MAX_CHANNEL_MESSAGE_CHARS: usize = 16_384;
 const CONTEXT_WINDOW_MESSAGES: u32 = 16;
-const REPLY_WATCHER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 fn encode_policy_cap(cap: Option<HandoffPolicyCap>) -> Option<String> {
     cap.and_then(|c| serde_json::to_string(&c).ok())
@@ -944,6 +942,25 @@ impl BotService {
             .list_bot_channel_dispatch_records_for_message(&self.host_id(), source_msg.id.clone())
             .await?;
 
+        let matches_expected = |dispatch: &BotChannelDispatch| -> bool {
+            if let Some(exp_attempt) = params.expected_attempt
+                && dispatch.attempt.unwrap_or(1) != exp_attempt
+            {
+                return false;
+            }
+            if let Some(ref exp_run_id) = params.expected_run_id
+                && dispatch.run_id.as_ref() != Some(exp_run_id)
+            {
+                return false;
+            }
+            if let Some(ref exp_updated_at) = params.expected_updated_at
+                && dispatch.updated_at != *exp_updated_at
+            {
+                return false;
+            }
+            true
+        };
+
         let candidates: Vec<_> = if let Some(ref specific_bot) = params.bot_id {
             let Some(existing) = existing_records
                 .iter()
@@ -954,6 +971,11 @@ impl BotService {
                     specific_bot.0, source_msg.id.0
                 )));
             };
+            if !matches_expected(&existing.dispatch) {
+                return Ok(BotChannelRetryResult {
+                    dispatches: vec![existing.dispatch.clone()],
+                });
+            }
             if !existing.dispatch.status.can_retry() {
                 return Err(BotError::Conflict(format!(
                     "bot `{}` 派发状态为 {:?}，无需重试",
@@ -964,7 +986,7 @@ impl BotService {
         } else {
             existing_records
                 .iter()
-                .filter(|r| r.dispatch.status.can_retry())
+                .filter(|r| r.dispatch.status.can_retry() && matches_expected(&r.dispatch))
                 .cloned()
                 .collect()
         };
@@ -1075,6 +1097,25 @@ impl BotService {
                 .iter()
                 .find(|b| b.id == bot_id)
                 .map(|b| b.name.clone());
+            let expected = RetryDispatchExpectation {
+                expected_attempt: Some(
+                    params
+                        .expected_attempt
+                        .unwrap_or_else(|| existing.dispatch.attempt.unwrap_or(1)),
+                ),
+                expected_run_id: Some(
+                    params
+                        .expected_run_id
+                        .clone()
+                        .or_else(|| existing.dispatch.run_id.clone()),
+                ),
+                expected_updated_at: Some(
+                    params
+                        .expected_updated_at
+                        .clone()
+                        .unwrap_or_else(|| existing.dispatch.updated_at.clone()),
+                ),
+            };
             let claimed = self
                 .storage()
                 .claim_bot_channel_dispatch_for_retry(
@@ -1083,15 +1124,21 @@ impl BotService {
                     bot_id.clone(),
                     live_bot_name,
                     planned_run_id.clone(),
+                    expected,
                 )
                 .await?;
             let Some(claimed_record) = claimed else {
                 drop(in_flight_guard);
-                if params.bot_id.is_some() {
-                    return Err(BotError::Conflict(format!(
-                        "bot `{}` 重试已被并发受理或已不再处于可重试状态",
-                        existing.dispatch.bot_name
-                    )));
+                // Another caller already claimed or superseded this failure generation (including
+                // if that newer retry already fast-failed). Return the latest ledger state instead
+                // of spawning a duplicate retry for the same failure version.
+                if let Ok(latest) = self
+                    .storage()
+                    .list_bot_channel_dispatches_for_message(&self.host_id(), source_msg.id.clone())
+                    .await
+                    && let Some(cur) = latest.into_iter().find(|d| d.bot_id == bot_id)
+                {
+                    updated_dispatches.push(cur);
                 }
                 continue;
             };
@@ -1874,18 +1921,156 @@ impl BotService {
 
         let mut collected = String::new();
         let mut last_seen_seq: u64 = 0;
-        let outcome = timeout(REPLY_WATCHER_TIMEOUT, async {
-            loop {
-                match events_rx.recv().await {
-                    Ok(HostEvent::ThreadEvent { event })
-                        if event.run_id.as_ref() == Some(&run_id) =>
-                    {
-                        if event.seq <= last_seen_seq {
-                            continue;
+        let check_interval = self.channel_watch_check_interval();
+        let outcome = loop {
+            match timeout(check_interval, events_rx.recv()).await {
+                Ok(Ok(HostEvent::ThreadEvent { event }))
+                    if event.run_id.as_ref() == Some(&run_id) =>
+                {
+                    if event.seq <= last_seen_seq {
+                        continue;
+                    }
+                    last_seen_seq = event.seq;
+                    match event.payload {
+                        ThreadEventPayload::RunStarted { .. } => {
+                            if let Some(ref src_id) = source_message_id
+                                && let Ok(Some(updated)) = self
+                                    .storage()
+                                    .transition_bot_channel_dispatch_if_status_matches(
+                                        &self.host_id(),
+                                        src_id.clone(),
+                                        bot_id.clone(),
+                                        run_id.clone(),
+                                        BotChannelDispatchStatus::Queued,
+                                        BotChannelDispatchStatus::Running,
+                                        None,
+                                    )
+                                    .await
+                            {
+                                self.broadcast_event(HostEvent::BotChannelDispatchChanged {
+                                    dispatch: updated,
+                                });
+                            }
                         }
-                        last_seen_seq = event.seq;
-                        match event.payload {
-                            ThreadEventPayload::RunStarted { .. } => {
+                        ThreadEventPayload::MessageAssistant { text, .. } => {
+                            if !collected.is_empty() && !text.is_empty() {
+                                collected.push('\n');
+                            }
+                            collected.push_str(&text);
+                        }
+                        ThreadEventPayload::RunCompleted { .. } => {
+                            break WatchOutcome::Completed;
+                        }
+                        ThreadEventPayload::RunFailed { message, .. } => {
+                            break WatchOutcome::Failed(message);
+                        }
+                        ThreadEventPayload::RunInterrupted { reason, .. } => {
+                            break WatchOutcome::Interrupted(
+                                reason.unwrap_or_else(|| "运行已中断".to_owned()),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {
+                    // Catch up any persisted thread events (handles both broadcast lag and
+                    // periodic reconciliation checks without prematurely interrupting active runs).
+                    let mut terminal_from_events: Option<WatchOutcome> = None;
+                    loop {
+                        let Ok(page) = self
+                            .storage()
+                            .catch_up_events(thread_id.clone(), last_seen_seq, Some(200))
+                            .await
+                        else {
+                            break;
+                        };
+                        if page.events.is_empty() {
+                            break;
+                        }
+                        for ev in page.events {
+                            if ev.seq <= last_seen_seq {
+                                continue;
+                            }
+                            last_seen_seq = ev.seq;
+                            if ev.run_id.as_ref() != Some(&run_id) {
+                                continue;
+                            }
+                            match ev.payload {
+                                ThreadEventPayload::RunStarted { .. } => {
+                                    if let Some(ref src_id) = source_message_id
+                                        && let Ok(Some(updated)) = self
+                                            .storage()
+                                            .transition_bot_channel_dispatch_if_status_matches(
+                                                &self.host_id(),
+                                                src_id.clone(),
+                                                bot_id.clone(),
+                                                run_id.clone(),
+                                                BotChannelDispatchStatus::Queued,
+                                                BotChannelDispatchStatus::Running,
+                                                None,
+                                            )
+                                            .await
+                                    {
+                                        self.broadcast_event(
+                                            HostEvent::BotChannelDispatchChanged {
+                                                dispatch: updated,
+                                            },
+                                        );
+                                    }
+                                }
+                                ThreadEventPayload::MessageAssistant { text, .. } => {
+                                    if !collected.is_empty() && !text.is_empty() {
+                                        collected.push('\n');
+                                    }
+                                    collected.push_str(&text);
+                                }
+                                ThreadEventPayload::RunCompleted { .. } => {
+                                    terminal_from_events = Some(WatchOutcome::Completed);
+                                    break;
+                                }
+                                ThreadEventPayload::RunFailed { message, .. } => {
+                                    terminal_from_events = Some(WatchOutcome::Failed(message));
+                                    break;
+                                }
+                                ThreadEventPayload::RunInterrupted { reason, .. } => {
+                                    terminal_from_events = Some(WatchOutcome::Interrupted(
+                                        reason.unwrap_or_else(|| "运行已中断".to_owned()),
+                                    ));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if terminal_from_events.is_some() || !page.has_more {
+                            break;
+                        }
+                    }
+                    if let Some(done) = terminal_from_events {
+                        break done;
+                    }
+
+                    // Consult persisted Run status first.
+                    if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
+                        match run.status {
+                            RunStatus::Completed => break WatchOutcome::Completed,
+                            RunStatus::Failed => {
+                                break WatchOutcome::Failed(
+                                    run.error_message
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "运行失败".to_owned()),
+                                );
+                            }
+                            RunStatus::Interrupted => {
+                                break WatchOutcome::Interrupted(
+                                    run.error_message
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "运行已中断".to_owned()),
+                                );
+                            }
+                            RunStatus::Running
+                            | RunStatus::WaitingApproval
+                            | RunStatus::WaitingInput => {
                                 if let Some(ref src_id) = source_message_id
                                     && let Ok(Some(updated)) = self
                                         .storage()
@@ -1905,125 +2090,81 @@ impl BotService {
                                     });
                                 }
                             }
-                            ThreadEventPayload::MessageAssistant { text, .. } => {
-                                if !collected.is_empty() && !text.is_empty() {
-                                    collected.push('\n');
-                                }
-                                collected.push_str(&text);
+                            RunStatus::Queued => {}
+                        }
+                    }
+
+                    // Keep watching whenever the scheduler still holds this run (queued, running,
+                    // or waiting for user approval/question) — NEVER mark Interrupted on elapsed
+                    // wait time while the actual run is still live!
+                    let still_in_scheduler = self.is_channel_dispatch_in_flight(&run_id)
+                        || self.scheduler().is_run_active_or_queued(&run_id);
+                    let has_pending_request = self
+                        .storage()
+                        .list_pending_requests(
+                            Some(thread_id.clone()),
+                            Some(PendingRequestStatus::Pending),
+                        )
+                        .await
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|req| req.run_id == run_id);
+                    if still_in_scheduler || has_pending_request {
+                        continue;
+                    }
+
+                    // Double-check DB once more after observing !still_in_scheduler to avoid racing
+                    // a run that transitioned to a terminal state right as it exited the scheduler.
+                    if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
+                        match run.status {
+                            RunStatus::Completed => break WatchOutcome::Completed,
+                            RunStatus::Failed => {
+                                break WatchOutcome::Failed(
+                                    run.error_message
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "运行失败".to_owned()),
+                                );
                             }
-                            ThreadEventPayload::RunCompleted { .. } => {
-                                return WatchOutcome::Completed;
+                            RunStatus::Interrupted => {
+                                break WatchOutcome::Interrupted(
+                                    run.error_message
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "运行已中断".to_owned()),
+                                );
                             }
-                            ThreadEventPayload::RunFailed { message, .. } => {
-                                return WatchOutcome::Failed(message);
+                            RunStatus::Queued
+                            | RunStatus::Running
+                            | RunStatus::WaitingApproval
+                            | RunStatus::WaitingInput => {}
+                        }
+                    }
+                    break WatchOutcome::Interrupted("主机已重启或运行已终止".to_owned());
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
+                        match run.status {
+                            RunStatus::Completed => break WatchOutcome::Completed,
+                            RunStatus::Failed => {
+                                break WatchOutcome::Failed(
+                                    run.error_message
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "运行失败".to_owned()),
+                                );
                             }
-                            ThreadEventPayload::RunInterrupted { reason, .. } => {
-                                return WatchOutcome::Interrupted(
-                                    reason.unwrap_or_else(|| "运行已中断".to_owned()),
+                            RunStatus::Interrupted => {
+                                break WatchOutcome::Interrupted(
+                                    run.error_message
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| "运行已中断".to_owned()),
                                 );
                             }
                             _ => {}
                         }
                     }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Paginate forward through all missed events in SQLite so >200-event
-                        // bursts never drop replies or hang waiting for an evicted RunCompleted.
-                        loop {
-                            let Ok(page) = self
-                                .storage()
-                                .catch_up_events(thread_id.clone(), last_seen_seq, Some(200))
-                                .await
-                            else {
-                                break;
-                            };
-                            if page.events.is_empty() {
-                                break;
-                            }
-                            for ev in page.events {
-                                if ev.seq <= last_seen_seq {
-                                    continue;
-                                }
-                                last_seen_seq = ev.seq;
-                                if ev.run_id.as_ref() != Some(&run_id) {
-                                    continue;
-                                }
-                                match ev.payload {
-                                    ThreadEventPayload::MessageAssistant { text, .. } => {
-                                        if !collected.is_empty() && !text.is_empty() {
-                                            collected.push('\n');
-                                        }
-                                        collected.push_str(&text);
-                                    }
-                                    ThreadEventPayload::RunCompleted { .. } => {
-                                        return WatchOutcome::Completed;
-                                    }
-                                    ThreadEventPayload::RunFailed { message, .. } => {
-                                        return WatchOutcome::Failed(message);
-                                    }
-                                    ThreadEventPayload::RunInterrupted { reason, .. } => {
-                                        return WatchOutcome::Interrupted(
-                                            reason.unwrap_or_else(|| "运行已中断".to_owned()),
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if !page.has_more {
-                                break;
-                            }
-                        }
-                        // If the run already reached a terminal DB state without emitting a
-                        // trailing event in the slice, exit immediately instead of waiting 10 min.
-                        if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
-                            match run.status {
-                                RunStatus::Completed => return WatchOutcome::Completed,
-                                RunStatus::Failed => {
-                                    return WatchOutcome::Failed(
-                                        run.error_message
-                                            .filter(|s| !s.trim().is_empty())
-                                            .unwrap_or_else(|| "运行失败".to_owned()),
-                                    );
-                                }
-                                RunStatus::Interrupted => {
-                                    return WatchOutcome::Interrupted(
-                                        run.error_message
-                                            .filter(|s| !s.trim().is_empty())
-                                            .unwrap_or_else(|| "运行已中断".to_owned()),
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
-                            match run.status {
-                                RunStatus::Completed => return WatchOutcome::Completed,
-                                RunStatus::Failed => {
-                                    return WatchOutcome::Failed(
-                                        run.error_message
-                                            .filter(|s| !s.trim().is_empty())
-                                            .unwrap_or_else(|| "运行失败".to_owned()),
-                                    );
-                                }
-                                RunStatus::Interrupted => {
-                                    return WatchOutcome::Interrupted(
-                                        run.error_message
-                                            .filter(|s| !s.trim().is_empty())
-                                            .unwrap_or_else(|| "运行已中断".to_owned()),
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                        return WatchOutcome::Interrupted("事件流已关闭".to_owned());
-                    }
+                    break WatchOutcome::Interrupted("事件流已关闭".to_owned());
                 }
             }
-        })
-        .await
-        .unwrap_or_else(|_| WatchOutcome::Interrupted("等待 Bot 回复超时".to_owned()));
+        };
 
         let finish_dispatch = |status: BotChannelDispatchStatus,
                                reply_id: Option<BotChannelMessageId>,
@@ -2069,11 +2210,12 @@ impl BotService {
             WatchOutcome::Completed => {}
         }
 
-        let mut reply_text = collected.trim().to_owned();
-        if reply_text.is_empty() {
-            // Double-check persisted thread events in case the message event preceded subscription.
-            reply_text = self.collect_run_assistant_text(&thread_id, &run_id).await;
-        }
+        let persisted_reply = self.collect_run_assistant_text(&thread_id, &run_id).await;
+        let reply_text = if !persisted_reply.is_empty() {
+            persisted_reply
+        } else {
+            collected.trim().to_owned()
+        };
         if reply_text.is_empty() {
             finish_dispatch(
                 BotChannelDispatchStatus::Completed,

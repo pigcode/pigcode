@@ -6677,6 +6677,8 @@ impl Default for DesktopState {
                     default_instance_id: th.instance_id.clone(),
                     last_agent_id: Some(th.agent_id.clone()),
                     last_model_id: None,
+                    observed_model_id: None,
+                    observed_model_run_id: None,
                     permission_mode: PermissionMode::FullAccess,
                     plan_mode: false,
                     last_run_id: None,

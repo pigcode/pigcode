@@ -5175,6 +5175,8 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
                 default_instance_id: Some("claude".into()),
                 last_agent_id: None,
                 last_model_id: None,
+                observed_model_id: None,
+                observed_model_run_id: None,
                 permission_mode: PermissionMode::ApprovalRequired,
                 plan_mode: false,
                 last_run_id: None,
@@ -5958,6 +5960,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                     reply_message_id: None,
                     status: BotChannelDispatchStatus::Failed,
                     reason: Some("Agent 进程退出".into()),
+                    attempt: Some(1),
                     created_at: "2026-12-10T10:00:00Z".into(),
                     updated_at: "2026-12-10T10:00:05Z".into(),
                 }],
@@ -6445,5 +6448,364 @@ fn bots_pr6_p2_3_and_p2_8_onboarding_readiness_and_bot_chat_header_info() {
         rt.find("bot-archived-item-th_archived_main_topic_1")
             .is_some(),
         "P2-3: archived main topic must appear in archived popover"
+    );
+}
+
+#[test]
+fn p1_4_empty_composer_first_failure_preserved_independently_and_stale_retry_id_is_noop() {
+    use crate::bots_types::BotReplyQuote;
+    use crate::composer::ComposerImageDraft;
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+    use pigcode_protocol::SkillRef;
+    use std::sync::Arc;
+
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    state.host_bridge = Some(bridge);
+    state.live_mode = true;
+    while rx.try_recv().is_ok() {}
+
+    let (hid, bid) = state.bots.selected_bot.clone().expect("bot selected");
+    let (_, home_tid) = state.active_bot_thread_id().expect("home thread");
+    let key = (hid.clone(), bid.clone(), home_tid.clone());
+
+    let take_run_start = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<BridgeCommand>| loop {
+        match rx.try_recv().expect("expected BridgeCommand::RunStart") {
+            BridgeCommand::RunStart {
+                local_send_id,
+                text,
+                images,
+                skill_refs,
+                ..
+            } => return (local_send_id, text, images, skill_refs),
+            _ => continue,
+        }
+    };
+
+    // 1. Composer starts empty. Send A with image + skill + reply quote, then A fails while
+    //    composer is empty!
+    state
+        .bots
+        .chat_composer_edit
+        .replace_text("消息 A 原始正文");
+    state.bots.reply_quote = Some(BotReplyQuote {
+        message_key: "bot:m_q_1".into(),
+        author_name: "Bot".into(),
+        preview: "原引用内容".into(),
+    });
+    state.bots.composer_skills.push(SkillRef {
+        id: "skill_review".into(),
+        name: "code-review".into(),
+    });
+    state.bots.composer_images.push(ComposerImageDraft {
+        local_id: 42,
+        file_name: "error.png".into(),
+        mime_type: "image/png".into(),
+        bytes: Arc::from(vec![137u8, 80, 78, 71].into_boxed_slice()),
+        width: Some(16),
+        height: Some(16),
+        size_bytes: 4,
+    });
+    state.send_bot_chat_message();
+    let (id_a, _, _, _) = take_run_start(&mut rx);
+    assert!(state.bots.chat_composer_edit.text.is_empty());
+
+    state.apply_bridge_event(BridgeEvent::SendFailed {
+        local_id: id_a,
+        error: "主机短暂断连".into(),
+    });
+    // Even though composer was empty (and pre-filled), A MUST ALSO be preserved independently!
+    let list_after_a = state
+        .bots
+        .failed_bot_sends
+        .get(&key)
+        .expect("A preserved independently in failed_bot_sends");
+    assert_eq!(list_after_a.len(), 1);
+    assert_eq!(list_after_a[0].send_id, id_a);
+    assert_eq!(list_after_a[0].images.len(), 1);
+    assert_eq!(list_after_a[0].skills.len(), 1);
+    assert!(list_after_a[0].reply_quote.is_some());
+
+    // 2. User edits composer into B (clearing A's attachments/quote/skills) and sends B!
+    state
+        .bots
+        .chat_composer_edit
+        .replace_text("消息 B 替换发送");
+    state.bots.reply_quote = None;
+    state.bots.composer_skills.clear();
+    state.bots.composer_images.clear();
+    state.send_bot_chat_message();
+    let (id_b, text_b, _, _) = take_run_start(&mut rx);
+    assert_eq!(text_b, "消息 B 替换发送");
+    state.apply_bridge_event(BridgeEvent::SendAccepted { local_id: id_b });
+
+    // A MUST still remain independently recoverable with its full payload!
+    let list_after_b = state
+        .bots
+        .failed_bot_sends
+        .get(&key)
+        .expect("A still preserved after sending B");
+    assert_eq!(list_after_b.len(), 1);
+    assert_eq!(list_after_b[0].send_id, id_a);
+    assert_eq!(list_after_b[0].raw_text, "消息 A 原始正文");
+    assert_eq!(list_after_b[0].images.len(), 1);
+    assert_eq!(list_after_b[0].skills.len(), 1);
+    assert!(list_after_b[0].reply_quote.is_some());
+
+    // 3. Another message C also fails so list has [A, C].
+    state.bots.chat_composer_edit.replace_text("消息 C 失败");
+    state.send_bot_chat_message();
+    let (id_c, _, _, _) = take_run_start(&mut rx);
+    state.apply_bridge_event(BridgeEvent::SendFailed {
+        local_id: id_c,
+        error: "超时".into(),
+    });
+    assert_eq!(state.bots.failed_bot_sends.get(&key).map(Vec::len), Some(2));
+
+    // 4. Retry A by exact `id_a` -> dispatches A with its exact image, skill, and reply quote!
+    state.retry_failed_bot_send(hid.clone(), bid.clone(), home_tid.clone(), id_a);
+    let (_retry_a_id, retry_a_text, retry_a_imgs, retry_a_skills) = take_run_start(&mut rx);
+    assert!(retry_a_text.contains("消息 A 原始正文"));
+    assert!(retry_a_text.contains("原引用内容"));
+    assert_eq!(retry_a_imgs.len(), 1);
+    assert_eq!(retry_a_skills.len(), 1);
+    assert_eq!(retry_a_skills[0].id, "skill_review");
+
+    // Only C remains now.
+    let list_after_retry_a = state.bots.failed_bot_sends.get(&key).expect("C remains");
+    assert_eq!(list_after_retry_a.len(), 1);
+    assert_eq!(list_after_retry_a[0].send_id, id_c);
+
+    // 5. Clicking stale `id_a` AGAIN (or bogus ID 0 / 999999) MUST be a strict no-op and NEVER
+    //    accidentally dispatch C (list[0])!
+    while rx.try_recv().is_ok() {}
+    state.retry_failed_bot_send(hid.clone(), bid.clone(), home_tid.clone(), id_a);
+    state.retry_failed_bot_send(hid.clone(), bid.clone(), home_tid.clone(), 0);
+    state.retry_failed_bot_send(hid.clone(), bid.clone(), home_tid.clone(), 999_999);
+    assert!(
+        rx.try_recv().is_err(),
+        "P1-4: stale or invalid send_id MUST NOT dispatch another failed item"
+    );
+    assert_eq!(
+        state.bots.failed_bot_sends.get(&key).map(Vec::len),
+        Some(1),
+        "P1-4: C must remain untouched after stale retry clicks"
+    );
+
+    // 6. Dismiss C by exact `id_c` clears it cleanly.
+    state.dismiss_failed_bot_send(hid, bid, home_tid, id_c);
+    assert!(!state.bots.failed_bot_sends.contains_key(&key));
+}
+
+#[test]
+fn p2_5_bot_chat_header_distinguishes_no_session_starting_fallback_and_completed_models() {
+    use crate::ui::bots::chat::resolve_bot_header_model_display;
+    use pigcode_protocol::{
+        HostEvent, ProjectId, RunId, ThreadEvent, ThreadEventPayload, ThreadStatus, ThreadSummary,
+    };
+
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let (hid, bid) = state.bots.selected_bot.clone().expect("bot selected");
+    let (_, home_tid) = state.active_bot_thread_id().expect("home thread");
+    // Give the Bot an explicit configured default model.
+    let mut bot = state.store.bots().bot(&hid, &bid).expect("bot").clone();
+    bot.default_model_id = Some("claude-opus-4-6".into());
+    state.store.bots_mut().apply_event(
+        &hid,
+        &HostEvent::BotChanged {
+            bot: bot.clone(),
+            removed: false,
+        },
+    );
+    // Start with clean no-session state (remove any sample thread/timeline).
+    let make_thread = |status: ThreadStatus,
+                       last_run_id: Option<RunId>,
+                       last_model_id: Option<&str>,
+                       observed_model_id: Option<&str>,
+                       observed_model_run_id: Option<RunId>| ThreadSummary {
+        id: home_tid.clone(),
+        host_id: hid.clone(),
+        project_id: ProjectId("proj_home".into()),
+        parent_thread_id: None,
+        title: "主对话".into(),
+        status,
+        pinned: false,
+        archived: false,
+        unread: false,
+        read_seq: 0,
+        latest_seq: 0,
+        default_agent_id: bot.default_agent_id.clone(),
+        default_instance_id: bot.default_instance_id.clone(),
+        last_agent_id: None,
+        last_model_id: last_model_id.map(ToOwned::to_owned),
+        observed_model_id: observed_model_id.map(ToOwned::to_owned),
+        observed_model_run_id,
+        permission_mode: pigcode_protocol::PermissionMode::ApprovalRequired,
+        plan_mode: false,
+        last_run_id,
+        worktree_id: None,
+        pending_kind: None,
+        updated_at: "2026-12-11T00:00:00Z".into(),
+    };
+
+    // 1. No session: must explicitly label `默认模型 · ...` (NOT `执行模型`).
+    state.store.apply_event_for_host(
+        &hid,
+        HostEvent::ThreadChanged {
+            thread: make_thread(ThreadStatus::Idle, None, None, None, None),
+        },
+    );
+    state.store.timeline_mut(&home_tid).events.clear();
+    let d1 = resolve_bot_header_model_display(&state, &bot);
+    assert!(
+        d1.label.starts_with("默认模型 · "),
+        "no-session must label default model explicitly, got: {}",
+        d1.label
+    );
+    assert!(d1.help.contains("尚未执行"));
+
+    // 2. New turn starting (`RunStarted` planned `claude-opus-4-6`, Adapter not yet reported):
+    //    must show `启动模型 · ...` (NOT `执行模型`).
+    let run1 = RunId("run_p2_5_1".into());
+    state.store.apply_event_for_host(
+        &hid,
+        HostEvent::ThreadChanged {
+            thread: make_thread(
+                ThreadStatus::Running,
+                Some(run1.clone()),
+                Some("claude-opus-4-6"),
+                None,
+                None,
+            ),
+        },
+    );
+    state.store.apply_event_for_host(
+        &hid,
+        HostEvent::ThreadEvent {
+            event: ThreadEvent {
+                seq: 1,
+                thread_id: home_tid.clone(),
+                run_id: Some(run1.clone()),
+                created_at: "2026-12-11T00:01:00Z".into(),
+                payload: ThreadEventPayload::RunStarted {
+                    agent_id: Some("claude".into()),
+                    instance_id: None,
+                    model_id: Some("claude-opus-4-6".into()),
+                },
+            },
+        },
+    );
+    let d2 = resolve_bot_header_model_display(&state, &bot);
+    assert!(
+        d2.label.starts_with("启动模型 · "),
+        "starting turn before adapter confirmation must label planned start model, got: {}",
+        d2.label
+    );
+    assert!(d2.help.contains("等待 Agent 返回实际执行模型"));
+
+    // 3. Runtime fallback: Adapter reports actual executed model `claude-sonnet-4-6` for `run1`!
+    state.store.apply_event_for_host(
+        &hid,
+        HostEvent::ThreadChanged {
+            thread: make_thread(
+                ThreadStatus::Running,
+                Some(run1.clone()),
+                Some("claude-sonnet-4-6"),
+                Some("claude-sonnet-4-6"),
+                Some(run1.clone()),
+            ),
+        },
+    );
+    let d3 = resolve_bot_header_model_display(&state, &bot);
+    assert!(
+        d3.label.starts_with("执行模型 · "),
+        "adapter-confirmed model must label actual execution model, got: {}",
+        d3.label
+    );
+    assert!(
+        d3.label.contains("sonnet") || d3.label.contains("Sonnet"),
+        "fallback model must be shown in header label, got: {}",
+        d3.label
+    );
+    assert!(
+        d3.help.contains("已回退"),
+        "fallback tooltip must note runtime fallback from planned model, got: {}",
+        d3.help
+    );
+
+    // 4. Completed run: retains `执行模型 · ...` for `run1` after `RunCompleted`.
+    state.store.apply_event_for_host(
+        &hid,
+        HostEvent::ThreadEvent {
+            event: ThreadEvent {
+                seq: 2,
+                thread_id: home_tid.clone(),
+                run_id: Some(run1.clone()),
+                created_at: "2026-12-11T00:01:10Z".into(),
+                payload: ThreadEventPayload::RunCompleted {
+                    checkpoint_id: None,
+                },
+            },
+        },
+    );
+    state.store.apply_event_for_host(
+        &hid,
+        HostEvent::ThreadChanged {
+            thread: make_thread(
+                ThreadStatus::Completed,
+                Some(run1.clone()),
+                Some("claude-sonnet-4-6"),
+                Some("claude-sonnet-4-6"),
+                Some(run1.clone()),
+            ),
+        },
+    );
+    let d4 = resolve_bot_header_model_display(&state, &bot);
+    assert!(
+        d4.label.starts_with("执行模型 · "),
+        "completed run with adapter-reported model must display actual executed model, got: {}",
+        d4.label
+    );
+
+    // 4b. Subsequent new turn `run2` starts on native default (`model_id: None`) while
+    //     `observed_model_run_id` is still stale `run1`: must NOT falsely display `run1`'s model!
+    let run2 = RunId("run_p2_5_2".into());
+    state.store.apply_event_for_host(
+        &hid,
+        HostEvent::ThreadChanged {
+            thread: make_thread(
+                ThreadStatus::Running,
+                Some(run2.clone()),
+                Some("claude-sonnet-4-6"),
+                Some("claude-sonnet-4-6"),
+                Some(run1),
+            ),
+        },
+    );
+    state.store.apply_event_for_host(
+        &hid,
+        HostEvent::ThreadEvent {
+            event: ThreadEvent {
+                seq: 3,
+                thread_id: home_tid.clone(),
+                run_id: Some(run2),
+                created_at: "2026-12-11T00:02:00Z".into(),
+                payload: ThreadEventPayload::RunStarted {
+                    agent_id: Some("claude".into()),
+                    instance_id: None,
+                    model_id: None,
+                },
+            },
+        },
+    );
+    let d4b = resolve_bot_header_model_display(&state, &bot);
+    assert!(
+        d4b.label.starts_with("默认模型 · "),
+        "new native-default turn must NOT attribute previous run's observed model, got: {}",
+        d4b.label
     );
 }

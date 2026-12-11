@@ -2294,5 +2294,235 @@ void main() {
         );
       },
     );
+
+    test(
+      'P2-2: reconnect with early live event before latest page keeps 1..200 reachable and enforces strict total order',
+      () async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 109);
+        final hostId = await hostKey.fingerprintHex();
+        final transport = FakeRpcTransport();
+        final channel = BotChannelSummary(
+          id: 'chn_p2_2_live_first',
+          hostId: hostId,
+          name: '重连连续性测试',
+          topic: 'P2-2',
+          memberBotIds: const <BotId>['bot_a'],
+          defaultBotId: 'bot_a',
+          messageCount: 200,
+          createdAt: fixedTestNow.toIso8601String(),
+          updatedAt: fixedTestNow.toIso8601String(),
+        );
+        final all200 = <BotChannelMessage>[
+          for (var i = 1; i <= 200; i++)
+            BotChannelMessage(
+              id: 'cmsg_${i.toString().padLeft(4, '0')}',
+              channelId: channel.id,
+              hostId: hostId,
+              authorKind: BotChannelAuthorKind.user,
+              authorName: '你',
+              text: '消息 #$i',
+              seq: i,
+              createdAt: fixedTestNow.toIso8601String(),
+            ),
+        ];
+        var online200 = false;
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '测试主机',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.botList:
+              t.respondSuccess(
+                req.id,
+                const BotListResult(
+                  bots: <BotSummary>[],
+                  estop: BotEstopStatus(engaged: false),
+                ).toJson(),
+              );
+            case RpcMethods.botItemList:
+              t.respondSuccess(
+                req.id,
+                const BotItemListResult(items: <BotItemSummary>[]).toJson(),
+              );
+            case RpcMethods.botChannelList:
+              t.respondSuccess(
+                req.id,
+                BotChannelListResult(
+                  channels: <BotChannelSummary>[channel],
+                ).toJson(),
+              );
+            case RpcMethods.botChannelMessages:
+              final p = BotChannelMessagesParams.fromJson(
+                req.params as Map<String, Object?>,
+              );
+              final source = online200 ? all200 : all200.sublist(0, 50);
+              var end = source.length;
+              if (p.beforeMessageId != null) {
+                final idx = source.indexWhere((m) => m.id == p.beforeMessageId);
+                end = idx < 0 ? 0 : idx;
+              }
+              final limit = p.limit ?? 100;
+              final start = end > limit ? end - limit : 0;
+              final page = source.sublist(start, end);
+              t.respondSuccess(
+                req.id,
+                BotChannelMessagesResult(
+                  messages: page,
+                  hasMore: start > 0,
+                  nextBeforeMessageId: start > 0 ? page.first.id : null,
+                ).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(transport: transport),
+        );
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            clockProvider.overrideWithValue(() => fixedTestNow),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-p2-2',
+            );
+        container.read(botsProvider);
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        // 1. Initial cache holds 1..=50 (`hasMore = false`).
+        await container
+            .read(botsProvider.notifier)
+            .loadChannelMessages(channel.id, limit: 100);
+        expect(
+          container.read(botsProvider).channelMessages(channel.id),
+          hasLength(50),
+        );
+        expect(
+          container.read(botsProvider).channelHasMore(channel.id),
+          isFalse,
+        );
+
+        // 2. While offline, 51..=200 are added on Host. On reconnect, live event #200 arrives
+        //    BEFORE `bot.channel.messages` returns 101..=200!
+        online200 = true;
+        transport.deliverNotification(
+          RpcNotifications.botChannelMessageAppended,
+          BotChannelMessageAppendedParams(message: all200[199]).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(
+          container.read(botsProvider).channelMessages(channel.id),
+          hasLength(51),
+        );
+
+        await container
+            .read(botsProvider.notifier)
+            .loadChannelMessages(channel.id, limit: 100);
+        expect(
+          container.read(botsProvider).channelMessages(channel.id),
+          hasLength(100),
+          reason: 'disconnected 1..=50 island must be dropped despite #200 live overlap',
+        );
+        expect(
+          container.read(botsProvider).channelHasMore(channel.id),
+          isTrue,
+          reason: 'hasMore must be true so 51..=100 remain reachable',
+        );
+
+        // 3. Loading older page recovers ALL 200 contiguous messages (1..=200)!
+        final ok = await container
+            .read(botsProvider.notifier)
+            .loadOlderChannelMessages(channel.id, limit: 100);
+        expect(ok, isTrue);
+        final recovered = container
+            .read(botsProvider)
+            .channelMessages(channel.id);
+        expect(recovered, hasLength(200));
+        for (var i = 0; i < 200; i++) {
+          expect(recovered[i].seq, equals(i + 1));
+        }
+
+        // 4. Mixed legacy (seq == null) + sequenced (seq != null) same-ms strict total order!
+        final sameTs = fixedTestNow.toIso8601String();
+        final mixed = <BotChannelMessage>[
+          BotChannelMessage(
+            id: 'a_id',
+            channelId: channel.id,
+            hostId: hostId,
+            authorKind: BotChannelAuthorKind.user,
+            authorName: '你',
+            text: 'seq 10',
+            seq: 10,
+            createdAt: sameTs,
+          ),
+          BotChannelMessage(
+            id: 'b_id',
+            channelId: channel.id,
+            hostId: hostId,
+            authorKind: BotChannelAuthorKind.user,
+            authorName: '你',
+            text: 'legacy null',
+            createdAt: sameTs,
+          ),
+          BotChannelMessage(
+            id: 'c_id',
+            channelId: channel.id,
+            hostId: hostId,
+            authorKind: BotChannelAuthorKind.user,
+            authorName: '你',
+            text: 'seq 5',
+            seq: 5,
+            createdAt: sameTs,
+          ),
+          BotChannelMessage(
+            id: 'a_legacy',
+            channelId: channel.id,
+            hostId: hostId,
+            authorKind: BotChannelAuthorKind.user,
+            authorName: '你',
+            text: 'legacy null 2',
+            createdAt: sameTs,
+          ),
+        ];
+        for (final a in mixed) {
+          expect(BotsNotifier.compareChannelMessages(a, a), equals(0));
+          for (final b in mixed) {
+            expect(
+              BotsNotifier.compareChannelMessages(a, b).sign,
+              equals(-BotsNotifier.compareChannelMessages(b, a).sign),
+            );
+            for (final c in mixed) {
+              final ab = BotsNotifier.compareChannelMessages(a, b);
+              final bc = BotsNotifier.compareChannelMessages(b, c);
+              final ac = BotsNotifier.compareChannelMessages(a, c);
+              if (ab <= 0 && bc <= 0) {
+                expect(ac, lessThanOrEqualTo(0));
+              }
+            }
+          }
+        }
+      },
+    );
   });
 }

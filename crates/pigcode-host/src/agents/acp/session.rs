@@ -631,6 +631,7 @@ pub struct AcpSession {
     pub compaction_usage_is_stale: bool,
     pub init_info: AcpInitializeInfo,
     pub mcp_endpoint: Option<McpBridgeEndpoint>,
+    pub builtin_bridge_server_name: Option<String>,
     pub capabilities_fingerprint: String,
     skipped_mcp_notice: Mutex<Option<String>>,
     preferred_auth_method_id: Option<String>,
@@ -781,6 +782,7 @@ impl AcpSession {
                 "已跳过目标 ACP Agent 不支持的远程 MCP 服务器（仅支持已协商的传输方式）：{summary}"
             ))
         };
+        let builtin_bridge_server_name = mcp_outcome.builtin_bridge_server_name;
         let mcp_servers = mcp_outcome.servers;
 
         let cwd_str = params.cwd.to_string_lossy().into_owned();
@@ -1028,6 +1030,7 @@ impl AcpSession {
             compaction_usage_is_stale,
             init_info,
             mcp_endpoint: params.mcp_endpoint,
+            builtin_bridge_server_name,
             capabilities_fingerprint: params.capabilities_fingerprint,
             skipped_mcp_notice: Mutex::new(skipped_mcp_notice),
             preferred_auth_method_id,
@@ -1525,6 +1528,10 @@ impl AcpSession {
         // Apply any policy updates (e.g. model / permission / plan_mode changes on reused sessions).
         self.apply_policy(&request.policy, None).await?;
 
+        request
+            .interactions
+            .register_builtin_mcp_bridge_server(self.builtin_bridge_server_name.clone());
+
         sink.emit(AgentEvent::SessionStarted {
             native_session_id: self.native_session_id.clone(),
             model_id: request.policy.model_id.clone(),
@@ -1564,6 +1571,10 @@ impl AcpSession {
         let turn_ext_ctx = AcpExtensionContext::new(turn_meta)
             .with_event_sink(Arc::clone(&sink))
             .with_interactions(Arc::clone(&request.interactions));
+
+        request
+            .interactions
+            .register_builtin_mcp_bridge_server(self.builtin_bridge_server_name.clone());
 
         let mut normalizer = TurnNormalizer::new();
         let mut active_policy = request.policy.clone();
@@ -1668,6 +1679,7 @@ impl AcpSession {
                                     Arc::clone(&approved_mode_switches),
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),
+                                    self.builtin_bridge_server_name.clone(),
                                     Arc::clone(&self.extension_registry),
                                     turn_ext_ctx.clone(),
                                     ext_cancel_tx.subscribe(),
@@ -1764,6 +1776,10 @@ impl AcpSession {
         let turn_ext_ctx = AcpExtensionContext::new(turn_meta)
             .with_event_sink(Arc::clone(&sink))
             .with_interactions(Arc::clone(&request.interactions));
+
+        request
+            .interactions
+            .register_builtin_mcp_bridge_server(self.builtin_bridge_server_name.clone());
 
         let mut normalizer = TurnNormalizer::new_compact(self.compaction_usage_is_stale);
         let mut active_policy = request.policy.clone();
@@ -1898,6 +1914,7 @@ impl AcpSession {
                                     Arc::clone(&approved_mode_switches),
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),
+                                    self.builtin_bridge_server_name.clone(),
                                     Arc::clone(&self.extension_registry),
                                     turn_ext_ctx.clone(),
                                     ext_cancel_tx.subscribe(),
@@ -2338,6 +2355,7 @@ fn spawn_turn_request_task(
     approved_mode_switches: Arc<Mutex<VecDeque<ApprovedModeSwitchPermit>>>,
     grants: Arc<Mutex<AcpSessionGrants>>,
     interactions: Arc<dyn AgentInteractionHandler>,
+    builtin_bridge_server_name: Option<String>,
     extension_registry: Arc<AcpExtensionRegistry>,
     ext_ctx: AcpExtensionContext,
     mut ext_cancel_rx: watch::Receiver<bool>,
@@ -2418,6 +2436,7 @@ fn spawn_turn_request_task(
                 &policy,
                 &grants,
                 &interactions,
+                builtin_bridge_server_name.as_deref(),
             ) => res,
         };
         if let Some(permit) = mode_switch_permit {
@@ -3202,6 +3221,7 @@ mod initialize_capability_tests {
             &policy_before,
             &grants,
             &interactions,
+            None,
         )
         .await;
         assert!(
@@ -3226,6 +3246,7 @@ mod initialize_capability_tests {
             &policy_before,
             &grants,
             &interactions,
+            None,
         )
         .await;
         assert_eq!(
@@ -3257,6 +3278,7 @@ mod initialize_capability_tests {
             &plan_policy,
             &grants,
             &interactions,
+            None,
         )
         .await;
         assert!(
@@ -3281,6 +3303,7 @@ mod initialize_capability_tests {
             &policy_before,
             &grants,
             &interactions,
+            None,
         )
         .await;
         assert_eq!(

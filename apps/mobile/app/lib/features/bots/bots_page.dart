@@ -859,11 +859,18 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
     });
   }
 
-  Future<void> _openThread(ThreadId threadId) async {
+  Future<void> _openThread(
+    ThreadId threadId, {
+    BotTaskSummary? botTask,
+  }) async {
     final summary = ref.read(sidebarProvider).findThread(threadId);
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
-        builder: (_) => ThreadPage(threadId: threadId, initialSummary: summary),
+        builder: (_) => ThreadPage(
+          threadId: threadId,
+          initialSummary: summary,
+          initialBotTask: botTask,
+        ),
       ),
     );
   }
@@ -885,7 +892,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
       ),
     );
     if (created != null && mounted) {
-      await _openThread(created.threadId);
+      await _openThread(created.threadId, botTask: created);
     }
   }
 
@@ -1423,7 +1430,10 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                   isArchiving:
                       botsState.isArchivingThread(activeTasks[i].threadId) ||
                       !connection.isReady,
-                  onOpen: () => _openThread(activeTasks[i].threadId),
+                  onOpen: () => _openThread(
+                    activeTasks[i].threadId,
+                    botTask: activeTasks[i],
+                  ),
                   onToggleArchive: () {
                     unawaited(
                       ref
@@ -1463,7 +1473,10 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                           archivedTopics[i].threadId,
                         ) ||
                         !connection.isReady,
-                    onOpen: () => _openThread(archivedTopics[i].threadId),
+                    onOpen: () => _openThread(
+                      archivedTopics[i].threadId,
+                      botTask: archivedTopics[i],
+                    ),
                     onToggleArchive: () {
                       unawaited(
                         ref
@@ -1495,7 +1508,10 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                           archivedSideTasks[i].threadId,
                         ) ||
                         !connection.isReady,
-                    onOpen: () => _openThread(archivedSideTasks[i].threadId),
+                    onOpen: () => _openThread(
+                      archivedSideTasks[i].threadId,
+                      botTask: archivedSideTasks[i],
+                    ),
                     onToggleArchive: () {
                       unawaited(
                         ref
@@ -2432,7 +2448,20 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
   final TextEditingController _titleController = TextEditingController();
   final TextEditingController _promptController = TextEditingController();
   ProjectId? _selectedProjectId;
-  bool _useWorktree = false;
+  bool? _userWorktreeOverride;
+
+  @override
+  void initState() {
+    super.initState();
+    Future<void>.microtask(() {
+      if (!mounted) return;
+      final botsState = ref.read(botsProvider);
+      if (botsState.detailForBot(widget.bot.id) == null &&
+          !botsState.loadingBotIds.contains(widget.bot.id)) {
+        unawaited(ref.read(botsProvider.notifier).loadBotDetails(widget.bot.id));
+      }
+    });
+  }
 
   ProjectSummary? get _selectedProject {
     final pid = _selectedProjectId;
@@ -2455,7 +2484,33 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
     return proj.isGit != false;
   }
 
-  String get _workingDirHint {
+  BotCodeWorktreeMode? _currentWorktreeMode(BotCodeWorktreeMode? liveMode) =>
+      liveMode ?? widget.worktreeMode;
+
+  /// Resolves the `useWorktree` parameter to submit to Host:
+  /// - BotHome or non-Git project: always `null`.
+  /// - Explicit user toggle: `_userWorktreeOverride`.
+  /// - Loaded Bot policy: `true` for `auto`, `false` for `shared`.
+  /// - Unloaded / failed Bot policy with no manual override: `null` so Host applies the
+  ///   Bot's saved `codeTaskWorktreeMode` instead of guessing `true` (P2-3).
+  bool? _resolveEffectiveUseWorktree(BotCodeWorktreeMode? liveMode) {
+    if (!_canUseWorktree) {
+      return null;
+    }
+    if (_userWorktreeOverride != null) {
+      return _userWorktreeOverride;
+    }
+    final mode = _currentWorktreeMode(liveMode);
+    if (mode == null) {
+      return null;
+    }
+    return mode == BotCodeWorktreeMode.auto;
+  }
+
+  String _workingDirHint(
+    BotCodeWorktreeMode? liveMode, {
+    required bool isLoadingDetail,
+  }) {
     final proj = _selectedProject;
     if (proj == null) {
       return '运行目录：Bot 专属主目录（BotHome），轻量直跑，无需 Git Worktree。';
@@ -2463,10 +2518,16 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
     if (proj.isGit == false) {
       return '运行目录：项目「${proj.name}」（非 Git 仓库，将直接运行，不支持 Worktree / Checkpoint）。';
     }
-    if (_useWorktree) {
+    final effective = _resolveEffectiveUseWorktree(liveMode);
+    if (effective == true) {
       return '运行目录：项目「${proj.name}」（将创建独立 Git Worktree，支持改动审阅与 Checkpoint）。';
     }
-    return '运行目录：项目「${proj.name}」（将在当前工作区直接运行）。';
+    if (effective == false) {
+      return '运行目录：项目「${proj.name}」（将在共享工作区直接运行，不创建 Worktree）。';
+    }
+    return isLoadingDetail
+        ? '运行目录：项目「${proj.name}」（正在读取 Bot 策略，未手动指定时将由主机沿用该 Bot 已保存的 Worktree 策略）。'
+        : '运行目录：项目「${proj.name}」（未能读取 Bot 策略，未手动指定时将由主机沿用该 Bot 已保存的 Worktree 策略）。';
   }
 
   @override
@@ -2484,6 +2545,10 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
     if (!_canSubmit) {
       return;
     }
+    final liveMode = ref
+        .read(botsProvider)
+        .detailForBot(widget.bot.id)
+        ?.codeTaskWorktreeMode;
     final created = await ref
         .read(botsProvider.notifier)
         .createSideTask(
@@ -2491,7 +2556,7 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
           title: _titleController.text.trim(),
           prompt: _promptController.text.trim(),
           projectId: _selectedProjectId,
-          useWorktree: _canUseWorktree ? _useWorktree : null,
+          useWorktree: _resolveEffectiveUseWorktree(liveMode),
         );
     if (created != null && mounted) {
       Navigator.of(context).pop(created);
@@ -2505,8 +2570,17 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
     final isCreating = ref.watch(
       botsProvider.select((s) => s.isCreatingTask(widget.bot.id)),
     );
+    final liveWorktreeMode = ref.watch(
+      botsProvider.select(
+        (s) => s.detailForBot(widget.bot.id)?.codeTaskWorktreeMode,
+      ),
+    );
+    final isLoadingDetail = ref.watch(
+      botsProvider.select((s) => s.loadingBotIds.contains(widget.bot.id)),
+    );
     final errorMessage = ref.watch(botsProvider.select((s) => s.errorMessage));
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final effectiveUseWorktree = _resolveEffectiveUseWorktree(liveWorktreeMode);
 
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + bottomInset),
@@ -2601,30 +2675,74 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
                   : (value) {
                       setState(() {
                         _selectedProjectId = value;
-                        final defaultAuto =
-                            (widget.worktreeMode ?? BotCodeWorktreeMode.auto) ==
-                            BotCodeWorktreeMode.auto;
-                        _useWorktree = _canUseWorktree && defaultAuto;
+                        if (!_canUseWorktree) {
+                          _userWorktreeOverride = null;
+                        }
                       });
                     },
             ),
             if (_canUseWorktree) ...<Widget>[
               const SizedBox(height: 6),
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                title: Text(
-                  '使用隔离 Git Worktree',
-                  style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+              if (effectiveUseWorktree != null)
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '使用隔离 Git Worktree',
+                    style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                  ),
+                  value: effectiveUseWorktree,
+                  onChanged: isCreating
+                      ? null
+                      : (val) {
+                          setState(() {
+                            _userWorktreeOverride = val;
+                          });
+                        },
+                )
+              else
+                Column(
+                  key: const ValueKey<String>(
+                    'create-side-task-worktree-policy-pending',
+                  ),
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      isLoadingDetail
+                          ? '正在同步 Bot 的 Worktree 策略（提交时将沿用已保存策略，也可手动指定）：'
+                          : '未能加载 Bot 默认策略（提交时将沿用主机已保存的 Worktree 策略，也可手动指定）：',
+                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: <Widget>[
+                        OutlinedButton(
+                          key: const ValueKey<String>(
+                            'create-side-task-force-worktree-btn',
+                          ),
+                          onPressed: isCreating
+                              ? null
+                              : () => setState(() {
+                                    _userWorktreeOverride = true;
+                                  }),
+                          child: const Text('使用独立 Worktree'),
+                        ),
+                        OutlinedButton(
+                          key: const ValueKey<String>(
+                            'create-side-task-force-shared-btn',
+                          ),
+                          onPressed: isCreating
+                              ? null
+                              : () => setState(() {
+                                    _userWorktreeOverride = false;
+                                  }),
+                          child: const Text('使用共享工作区'),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
-                value: _useWorktree,
-                onChanged: isCreating
-                    ? null
-                    : (val) {
-                        setState(() {
-                          _useWorktree = val;
-                        });
-                      },
-              ),
             ],
           ],
           const SizedBox(height: 10),
@@ -2637,7 +2755,10 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
               border: Border.all(color: c.hairline, width: 0.5),
             ),
             child: Text(
-              _workingDirHint,
+              _workingDirHint(
+                liveWorktreeMode,
+                isLoadingDetail: isLoadingDetail,
+              ),
               style: TextStyle(fontSize: 12, color: c.textSecondary, height: 1.4),
             ),
           ),

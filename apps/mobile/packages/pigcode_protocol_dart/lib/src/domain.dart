@@ -2846,6 +2846,7 @@ final class BotBackupModel {
 /// Durable per-message, per-Bot dispatch status record inside a multi-Bot group channel.
 final class BotChannelDispatch {
   const BotChannelDispatch({
+    this.attempt,
     required this.botId,
     required this.botName,
     required this.channelId,
@@ -2863,6 +2864,7 @@ final class BotChannelDispatch {
 
   factory BotChannelDispatch.fromJson(Map<String, Object?> json) {
     return BotChannelDispatch(
+      attempt: readOptionalJsonInt(json, 'attempt'),
       botId: readJsonString(json, 'botId'),
       botName: readJsonString(json, 'botName'),
       channelId: readJsonString(json, 'channelId'),
@@ -2879,6 +2881,7 @@ final class BotChannelDispatch {
     );
   }
 
+  final int? attempt;
   final BotId botId;
   final String botName;
   final BotChannelId channelId;
@@ -2894,6 +2897,7 @@ final class BotChannelDispatch {
   final String updatedAt;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (attempt != null) 'attempt': attempt,
         'botId': botId,
         'botName': botName,
         'channelId': channelId,
@@ -2913,6 +2917,7 @@ final class BotChannelDispatch {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is BotChannelDispatch &&
+          attempt == other.attempt &&
           botId == other.botId &&
           botName == other.botName &&
           channelId == other.channelId &&
@@ -2929,6 +2934,7 @@ final class BotChannelDispatch {
 
   @override
   int get hashCode => Object.hash(
+        attempt.hashCode,
         botId.hashCode,
         botName.hashCode,
         channelId.hashCode,
@@ -2945,7 +2951,7 @@ final class BotChannelDispatch {
       );
 
   @override
-  String toString() => 'BotChannelDispatch(botId: $botId, botName: $botName, channelId: $channelId, createdAt: $createdAt, hostId: $hostId, id: $id, reason: $reason, replyMessageId: $replyMessageId, runId: $runId, sourceMessageId: $sourceMessageId, status: $status, threadId: $threadId, updatedAt: $updatedAt)';
+  String toString() => 'BotChannelDispatch(attempt: $attempt, botId: $botId, botName: $botName, channelId: $channelId, createdAt: $createdAt, hostId: $hostId, id: $id, reason: $reason, replyMessageId: $replyMessageId, runId: $runId, sourceMessageId: $sourceMessageId, status: $status, threadId: $threadId, updatedAt: $updatedAt)';
 }
 
 /// Single persisted message inside a multi-Bot group chat channel.
@@ -6367,6 +6373,8 @@ final class ThreadSummary {
     this.lastModelId,
     this.lastRunId,
     required this.latestSeq,
+    this.observedModelId,
+    this.observedModelRunId,
     this.parentThreadId,
     this.pendingKind,
     required this.permissionMode,
@@ -6392,6 +6400,8 @@ final class ThreadSummary {
       lastModelId: readOptionalJsonString(json, 'lastModelId'),
       lastRunId: readOptionalJsonString(json, 'lastRunId'),
       latestSeq: readJsonInt(json, 'latestSeq'),
+      observedModelId: readOptionalJsonString(json, 'observedModelId'),
+      observedModelRunId: readOptionalJsonString(json, 'observedModelRunId'),
       parentThreadId: readOptionalJsonString(json, 'parentThreadId'),
       pendingKind: readOptionalJsonEnum(json, 'pendingKind', PendingRequestKind.fromJson),
       permissionMode: PermissionMode.fromJson(readJsonString(json, 'permissionMode')),
@@ -6416,6 +6426,8 @@ final class ThreadSummary {
   final String? lastModelId;
   final RunId? lastRunId;
   final int latestSeq;
+  final String? observedModelId;
+  final RunId? observedModelRunId;
   final ThreadId? parentThreadId;
   final PendingRequestKind? pendingKind;
   final PermissionMode permissionMode;
@@ -6439,6 +6451,8 @@ final class ThreadSummary {
         if (lastModelId != null) 'lastModelId': lastModelId,
         if (lastRunId != null) 'lastRunId': lastRunId,
         'latestSeq': latestSeq,
+        if (observedModelId != null) 'observedModelId': observedModelId,
+        if (observedModelRunId != null) 'observedModelRunId': observedModelRunId,
         if (parentThreadId != null) 'parentThreadId': parentThreadId,
         if (pendingKind case final value?) 'pendingKind': value.toJson(),
         'permissionMode': permissionMode.toJson(),
@@ -6466,6 +6480,8 @@ final class ThreadSummary {
           lastModelId == other.lastModelId &&
           lastRunId == other.lastRunId &&
           latestSeq == other.latestSeq &&
+          observedModelId == other.observedModelId &&
+          observedModelRunId == other.observedModelRunId &&
           parentThreadId == other.parentThreadId &&
           pendingKind == other.pendingKind &&
           permissionMode == other.permissionMode &&
@@ -6490,6 +6506,8 @@ final class ThreadSummary {
         lastModelId.hashCode,
         lastRunId.hashCode,
         latestSeq.hashCode,
+        observedModelId.hashCode,
+        observedModelRunId.hashCode,
         parentThreadId.hashCode,
         pendingKind.hashCode,
         permissionMode.hashCode,
@@ -6505,7 +6523,7 @@ final class ThreadSummary {
       ]);
 
   @override
-  String toString() => 'ThreadSummary(archived: $archived, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, hostId: $hostId, id: $id, lastAgentId: $lastAgentId, lastModelId: $lastModelId, lastRunId: $lastRunId, latestSeq: $latestSeq, parentThreadId: $parentThreadId, pendingKind: $pendingKind, permissionMode: $permissionMode, pinned: $pinned, planMode: $planMode, projectId: $projectId, readSeq: $readSeq, status: $status, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
+  String toString() => 'ThreadSummary(archived: $archived, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, hostId: $hostId, id: $id, lastAgentId: $lastAgentId, lastModelId: $lastModelId, lastRunId: $lastRunId, latestSeq: $latestSeq, observedModelId: $observedModelId, observedModelRunId: $observedModelRunId, parentThreadId: $parentThreadId, pendingKind: $pendingKind, permissionMode: $permissionMode, pinned: $pinned, planMode: $planMode, projectId: $projectId, readSeq: $readSeq, status: $status, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
 }
 
 /// Per-instance contribution slice inside a `UsageTimeBucket`.

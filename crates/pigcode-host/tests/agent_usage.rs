@@ -1387,6 +1387,7 @@ async fn scheduler_persists_run_usage_and_ingests_live_rate_limit_and_mobile_str
         .await
         .expect("thread");
 
+    let mut events_rx = fixture.scheduler.subscribe_events();
     let mut req = StartRunRequest::new(thread.id.clone(), "hello usage");
     req.agent_id = Some("usage-mock".to_owned());
     req.instance_id = Some("usage-mock".to_owned());
@@ -1397,6 +1398,37 @@ async fn scheduler_persists_run_usage_and_ingests_live_rate_limit_and_mobile_str
         .await
         .expect("wait for run");
     assert_eq!(report.status, RunStatus::Completed);
+
+    // 0. P2-5: Adapter-reported `SessionStarted.model_id` persisted onto `threads.observed_model_id`
+    //    + `observed_model_run_id` AND broadcast live via `HostEvent::ThreadChanged`!
+    let updated_thread = fixture
+        .storage
+        .get_thread(thread.id.clone())
+        .await
+        .expect("get thread")
+        .expect("thread exists");
+    assert_eq!(
+        updated_thread.observed_model_id.as_deref(),
+        Some("claude-sonnet-4-6")
+    );
+    assert_eq!(
+        updated_thread.observed_model_run_id.as_ref(),
+        Some(&started.run_id)
+    );
+    let mut saw_observed_thread_changed = false;
+    while let Ok(evt) = events_rx.try_recv() {
+        if let pigcode_protocol::HostEvent::ThreadChanged { thread: th } = evt
+            && th.id == thread.id
+            && th.observed_model_id.as_deref() == Some("claude-sonnet-4-6")
+            && th.observed_model_run_id.as_ref() == Some(&started.run_id)
+        {
+            saw_observed_thread_changed = true;
+        }
+    }
+    assert!(
+        saw_observed_thread_changed,
+        "P2-5: SessionStarted observed_model_id must broadcast live HostEvent::ThreadChanged"
+    );
 
     // 1. Live `RateLimitObserved` immediately populated `AgentUsageManager` cache!
     let cached = fixture

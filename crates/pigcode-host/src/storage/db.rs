@@ -71,7 +71,23 @@ pub const BUILTIN_ADDITIVE_SCHEMA_HOOKS: &[AdditiveSchemaHook] = &[
         name: "delegated_tasks",
         apply: ensure_delegated_tasks_table,
     },
+    AdditiveSchemaHook {
+        name: "thread_observed_model",
+        apply: ensure_thread_observed_model_columns,
+    },
 ];
+
+fn ensure_thread_observed_model_columns(conn: &mut Connection) -> Result<(), StorageError> {
+    let _ = ensure_columns_exist(
+        conn,
+        "threads",
+        &[
+            ("observed_model_id", "TEXT"),
+            ("observed_model_run_id", "TEXT"),
+        ],
+    )?;
+    Ok(())
+}
 
 /// Idempotently executes `ddl_sql` inside an `IMMEDIATE` transaction whenever `table_name` does
 /// not yet exist in `sqlite_master`.

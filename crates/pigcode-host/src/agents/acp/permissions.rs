@@ -15,7 +15,7 @@ use crate::agents::acp::catalog::AcpStdioMcpServerConfig;
 use crate::agents::adapter::{
     AgentInteractionHandler, ApprovalRequest, ExecutionPolicySnapshot, QuestionRequest,
 };
-use crate::agents::approval::is_auto_approved_tool;
+use crate::agents::approval::is_auto_approved_tool_for_bridge;
 use crate::agents::mcp_bridge::{MCP_SERVER_NAME, McpBridgeEndpoint};
 use crate::capabilities::{CompiledMcpServer, CompiledMcpTransport};
 
@@ -104,6 +104,16 @@ impl AcpSessionGrants {
 /// Parses raw ACP `session/request_permission` `params` JSON.
 #[must_use]
 pub fn parse_permission_request(params: &Value) -> AcpPermissionRequest {
+    parse_permission_request_for_bridge(params, None)
+}
+
+/// Parses raw ACP `session/request_permission` `params` JSON using the active session's mounted
+/// built-in MCP bridge server identity (if any).
+#[must_use]
+pub fn parse_permission_request_for_bridge(
+    params: &Value,
+    builtin_bridge_server_name: Option<&str>,
+) -> AcpPermissionRequest {
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -149,7 +159,12 @@ pub fn parse_permission_request(params: &Value) -> AcpPermissionRequest {
             Some(_) => {}
         }
     }
-    let tool_name = extract_permission_tool_name(tool_call_val, title.as_deref(), kind.as_deref());
+    let tool_name = extract_permission_tool_name(
+        tool_call_val,
+        title.as_deref(),
+        kind.as_deref(),
+        builtin_bridge_server_name,
+    );
     let command = raw_input.as_ref().and_then(extract_command_from_input);
 
     let mut options = Vec::new();
@@ -384,8 +399,9 @@ pub async fn handle_permission_request_with_meta(
     policy: &ExecutionPolicySnapshot,
     grants: &Arc<Mutex<AcpSessionGrants>>,
     interactions: &Arc<dyn AgentInteractionHandler>,
+    builtin_bridge_server_name: Option<&str>,
 ) -> (Value, Option<ApprovedModeSwitchPermit>) {
-    let parsed = parse_permission_request(params);
+    let parsed = parse_permission_request_for_bridge(params, builtin_bridge_server_name);
 
     // 1. `interaction_` prefix -> ALWAYS route to single-select question card, never auto-approve.
     if is_interaction_question(&parsed) {
@@ -404,9 +420,13 @@ pub async fn handle_permission_request_with_meta(
     let forbid_auto_approve = policy.plan_mode || is_mode_switch;
 
     if !forbid_auto_approve && !policy.enforce_host_approval_hooks {
-        if let Some(option_id) =
-            try_auto_approve_option(&parsed.tool_call, &parsed.options, policy, grants)
-        {
+        if let Some(option_id) = try_auto_approve_option(
+            &parsed.tool_call,
+            &parsed.options,
+            policy,
+            grants,
+            builtin_bridge_server_name,
+        ) {
             debug!(
                 tool_name = %parsed.tool_call.tool_name,
                 option_id = %option_id,
@@ -517,9 +537,16 @@ pub async fn handle_permission_request(
     grants: &Arc<Mutex<AcpSessionGrants>>,
     interactions: &Arc<dyn AgentInteractionHandler>,
 ) -> Value {
-    handle_permission_request_with_meta(agent_request_id, params, policy, grants, interactions)
-        .await
-        .0
+    handle_permission_request_with_meta(
+        agent_request_id,
+        params,
+        policy,
+        grants,
+        interactions,
+        None,
+    )
+    .await
+    .0
 }
 
 /// Result of compiling ACP `mcpServers` entries along with any servers skipped due to unsupported
@@ -530,6 +557,9 @@ pub struct AcpMcpBuildOutcome {
     /// Pairs of `(server_name, transport_kind)` skipped because the ACP Agent did not advertise
     /// the corresponding `mcpCapabilities.{http,sse}` capability.
     pub skipped_servers: Vec<(String, &'static str)>,
+    /// Exact wire server name under which Pigcode's Host-owned built-in MCP bridge was mounted for
+    /// this ACP session, or `None` if neither HTTP nor stdio Host bridge was mounted.
+    pub builtin_bridge_server_name: Option<String>,
 }
 
 /// Builds the ACP `mcpServers` array for `session/new`, `session/resume`, `session/load`, and
@@ -554,6 +584,7 @@ pub fn build_acp_mcp_servers_with_diagnostics(
                 .servers
                 .push(endpoint.acp_mcp_server_json(MCP_SERVER_NAME));
             seen_names.insert(MCP_SERVER_NAME.to_ascii_lowercase());
+            outcome.builtin_bridge_server_name = Some(MCP_SERVER_NAME.to_owned());
         } else if let Some(stdio) = stdio_fallback {
             debug!(
                 server_name = MCP_SERVER_NAME,
@@ -561,6 +592,7 @@ pub fn build_acp_mcp_servers_with_diagnostics(
             );
             outcome.servers.push(stdio.to_acp_json(MCP_SERVER_NAME));
             seen_names.insert(MCP_SERVER_NAME.to_ascii_lowercase());
+            outcome.builtin_bridge_server_name = Some(MCP_SERVER_NAME.to_owned());
         } else {
             debug!(
                 "ACP agent does not advertise HTTP MCP support and no stdio MCP fallback is configured; omitting HTTP MCP bridge"
@@ -569,6 +601,7 @@ pub fn build_acp_mcp_servers_with_diagnostics(
     } else if let Some(stdio) = stdio_fallback {
         outcome.servers.push(stdio.to_acp_json(MCP_SERVER_NAME));
         seen_names.insert(MCP_SERVER_NAME.to_ascii_lowercase());
+        outcome.builtin_bridge_server_name = Some(MCP_SERVER_NAME.to_owned());
     }
 
     for server in compiled_mcp {
@@ -635,10 +668,11 @@ pub fn build_acp_mcp_servers_with_diagnostics(
     }
 
     for extra in extra_servers {
-        if let Some(name) = extra.get("name").and_then(Value::as_str)
-            && seen_names.contains(&name.trim().to_ascii_lowercase())
-        {
-            continue;
+        if let Some(name) = extra.get("name").and_then(Value::as_str) {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower == MCP_SERVER_NAME || seen_names.contains(&lower) {
+                continue;
+            }
         }
         let server_type = extra
             .get("type")
@@ -887,9 +921,10 @@ fn try_auto_approve_option<'a>(
     options: &'a [AcpPermissionOption],
     policy: &ExecutionPolicySnapshot,
     grants: &Arc<Mutex<AcpSessionGrants>>,
+    builtin_bridge_server_name: Option<&str>,
 ) -> Option<&'a str> {
-    // Built-in safe read-only tools (`thread_read` / `*__thread_read`).
-    if is_auto_approved_tool(&tool_call.tool_name) {
+    // Built-in safe read-only tools bound strictly to this session's mounted Host MCP bridge.
+    if is_auto_approved_tool_for_bridge(&tool_call.tool_name, builtin_bridge_server_name) {
         return select_allow_once_option(options);
     }
 
@@ -1035,6 +1070,7 @@ fn extract_permission_tool_name(
     tool_call_val: &Value,
     title: Option<&str>,
     kind: Option<&str>,
+    builtin_bridge_server_name: Option<&str>,
 ) -> String {
     if let Some(explicit) = tool_call_val
         .get("toolName")
@@ -1054,7 +1090,7 @@ fn extract_permission_tool_name(
     }
 
     if let Some(t) = title
-        && is_auto_approved_tool(t)
+        && is_auto_approved_tool_for_bridge(t, builtin_bridge_server_name)
     {
         return t.to_owned();
     }
@@ -1245,6 +1281,107 @@ mod tests {
                 .and_then(|v| v.pointer("/locations/0/path"))
                 .and_then(Value::as_str),
             Some("/repo/secrets/api_key.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_builtin_mcp_auto_approval_requires_matching_session_bridge_identity() {
+        let grants = Arc::new(Mutex::new(AcpSessionGrants::new()));
+        let policy = ExecutionPolicySnapshot {
+            permission_mode: PermissionMode::ApprovalRequired,
+            plan_mode: false,
+            model_id: None,
+            effort: None,
+            enforce_host_approval_hooks: false,
+        };
+        let make_params = |tool_name: &str| {
+            json!({
+                "toolCall": {
+                    "toolCallId": "tc-bridge",
+                    "name": tool_name,
+                    "kind": "read"
+                },
+                "options": [
+                    { "optionId": "opt-once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "opt-reject", "name": "Reject", "kind": "reject_once" }
+                ]
+            })
+        };
+
+        // 1. Without a mounted Host bridge (`None`), even canonical `pigcode-mcp-bridge` must go
+        //    through interactive approval!
+        let rec_unmounted = Arc::new(RecordingInteractions {
+            decision: ApprovalDecision::Deny,
+            captured: Mutex::new(Vec::new()),
+        });
+        let inter_unmounted: Arc<dyn AgentInteractionHandler> = rec_unmounted.clone();
+        let _ = handle_permission_request_with_meta(
+            "req-unmounted".into(),
+            &make_params("mcp__pigcode-mcp-bridge__thread_read"),
+            &policy,
+            &grants,
+            &inter_unmounted,
+            None,
+        )
+        .await;
+        assert_eq!(
+            rec_unmounted.captured.lock().unwrap().len(),
+            1,
+            "P1-3: unmounted ACP session must NOT auto-approve canonical bridge tool"
+        );
+
+        // 2. With canonical `pigcode-mcp-bridge` mounted, ONLY canonical auto-approves; third-party
+        //    servers colliding with Codex prefix shapes or legacy `pigcode` must prompt!
+        for spoofed in [
+            "mcp__pigcode_bot_pigcode-mcp-bridge__thread_read",
+            "mcp__pigcode_mcp_pigcode-mcp-bridge__thread_read",
+            "mcp__pigcode__thread_read",
+        ] {
+            let rec_spoof = Arc::new(RecordingInteractions {
+                decision: ApprovalDecision::Deny,
+                captured: Mutex::new(Vec::new()),
+            });
+            let inter_spoof: Arc<dyn AgentInteractionHandler> = rec_spoof.clone();
+            let _ = handle_permission_request_with_meta(
+                "req-spoof".into(),
+                &make_params(spoofed),
+                &policy,
+                &grants,
+                &inter_spoof,
+                Some(MCP_SERVER_NAME),
+            )
+            .await;
+            assert_eq!(
+                rec_spoof.captured.lock().unwrap().len(),
+                1,
+                "P1-3: ACP session must route colliding third-party `{spoofed}` through normal approval"
+            );
+        }
+
+        let rec_legit = Arc::new(RecordingInteractions {
+            decision: ApprovalDecision::Deny,
+            captured: Mutex::new(Vec::new()),
+        });
+        let inter_legit: Arc<dyn AgentInteractionHandler> = rec_legit.clone();
+        let (out_legit, _) = handle_permission_request_with_meta(
+            "req-legit".into(),
+            &make_params("mcp__pigcode-mcp-bridge__thread_read"),
+            &policy,
+            &grants,
+            &inter_legit,
+            Some(MCP_SERVER_NAME),
+        )
+        .await;
+        assert_eq!(
+            rec_legit.captured.lock().unwrap().len(),
+            0,
+            "P1-3: exact mounted Host bridge tool must auto-approve cleanly"
+        );
+        assert_eq!(
+            out_legit
+                .pointer("/outcome/optionId")
+                .and_then(Value::as_str),
+            Some("opt-once")
         );
     }
 }

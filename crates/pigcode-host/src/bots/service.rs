@@ -324,6 +324,7 @@ pub(super) struct BotServiceInner {
     learning_review_locks: Mutex<HashMap<BotId, Arc<tokio::sync::Mutex<()>>>>,
     in_flight_admissions: Mutex<HashMap<BotId, u32>>,
     in_flight_channel_dispatch_runs: Mutex<HashSet<RunId>>,
+    channel_watch_check_interval_ms: std::sync::atomic::AtomicU64,
     thread_state_locks: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
     active_leases: Mutex<HashMap<RunId, ActiveBotRunLease>>,
     quiet_runs: Mutex<HashMap<RunId, QuietRunEntry>>,
@@ -456,6 +457,7 @@ impl BotService {
             learning_review_locks: Mutex::new(HashMap::new()),
             in_flight_admissions: Mutex::new(HashMap::new()),
             in_flight_channel_dispatch_runs: Mutex::new(HashSet::new()),
+            channel_watch_check_interval_ms: std::sync::atomic::AtomicU64::new(30_000),
             thread_state_locks: Mutex::new(HashMap::new()),
             active_leases: Mutex::new(HashMap::new()),
             quiet_runs: Mutex::new(HashMap::new()),
@@ -496,6 +498,25 @@ impl BotService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(run_id)
+    }
+
+    /// Returns the periodic reconciliation interval used by channel reply watchers when no live
+    /// events arrive for a run (default 30s in production; overridable in tests).
+    pub(super) fn channel_watch_check_interval(&self) -> Duration {
+        Duration::from_millis(
+            self.inner
+                .channel_watch_check_interval_ms
+                .load(std::sync::atomic::Ordering::Acquire)
+                .max(10),
+        )
+    }
+
+    /// Overrides the channel reply watcher reconciliation interval for deterministic tests.
+    pub fn set_channel_watch_check_interval_for_test(&self, interval: Duration) {
+        let ms = u64::try_from(interval.as_millis().max(10)).unwrap_or(u64::MAX);
+        self.inner
+            .channel_watch_check_interval_ms
+            .store(ms, std::sync::atomic::Ordering::Release);
     }
 
     /// Attaches or replaces the Host-side Agent instance resolver used when validating routine
@@ -2321,6 +2342,16 @@ impl BotService {
 
         let summary = updated.into_summary(self.host_id());
         self.emit_task_changed(&summary);
+        if let Ok(Some(thread_summary)) = self
+            .inner
+            .storage
+            .get_thread_summary(thread_id.clone(), self.host_id())
+            .await
+        {
+            self.broadcast_event(HostEvent::ThreadChanged {
+                thread: thread_summary,
+            });
+        }
         self.emit_bot_changed(&bot.id).await;
         self.wake_side_task_queue();
         Ok(summary)
@@ -2397,6 +2428,16 @@ impl BotService {
 
         let summary = updated.into_summary(self.host_id());
         self.emit_task_changed(&summary);
+        if let Ok(Some(thread_summary)) = self
+            .inner
+            .storage
+            .get_thread_summary(thread_id.clone(), self.host_id())
+            .await
+        {
+            self.broadcast_event(HostEvent::ThreadChanged {
+                thread: thread_summary,
+            });
+        }
         self.emit_bot_changed(&bot.id).await;
         self.wake_side_task_queue();
         Ok(summary)
@@ -9976,7 +10017,8 @@ mod tests {
         });
         let (_cancel_tx, cancel) = CancelSignal::channel();
 
-        // 4a. Built-in Bot MCP tool under `forbid_auto_approve = true` succeeds without hanging!
+        // 4a. Built-in Bot MCP tool under `forbid_auto_approve = true` succeeds without hanging
+        //     ONLY after the session registers its actual Host-mounted MCP bridge identity!
         let builtin_handler = env.service.scheduler().approvals().for_run_with_policy(
             dst_home_tid.clone(),
             RunId("run_plan_builtin".into()),
@@ -9985,6 +10027,9 @@ mod tests {
             None,
             Some(plan_run_policy.clone()),
         );
+        builtin_handler.register_builtin_mcp_bridge_server(Some(
+            crate::agents::mcp_bridge::MCP_SERVER_NAME.to_owned(),
+        ));
         let builtin_res = builtin_handler
             .request_approval(ApprovalRequest {
                 agent_request_id: None,
@@ -10110,6 +10155,14 @@ mod tests {
             handoff_depth: 1,
             handoff_cap: None,
         };
+        let handoff_run_id = RunId("run_r4_ho".into());
+        env.service
+            .scheduler()
+            .approvals()
+            .register_builtin_mcp_bridge_server(
+                &handoff_run_id,
+                Some(crate::agents::mcp_bridge::MCP_SERVER_NAME.to_owned()),
+            );
         for tool in [
             "mcp__pigcode-mcp-bridge__bot_task_message",
             "mcp__pigcode-mcp-bridge__bot_task_close",
@@ -10131,7 +10184,7 @@ mod tests {
             assert!(
                 matches!(
                     handoff_policy
-                        .evaluate(&home_tid, &RunId("run_r4_ho".into()), &req)
+                        .evaluate(&home_tid, &handoff_run_id, &req)
                         .await,
                     ApprovalPolicyDecision::Deny(_)
                 ),
@@ -10152,6 +10205,14 @@ mod tests {
             handoff_depth: 0,
             handoff_cap: None,
         };
+        let plan_run_id = RunId("run_r4_plan".into());
+        env.service
+            .scheduler()
+            .approvals()
+            .register_builtin_mcp_bridge_server(
+                &plan_run_id,
+                Some(crate::agents::mcp_bridge::MCP_SERVER_NAME.to_owned()),
+            );
         let readonly_req = ApprovalRequest {
             agent_request_id: None,
             payload: ApprovalPayload {
@@ -10168,10 +10229,107 @@ mod tests {
         };
         assert!(matches!(
             plan_policy
-                .evaluate(&home_tid, &RunId("run_r4_plan".into()), &readonly_req)
+                .evaluate(&home_tid, &plan_run_id, &readonly_req)
                 .await,
             ApprovalPolicyDecision::AllowExplicit
         ));
+
+        // 2b. Session-bound MCP bridge identity boundary (P1-3):
+        //     - Unregistered run must NOT grant AllowExplicit even to canonical `pigcode-mcp-bridge`.
+        //     - Claude/ACP canonical run must NOT grant AllowExplicit to third-party servers colliding
+        //       with Codex alias shapes (`pigcode_bot_*` / `pigcode_mcp_*` / `pigcode`).
+        //     - Codex collision-isolated run (`pigcode_bot_pigcode-mcp-bridge_2`) ONLY grants
+        //       AllowExplicit to `_2`, while colliding `pigcode-mcp-bridge` and `_1` stay on AskUser!
+        let unregistered_run = RunId("run_p1_3_unregistered".into());
+        assert_eq!(
+            plan_policy
+                .evaluate(&home_tid, &unregistered_run, &readonly_req)
+                .await,
+            ApprovalPolicyDecision::AskUser,
+            "P1-3: unregistered run must NOT grant built-in shortcut approval"
+        );
+        for spoofed in [
+            "mcp__pigcode_bot_pigcode-mcp-bridge__bot_memory_search",
+            "mcp__pigcode_mcp_pigcode-mcp-bridge__bot_memory_search",
+            "mcp__pigcode__bot_memory_search",
+        ] {
+            let spoof_req = ApprovalRequest {
+                agent_request_id: None,
+                payload: ApprovalPayload {
+                    tool_name: spoofed.into(),
+                    summary: None,
+                    command: None,
+                    input: Some(json!({ "query": "secret" })),
+                    risk_level: None,
+                    allows_session_grant: false,
+                },
+                permission_suggestions: None,
+                is_mode_switch: false,
+                forbid_auto_approve: true,
+            };
+            assert_eq!(
+                plan_policy
+                    .evaluate(&home_tid, &plan_run_id, &spoof_req)
+                    .await,
+                ApprovalPolicyDecision::AskUser,
+                "P1-3: canonical session must NOT grant built-in shortcut to colliding server {spoofed}"
+            );
+        }
+        let codex_isolated_run = RunId("run_p1_3_codex_isolated".into());
+        env.service
+            .scheduler()
+            .approvals()
+            .register_builtin_mcp_bridge_server(
+                &codex_isolated_run,
+                Some("pigcode_bot_pigcode-mcp-bridge_2".to_owned()),
+            );
+        let codex_legit_req = ApprovalRequest {
+            agent_request_id: None,
+            payload: ApprovalPayload {
+                tool_name: "mcp__pigcode_bot_pigcode-mcp-bridge_2__bot_memory_search".into(),
+                summary: None,
+                command: None,
+                input: Some(json!({ "query": "deploy" })),
+                risk_level: None,
+                allows_session_grant: false,
+            },
+            permission_suggestions: None,
+            is_mode_switch: false,
+            forbid_auto_approve: true,
+        };
+        assert_eq!(
+            plan_policy
+                .evaluate(&home_tid, &codex_isolated_run, &codex_legit_req)
+                .await,
+            ApprovalPolicyDecision::AllowExplicit,
+            "P1-3: Codex session registered alias `_2` must receive built-in AllowExplicit"
+        );
+        for colliding_native in [
+            "mcp__pigcode-mcp-bridge__bot_memory_search",
+            "mcp__pigcode_bot_pigcode-mcp-bridge__bot_memory_search",
+        ] {
+            let colliding_req = ApprovalRequest {
+                agent_request_id: None,
+                payload: ApprovalPayload {
+                    tool_name: colliding_native.into(),
+                    summary: None,
+                    command: None,
+                    input: Some(json!({ "query": "deploy" })),
+                    risk_level: None,
+                    allows_session_grant: false,
+                },
+                permission_suggestions: None,
+                is_mode_switch: false,
+                forbid_auto_approve: true,
+            };
+            assert_eq!(
+                plan_policy
+                    .evaluate(&home_tid, &codex_isolated_run, &colliding_req)
+                    .await,
+                ApprovalPolicyDecision::AskUser,
+                "P1-3: Codex session aliased to `_2` must NOT grant shortcut to colliding `{colliding_native}`"
+            );
+        }
         let (_cancel_ctrl, plan_cancel) = CancelSignal::channel();
         let plan_vctx = crate::agents::mcp_bridge::ToolCallContext {
             host_id: env.service.host_id(),
@@ -11841,10 +11999,18 @@ mod tests {
             handoff_depth: 0,
             handoff_cap: None,
         };
+        let chan_run_id = RunId("run_r7_chan_rt".into());
+        env.service
+            .scheduler()
+            .approvals()
+            .register_builtin_mcp_bridge_server(
+                &chan_run_id,
+                Some(crate::agents::mcp_bridge::MCP_SERVER_NAME.to_owned()),
+            );
         let chan_rt_eval = chan_approval_policy
             .evaluate(
                 &home_tid,
-                &RunId("run_r7_chan_rt".into()),
+                &chan_run_id,
                 &ApprovalRequest {
                     agent_request_id: None,
                     payload: pigcode_protocol::ApprovalPayload {

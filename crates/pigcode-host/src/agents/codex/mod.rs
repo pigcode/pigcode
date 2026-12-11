@@ -31,16 +31,17 @@ pub use detect::{
 };
 pub use normalize::{CodexTurnNormalizer, CodexTurnStatus};
 pub use protocol::{
-    BOT_CODEX_MCP_PROXY_PREFIX, CodexPolicyMapping, CodexWireMessage, ENV_CODEX_PATH,
-    ENV_OPENAI_API_KEY, InboundCodexServerRequest, MAX_CODEX_LINE_BYTES, NativeCodexMcpKind,
-    PIGCODE_CODEX_MCP_ALIAS_PREFIX, build_approval_result_payload, build_codex_app_server_args,
-    build_codex_env, build_initialize_request, build_initialized_notification,
-    build_permissions_approval_result_payload, build_rpc_error_response, build_rpc_notification,
-    build_rpc_request, build_rpc_response, build_thread_mcp_config,
-    build_thread_mcp_config_with_native, build_thread_open_params, build_turn_interrupt_params,
-    build_turn_start_params, build_user_input_result_payload, discover_native_codex_mcp_servers,
-    is_codex_builtin_mcp_bridge_server_name, is_codex_session_not_found_error,
-    map_permission_policy, parse_server_request, parse_wire_message, rpc_id_key,
+    BOT_CODEX_MCP_PROXY_PREFIX, CodexMcpConfigPlan, CodexPolicyMapping, CodexWireMessage,
+    ENV_CODEX_PATH, ENV_OPENAI_API_KEY, InboundCodexServerRequest, MAX_CODEX_LINE_BYTES,
+    NativeCodexMcpKind, PIGCODE_CODEX_MCP_ALIAS_PREFIX, build_approval_result_payload,
+    build_codex_app_server_args, build_codex_env, build_initialize_request,
+    build_initialized_notification, build_permissions_approval_result_payload,
+    build_rpc_error_response, build_rpc_notification, build_rpc_request, build_rpc_response,
+    build_thread_mcp_config, build_thread_mcp_config_plan, build_thread_mcp_config_with_native,
+    build_thread_open_params, build_turn_interrupt_params, build_turn_start_params,
+    build_user_input_result_payload, discover_native_codex_mcp_servers,
+    is_codex_session_not_found_error, map_permission_policy, parse_server_request,
+    parse_wire_message, rpc_id_key,
 };
 pub use session::CodexSession;
 

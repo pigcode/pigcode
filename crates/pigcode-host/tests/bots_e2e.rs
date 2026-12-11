@@ -11120,6 +11120,9 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
             channel_id: ch_id.clone(),
             message_id: src_msg_id.clone(),
             bot_id: None,
+            expected_attempt: None,
+            expected_run_id: None,
+            expected_updated_at: None,
         }),
     )
     .await;
@@ -11277,6 +11280,861 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
 
     // Cleanup: check ProjectId import is used cleanly.
     let _: ProjectId = git_proj.id;
+    timeout(Duration::from_secs(10), runtime.shutdown())
+        .await
+        .expect("shutdown HostRuntime");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_retry_versioned_cas_prevents_stale_claim_after_fast_fail() {
+    use pigcode_host::storage::RetryDispatchExpectation;
+    use pigcode_protocol::{
+        BotAvatarConfig, BotChannelCreateParams, BotChannelCreateResult, BotChannelDispatchStatus,
+        BotChannelMessagesParams, BotChannelMessagesResult, BotChannelRetryParams,
+        BotChannelRetryResult, BotChannelSendParams, BotChannelSendResult, BotCreateParams,
+        BotCreateResult, BotPermissionLevel, RunId, RunStatus,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct AlwaysFailCountingAdapter {
+        id: String,
+        calls: Arc<AtomicUsize>,
+        succeed_after: usize,
+    }
+
+    impl AgentAdapter for AlwaysFailCountingAdapter {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn display_name(&self) -> &str {
+            "Fast Fail Adapter"
+        }
+        fn features(&self) -> AgentFeatures {
+            AgentFeatures {
+                streaming_text: true,
+                session_resume: true,
+                mcp_http: true,
+                ..AgentFeatures::default()
+            }
+        }
+        fn detect<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
+            Box::pin(async {
+                Ok(AgentDetection {
+                    available: true,
+                    version: Some("1.0.0-fastfail".into()),
+                    binary_path: None,
+                    auth: None,
+                    reason: None,
+                })
+            })
+        }
+        fn list_models<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_commands<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn create_session<'a>(
+            &'a self,
+            request: CreateSessionRequest,
+        ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+            Box::pin(async move {
+                Ok(AdapterSessionHandle {
+                    session_id: format!("ff_{}", Uuid::new_v4().simple()),
+                    native_session_id: request
+                        .resume_native_session_id
+                        .or_else(|| Some(format!("native_ff_{}", Uuid::new_v4().simple()))),
+                    live_only: false,
+                })
+            })
+        }
+        fn send<'a>(
+            &'a self,
+            request: SendTurnRequest,
+            sink: Arc<dyn RunEventSink>,
+        ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+            let calls = Arc::clone(&self.calls);
+            let succeed_after = self.succeed_after;
+            Box::pin(async move {
+                let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if n <= succeed_after {
+                    return Err(AgentError::Process {
+                        message: format!("fast fail attempt #{n}"),
+                    });
+                }
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: format!("Recovered on call #{n}"),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                Ok(TurnOutcome {
+                    native_session_id: request.native_session_id,
+                    final_text: None,
+                    stop_reason: Some("end_turn".into()),
+                    dispose_after_turn: false,
+                    usage: None,
+                })
+            })
+        }
+        fn interrupt<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _run_id: &'a RunId,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn dispose<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp_profile = TempDir::new().expect("profile dir");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let adapter = Arc::new(AlwaysFailCountingAdapter {
+        id: "mock-fast-fail".into(),
+        calls: Arc::clone(&calls),
+        succeed_after: 2, // calls #1 and #2 fast-fail; call #3 succeeds
+    });
+    let mut cfg = HostConfig::resolve(Some(tmp_profile.path())).unwrap();
+    cfg.db_path = None;
+    cfg.lan_port = None;
+    let mut opts = HostStartOptions::new(cfg);
+    opts.lan_config_override = Some(None);
+    opts.extra_adapters
+        .push(Arc::clone(&adapter) as Arc<dyn AgentAdapter>);
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start HostRuntime");
+    let svc = runtime.bot_service().expect("bot service");
+    let host_id = svc.host_id();
+    let scheduler = runtime.scheduler().expect("scheduler");
+
+    let bot_res: BotCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CREATE,
+        Some(&BotCreateParams {
+            name: "快速失败测试".into(),
+            slug: Some("fast-fail".into()),
+            title: "Fast Fail Bot".into(),
+            description: String::new(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "mock-fast-fail".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            permission_level: BotPermissionLevel::Ask,
+            linked_project_ids: Vec::new(),
+        }),
+    )
+    .await;
+    let bot_id = bot_res.bot.summary.id.clone();
+
+    let ch_res: BotChannelCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CHANNEL_CREATE,
+        Some(&BotChannelCreateParams {
+            name: "版本化重试测试".into(),
+            topic: "P1-1".into(),
+            member_bot_ids: vec![bot_id.clone()],
+            default_bot_id: Some(bot_id.clone()),
+        }),
+    )
+    .await;
+    let ch_id = ch_res.channel.id.clone();
+
+    let sent: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_id.clone(),
+            text: "@fast-fail 触发首次失败".into(),
+            explicit_mention_bot_ids: vec![bot_id.clone()],
+        }),
+    )
+    .await;
+    let msg_id = sent.message.id.clone();
+
+    // Wait for attempt #1 to reach terminal Failed state.
+    let mut snap_v1 = None;
+    for _ in 0..60 {
+        let page: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_id.clone(),
+                limit: Some(20),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        if let Some(d) = page
+            .messages
+            .iter()
+            .find(|m| m.id == msg_id)
+            .and_then(|m| m.dispatches.first())
+            && d.status == BotChannelDispatchStatus::Failed
+        {
+            snap_v1 = Some(d.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let snap_v1 = snap_v1.expect("attempt #1 failed dispatch");
+    assert_eq!(snap_v1.attempt, Some(1));
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    // Caller A and Caller B both read `snap_v1` (attempt=1, run_id=v1, updated_at=v1).
+    // Caller A claims first and fast-fails BEFORE Caller B sends its retry.
+    let res_a: BotChannelRetryResult = svc
+        .retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_id.clone(),
+            message_id: msg_id.clone(),
+            bot_id: Some(bot_id.clone()),
+            expected_attempt: snap_v1.attempt,
+            expected_run_id: snap_v1.run_id.clone(),
+            expected_updated_at: Some(snap_v1.updated_at.clone()),
+        })
+        .await
+        .expect("caller A retry succeeds");
+    assert_eq!(res_a.dispatches.len(), 1);
+    assert_eq!(res_a.dispatches[0].attempt, Some(2));
+    let run_v2 = res_a.dispatches[0]
+        .run_id
+        .clone()
+        .expect("attempt #2 run_id");
+    assert_ne!(Some(&run_v2), snap_v1.run_id.as_ref());
+
+    // Wait until attempt #2 has ALSO fast-failed to `Failed`!
+    let mut snap_v2 = None;
+    for _ in 0..60 {
+        let page: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_id.clone(),
+                limit: Some(20),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        if let Some(d) = page
+            .messages
+            .iter()
+            .find(|m| m.id == msg_id)
+            .and_then(|m| m.dispatches.first())
+            && d.attempt == Some(2)
+            && d.status == BotChannelDispatchStatus::Failed
+        {
+            snap_v2 = Some(d.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let snap_v2 = snap_v2.expect("attempt #2 fast-failed dispatch");
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+
+    // Now Caller B submits its stale retry targeting `snap_v1` — even though DB status is again
+    // `Failed`, the version guard must reject claiming generation #2 and return latest `snap_v2`!
+    let res_b: BotChannelRetryResult = svc
+        .retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_id.clone(),
+            message_id: msg_id.clone(),
+            bot_id: Some(bot_id.clone()),
+            expected_attempt: snap_v1.attempt,
+            expected_run_id: snap_v1.run_id.clone(),
+            expected_updated_at: Some(snap_v1.updated_at.clone()),
+        })
+        .await
+        .expect("stale caller B receives latest dispatch state cleanly");
+    assert_eq!(res_b.dispatches.len(), 1);
+    assert_eq!(res_b.dispatches[0].attempt, Some(2));
+    assert_eq!(res_b.dispatches[0].run_id, snap_v2.run_id);
+    assert_eq!(res_b.dispatches[0].status, BotChannelDispatchStatus::Failed);
+    assert_eq!(
+        calls.load(Ordering::Acquire),
+        2,
+        "P1-1: stale caller B must NEVER trigger a second retry for the same failure version"
+    );
+
+    // Direct storage-layer CAS check: even if Caller B had read `snap_v1` prior to Caller A's
+    // claim and entered `claim_bot_channel_dispatch_for_retry` after attempt #2 fast-failed,
+    // SQLite CAS must return `Ok(None)`!
+    let stale_storage_claim = svc
+        .storage()
+        .claim_bot_channel_dispatch_for_retry(
+            &host_id,
+            msg_id.clone(),
+            bot_id.clone(),
+            None,
+            RunId("run_should_never_claim".into()),
+            RetryDispatchExpectation {
+                expected_attempt: snap_v1.attempt,
+                expected_run_id: Some(snap_v1.run_id.clone()),
+                expected_updated_at: Some(snap_v1.updated_at.clone()),
+            },
+        )
+        .await
+        .expect("storage CAS query");
+    assert!(
+        stale_storage_claim.is_none(),
+        "P1-1: SQLite CAS must refuse claiming a newer failure generation with stale expectations"
+    );
+
+    // A fresh retry referencing `snap_v2` (attempt=2) succeeds and completes on call #3!
+    let res_c: BotChannelRetryResult = svc
+        .retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_id.clone(),
+            message_id: msg_id.clone(),
+            bot_id: Some(bot_id.clone()),
+            expected_attempt: snap_v2.attempt,
+            expected_run_id: snap_v2.run_id.clone(),
+            expected_updated_at: Some(snap_v2.updated_at.clone()),
+        })
+        .await
+        .expect("fresh retry referencing v2 succeeds");
+    assert_eq!(res_c.dispatches[0].attempt, Some(3));
+    let run_v3 = res_c.dispatches[0].run_id.clone().expect("v3 run_id");
+    assert_eq!(
+        timeout(Duration::from_secs(10), scheduler.wait_for_run(&run_v3))
+            .await
+            .expect("run v3 settles")
+            .expect("run v3 report")
+            .status,
+        RunStatus::Completed
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 3);
+
+    timeout(Duration::from_secs(10), runtime.shutdown())
+        .await
+        .expect("shutdown HostRuntime");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_reply_watcher_survives_interval_expiry_across_queued_running_and_approval() {
+    use pigcode_host::agents::ApprovalBridge;
+    use pigcode_host::storage::PendingRequestStatus;
+    use pigcode_protocol::methods::RunRespondApprovalParams;
+    use pigcode_protocol::{
+        ApprovalDecision, ApprovalPayload, BotAvatarConfig, BotChannelCreateParams,
+        BotChannelCreateResult, BotChannelDispatchStatus, BotChannelMessagesParams,
+        BotChannelMessagesResult, BotChannelRetryParams, BotChannelSendParams,
+        BotChannelSendResult, BotCreateParams, BotCreateResult, BotPermissionLevel, RunStatus,
+    };
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct PhasedChannelAdapter {
+        id: String,
+        calls: Arc<AtomicUsize>,
+        approvals: Arc<OnceLock<ApprovalBridge>>,
+        run1_entered_running: Arc<Notify>,
+        run1_start_approval: Arc<Notify>,
+        run1_after_approval: Arc<Notify>,
+    }
+
+    impl AgentAdapter for PhasedChannelAdapter {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn display_name(&self) -> &str {
+            "Phased Watcher Adapter"
+        }
+        fn features(&self) -> AgentFeatures {
+            AgentFeatures {
+                streaming_text: true,
+                session_resume: true,
+                mcp_http: true,
+                ..AgentFeatures::default()
+            }
+        }
+        fn detect<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
+            Box::pin(async {
+                Ok(AgentDetection {
+                    available: true,
+                    version: Some("1.0.0-phased".into()),
+                    binary_path: None,
+                    auth: None,
+                    reason: None,
+                })
+            })
+        }
+        fn list_models<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_commands<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn create_session<'a>(
+            &'a self,
+            request: CreateSessionRequest,
+        ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+            Box::pin(async move {
+                Ok(AdapterSessionHandle {
+                    session_id: format!("phased_{}", Uuid::new_v4().simple()),
+                    native_session_id: request
+                        .resume_native_session_id
+                        .or_else(|| Some(format!("native_phased_{}", Uuid::new_v4().simple()))),
+                    live_only: false,
+                })
+            })
+        }
+        fn send<'a>(
+            &'a self,
+            request: SendTurnRequest,
+            sink: Arc<dyn RunEventSink>,
+        ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+            let calls = Arc::clone(&self.calls);
+            let approvals = Arc::clone(&self.approvals);
+            let run1_entered_running = Arc::clone(&self.run1_entered_running);
+            let run1_start_approval = Arc::clone(&self.run1_start_approval);
+            let run1_after_approval = Arc::clone(&self.run1_after_approval);
+            Box::pin(async move {
+                let idx = calls.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    // Phase 1: Running state across multiple expired watcher check intervals.
+                    run1_entered_running.notify_waiters();
+                    run1_start_approval.notified().await;
+
+                    // Phase 2: WaitingApproval across multiple expired watcher check intervals.
+                    let bridge = approvals
+                        .get()
+                        .expect("approval bridge wired before turn starts");
+                    let resolution = bridge
+                        .request_host_tool_approval(
+                            &request.thread_id,
+                            &request.run_id,
+                            ApprovalPayload {
+                                tool_name: "shell.exec".into(),
+                                summary: Some("长等待审批测试".into()),
+                                command: Some("echo verify-long-wait".into()),
+                                input: Some(json!({ "command": "echo verify-long-wait" })),
+                                risk_level: Some("medium".into()),
+                                allows_session_grant: false,
+                            },
+                            None,
+                            &request.cancel,
+                        )
+                        .await
+                        .map_err(|err| AgentError::Process {
+                            message: err.to_string(),
+                        })?;
+                    assert!(
+                        resolution.is_allowed(),
+                        "expected approval to be granted by test"
+                    );
+                    run1_after_approval.notified().await;
+                } else if idx == 2 {
+                    // Phase 3: Confirmed terminal failure to prove retry unlocks afterwards.
+                    return Err(AgentError::Process {
+                        message: "confirmed terminal failure".into(),
+                    });
+                }
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: format!("PhasedReply #{idx}"),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                Ok(TurnOutcome {
+                    native_session_id: request.native_session_id,
+                    final_text: None,
+                    stop_reason: Some("end_turn".into()),
+                    dispose_after_turn: false,
+                    usage: None,
+                })
+            })
+        }
+        fn interrupt<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _run_id: &'a RunId,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn dispose<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp_profile = TempDir::new().expect("profile dir");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let approvals = Arc::new(OnceLock::new());
+    let run1_entered_running = Arc::new(Notify::new());
+    let run1_start_approval = Arc::new(Notify::new());
+    let run1_after_approval = Arc::new(Notify::new());
+    let adapter = Arc::new(PhasedChannelAdapter {
+        id: "mock-phased-watch".into(),
+        calls: Arc::clone(&calls),
+        approvals: Arc::clone(&approvals),
+        run1_entered_running: Arc::clone(&run1_entered_running),
+        run1_start_approval: Arc::clone(&run1_start_approval),
+        run1_after_approval: Arc::clone(&run1_after_approval),
+    });
+
+    let mut cfg = HostConfig::resolve(Some(tmp_profile.path())).unwrap();
+    cfg.db_path = None;
+    cfg.lan_port = None;
+    let mut opts = HostStartOptions::new(cfg);
+    opts.lan_config_override = Some(None);
+    opts.extra_adapters
+        .push(Arc::clone(&adapter) as Arc<dyn AgentAdapter>);
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start HostRuntime");
+    let svc = runtime.bot_service().expect("bot service");
+    let scheduler = runtime.scheduler().expect("scheduler");
+    approvals
+        .set(scheduler.approvals().clone())
+        .expect("wire approval bridge");
+
+    // Short controllable check interval (50ms) so watcher intervals expire repeatedly during test.
+    svc.set_channel_watch_check_interval_for_test(Duration::from_millis(50));
+
+    let bot_res: BotCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CREATE,
+        Some(&BotCreateParams {
+            name: "长等待监听测试".into(),
+            slug: Some("phased-watch".into()),
+            title: "Phased Watch Bot".into(),
+            description: String::new(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "mock-phased-watch".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            permission_level: BotPermissionLevel::Ask,
+            linked_project_ids: Vec::new(),
+        }),
+    )
+    .await;
+    let bot_id = bot_res.bot.summary.id.clone();
+
+    let ch_res: BotChannelCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CHANNEL_CREATE,
+        Some(&BotChannelCreateParams {
+            name: "长等待频道".into(),
+            topic: "P1-2".into(),
+            member_bot_ids: vec![bot_id.clone()],
+            default_bot_id: Some(bot_id.clone()),
+        }),
+    )
+    .await;
+    let ch_id = ch_res.channel.id.clone();
+
+    // Send msg1 (enters Running) and msg2 (stays Queued behind msg1 on the same channel thread).
+    let msg1: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_id.clone(),
+            text: "@phased-watch 第一条长耗时任务".into(),
+            explicit_mention_bot_ids: vec![bot_id.clone()],
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(5), run1_entered_running.notified())
+        .await
+        .expect("run1 entered Running");
+    let run1_id = msg1.dispatches[0].run_id.clone().expect("run1 id");
+
+    let msg2: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_id.clone(),
+            text: "@phased-watch 第二条排队任务".into(),
+            explicit_mention_bot_ids: vec![bot_id.clone()],
+        }),
+    )
+    .await;
+    let run2_id = msg2.dispatches[0].run_id.clone().expect("run2 id");
+
+    // Let 4+ watcher check intervals (220ms > 4 * 50ms) elapse while msg1 is Running & msg2 Queued.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let page: BotChannelMessagesResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_MESSAGES,
+        Some(&BotChannelMessagesParams {
+            channel_id: ch_id.clone(),
+            limit: Some(50),
+            before_message_id: None,
+        }),
+    )
+    .await;
+    let d1 = page
+        .messages
+        .iter()
+        .find(|m| m.id == msg1.message.id)
+        .and_then(|m| m.dispatches.first())
+        .expect("msg1 dispatch");
+    let d2 = page
+        .messages
+        .iter()
+        .find(|m| m.id == msg2.message.id)
+        .and_then(|m| m.dispatches.first())
+        .expect("msg2 dispatch");
+    assert_eq!(
+        d1.status,
+        BotChannelDispatchStatus::Running,
+        "P1-2: Running dispatch must NOT be marked Interrupted after check intervals expire"
+    );
+    assert_eq!(
+        d2.status,
+        BotChannelDispatchStatus::Queued,
+        "P1-2: Queued dispatch must NOT be marked Interrupted after check intervals expire"
+    );
+    assert!(
+        svc.retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_id.clone(),
+            message_id: msg1.message.id.clone(),
+            bot_id: Some(bot_id.clone()),
+            expected_attempt: None,
+            expected_run_id: None,
+            expected_updated_at: None,
+        })
+        .await
+        .is_err(),
+        "P1-2: Running dispatch must remain non-retryable after interval expiry"
+    );
+    assert!(
+        svc.retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_id.clone(),
+            message_id: msg2.message.id.clone(),
+            bot_id: Some(bot_id.clone()),
+            expected_attempt: None,
+            expected_run_id: None,
+            expected_updated_at: None,
+        })
+        .await
+        .is_err(),
+        "P1-2: Queued dispatch must remain non-retryable after interval expiry"
+    );
+
+    // Advance run1 into Waiting-for-Approval and let 4+ more watcher intervals elapse!
+    run1_start_approval.notify_one();
+    let mut pending_req_id = None;
+    for _ in 0..60 {
+        let reqs = svc
+            .storage()
+            .list_pending_requests(None, Some(PendingRequestStatus::Pending))
+            .await
+            .expect("list pending requests");
+        if let Some(req) = reqs.into_iter().find(|r| r.run_id == run1_id) {
+            pending_req_id = Some(req.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let pending_req_id = pending_req_id.expect("run1 emitted pending approval request");
+    assert_eq!(
+        svc.storage()
+            .get_run(run1_id.clone())
+            .await
+            .expect("get run1")
+            .expect("run1 row")
+            .status,
+        RunStatus::WaitingApproval,
+        "P1-2: run1 must actually be in RunStatus::WaitingApproval during Phase 2"
+    );
+    tokio::time::sleep(Duration::from_millis(220)).await;
+
+    let page_approval: BotChannelMessagesResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_MESSAGES,
+        Some(&BotChannelMessagesParams {
+            channel_id: ch_id.clone(),
+            limit: Some(50),
+            before_message_id: None,
+        }),
+    )
+    .await;
+    let d1_approval = page_approval
+        .messages
+        .iter()
+        .find(|m| m.id == msg1.message.id)
+        .and_then(|m| m.dispatches.first())
+        .expect("msg1 dispatch during approval");
+    let d2_approval = page_approval
+        .messages
+        .iter()
+        .find(|m| m.id == msg2.message.id)
+        .and_then(|m| m.dispatches.first())
+        .expect("msg2 dispatch during approval");
+    assert_eq!(
+        d1_approval.status,
+        BotChannelDispatchStatus::Running,
+        "P1-2: Approval-waiting dispatch must NOT become Interrupted after check intervals expire"
+    );
+    assert_eq!(
+        d2_approval.status,
+        BotChannelDispatchStatus::Queued,
+        "P1-2: Queued dispatch behind approval-waiting run must remain Queued"
+    );
+    assert!(
+        svc.retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_id.clone(),
+            message_id: msg1.message.id.clone(),
+            bot_id: Some(bot_id.clone()),
+            expected_attempt: None,
+            expected_run_id: None,
+            expected_updated_at: None,
+        })
+        .await
+        .is_err(),
+        "P1-2: Approval-waiting dispatch must NOT unlock retry prematurely"
+    );
+
+    // Approve pending request and release run1 -> BOTH msg1 and msg2 must settle to Completed
+    // and append their replies cleanly!
+    let _: serde_json::Value = call_desktop_ok(
+        &runtime,
+        shared::RUN_RESPOND_APPROVAL,
+        Some(&RunRespondApprovalParams {
+            request_id: pending_req_id,
+            decision: ApprovalDecision::AllowOnce,
+            reason: None,
+        }),
+    )
+    .await;
+    run1_after_approval.notify_one();
+
+    assert_eq!(
+        timeout(Duration::from_secs(10), scheduler.wait_for_run(&run1_id))
+            .await
+            .expect("run1 settles")
+            .expect("run1 report")
+            .status,
+        RunStatus::Completed
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(10), scheduler.wait_for_run(&run2_id))
+            .await
+            .expect("run2 settles")
+            .expect("run2 report")
+            .status,
+        RunStatus::Completed
+    );
+
+    let mut both_completed = false;
+    for _ in 0..60 {
+        let fetched: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_id.clone(),
+                limit: Some(50),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        let s1 = fetched
+            .messages
+            .iter()
+            .find(|m| m.id == msg1.message.id)
+            .and_then(|m| m.dispatches.first())
+            .map(|d| (d.status, d.reply_message_id.is_some()));
+        let s2 = fetched
+            .messages
+            .iter()
+            .find(|m| m.id == msg2.message.id)
+            .and_then(|m| m.dispatches.first())
+            .map(|d| (d.status, d.reply_message_id.is_some()));
+        if s1 == Some((BotChannelDispatchStatus::Completed, true))
+            && s2 == Some((BotChannelDispatchStatus::Completed, true))
+        {
+            both_completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        both_completed,
+        "P1-2: watchers must stay alive across interval expiries and settle both runs + replies"
+    );
+
+    // Phase 3: Confirmed terminal failure unlocks retry, and retry settles to Completed!
+    let msg3: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_id.clone(),
+            text: "@phased-watch 第三条确认失败再重试".into(),
+            explicit_mention_bot_ids: vec![bot_id.clone()],
+        }),
+    )
+    .await;
+    let mut failed_d3 = None;
+    for _ in 0..60 {
+        let fetched: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_id.clone(),
+                limit: Some(50),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        if let Some(d) = fetched
+            .messages
+            .iter()
+            .find(|m| m.id == msg3.message.id)
+            .and_then(|m| m.dispatches.first())
+            && d.status == BotChannelDispatchStatus::Failed
+        {
+            failed_d3 = Some(d.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let failed_d3 = failed_d3.expect("msg3 confirmed Failed");
+    let retried_d3 = svc
+        .retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_id.clone(),
+            message_id: msg3.message.id.clone(),
+            bot_id: Some(bot_id.clone()),
+            expected_attempt: failed_d3.attempt,
+            expected_run_id: failed_d3.run_id.clone(),
+            expected_updated_at: Some(failed_d3.updated_at.clone()),
+        })
+        .await
+        .expect("confirmed Failed dispatch must unlock retry");
+    let retry_run_id = retried_d3.dispatches[0]
+        .run_id
+        .clone()
+        .expect("retry run id");
+    assert_eq!(
+        timeout(
+            Duration::from_secs(10),
+            scheduler.wait_for_run(&retry_run_id)
+        )
+        .await
+        .expect("retry run settles")
+        .expect("retry run report")
+        .status,
+        RunStatus::Completed
+    );
+
     timeout(Duration::from_secs(10), runtime.shutdown())
         .await
         .expect("shutdown HostRuntime");
@@ -11680,6 +12538,9 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
             channel_id: ch_q_id.clone(),
             message_id: msg2.message.id.clone(),
             bot_id: Some(bot_gated_id.clone()),
+            expected_attempt: None,
+            expected_run_id: None,
+            expected_updated_at: None,
         })
         .await;
     assert!(
@@ -11890,19 +12751,33 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
         channel_id: ch_h_id.clone(),
         message_id: handoff_src_msg_id.clone(),
         bot_id: Some(bot_mid_id.clone()),
+        expected_attempt: Some(1),
+        expected_run_id: None,
+        expected_updated_at: None,
     });
     let r_b = svc.retry_bot_channel_dispatch(BotChannelRetryParams {
         channel_id: ch_h_id.clone(),
         message_id: handoff_src_msg_id.clone(),
         bot_id: Some(bot_mid_id.clone()),
+        expected_attempt: Some(1),
+        expected_run_id: None,
+        expected_updated_at: None,
     });
     let (res_a, res_b) = tokio::join!(r_a, r_b);
     let ok_retries: Vec<BotChannelRetryResult> =
         [res_a, res_b].into_iter().filter_map(Result::ok).collect();
+    assert!(
+        !ok_retries.is_empty(),
+        "P1-2: concurrent retries must return the claimed/latest ledger without erroring both"
+    );
+    let unique_run_ids: std::collections::HashSet<Option<RunId>> = ok_retries
+        .iter()
+        .flat_map(|r| r.dispatches.iter().map(|d| d.run_id.clone()))
+        .collect();
     assert_eq!(
-        ok_retries.len(),
+        unique_run_ids.len(),
         1,
-        "P1-2: exactly ONE concurrent retry must win the atomic SQLite claim"
+        "P1-2: concurrent retries must converge on ONE single claimed run_id"
     );
 
     // Wait for `bot_mid` AND downstream depth-2 `bot_leaf` to complete.
@@ -12065,6 +12940,9 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
             channel_id: ch_h_id.clone(),
             message_id: legacy_msg_id.clone(),
             bot_id: Some(bot_leaf_id.clone()),
+            expected_attempt: None,
+            expected_run_id: None,
+            expected_updated_at: None,
         })
         .await
         .expect("legacy retry returns auditable denied dispatch");

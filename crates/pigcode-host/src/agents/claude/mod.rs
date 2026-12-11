@@ -398,6 +398,12 @@ impl ClaudeAdapter {
                 });
             };
 
+            request.interactions.register_builtin_mcp_bridge_server(
+                live.active_mcp_endpoint
+                    .as_ref()
+                    .map(|_| crate::agents::mcp_bridge::MCP_SERVER_NAME.to_owned()),
+            );
+
             let user_msg = if request.attachments.is_empty() {
                 build_user_message_json(&request.prompt, &[])?
             } else {

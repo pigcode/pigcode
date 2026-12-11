@@ -1781,13 +1781,14 @@ async fn request_permission_covers_approvals_grants_interaction_and_plan_mode_gu
     let adapter = AcpAdapter::new();
     let cfg = fixture.launch_config("permissions", &[]);
     let policy_approval = ExecutionPolicySnapshot::new(PermissionMode::ApprovalRequired, false);
+    let mut create_req = make_create_req(&fixture, cfg, None, policy_approval.clone());
+    create_req.mcp_endpoint = Some(pigcode_host::agents::McpBridgeEndpoint {
+        addr: "127.0.0.1:4198".parse().expect("loopback addr"),
+        path: "/mcp/s/test_acp_tok".to_owned(),
+        url: "http://127.0.0.1:4198/mcp/s/test_acp_tok".to_owned(),
+    });
     let handle = adapter
-        .create_session(make_create_req(
-            &fixture,
-            cfg,
-            None,
-            policy_approval.clone(),
-        ))
+        .create_session(create_req)
         .await
         .expect("create perm session");
 

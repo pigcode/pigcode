@@ -162,7 +162,7 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
                 .get(&(bot.host_id.clone(), bot.id.clone(), tid.clone()))
         && !failed_list.is_empty()
     {
-        for (idx, failed) in failed_list.iter().enumerate() {
+        for failed in failed_list {
             let hid_r = bot.host_id.clone();
             let bid_r = bot.id.clone();
             let tid_r = tid.clone();
@@ -200,22 +200,10 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(|e| format!("消息发送失败{payload_tag}：{e}"))
-                .unwrap_or_else(|| format!("消息发送失败{payload_tag}（已保留未覆盖当前草稿）"));
-            let banner_key = if idx == 0 {
-                "bot-failed-send-recovery-banner".to_owned()
-            } else {
-                format!("bot-failed-send-recovery-banner-{}", failed.send_id)
-            };
-            let retry_key = if idx == 0 {
-                "bot-failed-send-retry-btn".to_owned()
-            } else {
-                format!("bot-failed-send-retry-btn-{}", failed.send_id)
-            };
-            let dismiss_key = if idx == 0 {
-                "bot-failed-send-dismiss-btn".to_owned()
-            } else {
-                format!("bot-failed-send-dismiss-btn-{}", failed.send_id)
-            };
+                .unwrap_or_else(|| format!("消息发送失败{payload_tag}（已保留独立发送记录）"));
+            let banner_key = format!("bot-failed-send-recovery-banner-{}", failed.send_id);
+            let retry_key = format!("bot-failed-send-retry-btn-{}", failed.send_id);
+            let dismiss_key = format!("bot-failed-send-dismiss-btn-{}", failed.send_id);
             let mut failed_banner = row()
                 .key(banner_key)
                 .w_full()
@@ -604,40 +592,12 @@ fn build_chat_top_bar(
     let compact_header =
         state.show_workbench() || state.bots.drawer_open || state.workbench_full_avail() < 760.0;
 
-    // Active model chip (P2-8): shows the actual active turn/thread's model directly in chat header.
-    let active_thread_id = state.active_bot_thread_id().map(|(_, tid)| tid);
-    let active_thread_summary = active_thread_id
-        .as_ref()
-        .and_then(|tid| state.store.thread(tid));
-    let latest_run_model = active_thread_id.as_ref().and_then(|tid| {
-        state.store.timeline(tid).and_then(|tl| {
-            tl.events.iter().rev().find_map(|ev| match &ev.payload {
-                pigcode_protocol::ThreadEventPayload::RunStarted {
-                    model_id: Some(m), ..
-                } if !m.trim().is_empty() => Some(m.clone()),
-                _ => None,
-            })
-        })
-    });
-    let effective_agent_id = active_thread_summary
-        .map(|th| th.default_agent_id.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(bot.default_agent_id.as_str());
-    let effective_instance_id = active_thread_summary
-        .and_then(|th| th.default_instance_id.as_deref())
-        .or(bot.default_instance_id.as_deref());
-    let effective_model_id = latest_run_model.as_deref().or_else(|| {
-        bot.default_model_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-    });
-    let model_chip_label = state.resolve_bot_model_display_name(
-        &bot.host_id,
-        effective_agent_id,
-        effective_instance_id,
-        effective_model_id,
-    );
-    let model_chip_help = format!("当前执行模型：{model_chip_label}（点击打开 Bot 设置）");
+    // Active model chip (P2-5): strictly distinguishes Adapter-reported actual executed model
+    // (`ThreadSummary.observed_model_id` bound to the latest run) vs planned start model
+    // (`RunStarted.model_id`) vs configured default (`bot.default_model_id`).
+    let model_display = resolve_bot_header_model_display(state, bot);
+    let model_chip_label = model_display.label;
+    let model_chip_help = model_display.help;
 
     // Working scope chip (P2-8): shows active thread working directory scope (`BotHome` vs bound project).
     let active_side_task = state.bots.active_side_thread_id.as_ref().and_then(|tid| {
@@ -716,7 +676,7 @@ fn build_chat_top_bar(
                         .font(t.ty_small)
                         .color(t.text_secondary)
                         .truncate()
-                        .max_w(138.0),
+                        .max_w(132.0),
                 ),
         ));
         right_cluster = right_cluster.child(instant_interactive(
@@ -744,7 +704,7 @@ fn build_chat_top_bar(
                         .font(t.ty_small)
                         .color(t.text_secondary)
                         .truncate()
-                        .max_w(122.0),
+                        .max_w(108.0),
                 ),
         ));
     }
@@ -2780,4 +2740,197 @@ fn build_bot_composer(
         wrapper = wrapper.max_w(TRANSCRIPT_DOCK_W);
     }
     wrapper
+}
+
+/// Resolved label + tooltip for the Bot chat header model chip (`P2-5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BotHeaderModelDisplay {
+    pub label: String,
+    pub help: String,
+}
+
+/// Computes the Bot chat header model chip strictly distinguishing:
+/// 1. Adapter-reported actual executed model for the current/latest run (`执行模型 · ...`, with
+///    fallback annotation when different from `RunStarted.model_id`),
+/// 2. Planned starting model while a new run is starting or if the Adapter never reported one
+///    (`启动模型 · ...`), and
+/// 3. Bot/Agent configured default model when no session exists or starting on native default
+///    (`默认模型 · ...`).
+pub(crate) fn resolve_bot_header_model_display(
+    state: &DesktopState,
+    bot: &BotSummary,
+) -> BotHeaderModelDisplay {
+    use pigcode_protocol::{RunId, ThreadEventPayload, ThreadStatus};
+
+    let active_thread_id = state.active_bot_thread_id().map(|(_, tid)| tid);
+    let active_thread_summary = active_thread_id
+        .as_ref()
+        .and_then(|tid| state.store.thread(tid));
+    let timeline = active_thread_id
+        .as_ref()
+        .and_then(|tid| state.store.timeline(tid));
+
+    let mut latest_start_run_id: Option<RunId> = None;
+    let mut latest_planned_model: Option<String> = None;
+    let mut latest_start_agent: Option<String> = None;
+    let mut latest_start_instance: Option<String> = None;
+    let mut latest_run_terminated = false;
+
+    if let Some(tl) = timeline {
+        for ev in tl.events.iter().rev() {
+            match &ev.payload {
+                ThreadEventPayload::RunCompleted { .. }
+                | ThreadEventPayload::RunFailed { .. }
+                | ThreadEventPayload::RunInterrupted { .. } => {
+                    if latest_start_run_id.is_none() {
+                        latest_run_terminated = true;
+                    }
+                }
+                ThreadEventPayload::RunStarted {
+                    agent_id,
+                    instance_id,
+                    model_id,
+                } => {
+                    latest_start_run_id = ev.run_id.clone();
+                    latest_planned_model = model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    latest_start_agent = agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    latest_start_instance = instance_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let summary_last_run_id = active_thread_summary.and_then(|th| th.last_run_id.clone());
+    let latest_run_id = latest_start_run_id.clone().or(summary_last_run_id);
+    let summary_is_active = active_thread_summary.is_some_and(|th| {
+        matches!(
+            th.status,
+            ThreadStatus::Queued | ThreadStatus::Running | ThreadStatus::WaitingApproval
+        )
+    });
+    let is_run_active =
+        summary_is_active || (latest_start_run_id.is_some() && !latest_run_terminated);
+
+    let effective_agent_id = latest_start_agent
+        .as_deref()
+        .or_else(|| {
+            active_thread_summary
+                .and_then(|th| th.last_agent_id.as_deref())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            active_thread_summary
+                .map(|th| th.default_agent_id.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(bot.default_agent_id.as_str());
+    let effective_instance_id = latest_start_instance
+        .as_deref()
+        .or_else(|| active_thread_summary.and_then(|th| th.default_instance_id.as_deref()))
+        .or(bot.default_instance_id.as_deref());
+
+    let observed_for_latest: Option<&str> = active_thread_summary.and_then(|th| {
+        let model = th
+            .observed_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        match (&latest_run_id, &th.observed_model_run_id) {
+            (Some(cur_rid), Some(obs_rid)) if cur_rid == obs_rid => Some(model),
+            (None, _) if !is_run_active => Some(model),
+            _ => None,
+        }
+    });
+
+    if let Some(actual_id) = observed_for_latest {
+        let actual_name = state.resolve_bot_model_display_name(
+            &bot.host_id,
+            effective_agent_id,
+            effective_instance_id,
+            Some(actual_id),
+        );
+        let fallback_from = latest_planned_model
+            .as_deref()
+            .filter(|planned| !planned.eq_ignore_ascii_case(actual_id))
+            .map(|planned| {
+                state.resolve_bot_model_display_name(
+                    &bot.host_id,
+                    effective_agent_id,
+                    effective_instance_id,
+                    Some(planned),
+                )
+            });
+        let help = if let Some(planned_name) = fallback_from {
+            format!(
+                "实际执行模型：{actual_name}（启动计划：{planned_name}，运行时已回退；点击打开 Bot 设置）"
+            )
+        } else if is_run_active {
+            format!("当前实际执行模型：{actual_name}（由 Agent 返回，点击打开 Bot 设置）")
+        } else {
+            format!("最近实际执行模型：{actual_name}（由 Agent 返回，点击打开 Bot 设置）")
+        };
+        return BotHeaderModelDisplay {
+            label: format!("执行模型 · {actual_name}"),
+            help,
+        };
+    }
+
+    if let Some(planned_id) = latest_planned_model.as_deref() {
+        let planned_name = state.resolve_bot_model_display_name(
+            &bot.host_id,
+            effective_agent_id,
+            effective_instance_id,
+            Some(planned_id),
+        );
+        let help = if is_run_active {
+            format!(
+                "启动计划模型：{planned_name}（等待 Agent 返回实际执行模型，点击打开 Bot 设置）"
+            )
+        } else {
+            format!("最近启动模型：{planned_name}（Agent 未返回实际执行模型，点击打开 Bot 设置）")
+        };
+        return BotHeaderModelDisplay {
+            label: format!("启动模型 · {planned_name}"),
+            help,
+        };
+    }
+
+    let default_model_id = bot
+        .default_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_name = state.resolve_bot_model_display_name(
+        &bot.host_id,
+        effective_agent_id,
+        effective_instance_id,
+        default_model_id,
+    );
+    let help = if is_run_active {
+        format!(
+            "默认配置模型：{default_name}（正在启动，等待 Agent 返回实际执行模型，点击打开 Bot 设置）"
+        )
+    } else if latest_run_id.is_some() {
+        format!("默认配置模型：{default_name}（Agent 未返回实际执行模型，点击打开 Bot 设置）")
+    } else {
+        format!("默认配置模型：{default_name}（尚未执行，点击打开 Bot 设置）")
+    };
+    BotHeaderModelDisplay {
+        label: format!("默认模型 · {default_name}"),
+        help,
+    }
 }

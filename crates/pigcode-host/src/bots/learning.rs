@@ -107,8 +107,86 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Returns `true` when `line` expresses an explicit one-turn / ephemeral task constraint
-/// (e.g., `"只回复这次的测试回执，不要调用工具"`, `"don't call tools this time"`).
+/// Returns `true` when `line` explicitly instructs the Bot NOT to memorize / save the statement
+/// (e.g., `"别记住这条"`, `"不要记住"`, `"don't remember this"`). Checked BEFORE positive memory
+/// intent so `"别记住"` can NEVER match `"记住"`.
+fn has_negated_memory_intent(line: &str, lower: &str) -> bool {
+    const ZH_NEGATED_MEMORY: &[&str] = &[
+        "别记住",
+        "不要记住",
+        "不用记住",
+        "不需要记住",
+        "无需记住",
+        "不必记住",
+        "勿记住",
+        "别记下",
+        "不要记下",
+        "不用记下",
+        "别记进",
+        "不要记进",
+        "别记入",
+        "不要记入",
+        "不记入",
+        "不用记入",
+        "别写入记忆",
+        "不要写入记忆",
+        "别写进记忆",
+        "不要写进记忆",
+        "别存入记忆",
+        "不要存入记忆",
+        "别加入记忆",
+        "不要加入记忆",
+        "别保存到记忆",
+        "不要保存到记忆",
+        "别保存为记忆",
+        "不要保存为记忆",
+        "别保存这条记忆",
+        "不要保存这条记忆",
+        "别当成记忆",
+        "不要当成记忆",
+        "别作为记忆",
+        "不要作为记忆",
+        "别作为长期记忆",
+        "不要作为长期记忆",
+        "别长期记住",
+        "不要长期记住",
+        "别记这个",
+        "不要记这个",
+        "别记这条",
+        "不要记这条",
+        "别记这句",
+        "不要记这句",
+    ];
+    const EN_NEGATED_MEMORY: &[&str] = &[
+        "don't remember",
+        "do not remember",
+        "never remember",
+        "no need to remember",
+        "don't save to memory",
+        "do not save to memory",
+        "don't save this to memory",
+        "do not save this to memory",
+        "don't store in memory",
+        "do not store in memory",
+        "don't store this in memory",
+        "do not store this in memory",
+        "don't add to memory",
+        "do not add to memory",
+        "not for memory",
+        "skip memory",
+        "forget this",
+    ];
+    ZH_NEGATED_MEMORY.iter().any(|k| line.contains(k))
+        || EN_NEGATED_MEMORY.iter().any(|k| lower.contains(k))
+}
+
+/// Returns `true` when `line` expresses an explicit single-turn / temporary scope constraint
+/// (e.g., `"这次"`, `"本轮"`, `"临时"`, `"for this turn"`, `"one-off"`).
+///
+/// Bare output-format or tool-usage directives (`只输出`, `不要调用工具`, `only output`) are
+/// intentionally NOT listed here: when paired with a durable scope cue (`"以后每次导出都只输出 JSON"`),
+/// they express a long-term preference and MUST enter memory review; when used without any durable
+/// scope cue (`"只输出 JSON"`), `has_explicit_durable_memory_intent` already rejects them.
 fn has_ephemeral_turn_scope(line: &str, lower: &str) -> bool {
     const ZH_EPHEMERAL: &[&str] = &[
         "这次",
@@ -117,37 +195,29 @@ fn has_ephemeral_turn_scope(line: &str, lower: &str) -> bool {
         "本轮",
         "这一轮",
         "当前这轮",
+        "当前轮",
         "这条消息",
-        "只回复",
-        "仅回复",
-        "只输出",
-        "仅输出",
-        "只返回",
-        "仅返回",
+        "仅限本次",
+        "仅此次",
+        "仅这一次",
         "临时",
+        "暂时",
         "先别",
         "先不要",
         "测试回执",
-        "不要调用工具",
-        "别调用工具",
-        "不要使用工具",
-        "不要运行工具",
     ];
     const EN_EPHEMERAL: &[&str] = &[
         "this time",
         "for this turn",
         "this turn",
+        "this message",
         "for now",
-        "just reply",
-        "only reply",
-        "just output",
-        "only output",
         "temporarily",
+        "temporary",
         "one-off",
         "one off",
-        "do not call tools",
-        "don't call tools",
-        "no tool calls",
+        "just this once",
+        "only this once",
     ];
     ZH_EPHEMERAL.iter().any(|k| line.contains(k)) || EN_EPHEMERAL.iter().any(|k| lower.contains(k))
 }
@@ -193,12 +263,16 @@ fn extract_memory_candidates_from_user_text(raw: &str) -> Vec<String> {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
+        // Explicit memory negation ALWAYS wins over positive memory / recurring cues.
+        if has_negated_memory_intent(trimmed, &lower) {
+            continue;
+        }
         let (explicit_save, has_durable_intent) =
             has_explicit_durable_memory_intent(trimmed, &lower);
         if !has_durable_intent {
             continue;
         }
-        // Single-turn output format / tool constraints never belong in long-term MEMORY.md unless
+        // Single-turn / temporary scope constraints never belong in long-term MEMORY.md unless
         // the user explicitly wrote a save command like `"请记住：..."` / `"remember: ..."`.
         if !explicit_save && has_ephemeral_turn_scope(trimmed, &lower) {
             continue;
@@ -1227,31 +1301,46 @@ mod tests {
             "本次优先检查 auth.rs，不要修改其他文件",
             "默认按上面的格式只输出 JSON",
             "务必在 5 分钟内给我回复这次排查结果",
+            "这次暂时总是只输出 JSON，不要调用工具",
+            "本轮只输出 JSON，不要调用工具",
             "don't call tools for this turn, just reply OK",
             "do not run cargo test this time",
             "prefer checking Cargo.toml first on this turn",
+            // Explicit memory negation MUST suppress memory extraction even alongside `记住` / `以后`.
+            "别记住这条临时规则",
+            "不要记住：以后每次都输出 JSON",
+            "不用记住我刚才说的习惯，这次临时这样就行",
+            "请不要写进记忆，今后也不用记入记忆",
+            "please don't remember that I always output JSON",
+            "do not remember this preference going forward",
+            "never remember my temporary debug format",
         ];
         for prompt in one_shot_prompts {
             assert!(
                 extract_memory_candidates_from_user_text(prompt).is_empty(),
-                "P2-9: ephemeral turn prompt must NOT trigger MEMORY.md proposal: `{prompt}`"
+                "P2-4: ephemeral or negated prompt must NOT trigger MEMORY.md proposal: `{prompt}`"
             );
         }
 
-        // Explicit durable / recurring preferences MUST still be extracted for human review.
+        // Explicit durable / recurring preferences (including long-term format & tool directives!)
+        // MUST enter human review.
         let durable_prompts = [
             "以后每次回复都使用中文并给出文件路径链接",
+            "以后每次导出都只输出 JSON",
+            "今后汇总日报时不要调用工具，只输出 Markdown 表格",
             "请记住：提交代码前先运行 cargo clippy --workspace -- -D warnings",
+            "请记住：不要记录明文调试日志",
             "从现在开始，所有脚本默认都使用 zsh 语法",
             "Please remember to use pnpm instead of npm in this repo",
             "From now on always include unit tests for parser fixes",
+            "Going forward only output JSON and do not call tools for summary exports",
         ];
         for prompt in durable_prompts {
             let extracted = extract_memory_candidates_from_user_text(prompt);
             assert_eq!(
                 extracted.len(),
                 1,
-                "P2-9: durable preference must enter MEMORY.md review: `{prompt}`"
+                "P2-4: durable preference must enter MEMORY.md review: `{prompt}`"
             );
         }
     }

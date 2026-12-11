@@ -30,11 +30,10 @@ use crate::agents::codex::protocol::{
     build_approval_result_payload, build_codex_app_server_args, build_dynamic_tool_call_result,
     build_initialize_request, build_initialized_notification,
     build_permissions_approval_result_payload, build_rpc_error_response, build_rpc_request,
-    build_rpc_response, build_thread_mcp_config_with_native,
-    build_thread_open_params_with_dynamic_tools, build_turn_interrupt_params,
-    build_turn_start_params_with_context, build_turn_steer_params, build_user_input_result_payload,
-    discover_native_codex_mcp_servers, is_codex_session_not_found_error, parse_server_request,
-    parse_wire_message, rpc_id_key,
+    build_rpc_response, build_thread_mcp_config_plan, build_thread_open_params_with_dynamic_tools,
+    build_turn_interrupt_params, build_turn_start_params_with_context, build_turn_steer_params,
+    build_user_input_result_payload, discover_native_codex_mcp_servers,
+    is_codex_session_not_found_error, parse_server_request, parse_wire_message, rpc_id_key,
 };
 use crate::agents::process_tree::{
     ProcessTreeRegistry, TrackedProcessRecord, capture_process_record, terminate_process_tree,
@@ -464,6 +463,7 @@ struct CodexSessionInner {
     native_thread_id: Option<String>,
     effective_model: Option<String>,
     capabilities_fingerprint: String,
+    builtin_bridge_server_name: Option<String>,
 }
 
 impl CodexSession {
@@ -478,12 +478,14 @@ impl CodexSession {
     ) -> Result<(Arc<Self>, String), AgentError> {
         let binary_path = resolve_codex_binary(&request.launch_config)?.path;
         let native_mcp = discover_native_codex_mcp_servers(&request.launch_config, &request.cwd);
-        let mcp_config = build_thread_mcp_config_with_native(
+        let mcp_plan = build_thread_mcp_config_plan(
             request.mcp_endpoint.as_ref(),
             &request.compiled_mcp,
             &native_mcp,
             request.policy.enforce_host_approval_hooks,
         );
+        let mcp_config = mcp_plan.config;
+        let builtin_bridge_server_name = mcp_plan.builtin_bridge_server_name;
 
         let process = CodexProcess::spawn(
             &binary_path,
@@ -524,6 +526,7 @@ impl CodexSession {
                 native_thread_id: Some(native_thread_id.clone()),
                 effective_model,
                 capabilities_fingerprint: request.capabilities_fingerprint,
+                builtin_bridge_server_name,
             }),
             active_turn: Arc::new(Mutex::new(None)),
             process_tree,
@@ -550,12 +553,14 @@ impl CodexSession {
                 old.terminate(self.terminate_grace).await;
             }
             let native_mcp = discover_native_codex_mcp_servers(&self.launch_config, &request.cwd);
-            let mcp_config = build_thread_mcp_config_with_native(
+            let mcp_plan = build_thread_mcp_config_plan(
                 request.mcp_endpoint.as_ref(),
                 &request.compiled_mcp,
                 &native_mcp,
                 request.policy.enforce_host_approval_hooks,
             );
+            let mcp_config = mcp_plan.config;
+            let restarted_bridge_name = mcp_plan.builtin_bridge_server_name;
             let proc = CodexProcess::spawn(
                 &self.binary_path,
                 &request.cwd,
@@ -585,6 +590,7 @@ impl CodexSession {
                         inner.effective_model = model;
                     }
                     inner.capabilities_fingerprint = request.capabilities_fingerprint.clone();
+                    inner.builtin_bridge_server_name = restarted_bridge_name;
                     inner.process = Some(proc);
                 }
                 Err(err) => {
@@ -593,6 +599,10 @@ impl CodexSession {
                 }
             }
         }
+
+        request
+            .interactions
+            .register_builtin_mcp_bridge_server(inner.builtin_bridge_server_name.clone());
 
         let process = Arc::clone(inner.process.as_ref().expect("process initialized"));
         let thread_id = inner
@@ -863,12 +873,14 @@ impl CodexSession {
                 old.terminate(self.terminate_grace).await;
             }
             let native_mcp = discover_native_codex_mcp_servers(&self.launch_config, &request.cwd);
-            let mcp_config = build_thread_mcp_config_with_native(
+            let mcp_plan = build_thread_mcp_config_plan(
                 request.mcp_endpoint.as_ref(),
                 &request.compiled_mcp,
                 &native_mcp,
                 request.policy.enforce_host_approval_hooks,
             );
+            let mcp_config = mcp_plan.config;
+            let restarted_bridge_name = mcp_plan.builtin_bridge_server_name;
             let proc = CodexProcess::spawn(
                 &self.binary_path,
                 &request.cwd,
@@ -898,6 +910,7 @@ impl CodexSession {
                         inner.effective_model = model;
                     }
                     inner.capabilities_fingerprint = request.capabilities_fingerprint.clone();
+                    inner.builtin_bridge_server_name = restarted_bridge_name;
                     inner.process = Some(proc);
                 }
                 Err(err) => {
@@ -906,6 +919,10 @@ impl CodexSession {
                 }
             }
         }
+
+        request
+            .interactions
+            .register_builtin_mcp_bridge_server(inner.builtin_bridge_server_name.clone());
 
         let process = Arc::clone(inner.process.as_ref().expect("process initialized"));
         let thread_id = inner

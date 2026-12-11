@@ -616,17 +616,25 @@ final class BotsNotifier extends Notifier<BotsState> {
   /// Canonical chronological sort for channel messages matching Host SQLite `rowid` order
   /// via monotonic `seq` when present, falling back to `(createdAt, id)` for older Hosts.
   static int compareChannelMessages(BotChannelMessage a, BotChannelMessage b) {
+    // Strict total order across both legacy (`seq == null`) and sequenced (`seq != null`)
+    // messages: lexicographic `(createdAt, seq [null < non-null], id)`.
+    final byTime = a.createdAt.compareTo(b.createdAt);
+    if (byTime != 0) {
+      return byTime;
+    }
     final aSeq = a.seq;
     final bSeq = b.seq;
-    if (aSeq != null && bSeq != null) {
+    if (aSeq != bSeq) {
+      if (aSeq == null) {
+        return -1;
+      }
+      if (bSeq == null) {
+        return 1;
+      }
       final bySeq = aSeq.compareTo(bSeq);
       if (bySeq != 0) {
         return bySeq;
       }
-    }
-    final byTime = a.createdAt.compareTo(b.createdAt);
-    if (byTime != 0) {
-      return byTime;
     }
     return a.id.compareTo(b.id);
   }
@@ -2006,33 +2014,47 @@ final class BotsNotifier extends Notifier<BotsState> {
       }
       final existing =
           state.channelMessagesById[channelId] ?? const <BotChannelMessage>[];
-      final incomingIds = <BotChannelMessageId>{
-        for (final m in res.messages) m.id,
-      };
-      final overlapsExisting = existing.any((m) => incomingIds.contains(m.id));
-      final disjointReconnectGap =
-          beforeMessageId == null &&
-          existing.isNotEmpty &&
-          res.messages.isNotEmpty &&
-          !overlapsExisting &&
-          res.hasMore;
-      BotChannelMessage? incomingNewest;
       BotChannelMessage? incomingOldest;
       for (final m in res.messages) {
-        if (incomingNewest == null ||
-            compareChannelMessages(m, incomingNewest) > 0) {
-          incomingNewest = m;
-        }
         if (incomingOldest == null ||
             compareChannelMessages(m, incomingOldest) < 0) {
           incomingOldest = m;
         }
       }
+      BotChannelMessage? olderExistingMax;
+      if (incomingOldest != null) {
+        for (final old in existing) {
+          if (compareChannelMessages(old, incomingOldest) < 0) {
+            if (olderExistingMax == null ||
+                compareChannelMessages(old, olderExistingMax) > 0) {
+              olderExistingMax = old;
+            }
+          }
+        }
+      }
+      final existingHasIncomingOldest =
+          incomingOldest != null &&
+          existing.any((old) => old.id == incomingOldest!.id);
+      bool olderIsContiguous = true;
+      if (olderExistingMax != null && incomingOldest != null) {
+        final oldSeq = olderExistingMax.seq;
+        final incSeq = incomingOldest.seq;
+        if (oldSeq != null && incSeq != null) {
+          olderIsContiguous = oldSeq + 1 >= incSeq;
+        } else {
+          olderIsContiguous = existingHasIncomingOldest;
+        }
+      }
+      final disjointReconnectGap =
+          beforeMessageId == null &&
+          olderExistingMax != null &&
+          !olderIsContiguous &&
+          res.hasMore;
       final keptExisting = disjointReconnectGap
           ? <BotChannelMessage>[
               for (final old in existing)
-                if (incomingNewest != null &&
-                    compareChannelMessages(old, incomingNewest) > 0)
+                if (incomingOldest != null &&
+                    compareChannelMessages(old, incomingOldest) >= 0)
                   old,
             ]
           : existing;
@@ -2065,10 +2087,8 @@ final class BotsNotifier extends Notifier<BotsState> {
       final alreadyLoadedOlder =
           beforeMessageId == null &&
           !disjointReconnectGap &&
-          overlapsExisting &&
-          keptExisting.isNotEmpty &&
-          incomingOldest != null &&
-          compareChannelMessages(keptExisting.first, incomingOldest) < 0;
+          olderExistingMax != null &&
+          olderIsContiguous;
       if (beforeMessageId != null ||
           disjointReconnectGap ||
           !alreadyLoadedOlder) {
@@ -2217,6 +2237,23 @@ final class BotsNotifier extends Notifier<BotsState> {
     if (rpc == null || requestHostId == null || requestSessionId <= 0) {
       return null;
     }
+    int? expectedAttempt;
+    RunId? expectedRunId;
+    String? expectedUpdatedAt;
+    if (botId != null) {
+      for (final msg in state.channelMessages(channelId)) {
+        if (msg.id != messageId) continue;
+        for (final d in msg.dispatches) {
+          if (d.botId == botId) {
+            expectedAttempt = d.attempt;
+            expectedRunId = d.runId;
+            expectedUpdatedAt = d.updatedAt;
+            break;
+          }
+        }
+        break;
+      }
+    }
     final nextRetrying = <String>{...state.retryingChannelMessageKeys, busyKey};
     state = state.copyWith(
       retryingChannelMessageKeys: Set<String>.unmodifiable(nextRetrying),
@@ -2229,6 +2266,9 @@ final class BotsNotifier extends Notifier<BotsState> {
           channelId: channelId,
           messageId: messageId,
           botId: botId,
+          expectedAttempt: expectedAttempt,
+          expectedRunId: expectedRunId,
+          expectedUpdatedAt: expectedUpdatedAt,
         ).toJson(),
         fromJson: BotChannelRetryResult.fromJson,
       );

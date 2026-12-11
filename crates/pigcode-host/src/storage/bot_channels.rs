@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS bot_channel_dispatches (
     root_run_id        TEXT,
     permission_cap     TEXT,
     policy_cap_json    TEXT,
+    attempt            INTEGER NOT NULL DEFAULT 1,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
     UNIQUE (source_message_id, bot_id)
@@ -93,6 +94,7 @@ pub const BOT_CHANNEL_DISPATCHES_EXTRA_COLUMNS: &[(&str, &str)] = &[
     ("root_run_id", "TEXT"),
     ("permission_cap", "TEXT"),
     ("policy_cap_json", "TEXT"),
+    ("attempt", "INTEGER NOT NULL DEFAULT 1"),
 ];
 
 /// Additive columns ensured on pre-existing `bot_channel_members` tables without bumping
@@ -151,6 +153,15 @@ pub struct BotChannelDispatchProvenance {
 pub struct BotChannelDispatchRecord {
     pub dispatch: BotChannelDispatch,
     pub provenance: BotChannelDispatchProvenance,
+}
+
+/// Compare-and-swap version predicate verifying that a retry request targets the exact failure
+/// generation observed by the caller rather than a newer fast-failing attempt.
+#[derive(Debug, Clone, Default)]
+pub struct RetryDispatchExpectation {
+    pub expected_attempt: Option<u64>,
+    pub expected_run_id: Option<Option<RunId>>,
+    pub expected_updated_at: Option<String>,
 }
 
 /// Input payload for atomically claiming a brand-new `(source_message_id, bot_id)` dispatch row.
@@ -221,6 +232,8 @@ fn row_to_channel_dispatch(
     host_id: &HostId,
 ) -> Result<BotChannelDispatch, StorageError> {
     let status_raw: String = row.get(8)?;
+    let attempt_raw: i64 = row.get(12)?;
+    let attempt = u64::try_from(attempt_raw.max(1)).unwrap_or(1);
     Ok(BotChannelDispatch {
         id: row.get(0)?,
         channel_id: BotChannelId(row.get(1)?),
@@ -233,6 +246,7 @@ fn row_to_channel_dispatch(
         reply_message_id: row.get::<_, Option<String>>(7)?.map(BotChannelMessageId),
         status: dispatch_status_from_db(&status_raw)?,
         reason: row.get(9)?,
+        attempt: Some(attempt),
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
     })
@@ -244,15 +258,15 @@ fn row_to_channel_dispatch_record(
 ) -> Result<BotChannelDispatchRecord, StorageError> {
     let dispatch = row_to_channel_dispatch(row, host_id)?;
     let initiator_kind = row
-        .get::<_, Option<String>>(12)?
+        .get::<_, Option<String>>(13)?
         .map(|raw| initiator_kind_from_str(&raw))
         .transpose()?;
-    let root_run_id = row.get::<_, Option<String>>(13)?.map(RunId);
+    let root_run_id = row.get::<_, Option<String>>(14)?.map(RunId);
     let permission_cap = row
-        .get::<_, Option<String>>(14)?
+        .get::<_, Option<String>>(15)?
         .map(|raw| permission_mode_from_str(&raw))
         .transpose()?;
-    let policy_cap_json: Option<String> = row.get(15)?;
+    let policy_cap_json: Option<String> = row.get(16)?;
     Ok(BotChannelDispatchRecord {
         dispatch,
         provenance: BotChannelDispatchProvenance {
@@ -271,7 +285,7 @@ fn load_dispatches_for_message_sync(
 ) -> Result<Vec<BotChannelDispatch>, StorageError> {
     let mut stmt = conn.prepare(
         "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                reply_message_id, status, reason, created_at, updated_at
+                reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
          FROM bot_channel_dispatches
          WHERE source_message_id = ?1
          ORDER BY rowid ASC",
@@ -836,7 +850,7 @@ impl StorageHandle {
             )?;
             let mut stmt = tx.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1 AND bot_id = ?2",
             )?;
@@ -895,7 +909,7 @@ impl StorageHandle {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1 AND bot_id = ?2",
             )?;
@@ -913,9 +927,11 @@ impl StorageHandle {
     }
 
     /// Atomically claims a retryable (`failed` / `skipped` / `interrupted`) dispatch row for a new
-    /// pre-allocated `planned_run_id`, transitioning it to `queued` inside an `IMMEDIATE`
-    /// transaction. Returns `Ok(None)` if another concurrent caller already claimed it or if the
-    /// row is already active/completed.
+    /// pre-allocated `planned_run_id`, verifying the caller's expected failure version
+    /// (`attempt`, `run_id`, `updated_at`) and incrementing `attempt` inside an `IMMEDIATE`
+    /// transaction. Returns `Ok(None)` if another concurrent caller already claimed or superseded
+    /// that failure generation (even if the newer attempt has already fast-failed!).
+    #[allow(clippy::too_many_arguments)]
     pub async fn claim_bot_channel_dispatch_for_retry(
         &self,
         host_id: &HostId,
@@ -923,21 +939,61 @@ impl StorageHandle {
         bot_id: BotId,
         bot_name: Option<String>,
         planned_run_id: RunId,
+        expected: RetryDispatchExpectation,
     ) -> Result<Option<BotChannelDispatchRecord>, StorageError> {
         let host_id = host_id.clone();
         self.run(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current: Option<(String, i64, Option<String>, String)> = tx
+                .query_row(
+                    "SELECT status, COALESCE(attempt, 1), run_id, updated_at
+                     FROM bot_channel_dispatches
+                     WHERE source_message_id = ?1 AND bot_id = ?2",
+                    params![source_message_id.0, bot_id.0],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((cur_status, cur_attempt_raw, cur_run_id, cur_updated_at)) = current else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if !matches!(cur_status.as_str(), "failed" | "skipped" | "interrupted") {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let cur_attempt = u64::try_from(cur_attempt_raw.max(1)).unwrap_or(1);
+            if let Some(exp_attempt) = expected.expected_attempt
+                && cur_attempt != exp_attempt
+            {
+                tx.commit()?;
+                return Ok(None);
+            }
+            if let Some(ref exp_run_id) = expected.expected_run_id
+                && cur_run_id.as_deref() != exp_run_id.as_ref().map(|r| r.0.as_str())
+            {
+                tx.commit()?;
+                return Ok(None);
+            }
+            if let Some(ref exp_updated_at) = expected.expected_updated_at
+                && cur_updated_at != *exp_updated_at
+            {
+                tx.commit()?;
+                return Ok(None);
+            }
+
             let now = now_utc_iso8601();
             let updated = tx.execute(
                 "UPDATE bot_channel_dispatches
                  SET status = 'queued',
                      run_id = ?1,
+                     attempt = COALESCE(attempt, 1) + 1,
                      reply_message_id = NULL,
                      reason = NULL,
                      bot_name = COALESCE(?2, bot_name),
                      updated_at = ?3
                  WHERE source_message_id = ?4
                    AND bot_id = ?5
+                   AND COALESCE(attempt, 1) = ?6
                    AND status IN ('failed', 'skipped', 'interrupted')",
                 params![
                     planned_run_id.0,
@@ -945,6 +1001,7 @@ impl StorageHandle {
                     now,
                     source_message_id.0,
                     bot_id.0,
+                    cur_attempt_raw,
                 ],
             )?;
             if updated == 0 {
@@ -953,7 +1010,7 @@ impl StorageHandle {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at,
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1),
                         initiator_kind, root_run_id, permission_cap, policy_cap_json
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1 AND bot_id = ?2",
@@ -1011,7 +1068,7 @@ impl StorageHandle {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1 AND bot_id = ?2",
             )?;
@@ -1071,7 +1128,7 @@ impl StorageHandle {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1 AND bot_id = ?2",
             )?;
@@ -1125,7 +1182,7 @@ impl StorageHandle {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1 AND bot_id = ?2",
             )?;
@@ -1179,7 +1236,7 @@ impl StorageHandle {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1 AND bot_id = ?2",
             )?;
@@ -1236,7 +1293,7 @@ impl StorageHandle {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1 AND bot_id = ?2",
             )?;
@@ -1264,7 +1321,7 @@ impl StorageHandle {
         self.run(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                        reply_message_id, status, reason, created_at, updated_at,
+                        reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1),
                         initiator_kind, root_run_id, permission_cap, policy_cap_json
                  FROM bot_channel_dispatches
                  WHERE source_message_id = ?1
@@ -1303,7 +1360,7 @@ impl StorageHandle {
             if let Some(cid) = channel_id {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                            reply_message_id, status, reason, created_at, updated_at
+                            reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                      FROM bot_channel_dispatches
                      WHERE channel_id = ?1 AND status IN ('queued', 'running')
                      ORDER BY rowid ASC",
@@ -1315,7 +1372,7 @@ impl StorageHandle {
             } else {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
-                            reply_message_id, status, reason, created_at, updated_at
+                            reply_message_id, status, reason, created_at, updated_at, COALESCE(attempt, 1)
                      FROM bot_channel_dispatches
                      WHERE status IN ('queued', 'running')
                      ORDER BY rowid ASC",

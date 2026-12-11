@@ -1708,6 +1708,9 @@ final class BotChannelRetryParams {
   const BotChannelRetryParams({
     this.botId,
     required this.channelId,
+    this.expectedAttempt,
+    this.expectedRunId,
+    this.expectedUpdatedAt,
     required this.messageId,
   });
 
@@ -1715,17 +1718,26 @@ final class BotChannelRetryParams {
     return BotChannelRetryParams(
       botId: readOptionalJsonString(json, 'botId'),
       channelId: readJsonString(json, 'channelId'),
+      expectedAttempt: readOptionalJsonInt(json, 'expectedAttempt'),
+      expectedRunId: readOptionalJsonString(json, 'expectedRunId'),
+      expectedUpdatedAt: readOptionalJsonString(json, 'expectedUpdatedAt'),
       messageId: readJsonString(json, 'messageId'),
     );
   }
 
   final BotId? botId;
   final BotChannelId channelId;
+  final int? expectedAttempt;
+  final RunId? expectedRunId;
+  final String? expectedUpdatedAt;
   final BotChannelMessageId messageId;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (botId != null) 'botId': botId,
         'channelId': channelId,
+        if (expectedAttempt != null) 'expectedAttempt': expectedAttempt,
+        if (expectedRunId != null) 'expectedRunId': expectedRunId,
+        if (expectedUpdatedAt != null) 'expectedUpdatedAt': expectedUpdatedAt,
         'messageId': messageId,
       };
 
@@ -1735,17 +1747,23 @@ final class BotChannelRetryParams {
       (other is BotChannelRetryParams &&
           botId == other.botId &&
           channelId == other.channelId &&
+          expectedAttempt == other.expectedAttempt &&
+          expectedRunId == other.expectedRunId &&
+          expectedUpdatedAt == other.expectedUpdatedAt &&
           messageId == other.messageId);
 
   @override
   int get hashCode => Object.hash(
         botId.hashCode,
         channelId.hashCode,
+        expectedAttempt.hashCode,
+        expectedRunId.hashCode,
+        expectedUpdatedAt.hashCode,
         messageId.hashCode,
       );
 
   @override
-  String toString() => 'BotChannelRetryParams(botId: $botId, channelId: $channelId, messageId: $messageId)';
+  String toString() => 'BotChannelRetryParams(botId: $botId, channelId: $channelId, expectedAttempt: $expectedAttempt, expectedRunId: $expectedRunId, expectedUpdatedAt: $expectedUpdatedAt, messageId: $messageId)';
 }
 
 final class BotChannelRetryResult {

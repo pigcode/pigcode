@@ -23,12 +23,14 @@ class ThreadPage extends ConsumerStatefulWidget {
     super.key,
     required this.threadId,
     this.initialSummary,
+    this.initialBotTask,
     this.expandWorkByDefault = false,
     this.expandSummaryGroupsByDefault = false,
   });
 
   final ThreadId threadId;
   final ThreadSummary? initialSummary;
+  final BotTaskSummary? initialBotTask;
 
   /// Optional inspection flag to expand Layer-1 `WorkHeader` sections initially.
   final bool expandWorkByDefault;
@@ -50,6 +52,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
   String? _attachmentError;
   int _nextAttachmentSeq = 0;
   bool _composerFocused = false;
+  bool _restoredLocally = false;
 
   @override
   void initState() {
@@ -221,8 +224,32 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     final sidebarState = ref.watch(sidebarProvider);
     final connection = ref.watch(connectionProvider);
     final approvalState = ref.watch(approvalProvider);
+    final shouldWatchBots =
+        widget.initialBotTask != null || ref.exists(botsProvider);
+    final botsState = shouldWatchBots ? ref.watch(botsProvider) : null;
     final pendingRequests = approvalState.pendingForThread(widget.threadId);
     final summary = threadState.summary ?? widget.initialSummary;
+    BotTaskSummary? liveBotTask;
+    if (botsState != null) {
+      for (final tasks in botsState.tasksByBot.values) {
+        for (final task in tasks) {
+          if (task.threadId == widget.threadId) {
+            liveBotTask = task;
+            break;
+          }
+        }
+        if (liveBotTask != null) {
+          break;
+        }
+      }
+    }
+    final botTask = liveBotTask ?? widget.initialBotTask;
+    final isBotTaskArchived =
+        botTask != null && botTask.state == BotTaskState.archived;
+    final isSummaryArchived = (summary?.archived ?? false) && !_restoredLocally;
+    final isArchived = isBotTaskArchived || isSummaryArchived;
+    final isArchivedTopic = botTask?.isArchivedTopic ?? false;
+    final isRestoring = botsState?.isArchivingThread(widget.threadId) ?? false;
     final threadInstance = sidebarState.findAgentInstance(
       summary?.defaultInstanceId,
     );
@@ -237,7 +264,11 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     final String statusSubtitle;
     final Color statusDotColor;
     final bool statusDotHollow;
-    if (pendingRequests.isNotEmpty) {
+    if (isArchived) {
+      statusSubtitle = isArchivedTopic ? '历史主话题 · 只读' : '已归档 · 只读';
+      statusDotColor = c.textMuted;
+      statusDotHollow = true;
+    } else if (pendingRequests.isNotEmpty) {
       statusSubtitle = pendingRequests.first.kind == PendingRequestKind.question
           ? '等待回答提问'
           : '等待工具审批';
@@ -284,7 +315,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
-                summary?.title ?? '会话详情',
+                summary?.title ?? botTask?.title ?? '会话详情',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
@@ -438,11 +469,113 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
                 approvalState: approvalState,
                 pendingRequests: pendingRequests,
               ),
-            _buildComposer(
-              context,
-              threadState: threadState,
-              isConnected: connection.isReady,
+            if (isArchived)
+              _buildArchivedReadOnlyBar(
+                context,
+                botTask: botTask,
+                isArchivedTopic: isArchivedTopic,
+                isConnected: connection.isReady,
+                isRestoring: isRestoring,
+              )
+            else
+              _buildComposer(
+                context,
+                threadState: threadState,
+                isConnected: connection.isReady,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _restoreArchivedBotTask(BotTaskSummary task) async {
+    final restored = await ref
+        .read(botsProvider.notifier)
+        .archiveSideTask(
+          botId: task.botId,
+          threadId: task.threadId,
+          archived: false,
+        );
+    if (restored != null && mounted) {
+      setState(() {
+        _restoredLocally = true;
+      });
+    }
+  }
+
+  Widget _buildArchivedReadOnlyBar(
+    BuildContext context, {
+    required BotTaskSummary? botTask,
+    required bool isArchivedTopic,
+    required bool isConnected,
+    required bool isRestoring,
+  }) {
+    final c = PigcodeColors.of(context);
+    final title = isArchivedTopic ? '历史主话题已归档（只读）' : '会话已归档（只读）';
+    final subtitle = botTask != null
+        ? (isArchivedTopic
+              ? '当前为只读回访，恢复为侧线程后可继续输入与发送。'
+              : '当前为只读回访，恢复为活跃侧线程后可继续输入与发送。')
+        : '该会话已归档，仅支持只读浏览历史记录。';
+    final actionLabel = isRestoring
+        ? '恢复中…'
+        : (isArchivedTopic ? '恢复为侧线程' : '恢复侧线程');
+
+    return SafeArea(
+      top: false,
+      child: Container(
+        key: const ValueKey<String>('thread-archived-readonly-banner'),
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        decoration: BoxDecoration(
+          color: c.canvas,
+          border: Border(top: BorderSide(color: c.hairline, width: 0.5)),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            Icon(
+              Icons.inventory_2_outlined,
+              size: 18,
+              color: c.textMuted,
             ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.textSecondary,
+                      height: 1.35,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (botTask != null) ...<Widget>[
+              const SizedBox(width: 10),
+              FilledButton.tonal(
+                key: const ValueKey<String>('thread-archived-restore-button'),
+                onPressed: (isConnected && !isRestoring)
+                    ? () => unawaited(_restoreArchivedBotTask(botTask))
+                    : null,
+                child: Text(actionLabel),
+              ),
+            ],
           ],
         ),
       ),

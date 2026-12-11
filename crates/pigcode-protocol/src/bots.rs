@@ -1601,6 +1601,10 @@ pub struct BotChannelDispatch {
     pub status: BotChannelDispatchStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Monotonic dispatch attempt counter (1 for the initial dispatch, incremented atomically on
+    /// every accepted retry) used for compare-and-swap retry deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1783,6 +1787,15 @@ pub struct BotChannelRetryParams {
     pub message_id: BotChannelMessageId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<BotId>,
+    /// Optional expected dispatch attempt version observed by the caller before clicking Retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_attempt: Option<u64>,
+    /// Optional expected previous `runId` observed by the caller on the failed dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_run_id: Option<RunId>,
+    /// Optional expected `updatedAt` timestamp observed by the caller on the failed dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

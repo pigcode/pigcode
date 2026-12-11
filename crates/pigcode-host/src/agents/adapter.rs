@@ -494,6 +494,12 @@ pub trait AgentInteractionHandler: Send + Sync {
         request: QuestionRequest,
     ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>>;
 
+    /// Registers the exact MCP server wire name under which this active adapter session mounted
+    /// Pigcode's Host-owned built-in MCP bridge (`McpBridgeEndpoint`), or `None` when no Host
+    /// bridge is mounted. Built-in MCP shortcut auto-approval ONLY trusts tools belonging to the
+    /// exact server name registered here for the current run.
+    fn register_builtin_mcp_bridge_server(&self, _server_name: Option<String>) {}
+
     /// Dispatches a Codex `item/tool/call` dynamic tool invocation when registered by the host.
     ///
     /// Returns `Some((text, is_error))` if handled, or `None` if the tool is unknown.

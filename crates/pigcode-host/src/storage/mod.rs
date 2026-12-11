@@ -44,7 +44,7 @@ pub use attachments::{
 };
 pub use bot_channels::{
     BotChannelDispatchProvenance, BotChannelDispatchRecord, ClaimNewBotChannelDispatch,
-    NewBotChannelMessage, UpsertBotChannelDispatch,
+    NewBotChannelMessage, RetryDispatchExpectation, UpsertBotChannelDispatch,
 };
 pub use bot_connectors::{
     BindConnectorThreadOutcome, InboundClaimOutcome, NewBotConnectorEvent, PAIRING_CODE_ALPHABET,

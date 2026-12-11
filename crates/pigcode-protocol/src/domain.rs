@@ -369,6 +369,14 @@ pub struct ThreadSummary {
     pub last_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_model_id: Option<String>,
+    /// Actual model ID reported by the Agent adapter for [`Self::observed_model_run_id`] (never
+    /// populated from planned `RunStarted.model_id` or Bot default configuration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_model_id: Option<String>,
+    /// Run ID whose Adapter reported [`Self::observed_model_id`], allowing clients to distinguish
+    /// the current run's confirmed actual model from a previous turn's model or planned start model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_model_run_id: Option<RunId>,
     pub permission_mode: PermissionMode,
     pub plan_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

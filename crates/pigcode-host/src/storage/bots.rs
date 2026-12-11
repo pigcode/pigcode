@@ -241,6 +241,23 @@ CREATE INDEX IF NOT EXISTS idx_bot_audit_bot_time
 pub fn ensure_bots_schema(conn: &mut Connection) -> Result<(), StorageError> {
     let _ = ensure_columns_exist(conn, "projects", PROJECTS_BOT_COLUMNS)?;
     let _ = ensure_columns_exist(conn, "threads", THREADS_BOT_COLUMNS)?;
+    // Idempotent backfill for pre-upgrade archived Bot main topics (P2-1):
+    // Before `is_archived_topic` existed, rotating a Bot's main topic kept its `th_bot_*` ID
+    // (distinct from side tasks `th_btask_*`) and real/inferred title while flipping
+    // `thread_kind = 'bot_task'` + `archived_at` with NULL parent/routine/worktree.
+    conn.execute(
+        "UPDATE threads
+         SET is_archived_topic = 1
+         WHERE bot_id IS NOT NULL
+           AND COALESCE(is_archived_topic, 0) = 0
+           AND archived_at IS NOT NULL
+           AND thread_kind = 'bot-side-task'
+           AND parent_thread_id IS NULL
+           AND routine_id IS NULL
+           AND worktree_id IS NULL
+           AND (id LIKE 'th_bot_%' OR title LIKE '历史话题 · %')",
+        [],
+    )?;
     let _ = ensure_columns_exist(conn, "runs", RUNS_BOT_COLUMNS)?;
 
     conn.execute(
@@ -1376,15 +1393,16 @@ fn row_to_bot_task_record(row: &Row<'_>) -> Result<BotTaskRecord, StorageError> 
         None if archived_at.is_some() => BotTaskState::Archived,
         None => BotTaskState::Idle,
     };
+    let thread_id = ThreadId(row.get(0)?);
     let is_archived_topic = i64_to_bool(is_archived_topic_raw, "threads.is_archived_topic")?
         || (state == BotTaskState::Archived
             && parent_thread_id.is_none()
             && routine_id.is_none()
             && worktree_id.is_none()
-            && title.starts_with("历史话题 · "));
+            && (thread_id.0.starts_with("th_bot_") || title.starts_with("历史话题 · ")));
 
     Ok(BotTaskRecord {
-        thread_id: ThreadId(row.get(0)?),
+        thread_id,
         bot_id,
         project_id: ProjectId(row.get(2)?),
         is_bot_home_project: i64_to_bool(is_bot_home_raw, "projects.is_bot_home")?,
@@ -7520,6 +7538,137 @@ mod tests {
                 .is_empty(),
             "deleting a Bot must remove orphaned bot_audit_events rows"
         );
+
+        storage.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn legacy_archived_main_topics_with_real_and_default_titles_classify_separately_from_side_tasks()
+     {
+        let storage = StorageHandle::open(":memory:").expect("open in-memory storage");
+        let created = storage
+            .create_bot_with_home(NewBotWithHome {
+                id: None,
+                slug: "legacy-topic-qa".into(),
+                name: "历史话题验收".into(),
+                title: "QA".into(),
+                description: String::new(),
+                avatar: BotAvatarConfig::default(),
+                default_agent_id: "claude".into(),
+                default_instance_id: None,
+                default_model_id: None,
+                permission_level: BotPermissionLevel::Ask,
+                home_dir: "/tmp/pigcode-legacy-topic-qa".into(),
+                linked_project_ids: Vec::new(),
+            })
+            .await
+            .expect("create bot");
+        let bot_id = created.id.clone();
+        let home_proj_id = created.home_project_id.clone().expect("home_project_id");
+        let home_tid = created.home_thread_id.clone().expect("home_thread_id");
+
+        // 1. Pre-upgrade archived main topic with real inferred title (`QA-MAIN-OLD`, is_archived_topic=0).
+        let legacy_real_title_tid = ThreadId("th_bot_legacy_real_title".into());
+        // 2. Pre-upgrade archived main topic with default prefix title (`历史话题 · 12-10`, is_archived_topic=0).
+        let legacy_default_title_tid = ThreadId("th_legacy_custom_prefix".into());
+        // 3. Pre-upgrade archived real side task (`th_btask_*`, even without parent_thread_id).
+        let legacy_side_task_tid = ThreadId("th_btask_legacy_side".into());
+        storage
+            .run({
+                let bot_id = bot_id.clone();
+                let home_proj_id = home_proj_id.clone();
+                let t1 = legacy_real_title_tid.clone();
+                let t2 = legacy_default_title_tid.clone();
+                let t3 = legacy_side_task_tid.clone();
+                move |conn| {
+                    for (tid, title) in [
+                        (&t1, "QA-MAIN-OLD"),
+                        (&t2, "历史话题 · 12-10 09:00"),
+                        (&t3, "修登录页样式"),
+                    ] {
+                        conn.execute(
+                            "INSERT INTO threads (
+                                id, project_id, parent_thread_id, worktree_id, title,
+                                default_agent_id, permission_mode, plan_mode, pinned,
+                                read_seq, created_at, updated_at, archived_at,
+                                bot_id, thread_kind, task_state, routine_id, silent_unread,
+                                is_archived_topic
+                             ) VALUES (
+                                ?1, ?2, NULL, NULL, ?3,
+                                'claude', 'approval-required', 0, 0,
+                                0, '2026-12-10T09:00:00Z', '2026-12-10T09:05:00Z', '2026-12-10T09:05:00Z',
+                                ?4, 'bot-side-task', 'archived', NULL, 0,
+                                0
+                             )",
+                            params![tid.0, home_proj_id.0, title, bot_id.0],
+                        )?;
+                    }
+                    // Re-run `ensure_bots_schema` to verify idempotent startup backfill sets column to 1
+                    // for BOTH legacy main topics while leaving side tasks at 0!
+                    ensure_bots_schema(conn)?;
+                    ensure_bots_schema(conn)?;
+                    let c1: i64 = conn.query_row(
+                        "SELECT is_archived_topic FROM threads WHERE id = ?1",
+                        params![t1.0],
+                        |r| r.get(0),
+                    )?;
+                    let c2: i64 = conn.query_row(
+                        "SELECT is_archived_topic FROM threads WHERE id = ?1",
+                        params![t2.0],
+                        |r| r.get(0),
+                    )?;
+                    let c3: i64 = conn.query_row(
+                        "SELECT is_archived_topic FROM threads WHERE id = ?1",
+                        params![t3.0],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(c1, 1, "legacy real-titled th_bot_* must backfill is_archived_topic=1");
+                    assert_eq!(c2, 1, "legacy default-titled topic must backfill is_archived_topic=1");
+                    assert_eq!(c3, 0, "legacy th_btask_* side task must stay is_archived_topic=0");
+                    Ok(())
+                }
+            })
+            .await
+            .expect("insert and backfill legacy threads");
+
+        // 4. Append a message event to the current home thread, then rotate via `rotate_bot_home_thread`.
+        storage
+            .append_event(crate::storage::NewThreadEvent {
+                thread_id: home_tid.clone(),
+                run_id: None,
+                payload: pigcode_protocol::ThreadEventPayload::MessageUser {
+                    text: "新主话题第一条消息".into(),
+                    attachments: Vec::new(),
+                    skill_refs: Vec::new(),
+                },
+                attribution: crate::storage::ItemAttribution::default(),
+                created_at: None,
+            })
+            .await
+            .expect("append home thread message");
+        let rotated = storage
+            .rotate_bot_home_thread(bot_id.clone(), Some("新版主话题标题".into()))
+            .await
+            .expect("rotate bot home thread");
+        assert_eq!(
+            rotated.archived_topic.as_ref().map(|t| &t.thread_id),
+            Some(&home_tid)
+        );
+
+        let all_tasks = storage
+            .list_bot_tasks(&bot_id, true)
+            .await
+            .expect("list all bot tasks including archived");
+        let by_id = |tid: &ThreadId| {
+            all_tasks
+                .iter()
+                .find(|t| &t.thread_id == tid)
+                .expect("task present")
+        };
+        assert!(by_id(&legacy_real_title_tid).is_archived_topic);
+        assert!(by_id(&legacy_default_title_tid).is_archived_topic);
+        assert!(by_id(&home_tid).is_archived_topic);
+        assert!(!by_id(&legacy_side_task_tid).is_archived_topic);
 
         storage.shutdown().await.expect("shutdown");
     }
