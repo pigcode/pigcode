@@ -2649,7 +2649,13 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
             match res {
-                Ok(_) if resetting_default => {
+                Ok(cfg) if resetting_default => {
+                    if !cfg.instance.enabled {
+                        ctx.emitter.send(BridgeEvent::AgentDeleted {
+                            host_id: host_id.clone(),
+                            instance_id: cfg.instance.id,
+                        });
+                    }
                     ctx.emitter
                         .send(BridgeEvent::Toast("已重置默认配置".into()));
                     spawn_agent_list_refresh(ctx, &host_id, false);

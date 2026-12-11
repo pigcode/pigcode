@@ -580,17 +580,6 @@ fn build_agent_detail_pane(
         t,
         move |s| s.probe_agent_instance(&id_probe),
     ));
-    if MultiInstanceProvider::from_agent(agent).is_some() {
-        let id_dup = agent.id.clone();
-        header_actions = header_actions.child(pill_secondary_btn(
-            format!("agent-detail-duplicate-{}", agent.id),
-            "多开",
-            Some(&icons::PLUS),
-            false,
-            t,
-            move |s| s.start_multi_instance_from_agent(&id_dup),
-        ));
-    }
     header_actions = header_actions.child(
         Switch::new(agent.enabled)
             .flat()
@@ -3073,19 +3062,13 @@ fn build_agent_launch_section(
 }
 
 // ---------------------------------------------------------------------------
-// Centered Modal Wizard: T3 Code Step-by-Step `添加 Agent` / `新建多开实例`
+// Centered modal wizard for `添加 Agent`
 // ---------------------------------------------------------------------------
 
 fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     let wizard = &state.settings.add_agent_wizard;
     let draft = &state.settings.new_instance_draft;
     let cursor = t.interactive_cursor();
-
-    let title = if wizard.launched_from_duplicate {
-        "新建多开实例"
-    } else {
-        "添加 Agent"
-    };
 
     let header = row()
         .key("add-agent-wizard-header")
@@ -3096,7 +3079,7 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
         .center_y()
         .gap(12.0)
         .child(
-            text(title)
+            text("添加 Agent")
                 .font(t.ty_page_title)
                 .color(t.text_primary)
                 .grow(1.0),
@@ -3115,8 +3098,7 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                 .child(icon(&icons::CLOSE, 14.0).color(t.text_secondary)),
         ));
 
-    let breadcrumb = (wizard.launched_from_duplicate
-        || wizard.step != AddAgentWizardStep::SelectType)
+    let breadcrumb = (wizard.step != AddAgentWizardStep::SelectType)
         .then(|| build_wizard_breadcrumb(state, t, cursor));
 
     let (step_body, footer) = match wizard.step {
@@ -3361,29 +3343,31 @@ fn build_wizard_step_select_type(
     let extra_slots = DefaultAgentSlot::ALL.into_iter().filter(|slot| {
         !MultiInstanceProvider::GRID_ORDER
             .into_iter()
-            .any(|provider| {
-                slot.agent_id == provider.agent_id() && slot.preset_id == provider.preset_id()
-            })
+            .any(|provider| provider.default_agent_slot() == Some(*slot))
     });
     for (index, slot) in extra_slots.enumerate() {
         if index > 0 {
             optional_rows = optional_rows.child(hairline(t.hairline).w_full());
         }
-        let active = state
-            .settings
-            .agents
-            .iter()
-            .any(|agent| agent.id == slot.id && agent.enabled);
+        let activates_default = state.adds_default_agent_slot(slot);
         optional_rows = optional_rows.child(settings_flat_row(
             slot.display_name,
-            "跟随主机 CLI",
+            if activates_default {
+                "跟随主机 CLI"
+            } else {
+                "配置独立实例"
+            },
             pill_secondary_btn(
-                format!("wizard-activate-{}", slot.id),
-                if active { "查看" } else { "启用" },
+                format!("wizard-add-{}", slot.id),
+                if activates_default {
+                    "启用默认实例"
+                } else {
+                    "添加实例"
+                },
                 None,
                 false,
                 t,
-                move |s| s.activate_default_agent(slot),
+                move |s| s.wizard_add_optional_agent(slot),
             ),
             t,
         ));
@@ -3425,7 +3409,7 @@ fn build_wizard_step_select_type(
         .w_full()
         .gap(12.0)
         .child(
-            text("选择使用主机 CLI 的默认实例")
+            text("选择要添加的 Agent 类型")
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .wrap(),
@@ -3476,41 +3460,20 @@ fn build_wizard_step_select_type(
         ))
         .child(el().grow(1.0));
 
-    if !showing_custom_cmd && wizard.launched_from_duplicate {
-        footer = footer.child(pill_primary_btn("wizard-next-btn", "下一步", t, |s| {
-            s.wizard_advance_from_select_type()
-        }));
-    } else if !showing_custom_cmd {
-        let slot = DefaultAgentSlot::ALL.into_iter().find(|slot| {
-            slot.agent_id == selected.agent_id() && slot.preset_id == selected.preset_id()
-        });
-        if let Some(slot) = slot {
-            let active = state
-                .settings
-                .agents
-                .iter()
-                .any(|agent| agent.id == slot.id && agent.enabled);
-            if active {
-                footer = footer.child(pill_secondary_btn(
-                    "wizard-new-independent-btn",
-                    "多开",
-                    None,
-                    false,
-                    t,
-                    |s| s.wizard_advance_from_select_type(),
-                ));
-            }
-            footer = footer.child(pill_primary_btn(
-                "wizard-next-btn",
-                if active {
-                    "查看默认实例"
-                } else {
-                    "启用默认实例"
-                },
-                t,
-                move |s| s.activate_default_agent(slot),
-            ));
-        }
+    if !showing_custom_cmd {
+        let activates_default = selected
+            .default_agent_slot()
+            .is_some_and(|slot| state.adds_default_agent_slot(slot));
+        footer = footer.child(pill_primary_btn(
+            "wizard-next-btn",
+            if activates_default {
+                "启用默认实例"
+            } else {
+                "下一步"
+            },
+            t,
+            |s| s.wizard_confirm_agent_type(),
+        ));
     }
 
     (body, footer)

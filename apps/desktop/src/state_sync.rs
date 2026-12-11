@@ -10209,7 +10209,6 @@ impl DesktopState {
         self.settings.custom_acp = draft;
         self.settings.add_agent_wizard = AddAgentWizardState {
             open: true,
-            launched_from_duplicate: false,
             step: AddAgentWizardStep::SelectType,
             more_sources_open: true,
             more_sources_tab: AddAgentMoreSourceTab::CustomCommand,
@@ -10245,6 +10244,7 @@ impl DesktopState {
             open: true,
             editing_instance_id: Some(agent.id.clone()),
             default_model_id: agent.default_model_id.clone(),
+            preset_id: agent.preset_id.clone(),
             display_name_edit: rune::TextEdit::new(&agent.name),
             command_edit: rune::TextEdit::new(&command),
             args_edit: rune::TextEdit::new(&args),
@@ -10365,6 +10365,9 @@ impl DesktopState {
 
         let mut obj = serde_json::Map::new();
         obj.insert("binaryPath".into(), serde_json::json!(command));
+        if let Some(preset) = &self.settings.custom_acp.preset_id {
+            obj.insert("presetId".into(), serde_json::json!(preset));
+        }
         if !args.is_empty() {
             obj.insert("launchArgs".into(), serde_json::json!(args));
         }
@@ -10516,7 +10519,7 @@ impl DesktopState {
                 can_sign_in: existing.is_some_and(|e| e.can_sign_in),
                 can_sign_out: existing.is_some_and(|e| e.can_sign_out),
                 accent_color: existing.and_then(|e| e.accent_color.clone()),
-                preset_id: existing.and_then(|e| e.preset_id.clone()),
+                preset_id: self.settings.custom_acp.preset_id.clone(),
                 registry_id: existing.and_then(|e| e.registry_id.clone()),
                 registry_version: existing.and_then(|e| e.registry_version.clone()),
                 custom_models: existing
@@ -12136,7 +12139,6 @@ impl DesktopState {
         self.settings.custom_acp = custom;
         self.settings.add_agent_wizard = AddAgentWizardState {
             open: true,
-            launched_from_duplicate: false,
             step: AddAgentWizardStep::SelectType,
             more_sources_open: false,
             more_sources_tab: AddAgentMoreSourceTab::OfficialRegistry,
@@ -12147,8 +12149,42 @@ impl DesktopState {
         };
     }
 
+    pub fn adds_default_agent_slot(&self, slot: DefaultAgentSlot) -> bool {
+        !slot.enabled_by_default && !self.settings.agents.iter().any(|agent| agent.id == slot.id)
+    }
+
+    /// Selects the creation path for the chosen Agent on the active Host.
+    pub fn wizard_confirm_agent_type(&mut self) {
+        let provider = self.settings.new_instance_draft.provider;
+        if let Some(slot) = provider
+            .default_agent_slot()
+            .filter(|slot| self.adds_default_agent_slot(*slot))
+        {
+            self.activate_default_agent(slot);
+        } else {
+            self.wizard_advance_from_select_type();
+        }
+    }
+
+    /// Opens the existing ACP form for additional instances of an optional CLI.
+    pub fn wizard_add_optional_agent(&mut self, slot: DefaultAgentSlot) {
+        if self.adds_default_agent_slot(slot) {
+            self.activate_default_agent(slot);
+            return;
+        }
+
+        let prefix = slot.id.strip_suffix("-acp").unwrap_or(slot.id);
+        let (_, name) = self.suggest_agent_identity(prefix, slot.display_name);
+        self.open_custom_acp_create();
+        let draft = &mut self.settings.custom_acp;
+        draft.preset_id = slot.preset_id.map(ToOwned::to_owned);
+        draft.display_name_edit.replace_text(&name);
+        draft.command_edit.replace_text(slot.cli);
+        draft.args_edit.replace_text("acp");
+    }
+
     /// Enables the default CLI instance on the selected Host.
-    pub fn activate_default_agent(&mut self, slot: DefaultAgentSlot) {
+    fn activate_default_agent(&mut self, slot: DefaultAgentSlot) {
         self.close_add_agent_wizard();
         if self
             .settings
@@ -14191,8 +14227,10 @@ impl DesktopState {
         &self,
         provider: MultiInstanceProvider,
     ) -> (String, String) {
-        let prefix = provider.slug_prefix();
-        let short = provider.short_name();
+        self.suggest_agent_identity(provider.slug_prefix(), provider.short_name())
+    }
+
+    fn suggest_agent_identity(&self, prefix: &str, short: &str) -> (String, String) {
         for n in 2usize..=99 {
             let candidate_id = format!("{prefix}-{n}");
             let candidate_name = format!("{short} · {n}");
@@ -14207,7 +14245,7 @@ impl DesktopState {
         (format!("{prefix}-extra"), format!("{short} · 新实例"))
     }
 
-    /// Switches the selected provider in `+ 添加 Agent -> 新建多开实例`, refreshing suggested ID
+    /// Switches the selected provider in `添加 Agent`, refreshing the suggested ID
     /// (and display name when empty or still holding an auto-generated suggestion).
     pub fn select_new_instance_provider(&mut self, provider: MultiInstanceProvider) {
         let prev = self.settings.new_instance_draft.provider;
@@ -14266,40 +14304,6 @@ impl DesktopState {
         if self.settings.new_instance_draft.accent_color.is_none() {
             self.settings.new_instance_draft.accent_color = self.pick_unused_accent_color();
         }
-    }
-
-    /// 1-click `+ 多开` shortcut from any Agent detail header: opens the Modal Wizard directly
-    /// at Step 2 (`命名与标识`) pre-filled with the matching provider, non-colliding display name,
-    /// silent unique slug, and an unused accent color.
-    pub fn start_multi_instance_from_agent(&mut self, source_instance_id: &str) {
-        self.settings.agent_version_picker_open = false;
-        let provider = self
-            .settings
-            .agents
-            .iter()
-            .find(|a| a.id == source_instance_id)
-            .and_then(MultiInstanceProvider::from_agent)
-            .unwrap_or(MultiInstanceProvider::Claude);
-        let (suggested_id, suggested_name) = self.suggest_next_instance_identity(provider);
-        let accent = self.pick_unused_accent_color();
-
-        let mut draft = NewInstanceDraft::for_provider(provider);
-        draft.display_name_edit.replace_text(&suggested_name);
-        draft.instance_id_edit.replace_text(&suggested_id);
-        draft.accent_color = accent;
-
-        self.settings.new_instance_draft = draft;
-        self.settings.add_agent_wizard = AddAgentWizardState {
-            open: true,
-            launched_from_duplicate: true,
-            step: AddAgentWizardStep::Identity,
-            more_sources_open: false,
-            more_sources_tab: AddAgentMoreSourceTab::OfficialRegistry,
-            custom_id_open: false,
-            custom_dir_open: false,
-            created_instance_id: None,
-            awaiting_creation: false,
-        };
     }
 
     pub fn add_new_instance_env_row(&mut self) {

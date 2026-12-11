@@ -2317,7 +2317,9 @@ fn scene_wizard_step1_select_dark(s: &mut DesktopState) {
 fn scene_wizard_step2_identity_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
-    s.start_multi_instance_from_agent("antigravity");
+    s.open_add_agent_wizard();
+    s.select_new_instance_provider(crate::state::MultiInstanceProvider::Antigravity);
+    s.wizard_confirm_agent_type();
     s.settings
         .new_instance_draft
         .display_name_edit
@@ -2765,7 +2767,9 @@ fn scene_t3mi_agents_list_dark(s: &mut DesktopState) {
 fn scene_t3mi_add_instance_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
-    s.start_multi_instance_from_agent("opencode");
+    s.open_add_agent_wizard();
+    s.select_new_instance_provider(crate::state::MultiInstanceProvider::OpenCode);
+    s.wizard_advance_from_select_type();
     s.settings
         .new_instance_draft
         .display_name_edit
@@ -15143,40 +15147,46 @@ new file mode 100644
             "sample registry entries must not contain Gemini CLI or (ACP) suffix"
         );
 
-        // Both independent OpenCode instances expose multiple-instance and delete actions.
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
-            s.select_agent_instance("opencode");
-        });
-        rt.frame(0.05);
-        assert!(rt.find("agent-detail-duplicate-opencode").is_some());
-        assert!(
-            rt.find("agent-delete-opencode").is_some(),
-            "the independent OpenCode instance can be deleted"
-        );
-
-        rt.update(|s, _| {
             s.select_agent_instance("opencode-company");
         });
-        rt.frame(0.1);
-        assert!(rt.find("agent-detail-duplicate-opencode-company").is_some());
-        assert!(
-            rt.find("agent-delete-opencode-company").is_some(),
-            "Custom multi-instance must expose delete button"
-        );
+        rt.frame(0.10);
+        assert!(rt.find("agent-delete-opencode-company").is_some());
+        assert!(rt.find("agent-detail-duplicate-opencode-company").is_none());
 
-        // 4. Clicking `+ 多开` on `opencode` opens the centered Modal Wizard directly at Step 2
-        //    (`命名与标识`) pre-filled with OpenCode, `OpenCode · 2`, silent slug `opencode-2`,
-        //    and an unused accent color; breadcrumb can jump back to Step 1 (2x2 grid), and
-        //    clicking `完成添加` creates `opencode-2` and closes the modal!
-        rt.update(|s, _| {
-            s.select_agent_instance("opencode");
-        });
+        // The first Add activates the reserved OpenCode slot.
+        tap(&mut rt, "settings-add-agent-btn");
+        rt.frame(0.11);
+        tap(&mut rt, "new-instance-provider-opencode");
         rt.frame(0.12);
-        tap(&mut rt, "agent-detail-duplicate-opencode");
+        tap(&mut rt, "wizard-next-btn");
+        rt.frame(0.13);
+        assert!(!rt.state.settings.add_agent_wizard.open);
+        assert!(rt.state.settings.agents.iter().any(|agent| {
+            agent.id == "opencode-acp"
+                && agent.enabled
+                && agent.origin == Some(pigcode_protocol::AgentInstanceOrigin::BuiltinDefault)
+        }));
+
+        // Add starts a new independent instance even while the existing default is disabled.
+        rt.update(|s, _| s.toggle_agent_enabled("opencode-acp"));
+        rt.frame(0.14);
+        tap(&mut rt, "settings-add-agent-btn");
         rt.frame(0.15);
+        tap(&mut rt, "new-instance-provider-opencode");
+        rt.frame(0.16);
+        assert!(rt.find("wizard-new-independent-btn").is_none());
+        tap(&mut rt, "wizard-next-btn");
+        rt.frame(0.17);
         assert!(rt.state.settings.add_agent_wizard.open);
-        assert!(rt.state.settings.add_agent_wizard.launched_from_duplicate);
+        assert!(
+            rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|agent| { agent.id == "opencode-acp" && !agent.enabled })
+        );
         assert_eq!(
             rt.state.settings.add_agent_wizard.step,
             AddAgentWizardStep::Identity
@@ -15232,7 +15242,7 @@ new file mode 100644
             "More sources drawer must be collapsed by default on Step 1"
         );
 
-        // Advance back to Step 2 and save `opencode-2` with 1 click on `完成添加`.
+        // Return to Step 2 and save the independent `opencode-2` instance.
         tap(&mut rt, "wizard-next-btn");
         rt.frame(0.18);
         assert_eq!(
@@ -15443,22 +15453,28 @@ new file mode 100644
             );
         }
 
-        // 2. Non-multi-instance Custom/Registry agent (e.g. Goose) must NOT render `+ 多开`.
+        // The same Add entry provisions the Goose default and prepares a separate ACP instance.
         rt.update(|s, _| {
+            let goose = pigcode_protocol::domain::DefaultAgentSlot::find("goose-acp").unwrap();
             s.close_add_agent_wizard();
-            let mut goose = s.settings.agents[0].clone();
-            goose.id = "goose".into();
-            goose.agent_id = "goose".into();
-            goose.name = "Goose".into();
-            goose.origin = Some(AgentInstanceOrigin::Registry);
-            s.settings.agents.push(goose);
-            s.select_agent_instance("goose");
+            s.open_add_agent_wizard();
+            s.wizard_add_optional_agent(goose);
+            assert!(s.settings.agents.iter().any(|agent| agent.id == goose.id));
+            s.open_add_agent_wizard();
+            s.wizard_add_optional_agent(goose);
+            assert_eq!(s.settings.custom_acp.command_edit.text, "goose");
+            assert_eq!(s.settings.custom_acp.args_edit.text, "acp");
+            assert_eq!(
+                s.settings.custom_acp.preset_id.as_deref(),
+                Some("goose-acp")
+            );
+            s.save_custom_acp_draft();
         });
-        rt.frame(0.1);
-        assert!(
-            rt.find("agent-detail-duplicate-goose").is_none(),
-            "non-multi-instance agent must not render + 多开"
-        );
+        assert!(rt.state.settings.agents.iter().any(|agent| {
+            agent.id != "goose-acp"
+                && agent.preset_id.as_deref() == Some("goose-acp")
+                && agent.origin == Some(AgentInstanceOrigin::Custom)
+        }));
 
         // 3. Step 1 Official ACP Registry guards: unsupported & busy entries are no-ops,
         //    and live `AcpRegistryInstalled` closes the Step 1 wizard cleanly.
@@ -15874,17 +15890,13 @@ new file mode 100644
         );
         assert!(live.dedup_updatable_agent_ids().is_empty());
 
-        // Switching sections or opening the Add/Duplicate wizard resets agent_version_picker_open.
+        // Switching sections or opening the Add wizard resets agent_version_picker_open.
         live.settings.agent_version_picker_open = true;
         live.open_settings(SettingsSection::General);
         assert!(!live.settings.agent_version_picker_open);
         live.open_settings(SettingsSection::Agents);
         live.settings.agent_version_picker_open = true;
         live.open_add_agent_wizard();
-        assert!(!live.settings.agent_version_picker_open);
-        live.close_add_agent_wizard();
-        live.settings.agent_version_picker_open = true;
-        live.start_multi_instance_from_agent("claude");
         assert!(!live.settings.agent_version_picker_open);
         live.close_add_agent_wizard();
 

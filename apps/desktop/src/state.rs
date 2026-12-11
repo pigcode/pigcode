@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
+use pigcode_protocol::domain::DefaultAgentSlot;
 use pigcode_protocol::methods::{
     PairingStartResult, PairingViewResult, RelayViewResult, UsageSummaryResult,
 };
@@ -2384,12 +2385,10 @@ pub enum AddAgentMoreSourceTab {
     CustomCommand,
 }
 
-/// State for the centered `添加 Agent` / `新建多开实例` step-by-step modal wizard.
+/// State for the `添加 Agent` wizard.
 #[derive(Debug, Clone, Default)]
 pub struct AddAgentWizardState {
     pub open: bool,
-    /// True when launched via `+ 多开` from an existing Agent detail header.
-    pub launched_from_duplicate: bool,
     pub step: AddAgentWizardStep,
     /// Collapsible `更多来源（官方 ACP 目录 / 自定义命令）` disclosure on Step 1.
     pub more_sources_open: bool,
@@ -2464,6 +2463,13 @@ impl MultiInstanceProvider {
             Self::Antigravity => Some("antigravity-acp"),
             Self::OpenCode => Some("opencode-acp"),
         }
+    }
+
+    #[must_use]
+    pub fn default_agent_slot(self) -> Option<DefaultAgentSlot> {
+        DefaultAgentSlot::ALL
+            .into_iter()
+            .find(|slot| slot.agent_id == self.agent_id() && slot.preset_id == self.preset_id())
     }
 
     #[must_use]
@@ -3137,6 +3143,7 @@ pub struct CustomAcpDraft {
     pub open: bool,
     pub editing_instance_id: Option<String>,
     pub default_model_id: Option<String>,
+    pub preset_id: Option<String>,
     pub display_name_edit: TextEdit,
     pub command_edit: TextEdit,
     pub args_edit: TextEdit,
@@ -3159,6 +3166,7 @@ impl Default for CustomAcpDraft {
             open: false,
             editing_instance_id: None,
             default_model_id: None,
+            preset_id: None,
             display_name_edit: TextEdit::new(""),
             command_edit: TextEdit::new(""),
             args_edit: TextEdit::new(""),
