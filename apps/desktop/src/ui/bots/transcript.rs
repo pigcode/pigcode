@@ -208,37 +208,22 @@ fn build_bot_welcome_stage(
     max_w: f32,
     t: &PigcodeTheme,
 ) -> El {
-    let now_label = format!("今天 {}", Local::now().format("%H:%M"));
-    let (bubble_fill, bubble_border) = bot_bubble_colors(bot, t);
-
     if is_side_thread {
-        let mut bubble = col()
-            .key("bot-side-welcome-bubble")
-            .max_w(max_w.min(460.0))
-            .px(15.0)
-            .py(11.0)
-            .radius(18.0)
-            .fill(bubble_fill)
+        return el()
+            .key("bot-topic-empty")
+            .w_full()
+            .py(16.0)
+            .center()
             .child(
-                text("侧线程已就绪，可以直接在这里并行推进独立任务，不会打断主对话。")
-                    .font(t.ty_cv_ui)
-                    .color(t.text_primary)
+                text("发送第一条消息，开始这个话题。")
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
                     .wrap(),
             );
-        if let Some(b) = bubble_border {
-            bubble = bubble.border(0.5, b);
-        }
-        return col()
-            .key("bot-im-side-empty")
-            .w_full()
-            .gap(12.0)
-            .child(build_day_marker_row(
-                "bot-side-welcome-day".into(),
-                now_label,
-                t,
-            ))
-            .child(row().w_full().justify_start().child(bubble));
     }
+
+    let now_label = format!("今天 {}", Local::now().format("%H:%M"));
+    let (bubble_fill, bubble_border) = bot_bubble_colors(bot, t);
 
     let dismissed = state
         .bots

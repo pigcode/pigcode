@@ -2761,7 +2761,7 @@ fn build_subpage_policies(detail: Option<&BotDetail>, t: &PigcodeTheme) -> El {
                         .grow(1.0)
                         .gap(2.0)
                         .child(
-                            text("最大并发侧线程")
+                            text("最大并发话题数")
                                 .font(t.ty_ui_medium)
                                 .color(t.text_primary),
                         )
@@ -4626,20 +4626,22 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("开启新话题")
+                            text("重开主对话")
                                 .font(t.ty_ui_medium)
                                 .color(t.text_primary),
                         )
                         .child(
-                            text("归档当前主对话并以全新空白上下文开始新话题（原话题可在「历史与归档」中回访）")
-                                .font(t.ty_caption)
-                                .color(t.text_muted)
-                                .wrap(),
+                            text(
+                                "归档当前主对话，创建新的主对话。原对话可在「历史与归档」中回访。",
+                            )
+                            .font(t.ty_caption)
+                            .color(t.text_muted)
+                            .wrap(),
                         ),
                 )
                 .child(pill_secondary_btn(
                     "bot-advanced-new-chat-btn",
-                    "新话题",
+                    "重开",
                     Some(&icons::REFRESH),
                     false,
                     t,
@@ -4659,7 +4661,7 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                     .gap(8.0)
                     .child(
                         text(format!(
-                            "确定为「{}」开启新话题？当前主对话将归档保存至「历史与归档」供只读回访或恢复；SOUL、长期记忆 (MEMORY.md) 与工作项继续保留。",
+                            "确定为「{}」重开主对话？原对话会归档，可在「历史与归档」中回访或恢复。",
                             bot.name
                         ))
                         .font(t.ty_caption)
@@ -4680,7 +4682,7 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                             ))
                             .child(quiet_text_btn(
                                 "bot-advanced-clear-confirm-btn",
-                                "确认开启新话题",
+                                "确认重开",
                                 t.primary_bg,
                                 t,
                                 |s| s.start_new_bot_topic(),

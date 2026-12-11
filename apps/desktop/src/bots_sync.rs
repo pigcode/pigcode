@@ -629,13 +629,13 @@ impl DesktopState {
                         self.select_bot_thread(None);
                     }
                     self.show_toast(if archived {
-                        "已归档侧线程"
+                        "已归档话题"
                     } else {
-                        "已恢复侧线程"
+                        "已恢复话题"
                     });
                 }
                 Err(err) => {
-                    self.show_toast(format!("更新侧线程归档状态失败: {err}"));
+                    self.show_toast(format!("更新话题归档状态失败：{err}"));
                 }
             },
             BridgeEvent::BotItemsLoaded {
@@ -4392,7 +4392,7 @@ impl DesktopState {
                 .thread(&home_tid)
                 .is_some_and(|th| matches!(th.status, pigcode_protocol::ThreadStatus::Running))
         {
-            self.show_toast("当前主对话仍在运行中，请先停止或等待完成后再开启新话题");
+            self.show_toast("当前主对话正在运行。请先停止或等待完成，再重开主对话。");
             return;
         }
 
@@ -4451,7 +4451,7 @@ impl DesktopState {
             );
             self.bots.active_side_thread_id = None;
             self.load_bot_thread_draft(&(host_id, bot_id, new_tid));
-            self.show_toast("已开启新话题，原话题已归档可随时回访");
+            self.show_toast("主对话已重开，原对话已归档");
         }
     }
 

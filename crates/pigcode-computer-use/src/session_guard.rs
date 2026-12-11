@@ -1,8 +1,8 @@
 //! Session safety guardrails: single-desktop exclusive RAII lease, configurable kill-switch +
 //! hardware takeover detection, and redacted append-only JSONL audit logging.
 
-use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, hash_map::Entry};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
@@ -280,10 +280,17 @@ pub enum LeaseError {
     TargetBusy { target: String },
 }
 
+/// Identifies who currently holds the native desktop input lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopLeaseOwner {
+    User,
+    Thread(String),
+}
+
 /// Manages single-session exclusive leases per desktop target (e.g. `"direct-host"` or `"sandbox:<id>"`).
 #[derive(Debug, Clone, Default)]
 pub struct DesktopLeaseManager {
-    active_targets: Arc<Mutex<HashSet<String>>>,
+    active_targets: Arc<Mutex<HashMap<String, DesktopLeaseOwner>>>,
 }
 
 impl DesktopLeaseManager {
@@ -294,14 +301,30 @@ impl DesktopLeaseManager {
 
     /// Acquires an exclusive RAII lease for `target`, releasing automatically when dropped.
     pub fn acquire(&self, target: impl Into<String>) -> Result<DesktopLease, LeaseError> {
-        let target = target.into();
+        self.acquire_owned(target.into(), DesktopLeaseOwner::User)
+    }
+
+    pub(crate) fn acquire_for_thread(
+        &self,
+        target: &str,
+        thread_id: String,
+    ) -> Result<DesktopLease, LeaseError> {
+        self.acquire_owned(target.to_owned(), DesktopLeaseOwner::Thread(thread_id))
+    }
+
+    fn acquire_owned(
+        &self,
+        target: String,
+        owner: DesktopLeaseOwner,
+    ) -> Result<DesktopLease, LeaseError> {
         let mut guard = self
             .active_targets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.insert(target.clone()) {
+        let Entry::Vacant(entry) = guard.entry(target.clone()) else {
             return Err(LeaseError::TargetBusy { target });
-        }
+        };
+        entry.insert(owner);
         Ok(DesktopLease {
             target,
             active_targets: Arc::clone(&self.active_targets),
@@ -309,11 +332,20 @@ impl DesktopLeaseManager {
     }
 
     #[must_use]
+    pub fn owner(&self, target: &str) -> Option<DesktopLeaseOwner> {
+        self.active_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(target)
+            .cloned()
+    }
+
+    #[must_use]
     pub fn is_locked(&self, target: &str) -> bool {
         self.active_targets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(target)
+            .contains_key(target)
     }
 
     #[must_use]
@@ -330,7 +362,7 @@ impl DesktopLeaseManager {
 #[derive(Debug)]
 pub struct DesktopLease {
     target: String,
-    active_targets: Arc<Mutex<HashSet<String>>>,
+    active_targets: Arc<Mutex<HashMap<String, DesktopLeaseOwner>>>,
 }
 
 impl DesktopLease {
@@ -494,7 +526,9 @@ mod tests {
     #[test]
     fn desktop_lease_enforces_mutual_exclusion_and_raii_release() {
         let mgr = DesktopLeaseManager::new();
-        let lease = mgr.acquire("direct-host").expect("first lease");
+        let lease = mgr
+            .acquire_for_thread("direct-host", "th_1".into())
+            .expect("first lease");
         assert!(mgr.is_locked("direct-host"));
         assert_eq!(
             mgr.acquire("direct-host").unwrap_err(),
@@ -502,9 +536,14 @@ mod tests {
                 target: "direct-host".to_owned()
             }
         );
+        assert_eq!(
+            mgr.owner("direct-host"),
+            Some(DesktopLeaseOwner::Thread("th_1".into()))
+        );
         drop(lease);
         assert!(!mgr.is_locked("direct-host"));
-        assert!(mgr.acquire("direct-host").is_ok());
+        let _user_lease = mgr.acquire("direct-host").expect("user takes over");
+        assert_eq!(mgr.owner("direct-host"), Some(DesktopLeaseOwner::User));
     }
 
     #[test]

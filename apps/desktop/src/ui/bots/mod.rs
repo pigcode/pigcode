@@ -480,7 +480,7 @@ fn mount_permission_confirm_modal(state: &DesktopState, t: &PigcodeTheme, layer:
     );
 }
 
-/// Confirmation modal before `+ -> 开启新话题` rotates the Bot's main conversation to a fresh thread.
+/// Confirmation before rotating the Bot's main conversation to a fresh thread.
 fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     if !state.bots.clear_history_modal_open {
         return;
@@ -499,7 +499,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
     let dialog = col()
         .key("bot-clear-history-dialog")
         .role("dialog")
-        .label("确认开启新话题")
+        .label("确认重开主对话")
         .w(400.0)
         .max_w(440.0)
         .padding(20.0)
@@ -516,7 +516,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
                 .center_y()
                 .child(icon(&icons::REFRESH, 16.0).color(t.text_secondary))
                 .child(
-                    text("开启新话题")
+                    text("重开主对话")
                         .font(t.ty_ui_semibold)
                         .color(t.text_primary)
                         .grow(1.0),
@@ -524,7 +524,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
         )
         .child(
             text(format!(
-                "确定为「{bot_name}」开启新话题？当前主对话将归档保存到顶部「已归档」可随时回访，新话题将以全新空白上下文启动；SOUL、长期记忆 (MEMORY.md) 与工作项继续保留。"
+                "确定为「{bot_name}」重开主对话？原对话会归档，可在「历史与归档」中回访或恢复。"
             ))
             .font(t.ty_caption)
             .color(t.text_secondary)
@@ -547,7 +547,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
                 ))
                 .child(pill_primary_btn(
                     "bot-clear-history-confirm-btn",
-                    "确认开启新话题",
+                    "确认重开",
                     t,
                     |s| {
                         s.bots.clear_history_modal_open = false;
@@ -1010,7 +1010,7 @@ fn mount_create_side_task_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                             TextArea::new(&draft.prompt_edit)
                                 .plain()
                                 .label("任务指令")
-                                .placeholder("描述希望 Bot 在并行侧线程中执行的任务…")
+                                .placeholder("描述希望助手在话题中执行的任务…")
                                 .width(None)
                                 .rows(4)
                                 .on_edit(|s: &mut DesktopState| {
@@ -1088,7 +1088,7 @@ fn mount_create_side_task_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
     let dialog = col()
         .key("bot-side-task-dialog")
         .role("dialog")
-        .label("新建并行侧线程")
+        .label("新建项目话题")
         .w(440.0)
         .padding(20.0)
         .gap(14.0)
@@ -1102,7 +1102,7 @@ fn mount_create_side_task_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                 .w_full()
                 .center_y()
                 .child(
-                    text(format!("新建侧线程 · {}", bot.name))
+                    text(format!("新建项目话题 · {}", bot.name))
                         .font(t.ty_ui_semibold)
                         .color(t.text_primary)
                         .grow(1.0)
@@ -1144,7 +1144,7 @@ fn mount_create_side_task_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                     if draft.submitting {
                         "启动中…"
                     } else {
-                        "启动侧线程"
+                        "启动话题"
                     },
                     t,
                     |s| s.submit_create_side_task(),

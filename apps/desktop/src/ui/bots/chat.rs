@@ -305,7 +305,7 @@ fn build_no_bot_selected_view(t: &PigcodeTheme) -> El {
                 .color(t.text_primary),
         )
         .child(
-            text("每个 Bot 拥有独立主对话、并行隔离 Worktree 侧线程、定时例程与持久记忆")
+            text("每个助手都有自己的主对话、可并行的话题、定时例程与持久记忆")
                 .font(t.ty_caption)
                 .color(t.text_muted),
         )
@@ -468,7 +468,7 @@ fn build_chat_top_bar(
         let mut arch_btn = row()
             .key("bot-archived-popover-btn")
             .role("button")
-            .label("历史话题与归档侧线程")
+            .label("历史与归档话题")
             .cursor(t.interactive_cursor())
             .h(26.0)
             .px(8.0)
@@ -853,11 +853,11 @@ fn mount_archived_tasks_popover(
             out
         };
 
-    list_col = append_group(list_col, "历史主话题", &archived_topics, "恢复为侧线程");
+    list_col = append_group(list_col, "历史主话题", &archived_topics, "恢复为话题");
     if !archived_topics.is_empty() && !archived_sides.is_empty() {
         list_col = list_col.child(hairline(t.hairline).w_full().my(2.0));
     }
-    list_col = append_group(list_col, "已归档侧线程", &archived_sides, "恢复");
+    list_col = append_group(list_col, "已归档话题", &archived_sides, "恢复");
 
     let surface = popover::raised(&t.kit, list_col, 10.0)
         .key("bot-archived-popover")
@@ -1411,9 +1411,9 @@ fn build_archived_thread_banner(
     t: &PigcodeTheme,
 ) -> El {
     let (banner_copy, restore_label) = if is_archived_topic {
-        ("此历史主话题已归档（只读回访）", "恢复为侧线程")
+        ("此历史主话题已归档（只读回访）", "恢复为话题")
     } else {
-        ("此侧线程已归档（只读）", "恢复侧线程")
+        ("此话题已归档（只读）", "恢复话题")
     };
     let mut bar = row()
         .key("bot-archived-thread-banner")
@@ -2330,7 +2330,7 @@ fn mount_bot_composer_context_popover(
     body = body
         .child(hairline(t.hairline).w_full())
         .child(
-            text("仅请求 Agent 原生压缩以释放上下文窗口，保留全部历史消息；如需空白会话请在「+」菜单选择「开启新话题」。")
+            text("压缩上下文会保留全部历史消息。点击对话顶部的「+」可另开空白话题。")
                 .font(t.ty_small)
                 .color(t.text_muted)
                 .wrap(),

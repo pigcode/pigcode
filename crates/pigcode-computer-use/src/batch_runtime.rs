@@ -480,7 +480,10 @@ impl BatchRuntime {
         }
         // A native backend instance acts on one desktop. A caller-supplied label cannot
         // create an independent input lease for that same desktop.
-        let lease = match self.leases.acquire("direct-host") {
+        let lease = match self.leases.acquire_for_thread(
+            "direct-host",
+            normalize_visual_thread_id(&request.thread_id),
+        ) {
             Ok(lease) => lease,
             Err(err) => {
                 return build_aborted_report(

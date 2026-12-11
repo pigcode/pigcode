@@ -7,7 +7,8 @@ use crate::ui::icons;
 use crate::ui::settings::{instant_interactive, pill_secondary_btn};
 use crate::ui::theme::PigcodeTheme;
 use crate::ui::workbench::new_tab_surface_card;
-use pigcode_protocol::BotTaskState;
+use pigcode_computer_use::DesktopLeaseOwner;
+use pigcode_protocol::{BotTaskState, ThreadId};
 
 pub(crate) fn build_launcher(state: &DesktopState, t: &PigcodeTheme) -> El {
     let cards = [
@@ -385,6 +386,14 @@ pub(crate) fn build_computer(state: &DesktopState, t: &PigcodeTheme) -> El {
             .font(t.ty_ui_medium)
             .color(t.text_primary),
     );
+    if !local_host {
+        return body.key("bot-workbench-computer").child(
+            text("请在绑定主机的 Pigcode 桌面端查看画面并接管电脑。")
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+        );
+    }
     let windows = state.cua_pip.visible_windows_for_thread(&thread_id.0);
     if let Some(window) = windows
         .iter()
@@ -399,23 +408,21 @@ pub(crate) fn build_computer(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .pixels_fit(&preview.pixels, SurfaceFit::Fit),
             );
         }
-        if local_host {
-            let id = window.id.clone();
-            body = body.child(pill_secondary_btn(
-                "bot-computer-focus",
-                "聚焦目标窗口",
-                None,
-                false,
-                t,
-                move |s| {
-                    s.handle_cua_pip_action(
-                        &thread_id.0,
-                        &id,
-                        super::super::cua_pip_overlay::CuaPipAction::FocusTargetApp,
-                    );
-                },
-            ));
-        }
+        let id = window.id.clone();
+        body = body.child(pill_secondary_btn(
+            "bot-computer-focus",
+            "聚焦目标窗口",
+            None,
+            false,
+            t,
+            move |s| {
+                s.handle_cua_pip_action(
+                    &thread_id.0,
+                    &id,
+                    super::super::cua_pip_overlay::CuaPipAction::FocusTargetApp,
+                );
+            },
+        ));
     } else {
         body = body.child(
             text("等待当前话题使用电脑")
@@ -424,61 +431,74 @@ pub(crate) fn build_computer(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .wrap(),
         );
     }
-    if local_host {
-        let holding = state.bot_desktop_lease.is_some();
-        let busy = state
-            .desktop_leases
-            .as_ref()
-            .is_some_and(|leases| leases.is_locked("direct-host"));
-        body = body.child(
-            text(if holding {
-                "用户已接管"
-            } else if busy {
-                "助手正在使用电脑"
-            } else {
-                "电脑空闲"
-            })
-            .font(t.ty_caption)
-            .color(t.text_muted),
-        );
-        if !state.is_active_bot_thread_archived() {
-            body = body.child(pill_secondary_btn(
-                "bot-computer-takeover",
-                if holding {
-                    "交还控制"
-                } else {
-                    "接管电脑"
-                },
-                None,
-                holding,
-                t,
-                |s| s.toggle_bot_desktop_takeover(),
-            ));
+    let holding = state.bot_desktop_lease.is_some();
+    let owner = state
+        .desktop_leases
+        .as_ref()
+        .and_then(|leases| leases.owner("direct-host"));
+    let status = match owner {
+        Some(DesktopLeaseOwner::User) => "用户已接管".into(),
+        Some(DesktopLeaseOwner::Thread(owner)) => {
+            let bots = state.store.bots();
+            let owner = ThreadId(owner);
+            let label = bots.bots_for_host(&host_id).iter().find_map(|bot| {
+                if bot.home_thread_id.as_ref() == Some(&owner) {
+                    return Some(format!("{} · 主对话", bot.name));
+                }
+                bots.tasks_for_bot(&host_id, &bot.id)
+                    .iter()
+                    .find(|task| task.thread_id == owner)
+                    .map(|task| format!("{} · {}", bot.name, task.title))
+            });
+            let label = label.or_else(|| {
+                state
+                    .store
+                    .thread(&owner)
+                    .filter(|thread| thread.host_id == host_id)
+                    .map(|thread| thread.title.clone())
+            });
+            match label.filter(|name| !name.trim().is_empty()) {
+                Some(label) => format!("正在使用电脑 · {label}"),
+                None => "其他会话正在使用电脑".into(),
+            }
         }
-        if !captured.has_core_permissions() {
-            body = body.child(pill_secondary_btn(
-                "bot-computer-permissions",
-                "电脑权限设置",
-                None,
-                false,
-                t,
-                |s| s.open_settings(crate::state::SettingsSection::ComputerUse),
-            ));
-        }
-    }
-    if local_host {
+        None => "电脑空闲".into(),
+    };
+    body = body.child(text(status).font(t.ty_caption).color(t.text_muted).wrap());
+    if !state.is_active_bot_thread_archived() {
         body = body.child(pill_secondary_btn(
-            "bot-computer-stop",
-            if captured.kill_switch_tripped() {
-                "恢复电脑控制"
+            "bot-computer-takeover",
+            if holding {
+                "交还控制"
             } else {
-                "急停电脑控制"
+                "接管电脑"
             },
+            None,
+            holding,
+            t,
+            |s| s.toggle_bot_desktop_takeover(),
+        ));
+    }
+    if !captured.has_core_permissions() {
+        body = body.child(pill_secondary_btn(
+            "bot-computer-permissions",
+            "电脑权限设置",
             None,
             false,
             t,
-            |s| s.toggle_cua_kill_switch(),
+            |s| s.open_settings(crate::state::SettingsSection::ComputerUse),
         ));
     }
-    body.key("bot-workbench-computer")
+    body.key("bot-workbench-computer").child(pill_secondary_btn(
+        "bot-computer-stop",
+        if captured.kill_switch_tripped() {
+            "恢复电脑控制"
+        } else {
+            "急停电脑控制"
+        },
+        None,
+        false,
+        t,
+        |s| s.toggle_cua_kill_switch(),
+    ))
 }

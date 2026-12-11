@@ -58,8 +58,8 @@ pub use policy::{
     WindowsPolicyConfig,
 };
 pub use session_guard::{
-    AuditEntry, AuditLogger, DesktopLease, DesktopLeaseManager, KillSwitch, KillSwitchReason,
-    KillSwitchState,
+    AuditEntry, AuditLogger, DesktopLease, DesktopLeaseManager, DesktopLeaseOwner, KillSwitch,
+    KillSwitchReason, KillSwitchState,
 };
 pub use types::{
     AxNode, AxTreeDiff, ComputerAction, ExecutionTier, MouseButton, PasteFormat, PermissionState,
