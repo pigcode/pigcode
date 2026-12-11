@@ -365,6 +365,19 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
             "#!/bin/sh\necho opencode 1.0.0\n",
         );
     }
+    #[cfg(windows)]
+    {
+        fs::write(
+            fixture.bin_dir.join("agy.cmd"),
+            "@echo off\r\necho agy 0.9.0\r\n",
+        )
+        .expect("write Windows agy fixture");
+        fs::write(
+            fixture.bin_dir.join("opencode.cmd"),
+            "@echo off\r\necho opencode 1.0.0\r\n",
+        )
+        .expect("write Windows OpenCode fixture");
+    }
     let _saved_legacy_names = fixture
         .settings_store
         .update(|doc| {
