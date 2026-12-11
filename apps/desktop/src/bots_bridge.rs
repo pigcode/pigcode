@@ -10,8 +10,8 @@ use pigcode_protocol::{
     BotConnectorPairingListParams, BotConnectorPairingResolveParams, BotConnectorTestParams,
     BotDocReadParams, BotDocWriteParams, BotGetParams, BotLearningClearGuardsParams,
     BotLearningListParams, BotLearningReviewParams, BotListParams, BotRoutineIdParams,
-    BotRoutineListParams, BotSkillDeleteParams, BotSkillListParams, BotTopicNewParams,
-    HostDesktopActivityParams, HostId,
+    BotRoutineListParams, BotSkillDeleteParams, BotSkillListParams, HostDesktopActivityParams,
+    HostId,
 };
 use tracing::{debug, warn};
 
@@ -1500,36 +1500,6 @@ pub(crate) fn dispatch_bot_command(ctx: &mut BridgeContext, cmd: BridgeCommand) 
                 }),
             }
         }
-        BridgeCommand::BotTopicNew {
-            host_id,
-            bot_id,
-            title,
-        } => match resolve_rpc_target(ctx, &host_id) {
-            Ok(target) => {
-                let emitter = ctx.emitter.clone();
-                let hid = host_id.clone();
-                let bid = bot_id.clone();
-                drop(tokio::spawn(async move {
-                    let result = target
-                        .bot_topic_new(&BotTopicNewParams {
-                            bot_id: bid.clone(),
-                            title,
-                        })
-                        .await
-                        .map_err(|e| e.to_string());
-                    emitter.send(BridgeEvent::BotTopicCreated {
-                        host_id: hid,
-                        bot_id: bid,
-                        result,
-                    });
-                }));
-            }
-            Err(err) => ctx.emitter.send(BridgeEvent::BotTopicCreated {
-                host_id,
-                bot_id,
-                result: Err(err),
-            }),
-        },
         BridgeCommand::HostDesktopActivity {
             idle_secs,
             window_focused,

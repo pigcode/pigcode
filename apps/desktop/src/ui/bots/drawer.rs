@@ -94,7 +94,7 @@ fn drawer_page_title(page: BotDrawerPage) -> &'static str {
         BotDrawerPage::Connectors => "连接器与 Webhook",
         BotDrawerPage::Routines => "例程",
         BotDrawerPage::Items => "工作项",
-        BotDrawerPage::Permissions => "项目与排除目录",
+        BotDrawerPage::Permissions => "权限",
         BotDrawerPage::Policies => "高危与无人值守策略",
         BotDrawerPage::Advanced => "高级设置",
     }
@@ -241,7 +241,7 @@ fn build_drawer_root(
         .items_center()
         .child(avatar_trigger);
 
-    // 2. Identity fields (名称 / 称号 / 描述) inside a macOS grouped bordered card.
+    // 2. Identity fields (名称 / 描述) inside a macOS grouped bordered card.
     let identity_status = (state.bots.identity_saving || state.bots.identity_dirty).then(|| {
         text(if state.bots.identity_saving {
             "保存中…"
@@ -285,44 +285,6 @@ fn build_drawer_root(
                                     .on_key(|s: &mut DesktopState, ev, _tx| {
                                         if ev.key == Key::Enter
                                             && s.bots.name_edit.preedit().is_none()
-                                        {
-                                            s.save_bot_identity();
-                                            return true;
-                                        }
-                                        false
-                                    })
-                                    .build(&t.kit),
-                            ),
-                    ),
-            )
-            .child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .child(text("称号").font(t.ty_caption).color(t.text_muted))
-                    .child(
-                        el().w_full()
-                            .h(32.0)
-                            .px(10.0)
-                            .radius(10.0)
-                            .center_y()
-                            .fill(t.settings_input_bg)
-                            .border(0.5, t.control_border)
-                            .child(
-                                TextInput::new(&state.bots.title_edit)
-                                    .plain()
-                                    .label("Bot 称号")
-                                    .placeholder("描述你的助手做什么")
-                                    .text_style(t.ty_caption)
-                                    .height(26.0)
-                                    .width(None)
-                                    .on_edit(|s: &mut DesktopState| &mut s.bots.title_edit)
-                                    .on_change(|s: &mut DesktopState, _tx| {
-                                        s.mark_bot_identity_dirty();
-                                    })
-                                    .on_key(|s: &mut DesktopState, ev, _tx| {
-                                        if ev.key == Key::Enter
-                                            && s.bots.title_edit.preedit().is_none()
                                         {
                                             s.save_bot_identity();
                                             return true;
@@ -658,18 +620,6 @@ fn build_drawer_root(
         .key("bot-drawer-group-knowledge");
 
     // 5. Group `权限与作用域`: Permission level inline pill + Projects/Excluded + Policies.
-    let perm_pill = build_inline_choice_pill(
-        "bot-perm-level-pill",
-        &[
-            ("工作区", BotPermissionLevel::Workspace),
-            ("询问", BotPermissionLevel::Ask),
-            ("完全", BotPermissionLevel::Full),
-        ],
-        bot.permission_level,
-        t,
-        |s, target| s.request_bot_permission_level(target),
-    );
-    let linked_count = detail.map_or(0, |d| d.linked_project_ids.len());
     let policy_summary = detail.map_or_else(
         || "默认".into(),
         |d| {
@@ -688,32 +638,16 @@ fn build_drawer_root(
 
     let security_body = col()
         .w_full()
-        .child(
-            col()
-                .w_full()
-                .min_h(54.0)
-                .px(14.0)
-                .py(11.0)
-                .gap(8.0)
-                .child(
-                    col()
-                        .w_full()
-                        .gap(2.0)
-                        .child(text("权限等级").font(t.ty_ui_medium).color(t.text_primary))
-                        .child(
-                            text("提升权限将要求二次确认，收窄权限即时生效")
-                                .font(t.ty_caption)
-                                .color(t.text_muted),
-                        ),
-                )
-                .child(perm_pill),
-        )
-        .child(hairline(t.hairline).w_full())
         .child(drawer_drill_row(
             "bot-drawer-nav-permissions",
-            &icons::FOLDER,
-            "关联项目与排除目录",
-            format!("{linked_count} 个项目"),
+            &icons::SHIELD,
+            "权限",
+            match bot.permission_level {
+                BotPermissionLevel::Ask => "执行前确认",
+                BotPermissionLevel::Workspace => "工作区",
+                BotPermissionLevel::Full => "完全访问",
+            }
+            .into(),
             BotDrawerPage::Permissions,
             t,
         ))
@@ -2355,6 +2289,17 @@ fn build_subpage_permissions(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
+    let perm_pill = build_inline_choice_pill(
+        "bot-perm-level-pill",
+        &[
+            ("工作区", BotPermissionLevel::Workspace),
+            ("执行前确认", BotPermissionLevel::Ask),
+            ("完全访问", BotPermissionLevel::Full),
+        ],
+        bot.permission_level,
+        t,
+        |s, target| s.request_bot_permission_level(target),
+    );
     let linked_ids = detail
         .map(|d| d.linked_project_ids.as_slice())
         .unwrap_or(&[]);
@@ -2510,6 +2455,12 @@ fn build_subpage_permissions(
         .key("bot-subpage-permissions")
         .w_full()
         .gap(16.0)
+        .child(settings_group_section(
+            "权限等级",
+            None,
+            row().w_full().px(14.0).py(11.0).child(perm_pill),
+            t,
+        ))
         .child(proj_group)
         .child(excl_group)
 }

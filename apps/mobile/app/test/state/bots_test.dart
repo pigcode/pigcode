@@ -2003,7 +2003,7 @@ void main() {
             ),
         ];
 
-        BotTopicNewParams? capturedTopicNew;
+        BotTaskCreateParams? capturedTopicNew;
         ThreadCompactParams? capturedCompact;
         BotChannelRetryParams? capturedRetry;
 
@@ -2056,25 +2056,20 @@ void main() {
                   channels: <BotChannelSummary>[channel],
                 ).toJson(),
               );
-            case RpcMethods.botTopicNew:
-              capturedTopicNew = BotTopicNewParams.fromJson(
+            case RpcMethods.botTaskCreate:
+              capturedTopicNew = BotTaskCreateParams.fromJson(
                 req.params! as Map<String, Object?>,
               );
-              final rotatedBot = BotSummary.fromJson(<String, Object?>{
-                ...botA.toJson(),
-                'homeThreadId': 'th_home_v2',
-              });
               t.respondSuccess(
                 req.id,
-                BotTopicNewResult(
-                  bot: rotatedBot,
-                  homeThreadId: 'th_home_v2',
-                  archivedTopic: BotTaskSummary(
-                    threadId: 'th_home_v1',
+                BotTaskCreateResult(
+                  task: BotTaskSummary(
                     botId: botA.id,
                     hostId: hostId,
-                    title: '旧话题归档',
-                    state: BotTaskState.archived,
+                    threadId: 'th_side_draft',
+                    title: '新话题',
+                    state: BotTaskState.idle,
+                    hasConversation: false,
                     unread: false,
                     updatedAt: fixedTestNow.toIso8601String(),
                   ),
@@ -2171,27 +2166,28 @@ void main() {
         await container.read(botsProvider.notifier).refresh();
         await Future<void>.delayed(const Duration(milliseconds: 20));
 
-        // 1. BOT-04: startNewTopic rotates homeThreadId & archives old topic; compactThread reports noop honestly.
+        // 1. BOT-04: startNewTopic keeps the main thread permanent; compactThread reports noop honestly.
         final topicRes = await container
             .read(botsProvider.notifier)
             .startNewTopic(botA.id);
         expect(capturedTopicNew?.botId, equals(botA.id));
-        expect(topicRes?.homeThreadId, equals('th_home_v2'));
+        expect(topicRes?.threadId, equals('th_side_draft'));
+        expect(capturedTopicNew?.prompt, isEmpty);
         expect(
           container.read(botsProvider).findBot(botA.id)?.homeThreadId,
-          equals('th_home_v2'),
+          equals('th_home_v1'),
         );
         expect(
           container
               .read(botsProvider)
               .tasksForBot(botA.id)
               .any((t) => t.threadId == 'th_home_v1'),
-          isTrue,
+          isFalse,
         );
         final compactRes = await container
             .read(botsProvider.notifier)
-            .compactThread('th_home_v2');
-        expect(capturedCompact?.threadId, equals('th_home_v2'));
+            .compactThread('th_home_v1');
+        expect(capturedCompact?.threadId, equals('th_home_v1'));
         expect(compactRes?.compacted, isFalse);
         expect(compactRes?.message, equals('上下文较短，无需压缩'));
 

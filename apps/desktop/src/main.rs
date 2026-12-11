@@ -4003,6 +4003,7 @@ fn main() {
             let resolved_profile_dir = pigcode_host::HostConfig::resolve(None)
                 .unwrap_or_else(|_| pigcode_host::HostConfig::local_default())
                 .profile_dir;
+            s.local_profile_dir = Some(resolved_profile_dir.clone());
             s.workbench
                 .browser_pane
                 .attach_runtime_context(resolved_profile_dir, Arc::clone(&wake_cb));
@@ -4032,14 +4033,6 @@ fn main() {
                     Some(cua_visual_bus),
                 );
                 s.attach_host_bridge(bridge);
-            }
-            let cwd = s.workbench.files.root.clone();
-            let pty_cwd = (!cwd.as_os_str().is_empty() && cwd.is_dir()).then_some(cwd.as_path());
-            if let Some(term) = s.active_bottom_terminal_mut() {
-                match term.attach_live_pty(pty_cwd, wake_cb) {
-                    Ok(()) => s.pty_status = "本机 PTY 已就绪".into(),
-                    Err(err) => s.pty_status = format!("PTY 启动失败: {err}"),
-                }
             }
         });
     })

@@ -732,7 +732,6 @@ pub struct BotsUiState {
     pub chat_composer_edit: TextEdit,
     pub edit_bot_key: Option<(HostId, BotId)>,
     pub name_edit: TextEdit,
-    pub title_edit: TextEdit,
     pub desc_edit: TextEdit,
     pub identity_dirty: bool,
     pub identity_dirty_since: Option<Instant>,
@@ -832,8 +831,6 @@ pub struct BotsUiState {
     pub expanded_bot_skill_slugs: HashSet<(HostId, BotId, String)>,
     pub confirm_delete_skill: Option<(HostId, BotId, String)>,
     pub confirm_delete_routine: Option<(HostId, BotId, BotRoutineId, String)>,
-    pub clear_history_modal_open: bool,
-    pub starting_new_topic: bool,
     /// Pillar 1 Auto-Learning UI busy states (scoped per Host).
     pub learning_reviewing: HashSet<(HostId, BotId)>,
     pub deciding_learning_ids: HashSet<(HostId, BotLearningId)>,
@@ -886,7 +883,6 @@ impl Default for BotsUiState {
             chat_composer_edit: TextEdit::new(""),
             edit_bot_key: None,
             name_edit: TextEdit::new(""),
-            title_edit: TextEdit::new(""),
             desc_edit: TextEdit::new(""),
             identity_dirty: false,
             identity_dirty_since: None,
@@ -977,8 +973,6 @@ impl Default for BotsUiState {
             expanded_bot_skill_slugs: HashSet::new(),
             confirm_delete_skill: None,
             confirm_delete_routine: None,
-            clear_history_modal_open: false,
-            starting_new_topic: false,
             learning_reviewing: HashSet::new(),
             deciding_learning_ids: HashSet::new(),
             connector_draft: BotConnectorDraft::default(),
@@ -1070,7 +1064,6 @@ impl BotsUiState {
         self.confirm_delete_connector = None;
         self.confirm_delete_skill = None;
         self.confirm_delete_routine = None;
-        self.clear_history_modal_open = false;
         self.permission_confirm = None;
     }
 }

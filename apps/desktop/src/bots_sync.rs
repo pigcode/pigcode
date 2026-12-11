@@ -1024,8 +1024,7 @@ impl DesktopState {
             | BridgeEvent::BotChannelDeleted { .. }
             | BridgeEvent::BotChannelMessagesLoaded { .. }
             | BridgeEvent::BotChannelSent { .. }
-            | BridgeEvent::BotChannelRetried { .. }
-            | BridgeEvent::BotTopicCreated { .. }) => {
+            | BridgeEvent::BotChannelRetried { .. }) => {
                 let _ = self.try_apply_bot_bridge_event(event);
             }
             _ => {}
@@ -2983,10 +2982,8 @@ impl DesktopState {
         self.bots.reply_quote = None;
         self.bots.composer_skills.clear();
         self.bots.composer_images.clear();
-        self.bots.clear_history_modal_open = false;
         self.bots.edit_bot_key = None;
         self.bots.name_edit.replace_text("");
-        self.bots.title_edit.replace_text("");
         self.bots.desc_edit.replace_text("");
         self.bots.soul_edit.replace_text("");
         self.bots.soul_loaded_for = None;
@@ -3506,7 +3503,6 @@ impl DesktopState {
             self.bots.confirm_delete_connector = None;
             self.bots.confirm_delete_skill = None;
             self.bots.confirm_delete_routine = None;
-            self.bots.clear_history_modal_open = false;
             self.bots.soul_edit.replace_text("");
             self.bots.soul_loaded_for = None;
             self.bots.soul_dirty = false;
@@ -3619,7 +3615,6 @@ impl DesktopState {
         if force || key_changed || !self.bots.identity_dirty {
             self.bots.edit_bot_key = Some((hid, bid));
             self.bots.name_edit.replace_text(&bot.name);
-            self.bots.title_edit.replace_text(&bot.title);
             self.bots.desc_edit.replace_text(&bot.description);
             self.bots.identity_dirty = false;
         }
@@ -3652,7 +3647,6 @@ impl DesktopState {
         }
         self.bots.active_side_thread_id = side_thread_id;
         self.bots.chat_stick_bottom = true;
-        self.bots.clear_history_modal_open = false;
         self.bots.pending_question_selected.clear();
         self.bots.pending_question_custom.clear();
         self.bots.highlighted_message_key = None;
@@ -3766,9 +3760,6 @@ impl DesktopState {
         let active = self.bot_workbench.as_ref().is_some_and(|pane| {
             &pane.host_id == host && &pane.bot_id == bot && &pane.thread_id == thread
         });
-        if active {
-            self.bot_desktop_lease = None;
-        }
         let pane = self.bot_workbench.as_mut().filter(|_| active).or_else(|| {
             self.bot_workbenches
                 .get_mut(&(host.clone(), bot.clone(), thread.clone()))
@@ -3803,11 +3794,8 @@ impl DesktopState {
                 roots.extend(pane.topic_dir.clone());
             }
         };
-        if active {
-            if let Some(pane) = self.bot_workbench.take() {
-                dispose(&pane);
-            }
-            self.bot_desktop_lease = None;
+        if active && let Some(pane) = self.bot_workbench.take() {
+            dispose(&pane);
         }
         self.bot_workbenches
             .retain(|(owner_host, owner_bot, _), pane| {
@@ -3833,7 +3821,6 @@ impl DesktopState {
     }
 
     pub(crate) fn park_bot_workbench(&mut self) -> bool {
-        self.bot_desktop_lease = None;
         let Some(mut pane) = self.bot_workbench.take() else {
             return false;
         };
@@ -3931,24 +3918,8 @@ impl DesktopState {
         }
         if worktree_id.is_some() {
             panel.diff_scope = WorkbenchDiffScope::Workspace;
-            for (id, kind, title) in [
-                ("tab:diff", WorkbenchTabKind::Diff, "改动"),
-                ("tab:checkpoints", WorkbenchTabKind::Checkpoints, "检查点"),
-            ] {
-                panel.tabs.push(WorkbenchTab {
-                    id: id.into(),
-                    kind,
-                    title: title.into(),
-                    badge: None,
-                    closable: false,
-                    preview: false,
-                });
-            }
-            panel.select_tab("tab:diff");
-        } else {
-            panel.open_new_tab();
         }
-        let inspect_git = self.live_mode && worktree_id.is_some();
+        panel.open_new_tab();
         self.bot_workbench = Some(BotWorkbench {
             host_id: host_id.clone(),
             bot_id,
@@ -3966,10 +3937,6 @@ impl DesktopState {
         self.bots.clear_confirmations();
         self.close_all_bot_popovers();
         self.clamp_panes_to_content_width();
-        if inspect_git {
-            self.send_bridge(BridgeCommand::CheckpointList { host_id, thread_id });
-            self.refresh_active_diff();
-        }
         if self.host_bridge.is_some()
             && let Some(pane) = self.bot_workbench.as_ref()
         {
@@ -3991,7 +3958,6 @@ impl DesktopState {
         let (id, title) = match kind {
             WorkbenchTabKind::BotTopics => ("tab:bot-topics", "话题"),
             WorkbenchTabKind::BotSettings => ("tab:bot-settings", "助手设置"),
-            WorkbenchTabKind::BotComputer => ("tab:bot-computer", "电脑"),
             WorkbenchTabKind::Files => ("tab:files", "文件"),
             _ => return,
         };
@@ -4004,41 +3970,6 @@ impl DesktopState {
                 closable: true,
                 preview: false,
             });
-    }
-
-    pub(crate) fn toggle_bot_desktop_takeover(&mut self) {
-        if self.bot_desktop_lease.take().is_some() {
-            return;
-        }
-        let Some((host_id, thread_id)) = self.active_bot_thread_id() else {
-            return;
-        };
-        if self.local_host_id.as_ref() != Some(&host_id) || self.is_active_bot_thread_archived() {
-            return;
-        }
-        let Some(leases) = &self.desktop_leases else {
-            self.show_toast("当前主机的电脑控制尚未就绪");
-            return;
-        };
-        match leases.acquire("direct-host") {
-            Ok(lease) => {
-                self.bot_desktop_lease = Some(lease);
-                if let Some(id) = self
-                    .cua_pip
-                    .visible_windows_for_thread(&thread_id.0)
-                    .into_iter()
-                    .find(|window| window.kind == crate::state::AutomationPreviewKind::ComputerUse)
-                    .map(|window| window.id.clone())
-                {
-                    self.handle_cua_pip_action(
-                        &thread_id.0,
-                        &id,
-                        crate::ui::cua_pip_overlay::CuaPipAction::FocusTargetApp,
-                    );
-                }
-            }
-            Err(_) => self.show_toast("主机正在完成电脑操作，请稍后接管"),
-        }
     }
 
     pub(crate) fn submit_bot_topic_rename(&mut self) {
@@ -4526,89 +4457,6 @@ impl DesktopState {
         }
     }
 
-    /// Starts a genuinely clean new Main conversation topic for the selected Bot (`bot.topic.new`),
-    /// archiving the previous non-empty main conversation so it stays revisit-able across restarts
-    /// and Mobile devices while keeping SOUL, MEMORY.md, and Work Items intact.
-    pub fn start_new_bot_topic(&mut self) {
-        if self.bots.starting_new_topic {
-            return;
-        }
-        let Some((host_id, bot_id)) = self.bots.selected_bot.clone() else {
-            return;
-        };
-        if let Some(home_tid) = self
-            .store
-            .bots()
-            .bot(&host_id, &bot_id)
-            .and_then(|b| b.home_thread_id.clone())
-            && self
-                .store
-                .thread(&home_tid)
-                .is_some_and(|th| matches!(th.status, pigcode_protocol::ThreadStatus::Running))
-        {
-            self.show_toast("当前主对话正在运行。请先停止或等待完成，再重开主对话。");
-            return;
-        }
-
-        self.save_active_bot_thread_draft();
-        self.bots.clear_history_modal_open = false;
-        self.close_all_bot_popovers();
-
-        if self.host_bridge.is_some() {
-            self.bots.starting_new_topic = true;
-            self.send_bridge(BridgeCommand::BotTopicNew {
-                host_id,
-                bot_id,
-                title: None,
-            });
-        } else if let Some(mut bot) = self.store.bots().bot(&host_id, &bot_id).cloned() {
-            let old_tid = bot.home_thread_id.clone();
-            let old_has_events = old_tid
-                .as_ref()
-                .and_then(|tid| self.store.timeline(tid))
-                .is_some_and(|tl| tl.latest_seq > 0);
-            if !old_has_events {
-                self.bots.active_side_thread_id = None;
-                self.show_toast("当前已是全新的空白话题");
-                return;
-            }
-            let new_tid = ThreadId(format!("th_bot_{}", uuid::Uuid::new_v4().simple()));
-            let now = chrono::Utc::now().to_rfc3339();
-            if let Some(prev_tid) = old_tid {
-                let archived = BotTaskSummary {
-                    thread_id: prev_tid,
-                    bot_id: bot_id.clone(),
-                    host_id: host_id.clone(),
-                    title: format!("历史话题 · {}", chrono::Local::now().format("%m-%d %H:%M")),
-                    state: BotTaskState::Archived,
-                    hold_reason: None,
-                    project_id: None,
-                    worktree_id: None,
-                    routine_id: None,
-                    is_archived_topic: true,
-                    has_conversation: Some(true),
-                    unread: false,
-                    updated_at: now.clone(),
-                };
-                self.store
-                    .bots_mut()
-                    .apply_event(&host_id, &HostEvent::BotTaskChanged { task: archived });
-            }
-            bot.home_thread_id = Some(new_tid.clone());
-            bot.updated_at = now;
-            self.store.bots_mut().apply_event(
-                &host_id,
-                &HostEvent::BotChanged {
-                    bot,
-                    removed: false,
-                },
-            );
-            self.bots.active_side_thread_id = None;
-            self.load_bot_thread_draft(&(host_id, bot_id, new_tid));
-            self.show_toast("主对话已重开，原对话已归档");
-        }
-    }
-
     /// Toggles an option for a Bot thread's pending `AskUserQuestion` card (isolated from Home).
     pub fn toggle_bot_question_option(
         &mut self,
@@ -4994,7 +4842,6 @@ impl DesktopState {
             self.show_toast("Bot 名称不能为空");
             return;
         }
-        let title = self.bots.title_edit.text.trim().to_owned();
         let description = self.bots.desc_edit.text.trim().to_owned();
 
         if self.host_bridge.is_some() {
@@ -5004,12 +4851,10 @@ impl DesktopState {
             self.bots.identity_dirty_since = None;
             let mut params = empty_bot_update(bot_id);
             params.name = Some(name);
-            params.title = Some(title);
             params.description = Some(description);
             self.send_bot_update(host_id, params, Some(save_gen));
         } else if let Some(mut detail) = self.store.bots().bot_detail(&host_id, &bot_id).cloned() {
             detail.summary.name = name;
-            detail.summary.title = title;
             detail.summary.description = description;
             self.store.bots_mut().set_bot_detail(&host_id, detail);
             self.bots.identity_dirty = false;
@@ -5695,6 +5540,26 @@ impl DesktopState {
         let Some((host_id, bot_id)) = self.bots.selected_bot.clone() else {
             return;
         };
+        let blank = self
+            .store
+            .bots()
+            .tasks_for_bot(&host_id, &bot_id)
+            .iter()
+            .find(|task| {
+                task.state == BotTaskState::Idle
+                    && task.has_conversation == Some(false)
+                    && !self.bot_topic_has_conversation(task)
+                    && !self
+                        .bots
+                        .pending_bot_sends
+                        .values()
+                        .any(|send| send.thread_id == task.thread_id)
+            })
+            .map(|task| task.thread_id.clone());
+        if let Some(id) = blank {
+            self.select_bot_topic_from_list(Some(id));
+            return;
+        }
         self.close_all_bot_popovers();
         self.bots.dismiss_side_task_modal();
         self.submit_bot_topic(

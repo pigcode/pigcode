@@ -740,69 +740,6 @@ impl DesktopState {
                     }
                 }
             }
-            BridgeEvent::BotTopicCreated {
-                host_id,
-                bot_id,
-                result,
-            } => {
-                self.bots.starting_new_topic = false;
-                match result {
-                    Ok(res) => {
-                        let prev_draft_key = self
-                            .bots
-                            .active_draft_key
-                            .clone()
-                            .or_else(|| self.current_bot_draft_key());
-                        let archived_prev = res.archived_topic.is_some();
-                        let new_tid = res.home_thread_id.clone();
-                        if let Some(archived) = res.archived_topic {
-                            self.store.bots_mut().apply_event(
-                                &host_id,
-                                &HostEvent::BotTaskChanged { task: archived },
-                            );
-                        }
-                        self.store.bots_mut().apply_event(
-                            &host_id,
-                            &HostEvent::BotChanged {
-                                bot: res.bot,
-                                removed: false,
-                            },
-                        );
-                        if self.bots.selected_bot.as_ref()
-                            == Some(&(host_id.clone(), bot_id.clone()))
-                        {
-                            let new_key = (host_id.clone(), bot_id.clone(), new_tid.clone());
-                            if let Some(old_key) = prev_draft_key
-                                && old_key != new_key
-                            {
-                                self.bots.active_draft_key = Some(old_key);
-                                self.save_active_bot_thread_draft();
-                            }
-                            self.bots.active_side_thread_id = None;
-                            self.bot_workbench = None;
-                            self.bots.chat_stick_bottom = true;
-                            self.bots.highlighted_message_key = None;
-                            self.load_bot_thread_draft(&new_key);
-                            self.persist_ui_prefs();
-                            if self.host_bridge.is_some() {
-                                self.send_bridge(BridgeCommand::ThreadOpen {
-                                    host_id,
-                                    thread_id: new_tid,
-                                    after_seq: None,
-                                });
-                            }
-                        }
-                        self.show_toast(if archived_prev {
-                            "已开启新话题，原主对话已归档至「已归档」可随时回访"
-                        } else {
-                            "当前已是全新的空白话题"
-                        });
-                    }
-                    Err(err) => {
-                        self.show_toast(format!("开启新话题失败: {err}"));
-                    }
-                }
-            }
             other => return Some(other),
         }
         None
@@ -2483,7 +2420,6 @@ impl DesktopState {
         self.bots.confirm_delete_skill = None;
         self.bots.confirm_delete_routine = None;
         self.bots.permission_confirm = None;
-        self.bots.clear_history_modal_open = false;
         self.bots.channel_stick_bottom = true;
         self.close_all_bot_popovers();
         if changed {

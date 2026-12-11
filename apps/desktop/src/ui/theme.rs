@@ -797,7 +797,6 @@ pub struct PigcodeTheme {
     pub ring_bg: Color,
     pub frost_veil: Color,
     pub search_bg: Color,
-    pub search_hover: Color,
     pub rail_hover: Color,
     pub rail_active: Color,
     // Unified content surfaces
@@ -991,19 +990,6 @@ impl PigcodeTheme {
             hex_rgba(0xFF, 0xFF, 0xFF, 0.52)
         } else {
             hex_rgba(0xFF, 0xFF, 0xFF, 0.72)
-        };
-        let search_hover = if dark {
-            if window_glass {
-                hex_rgba(0xFF, 0xFF, 0xFF, 0.10)
-            } else if is_default_surfaces {
-                hex_rgb(0x24, 0x24, 0x24)
-            } else {
-                hex_rgba(0xFF, 0xFF, 0xFF, 0.095)
-            }
-        } else if window_glass {
-            hex_rgba(0xFF, 0xFF, 0xFF, 0.78)
-        } else {
-            hex_rgba(0xFF, 0xFF, 0xFF, 0.92)
         };
         let rail_hover = if dark {
             if window_glass {
@@ -1604,7 +1590,6 @@ impl PigcodeTheme {
             ring_bg,
             frost_veil,
             search_bg,
-            search_hover,
             rail_hover,
             rail_active,
             content_bg,

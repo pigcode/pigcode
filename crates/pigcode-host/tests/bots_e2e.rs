@@ -10661,7 +10661,7 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         BotChannelMessagesResult, BotChannelRetryParams, BotChannelRetryResult,
         BotChannelSendParams, BotChannelSendResult, BotDocReadParams, BotDocReadResult,
         BotTaskCreateParams, BotTaskCreateResult, BotTaskListParams, BotTaskListResult,
-        BotTaskState, BotTopicNewParams, BotTopicNewResult,
+        BotTopicNewParams, BotTopicNewResult,
     };
     use pigcode_protocol::domain::ProjectId;
     use pigcode_protocol::methods::{ThreadEventsParams, ThreadEventsResult};
@@ -10927,7 +10927,7 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         .await;
 
     // -----------------------------------------------------------------------
-    // BOT-04: `bot.topic.new` idempotency, real home thread rotation, archive,
+    // BOT-04: independent, idempotent side topics, stable main conversation,
     //         SOUL/MEMORY preservation, and Mobile RPC parity
     // -----------------------------------------------------------------------
     // 4a. Calling `bot.topic.new` on an EMPTY main thread is idempotent (no empty archive trash).
@@ -10952,7 +10952,7 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
             .expect("known run")
     };
 
-    // 4b. Send a real message into `bot_a_home_v1`, then rotate after the run settles.
+    // 4b. Send a real message into `bot_a_home_v1`, then open another topic after the run settles.
     let home_run: RunStartResult = call_desktop_ok(
         &runtime,
         shared::RUN_START,
@@ -10984,12 +10984,13 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         }),
     )
     .await;
-    assert_ne!(rotated.home_thread_id, bot_a_home_v1);
-    let archived = rotated
-        .archived_topic
-        .expect("previous non-empty main thread must be archived");
-    assert_eq!(archived.thread_id, bot_a_home_v1);
-    assert_eq!(archived.state, BotTaskState::Archived);
+    assert_eq!(rotated.home_thread_id, bot_a_home_v1);
+    assert!(rotated.archived_topic.is_none());
+    assert_eq!(
+        rotated.topic.as_ref().unwrap().thread_id,
+        noop_topic.topic.as_ref().unwrap().thread_id
+    );
+    assert_ne!(rotated.topic.as_ref().unwrap().thread_id, bot_a_home_v1);
 
     // Old topic events remain revisit-able and SOUL/MEMORY remain intact!
     let old_events: ThreadEventsResult = call_desktop_ok(
@@ -11015,10 +11016,10 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
     )
     .await;
     assert!(
-        tasks_with_archived
+        !tasks_with_archived
             .tasks
             .iter()
-            .any(|t| t.thread_id == bot_a_home_v1 && t.state == BotTaskState::Archived)
+            .any(|t| t.thread_id == bot_a_home_v1)
     );
     let soul: BotDocReadResult = call_desktop_ok(
         &runtime,

@@ -756,14 +756,14 @@ pub(crate) async fn bot_channel_retry(inner: &DesktopRpcInner, params: Option<Va
     encode_result(&result)
 }
 
-/// `bot.topic.new` — rotates a Bot's main conversation to a fresh empty thread while archiving
+/// `bot.topic.new` — opens a side topic while preserving
 /// the previous non-empty main conversation so it stays revisit-able.
 pub(crate) async fn bot_topic_new(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
     let parsed: BotTopicNewParams = decode_required_params(params)?;
     require_non_empty_id(&parsed.bot_id.0, "botId")?;
     let service = require_bot_service(inner)?;
     let result = service
-        .start_new_bot_topic(parsed)
+        .start_new_bot_topic(parsed, "desktop")
         .await
         .map_err(map_bot_error)?;
     encode_result(&result)

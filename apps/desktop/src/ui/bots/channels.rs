@@ -53,23 +53,20 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         .bots()
         .channel_messages(&channel.host_id, &channel.id);
 
-    let drawer_open = state.show_workbench();
-    let mut settings_btn = el()
-        .key("bot-channel-drawer-btn")
-        .role("button")
-        .label("切换群聊工作台")
-        .help("切换群聊工作台")
-        .cursor(t.interactive_cursor())
-        .size(26.0, 26.0)
-        .radius(6.0)
-        .center()
-        .on_press(|s: &mut DesktopState| s.toggle_workbench())
-        .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_primary));
-    if drawer_open {
-        settings_btn = settings_btn.fill(t.selected);
-    } else {
-        settings_btn = settings_btn.hover(t.hover).press(t.selected);
-    }
+    let settings_btn = (!state.show_workbench()).then(|| {
+        el().key("bot-channel-drawer-btn")
+            .role("button")
+            .label("打开群聊工作台")
+            .help("打开群聊工作台")
+            .cursor(t.interactive_cursor())
+            .size(26.0, 26.0)
+            .radius(6.0)
+            .center()
+            .on_press(|s: &mut DesktopState| s.toggle_workbench())
+            .child(icon(&icons::PANEL_RIGHT, 16.0).color(t.text_primary))
+            .hover(t.hover)
+            .press(t.selected)
+    });
 
     let header = row()
         .key("bot-channel-header")
@@ -94,7 +91,7 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
                 .color(t.text_muted),
         )
         .child(el().grow(1.0))
-        .child(instant_interactive(settings_btn));
+        .children(settings_btn.map(instant_interactive));
 
     // 2. Scrollable Multi-Bot IM Bubble Stream.
     let full_width = state.appearance.full_width_page;

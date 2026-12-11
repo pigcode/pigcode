@@ -80,13 +80,21 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 
     // Animated sidebar container (stays mounted so collapse/expand glides in sync with main pane).
     let sidebar_shell = el()
-        .key("sidebar-shell")
+        .key(if state.nav == PrimaryNav::Usage {
+            "usage-sidebar-shell"
+        } else {
+            "sidebar-shell"
+        })
         .w(if show_sidebar {
             state.sidebar_width
         } else {
             0.0
         })
-        .min_w(0.0)
+        .min_w(if show_sidebar {
+            crate::state::SIDEBAR_MIN_W
+        } else {
+            0.0
+        })
         .h_full()
         .clip_rounded(0.0)
         .opacity(if show_sidebar { 1.0 } else { 0.0 })
@@ -207,7 +215,11 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             .a11y_hidden()
     };
     let splitter_track = row()
-        .key("content-splitter-track")
+        .key(if state.nav == PrimaryNav::Usage {
+            "usage-splitter-track"
+        } else {
+            "content-splitter-track"
+        })
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .child(
             el().key("splitter-spacer-sidebar")

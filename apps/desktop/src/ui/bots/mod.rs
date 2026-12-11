@@ -50,7 +50,6 @@ pub fn build_bots_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
 
 pub(super) fn mount_dialogs(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     mount_permission_confirm_modal(state, t, layer);
-    mount_clear_history_confirm_modal(state, t, layer);
     mount_create_side_task_modal(state, t, layer);
     channels::mount_create_channel_modal(state, t, layer);
 }
@@ -282,10 +281,6 @@ pub(crate) fn handle_bots_escape(state: &mut DesktopState) -> bool {
         state.bots.dismiss_create_bot_modal();
         return true;
     }
-    if state.bots.clear_history_modal_open {
-        state.bots.clear_history_modal_open = false;
-        return true;
-    }
     if state.bots.permission_confirm.is_some() {
         state.bots.permission_confirm = None;
         return true;
@@ -454,89 +449,6 @@ fn mount_permission_confirm_modal(state: &DesktopState, t: &PigcodeTheme, layer:
 
     layer.push(
         el().key("bot-perm-confirm-wrap")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .center()
-            .child(dialog),
-    );
-}
-
-/// Confirmation before rotating the Bot's main conversation to a fresh thread.
-fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
-    if !state.bots.clear_history_modal_open {
-        return;
-    }
-    let bot_name = state
-        .selected_bot_summary()
-        .map(|b| b.name.clone())
-        .unwrap_or_else(|| "当前 Bot".to_owned());
-    let scrim_alpha = if t.dark { 0.56 } else { 0.34 };
-    layer.push(
-        scrim::<DesktopState>("bot-clear-history-scrim", |s| {
-            s.bots.clear_history_modal_open = false;
-        })
-        .fill(Color::BLACK.alpha(scrim_alpha)),
-    );
-    let dialog = col()
-        .key("bot-clear-history-dialog")
-        .role("dialog")
-        .label("确认重开主对话")
-        .w(400.0)
-        .max_w(440.0)
-        .padding(20.0)
-        .gap(14.0)
-        .radius(14.0)
-        .fill(t.elevated_bg)
-        .border(0.5, t.control_border)
-        .box_shadow(t.overlay_shadow_key)
-        .on_press(|_: &mut DesktopState| {})
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&icons::REFRESH, 16.0).color(t.text_secondary))
-                .child(
-                    text("重开主对话")
-                        .font(t.ty_ui_semibold)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                ),
-        )
-        .child(
-            text(format!(
-                "确定为「{bot_name}」重开主对话？原对话会归档，可在右侧话题列表中查看或恢复。"
-            ))
-            .font(t.ty_caption)
-            .color(t.text_secondary)
-            .wrap(),
-        )
-        .child(hairline(t.hairline).w_full())
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .center_y()
-                .child(pill_secondary_btn(
-                    "bot-clear-history-cancel-btn",
-                    "取消",
-                    None,
-                    false,
-                    t,
-                    |s| s.bots.clear_history_modal_open = false,
-                ))
-                .child(pill_primary_btn(
-                    "bot-clear-history-confirm-btn",
-                    "确认重开",
-                    t,
-                    |s| {
-                        s.bots.clear_history_modal_open = false;
-                        s.start_new_bot_topic();
-                    },
-                )),
-        );
-    layer.push(
-        el().key("bot-clear-history-wrap")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .center()
             .child(dialog),

@@ -82,7 +82,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         .role("button")
         .label("自定义侧栏")
         .help("自定义侧栏")
-        .size(22.0, 22.0)
+        .size(26.0, 26.0)
         .radius(6.0)
         .center()
         .cursor(t.interactive_cursor())
@@ -95,7 +95,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
             s.sidebar_menu_open = !s.sidebar_menu_open;
         })
         .child(
-            icon(&icons::SLIDERS, 13.0).color(if state.sidebar_menu_open || filter_active {
+            icon(&icons::SLIDERS, 16.0).color(if state.sidebar_menu_open || filter_active {
                 t.text_primary
             } else {
                 t.text_muted
@@ -231,26 +231,35 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                 let empty_projects = col()
                     .key("sidebar-empty-projects")
                     .w_full()
-                    .px(10.0)
-                    .py(12.0)
-                    .gap(8.0)
-                    .child(text("还没有项目").font(t.ty_caption).color(t.text_muted))
+                    .px(4.0)
+                    .py(5.0)
                     .child(
                         row()
                             .key("sidebar-empty-add-project")
                             .role("button")
-                            .h(28.0)
+                            .label("添加项目文件夹")
+                            .w_full()
+                            .min_w(0.0)
+                            .min_h(46.0)
                             .px(10.0)
-                            .gap(6.0)
+                            .gap(9.0)
                             .center_y()
-                            .radius(7.0)
+                            .radius(9.0)
+                            .fill(t.field_bg)
                             .cursor(t.interactive_cursor())
-                            .border(0.5, t.control_border)
                             .hover(t.hover)
                             .press(t.selected)
                             .on_press(|s: &mut DesktopState| s.pick_and_add_project())
-                            .child(icon(&icons::FOLDER_PLUS, 13.0).color(t.text_secondary))
-                            .child(text("添加项目文件夹").font(t.ty_caption).color(t.text_body)),
+                            .child(icon(&icons::FOLDER, 17.0).color(t.text_secondary))
+                            .child(
+                                text("添加项目文件夹")
+                                    .font(t.ty_caption)
+                                    .color(t.text_secondary)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .truncate(),
+                            )
+                            .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(t.text_muted)),
                     );
                 list_groups = list_groups.child(empty_projects);
             }
@@ -1955,14 +1964,14 @@ fn small_icon_btn(
         .role("button")
         .label(a11y)
         .help(a11y)
-        .size(22.0, 22.0)
+        .size(26.0, 26.0)
         .radius(6.0)
         .center()
         .cursor(t.interactive_cursor())
         .fill(Color::TRANSPARENT)
         .hover(t.hover)
         .press(t.selected)
-        .child(icon(glyph, 13.0).color(t.text_muted))
+        .child(icon(glyph, 16.0).color(t.text_muted))
 }
 
 /// Custom floating「自定义侧栏」popover matching `pigcode/pigcode-electron`'s `sidebar-menu.tsx`:

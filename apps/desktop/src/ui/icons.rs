@@ -58,14 +58,14 @@ pub static SIDEBAR_LEFT: Icon = Icon {
 pub static PANEL_RIGHT: Icon = Icon {
     name: "pigcode-panel-right",
     view: 24.0,
-    body: r#"<rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M15 4V20" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
+    body: r#"<rect x="2.75" y="4" width="18.5" height="16" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16.8 7.5v9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 };
 
 /// Topbar: toggle bottom terminal drawer
 pub static PANEL_BOTTOM: Icon = Icon {
     name: "pigcode-panel-bottom",
     view: 24.0,
-    body: r#"<rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M3 15H21" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
+    body: r#"<rect x="2.5" y="4" width="19" height="16" rx="3.3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m6.4 8.8 3 2.9-3 2.9m5.7.3h4.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 pub static SEARCH: Icon = Icon {
@@ -89,7 +89,7 @@ pub static CLOCK: Icon = Icon {
 pub static SLIDERS: Icon = Icon {
     name: "pigcode-sliders",
     view: 24.0,
-    body: r#"<path d="M4 7H9M13 7H20M4 17H15M19 17H20M9 5V9M15 15V19" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#,
+    body: r#"<path d="M3 7.8h3.3m4.8 0H21M3 16.2h10m4.9 0H21" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><g fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="8.7" cy="7.8" r="2.4"/><circle cx="15.4" cy="16.2" r="2.4"/></g>"#,
 };
 
 pub static FOLDER: Icon = Icon {
@@ -101,7 +101,7 @@ pub static FOLDER: Icon = Icon {
 pub static FOLDER_PLUS: Icon = Icon {
     name: "pigcode-folder-plus",
     view: 24.0,
-    body: r#"<path d="M3.5 7C3.5 5.9 4.4 5 5.5 5H9.5L11.5 7.5H18.5C19.6 7.5 20.5 8.4 20.5 9.5V17.5C20.5 18.6 19.6 19.5 18.5 19.5H5.5C4.4 19.5 3.5 18.6 3.5 17.5V7Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M12 11V16M9.5 13.5H14.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#,
+    body: r#"<path d="M2.8 7.1c0-1.25 1-2.25 2.25-2.25h4.4l2.3 2.5h7.1c1.3 0 2.35 1.05 2.35 2.35v7.6c0 1.3-1.05 2.35-2.35 2.35H5.05a2.25 2.25 0 0 1-2.25-2.25z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/><path d="M12 10.5v6m-3-3h6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#,
 };
 
 pub static FILE: Icon = Icon {

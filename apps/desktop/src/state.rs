@@ -58,13 +58,13 @@ pub const RAIL_COLLAPSED_W: f32 = 48.0;
 pub const RAIL_EXPANDED_W: f32 = 176.0;
 pub const RAIL_SNAP_THRESHOLD: f32 = 110.0;
 pub const SIDEBAR_DEFAULT_W: f32 = 260.0;
-pub const SIDEBAR_MIN_W: f32 = 190.0;
+pub const SIDEBAR_MIN_W: f32 = 220.0;
 pub const SIDEBAR_MAX_W: f32 = 400.0;
 pub const WORKBENCH_DEFAULT_W: f32 = 420.0;
 /// Default right workbench expansion ratio (45% of available content width).
 pub const WORKBENCH_DEFAULT_RATIO: f32 = 0.45;
 pub const WORKBENCH_DEFAULT_MIN_EXPANDED_W: f32 = 520.0;
-pub const WORKBENCH_MIN_W: f32 = 240.0;
+pub const WORKBENCH_MIN_W: f32 = 300.0;
 pub const WORKBENCH_MAXIMIZE_SNAP_MARGIN: f32 = 160.0;
 pub const MAIN_MIN_W: f32 = 340.0;
 pub const BOT_DRAWER_W: f32 = 320.0;
@@ -1246,7 +1246,6 @@ pub enum WorkbenchTabKind {
     Checkpoints,
     BotTopics,
     BotSettings,
-    BotComputer,
 }
 
 /// Scope for the right workbench `改动` (Diff) tab: strictly the current thread/session's
@@ -6394,11 +6393,9 @@ pub struct DesktopState {
     pub channel_workbench: WorkbenchState,
     pub bot_topic_rename: Option<(ThreadId, TextEdit)>,
     pub desktop_leases: Option<pigcode_computer_use::DesktopLeaseManager>,
-    pub bot_desktop_lease: Option<pigcode_computer_use::DesktopLease>,
     pub selected_bot_topics: HashMap<(HostId, pigcode_protocol::BotId), ThreadId>,
     pub terminal_drawer_open: bool,
     pub terminal_drawer_frac: f32,
-    pub pty_status: String,
     pub wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     pub focus_window_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     pub window_size: [f32; 2],
@@ -6931,11 +6928,9 @@ impl Default for DesktopState {
             channel_workbench: WorkbenchState::empty_live(),
             bot_topic_rename: None,
             desktop_leases: None,
-            bot_desktop_lease: None,
             selected_bot_topics: HashMap::new(),
             terminal_drawer_open: true,
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
-            pty_status: "Headless 确定性仿真器".into(),
             wake_cb: None,
             focus_window_cb: None,
             window_size: [1360.0, 860.0],
@@ -7195,11 +7190,9 @@ impl DesktopState {
             channel_workbench: WorkbenchState::empty_live(),
             bot_topic_rename: None,
             desktop_leases: None,
-            bot_desktop_lease: None,
             selected_bot_topics: HashMap::new(),
             terminal_drawer_open: false,
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
-            pty_status: "正在启动本机 PTY…".into(),
             wake_cb: None,
             focus_window_cb: None,
             window_size: [1360.0, 860.0],
@@ -8069,7 +8062,48 @@ impl DesktopState {
             .collect()
     }
 
+    /// Before a project exists the desktop has one local draft workspace shared by
+    /// its file browser and terminals. It is outside the project list.
+    fn prepare_home_tool_workspace(&mut self) -> bool {
+        if !self.live_mode
+            || self.nav != PrimaryNav::Home
+            || !matches!(self.home_view, HomeView::NewThread)
+            || self
+                .selected_project_id
+                .as_deref()
+                .is_some_and(|id| self.project_by_id(id).is_some())
+        {
+            return true;
+        }
+        if self.is_active_workspace_remote() {
+            self.show_toast("请先在远程主机选择项目");
+            return false;
+        }
+        let Some(dir) = self
+            .local_profile_dir
+            .as_ref()
+            .map(|dir| dir.join("draft-workspace"))
+        else {
+            // The launcher can open while the local host is connecting.
+            return true;
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.show_toast(format!("无法打开草稿工作区：{err}"));
+            return false;
+        }
+        if self.workbench.switch_workspace_root_deferred_diff(dir) {
+            self.workbench.files.root_name = "草稿工作区".into();
+            self.workspace_is_git = false;
+            self.workspace_branches.clear();
+            self.selected_branch.clear();
+        }
+        true
+    }
+
     pub fn open_new_bottom_terminal(&mut self) -> usize {
+        if !self.prepare_home_tool_workspace() {
+            return 0;
+        }
         let seq = self.next_bottom_terminal_seq;
         self.next_bottom_terminal_seq += 1;
         let light = self.theme_mode != ThemeMode::Dark;
@@ -8077,8 +8111,12 @@ impl DesktopState {
         let mut term = TerminalViewState::default();
         term.set_light_theme(light);
         term.cwd_name = self.workbench.files.root_name.clone();
-        if let Some(cb) = self.wake_cb.clone() {
-            drop(term.attach_live_pty(Some(&cwd), cb));
+        if let Some(cb) = self.wake_cb.clone()
+            && cwd.is_dir()
+            && let Err(err) = term.attach_live_pty(Some(&cwd), cb)
+        {
+            self.show_toast(format!("无法打开终端：{err}"));
+            return 0;
         }
         self.bottom_terminals.push(BottomTerminalTab {
             seq,
@@ -8119,9 +8157,30 @@ impl DesktopState {
     }
 
     pub fn toggle_terminal_drawer(&mut self) {
-        self.terminal_drawer_open = !self.terminal_drawer_open;
-        if self.terminal_drawer_open && self.bottom_terminals.is_empty() {
-            let _ = self.open_new_bottom_terminal();
+        if self.terminal_drawer_open {
+            self.terminal_drawer_open = false;
+            return;
+        }
+        if !self.prepare_home_tool_workspace() {
+            return;
+        }
+        let cwd = self.workbench.files.root.clone();
+        if self.bottom_terminals.is_empty() {
+            self.open_new_bottom_terminal();
+        } else {
+            self.terminal_drawer_open = true;
+            if self.live_mode
+                && let Some(wake) = self.wake_cb.clone()
+                && let Some(term) = self.active_bottom_terminal_mut()
+                && matches!(
+                    term.backend,
+                    crate::terminal_view::TerminalBackend::InMemory(_)
+                )
+                && cwd.is_dir()
+                && let Err(err) = term.attach_live_pty(Some(&cwd), wake)
+            {
+                self.show_toast(format!("无法打开终端：{err}"));
+            }
         }
     }
 
@@ -8155,7 +8214,6 @@ impl DesktopState {
                 panel.open = false;
                 panel.maximized = false;
                 panel.browser_pane.handle_focus_change(false);
-                self.bot_desktop_lease = None;
             } else {
                 self.open_bot_workbench();
             }
@@ -8169,6 +8227,9 @@ impl DesktopState {
             self.workbench.full_view_chat.answer_bubble = None;
             self.workbench.browser_pane.handle_focus_change(false);
         } else {
+            if !self.prepare_home_tool_workspace() {
+                return;
+            }
             self.workbench.open = true;
             if self.workbench.tabs.is_empty() {
                 self.workbench.open_new_tab();
@@ -8320,6 +8381,9 @@ impl DesktopState {
     }
 
     pub fn open_new_workbench_terminal(&mut self) -> usize {
+        if !self.prepare_home_tool_workspace() {
+            return 0;
+        }
         let light = self.theme_mode != ThemeMode::Dark;
         let cwd = if self.nav == PrimaryNav::Bots {
             self.open_bot_workbench();
@@ -8367,6 +8431,25 @@ impl DesktopState {
     }
 
     pub fn reopen_last_closed_workbench_tab(&mut self) {
+        if self.nav == PrimaryNav::Bots {
+            let Some(last) = self.current_workbench().recently_closed.last().cloned() else {
+                return;
+            };
+            if matches!(last.kind, WorkbenchTabKind::Terminal(_)) {
+                if self.is_active_bot_thread_archived() {
+                    return;
+                }
+                self.current_workbench_mut().recently_closed.pop();
+                self.open_new_workbench_terminal();
+            } else {
+                self.current_workbench_mut().recently_closed.pop();
+                self.current_workbench_mut().open_or_replace_new_tab(last);
+            }
+            return;
+        }
+        if !self.prepare_home_tool_workspace() {
+            return;
+        }
         let light = self.theme_mode != ThemeMode::Dark;
         let cwd = self.workbench.files.root.clone();
         let wake = self.wake_cb.clone();
@@ -8628,7 +8711,6 @@ impl DesktopState {
         if self.bots.identity_dirty
             && !self.bots.identity_saving
             && self.bots.name_edit.preedit().is_none()
-            && self.bots.title_edit.preedit().is_none()
             && self.bots.desc_edit.preedit().is_none()
             && let Some(dirty_at) = self.bots.identity_dirty_since
             && now.duration_since(dirty_at) >= Duration::from_millis(450)

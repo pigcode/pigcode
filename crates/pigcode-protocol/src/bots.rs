@@ -1890,8 +1890,7 @@ pub struct BotChannelDispatchChangedParams {
     pub dispatch: BotChannelDispatch,
 }
 
-/// Parameters for `bot.topic.new`: rotates a Bot's main conversation to a fresh clean thread
-/// while archiving the previous non-empty main conversation so it remains revisit-able.
+/// Opens a side topic of an assistant with a permanent main conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BotTopicNewParams {
@@ -1907,6 +1906,9 @@ pub struct BotTopicNewResult {
     pub bot: BotSummary,
     pub home_thread_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<BotTaskSummary>,
+    /// Archived main threads reported by older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_topic: Option<BotTaskSummary>,
 }
 
@@ -1921,7 +1923,7 @@ impl BotTopicNewResult {
                 .last_preview
                 .as_deref()
                 .map(sanitize_host_paths_for_mobile);
-            if let Some(ref mut topic) = out.archived_topic {
+            for topic in out.topic.iter_mut().chain(out.archived_topic.iter_mut()) {
                 topic.title = sanitize_host_paths_for_mobile(&topic.title);
                 topic.hold_reason = topic
                     .hold_reason

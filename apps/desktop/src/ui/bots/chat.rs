@@ -607,27 +607,22 @@ fn build_chat_top_bar(
         t,
         layer,
     );
-    let panel = state.show_workbench();
-    let mut toggle = el()
-        .key("bot-workbench-toggle")
-        .role("button")
-        .label(if panel {
-            "收起助手工作台"
-        } else {
-            "打开助手工作台"
-        })
-        .help("切换右侧工作台")
-        .cursor(t.interactive_cursor())
-        .size(26.0, 26.0)
-        .radius(6.0)
-        .center()
-        .on_press(|s: &mut DesktopState| s.toggle_workbench())
-        .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_primary));
-    if panel {
-        toggle = toggle.fill(t.selected);
-    } else {
-        toggle = toggle.hover(t.hover).press(t.selected);
-    }
+    let toggle = (!state.show_workbench()).then(|| {
+        instant_interactive(
+            el().key("bot-workbench-toggle")
+                .role("button")
+                .label("打开助手工作台")
+                .help("打开右侧工作台")
+                .cursor(t.interactive_cursor())
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| s.toggle_workbench())
+                .child(icon(&icons::PANEL_RIGHT, 16.0).color(t.text_secondary)),
+        )
+    });
     row()
         .key("bots-chat-topbar")
         .w_full()
@@ -642,7 +637,7 @@ fn build_chat_top_bar(
         .child(add)
         .child(el().grow(1.0).min_w(0.0))
         .child(model)
-        .child(instant_interactive(toggle))
+        .children(toggle)
 }
 
 pub(super) fn build_estop_banner(host_id: &HostId, reason: Option<&str>, t: &PigcodeTheme) -> El {

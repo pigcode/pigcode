@@ -5170,7 +5170,7 @@
       "type": "object"
     },
     "BotTopicNewParams": {
-      "description": "Parameters for `bot.topic.new`: rotates a Bot's main conversation to a fresh clean thread\nwhile archiving the previous non-empty main conversation so it remains revisit-able.",
+      "description": "Opens a side topic of an assistant with a permanent main conversation.",
       "properties": {
         "botId": {
           "$ref": "#/$defs/BotId"
@@ -5198,13 +5198,24 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Archived main threads reported by older hosts."
         },
         "bot": {
           "$ref": "#/$defs/BotSummary"
         },
         "homeThreadId": {
           "$ref": "#/$defs/ThreadId"
+        },
+        "topic": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotTaskSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

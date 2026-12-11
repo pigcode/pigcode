@@ -535,7 +535,12 @@ pub(crate) fn build_main_layout_controls(state: &DesktopState, t: &PigcodeTheme)
         .key("panel-terminal-toggle")
         .role("button")
         .label("切换底部终端")
-        .help("切换底部终端")
+        .help(if cfg!(target_os = "macos") {
+            "切换终端 ⌘J"
+        } else {
+            "切换终端 Ctrl+J"
+        })
+        .cursor(t.interactive_cursor())
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
@@ -547,7 +552,7 @@ pub(crate) fn build_main_layout_controls(state: &DesktopState, t: &PigcodeTheme)
         .on_press(|s: &mut DesktopState| {
             s.toggle_terminal_drawer();
         })
-        .child(icon(&icons::PANEL_BOTTOM, 14.5).color(if term_open {
+        .child(icon(&icons::PANEL_BOTTOM, 16.0).color(if term_open {
             t.text_primary
         } else {
             t.text_secondary
@@ -568,6 +573,7 @@ pub(crate) fn build_main_layout_controls(state: &DesktopState, t: &PigcodeTheme)
             .role("button")
             .label("打开右侧工作台")
             .help("打开右侧工作台")
+            .cursor(t.interactive_cursor())
             .size(26.0, 26.0)
             .radius(6.0)
             .center()
@@ -577,7 +583,7 @@ pub(crate) fn build_main_layout_controls(state: &DesktopState, t: &PigcodeTheme)
             .on_press(|s: &mut DesktopState| {
                 s.toggle_workbench();
             })
-            .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_secondary));
+            .child(icon(&icons::PANEL_RIGHT, 16.0).color(t.text_secondary));
         group = group.child(right_btn);
     }
 

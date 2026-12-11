@@ -433,6 +433,21 @@ pub(crate) fn update_thread_in_tx(
     })?;
 
     let now = now_utc_iso8601();
+    if patch.title.is_some() || patch.archived == Some(true) {
+        let permanent: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE home_thread_id=?1)",
+            [&id.0],
+            |row| row.get(0),
+        )?;
+        if permanent {
+            return Err(StorageError::InvalidInput(
+                "助手主对话常驻，名称跟随助手。".into(),
+            ));
+        }
+        if patch.title.is_some() {
+            tx.execute("UPDATE threads SET bot_title_source='user' WHERE id=?1 AND thread_kind='bot-side-task'", [&id.0])?;
+        }
+    }
     let title = patch.title.unwrap_or_else(|| existing.title.clone());
     let worktree_id = patch
         .worktree_id

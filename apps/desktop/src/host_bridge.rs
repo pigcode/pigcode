@@ -68,11 +68,11 @@ use pigcode_protocol::{
     BotLearningId, BotLearningListResult, BotLearningReviewResult, BotListParams, BotListResult,
     BotRoutineId, BotRoutineListResult, BotRoutineRunSummary, BotRoutineSummary,
     BotRoutineToggleParams, BotRoutineUpsertParams, BotSkillSummary, BotTaskArchiveParams,
-    BotTaskCreateParams, BotTaskSummary, BotTopicNewResult, BotUpdateParams, CheckpointId,
-    CheckpointSummary, CommandId, DelegatedTaskView, DeviceId, DeviceRole, DeviceSummary,
-    HostEvent, HostId, HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION,
-    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail,
-    SkillRef, SkillSummary, SubagentProfile, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    BotTaskCreateParams, BotTaskSummary, BotUpdateParams, CheckpointId, CheckpointSummary,
+    CommandId, DelegatedTaskView, DeviceId, DeviceRole, DeviceSummary, HostEvent, HostId,
+    HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION, PermissionMode, ProjectId,
+    ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef, SkillSummary,
+    SubagentProfile, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -805,11 +805,6 @@ pub enum BridgeCommand {
         host_id: HostId,
         params: BotChannelRetryParams,
     },
-    BotTopicNew {
-        host_id: HostId,
-        bot_id: BotId,
-        title: Option<String>,
-    },
     HostDesktopActivity {
         idle_secs: u64,
         window_focused: bool,
@@ -1362,11 +1357,6 @@ pub enum BridgeEvent {
         channel_id: BotChannelId,
         message_id: BotChannelMessageId,
         result: Result<BotChannelRetryResult, String>,
-    },
-    BotTopicCreated {
-        host_id: HostId,
-        bot_id: BotId,
-        result: Result<BotTopicNewResult, String>,
     },
     Toast(String),
     Error(String),
@@ -4292,7 +4282,6 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         | BridgeCommand::BotChannelMessages { .. }
         | BridgeCommand::BotChannelSend { .. }
         | BridgeCommand::BotChannelRetry { .. }
-        | BridgeCommand::BotTopicNew { .. }
         | BridgeCommand::HostDesktopActivity { .. }) => {
             crate::bots_bridge::dispatch_bot_command(ctx, cmd);
         }

@@ -908,7 +908,7 @@ impl MobileRpcDispatcher {
             }
             shared::BOT_CHANNEL_SEND => Box::pin(bots::handle_bot_channel_send(self, id, params)),
             shared::BOT_CHANNEL_RETRY => Box::pin(bots::handle_bot_channel_retry(self, id, params)),
-            shared::BOT_TOPIC_NEW => Box::pin(bots::handle_bot_topic_new(self, id, params)),
+            shared::BOT_TOPIC_NEW => Box::pin(bots::handle_bot_topic_new(self, peer, id, params)),
             _ => return None,
         };
         Some(fut)

@@ -893,40 +893,10 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
     }
   }
 
-  Future<void> _confirmStartNewTopic(BotSummary bot) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('开启新话题？'),
-        content: const Text(
-          '当前主对话若有内容将归档到「历史话题与已归档」中（随时可只读回访或恢复为侧线程），并为你开启一个干净的新主对话。Bot 的灵魂（SOUL）、长期记忆（MEMORY）与「待你处理」均保持不变。',
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            key: const ValueKey<String>('bot-detail-confirm-new-topic'),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('开启新话题'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) {
-      return;
-    }
-    final res = await ref.read(botsProvider.notifier).startNewTopic(bot.id);
-    if (res != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            res.archivedTopic != null ? '已开启新话题，旧对话已归档可随时回看' : '当前已是干净的新话题',
-          ),
-        ),
-      );
-      await _openThread(res.homeThreadId);
+  Future<void> _openNewTopic(BotSummary bot) async {
+    final topic = await ref.read(botsProvider.notifier).startNewTopic(bot.id);
+    if (topic != null && mounted) {
+      await _openThread(topic.threadId, botTask: topic);
     }
   }
 
@@ -1208,7 +1178,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                                 (!connection.isReady ||
                                     botsState.isStartingNewTopic(bot.id))
                                 ? null
-                                : () => _confirmStartNewTopic(bot),
+                                : () => _openNewTopic(bot),
                             icon: const Icon(
                               Icons.add_comment_outlined,
                               size: 15,

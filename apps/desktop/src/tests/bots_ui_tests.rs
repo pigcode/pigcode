@@ -206,6 +206,10 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
         rt.click("bot-workbench-toggle");
         rt.frame(0.4);
         assert_eq!(rt.state.nav, crate::state::PrimaryNav::Bots);
+        assert!(rt.find("bot-workbench-launcher").is_some());
+        assert!(rt.find("wb-tab-tab:checkpoints").is_none());
+        rt.update(|s, _| s.open_diff_for_turn_or_session(None));
+        rt.frame(0.0);
         assert!(rt.find("wb-diff-pane").is_some());
         rt.click("wb-diff-mode-toggle");
         assert_eq!(
@@ -223,14 +227,18 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
         if compact {
             rt.click("workbench-add-tab-btn");
             rt.click("bot-wb-launch-topics");
-            rt.click("bot-topic-home");
+            rt.click("workbench-right-toggle");
+            rt.click("bot-tab-main");
             assert!(!rt.state.show_workbench());
         } else {
             rt.click("bot-tab-main");
         }
         rt.frame(0.4);
         assert!(rt.state.bots.active_side_thread_id.is_none());
-        assert!(rt.find("bot-workbench-toggle").is_some());
+        assert_eq!(
+            rt.find("bot-workbench-toggle").is_some(),
+            !rt.state.show_workbench()
+        );
         assert!(rt.find("wb-checkpoints-pane").is_none());
         rt.click("bot-tab-side-th_bot_side_ci");
         assert_eq!(
@@ -241,7 +249,10 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
                 .map(|id| id.0.as_str()),
             Some("th_bot_side_ci")
         );
-        assert!(rt.find("bot-workbench-toggle").is_some());
+        assert_eq!(
+            rt.find("bot-workbench-toggle").is_some(),
+            !rt.state.show_workbench()
+        );
         assert_eq!(rt.state.workbench.active_tab_id, home_tab);
     }
 }
@@ -300,6 +311,33 @@ fn assistant_identity_group_menu_and_settings_use_the_workbench() {
     rt.click("bot-create-model-trigger");
     assert!(rt.find("model-picker-popover").is_some());
     assert!(rt.find("model-picker-search-input").is_some());
+}
+
+#[test]
+fn projectless_tools_share_a_local_draft_directory_and_the_sidebar_keeps_its_width() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut state = DesktopState::new_live();
+    state.local_profile_dir = Some(profile.path().into());
+    state.set_sidebar_width(10.0);
+    assert_eq!(state.sidebar_width, crate::state::SIDEBAR_MIN_W);
+    let mut rt = Runtime::new(state, view, (1100.0, 720.0), Env::default());
+    rt.frame(0.0);
+    rt.click("panel-right-toggle");
+    assert!(rt.find("wb-launch-files").is_some());
+    assert_eq!(
+        rt.state.workbench.files.root,
+        profile.path().join("draft-workspace")
+    );
+    assert!(rt.state.projects.is_empty());
+    rt.click("wb-launch-files");
+    rt.click("workbench-right-toggle");
+    rt.click("panel-terminal-toggle");
+    assert!(rt.state.terminal_drawer_open);
+    assert!(rt.state.workbench.files.root.is_dir());
+    rt.click("rail-nav-usage");
+    rt.click("rail-nav-home");
+    let (list, _) = rt.presented("sidebar-shell").unwrap();
+    assert!(list[2] >= crate::state::SIDEBAR_MIN_W - 1.0);
 }
 
 #[test]
@@ -505,7 +543,9 @@ fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
         .clone()
         .expect("new topic");
     rt.update(|s, _| s.bots.chat_composer_edit.replace_text("这个话题的草稿"));
-    rt.click("bot-topic-home");
+    assert!(rt.find("bot-topic-home").is_none());
+    assert!(rt.find("bot-topics-archive-main").is_none());
+    rt.click("bot-tab-main");
     assert_ne!(rt.state.bots.chat_composer_edit.text, "这个话题的草稿");
     assert!(rt.find(&format!("bot-topic-{}", thread.0)).is_none());
     rt.click(&format!("bot-tab-side-{}", thread.0));
@@ -513,10 +553,7 @@ fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
     rt.click(&format!("bot-tab-close-{}", thread.0));
     assert!(rt.find(&format!("bot-tab-side-{}", thread.0)).is_none());
     rt.click("bot-new-side-task-btn");
-    assert_ne!(rt.state.bots.active_side_thread_id.as_ref(), Some(&thread));
-    assert!(rt.state.bots.chat_composer_edit.text.is_empty());
-    rt.click("bot-tabs-more");
-    rt.click(&format!("bot-menu-draft-{}", thread.0));
+    assert_eq!(rt.state.bots.active_side_thread_id.as_ref(), Some(&thread));
     assert_eq!(rt.state.bots.chat_composer_edit.text, "这个话题的草稿");
     rt.update(|s, _| s.send_bot_chat_message());
     rt.frame(0.2);
@@ -549,25 +586,8 @@ fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
     ));
     assert!(!rt.state.workbench.terminals.contains_key(&1));
     rt.click("workbench-add-tab-btn");
-    rt.click("bot-wb-launch-computer");
-    rt.click("bot-computer-takeover");
-    assert!(
-        rt.state
-            .desktop_leases
-            .as_ref()
-            .unwrap()
-            .is_locked("direct-host")
-    );
-    rt.click("bot-computer-takeover");
-    assert!(
-        !rt.state
-            .desktop_leases
-            .as_ref()
-            .unwrap()
-            .is_locked("direct-host")
-    );
-
-    rt.click("workbench-add-tab-btn");
+    assert!(rt.find("bot-wb-launch-computer").is_none());
+    assert!(rt.find("bot-workbench-toggle").is_none());
     rt.click("bot-wb-launch-topics");
     rt.click(&format!("bot-topic-archive-{}", thread.0));
     rt.click(&format!("bot-topic-{}", thread.0));
@@ -597,6 +617,14 @@ fn bots_workbench_routes_diff_and_checkpoint_actions_to_the_selected_host() {
     while commands.try_recv().is_ok() {}
     rt.click("bot-workbench-toggle");
     rt.frame(0.4);
+    assert!(rt.find("bot-workbench-launcher").is_some());
+    while let Ok(command) = commands.try_recv() {
+        assert!(!matches!(
+            command,
+            BridgeCommand::CheckpointDiff { .. } | BridgeCommand::CheckpointList { .. }
+        ));
+    }
+    rt.update(|s, _| s.open_diff_for_turn_or_session(None));
     assert!(matches!(
         commands.try_recv().unwrap(),
         BridgeCommand::CheckpointList { host_id: host, thread_id: thread }
@@ -1926,8 +1954,8 @@ fn bots_openbot_composer_add_menu_skills_chat_color_visual_routine_and_advanced_
     );
     rt.click("workbench-add-tab-btn");
     rt.click("bot-wb-launch-topics");
-    rt.click("bot-topics-archive-main");
-    assert!(rt.find("bot-clear-history-dialog").is_some());
+    assert!(rt.find("bot-topics-archive-main").is_none());
+    assert!(rt.find("bot-topic-home").is_none());
 }
 
 #[test]
@@ -3177,7 +3205,7 @@ fn desktop_post_review_identity_gen_connector_draft_isolation_and_reset_regressi
     assert!(state.bots.connector_draft.error.is_none());
 
     // 4. Deleting an editing connector/routine resets its active draft, and switching Bots clears
-    //    `clear_history_modal_open`.
+    //    the active confirmation.
     let editing_cid = BotConnectorId("conn_del_me".into());
     state.bots.connector_draft.editing_id = Some(editing_cid.clone());
     state.delete_bot_connector(editing_cid);
@@ -3188,9 +3216,7 @@ fn desktop_post_review_identity_gen_connector_draft_isolation_and_reset_regressi
     state.delete_bot_routine(editing_rid);
     assert!(state.bots.routine_draft.editing_id.is_none());
 
-    state.bots.clear_history_modal_open = true;
     state.handle_selected_bot_removed();
-    assert!(!state.bots.clear_history_modal_open);
 }
 
 #[test]
@@ -3599,7 +3625,7 @@ fn round4_desktop_escape_z_order_routine_confirm_update_gen_and_draft_gen() {
     state.open_bots_page();
     let (hid, bid) = state.bots.selected_bot.clone().expect("selected bot");
 
-    // 1. Esc follows strict top-to-bottom Z-order: topmost modal (`clear_history_modal_open`)
+    // 1. Esc follows strict top-to-bottom Z-order: topmost modal (the active confirmation)
     //    closes BEFORE inline `confirm_delete_routine` / `delete_confirm_open`.
     state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.bots.confirm_delete_routine = Some((
@@ -3608,9 +3634,9 @@ fn round4_desktop_escape_z_order_routine_confirm_update_gen_and_draft_gen() {
         BotRoutineId("rtn_r4".into()),
         "巡检例程".into(),
     ));
-    state.bots.clear_history_modal_open = true;
+    state.bots.side_task_draft.open = true;
     assert!(crate::ui::bots::handle_bots_escape(&mut state));
-    assert!(!state.bots.clear_history_modal_open);
+    assert!(!state.bots.side_task_draft.open);
     assert!(
         state.bots.confirm_delete_routine.is_some(),
         "topmost modal must close first without dismissing underlying confirmation"
@@ -3687,12 +3713,10 @@ fn round4_desktop_escape_z_order_routine_confirm_update_gen_and_draft_gen() {
     assert!(state.bots.confirm_delete_routine.is_none());
 
     // 5. Offline `confirm_delete_selected_bot` routes through `handle_selected_bot_removed`,
-    //    clearing `clear_history_modal_open` as well as confirmations.
+    //    clearing the active confirmation as well as confirmations.
     state.open_bots_page();
-    state.bots.clear_history_modal_open = true;
     state.bots.delete_confirm_open = true;
     state.confirm_delete_selected_bot();
-    assert!(!state.bots.clear_history_modal_open);
     assert!(!state.bots.delete_confirm_open);
 }
 
@@ -5989,15 +6013,15 @@ fn bots_round2_qa_regressions_routine_interval_seconds_and_drawer_items_reviewab
 #[test]
 fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
     use crate::bots_types::{BotPendingSendSnapshot, BotPinnedMessage, BotReplyQuote};
-    use crate::host_bridge::{BridgeCommand, BridgeEvent, DesktopUiPrefs};
+    use crate::host_bridge::{BridgeEvent, DesktopUiPrefs};
     use crate::state::SettingsSection;
     use crate::ui::bots::transcript::classify_bot_turn_error;
     use pigcode_protocol::methods::ThreadCompactResult;
     use pigcode_protocol::{
         BotChannelAuthorKind, BotChannelDispatch, BotChannelDispatchStatus, BotChannelId,
         BotChannelMessage, BotChannelMessageId, BotChannelMessagesResult, BotChannelSummary,
-        BotCodeWorktreeMode, BotTaskState, BotTaskSummary, BotTopicNewResult, HostEvent, ProjectId,
-        ProjectSummary, RunId, SkillRef, ThreadId,
+        BotCodeWorktreeMode, BotTaskState, BotTaskSummary, HostEvent, ProjectId, ProjectSummary,
+        RunId, SkillRef, ThreadId,
     };
 
     // BOT-01: Actionable Chinese error diagnostics
@@ -6202,39 +6226,9 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
         restored.toast_message
     );
 
-    // BOT-04: `BotTopicCreated` updates real `home_thread_id`; `ThreadCompacted` is honest
-    let new_home_tid = ThreadId("th_bot_topic_v2".into());
-    let mut updated_bot = state.store.bots().bot(&hid, &bid).expect("bot").clone();
-    updated_bot.home_thread_id = Some(new_home_tid.clone());
-    state.apply_bridge_event(BridgeEvent::BotTopicCreated {
-        host_id: hid.clone(),
-        bot_id: bid.clone(),
-        result: Ok(BotTopicNewResult {
-            bot: updated_bot,
-            home_thread_id: new_home_tid.clone(),
-            archived_topic: Some(BotTaskSummary {
-                thread_id: home_tid.clone(),
-                bot_id: bid.clone(),
-                host_id: hid.clone(),
-                title: "归档旧话题".into(),
-                state: BotTaskState::Archived,
-                project_id: None,
-                worktree_id: None,
-                routine_id: None,
-                is_archived_topic: true,
-                has_conversation: Some(true),
-                hold_reason: None,
-                unread: false,
-                updated_at: "2026-12-10T10:05:00Z".into(),
-            }),
-        }),
-    });
-    assert_eq!(
-        state.active_bot_thread_id().map(|(_, t)| t),
-        Some(new_home_tid.clone())
-    );
+    // Context compaction stays on the original home thread.
     state.apply_bridge_event(BridgeEvent::ThreadCompacted {
-        thread_id: new_home_tid.clone(),
+        thread_id: home_tid.clone(),
         result: ThreadCompactResult {
             compacted: false,
             mode: "noop".into(),
@@ -6437,11 +6431,6 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
         SettingsSection::Daemon,
         "Clicking Relay prerequisite CTA must jump straight to Daemon/Relay settings"
     );
-    let _ = BridgeCommand::BotTopicNew {
-        host_id: hid,
-        bot_id: bid,
-        title: None,
-    };
 }
 
 #[test]

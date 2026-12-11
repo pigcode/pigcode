@@ -95,7 +95,7 @@ pub fn build_topbar(
         .radius(8.0)
         .fill(t.search_bg)
         .border(0.5, search_border)
-        .hover(t.search_hover)
+        .cursor(rune::Cursor::Pointer)
         .press(t.selected)
         .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| s.open_command_palette(tx))
         .child(icon(&icons::SEARCH, 13.5).color(search_fg))
@@ -548,7 +548,10 @@ fn rail_nav_item(
         } else {
             Color::TRANSPARENT
         })
-        .on_press(on_press)
+        .on_press_tx(move |s: &mut DesktopState, tx| {
+            tx.instant();
+            on_press(s);
+        })
         .on_hover_change(move |s: &mut DesktopState, inside, _tx: &mut Tx| {
             if inside {
                 s.rail_hovered = Some(item);
@@ -759,7 +762,8 @@ fn rail_usage_item(
         } else {
             Color::TRANSPARENT
         })
-        .on_press(|s: &mut DesktopState| {
+        .on_press_tx(|s: &mut DesktopState, tx| {
+            tx.instant();
             s.open_usage_page();
         })
         .on_secondary_press(|s: &mut DesktopState, _point, _tx: &mut Tx| {

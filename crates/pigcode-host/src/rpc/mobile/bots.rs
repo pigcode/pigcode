@@ -526,10 +526,19 @@ pub(crate) async fn handle_bot_task_create(
         Err(resp) => return resp,
     };
     let initiator_ref = Some(format!("rpc:mobile:{}", peer.device_id.0));
-    match service
-        .start_side_task(parsed, InitiatorKind::Person, initiator_ref, None, 0)
-        .await
+    let result = if parsed.prompt.trim().is_empty()
+        && parsed.project_id.is_none()
+        && parsed.use_worktree != Some(true)
     {
+        service
+            .open_topic_for_client(&parsed.bot_id, &parsed.title, &peer.device_id.0)
+            .await
+    } else {
+        service
+            .start_side_task(parsed, InitiatorKind::Person, initiator_ref, None, 0)
+            .await
+    };
+    match result {
         Ok(task) => rpc_ok(
             id,
             &BotTaskCreateResult {
@@ -1173,6 +1182,7 @@ pub(crate) async fn handle_bot_channel_retry(
 /// Handles `bot.topic.new` with strict `DeviceRole::Mobile` path redaction.
 pub(crate) async fn handle_bot_topic_new(
     dispatcher: &MobileRpcDispatcher,
+    peer: &AuthenticatedPeer,
     id: String,
     params: Option<Value>,
 ) -> RpcMessage {
@@ -1187,7 +1197,7 @@ pub(crate) async fn handle_bot_topic_new(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    match service.start_new_bot_topic(parsed).await {
+    match service.start_new_bot_topic(parsed, &peer.device_id.0).await {
         Ok(res) => rpc_ok(id, &res.for_role(DeviceRole::Mobile)),
         Err(err) => map_bot_error(id, err),
     }

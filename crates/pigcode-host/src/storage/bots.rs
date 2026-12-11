@@ -54,6 +54,8 @@ const THREADS_BOT_COLUMNS: &[(&str, &str)] = &[
     ("silent_unread", "INTEGER NOT NULL DEFAULT 0"),
     ("is_archived_topic", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_topic_started", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_draft_owner", "TEXT"),
+    ("bot_title_source", "TEXT"),
 ];
 
 const RUNS_BOT_COLUMNS: &[(&str, &str)] = &[
@@ -916,45 +918,6 @@ impl BotTaskRecord {
             unread,
             updated_at: self.updated_at,
         }
-    }
-}
-
-/// Result of rotating a Bot's main conversation thread (`home_thread_id`) to a fresh topic.
-#[derive(Debug, Clone)]
-pub struct RotatedBotTopic {
-    pub bot: BotRecord,
-    pub home_thread_id: ThreadId,
-    pub archived_topic: Option<BotTaskRecord>,
-}
-
-fn infer_topic_title_from_events(conn: &Connection, thread_id: &ThreadId) -> Option<String> {
-    let payload_json: Option<String> = conn
-        .query_row(
-            "SELECT payload_json
-             FROM thread_events
-             WHERE thread_id = ?1 AND kind = 'message-user'
-             ORDER BY seq ASC
-             LIMIT 1",
-            params![thread_id.0],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    let raw = payload_json?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let text = val.get("text")?.as_str()?;
-    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut chars = trimmed.chars();
-    let snippet: String = chars.by_ref().take(36).collect();
-    if chars.next().is_some() {
-        Some(format!("{snippet}…"))
-    } else {
-        Some(snippet)
     }
 }
 
@@ -4122,146 +4085,69 @@ impl StorageHandle {
             .await
     }
 
-    /// Atomically rotates a Bot's `home_thread_id` to a brand-new empty `bot-home` thread while
-    /// converting the previous non-empty main thread into an archived revisit-able topic.
-    ///
-    /// If the current `home_thread_id` has zero persisted events, returns it idempotently without
-    /// creating an empty archived topic.
-    pub async fn rotate_bot_home_thread(
+    /// Reserve a draft for this assistant and client. An accepted turn releases the slot.
+    pub(crate) async fn reserve_bot_topic(
         &self,
-        bot_id: BotId,
-        title: Option<String>,
-    ) -> Result<RotatedBotTopic, StorageError> {
+        input: NewBotSideThread,
+        owner: String,
+    ) -> Result<BotTaskRecord, StorageError> {
         self.run(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some(bot) = get_bot_conn(&tx, &bot_id)? else {
-                return Err(StorageError::NotFound {
-                    entity: "bot",
-                    id: bot_id.0,
-                });
+            let reserved: Option<String> = tx.query_row(
+                "SELECT id FROM threads t WHERE bot_id=?1 AND thread_kind='bot-side-task'
+                 AND project_id=?2 AND archived_at IS NULL AND task_state='idle'
+                 AND bot_topic_started=0 AND last_run_id IS NULL AND routine_id IS NULL AND worktree_id IS NULL
+                 AND (bot_draft_owner=?3 OR (?3='desktop' AND bot_draft_owner IS NULL AND title='新话题'))
+                 AND NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.thread_id=t.id AND e.kind IN ('message-user','message-assistant'))
+                 ORDER BY updated_at DESC,id LIMIT 1",
+                params![input.bot_id.0, input.project_id.0, owner], |r| r.get(0)).optional()?;
+            let task = match reserved {
+                Some(id) => get_bot_task_conn(&tx, &ThreadId(id))?.ok_or_else(|| StorageError::InvalidInput("话题不存在".into()))?,
+                None => create_bot_side_thread_in_tx(&tx,input)?,
             };
-            if bot.archived_at.is_some() {
-                return Err(StorageError::Conflict {
-                    entity: "bot",
-                    message: format!("bot `{}` is archived", bot.id.0),
-                });
-            }
+            tx.execute("UPDATE threads SET bot_draft_owner=?2, bot_title_source=COALESCE(bot_title_source, CASE WHEN title='新话题' THEN 'auto' ELSE 'user' END) WHERE id=?1", params![task.thread_id.0,owner])?;
+            tx.commit()?;
+            Ok(task)
+        }).await
+    }
 
-            if let Some(ref old_tid) = bot.home_thread_id {
-                let active_runs: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM runs WHERE thread_id = ?1 AND status IN ('queued', 'running')",
-                    params![old_tid.0],
-                    |row| row.get(0),
-                )?;
-                if active_runs > 0 {
-                    return Err(StorageError::Conflict {
-                        entity: "thread",
-                        message: "当前主对话仍在运行中，请先停止或等待完成后再开启新话题"
-                            .to_owned(),
-                    });
-                }
-
-                let event_count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM thread_events WHERE thread_id = ?1",
-                    params![old_tid.0],
-                    |row| row.get(0),
-                )?;
-                if event_count == 0 {
-                    let existing_tid = old_tid.clone();
-                    tx.commit()?;
-                    return Ok(RotatedBotTopic {
-                        bot,
-                        home_thread_id: existing_tid,
-                        archived_topic: None,
-                    });
-                }
-            }
-
-            let home_project_id = bot.home_project_id.clone().ok_or_else(|| StorageError::Conflict {
-                entity: "bot",
-                message: format!("bot `{}` has no home project", bot.id.0),
-            })?;
-            let now = now_utc_iso8601();
-            let new_home_tid = ThreadId(format!("th_bot_{}", Uuid::new_v4()));
-            let thread_perm = permission_level_to_thread_mode(bot.permission_level);
-
-            tx.execute(
-                "INSERT INTO threads (
-                    id, project_id, parent_thread_id, worktree_id, title,
-                    default_agent_id, default_instance_id, last_agent_id, last_instance_id, last_model_id,
-                    permission_mode, plan_mode, pinned, last_run_id, read_seq, read_at,
-                    created_at, updated_at, archived_at,
-                    bot_id, thread_kind, task_state, task_hold_reason, routine_id, silent_unread
-                 ) VALUES (
-                    ?1, ?2, NULL, NULL, ?3,
-                    ?4, ?5, NULL, NULL, NULL,
-                    ?6, 0, 0, NULL, 0, NULL,
-                    ?7, ?7, NULL,
-                    ?8, 'bot-home', NULL, NULL, NULL, 0
-                 )",
-                params![
-                    new_home_tid.0,
-                    home_project_id.0,
-                    bot.name,
-                    bot.default_agent_id,
-                    bot.default_instance_id,
-                    permission_mode_to_str(thread_perm),
-                    now,
-                    bot.id.0,
-                ],
-            )
-            .map_err(|err| map_sqlite_err(err, "thread"))?;
-
-            tx.execute(
-                "UPDATE bots SET home_thread_id = ?1, updated_at = ?2 WHERE id = ?3",
-                params![new_home_tid.0, now, bot.id.0],
-            )
-            .map_err(|err| map_sqlite_err(err, "bot"))?;
-
-            let archived_topic = if let Some(ref old_tid) = bot.home_thread_id {
-                let explicit_title = title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(80).collect::<String>());
-                let topic_title = explicit_title
-                    .or_else(|| infer_topic_title_from_events(&tx, old_tid))
-                    .unwrap_or_else(|| {
-                        let stamp = chrono::Local::now().format("%m-%d %H:%M");
-                        format!("历史话题 · {stamp}")
-                    });
-
-                tx.execute(
-                    "UPDATE threads
-                     SET thread_kind = 'bot-side-task',
-                         task_state = 'archived',
-                         is_archived_topic = 1,
-                         archived_at = COALESCE(archived_at, ?1),
-                         title = ?2,
-                         parent_thread_id = NULL,
-                         updated_at = ?1
-                     WHERE id = ?3",
-                    params![now, topic_title, old_tid.0],
-                )
-                .map_err(|err| map_sqlite_err(err, "thread"))?;
-
-                get_bot_task_conn(&tx, old_tid)?
+    /// Apply a model title only while the first-prompt placeholder still belongs to this topic.
+    pub(crate) async fn set_generated_topic_title(
+        &self,
+        id: ThreadId,
+        title: String,
+    ) -> Result<Option<BotTaskRecord>, StorageError> {
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE threads SET title=?2, bot_title_source='agent', updated_at=?3 WHERE id=?1
+                AND thread_kind='bot-side-task' AND bot_title_source='pending'",
+                params![id.0, title, now_utc_iso8601()],
+            )?;
+            let task = if changed == 1 {
+                get_bot_task_conn(&tx, &id)?
             } else {
                 None
             };
-
-            let updated_bot = get_bot_conn(&tx, &bot.id)?.ok_or_else(|| StorageError::NotFound {
-                entity: "bot",
-                id: bot.id.0.clone(),
-            })?;
             tx.commit()?;
-            Ok(RotatedBotTopic {
-                bot: updated_bot,
-                home_thread_id: new_home_tid,
-                archived_topic,
-            })
+            Ok(task)
         })
         .await
+    }
+
+    pub(crate) async fn claim_topic_title(
+        &self,
+        id: ThreadId,
+        fallback: String,
+    ) -> Result<bool, StorageError> {
+        self.run(move |conn| {
+            let changed = conn.execute(
+                "UPDATE threads SET title=?2, bot_title_source='pending' WHERE id=?1
+                 AND thread_kind='bot-side-task' AND (bot_title_source='auto' OR (bot_title_source IS NULL AND title='新话题'))",
+                params![id.0, fallback],
+            )?;
+            Ok(changed == 1)
+        }).await
     }
 
     /// Creates a Bot side thread (`bot-side-task`, `bot-routine`, or `bot-channel`) in `threads`.
@@ -7698,30 +7584,6 @@ mod tests {
             .await
             .expect("insert and backfill legacy threads");
 
-        // 4. Append a message event to the current home thread, then rotate via `rotate_bot_home_thread`.
-        storage
-            .append_event(crate::storage::NewThreadEvent {
-                thread_id: home_tid.clone(),
-                run_id: None,
-                payload: pigcode_protocol::ThreadEventPayload::MessageUser {
-                    text: "新主话题第一条消息".into(),
-                    attachments: Vec::new(),
-                    skill_refs: Vec::new(),
-                },
-                attribution: crate::storage::ItemAttribution::default(),
-                created_at: None,
-            })
-            .await
-            .expect("append home thread message");
-        let rotated = storage
-            .rotate_bot_home_thread(bot_id.clone(), Some("新版主话题标题".into()))
-            .await
-            .expect("rotate bot home thread");
-        assert_eq!(
-            rotated.archived_topic.as_ref().map(|t| &t.thread_id),
-            Some(&home_tid)
-        );
-
         let all_tasks = storage
             .list_bot_tasks(&bot_id, true)
             .await
@@ -7734,7 +7596,7 @@ mod tests {
         };
         assert!(by_id(&legacy_real_title_tid).is_archived_topic);
         assert!(by_id(&legacy_default_title_tid).is_archived_topic);
-        assert!(by_id(&home_tid).is_archived_topic);
+        assert!(!all_tasks.iter().any(|task| task.thread_id == home_tid));
         assert!(!by_id(&legacy_side_task_tid).is_archived_topic);
 
         storage.shutdown().await.expect("shutdown");

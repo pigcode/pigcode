@@ -1,128 +1,33 @@
 //! Views scoped to the assistant workbench.
 
-use rune::{El, ScrollSpec, SurfaceFit, col, el, hairline, icon, row, text};
+use rune::{El, ScrollSpec, col, el, hairline, icon, row, text};
 
-use crate::state::{DesktopState, WorkbenchTabKind};
+use crate::state::DesktopState;
 use crate::ui::icons;
 use crate::ui::settings::{instant_interactive, pill_secondary_btn};
 use crate::ui::theme::PigcodeTheme;
-use crate::ui::workbench::new_tab_surface_card;
-use pigcode_computer_use::DesktopLeaseOwner;
-use pigcode_protocol::{BotTaskState, ThreadId};
-
-pub(crate) fn build_launcher(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let cards = [
-        new_tab_surface_card(
-            "bot-wb-launch-browser",
-            &icons::GLOBE,
-            "浏览器",
-            "",
-            None,
-            t,
-            |s| s.open_workbench_browser(None),
-        ),
-        new_tab_surface_card(
-            "bot-wb-launch-computer",
-            &icons::MONITOR_COG,
-            "电脑",
-            "",
-            None,
-            t,
-            |s| s.open_bot_workbench_tool(WorkbenchTabKind::BotComputer),
-        ),
-        new_tab_surface_card(
-            "bot-wb-launch-files",
-            &icons::FOLDER,
-            "文件",
-            "",
-            None,
-            t,
-            |s| s.open_bot_workbench_tool(WorkbenchTabKind::Files),
-        ),
-        new_tab_surface_card(
-            "bot-wb-launch-topics",
-            &icons::MESSAGE_SQUARE,
-            "话题",
-            "",
-            None,
-            t,
-            |s| s.open_bot_workbench_tool(WorkbenchTabKind::BotTopics),
-        ),
-        new_tab_surface_card(
-            "bot-wb-launch-terminal",
-            &icons::TERMINAL,
-            "终端",
-            "",
-            None,
-            t,
-            |s| {
-                s.open_new_workbench_terminal();
-            },
-        ),
-        new_tab_surface_card(
-            "bot-wb-launch-settings",
-            &icons::SETTINGS,
-            "助手设置",
-            "",
-            None,
-            t,
-            |s| s.open_bot_drawer_page(crate::state::BotDrawerPage::Root),
-        ),
-    ];
-    let list = col().w_full().max_w(420.0).gap(8.0).children(cards);
-    col()
-        .key("bot-workbench-launcher")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .padding(18.0)
-        .items_center()
-        .children(state.selected_bot_summary().is_some().then_some(list))
-}
+use pigcode_protocol::BotTaskState;
 
 pub(crate) fn build_topics(state: &DesktopState, t: &PigcodeTheme) -> El {
     let Some(bot) = state.selected_bot_summary() else {
         return el();
     };
-    let main = topic_row(
-        "bot-topic-home".into(),
-        "主对话",
-        None,
-        state.bots.active_side_thread_id.is_none(),
-        t,
-        |s| s.select_bot_topic_from_list(None),
-    );
-    let mut list =
-        col()
-            .w_full()
-            .gap(5.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(5.0)
-                    .center_y()
-                    .child(main)
-                    .child(pill_secondary_btn(
-                        "bot-topics-archive-main",
-                        "归档主对话",
-                        None,
-                        false,
-                        t,
-                        |s| {
-                            s.close_all_bot_popovers();
-                            s.bots.clear_confirmations();
-                            s.bots.clear_history_modal_open = true;
-                        },
-                    )),
-            );
+    let mut list = col().w_full().gap(5.0);
     let tasks = state.store.bots().tasks_for_bot(&bot.host_id, &bot.id);
+    if !tasks.iter().any(|task| {
+        bot.home_thread_id.as_ref() != Some(&task.thread_id)
+            && state.bot_topic_has_conversation(task)
+    }) {
+        list = list.child(
+            text("发送第一条消息后，话题会出现在这里")
+                .font(t.ty_caption)
+                .color(t.text_muted),
+        );
+    }
     for archived in [false, true] {
         let matching = tasks.iter().filter(|task| {
             (task.state == BotTaskState::Archived) == archived
+                && bot.home_thread_id.as_ref() != Some(&task.thread_id)
                 && state.bot_topic_has_conversation(task)
         });
         if archived && matching.clone().next().is_some() {
@@ -383,144 +288,4 @@ pub(crate) fn build_files(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .child(crate::ui::file_viewer::build_files_tab_body(
             state, t, layer,
         ))
-}
-
-pub(crate) fn build_computer(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let Some((host_id, thread_id)) = state.active_bot_thread_id() else {
-        return el();
-    };
-    let name = state
-        .hosts
-        .iter()
-        .find(|host| host.id == host_id.0)
-        .map_or(host_id.0.as_str(), |host| host.name.as_str());
-    let local_host = state.local_host_id.as_ref() == Some(&host_id);
-    let captured = &state.workbench.computer_use_pane;
-    let mut body = col()
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .padding(12.0)
-        .gap(10.0);
-    body = body.child(
-        text(format!("{name} · 真实桌面"))
-            .font(t.ty_ui_medium)
-            .color(t.text_primary),
-    );
-    if !local_host {
-        return body.key("bot-workbench-computer").child(
-            text("请在绑定主机的 Pigcode 桌面端查看画面并接管电脑。")
-                .font(t.ty_caption)
-                .color(t.text_muted)
-                .wrap(),
-        );
-    }
-    let windows = state.cua_pip.visible_windows_for_thread(&thread_id.0);
-    if let Some(window) = windows
-        .iter()
-        .rev()
-        .find(|window| window.kind == crate::state::AutomationPreviewKind::ComputerUse)
-    {
-        if let Some(preview) = captured.window_preview(&window.preview_cache_key()) {
-            body = body.child(
-                el().w_full()
-                    .grow(1.0)
-                    .min_h(120.0)
-                    .pixels_fit(&preview.pixels, SurfaceFit::Fit),
-            );
-        }
-        let id = window.id.clone();
-        body = body.child(pill_secondary_btn(
-            "bot-computer-focus",
-            "聚焦目标窗口",
-            None,
-            false,
-            t,
-            move |s| {
-                s.handle_cua_pip_action(
-                    &thread_id.0,
-                    &id,
-                    super::super::cua_pip_overlay::CuaPipAction::FocusTargetApp,
-                );
-            },
-        ));
-    } else {
-        body = body.child(
-            text("等待当前话题使用电脑")
-                .font(t.ty_caption)
-                .color(t.text_muted)
-                .wrap(),
-        );
-    }
-    let holding = state.bot_desktop_lease.is_some();
-    let owner = state
-        .desktop_leases
-        .as_ref()
-        .and_then(|leases| leases.owner("direct-host"));
-    let status = match owner {
-        Some(DesktopLeaseOwner::User) => "用户已接管".into(),
-        Some(DesktopLeaseOwner::Thread(owner)) => {
-            let bots = state.store.bots();
-            let owner = ThreadId(owner);
-            let label = bots.bots_for_host(&host_id).iter().find_map(|bot| {
-                if bot.home_thread_id.as_ref() == Some(&owner) {
-                    return Some(format!("{} · 主对话", bot.name));
-                }
-                bots.tasks_for_bot(&host_id, &bot.id)
-                    .iter()
-                    .find(|task| task.thread_id == owner)
-                    .map(|task| format!("{} · {}", bot.name, task.title))
-            });
-            let label = label.or_else(|| {
-                state
-                    .store
-                    .thread(&owner)
-                    .filter(|thread| thread.host_id == host_id)
-                    .map(|thread| thread.title.clone())
-            });
-            match label.filter(|name| !name.trim().is_empty()) {
-                Some(label) => format!("正在使用电脑 · {label}"),
-                None => "其他会话正在使用电脑".into(),
-            }
-        }
-        None => "电脑空闲".into(),
-    };
-    body = body.child(text(status).font(t.ty_caption).color(t.text_muted).wrap());
-    if !state.is_active_bot_thread_archived() {
-        body = body.child(pill_secondary_btn(
-            "bot-computer-takeover",
-            if holding {
-                "交还控制"
-            } else {
-                "接管电脑"
-            },
-            None,
-            holding,
-            t,
-            |s| s.toggle_bot_desktop_takeover(),
-        ));
-    }
-    if !captured.has_core_permissions() {
-        body = body.child(pill_secondary_btn(
-            "bot-computer-permissions",
-            "电脑权限设置",
-            None,
-            false,
-            t,
-            |s| s.open_settings(crate::state::SettingsSection::ComputerUse),
-        ));
-    }
-    body.key("bot-workbench-computer").child(pill_secondary_btn(
-        "bot-computer-stop",
-        if captured.kill_switch_tripped() {
-            "恢复电脑控制"
-        } else {
-            "急停电脑控制"
-        },
-        None,
-        false,
-        t,
-        |s| s.toggle_cua_kill_switch(),
-    ))
 }

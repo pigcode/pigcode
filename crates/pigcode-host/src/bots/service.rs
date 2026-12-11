@@ -328,6 +328,7 @@ pub(super) struct BotServiceInner {
     thread_state_locks: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
     active_leases: Mutex<HashMap<RunId, ActiveBotRunLease>>,
     quiet_runs: Mutex<HashMap<RunId, QuietRunEntry>>,
+    topic_title_slots: tokio::sync::Semaphore,
     outbox_drain_lock: tokio::sync::Mutex<()>,
     webhook_base_url: Mutex<Option<String>>,
     master_key: Mutex<Option<crate::crypto::MasterKey>>,
@@ -461,6 +462,7 @@ impl BotService {
             thread_state_locks: Mutex::new(HashMap::new()),
             active_leases: Mutex::new(HashMap::new()),
             quiet_runs: Mutex::new(HashMap::new()),
+            topic_title_slots: tokio::sync::Semaphore::new(2),
             outbox_drain_lock: tokio::sync::Mutex::new(()),
             webhook_base_url: Mutex::new(None),
             master_key: Mutex::new(None),
@@ -1655,6 +1657,15 @@ impl BotService {
         bot_id: &BotId,
         title: &str,
     ) -> Result<BotTaskSummary, BotError> {
+        self.open_topic_for_client(bot_id, title, "desktop").await
+    }
+
+    pub(crate) async fn open_topic_for_client(
+        &self,
+        bot_id: &BotId,
+        title: &str,
+        owner: &str,
+    ) -> Result<BotTaskSummary, BotError> {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > MAX_BOT_TASK_TITLE_CHARS {
             return Err(BotError::InvalidInput("话题名称无效".into()));
@@ -1669,23 +1680,26 @@ impl BotService {
             .ok_or_else(|| BotError::Conflict(format!("bot `{}` has no home project", bot.id.0)))?;
         let task = self
             .storage()
-            .create_bot_side_thread(NewBotSideThread {
-                id: None,
-                bot_id: bot.id.clone(),
-                project_id,
-                parent_thread_id: bot.home_thread_id.clone(),
-                worktree_id: None,
-                title: title.to_owned(),
-                default_agent_id: bot.default_agent_id.clone(),
-                default_instance_id: bot.default_instance_id.clone(),
-                permission_mode: permission_level_to_thread_mode(bot.permission_level),
-                thread_kind: BotThreadKind::BotSideTask,
-                task_state: BotTaskState::Idle,
-                hold_reason: None,
-                routine_id: None,
-                silent_unread: false,
-                created_at: None,
-            })
+            .reserve_bot_topic(
+                NewBotSideThread {
+                    id: None,
+                    bot_id: bot.id.clone(),
+                    project_id,
+                    parent_thread_id: bot.home_thread_id.clone(),
+                    worktree_id: None,
+                    title: title.to_owned(),
+                    default_agent_id: bot.default_agent_id.clone(),
+                    default_instance_id: bot.default_instance_id.clone(),
+                    permission_mode: permission_level_to_thread_mode(bot.permission_level),
+                    thread_kind: BotThreadKind::BotSideTask,
+                    task_state: BotTaskState::Idle,
+                    hold_reason: None,
+                    routine_id: None,
+                    silent_unread: false,
+                    created_at: None,
+                },
+                owner.to_owned(),
+            )
             .await?;
         // The creating desktop owns the empty tab. Publish it to other clients after the first accepted turn.
         Ok(task.into_summary(self.host_id()))
@@ -2281,73 +2295,34 @@ impl BotService {
         self.start_bot_run(run_req).await
     }
 
+    /// Opens an independent side topic while keeping the assistant's permanent home thread.
+    pub async fn start_new_bot_topic(
+        &self,
+        params: BotTopicNewParams,
+        owner: &str,
+    ) -> Result<BotTopicNewResult, BotError> {
+        let bot = self.load_bot(&params.bot_id).await?;
+        let home_thread_id = bot
+            .home_thread_id
+            .clone()
+            .ok_or_else(|| BotError::Conflict("助手主对话不可用".into()))?;
+        let topic = self
+            .open_topic_for_client(&bot.id, params.title.as_deref().unwrap_or("新话题"), owner)
+            .await?;
+        Ok(BotTopicNewResult {
+            bot: bot.into_summary(self.host_id()),
+            home_thread_id,
+            topic: Some(topic),
+            archived_topic: None,
+        })
+    }
+
     /// Archives a Bot side thread (refusing to archive `bot_home` or mutate an archived Bot),
     /// revokes active MCP session leases & best-effort interrupts any running turn, clears
     /// `silent_unread`, and emits [`HostEvent::BotTaskChanged`] + [`HostEvent::BotChanged`].
     ///
     /// Calling this on an already-archived side thread returns idempotently without appending a
     /// duplicate `bot.task.archived` notice.
-    /// Starts a genuinely fresh Main conversation topic for a Bot (`bot.topic.new`), archiving
-    /// the previous non-empty main thread so it remains revisit-able while preserving SOUL.md,
-    /// MEMORY.md, and Work Items.
-    pub async fn start_new_bot_topic(
-        &self,
-        params: BotTopicNewParams,
-    ) -> Result<BotTopicNewResult, BotError> {
-        let bot = self.load_bot(&params.bot_id).await?;
-        ensure_bot_not_archived(&bot)?;
-        if let Some(ref old_tid) = bot.home_thread_id
-            && self.inner.scheduler.busy_run_for_thread(old_tid).is_some()
-        {
-            return Err(BotError::Conflict(
-                "当前主对话仍在运行中，请先停止或等待完成后再开启新话题".to_owned(),
-            ));
-        }
-
-        let rotated = self
-            .inner
-            .storage
-            .rotate_bot_home_thread(params.bot_id.clone(), params.title)
-            .await?;
-
-        let bot_summary = rotated.bot.into_summary(self.host_id());
-        let archived_summary = rotated
-            .archived_topic
-            .map(|task| task.into_summary(self.host_id()));
-
-        if let Some(ref archived) = archived_summary {
-            self.emit_task_changed(archived);
-        }
-        self.broadcast_event(HostEvent::BotChanged {
-            bot: bot_summary.clone(),
-            removed: false,
-        });
-        drop(
-            self.inner
-                .storage
-                .append_bot_audit_event(crate::storage::NewBotAuditEvent {
-                    bot_id: params.bot_id.clone(),
-                    run_id: None,
-                    initiator_kind: InitiatorKind::Person,
-                    initiator_ref: None,
-                    tool_name: "bot.topic.new".to_owned(),
-                    target_summary: Some(format!("homeThreadId={}", rotated.home_thread_id.0)),
-                    decision: "allow".to_owned(),
-                    reason: archived_summary
-                        .as_ref()
-                        .map(|t| format!("archived previous topic {}", t.thread_id.0)),
-                    created_at: None,
-                })
-                .await,
-        );
-
-        Ok(BotTopicNewResult {
-            bot: bot_summary,
-            home_thread_id: rotated.home_thread_id,
-            archived_topic: archived_summary,
-        })
-    }
-
     pub async fn archive_side_task(
         &self,
         bot_id: &BotId,
@@ -3252,6 +3227,21 @@ impl BotService {
                 &launch_cfg,
             );
             append_bot_sensitive_env_removals(&mut launch_cfg, &env_policy_agent);
+            let title_request = live_side_task
+                .as_ref()
+                .filter(|task| {
+                    opts.initiator_kind == InitiatorKind::Person
+                        && !task.has_conversation
+                        && task.thread_kind == BotThreadKind::BotSideTask
+                        && task.title == "新话题"
+                })
+                .and_then(|_| self.inner.scheduler.registry().get(&effective_agent_id))
+                .map(|adapter| super::topic_title::TopicTitleRequest {
+                    adapter,
+                    launch: launch_cfg.clone(),
+                    model: request.model_id.clone(),
+                    prompt: request.prompt.chars().take(2000).collect(),
+                });
             request.launch_config = Some(launch_cfg);
 
             request.run_id = Some(run_id.clone());
@@ -3276,6 +3266,24 @@ impl BotService {
                     }
                     return Err(err.into());
                 }
+            };
+
+            let title_request = if let Some(naming) = title_request {
+                let preview = super::topic_title::preview(&naming.prompt);
+                match self
+                    .storage()
+                    .claim_topic_title(started.thread_id.clone(), preview)
+                    .await
+                {
+                    Ok(true) => Some(naming),
+                    Ok(false) => None,
+                    Err(err) => {
+                        warn!(%err, "could not reserve assistant topic title");
+                        None
+                    }
+                }
+            } else {
+                None
             };
 
             if let Some(ref existing_side_task) = live_side_task {
@@ -3330,6 +3338,31 @@ impl BotService {
                 }
             } else if let Some(guard) = effective_admission_guard {
                 guard.release();
+            }
+
+            if let Some(naming) = title_request {
+                let service = self.clone();
+                let thread_id = started.thread_id.clone();
+                tokio::spawn(async move {
+                    let Ok(permit) = service.inner.topic_title_slots.acquire().await else {
+                        return;
+                    };
+                    let title = naming.generate().await;
+                    drop(permit);
+                    if let Some(title) = title {
+                        match service
+                            .storage()
+                            .set_generated_topic_title(thread_id, title)
+                            .await
+                        {
+                            Ok(Some(task)) => {
+                                service.emit_task_changed(&task.into_summary(service.host_id()))
+                            }
+                            Ok(None) => {}
+                            Err(err) => warn!(%err, "could not save assistant topic title"),
+                        }
+                    }
+                });
             }
 
             self.spawn_run_completion_watcher(
@@ -6251,16 +6284,12 @@ mod tests {
             .open_topic(&bot.summary.id, "新话题")
             .await
             .unwrap();
-        let second = env
+        let repeated = env
             .service
             .open_topic(&bot.summary.id, "新话题")
             .await
             .unwrap();
-        assert_ne!(first.thread_id, second.thread_id);
-        assert_eq!(first.state, BotTaskState::Idle);
-        assert_eq!(second.state, BotTaskState::Idle);
-        assert_eq!(first.has_conversation, Some(false));
-        assert_eq!(second.has_conversation, Some(false));
+        assert_eq!(first.thread_id, repeated.thread_id);
         env.service
             .storage()
             .append_event(crate::storage::NewThreadEvent::new(
@@ -6274,6 +6303,16 @@ mod tests {
             ))
             .await
             .unwrap();
+        let second = env
+            .service
+            .open_topic(&bot.summary.id, "新话题")
+            .await
+            .unwrap();
+        assert_ne!(first.thread_id, second.thread_id);
+        assert_eq!(first.state, BotTaskState::Idle);
+        assert_eq!(second.state, BotTaskState::Idle);
+        assert_eq!(first.has_conversation, Some(false));
+        assert_eq!(second.has_conversation, Some(false));
         let tasks = env
             .service
             .list_tasks(&bot.summary.id, false)
@@ -6349,6 +6388,126 @@ mod tests {
                 .home_thread_id,
             bot.summary.home_thread_id
         );
+        env.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn first_prompt_names_the_side_topic_without_changing_the_conversation_or_a_manual_title()
+    {
+        let resume = Arc::new(tokio::sync::Semaphore::new(0));
+        let started_naming = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = resume.clone();
+        let notify = started_naming.clone();
+        let adapter = TestMockAdapter::new(
+            "mock",
+            Arc::new(move |request, sink| {
+                let gate = gate.clone();
+                let notify = notify.clone();
+                Box::pin(async move {
+                    let text = if request.thread_id.0.starts_with("title_") {
+                        assert!(request.prompt.contains("分析日志"));
+                        assert!(request.mcp_endpoint.is_none());
+                        assert!(request.compiled_mcp.is_empty());
+                        notify.add_permits(1);
+                        gate.acquire().await.unwrap().forget();
+                        r#"{"title":"日志异常分析"}"#
+                    } else {
+                        "对话回复"
+                    };
+                    sink.emit(AgentEvent::MessageAssistant {
+                        text: text.into(),
+                        parent_tool_use_id: None,
+                    })
+                    .await?;
+                    Ok(TurnOutcome::default())
+                })
+            }),
+        );
+        let env = TestEnv::new_with_adapter(Arc::new(adapter), Default::default()).await;
+        let bot = env
+            .service
+            .create_bot(base_create_params("标题测试"))
+            .await
+            .unwrap()
+            .summary;
+        for manual in [false, true] {
+            let topic = env.service.open_topic(&bot.id, "新话题").await.unwrap();
+            let id = topic.thread_id.clone();
+            env.service
+                .start_external_thread_run(
+                    StartRunRequest::new(id.clone(), "分析日志并找出异常"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), started_naming.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            if manual {
+                env.service
+                    .rename_topic(pigcode_protocol::bots::BotTaskRenameParams {
+                        bot_id: bot.id.clone(),
+                        thread_id: id.clone(),
+                        title: "我的日志".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            resume.add_permits(1);
+            let expected = if manual {
+                "我的日志"
+            } else {
+                "日志异常分析"
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if env
+                        .service
+                        .list_tasks(&bot.id, false)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|t| {
+                            t.thread_id == id
+                                && t.title == expected
+                                && t.state == BotTaskState::Idle
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let events = env
+                .service
+                .storage()
+                .catch_up_events(id, 0, None)
+                .await
+                .unwrap()
+                .events;
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(&e.payload, ThreadEventPayload::MessageUser { .. }))
+                    .count(),
+                1
+            );
+            assert!(events.iter().any(|e|matches!(&e.payload,ThreadEventPayload::MessageAssistant{text,..} if text=="对话回复")));
+            assert_eq!(
+                env.service
+                    .get_bot(&bot.id)
+                    .await
+                    .unwrap()
+                    .summary
+                    .home_thread_id,
+                bot.home_thread_id
+            );
+        }
         env.shutdown().await;
     }
 

@@ -2376,10 +2376,8 @@ final class BotsNotifier extends Notifier<BotsState> {
     }
   }
 
-  /// Starts a real new main topic for [botId] via `bot.topic.new`, archiving
-  /// the previous non-empty main thread so its history stays revisit-able while
-  /// preserving SOUL/MEMORY/BotItems.
-  Future<BotTopicNewResult?> startNewTopic(BotId botId, {String? title}) async {
+  /// Opens an independent, reusable side conversation on this device.
+  Future<BotTaskSummary?> startNewTopic(BotId botId, {String? title}) async {
     if (state.isStartingNewTopic(botId)) {
       return null;
     }
@@ -2397,24 +2395,20 @@ final class BotsNotifier extends Notifier<BotsState> {
     );
     try {
       final trimmedTitle = title?.trim();
-      final res = await rpc.callTyped<BotTopicNewResult>(
-        RpcMethods.botTopicNew,
-        params: BotTopicNewParams(
+      final res = await rpc.callTyped<BotTaskCreateResult>(
+        RpcMethods.botTaskCreate,
+        params: BotTaskCreateParams(
           botId: botId,
-          title: (trimmedTitle == null || trimmedTitle.isEmpty)
-              ? null
+          title: trimmedTitle == null || trimmedTitle.isEmpty
+              ? '新话题'
               : trimmedTitle,
+          prompt: '',
         ).toJson(),
-        fromJson: BotTopicNewResult.fromJson,
+        fromJson: BotTaskCreateResult.fromJson,
       );
-      if (!_isCurrentSession(requestHostId, requestSessionId)) {
-        return null;
-      }
-      _applyBotChanged(BotChangedParams(bot: res.bot, removed: false));
-      if (res.archivedTopic != null) {
-        _upsertTask(res.archivedTopic!);
-      }
-      return res;
+      if (!_isCurrentSession(requestHostId, requestSessionId)) return null;
+      _upsertTask(res.task);
+      return res.task;
     } catch (err) {
       await _handleRpcFailure(err, requestHostId: requestHostId);
       if (_isCurrentSession(requestHostId, requestSessionId)) {

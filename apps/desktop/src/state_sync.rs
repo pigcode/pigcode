@@ -234,17 +234,6 @@ impl DesktopState {
                 changed = true;
             }
         }
-        if self.bot_desktop_lease.is_some()
-            && (!self.show_workbench()
-                || self.nav != PrimaryNav::Bots
-                || self
-                    .current_workbench()
-                    .active_tab()
-                    .is_none_or(|tab| tab.kind != WorkbenchTabKind::BotComputer))
-        {
-            self.bot_desktop_lease = None;
-            changed = true;
-        }
         changed |= self.sync_browser_workbench_tabs();
         changed |= self.sync_full_view_chat_turn_state();
         if self.workbench.computer_use_pane.poll_updates() {
@@ -2766,8 +2755,7 @@ impl DesktopState {
             | BridgeEvent::BotChannelDeleted { .. }
             | BridgeEvent::BotChannelMessagesLoaded { .. }
             | BridgeEvent::BotChannelSent { .. }
-            | BridgeEvent::BotChannelRetried { .. }
-            | BridgeEvent::BotTopicCreated { .. }) => {
+            | BridgeEvent::BotChannelRetried { .. }) => {
                 self.apply_bot_bridge_event(event);
             }
             BridgeEvent::Toast(msg) => self.show_toast(msg),
@@ -5590,7 +5578,20 @@ impl DesktopState {
     fn activate_diff_tab(&mut self) {
         if self.nav == PrimaryNav::Bots {
             if self.bot_workbench_git_target().is_some() {
-                self.current_workbench_mut().select_tab("tab:diff");
+                let panel = self.current_workbench_mut();
+                for (id, kind, title) in [
+                    ("tab:checkpoints", WorkbenchTabKind::Checkpoints, "检查点"),
+                    ("tab:diff", WorkbenchTabKind::Diff, "改动"),
+                ] {
+                    panel.open_or_focus(WorkbenchTab {
+                        id: id.into(),
+                        kind,
+                        title: title.into(),
+                        badge: None,
+                        closable: true,
+                        preview: false,
+                    });
+                }
             }
             return;
         }
@@ -5669,6 +5670,19 @@ impl DesktopState {
             }
             if self.bot_workbench_git_target().is_none() {
                 return;
+            }
+            if self.host_bridge.is_some()
+                && !self
+                    .current_workbench()
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.kind == WorkbenchTabKind::Checkpoints)
+                && let Some((host_id, thread_id)) = self.bot_workbench_git_target()
+            {
+                self.send_bridge(BridgeCommand::CheckpointList {
+                    host_id: host_id.clone(),
+                    thread_id: thread_id.clone(),
+                });
             }
             let workbench = self.current_workbench_mut();
             let (from, to) = turn_pair.unzip();

@@ -4865,8 +4865,7 @@ final class BotTerminalOpenParams {
   String toString() => 'BotTerminalOpenParams(botId: $botId, cols: $cols, rows: $rows, threadId: $threadId)';
 }
 
-/// Parameters for `bot.topic.new`: rotates a Bot's main conversation to a fresh clean thread
-/// while archiving the previous non-empty main conversation so it remains revisit-able.
+/// Opens a side topic of an assistant with a permanent main conversation.
 final class BotTopicNewParams {
   const BotTopicNewParams({
     required this.botId,
@@ -4911,6 +4910,7 @@ final class BotTopicNewResult {
     this.archivedTopic,
     required this.bot,
     required this.homeThreadId,
+    this.topic,
   });
 
   factory BotTopicNewResult.fromJson(Map<String, Object?> json) {
@@ -4918,17 +4918,20 @@ final class BotTopicNewResult {
       archivedTopic: readOptionalJsonModel(json, 'archivedTopic', BotTaskSummary.fromJson),
       bot: BotSummary.fromJson(readJsonObject(json, 'bot')),
       homeThreadId: readJsonString(json, 'homeThreadId'),
+      topic: readOptionalJsonModel(json, 'topic', BotTaskSummary.fromJson),
     );
   }
 
   final BotTaskSummary? archivedTopic;
   final BotSummary bot;
   final ThreadId homeThreadId;
+  final BotTaskSummary? topic;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (archivedTopic case final value?) 'archivedTopic': value.toJson(),
         'bot': bot.toJson(),
         'homeThreadId': homeThreadId,
+        if (topic case final value?) 'topic': value.toJson(),
       };
 
   @override
@@ -4937,17 +4940,19 @@ final class BotTopicNewResult {
       (other is BotTopicNewResult &&
           archivedTopic == other.archivedTopic &&
           bot == other.bot &&
-          homeThreadId == other.homeThreadId);
+          homeThreadId == other.homeThreadId &&
+          topic == other.topic);
 
   @override
   int get hashCode => Object.hash(
         archivedTopic.hashCode,
         bot.hashCode,
         homeThreadId.hashCode,
+        topic.hashCode,
       );
 
   @override
-  String toString() => 'BotTopicNewResult(archivedTopic: $archivedTopic, bot: $bot, homeThreadId: $homeThreadId)';
+  String toString() => 'BotTopicNewResult(archivedTopic: $archivedTopic, bot: $bot, homeThreadId: $homeThreadId, topic: $topic)';
 }
 
 final class BotUpdateParams {
