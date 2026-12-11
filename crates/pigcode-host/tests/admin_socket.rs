@@ -1498,6 +1498,21 @@ async fn admin_socket_unix_long_profile_dir_fallback_and_stale_socket_cleanup() 
         "stale socket inode exists before bind"
     );
 
+    // Under concurrent process launches the just-dropped test listener can
+    // briefly accept a connection. Establish the stale-inode precondition
+    // without weakening the server's refusal to replace a live listener.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match tokio::net::UnixStream::connect(&fallback_sock).await {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                Err(err) => panic!("unexpected stale socket probe error: {err}"),
+                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .expect("test listener remained active after drop");
+
     // Bind AdminSocketServer -> cleans stale socket, sets 0o600, validates 0o700 fallback dir!
     let server = AdminSocketServer::bind_profile_dir_for_host(
         &deep_profile_dir,

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pigcode_host::agents::acp::AcpAdapter;
+use pigcode_host::agents::acp::{AcpAdapter, AcpAdapterConfig, AcpTimeouts};
 use pigcode_host::agents::claude::ClaudeAdapter;
 use pigcode_host::agents::process_tree::ProcessTreeRegistry;
 use pigcode_host::agents::{
@@ -195,7 +195,17 @@ impl Rfc06Fixture {
             id: "codex",
             display_name: "Codex",
         }) as Arc<dyn AgentAdapter>);
-        registry.register(Arc::new(AcpAdapter::new()) as Arc<dyn AgentAdapter>);
+        // Cold launches of newly created scripts can queue for several seconds on macOS
+        // when the account suite runs in parallel. These fixtures exercise activation
+        // and identity, independently of the production version-probe deadline.
+        let acp = AcpAdapter::with_config(AcpAdapterConfig {
+            timeouts: AcpTimeouts {
+                version_probe: Duration::from_secs(10),
+                ..AcpTimeouts::default()
+            },
+            ..AcpAdapterConfig::default()
+        });
+        registry.register(Arc::new(acp) as Arc<dyn AgentAdapter>);
 
         let transport = Arc::new(
             TransportService::start(
