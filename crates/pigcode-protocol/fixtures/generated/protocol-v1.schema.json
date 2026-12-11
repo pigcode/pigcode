@@ -4961,6 +4961,25 @@
       ],
       "type": "object"
     },
+    "BotTaskRenameParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "botId",
+        "threadId",
+        "title"
+      ],
+      "type": "object"
+    },
     "BotTaskState": {
       "description": "Lifecycle state of a Bot parallel side task thread.",
       "enum": [
@@ -5045,6 +5064,36 @@
         "title",
         "unread",
         "updatedAt"
+      ],
+      "type": "object"
+    },
+    "BotTerminalOpenParams": {
+      "description": "A desktop viewer opening a terminal in a particular assistant topic.",
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "cols": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "botId",
+        "cols",
+        "rows",
+        "threadId"
       ],
       "type": "object"
     },
@@ -5328,6 +5377,38 @@
       },
       "required": [
         "bot"
+      ],
+      "type": "object"
+    },
+    "BotWorkspaceParams": {
+      "properties": {
+        "botId": {
+          "$ref": "#/$defs/BotId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "botId",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "BotWorkspaceResult": {
+      "properties": {
+        "homeDir": {
+          "type": "string"
+        },
+        "topicDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "homeDir"
       ],
       "type": "object"
     },
@@ -13143,11 +13224,17 @@
     "botTaskListResult": {
       "$ref": "#/$defs/BotTaskListResult"
     },
+    "botTaskRenameParams": {
+      "$ref": "#/$defs/BotTaskRenameParams"
+    },
     "botTaskState": {
       "$ref": "#/$defs/BotTaskState"
     },
     "botTaskSummary": {
       "$ref": "#/$defs/BotTaskSummary"
+    },
+    "botTerminalOpenParams": {
+      "$ref": "#/$defs/BotTerminalOpenParams"
     },
     "botThreadKind": {
       "$ref": "#/$defs/BotThreadKind"
@@ -13169,6 +13256,12 @@
     },
     "botUpdateResult": {
       "$ref": "#/$defs/BotUpdateResult"
+    },
+    "botWorkspaceParams": {
+      "$ref": "#/$defs/BotWorkspaceParams"
+    },
+    "botWorkspaceResult": {
+      "$ref": "#/$defs/BotWorkspaceResult"
     },
     "capabilitiesChangedParams": {
       "$ref": "#/$defs/CapabilitiesChangedParams"
@@ -14045,8 +14138,10 @@
     "botTaskCreateResult",
     "botTaskListParams",
     "botTaskListResult",
+    "botTaskRenameParams",
     "botTaskState",
     "botTaskSummary",
+    "botTerminalOpenParams",
     "botThreadKind",
     "botToolGrants",
     "botTopicNewParams",
@@ -14054,6 +14149,8 @@
     "botUnattendedPolicy",
     "botUpdateParams",
     "botUpdateResult",
+    "botWorkspaceParams",
+    "botWorkspaceResult",
     "capabilitiesChangedParams",
     "capabilityChangeKind",
     "checkpointCreateParams",

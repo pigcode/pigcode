@@ -426,6 +426,33 @@ impl RemoteTerminalManager {
         raw_rows: u16,
         sink: TerminalNotificationSink,
     ) -> Result<TerminalOpenResult, RemoteTerminalError> {
+        self.open_session_in_workspace(
+            storage,
+            connection_id,
+            device_id,
+            project_id,
+            worktree_id,
+            raw_cols,
+            raw_rows,
+            sink,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_session_in_workspace(
+        &self,
+        storage: &StorageHandle,
+        connection_id: Uuid,
+        device_id: DeviceId,
+        project_id: ProjectId,
+        worktree_id: Option<WorktreeId>,
+        raw_cols: u16,
+        raw_rows: u16,
+        sink: TerminalNotificationSink,
+        assistant_workspace: bool,
+    ) -> Result<TerminalOpenResult, RemoteTerminalError> {
         if project_id.0.trim().is_empty() {
             return Err(RemoteTerminalError::InvalidParams(
                 "projectId must not be empty".to_owned(),
@@ -459,8 +486,13 @@ impl RemoteTerminalManager {
             }
         }
 
-        let (cwd, cwd_label, resolved_worktree_id) =
-            resolve_terminal_cwd(storage, &project_id, worktree_id.as_ref()).await?;
+        let (cwd, cwd_label, resolved_worktree_id) = resolve_terminal_cwd(
+            storage,
+            &project_id,
+            worktree_id.as_ref(),
+            assistant_workspace,
+        )
+        .await?;
 
         let (cols, rows) = clamp_terminal_size(raw_cols, raw_rows);
         let session_id = format!("term_{}", Uuid::new_v4().simple());
@@ -728,6 +760,7 @@ async fn resolve_terminal_cwd(
     storage: &StorageHandle,
     project_id: &ProjectId,
     worktree_id: Option<&WorktreeId>,
+    assistant_workspace: bool,
 ) -> Result<(PathBuf, String, Option<WorktreeId>), RemoteTerminalError> {
     let project = storage
         .get_project(project_id.clone())
@@ -739,7 +772,7 @@ async fn resolve_terminal_cwd(
             project.id.0
         )));
     }
-    if storage.is_project_bot_home(&project.id).await? == Some(true) {
+    if !assistant_workspace && storage.is_project_bot_home(&project.id).await? == Some(true) {
         return Err(RemoteTerminalError::Forbidden(
             "cannot open terminal in an internal Bot home project".to_owned(),
         ));
@@ -762,7 +795,7 @@ async fn resolve_terminal_cwd(
                 wt_id.0
             )));
         }
-        if storage.is_worktree_owned_by_bot(wt_id).await? {
+        if !assistant_workspace && storage.is_worktree_owned_by_bot(wt_id).await? {
             return Err(RemoteTerminalError::Forbidden(format!(
                 "worktree `{}` is isolated to a Bot and cannot be opened in a remote terminal",
                 wt_id.0

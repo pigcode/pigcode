@@ -652,6 +652,9 @@ impl DesktopRpcDispatcher {
             shared::PUSH_REGISTER => management::push_register(&self.inner, &ctx, params).await,
             shared::PUSH_UNREGISTER => management::push_unregister(&self.inner, &ctx, params).await,
             shared::TERMINAL_OPEN => management::terminal_open(&self.inner, &ctx, params).await,
+            desktop_only::BOT_TERMINAL_OPEN => {
+                management::bot_terminal_open(&self.inner, &ctx, params).await
+            }
             shared::TERMINAL_WRITE => management::terminal_write(&self.inner, &ctx, params).await,
             shared::TERMINAL_RESIZE => management::terminal_resize(&self.inner, &ctx, params),
             shared::TERMINAL_CLOSE => management::terminal_close(&self.inner, &ctx, params),
@@ -767,6 +770,10 @@ impl DesktopRpcDispatcher {
             shared::BOT_LIST => Box::pin(bots::bot_list(&self.inner, params)),
             shared::BOT_GET => Box::pin(bots::bot_get(&self.inner, params)),
             shared::BOT_TASK_LIST => Box::pin(bots::bot_task_list(&self.inner, params)),
+            desktop_only::BOT_WORKSPACE_GET => {
+                Box::pin(bots::bot_workspace_get(&self.inner, params))
+            }
+            desktop_only::BOT_TASK_RENAME => Box::pin(bots::bot_task_rename(&self.inner, params)),
             shared::BOT_TASK_CREATE => Box::pin(bots::bot_task_create(&self.inner, ctx, params)),
             shared::BOT_TASK_ARCHIVE => Box::pin(bots::bot_task_archive(&self.inner, params)),
             shared::BOT_ITEM_LIST => Box::pin(bots::bot_item_list(&self.inner, params)),

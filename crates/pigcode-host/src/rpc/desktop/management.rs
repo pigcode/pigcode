@@ -349,6 +349,52 @@ pub(crate) async fn terminal_open(
     params: Option<Value>,
 ) -> RpcResult {
     let parsed: TerminalOpenParams = decode_required_params(params)?;
+    open_remote_terminal(inner, ctx, parsed, false).await
+}
+
+pub(crate) async fn bot_terminal_open(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: pigcode_protocol::methods::BotTerminalOpenParams = decode_required_params(params)?;
+    let storage = &inner.deps.storage;
+    let owner = storage
+        .get_bot_by_thread(&parsed.thread_id)
+        .await
+        .map_err(map_storage_error)?;
+    if !owner.is_some_and(|bot| bot.id == parsed.bot_id && bot.archived_at.is_none()) {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "这个话题不属于当前助手",
+        ));
+    }
+    let thread = storage
+        .get_thread(parsed.thread_id)
+        .await
+        .map_err(map_storage_error)?
+        .filter(|thread| thread.archived_at.is_none())
+        .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "归档话题只能只读查看"))?;
+    open_remote_terminal(
+        inner,
+        ctx,
+        TerminalOpenParams {
+            project_id: thread.project_id,
+            worktree_id: thread.worktree_id,
+            cols: parsed.cols,
+            rows: parsed.rows,
+        },
+        true,
+    )
+    .await
+}
+
+async fn open_remote_terminal(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    parsed: TerminalOpenParams,
+    assistant_workspace: bool,
+) -> RpcResult {
     let (Some(conn_id), Some(device_id)) = (ctx.peer_connection_id, ctx.device_id.clone()) else {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
@@ -364,7 +410,7 @@ pub(crate) async fn terminal_open(
     let result = inner
         .deps
         .terminals
-        .open_session(
+        .open_session_in_workspace(
             &inner.deps.storage,
             conn_id,
             device_id.clone(),
@@ -373,6 +419,7 @@ pub(crate) async fn terminal_open(
             parsed.cols,
             parsed.rows,
             sink,
+            assistant_workspace,
         )
         .await
         .map_err(|err| err.to_rpc_error())?;

@@ -43,9 +43,7 @@ use crate::ui::transcript::{
 
 pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let tab_bar = build_workbench_tab_bar(state, t);
-    let dirty_guard = (state.nav != PrimaryNav::Bots)
-        .then(|| build_dirty_close_guard(state, t))
-        .flatten();
+    let dirty_guard = build_dirty_close_guard(state, t);
     let home_maximized = state.nav != PrimaryNav::Bots && state.workbench.maximized;
     let full_view_conversation =
         home_maximized && state.workbench.full_view_chat.surface == FullViewSurface::Conversation;
@@ -95,7 +93,11 @@ pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
 }
 
 fn build_dirty_close_guard(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
-    let tab_id = state.workbench.files.pending_close_dirty_tab.as_deref()?;
+    let tab_id = state
+        .current_workbench()
+        .files
+        .pending_close_dirty_tab
+        .as_deref()?;
     let dirty_path = state.dirty_path_for_workbench_tab(tab_id)?;
     let title = dirty_path
         .rsplit('/')
@@ -160,7 +162,7 @@ fn build_dirty_close_guard(state: &DesktopState, t: &PigcodeTheme) -> Option<El>
                     .hover(t.hover)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .on_press(|s: &mut DesktopState| {
-                        s.workbench.files.pending_close_dirty_tab = None;
+                        s.current_workbench_mut().files.pending_close_dirty_tab = None;
                     })
                     .child(text("取消").font(t.ty_small).color(t.text_secondary)),
             ),
@@ -172,8 +174,8 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
     let active_id = workbench.active_tab_id.as_deref();
     let maximized = workbench.maximized;
     let home_maximized = state.nav != PrimaryNav::Bots && maximized;
-    let conv_surface_active =
-        home_maximized && state.workbench.full_view_chat.surface == FullViewSurface::Conversation;
+    let conv_surface_active = home_maximized
+        && state.current_workbench().full_view_chat.surface == FullViewSurface::Conversation;
 
     let mut tab_list = row().key("workbench-tab-list").h_full().gap(2.0).center_y();
 
@@ -271,9 +273,9 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .press_motion(Anim::INSTANT, Anim::INSTANT)
         .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
             tx.instant();
-            s.workbench.open_new_tab();
-            s.workbench.full_view_chat.surface = FullViewSurface::SidePane;
-            s.workbench.files.ensure_search_index();
+            s.current_workbench_mut().open_new_tab();
+            s.current_workbench_mut().full_view_chat.surface = FullViewSurface::SidePane;
+            s.current_workbench_mut().files.ensure_search_index();
         })
         .child(icon(&icons::PLUS, 13.5).color(t.text_secondary));
 
@@ -359,7 +361,7 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(2.0)
         .center_y()
         .child(strip)
-        .children((state.nav != PrimaryNav::Bots).then_some(add_btn))
+        .child(add_btn)
         .child(el().grow(1.0))
         .child(trailing_controls)
 }
@@ -480,6 +482,9 @@ fn tab_icon(kind: &WorkbenchTabKind) -> &'static Icon {
         WorkbenchTabKind::Terminal(_) => &icons::TERMINAL,
         WorkbenchTabKind::Browser => &icons::GLOBE,
         WorkbenchTabKind::Checkpoints => &icons::CLOCK,
+        WorkbenchTabKind::BotTopics => &icons::MESSAGE_SQUARE,
+        WorkbenchTabKind::BotSettings => &icons::SETTINGS,
+        WorkbenchTabKind::BotComputer => &icons::MONITOR_COG,
     }
 }
 
@@ -490,6 +495,9 @@ fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
 
     match &active.kind {
         WorkbenchTabKind::NewTab => build_new_tab_home(state, t),
+        WorkbenchTabKind::Files if state.nav == PrimaryNav::Bots => {
+            crate::ui::bots::workspace::build_files(state, t, layer)
+        }
         WorkbenchTabKind::Files => file_viewer::build_files_tab_body(state, t, layer),
         WorkbenchTabKind::Diff => build_diff_tab_body(state, t, layer),
         WorkbenchTabKind::FilePreview(path) => {
@@ -498,6 +506,11 @@ fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         WorkbenchTabKind::Terminal(seq) => build_terminal_tab_body(*seq, state, t),
         WorkbenchTabKind::Browser => build_browser_tab_body(state, t, layer),
         WorkbenchTabKind::Checkpoints => build_checkpoints_tab_body(state, t),
+        WorkbenchTabKind::BotTopics => crate::ui::bots::workspace::build_topics(state, t),
+        WorkbenchTabKind::BotSettings => {
+            crate::ui::bots::workspace::build_settings(state, t, layer)
+        }
+        WorkbenchTabKind::BotComputer => crate::ui::bots::workspace::build_computer(state, t),
     }
 }
 
@@ -633,6 +646,9 @@ fn submit_new_tab_query(s: &mut DesktopState) {
 /// top search/URL jump input + responsive 2-column (1-column `< 340px`) flat hairline surface
 /// grid replacing the active `"新标签页"` slot in-place + subtle `"最近关闭"` row when non-empty.
 fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
+    if state.nav == PrimaryNav::Bots {
+        return crate::ui::bots::workspace::build_launcher(state, t);
+    }
     let effective_w = if state.workbench.maximized {
         state.workbench.rendered_width.max(state.workbench.width)
     } else if state.workbench.rendered_width > 60.0 {
@@ -929,7 +945,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(inner)
 }
 
-fn new_tab_surface_card(
+pub(crate) fn new_tab_surface_card(
     key: &'static str,
     glyph: &'static Icon,
     title: &'static str,
@@ -1479,7 +1495,7 @@ fn mount_diff_baseline_popover(state: &DesktopState, t: &PigcodeTheme, layer: &m
 // ============================================================================
 
 fn build_terminal_tab_body(seq: usize, state: &DesktopState, t: &PigcodeTheme) -> El {
-    let Some(term_state) = state.workbench.terminals.get(&seq) else {
+    let Some(term_state) = state.current_workbench().terminals.get(&seq) else {
         return col()
             .key(format!("wb-terminal-tab-empty-{seq}"))
             .w_full()
@@ -1499,7 +1515,7 @@ fn build_terminal_tab_body(seq: usize, state: &DesktopState, t: &PigcodeTheme) -
         term_state,
         TerminalSurfaceKeys::workbench(seq),
         Some(t.content_bg),
-        move |s| s.workbench.terminals.get_mut(&seq),
+        move |s| s.current_workbench_mut().terminals.get_mut(&seq),
         move |s, tx| s.focus_workbench_terminal(seq, tx),
     );
 
@@ -1519,8 +1535,26 @@ fn build_terminal_tab_body(seq: usize, state: &DesktopState, t: &PigcodeTheme) -
 // ============================================================================
 
 fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let bp = &state.workbench.browser_pane;
-    let raw_url = state.workbench.browser_url_edit.text.trim();
+    if state.nav == PrimaryNav::Bots
+        && let Some(pane) = &state.bot_workbench
+        && state.local_host_id.as_ref() != Some(&pane.host_id)
+    {
+        return col()
+            .key("bot-remote-browser-status")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .padding(20.0)
+            .child(
+                text("此助手的浏览器在绑定主机上运行。可从绑定主机的桌面打开页面。")
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
+            );
+    }
+
+    let bp = &state.current_workbench().browser_pane;
+    let raw_url = state.current_workbench().browser_url_edit.text.trim();
     let display_url = if raw_url.is_empty() {
         bp.url.clone()
     } else {
@@ -1529,9 +1563,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
     let copy_url = display_url.clone();
     let open_url = display_url.clone();
     let launch_url = display_url.clone();
-    let probe = &state.workbench.browser_probe_snapshot;
+    let probe = &state.current_workbench().browser_probe_snapshot;
     let err_count = bp.diagnostic_error_count();
-    let more_open = state.workbench.browser_more_menu_open;
+    let more_open = state.current_workbench().browser_more_menu_open;
     let cursor = t.interactive_cursor();
 
     let icon_btn = |key: &'static str, label: &'static str, tip: &'static str| {
@@ -1552,10 +1586,10 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
 
     let nav_back = icon_btn("wb-browser-back-btn", "后退", "后退")
         .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-            if s.workbench.browser_url_edit.focused {
+            if s.current_workbench_mut().browser_url_edit.focused {
                 tx.blur();
             }
-            s.workbench.browser_pane.go_back();
+            s.current_workbench_mut().browser_pane.go_back();
         })
         .child(icon(&icons::CHEVRON_LEFT, 13.5).color(if bp.can_go_back {
             t.text_primary
@@ -1565,10 +1599,10 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
 
     let nav_forward = icon_btn("wb-browser-forward-btn", "前进", "前进")
         .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-            if s.workbench.browser_url_edit.focused {
+            if s.current_workbench_mut().browser_url_edit.focused {
                 tx.blur();
             }
-            s.workbench.browser_pane.go_forward();
+            s.current_workbench_mut().browser_pane.go_forward();
         })
         .child(
             icon(&icons::CHEVRON_RIGHT, 13.5).color(if bp.can_go_forward {
@@ -1580,14 +1614,17 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
 
     let refresh_btn = icon_btn("wb-browser-probe-btn", "刷新页面并检测服务状态", "刷新页面")
         .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-            if s.workbench.browser_url_edit.focused {
+            if s.current_workbench_mut().browser_url_edit.focused {
                 tx.blur();
             }
-            let target = normalize_browser_url(s.workbench.browser_url_edit.text.trim());
-            if s.workbench.browser_pane.connected && s.workbench.browser_pane.url == target {
-                s.workbench.browser_pane.reload();
+            let target =
+                normalize_browser_url(s.current_workbench_mut().browser_url_edit.text.trim());
+            if s.current_workbench_mut().browser_pane.connected
+                && s.current_workbench_mut().browser_pane.url == target
+            {
+                s.current_workbench_mut().browser_pane.reload();
             } else {
-                s.workbench.browser_pane.navigate(&target);
+                s.current_workbench_mut().browser_pane.navigate(&target);
             }
             s.probe_local_preview_url();
         })
@@ -1607,18 +1644,21 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .child(icon(&icons::GLOBE, 13.0).color(t.text_muted))
         .child(
             el().grow(1.0).shrink().min_w(0.0).child(
-                TextInput::new(&state.workbench.browser_url_edit)
+                TextInput::new(&state.current_workbench().browser_url_edit)
                     .plain()
                     .label("内置浏览器地址栏")
                     .placeholder("输入网址（如 localhost:3000）按回车打开")
                     .width(None)
-                    .on_edit(|s: &mut DesktopState| &mut s.workbench.browser_url_edit)
+                    .on_edit(|s: &mut DesktopState| &mut s.current_workbench_mut().browser_url_edit)
                     .on_submit(|s: &mut DesktopState, tx: &mut Tx| {
-                        let target =
-                            normalize_browser_url(s.workbench.browser_url_edit.text.trim());
-                        s.workbench.browser_url_edit.replace_text(&target);
+                        let target = normalize_browser_url(
+                            s.current_workbench_mut().browser_url_edit.text.trim(),
+                        );
+                        s.current_workbench_mut()
+                            .browser_url_edit
+                            .replace_text(&target);
                         tx.blur();
-                        s.workbench.browser_pane.navigate(&target);
+                        s.current_workbench_mut().browser_pane.navigate(&target);
                         s.probe_local_preview_url();
                     })
                     .build(&t.kit)
@@ -1653,7 +1693,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .press_motion(Anim::INSTANT, Anim::INSTANT)
         .on_press(|s: &mut DesktopState| {
-            s.workbench.browser_pane.toggle_responsive_mode();
+            s.current_workbench_mut()
+                .browser_pane
+                .toggle_responsive_mode();
         })
         .child(
             icon(&icons::MONITOR_SMARTPHONE, 14.0).color(if responsive_active {
@@ -1695,7 +1737,8 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .press_motion(Anim::INSTANT, Anim::INSTANT)
         .on_press(|s: &mut DesktopState| {
-            s.workbench.browser_more_menu_open = !s.workbench.browser_more_menu_open;
+            s.current_workbench_mut().browser_more_menu_open =
+                !s.current_workbench_mut().browser_more_menu_open;
         })
         .child(icon(&icons::MORE_HORIZONTAL, 14.0).color(t.text_secondary));
     if !more_open {
@@ -1763,7 +1806,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 )
                 .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
                     tx.copy(&copy_url);
-                    s.workbench.browser_more_menu_open = false;
+                    s.current_workbench_mut().browser_more_menu_open = false;
                     s.mark_copied("wb-browser-url", "已复制预览地址");
                 }),
             )
@@ -1775,7 +1818,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     None,
                 )
                 .on_press(move |s: &mut DesktopState| {
-                    s.workbench.browser_more_menu_open = false;
+                    s.current_workbench_mut().browser_more_menu_open = false;
                     if !crate::state_sync::is_safe_preview_url(&open_url) {
                         s.show_toast("预览地址无效，仅支持 http:// 或 https://");
                         return;
@@ -1800,7 +1843,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 }),
             )
             .child(el().py(2.0).child(hairline(t.hairline).w_full()))
-            .child(
+            .children((state.nav != PrimaryNav::Bots).then(|| {
                 menu_row(
                     "wb-browser-profile-btn",
                     &icons::SHIELD,
@@ -1815,16 +1858,16 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     )),
                 )
                 .on_press(|s: &mut DesktopState| {
-                    s.workbench.browser_more_menu_open = false;
-                    s.workbench.browser_pane.toggle_profile();
-                    let label = if s.workbench.browser_pane.shared_profile {
+                    s.current_workbench_mut().browser_more_menu_open = false;
+                    s.current_workbench_mut().browser_pane.toggle_profile();
+                    let label = if s.current_workbench_mut().browser_pane.shared_profile {
                         "已切换至共享 Profile（支持登录态与人工接管）"
                     } else {
                         "已切换至隔离 Profile（纯内存无痕）"
                     };
                     s.show_toast(label);
-                }),
-            )
+                })
+            }))
             .child(
                 menu_row(
                     "wb-browser-record-btn",
@@ -1841,8 +1884,8 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     },
                 )
                 .on_press(|s: &mut DesktopState| {
-                    s.workbench.browser_more_menu_open = false;
-                    if let Some(res) = s.workbench.browser_pane.toggle_recording() {
+                    s.current_workbench_mut().browser_more_menu_open = false;
+                    if let Some(res) = s.current_workbench_mut().browser_pane.toggle_recording() {
                         match res {
                             Ok(slug) => s.show_toast(format!("已编译录制流程为技能 `{slug}`")),
                             Err(err) => s.show_toast(format!("编译录制技能失败：{err}")),
@@ -1866,14 +1909,14 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     },
                 )
                 .on_press(|s: &mut DesktopState| {
-                    s.workbench.browser_more_menu_open = false;
-                    s.workbench.browser_pane.diagnostics_open =
-                        !s.workbench.browser_pane.diagnostics_open;
+                    s.current_workbench_mut().browser_more_menu_open = false;
+                    s.current_workbench_mut().browser_pane.diagnostics_open =
+                        !s.current_workbench_mut().browser_pane.diagnostics_open;
                 }),
             );
 
         layer.push(scrim("wb-browser-more-scrim", |s: &mut DesktopState| {
-            s.workbench.browser_more_menu_open = false;
+            s.current_workbench_mut().browser_more_menu_open = false;
         }));
         layer.push(popover::anchored(
             &t.kit,
@@ -1925,9 +1968,15 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             .transition(Transition::none())
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(|s: &mut DesktopState| {
-                s.workbench.browser_pane.responsive_zoom_menu_open = false;
-                s.workbench.browser_pane.responsive_preset_menu_open =
-                    !s.workbench.browser_pane.responsive_preset_menu_open;
+                s.current_workbench_mut()
+                    .browser_pane
+                    .responsive_zoom_menu_open = false;
+                s.current_workbench_mut()
+                    .browser_pane
+                    .responsive_preset_menu_open = !s
+                    .current_workbench_mut()
+                    .browser_pane
+                    .responsive_preset_menu_open;
             })
             .child(
                 text(preset_label)
@@ -1971,7 +2020,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     .cursor(cursor)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .on_press(move |s: &mut DesktopState| {
-                        s.workbench.browser_pane.set_responsive_viewport(pw, ph);
+                        s.current_workbench_mut()
+                            .browser_pane
+                            .set_responsive_viewport(pw, ph);
                     })
                     .child(
                         text(preset.label)
@@ -1988,7 +2039,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 card = card.child(item);
             }
             layer.push(scrim("wb-browser-preset-scrim", |s: &mut DesktopState| {
-                s.workbench.browser_pane.responsive_preset_menu_open = false;
+                s.current_workbench_mut()
+                    .browser_pane
+                    .responsive_preset_menu_open = false;
             }));
             layer.push(popover::anchored(
                 &t.kit,
@@ -2024,10 +2077,14 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     .plain()
                     .label("视口宽度")
                     .width(None)
-                    .on_edit(|s: &mut DesktopState| &mut s.workbench.browser_pane.responsive_w_edit)
+                    .on_edit(|s: &mut DesktopState| {
+                        &mut s.current_workbench_mut().browser_pane.responsive_w_edit
+                    })
                     .on_submit(|s: &mut DesktopState, tx: &mut Tx| {
                         tx.blur();
-                        s.workbench.browser_pane.commit_responsive_dimension_edits();
+                        s.current_workbench_mut()
+                            .browser_pane
+                            .commit_responsive_dimension_edits();
                     })
                     .build(&t.kit)
                     .key("wb-browser-vp-w-input"),
@@ -2058,10 +2115,14 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     .plain()
                     .label("视口高度")
                     .width(None)
-                    .on_edit(|s: &mut DesktopState| &mut s.workbench.browser_pane.responsive_h_edit)
+                    .on_edit(|s: &mut DesktopState| {
+                        &mut s.current_workbench_mut().browser_pane.responsive_h_edit
+                    })
                     .on_submit(|s: &mut DesktopState, tx: &mut Tx| {
                         tx.blur();
-                        s.workbench.browser_pane.commit_responsive_dimension_edits();
+                        s.current_workbench_mut()
+                            .browser_pane
+                            .commit_responsive_dimension_edits();
                     })
                     .build(&t.kit)
                     .key("wb-browser-vp-h-input"),
@@ -2090,9 +2151,15 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             .transition(Transition::none())
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(|s: &mut DesktopState| {
-                s.workbench.browser_pane.responsive_preset_menu_open = false;
-                s.workbench.browser_pane.responsive_zoom_menu_open =
-                    !s.workbench.browser_pane.responsive_zoom_menu_open;
+                s.current_workbench_mut()
+                    .browser_pane
+                    .responsive_preset_menu_open = false;
+                s.current_workbench_mut()
+                    .browser_pane
+                    .responsive_zoom_menu_open = !s
+                    .current_workbench_mut()
+                    .browser_pane
+                    .responsive_zoom_menu_open;
             })
             .child(
                 text(zoom_text)
@@ -2134,7 +2201,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     .cursor(cursor)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .on_press(move |s: &mut DesktopState| {
-                        s.workbench.browser_pane.set_viewport_zoom(opt);
+                        s.current_workbench_mut()
+                            .browser_pane
+                            .set_viewport_zoom(opt);
                     })
                     .child(
                         text(opt.label())
@@ -2151,7 +2220,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 card = card.child(item);
             }
             layer.push(scrim("wb-browser-zoom-scrim", |s: &mut DesktopState| {
-                s.workbench.browser_pane.responsive_zoom_menu_open = false;
+                s.current_workbench_mut()
+                    .browser_pane
+                    .responsive_zoom_menu_open = false;
             }));
             layer.push(popover::anchored(
                 &t.kit,
@@ -2175,8 +2246,10 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             .press(t.selected)
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(|s: &mut DesktopState| {
-                if s.workbench.browser_pane.responsive_mode {
-                    s.workbench.browser_pane.toggle_responsive_mode();
+                if s.current_workbench_mut().browser_pane.responsive_mode {
+                    s.current_workbench_mut()
+                        .browser_pane
+                        .toggle_responsive_mode();
                 }
             })
             .child(
@@ -2240,7 +2313,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                         .center()
                         .fill(t.text_primary)
                         .cursor(cursor)
-                        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.take_over())
+                        .on_press(|s: &mut DesktopState| {
+                            s.current_workbench_mut().browser_pane.take_over()
+                        })
                         .child(text("人工接管").font(t.ty_small).color(t.content_bg)),
                 ),
         ),
@@ -2275,7 +2350,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                         .center()
                         .fill(t.text_primary)
                         .cursor(cursor)
-                        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.return_control())
+                        .on_press(|s: &mut DesktopState| {
+                            s.current_workbench_mut().browser_pane.return_control()
+                        })
                         .child(text("完成并交还").font(t.ty_small).color(t.content_bg)),
                 ),
         ),
@@ -2308,7 +2385,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                         .border(0.5, t.control_border)
                         .cursor(cursor)
                         .hover(t.hover)
-                        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.return_control())
+                        .on_press(|s: &mut DesktopState| {
+                            s.current_workbench_mut().browser_pane.return_control()
+                        })
                         .child(text("交还 Agent").font(t.ty_small).color(t.text_primary)),
                 ),
         ),
@@ -2364,21 +2443,31 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
             .clip_soft(if bp.responsive_mode { 8.0 } else { 0.0 })
             .cursor(bp.rune_cursor())
             .on_focus_change(|s: &mut DesktopState, focused, _tx| {
-                s.workbench.browser_pane.handle_focus_change(focused);
+                s.current_workbench_mut()
+                    .browser_pane
+                    .handle_focus_change(focused);
             })
             .on_pointer_move_local(|s: &mut DesktopState, ev, tx| {
-                s.workbench.browser_pane.handle_pointer_move(ev, tx.mods());
+                s.current_workbench_mut()
+                    .browser_pane
+                    .handle_pointer_move(ev, tx.mods());
             })
             .on_drag(|s: &mut DesktopState, drag, tx| {
                 tx.focus("wb-browser-osr-canvas", false);
-                s.workbench.browser_pane.handle_drag(drag, tx.mods());
+                s.current_workbench_mut()
+                    .browser_pane
+                    .handle_drag(drag, tx.mods());
             })
             .on_secondary_press(|s: &mut DesktopState, _point, tx| {
                 tx.focus("wb-browser-osr-canvas", false);
-                s.workbench.browser_pane.handle_secondary_click(tx.mods());
+                s.current_workbench_mut()
+                    .browser_pane
+                    .handle_secondary_click(tx.mods());
             })
             .on_wheel(|s: &mut DesktopState, wheel, tx| {
-                s.workbench.browser_pane.handle_wheel(wheel, tx.mods())
+                s.current_workbench_mut()
+                    .browser_pane
+                    .handle_wheel(wheel, tx.mods())
             })
             .on_key(|s: &mut DesktopState, ev, tx| {
                 #[cfg(target_os = "macos")]
@@ -2392,11 +2481,11 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                         rune::Key::Text(txt) if primary_mod => txt.eq_ignore_ascii_case("t"),
                         _ => false,
                     };
-                if is_new_tab_shortcut && s.workbench.browser_pane.focused {
+                if is_new_tab_shortcut && s.current_workbench_mut().browser_pane.focused {
                     s.open_new_workbench_browser_tab();
                     return true;
                 }
-                s.workbench.browser_pane.handle_key(ev, tx)
+                s.current_workbench_mut().browser_pane.handle_key(ev, tx)
             })
             .child(surface_node)
             .child(ime_anchor);
@@ -2471,12 +2560,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 .center()
                 .cursor(Cursor::ResizeEw)
                 .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
-                    s.workbench.browser_pane.drag_responsive_handle(
-                        ResponsiveResizeAxis::Right,
-                        d.dx,
-                        d.dy,
-                        d.phase,
-                    );
+                    s.current_workbench_mut()
+                        .browser_pane
+                        .drag_responsive_handle(ResponsiveResizeAxis::Right, d.dx, d.dy, d.phase);
                     if matches!(d.phase, Phase::Move) {
                         tx.instant();
                     }
@@ -2489,12 +2575,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 .center()
                 .cursor(Cursor::ResizeNs)
                 .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
-                    s.workbench.browser_pane.drag_responsive_handle(
-                        ResponsiveResizeAxis::Bottom,
-                        d.dx,
-                        d.dy,
-                        d.phase,
-                    );
+                    s.current_workbench_mut()
+                        .browser_pane
+                        .drag_responsive_handle(ResponsiveResizeAxis::Bottom, d.dx, d.dy, d.phase);
                     if matches!(d.phase, Phase::Move) {
                         tx.instant();
                     }
@@ -2506,12 +2589,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 .size(12.0, 12.0)
                 .cursor(Cursor::ResizeNwse)
                 .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
-                    s.workbench.browser_pane.drag_responsive_handle(
-                        ResponsiveResizeAxis::Corner,
-                        d.dx,
-                        d.dy,
-                        d.phase,
-                    );
+                    s.current_workbench_mut()
+                        .browser_pane
+                        .drag_responsive_handle(ResponsiveResizeAxis::Corner, d.dx, d.dy, d.phase);
                     if matches!(d.phase, Phase::Move) {
                         tx.instant();
                     }
@@ -2595,8 +2675,10 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 .cursor(cursor)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(move |s: &mut DesktopState| {
-                    s.workbench.browser_url_edit.replace_text(&click_url);
-                    s.workbench.browser_pane.navigate(&click_url);
+                    s.current_workbench_mut()
+                        .browser_url_edit
+                        .replace_text(&click_url);
+                    s.current_workbench_mut().browser_pane.navigate(&click_url);
                     s.probe_local_preview_url();
                 })
                 .child(
@@ -2627,8 +2709,10 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 .fill(t.text_primary)
                 .cursor(cursor)
                 .on_press(move |s: &mut DesktopState| {
-                    s.workbench.browser_url_edit.replace_text(&launch_url);
-                    s.workbench.browser_pane.navigate(&launch_url);
+                    s.current_workbench_mut()
+                        .browser_url_edit
+                        .replace_text(&launch_url);
+                    s.current_workbench_mut().browser_pane.navigate(&launch_url);
                     s.probe_local_preview_url();
                 })
                 .child(icon(&icons::GLOBE, 12.5).color(t.content_bg))
@@ -2701,7 +2785,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .min_w(0.0)
         .min_h(0.0)
         .on_layout(|s: &mut DesktopState, rect| {
-            s.workbench.browser_pane.handle_layout(rect);
+            s.current_workbench_mut().browser_pane.handle_layout(rect);
         })
         .child(viewport_body);
 
@@ -2756,7 +2840,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                             .label("网页提示框回复")
                             .width(None)
                             .on_edit(|s: &mut DesktopState| {
-                                &mut s.workbench.browser_pane.dialog_input
+                                &mut s.current_workbench_mut().browser_pane.dialog_input
                             })
                             .build(&t.kit),
                     ),
@@ -2775,7 +2859,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                     .cursor(cursor)
                     .hover(t.hover)
                     .on_press(move |s: &mut DesktopState| {
-                        s.workbench.browser_pane.reply_to_dialog(id, false)
+                        s.current_workbench_mut()
+                            .browser_pane
+                            .reply_to_dialog(id, false)
                     })
                     .child(text("取消").font(t.ty_small).color(t.text_primary)),
             );
@@ -2790,7 +2876,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                 .fill(t.text_primary)
                 .cursor(cursor)
                 .on_press(move |s: &mut DesktopState| {
-                    s.workbench.browser_pane.reply_to_dialog(id, true)
+                    s.current_workbench_mut()
+                        .browser_pane
+                        .reply_to_dialog(id, true)
                 })
                 .child(text("确定").font(t.ty_small).color(t.content_bg)),
         );
@@ -2877,7 +2965,11 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                             .fill(t.text_primary)
                             .cursor(cursor)
                             .on_press(|s: &mut DesktopState| {
-                                match s.workbench.browser_pane.save_compiled_skill_to_profile() {
+                                match s
+                                    .current_workbench_mut()
+                                    .browser_pane
+                                    .save_compiled_skill_to_profile()
+                                {
                                     Ok(path) => {
                                         s.show_toast(format!("已保存技能至 {}", path.display()))
                                     }
@@ -2896,7 +2988,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
                             .cursor(cursor)
                             .hover(t.hover)
                             .on_press(|s: &mut DesktopState| {
-                                s.workbench.browser_pane.skill_drawer_open = false;
+                                s.current_workbench_mut().browser_pane.skill_drawer_open = false;
                             })
                             .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
                     ),

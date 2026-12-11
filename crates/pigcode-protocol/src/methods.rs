@@ -155,6 +155,9 @@ pub mod desktop_only {
     pub const AGENT_DEFAULTS_GET: &str = "agent.defaultsGet";
     pub const AGENT_DEFAULTS_SET: &str = "agent.defaultsSet";
     pub const BOT_CREATE: &str = "bot.create";
+    pub const BOT_TERMINAL_OPEN: &str = "bot.terminal.open";
+    pub const BOT_TASK_RENAME: &str = "bot.task.rename";
+    pub const BOT_WORKSPACE_GET: &str = "bot.workspace.get";
     pub const BOT_UPDATE: &str = "bot.update";
     pub const BOT_DELETE: &str = "bot.delete";
     pub const BOT_SOUL_READ: &str = "bot.soul.read";
@@ -289,6 +292,9 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::AGENT_DEFAULTS_GET,
     desktop_only::AGENT_DEFAULTS_SET,
     desktop_only::BOT_CREATE,
+    desktop_only::BOT_TERMINAL_OPEN,
+    desktop_only::BOT_TASK_RENAME,
+    desktop_only::BOT_WORKSPACE_GET,
     desktop_only::BOT_UPDATE,
     desktop_only::BOT_DELETE,
     desktop_only::BOT_SOUL_READ,
@@ -1672,6 +1678,16 @@ pub struct TerminalOpenParams {
     pub project_id: ProjectId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<WorktreeId>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// A desktop viewer opening a terminal in a particular assistant topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTerminalOpenParams {
+    pub bot_id: crate::BotId,
+    pub thread_id: ThreadId,
     pub cols: u16,
     pub rows: u16,
 }

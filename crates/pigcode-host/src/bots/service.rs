@@ -1571,6 +1571,81 @@ impl BotService {
             .collect())
     }
 
+    /// Resolves filesystem roots using the same ownership rules as the Bot runner.
+    pub async fn workspace_directories(
+        &self,
+        params: pigcode_protocol::bots::BotWorkspaceParams,
+    ) -> Result<pigcode_protocol::bots::BotWorkspaceResult, BotError> {
+        let storage = self.storage();
+        let bot = storage
+            .get_bot_by_thread(&params.thread_id)
+            .await?
+            .filter(|bot| bot.id == params.bot_id && bot.archived_at.is_none())
+            .ok_or_else(|| BotError::NotFound("助手话题".into()))?;
+        let home = self.open_bot_home(&bot)?;
+        let thread = storage
+            .get_thread(params.thread_id)
+            .await?
+            .ok_or_else(|| BotError::NotFound("助手话题".into()))?;
+        let topic = if let Some(worktree_id) = thread.worktree_id {
+            let worktree = storage
+                .get_worktree(worktree_id)
+                .await?
+                .filter(|worktree| {
+                    worktree.project_id == thread.project_id
+                        && worktree.status == pigcode_protocol::WorktreeStatus::Active
+                })
+                .ok_or_else(|| BotError::NotFound("话题工作树".into()))?;
+            Some(worktree.cwd.unwrap_or(worktree.path))
+        } else if bot.home_project_id.as_ref() != Some(&thread.project_id) {
+            if bot.permission_level == BotPermissionLevel::Workspace
+                && !bot.linked_project_ids.contains(&thread.project_id)
+            {
+                return Err(BotError::Forbidden("话题所属项目未关联到助手".into()));
+            }
+            self.load_user_project(&thread.project_id).await?.root_path
+        } else {
+            None
+        };
+        Ok(pigcode_protocol::bots::BotWorkspaceResult {
+            home_dir: home.root().to_string_lossy().into_owned(),
+            topic_dir: topic,
+        })
+    }
+
+    pub async fn rename_topic(
+        &self,
+        params: pigcode_protocol::bots::BotTaskRenameParams,
+    ) -> Result<BotTaskSummary, BotError> {
+        let title = params.title.trim();
+        if title.is_empty() || title.chars().count() > MAX_BOT_TASK_TITLE_CHARS {
+            return Err(BotError::InvalidInput("话题名称无效".into()));
+        }
+        let task = self
+            .storage()
+            .get_bot_task(&params.thread_id)
+            .await?
+            .filter(|task| task.bot_id == params.bot_id)
+            .ok_or_else(|| BotError::NotFound("话题".into()))?;
+        self.storage()
+            .update_thread(
+                task.thread_id.clone(),
+                crate::storage::ThreadPatch {
+                    title: Some(title.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let task = self
+            .storage()
+            .get_bot_task(&task.thread_id)
+            .await?
+            .ok_or_else(|| BotError::NotFound("话题".into()))?;
+        let summary = task.into_summary(self.host_id());
+        self.emit_task_changed(&summary);
+        Ok(summary)
+    }
+
     /// Opens a topic in BotHome without allocating a run or taking a concurrency slot.
     pub async fn open_topic(
         &self,

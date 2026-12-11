@@ -186,7 +186,7 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
         let home_tab = state.workbench.active_tab_id.clone();
         let mut rt = Runtime::new(state, view, size, Env::new(dark, 1.0));
 
-        assert!(rt.find("bot-workbench-toggle").is_none());
+        assert!(rt.find("bot-workbench-toggle").is_some());
         rt.click("bot-tab-side-th_bot_side_wt");
         assert!(
             rt.find("bot-workbench-toggle").is_some(),
@@ -209,12 +209,76 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
 
         rt.click("bot-tab-main");
         rt.frame(0.4);
-        assert!(rt.find("bot-workbench-toggle").is_none());
+        assert!(rt.find("bot-workbench-toggle").is_some());
         assert!(rt.find("wb-checkpoints-pane").is_none());
         rt.click("bot-tab-side-th_bot_side_ci");
-        assert!(rt.find("bot-workbench-toggle").is_none());
+        assert!(rt.find("bot-workbench-toggle").is_some());
         assert_eq!(rt.state.workbench.active_tab_id, home_tab);
     }
+}
+
+#[test]
+fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
+    use crate::state::WorkbenchTabKind;
+    use pigcode_host::bots::home::BotHome;
+
+    let profile = tempfile::tempdir().expect("profile");
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let bot = state.selected_bot_summary().unwrap().clone();
+    let home = BotHome::provision(profile.path(), &bot.id, &bot.slug, &bot.name).unwrap();
+    std::fs::write(home.root().join("preview.txt"), "assistant only").unwrap();
+    state.local_profile_dir = Some(profile.path().to_owned());
+    state.local_host_id = Some(bot.host_id.clone());
+    state.desktop_leases = Some(pigcode_computer_use::DesktopLeaseManager::new());
+    let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
+    rt.click("bot-workbench-toggle");
+    rt.click("bot-wb-launch-files");
+    assert_eq!(rt.state.current_workbench().files.root, home.root());
+    assert!(rt.find("bot-workbench-files").is_some());
+    rt.click("workbench-add-tab-btn");
+    rt.click("bot-wb-launch-topics");
+    rt.click("bot-topics-new");
+    let thread = rt
+        .state
+        .bots
+        .active_side_thread_id
+        .clone()
+        .expect("new topic");
+    rt.update(|s, _| s.bots.chat_composer_edit.replace_text("这个话题的草稿"));
+    rt.click("bot-topic-home");
+    assert_ne!(rt.state.bots.chat_composer_edit.text, "这个话题的草稿");
+    rt.click(&format!("bot-topic-{}", thread.0));
+    assert_eq!(rt.state.bots.chat_composer_edit.text, "这个话题的草稿");
+    rt.click("workbench-add-tab-btn");
+    rt.click("bot-wb-launch-terminal");
+    assert!(matches!(
+        rt.state
+            .current_workbench()
+            .active_tab()
+            .map(|tab| &tab.kind),
+        Some(WorkbenchTabKind::Terminal(_))
+    ));
+    assert!(!rt.state.workbench.terminals.contains_key(&1));
+    rt.click("workbench-add-tab-btn");
+    rt.click("bot-wb-launch-computer");
+    rt.click("bot-computer-takeover");
+    assert!(
+        rt.state
+            .desktop_leases
+            .as_ref()
+            .unwrap()
+            .is_locked("direct-host")
+    );
+    rt.click("bot-computer-takeover");
+    assert!(
+        !rt.state
+            .desktop_leases
+            .as_ref()
+            .unwrap()
+            .is_locked("direct-host")
+    );
 }
 
 #[test]

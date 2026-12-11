@@ -51,10 +51,10 @@ use crate::bots::{
     BotRoutineTriggerKind, BotRoutineUpsertParams, BotRoutineUpsertResult, BotSkillDeleteParams,
     BotSkillDeleteResult, BotSkillListParams, BotSkillListResult, BotSkillSummary, BotSummary,
     BotTaskArchiveParams, BotTaskArchiveResult, BotTaskChangedParams, BotTaskCreateParams,
-    BotTaskCreateResult, BotTaskListParams, BotTaskListResult, BotTaskState, BotTaskSummary,
-    BotThreadKind, BotToolGrants, BotTopicNewParams, BotTopicNewResult, BotUnattendedPolicy,
-    BotUpdateParams, BotUpdateResult, HostDesktopActivityParams, HostDesktopActivityResult,
-    InitiatorKind,
+    BotTaskCreateResult, BotTaskListParams, BotTaskListResult, BotTaskRenameParams, BotTaskState,
+    BotTaskSummary, BotThreadKind, BotToolGrants, BotTopicNewParams, BotTopicNewResult,
+    BotUnattendedPolicy, BotUpdateParams, BotUpdateResult, BotWorkspaceParams, BotWorkspaceResult,
+    HostDesktopActivityParams, HostDesktopActivityResult, InitiatorKind,
 };
 use crate::domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
@@ -87,14 +87,15 @@ use crate::methods::{
     AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult,
     AgentUsageCheckParams, AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
     AgentVersionUpdateParams, AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult,
-    AttachmentUploadParams, AttachmentUploadResult, CapabilitiesChangedParams,
-    CheckpointCreateParams, CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult,
-    CheckpointListParams, CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult,
-    CommandReceiptParams, CommandReceiptResult, DESKTOP_ONLY_METHODS, DevicesListResult,
-    DevicesRevokeParams, DevicesRevokeResult, HostSetNameParams, HostSetNameResult,
-    HostStatusResult, MOBILE_ALLOWED_METHODS, McpDeleteParams, McpDeleteResult, McpImportParams,
-    McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams,
-    McpToggleResult, McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
+    AttachmentUploadParams, AttachmentUploadResult, BotTerminalOpenParams,
+    CapabilitiesChangedParams, CheckpointCreateParams, CheckpointCreateResult,
+    CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams, CheckpointListResult,
+    CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams, CommandReceiptResult,
+    DESKTOP_ONLY_METHODS, DevicesListResult, DevicesRevokeParams, DevicesRevokeResult,
+    HostSetNameParams, HostSetNameResult, HostStatusResult, MOBILE_ALLOWED_METHODS,
+    McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult, McpListParams,
+    McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
+    McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
     PairingConfirmParams, PairingConfirmResult, PairingStartParams, PairingStartResult,
     PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectChangedParams, ProjectListParams,
     ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, PushRegisterParams,
@@ -383,6 +384,7 @@ struct ProtocolV1Schema {
     push_unregister_params: PushUnregisterParams,
     push_unregister_result: PushUnregisterResult,
     terminal_open_params: TerminalOpenParams,
+    bot_terminal_open_params: BotTerminalOpenParams,
     terminal_open_result: TerminalOpenResult,
     terminal_write_params: TerminalWriteParams,
     terminal_write_result: TerminalWriteResult,
@@ -580,6 +582,9 @@ struct ProtocolV1Schema {
     bot_task_create_result: BotTaskCreateResult,
     bot_task_archive_params: BotTaskArchiveParams,
     bot_task_archive_result: BotTaskArchiveResult,
+    bot_task_rename_params: BotTaskRenameParams,
+    bot_workspace_params: BotWorkspaceParams,
+    bot_workspace_result: BotWorkspaceResult,
     bot_item_list_params: BotItemListParams,
     bot_item_list_result: BotItemListResult,
     bot_item_answer_params: BotItemAnswerParams,
@@ -1258,6 +1263,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "PushUnregisterParams"
         | "PushUnregisterResult"
         | "TerminalOpenParams"
+        | "BotTerminalOpenParams"
         | "TerminalOpenResult"
         | "TerminalWriteParams"
         | "TerminalWriteResult"
@@ -1287,6 +1293,9 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "BotTaskCreateResult"
         | "BotTaskArchiveParams"
         | "BotTaskArchiveResult"
+        | "BotTaskRenameParams"
+        | "BotWorkspaceParams"
+        | "BotWorkspaceResult"
         | "BotItemListParams"
         | "BotItemListResult"
         | "BotItemAnswerParams"

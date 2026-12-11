@@ -2783,6 +2783,21 @@ impl BrowserUseMcpSubroute {
         *self.site_policy.write().unwrap_or_else(|p| p.into_inner()) = fresh.clone();
         fresh
     }
+    async fn bot_browser_profile(
+        &self,
+        thread: &pigcode_protocol::ThreadId,
+    ) -> Result<Option<BrowserProfileKind>, String> {
+        self.storage
+            .get_bot_by_thread(thread)
+            .await
+            .map_err(|err| format!("无法核对浏览器所属助手：{err}"))
+            .map(|bot| {
+                bot.map(|bot| BrowserProfileKind::IsolatedThread {
+                    thread_slug: pigcode_protocol::bots::bot_browser_profile(&bot.id),
+                })
+            })
+    }
+
     fn default_browser_profile(&self) -> BrowserProfileKind {
         let path = self.profile_dir.join("browser-settings.json");
         if let Ok(raw) = std::fs::read_to_string(path)
@@ -2863,6 +2878,10 @@ impl BrowserUseMcpSubroute {
         let thread = ctx.thread_id.0.as_str();
         let run = ctx.run_id.0.as_str();
         validate_run_arguments(&args, ctx)?;
+        let bot_profile = self.bot_browser_profile(&ctx.thread_id).await?;
+        let default_profile = bot_profile
+            .clone()
+            .unwrap_or_else(|| self.default_browser_profile());
         let default_tab = self
             .active_tabs
             .lock()
@@ -3036,18 +3055,20 @@ impl BrowserUseMcpSubroute {
                 if local_chrome::is_grant(&tab_id) {
                     return Err("本机 Chrome 标签页由 browser_attach_chrome 授权接入".to_owned());
                 }
-                let profile = match args.get("profile").and_then(Value::as_str) {
-                    Some("shared") => BrowserProfileKind::UserShared,
-                    Some("isolated") => BrowserProfileKind::IsolatedMemory,
-                    Some("thread") => BrowserProfileKind::IsolatedThread {
-                        thread_slug: thread
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                            .take(48)
-                            .collect(),
-                    },
-                    _ => self.default_browser_profile(),
-                };
+                let profile = bot_profile.clone().unwrap_or_else(|| {
+                    match args.get("profile").and_then(Value::as_str) {
+                        Some("shared") => BrowserProfileKind::UserShared,
+                        Some("isolated") => BrowserProfileKind::IsolatedMemory,
+                        Some("thread") => BrowserProfileKind::IsolatedThread {
+                            thread_slug: thread
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                                .take(48)
+                                .collect(),
+                        },
+                        _ => default_profile.clone(),
+                    }
+                });
                 let turn = self
                     .sidecar
                     .acquire_cef_turn(&tab_id, profile, thread, run, AgentControlOp::Begin)
@@ -3131,7 +3152,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -3178,7 +3199,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -3222,7 +3243,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -3263,7 +3284,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -3315,7 +3336,7 @@ impl BrowserUseMcpSubroute {
                     .sidecar
                     .acquire_cef_turn(
                         id,
-                        self.default_browser_profile(),
+                        default_profile.clone(),
                         thread,
                         run,
                         AgentControlOp::Begin,
@@ -3397,7 +3418,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -3458,7 +3479,7 @@ impl BrowserUseMcpSubroute {
                                 .sidecar
                                 .acquire_cef_turn(
                                     id,
-                                    self.default_browser_profile(),
+                                    default_profile.clone(),
                                     thread,
                                     run,
                                     AgentControlOp::Begin,
@@ -3518,7 +3539,7 @@ impl BrowserUseMcpSubroute {
                                 .sidecar
                                 .acquire_cef_turn(
                                     id,
-                                    self.default_browser_profile(),
+                                    default_profile.clone(),
                                     thread,
                                     run,
                                     AgentControlOp::Begin,
@@ -3597,7 +3618,7 @@ impl BrowserUseMcpSubroute {
                                     .sidecar
                                     .acquire_cef_turn(
                                         id,
-                                        self.default_browser_profile(),
+                                        default_profile.clone(),
                                         thread,
                                         run,
                                         AgentControlOp::Begin,
@@ -3692,7 +3713,7 @@ impl BrowserUseMcpSubroute {
                                 .sidecar
                                 .acquire_cef_turn(
                                     id,
-                                    self.default_browser_profile(),
+                                    default_profile.clone(),
                                     thread,
                                     run,
                                     AgentControlOp::Begin,
@@ -3785,7 +3806,7 @@ impl BrowserUseMcpSubroute {
                                 .sidecar
                                 .acquire_cef_turn(
                                     id,
-                                    self.default_browser_profile(),
+                                    default_profile.clone(),
                                     thread,
                                     run,
                                     AgentControlOp::Begin,
@@ -3968,7 +3989,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -4010,7 +4031,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -4044,7 +4065,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -4091,7 +4112,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Begin,
@@ -4252,7 +4273,7 @@ impl BrowserUseMcpSubroute {
                         .sidecar
                         .acquire_cef_turn(
                             id,
-                            self.default_browser_profile(),
+                            default_profile.clone(),
                             thread,
                             run,
                             AgentControlOp::Ask,
@@ -4379,7 +4400,7 @@ impl BrowserUseMcpSubroute {
                     .sidecar
                     .acquire_cef_turn(
                         id,
-                        self.default_browser_profile(),
+                        default_profile.clone(),
                         thread,
                         run,
                         AgentControlOp::Begin,
@@ -4480,7 +4501,9 @@ impl BrowserUseMcpSubroute {
             .sidecar
             .acquire_cef_turn(
                 tab_id,
-                self.default_browser_profile(),
+                self.bot_browser_profile(&pigcode_protocol::ThreadId(thread_id.to_owned()))
+                    .await?
+                    .unwrap_or_else(|| self.default_browser_profile()),
                 thread_id,
                 run_id,
                 AgentControlOp::Begin,

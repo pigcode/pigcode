@@ -130,6 +130,8 @@ pub struct DesktopUiPrefs {
         deserialize_with = "crate::state::deserialize_optional_workbench_layout"
     )]
     pub workbench_layout: Option<crate::state::PersistedWorkbenchLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_workbench_width: Option<u16>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bot_chat_drafts: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -627,6 +629,18 @@ pub enum BridgeCommand {
         bot_id: BotId,
         include_archived: bool,
     },
+    BotTerminalOpen {
+        host_id: HostId,
+        params: pigcode_protocol::methods::BotTerminalOpenParams,
+    },
+    BotWorkspaceGet {
+        host_id: HostId,
+        params: pigcode_protocol::bots::BotWorkspaceParams,
+    },
+    BotTaskRename {
+        host_id: HostId,
+        params: pigcode_protocol::bots::BotTaskRenameParams,
+    },
     BotTaskCreate {
         host_id: HostId,
         params: BotTaskCreateParams,
@@ -808,6 +822,7 @@ pub enum BridgeEvent {
         lan_addr: Option<String>,
         profile_dir: PathBuf,
     },
+    LocalDesktopLeases(pigcode_computer_use::DesktopLeaseManager),
     LocalHostError(String),
     HostHydrated(Box<HostHydrationPayload>),
     HostDisconnected {
@@ -1145,6 +1160,24 @@ pub enum BridgeEvent {
         host_id: HostId,
         bot_id: BotId,
         tasks: Vec<BotTaskSummary>,
+    },
+    BotWorkspaceLoaded {
+        host_id: HostId,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        result: Result<pigcode_protocol::bots::BotWorkspaceResult, String>,
+    },
+    BotTerminalOpened {
+        host_id: HostId,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        terminal: pigcode_protocol::methods::TerminalOpenResult,
+        sender: tokio_mpsc::UnboundedSender<crate::terminal_view::RemoteTerminalInput>,
+    },
+    BotTerminalOutput {
+        host_id: HostId,
+        session_id: String,
+        data: Option<String>,
     },
     BotTaskCreated {
         host_id: HostId,
@@ -1568,6 +1601,9 @@ async fn run_bridge_actor(
         lan_addr,
         profile_dir: profile_dir.clone(),
     });
+    if let Some(computer) = host.computer_use() {
+        emitter.send(BridgeEvent::LocalDesktopLeases(computer.leases().clone()));
+    }
 
     // Forward live local Host events to UI.
     let local_emitter = emitter.clone();
@@ -4213,6 +4249,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         | BridgeCommand::BotMemoryWrite { .. }
         | BridgeCommand::BotTaskList { .. }
         | BridgeCommand::BotTaskCreate { .. }
+        | BridgeCommand::BotTaskRename { .. }
+        | BridgeCommand::BotWorkspaceGet { .. }
+        | BridgeCommand::BotTerminalOpen { .. }
         | BridgeCommand::BotTaskArchive { .. }
         | BridgeCommand::BotItemList { .. }
         | BridgeCommand::BotItemAnswer { .. }

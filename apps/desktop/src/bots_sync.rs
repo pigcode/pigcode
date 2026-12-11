@@ -474,6 +474,91 @@ impl DesktopState {
                     .bots_mut()
                     .set_bot_tasks(&host_id, &bot_id, tasks);
             }
+            BridgeEvent::BotWorkspaceLoaded {
+                host_id,
+                bot_id,
+                thread_id,
+                result,
+            } => {
+                let local = self.local_host_id.as_ref() == Some(&host_id);
+                let wake = self.wake_cb.clone();
+                let pane = self
+                    .bot_workbench
+                    .as_mut()
+                    .filter(|pane| {
+                        pane.host_id == host_id
+                            && pane.bot_id == bot_id
+                            && pane.thread_id == thread_id
+                    })
+                    .or_else(|| self.bot_workbenches.get_mut(&(host_id, bot_id, thread_id)));
+                match (pane, result) {
+                    (Some(pane), Ok(workspace)) if local => {
+                        let home = PathBuf::from(workspace.home_dir);
+                        pane.topic_dir = workspace.topic_dir.map(PathBuf::from);
+                        if pane.home_dir.as_ref() != Some(&home) {
+                            pane.panel.files =
+                                crate::workspace_fs::WorkspaceFilesState::from_root(home.clone());
+                            if let Some(wake) = wake {
+                                pane.panel.files.attach_wake_cb(wake);
+                            }
+                            pane.home_dir = Some(home);
+                        }
+                    }
+                    (Some(pane), Ok(workspace)) => {
+                        pane.remote_home_label = Some(workspace.home_dir)
+                    }
+                    (Some(_), Err(err)) => self.show_toast(format!("读取助手目录失败：{err}")),
+                    (None, _) => {}
+                }
+            }
+            BridgeEvent::BotTerminalOpened {
+                host_id,
+                bot_id,
+                thread_id,
+                terminal,
+                sender,
+            } => {
+                let light = self.theme_mode != crate::ui::theme::ThemeMode::Dark;
+                let pane = self
+                    .bot_workbench
+                    .as_mut()
+                    .filter(|pane| {
+                        pane.host_id == host_id
+                            && pane.bot_id == bot_id
+                            && pane.thread_id == thread_id
+                    })
+                    .or_else(|| self.bot_workbenches.get_mut(&(host_id, bot_id, thread_id)));
+                if let Some(pane) = pane {
+                    let seq = pane.panel.open_new_terminal_tab_with_pty(light, None, None);
+                    if let Some(view) = pane.panel.terminals.get_mut(&seq) {
+                        view.connect_remote(
+                            terminal.session_id,
+                            terminal.cwd_label,
+                            pigcode_terminal::TerminalSize {
+                                cols: terminal.cols,
+                                rows: terminal.rows,
+                            },
+                            sender,
+                        );
+                    }
+                }
+            }
+            BridgeEvent::BotTerminalOutput {
+                host_id,
+                session_id,
+                data,
+            } => {
+                if let Some(view) = self
+                    .bot_workbench
+                    .iter_mut()
+                    .chain(self.bot_workbenches.values_mut())
+                    .filter(|pane| pane.host_id == host_id)
+                    .flat_map(|pane| pane.panel.terminals.values_mut())
+                    .find(|view| view.remote_id.as_deref() == Some(&session_id))
+                {
+                    view.on_remote_output(data.as_deref());
+                }
+            }
             BridgeEvent::BotTaskCreated {
                 host_id,
                 bot_id,
@@ -3300,6 +3385,7 @@ impl DesktopState {
         }
         let changed = self.bots.selected_bot.as_ref() != Some(&(host_id.clone(), bot_id.clone()))
             || self.bots.selected_channel.is_some();
+        let reopen_workbench = changed && self.park_bot_workbench();
         if changed {
             self.save_active_bot_thread_draft();
         }
@@ -3308,8 +3394,19 @@ impl DesktopState {
         self.bots.channel_delete_confirm_open = false;
         self.bots.selected_bot = Some((host_id.clone(), bot_id.clone()));
         if changed {
-            self.bots.active_side_thread_id = None;
-            self.bot_workbench = None;
+            self.bot_topic_rename = None;
+            self.bots.active_side_thread_id = self
+                .selected_bot_topics
+                .get(&(host_id.clone(), bot_id.clone()))
+                .cloned()
+                .filter(|id| {
+                    self.store
+                        .bots()
+                        .tasks_for_bot(&host_id, &bot_id)
+                        .iter()
+                        .any(|task| &task.thread_id == id)
+                });
+
             self.bots.drawer_page = BotDrawerPage::Root;
             self.bots.delete_confirm_open = false;
             self.bots.delete_purge_files = false;
@@ -3363,6 +3460,10 @@ impl DesktopState {
                 self.bots.composer_images.clear();
             }
             self.persist_ui_prefs();
+        }
+
+        if reopen_workbench {
+            self.open_bot_workbench();
         }
 
         if self.host_bridge.is_some() {
@@ -3450,9 +3551,20 @@ impl DesktopState {
     /// saving and restoring per-thread composer drafts so unsent text/images/quotes/skills never leak.
     pub fn select_bot_thread(&mut self, side_thread_id: Option<ThreadId>) {
         let changed = self.bots.active_side_thread_id != side_thread_id;
+        let retain_topics_tab = self
+            .current_workbench()
+            .active_tab()
+            .is_some_and(|tab| tab.kind == WorkbenchTabKind::BotTopics);
+        let reopen_workbench = changed && self.park_bot_workbench();
         if changed {
             self.save_active_bot_thread_draft();
-            self.bot_workbench = None;
+        }
+        if let Some(key) = self.bots.selected_bot.clone() {
+            if let Some(id) = &side_thread_id {
+                self.selected_bot_topics.insert(key, id.clone());
+            } else {
+                self.selected_bot_topics.remove(&key);
+            }
         }
         self.bots.active_side_thread_id = side_thread_id;
         self.bots.chat_stick_bottom = true;
@@ -3475,6 +3587,12 @@ impl DesktopState {
             }
             self.persist_ui_prefs();
         }
+        if reopen_workbench {
+            self.open_bot_workbench();
+            if retain_topics_tab {
+                self.open_bot_workbench_tool(WorkbenchTabKind::BotTopics);
+            }
+        }
         if self.host_bridge.is_some()
             && let Some((host_id, thread_id)) = self.active_bot_thread_id()
         {
@@ -3491,46 +3609,267 @@ impl DesktopState {
         }
     }
 
+    fn park_bot_workbench(&mut self) -> bool {
+        self.bot_desktop_lease = None;
+        let Some(mut pane) = self.bot_workbench.take() else {
+            return false;
+        };
+        let open = pane.panel.open;
+        pane.panel.browser_pane.handle_focus_change(false);
+        self.bot_workbenches.insert(
+            (
+                pane.host_id.clone(),
+                pane.bot_id.clone(),
+                pane.thread_id.clone(),
+            ),
+            pane,
+        );
+        open
+    }
+
     pub(super) fn open_bot_workbench(&mut self) {
-        let Some(task) = self.active_bot_worktree_task() else {
+        if self.bot_workbench_target().is_some() {
+            self.current_workbench_mut().open = true;
             return;
-        };
-        let Some(worktree_id) = task.worktree_id.clone() else {
-            return;
-        };
-        let (host_id, thread_id) = (task.host_id.clone(), task.thread_id.clone());
-        let mut panel = WorkbenchState::empty_live();
-        panel.diff_scope = WorkbenchDiffScope::Workspace;
-        for (id, kind, title) in [
-            ("tab:diff", WorkbenchTabKind::Diff, "改动"),
-            ("tab:checkpoints", WorkbenchTabKind::Checkpoints, "检查点"),
-        ] {
-            panel.tabs.push(WorkbenchTab {
-                id: id.into(),
-                kind,
-                title: title.into(),
-                badge: None,
-                closable: false,
-                preview: false,
-            });
         }
-        panel.select_tab("tab:diff");
+        let Some((host_id, bot_id)) = self.bots.selected_bot.clone() else {
+            return;
+        };
+        let Some((_, thread_id)) = self.active_bot_thread_id() else {
+            return;
+        };
+        let key = (host_id.clone(), bot_id.clone(), thread_id.clone());
+        if let Some(mut existing) = self.bot_workbenches.remove(&key) {
+            existing.panel.open = true;
+            existing.panel.preferred_width = self.bot_workbench_width;
+            self.bot_workbench = Some(existing);
+            self.clamp_panes_to_content_width();
+            return;
+        }
+
+        let task = self.active_bot_worktree_task();
+        let worktree_id = task.and_then(|task| task.worktree_id.clone());
+        let local = self.local_host_id.as_ref() == Some(&host_id);
+        let home_dir = local
+            .then_some(self.local_profile_dir.as_ref())
+            .flatten()
+            .zip(self.selected_bot_summary())
+            .and_then(|(profile, bot)| {
+                pigcode_host::bots::home::BotHome::open_verified(profile, &bot.id, &bot.slug)
+                    .ok()
+                    .map(|home| home.root().to_path_buf())
+            });
+        let topic_dir = if local {
+            self.store
+                .bots()
+                .tasks_for_bot(&host_id, &bot_id)
+                .iter()
+                .find(|task| task.thread_id == thread_id)
+                .and_then(|task| {
+                    let project_id = task.project_id.as_ref()?;
+                    let prefer_worktree = task.worktree_id.as_ref();
+                    if let Some(id) = prefer_worktree {
+                        let worktrees = self.store.worktrees_for_project(project_id);
+                        return worktrees
+                            .iter()
+                            .find(|tree| {
+                                &tree.id == id
+                                    && tree.status == pigcode_protocol::WorktreeStatus::Active
+                            })
+                            .map(|tree| PathBuf::from(tree.cwd.as_deref().unwrap_or(&tree.path)));
+                    }
+                    self.store
+                        .project(project_id)
+                        .and_then(|project| project.root_path.as_deref())
+                        .map(PathBuf::from)
+                })
+        } else {
+            None
+        };
+        let mut panel = WorkbenchState::empty_live();
+        panel.open = true;
+        panel.preferred_width = self.bot_workbench_width;
+        panel.browser_pane.use_bot_profile(&bot_id, &thread_id);
+        if let (Some(profile), Some(wake)) = (self.local_profile_dir.clone(), self.wake_cb.clone())
+        {
+            panel.browser_pane.attach_runtime_context(profile, wake);
+        }
+        if let Some(root) = &home_dir {
+            panel.files = crate::workspace_fs::WorkspaceFilesState::from_root(root.clone());
+        }
+        if worktree_id.is_some() {
+            panel.diff_scope = WorkbenchDiffScope::Workspace;
+            for (id, kind, title) in [
+                ("tab:diff", WorkbenchTabKind::Diff, "改动"),
+                ("tab:checkpoints", WorkbenchTabKind::Checkpoints, "检查点"),
+            ] {
+                panel.tabs.push(WorkbenchTab {
+                    id: id.into(),
+                    kind,
+                    title: title.into(),
+                    badge: None,
+                    closable: false,
+                    preview: false,
+                });
+            }
+            panel.select_tab("tab:diff");
+        } else {
+            panel.open_new_tab();
+        }
+        let inspect_git = self.live_mode && worktree_id.is_some();
         self.bot_workbench = Some(BotWorkbench {
             host_id: host_id.clone(),
+            bot_id,
             thread_id: thread_id.clone(),
             worktree_id,
+            home_dir,
+            topic_dir,
+            remote_home_label: None,
             panel,
             diff_request_id: None,
             diff_error: None,
         });
-        self.bots.drawer_open = false;
         self.bots.clear_confirmations();
         self.close_all_bot_popovers();
         self.clamp_panes_to_content_width();
-        if self.live_mode {
+        if inspect_git {
             self.send_bridge(BridgeCommand::CheckpointList { host_id, thread_id });
             self.refresh_active_diff();
         }
+        if self.host_bridge.is_some()
+            && let Some(pane) = self.bot_workbench.as_ref()
+        {
+            self.send_bridge(BridgeCommand::BotWorkspaceGet {
+                host_id: pane.host_id.clone(),
+                params: pigcode_protocol::bots::BotWorkspaceParams {
+                    bot_id: pane.bot_id.clone(),
+                    thread_id: pane.thread_id.clone(),
+                },
+            });
+        }
+    }
+
+    pub(crate) fn open_bot_workbench_tool(&mut self, kind: WorkbenchTabKind) {
+        self.open_bot_workbench();
+        if self.bot_workbench_target().is_none() {
+            return;
+        }
+        let (id, title) = match kind {
+            WorkbenchTabKind::BotTopics => ("tab:bot-topics", "话题"),
+            WorkbenchTabKind::BotSettings => ("tab:bot-settings", "助手设置"),
+            WorkbenchTabKind::BotComputer => ("tab:bot-computer", "电脑"),
+            WorkbenchTabKind::Files => ("tab:files", "文件"),
+            _ => return,
+        };
+        self.current_workbench_mut()
+            .open_or_replace_new_tab(WorkbenchTab {
+                id: id.into(),
+                kind,
+                title: title.into(),
+                badge: None,
+                closable: true,
+                preview: false,
+            });
+    }
+
+    pub(crate) fn toggle_bot_desktop_takeover(&mut self) {
+        if self.bot_desktop_lease.take().is_some() {
+            return;
+        }
+        let Some((host_id, thread_id)) = self.active_bot_thread_id() else {
+            return;
+        };
+        if self.local_host_id.as_ref() != Some(&host_id) || self.is_active_bot_thread_archived() {
+            return;
+        }
+        let Some(leases) = &self.desktop_leases else {
+            self.show_toast("当前主机的电脑控制尚未就绪");
+            return;
+        };
+        match leases.acquire("direct-host") {
+            Ok(lease) => {
+                self.bot_desktop_lease = Some(lease);
+                if let Some(id) = self
+                    .cua_pip
+                    .visible_windows_for_thread(&thread_id.0)
+                    .into_iter()
+                    .find(|window| window.kind == crate::state::AutomationPreviewKind::ComputerUse)
+                    .map(|window| window.id.clone())
+                {
+                    self.handle_cua_pip_action(
+                        &thread_id.0,
+                        &id,
+                        crate::ui::cua_pip_overlay::CuaPipAction::FocusTargetApp,
+                    );
+                }
+            }
+            Err(_) => self.show_toast("主机正在完成电脑操作，请稍后接管"),
+        }
+    }
+
+    pub(crate) fn submit_bot_topic_rename(&mut self) {
+        let Some((host_id, bot_id)) = self.bots.selected_bot.clone() else {
+            return;
+        };
+        let Some((thread_id, edit)) = self.bot_topic_rename.as_ref() else {
+            return;
+        };
+        let title = edit.text.trim().to_owned();
+        if title.is_empty() {
+            self.show_toast("请输入话题名称");
+            return;
+        }
+        let params = pigcode_protocol::bots::BotTaskRenameParams {
+            bot_id: bot_id.clone(),
+            thread_id: thread_id.clone(),
+            title,
+        };
+        self.bot_topic_rename = None;
+        if self.host_bridge.is_some() {
+            self.send_bridge(BridgeCommand::BotTaskRename { host_id, params });
+        } else if let Some(mut task) = self
+            .store
+            .bots()
+            .tasks_for_bot(&host_id, &bot_id)
+            .iter()
+            .find(|task| task.thread_id == params.thread_id)
+            .cloned()
+        {
+            task.title = params.title;
+            self.store
+                .bots_mut()
+                .apply_event(&host_id, &HostEvent::BotTaskChanged { task });
+        }
+    }
+
+    pub(crate) fn select_bot_workspace_root(&mut self, topic: bool) {
+        if self.bot_workbench_target().is_none() {
+            return;
+        }
+        let Some(pane) = &mut self.bot_workbench else {
+            return;
+        };
+        let root = if topic {
+            pane.topic_dir.as_ref()
+        } else {
+            pane.home_dir.as_ref()
+        };
+        let Some(root) = root.filter(|root| **root != pane.panel.files.root).cloned() else {
+            return;
+        };
+        if pane.panel.files.drafts.values().any(|draft| draft.dirty) {
+            self.show_toast("请先保存或舍弃当前目录中的文件修改");
+            return;
+        }
+        pane.panel
+            .tabs
+            .retain(|tab| !matches!(tab.kind, WorkbenchTabKind::FilePreview(_)));
+        let mut files = crate::workspace_fs::WorkspaceFilesState::from_root(root);
+        if let Some(wake) = self.wake_cb.clone() {
+            files.attach_wake_cb(wake);
+        }
+        pane.panel.files = files;
+        pane.panel.select_tab("tab:files");
     }
 
     /// Returns the currently active Bot's `(HostId, BotSummary)`.
@@ -4113,13 +4452,21 @@ impl DesktopState {
 
     /// Toggles the collapsible right flat-hairline Bot Settings Drawer.
     pub fn toggle_bot_drawer(&mut self) {
-        self.bots.drawer_open = !self.bots.drawer_open;
-        if self.bots.drawer_open {
-            self.bot_workbench = None;
-        }
-        self.close_all_bot_popovers();
-        if !self.bots.drawer_open {
+        if (self.bot_workbench_target().is_none() && self.bots.drawer_open)
+            || self
+                .current_workbench()
+                .active_tab()
+                .is_some_and(|tab| tab.kind == WorkbenchTabKind::BotSettings)
+        {
+            self.bots.drawer_open = false;
+            if self.bot_workbench_target().is_some() {
+                self.current_workbench_mut().close_tab("tab:bot-settings");
+            }
+            self.close_all_bot_popovers();
             self.bots.clear_confirmations();
+        } else {
+            self.open_bot_workbench_tool(WorkbenchTabKind::BotSettings);
+            self.bots.drawer_open = true;
         }
     }
 
@@ -4127,7 +4474,6 @@ impl DesktopState {
     /// loads for `SOUL.md`, `MEMORY.md`, `Routines`, or `Items`.
     pub fn open_bot_drawer_page(&mut self, page: BotDrawerPage) {
         self.bots.drawer_open = true;
-        self.bot_workbench = None;
         self.bots.drawer_page = page;
         self.bots.clear_confirmations();
         self.close_all_bot_popovers();
@@ -4806,7 +5152,19 @@ impl DesktopState {
         if let Some(id) = &self.bots.create_draft.instance_id {
             enabled.find(|agent| &agent.id == id)
         } else {
-            enabled.find(|agent| BotCreateAgentStatus::from_instance(agent).can_create())
+            let selected_host = self.bot_create_target_host();
+            let preferred = self
+                .store
+                .host_slot(&selected_host)
+                .and_then(|slot| slot.default_instance_id.as_deref());
+            let ready = |agent: &&AgentInstanceOption| {
+                BotCreateAgentStatus::from_instance(agent).can_create()
+            };
+            enabled
+                .clone()
+                .filter(ready)
+                .find(|agent| preferred == Some(agent.id.as_str()))
+                .or_else(|| enabled.find(ready))
         }
     }
 

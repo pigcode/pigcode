@@ -42,14 +42,18 @@ const FILES_SPLIT_BREAKPOINT: f32 = 390.0;
 
 #[must_use]
 fn effective_workbench_width(state: &DesktopState) -> f32 {
-    if state.workbench.maximized {
-        state.workbench.rendered_width.max(state.workbench.width)
-    } else if state.workbench.rendered_width > 60.0
-        && (state.workbench.rendered_width - state.workbench.width).abs() <= 24.0
+    if state.current_workbench().maximized {
+        state
+            .current_workbench()
+            .rendered_width
+            .max(state.current_workbench().width)
+    } else if state.current_workbench().rendered_width > 60.0
+        && (state.current_workbench().rendered_width - state.current_workbench().width).abs()
+            <= 24.0
     {
-        state.workbench.rendered_width
+        state.current_workbench().rendered_width
     } else {
-        state.workbench.width
+        state.current_workbench().width
     }
 }
 
@@ -77,7 +81,7 @@ pub(crate) fn build_files_tab_body(
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) -> El {
-    let files = &state.workbench.files;
+    let files = &state.current_workbench().files;
     let selected_path = files.selected_path.as_deref();
     let loaded = selected_path.and_then(|p| files.loaded_file(p));
     let effective_w = effective_workbench_width(state);
@@ -160,16 +164,16 @@ pub(crate) fn build_files_tab_body(
                 move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
                     Phase::Down => {
                         s.active_splitter = Some(SplitterId::FileExplorer);
-                        s.workbench.files.explorer_drag_origin_w = Some(explorer_w);
+                        s.current_workbench_mut().files.explorer_drag_origin_w = Some(explorer_w);
                     }
                     Phase::Move => {
                         let origin = s
-                            .workbench
+                            .current_workbench_mut()
                             .files
                             .explorer_drag_origin_w
                             .unwrap_or(explorer_w);
                         let container_w = effective_workbench_width(s);
-                        s.workbench
+                        s.current_workbench_mut()
                             .files
                             .set_explorer_width(origin + d.dx, container_w);
                         tx.instant();
@@ -178,13 +182,13 @@ pub(crate) fn build_files_tab_body(
                         if s.active_splitter == Some(SplitterId::FileExplorer) {
                             s.active_splitter = None;
                         }
-                        s.workbench.files.explorer_drag_origin_w = None;
+                        s.current_workbench_mut().files.explorer_drag_origin_w = None;
                     }
                 },
             )
             .on_double_press(|s: &mut DesktopState| {
                 let container_w = effective_workbench_width(s);
-                s.workbench
+                s.current_workbench_mut()
                     .files
                     .set_explorer_width(FILE_EXPLORER_DEFAULT_W, container_w);
             });
@@ -220,7 +224,7 @@ pub(crate) fn build_standalone_file_tab_body(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
-    let files = &state.workbench.files;
+    let files = &state.current_workbench().files;
     let loaded = files.loaded_file(path);
     let viewer_w = effective_workbench_width(state);
     let toolbar = build_file_toolbar(Some(path), loaded, false, state, t);
@@ -250,9 +254,10 @@ fn build_viewer_with_find(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
-    let show_find = state.workbench.files.find_open
-        && loaded
-            .is_some_and(|f| is_showing_code_source(f, state.workbench.files.markdown_preview));
+    let show_find = state.current_workbench().files.find_open
+        && loaded.is_some_and(|f| {
+            is_showing_code_source(f, state.current_workbench().files.markdown_preview)
+        });
 
     let viewer = build_file_viewer(selected_path, loaded, viewer_w, state, t);
     if !show_find {
@@ -323,7 +328,7 @@ fn build_file_toolbar(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
-    let files = &state.workbench.files;
+    let files = &state.current_workbench().files;
     let explorer_open = files.explorer_open;
     let preview_mode = files.markdown_preview;
     let is_editing = path.is_some_and(|p| files.is_editing(p));
@@ -355,7 +360,8 @@ fn build_file_toolbar(
             t,
         )
         .on_press(|s: &mut DesktopState| {
-            s.workbench.files.explorer_open = !s.workbench.files.explorer_open;
+            s.current_workbench_mut().files.explorer_open =
+                !s.current_workbench_mut().files.explorer_open;
         });
         bar = bar.child(toggle);
     }
@@ -379,7 +385,7 @@ fn build_file_toolbar(
             .cursor(t.interactive_cursor())
             .hover(t.hover)
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
-            .on_press(|s: &mut DesktopState| s.workbench.files.reveal_dir(""))
+            .on_press(|s: &mut DesktopState| s.current_workbench_mut().files.reveal_dir(""))
             .child(
                 text(files.root_name.clone())
                     .font(t.ty_caption)
@@ -416,7 +422,7 @@ fn build_file_toolbar(
                         .hover(t.hover)
                         .hover_motion(Anim::INSTANT, Anim::INSTANT)
                         .on_press(move |s: &mut DesktopState| {
-                            s.workbench.files.reveal_dir(&target_dir);
+                            s.current_workbench_mut().files.reveal_dir(&target_dir);
                         })
                         .child(
                             text((*seg).to_owned())
@@ -450,7 +456,9 @@ fn build_file_toolbar(
                 .cursor(t.interactive_cursor())
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                .on_press(|s: &mut DesktopState| s.workbench.files.clear_line_selection())
+                .on_press(|s: &mut DesktopState| {
+                    s.current_workbench_mut().files.clear_line_selection()
+                })
                 .child(
                     text(badge)
                         .font(badge_font)
@@ -504,7 +512,8 @@ fn build_file_toolbar(
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .press_motion(Anim::INSTANT, Anim::INSTANT)
                     .on_press(|s: &mut DesktopState| {
-                        s.workbench.files.markdown_preview = !s.workbench.files.markdown_preview;
+                        s.current_workbench_mut().files.markdown_preview =
+                            !s.current_workbench_mut().files.markdown_preview;
                     })
                     .child(
                         icon(
@@ -558,9 +567,9 @@ fn build_file_toolbar(
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .press_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                    if s.workbench.files.is_editing(&edit_rel) {
-                        s.workbench.files.stop_editing(&edit_rel);
-                    } else if s.workbench.files.start_editing(&edit_rel) {
+                    if s.current_workbench_mut().files.is_editing(&edit_rel) {
+                        s.current_workbench_mut().files.stop_editing(&edit_rel);
+                    } else if s.current_workbench_mut().files.start_editing(&edit_rel) {
                         tx.focus_when_shown("wb_file_editor_input", false);
                     }
                 })
@@ -639,7 +648,7 @@ fn build_file_toolbar(
                             .hover_motion(Anim::INSTANT, Anim::INSTANT)
                             .press_motion(Anim::INSTANT, Anim::INSTANT)
                             .on_press(move |s: &mut DesktopState| {
-                                s.workbench.files.discard_draft(&discard_rel);
+                                s.current_workbench_mut().files.discard_draft(&discard_rel);
                                 s.show_toast("已放弃未保存修改");
                             })
                             .child(
@@ -663,10 +672,10 @@ fn build_file_toolbar(
                 t,
             )
             .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                if s.workbench.files.find_open {
-                    s.workbench.files.close_find();
+                if s.current_workbench_mut().files.find_open {
+                    s.current_workbench_mut().files.close_find();
                 } else {
-                    s.workbench.files.open_find(tx);
+                    s.current_workbench_mut().files.open_find(tx);
                 }
             });
             bar = bar.child(find_btn);
@@ -687,12 +696,12 @@ fn build_file_toolbar(
             )
             .on_press(move |s: &mut DesktopState| {
                 if let Some(ref rel) = wrap_path
-                    && let Some(loaded) = s.workbench.files.loaded_file(rel).cloned()
+                    && let Some(loaded) = s.current_workbench_mut().files.loaded_file(rel).cloned()
                 {
-                    s.workbench.files.toggle_wrap(&loaded);
+                    s.current_workbench_mut().files.toggle_wrap(&loaded);
                 } else {
-                    let cur = s.workbench.files.wrap_lines.unwrap_or(false);
-                    s.workbench.files.wrap_lines = Some(!cur);
+                    let cur = s.current_workbench_mut().files.wrap_lines.unwrap_or(false);
+                    s.current_workbench_mut().files.wrap_lines = Some(!cur);
                 }
             });
             bar = bar.child(wrap_btn);
@@ -724,8 +733,14 @@ fn build_file_toolbar(
                 t,
             )
             .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                if let Some(payload) = s.workbench.files.copy_text_for_file(&copy_rel) {
-                    let msg = if let Some(badge) = s.workbench.files.selected_line_badge() {
+                if let Some(payload) = s
+                    .current_workbench_mut()
+                    .files
+                    .copy_text_for_file(&copy_rel)
+                {
+                    let msg = if let Some(badge) =
+                        s.current_workbench_mut().files.selected_line_badge()
+                    {
                         format!("已复制 {badge}")
                     } else {
                         "已复制文件内容".into()
@@ -769,7 +784,7 @@ fn build_file_toolbar(
             t,
         )
         .on_press(move |s: &mut DesktopState| {
-            let full = s.workbench.files.root.join(&reveal_rel);
+            let full = s.current_workbench_mut().files.root.join(&reveal_rel);
             #[cfg(all(target_os = "macos", not(test)))]
             {
                 if full.exists() {
@@ -793,7 +808,8 @@ fn build_file_toolbar(
             t,
         )
         .on_press(move |s: &mut DesktopState| {
-            s.workbench.open_file_preview(&open_path, true);
+            s.current_workbench_mut()
+                .open_file_preview(&open_path, true);
         });
         bar = bar.child(open_tab_btn);
     }
@@ -829,7 +845,7 @@ fn format_file_metadata(
 // ============================================================================
 
 fn build_find_bar(rel_path: &str, state: &DesktopState, t: &PigcodeTheme) -> El {
-    let files = &state.workbench.files;
+    let files = &state.current_workbench().files;
     let query_empty = files.find_query.text.trim().is_empty();
     let matches = files.find_matches(rel_path);
     let total = matches.len();
@@ -874,13 +890,17 @@ fn build_find_bar(rel_path: &str, state: &DesktopState, t: &PigcodeTheme) -> El 
                     .label("在文件中查找")
                     .placeholder("查找关键词…")
                     .width(None)
-                    .on_edit(|s: &mut DesktopState| &mut s.workbench.files.find_query)
+                    .on_edit(|s: &mut DesktopState| &mut s.current_workbench_mut().files.find_query)
                     .on_change(move |s: &mut DesktopState, tx: &mut Tx| {
-                        s.workbench.files.find_active_idx = 0;
-                        s.workbench.files.jump_to_active_find(&path_change, tx);
+                        s.current_workbench_mut().files.find_active_idx = 0;
+                        s.current_workbench_mut()
+                            .files
+                            .jump_to_active_find(&path_change, tx);
                     })
                     .on_submit(move |s: &mut DesktopState, tx: &mut Tx| {
-                        s.workbench.files.step_find(&path_submit, 1, tx);
+                        s.current_workbench_mut()
+                            .files
+                            .step_find(&path_submit, 1, tx);
                     })
                     .build(&t.kit)
                     .key("wb_files_find_input"),
@@ -896,7 +916,9 @@ fn build_find_bar(rel_path: &str, state: &DesktopState, t: &PigcodeTheme) -> El 
         t,
     )
     .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-        s.workbench.files.step_find(&path_prev, -1, tx);
+        s.current_workbench_mut()
+            .files
+            .step_find(&path_prev, -1, tx);
     });
     let next_btn = toolbar_icon_btn(
         "wb-files-find-next",
@@ -907,7 +929,7 @@ fn build_find_bar(rel_path: &str, state: &DesktopState, t: &PigcodeTheme) -> El 
         t,
     )
     .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-        s.workbench.files.step_find(&path_next, 1, tx);
+        s.current_workbench_mut().files.step_find(&path_next, 1, tx);
     });
     let close_btn = toolbar_icon_btn(
         "wb-files-find-close",
@@ -918,7 +940,7 @@ fn build_find_bar(rel_path: &str, state: &DesktopState, t: &PigcodeTheme) -> El 
         t,
     )
     .on_press(|s: &mut DesktopState| {
-        s.workbench.files.close_find();
+        s.current_workbench_mut().files.close_find();
     });
 
     row()
@@ -952,7 +974,7 @@ fn build_find_bar(rel_path: &str, state: &DesktopState, t: &PigcodeTheme) -> El 
 
 fn build_git_status_map(state: &DesktopState) -> HashMap<String, FileStatus> {
     let mut map = HashMap::new();
-    for diff in state.workbench.diff_state.files() {
+    for diff in state.current_workbench().diff_state.files() {
         let raw = diff
             .new_path
             .as_deref()
@@ -989,7 +1011,7 @@ fn git_status_badge(status: FileStatus, t: &PigcodeTheme) -> (&'static str, Colo
 }
 
 fn build_file_explorer(state: &DesktopState, t: &PigcodeTheme, collapse_on_select: bool) -> El {
-    let files = &state.workbench.files;
+    let files = &state.current_workbench().files;
     let visible = files.visible_tree_rows();
     let searching = !files.search_edit.text.trim().is_empty();
     let git_statuses = build_git_status_map(state);
@@ -1023,7 +1045,7 @@ fn build_file_explorer(state: &DesktopState, t: &PigcodeTheme, collapse_on_selec
                 .press(t.selected)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .press_motion(Anim::INSTANT, Anim::INSTANT)
-                .on_press(|s: &mut DesktopState| s.workbench.files.refresh())
+                .on_press(|s: &mut DesktopState| s.current_workbench_mut().files.refresh())
                 .child(icon(&icons::REFRESH, 12.0).color(t.text_muted)),
         );
 
@@ -1040,9 +1062,11 @@ fn build_file_explorer(state: &DesktopState, t: &PigcodeTheme, collapse_on_selec
                     .placeholder("搜索文件…")
                     .leading_icon(&icons::SEARCH)
                     .width(None)
-                    .on_edit(|s: &mut DesktopState| &mut s.workbench.files.search_edit)
+                    .on_edit(|s: &mut DesktopState| {
+                        &mut s.current_workbench_mut().files.search_edit
+                    })
                     .on_change(|s: &mut DesktopState, _tx| {
-                        s.workbench.files.ensure_search_index();
+                        s.current_workbench_mut().files.ensure_search_index();
                     })
                     .build(&t.kit)
                     .key("wb_files_search_input"),
@@ -1118,7 +1142,7 @@ fn build_explorer_row(
     let indent = 6.0 + depth as f32 * 12.0;
     if entry.is_dir {
         let expanded = state
-            .workbench
+            .current_workbench()
             .files
             .expanded_dirs
             .contains(&entry.rel_path);
@@ -1139,7 +1163,7 @@ fn build_explorer_row(
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .press_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(move |s: &mut DesktopState| {
-                s.workbench.files.toggle_dir(&dir_path);
+                s.current_workbench_mut().files.toggle_dir(&dir_path);
             })
             .child(
                 icon(
@@ -1173,8 +1197,8 @@ fn build_explorer_row(
                     .min_w(0.0),
             )
     } else {
-        let selected =
-            state.workbench.files.selected_path.as_deref() == Some(entry.rel_path.as_str());
+        let selected = state.current_workbench().files.selected_path.as_deref()
+            == Some(entry.rel_path.as_str());
         let click_path = entry.rel_path.clone();
         let ctx_path = entry.rel_path.clone();
         let dbl_path = entry.rel_path.clone();
@@ -1208,17 +1232,17 @@ fn build_explorer_row(
                 if s.settings.browser_html_click_opens_browser && is_html_file_path(&click_path) {
                     s.open_local_html_in_builtin_browser(&click_path);
                 } else {
-                    s.workbench.files.select_file(&click_path);
+                    s.current_workbench_mut().files.select_file(&click_path);
                 }
                 if collapse_on_select {
-                    s.workbench.files.explorer_open = false;
+                    s.current_workbench_mut().files.explorer_open = false;
                 }
             })
             .on_secondary_press(move |s: &mut DesktopState, point, _tx: &mut Tx| {
                 s.file_tree_context_menu = Some((ctx_path.clone(), [point.x, point.y]));
             })
             .on_double_press(move |s: &mut DesktopState| {
-                s.workbench.open_file_preview(&dbl_path, true);
+                s.current_workbench_mut().open_file_preview(&dbl_path, true);
             })
             .child(icon(file_glyph, 13.0).color(if selected {
                 t.text_primary
@@ -1270,7 +1294,7 @@ fn mount_file_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &
         .item(MenuItem::new("打开").icon(&icons::FILE_CODE).on_select(
             move |s: &mut DesktopState| {
                 s.file_tree_context_menu = None;
-                s.workbench.files.select_file(&open_src_path);
+                s.current_workbench_mut().files.select_file(&open_src_path);
             },
         ));
     if is_html {
@@ -1350,11 +1374,13 @@ fn build_file_viewer(
             .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
     }
 
-    if state.workbench.files.is_editing(path) && state.workbench.files.drafts.contains_key(path) {
+    if state.current_workbench().files.is_editing(path)
+        && state.current_workbench().files.drafts.contains_key(path)
+    {
         return build_inline_code_editor(path, file, state, t);
     }
 
-    let preview_mode = state.workbench.files.markdown_preview;
+    let preview_mode = state.current_workbench().files.markdown_preview;
     match file.kind {
         FileKind::Image => return build_image_viewer(path, file, state, t),
         FileKind::Svg if preview_mode => return build_image_viewer(path, file, state, t),
@@ -1481,7 +1507,7 @@ fn build_markdown_viewer(
 // ============================================================================
 
 fn build_image_viewer(path: &str, file: &LoadedFile, state: &DesktopState, t: &PigcodeTheme) -> El {
-    let files = &state.workbench.files;
+    let files = &state.current_workbench().files;
     let Some(img) = files.image_handle(path) else {
         return col()
             .key(format!("wb-file-viewer-image-{path}"))
@@ -1538,7 +1564,7 @@ fn build_image_viewer(path: &str, file: &LoadedFile, state: &DesktopState, t: &P
         .key(format!("wb-image-pixels-{path}"))
         .pixels(img.pixels());
     let stage = Stage::new(
-        |s: &mut DesktopState| &mut s.workbench.files.image_zoom,
+        |s: &mut DesktopState| &mut s.current_workbench_mut().files.image_zoom,
         natural,
         image_el,
     )
@@ -1556,7 +1582,7 @@ fn build_image_viewer(path: &str, file: &LoadedFile, state: &DesktopState, t: &P
         .h_full()
         .on_layout(|s: &mut DesktopState, r| {
             if r[2] > 40.0 && r[3] > 40.0 {
-                s.workbench.files.image_stage_size = [r[2], r[3]];
+                s.current_workbench_mut().files.image_stage_size = [r[2], r[3]];
             }
         })
         .child(stage)
@@ -1667,7 +1693,7 @@ fn build_code_viewer(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
-    let files = &state.workbench.files;
+    let files = &state.current_workbench().files;
     if file.expanded_lines.is_empty() {
         return el()
             .key(format!("wb-file-viewer-code-{path}"))
@@ -1807,22 +1833,23 @@ fn build_code_viewer(
                     );
                 }
                 let line_no = i + 1;
-                let (line_text, spans) = match s.workbench.files.loaded_file(&rel_for_build) {
-                    Some(f) if i < f.expanded_lines.len() => {
-                        let raw = &f.expanded_lines[i];
-                        if raw.is_empty() {
-                            (" ".to_owned(), Vec::new())
-                        } else {
-                            let sp = f
-                                .line_highlights
-                                .get(i)
-                                .map(|hl| syntax_theme.spans(hl, 0))
-                                .unwrap_or_default();
-                            (raw.clone(), sp)
+                let (line_text, spans) =
+                    match s.current_workbench().files.loaded_file(&rel_for_build) {
+                        Some(f) if i < f.expanded_lines.len() => {
+                            let raw = &f.expanded_lines[i];
+                            if raw.is_empty() {
+                                (" ".to_owned(), Vec::new())
+                            } else {
+                                let sp = f
+                                    .line_highlights
+                                    .get(i)
+                                    .map(|hl| syntax_theme.spans(hl, 0))
+                                    .unwrap_or_default();
+                                (raw.clone(), sp)
+                            }
                         }
-                    }
-                    _ => (" ".to_owned(), Vec::new()),
-                };
+                        _ => (" ".to_owned(), Vec::new()),
+                    };
 
                 let is_selected =
                     selected_range.is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
@@ -1952,7 +1979,7 @@ fn build_inline_code_editor(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
-    let Some(draft) = state.workbench.files.drafts.get(path) else {
+    let Some(draft) = state.current_workbench().files.drafts.get(path) else {
         return build_code_viewer(path, file, effective_workbench_width(state), state, t);
     };
 
@@ -1986,7 +2013,7 @@ fn build_inline_code_editor(
         .spans(live_spans)
         .on_edit(move |s: &mut DesktopState| {
             &mut s
-                .workbench
+                .current_workbench_mut()
                 .files
                 .drafts
                 .entry(edit_path.clone())
@@ -1998,7 +2025,9 @@ fn build_inline_code_editor(
                 .edit
         })
         .on_change(move |s: &mut DesktopState, _tx: &mut Tx| {
-            s.workbench.files.sync_draft_dirty(&change_path);
+            s.current_workbench_mut()
+                .files
+                .sync_draft_dirty(&change_path);
         })
         .build(&mono_kit)
         .key("wb_file_editor_input")

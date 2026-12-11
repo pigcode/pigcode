@@ -218,11 +218,31 @@ impl DesktopState {
         if self.poll_browser_probe() {
             changed = true;
         }
-        changed |= self.workbench.browser_pane.poll_updates();
-        if !self.workbench.browser_url_edit.focused
-            && let Some(synced_url) = self.workbench.browser_pane.url_sync_pending.take()
+        for panel in std::iter::once(&mut self.workbench)
+            .chain(self.bot_workbench.iter_mut().map(|pane| &mut pane.panel))
+            .chain(
+                self.bot_workbenches
+                    .values_mut()
+                    .map(|pane| &mut pane.panel),
+            )
         {
-            self.workbench.browser_url_edit.replace_text(&synced_url);
+            changed |= panel.browser_pane.poll_updates();
+            if !panel.browser_url_edit.focused
+                && let Some(synced_url) = panel.browser_pane.url_sync_pending.take()
+            {
+                panel.browser_url_edit.replace_text(&synced_url);
+                changed = true;
+            }
+        }
+        if self.bot_desktop_lease.is_some()
+            && (!self.show_workbench()
+                || self.nav != PrimaryNav::Bots
+                || self
+                    .current_workbench()
+                    .active_tab()
+                    .is_none_or(|tab| tab.kind != WorkbenchTabKind::BotComputer))
+        {
+            self.bot_desktop_lease = None;
             changed = true;
         }
         changed |= self.sync_browser_workbench_tabs();
@@ -320,6 +340,9 @@ impl DesktopState {
             BridgeEvent::LocalHostError(msg) => {
                 self.local_host_error = Some(msg.clone());
                 self.show_toast(msg);
+            }
+            BridgeEvent::LocalDesktopLeases(leases) => {
+                self.desktop_leases = Some(leases);
             }
             BridgeEvent::HostHydrated(payload) => {
                 let host_id = payload.slot.summary.id.clone();
@@ -819,7 +842,8 @@ impl DesktopState {
                                 should_fetch_attachments = Some(tev.thread_id.clone());
                             }
                             if (is_active_home_thread
-                                || self.bot_workbench_target() == Some((&host_id, &tev.thread_id)))
+                                || self.bot_workbench_git_target()
+                                    == Some((&host_id, &tev.thread_id)))
                                 && matches!(
                                     tev.payload,
                                     ThreadEventPayload::RunCompleted { .. }
@@ -1010,7 +1034,7 @@ impl DesktopState {
                 }
 
                 if let Some((hid, tid)) = should_refresh_thread_artifacts {
-                    let refresh_bot = self.bot_workbench_target() == Some((&hid, &tid));
+                    let refresh_bot = self.bot_workbench_git_target() == Some((&hid, &tid));
                     let refresh_home = matches!(&self.home_view, HomeView::Thread(id) if id == &tid.0)
                         && self.store.thread(&tid).is_some_and(|th| th.host_id == hid);
                     self.send_bridge(BridgeCommand::CheckpointList {
@@ -1315,7 +1339,7 @@ impl DesktopState {
                 thread_id,
                 checkpoints,
             } => {
-                if self.bot_workbench_target() == Some((&host_id, &thread_id))
+                if self.bot_workbench_git_target() == Some((&host_id, &thread_id))
                     && let Some(workbench) = &mut self.bot_workbench
                 {
                     let panel = &mut workbench.panel;
@@ -1353,7 +1377,7 @@ impl DesktopState {
                 result,
             } => {
                 if let Some(request_id) = request_id {
-                    if self.bot_workbench_target() == Some((&host_id, &thread_id))
+                    if self.bot_workbench_git_target() == Some((&host_id, &thread_id))
                         && let Some(workbench) = &mut self.bot_workbench
                         && workbench.diff_request_id == Some(request_id)
                     {
@@ -1407,7 +1431,7 @@ impl DesktopState {
                     self.workbench.files.refresh();
                     self.refresh_home_diff();
                 }
-                if self.bot_workbench_target() == Some((&host_id, &thread_id)) {
+                if self.bot_workbench_git_target() == Some((&host_id, &thread_id)) {
                     self.refresh_bot_workbench_diff();
                 }
             }
@@ -2641,6 +2665,9 @@ impl DesktopState {
             | BridgeEvent::BotMemorySaved { .. }
             | BridgeEvent::BotTasksLoaded { .. }
             | BridgeEvent::BotTaskCreated { .. }
+            | BridgeEvent::BotTerminalOpened { .. }
+            | BridgeEvent::BotTerminalOutput { .. }
+            | BridgeEvent::BotWorkspaceLoaded { .. }
             | BridgeEvent::BotTaskArchived { .. }
             | BridgeEvent::BotItemsLoaded { .. }
             | BridgeEvent::BotItemsLoadFailed { .. }
@@ -5274,7 +5301,7 @@ impl DesktopState {
     /// Creates a manual workspace checkpoint with an optional custom label (`/checkpoint [label]`).
     pub fn create_manual_checkpoint_with_label(&mut self, custom_label: Option<String>) {
         if self.nav == PrimaryNav::Bots
-            && (self.bot_workbench_target().is_none() || self.is_active_bot_thread_archived())
+            && (self.bot_workbench_git_target().is_none() || self.is_active_bot_thread_archived())
         {
             return;
         }
@@ -5336,7 +5363,7 @@ impl DesktopState {
     /// Restores the workspace to `checkpoint_id` via `checkpoint.restore`.
     pub fn restore_checkpoint(&mut self, checkpoint_id: &str, label_desc: &str) {
         if self.nav == PrimaryNav::Bots
-            && (self.bot_workbench_target().is_none()
+            && (self.bot_workbench_git_target().is_none()
                 || self.is_active_bot_thread_archived()
                 || !self
                     .current_workbench()
@@ -5363,7 +5390,7 @@ impl DesktopState {
 
     fn checkpoint_action_target(&self) -> Option<(HostId, ThreadId)> {
         if self.nav == PrimaryNav::Bots {
-            let (host_id, thread_id) = self.bot_workbench_target()?;
+            let (host_id, thread_id) = self.bot_workbench_git_target()?;
             return Some((host_id.clone(), thread_id.clone()));
         }
         let HomeView::Thread(tid) = &self.home_view else {
@@ -5495,7 +5522,7 @@ impl DesktopState {
 
     fn activate_diff_tab(&mut self) {
         if self.nav == PrimaryNav::Bots {
-            if self.bot_workbench_target().is_some() {
+            if self.bot_workbench_git_target().is_some() {
                 self.current_workbench_mut().select_tab("tab:diff");
             }
             return;
@@ -5519,9 +5546,9 @@ impl DesktopState {
         turn_pair: Option<(String, String)>,
         tx: &mut Tx,
     ) {
-        if self.nav == PrimaryNav::Bots && self.bot_workbench_target().is_none() {
+        if self.nav == PrimaryNav::Bots && self.bot_workbench_git_target().is_none() {
             self.open_bot_workbench();
-            if self.bot_workbench_target().is_none() {
+            if self.bot_workbench_git_target().is_none() {
                 return;
             }
         }
@@ -5570,10 +5597,10 @@ impl DesktopState {
     /// Opens the right workbench `改动` tab, optionally scoped to a specific turn's checkpoint pair.
     pub fn open_diff_for_turn_or_session(&mut self, turn_pair: Option<(String, String)>) {
         if self.nav == PrimaryNav::Bots {
-            if self.bot_workbench_target().is_none() {
+            if self.bot_workbench_git_target().is_none() {
                 self.open_bot_workbench();
             }
-            if self.bot_workbench_target().is_none() {
+            if self.bot_workbench_git_target().is_none() {
                 return;
             }
             let workbench = self.current_workbench_mut();
@@ -5692,7 +5719,7 @@ impl DesktopState {
     }
 
     fn refresh_bot_workbench_diff(&mut self) {
-        if !self.live_mode || self.bot_workbench_target().is_none() {
+        if !self.live_mode || self.bot_workbench_git_target().is_none() {
             return;
         }
         let running = self.is_active_bot_thread_running();
@@ -5745,16 +5772,16 @@ impl DesktopState {
 
     #[must_use]
     pub fn active_workbench_file_path(&self) -> Option<String> {
-        let tab = self.workbench.active_tab()?;
+        let tab = self.current_workbench().active_tab()?;
         match &tab.kind {
             WorkbenchTabKind::FilePreview(p) => Some(p.clone()),
-            WorkbenchTabKind::Files => self.workbench.files.selected_path.clone(),
+            WorkbenchTabKind::Files => self.current_workbench().files.selected_path.clone(),
             _ => None,
         }
     }
 
     pub fn save_file_draft(&mut self, rel_path: &str) -> bool {
-        match self.workbench.files.save_draft(rel_path) {
+        match self.current_workbench_mut().files.save_draft(rel_path) {
             Ok(name) => {
                 self.refresh_active_diff();
                 self.show_toast(format!("已保存 {name}"));
@@ -5771,7 +5798,7 @@ impl DesktopState {
         let Some(path) = self.active_workbench_file_path() else {
             return false;
         };
-        if !self.workbench.files.is_dirty(&path) {
+        if !self.current_workbench_mut().files.is_dirty(&path) {
             self.show_toast("当前文件无未保存修改");
             return true;
         }
@@ -5782,17 +5809,23 @@ impl DesktopState {
     /// `FilePreview(path)` tabs and the `Files` explorer tab's currently selected file).
     #[must_use]
     pub fn dirty_path_for_workbench_tab(&self, tab_id: &str) -> Option<String> {
-        let tab = self.workbench.tabs.iter().find(|t| t.id == tab_id)?;
+        let tab = self
+            .current_workbench()
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)?;
         match &tab.kind {
-            WorkbenchTabKind::FilePreview(path) => {
-                self.workbench.files.is_dirty(path).then(|| path.clone())
-            }
+            WorkbenchTabKind::FilePreview(path) => self
+                .current_workbench()
+                .files
+                .is_dirty(path)
+                .then(|| path.clone()),
             WorkbenchTabKind::Files => self
-                .workbench
+                .current_workbench()
                 .files
                 .selected_path
                 .as_deref()
-                .filter(|p| self.workbench.files.is_dirty(p))
+                .filter(|p| self.current_workbench().files.is_dirty(p))
                 .map(ToOwned::to_owned),
             _ => None,
         }
@@ -5802,17 +5835,28 @@ impl DesktopState {
     /// dirty `FilePreview(path)` or `Files` tab.
     pub fn request_close_workbench_tab(&mut self, tab_id: &str) {
         if self.dirty_path_for_workbench_tab(tab_id).is_some() {
-            self.workbench.files.pending_close_dirty_tab = Some(tab_id.to_owned());
+            self.current_workbench_mut().files.pending_close_dirty_tab = Some(tab_id.to_owned());
             return;
         }
-        if self.workbench.files.pending_close_dirty_tab.as_deref() == Some(tab_id) {
-            self.workbench.files.pending_close_dirty_tab = None;
+        if self
+            .current_workbench_mut()
+            .files
+            .pending_close_dirty_tab
+            .as_deref()
+            == Some(tab_id)
+        {
+            self.current_workbench_mut().files.pending_close_dirty_tab = None;
         }
-        self.workbench.close_tab(tab_id);
+        self.current_workbench_mut().close_tab(tab_id);
     }
 
     pub fn confirm_save_and_close_dirty_tab(&mut self) {
-        let Some(tab_id) = self.workbench.files.pending_close_dirty_tab.clone() else {
+        let Some(tab_id) = self
+            .current_workbench_mut()
+            .files
+            .pending_close_dirty_tab
+            .clone()
+        else {
             return;
         };
         if let Some(rel) = self.dirty_path_for_workbench_tab(&tab_id)
@@ -5820,18 +5864,23 @@ impl DesktopState {
         {
             return;
         }
-        self.workbench.files.pending_close_dirty_tab = None;
-        self.workbench.close_tab(&tab_id);
+        self.current_workbench_mut().files.pending_close_dirty_tab = None;
+        self.current_workbench_mut().close_tab(&tab_id);
     }
 
     pub fn confirm_discard_and_close_dirty_tab(&mut self) {
-        let Some(tab_id) = self.workbench.files.pending_close_dirty_tab.take() else {
+        let Some(tab_id) = self
+            .current_workbench_mut()
+            .files
+            .pending_close_dirty_tab
+            .take()
+        else {
             return;
         };
         if let Some(rel) = self.dirty_path_for_workbench_tab(&tab_id) {
-            self.workbench.files.discard_draft(&rel);
+            self.current_workbench_mut().files.discard_draft(&rel);
         }
-        self.workbench.close_tab(&tab_id);
+        self.current_workbench_mut().close_tab(&tab_id);
     }
 
     // ---- Wave 15: Non-blocking Local Dev Preview Probe ----
@@ -6552,6 +6601,7 @@ impl DesktopState {
             usage_ring_instance_id: self.usage_ring_instance_id.clone(),
             show_cua_composer_entry: Some(self.settings.show_cua_composer_entry),
             workbench_layout: None,
+            bot_workbench_width: self.bot_workbench_width.map(|width| width.round() as u16),
             bot_chat_drafts,
             bot_channel_drafts,
             bot_pinned_messages,
@@ -6631,6 +6681,10 @@ impl DesktopState {
         }
         self.usage_ring_instance_id = prefs.usage_ring_instance_id;
         self.pending_restore_thread_id = prefs.last_thread_id;
+        self.bot_workbench_width = prefs
+            .bot_workbench_width
+            .filter(|width| *width > 0)
+            .map(f32::from);
         if let Some(layout) = prefs.workbench_layout {
             self.workbench.restore_persisted_layout(layout);
             let light = self.theme_mode != ThemeMode::Dark;
@@ -7886,11 +7940,18 @@ impl DesktopState {
 
     /// Opens the Workbench `Browser` tab and optionally navigates immediately to `url`.
     pub fn open_workbench_browser(&mut self, url: Option<&str>) {
-        self.nav = PrimaryNav::Home;
-        self.workbench.open = true;
-        self.ensure_workbench_expanded_width();
+        if self.nav == PrimaryNav::Bots {
+            self.open_bot_workbench();
+            if self.bot_workbench_target().is_none() {
+                return;
+            }
+        } else {
+            self.nav = PrimaryNav::Home;
+            self.ensure_workbench_expanded_width();
+        }
+        self.current_workbench_mut().open = true;
         let existing_wb_tab = self
-            .workbench
+            .current_workbench_mut()
             .tabs
             .iter()
             .find(|t| t.kind == WorkbenchTabKind::Browser)
@@ -7899,41 +7960,61 @@ impl DesktopState {
             let target_cef = existing_id
                 .strip_prefix("tab:browser:")
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| self.workbench.browser_pane.tab_id.clone());
-            if target_cef != self.workbench.browser_pane.tab_id {
-                self.workbench.browser_pane.switch_webpage_tab(&target_cef);
+                .unwrap_or_else(|| self.current_workbench_mut().browser_pane.tab_id.clone());
+            if target_cef != self.current_workbench_mut().browser_pane.tab_id {
+                self.current_workbench_mut()
+                    .browser_pane
+                    .switch_webpage_tab(&target_cef);
             }
             (existing_id, target_cef)
         } else {
-            let cef_id = self.workbench.browser_pane.tab_id.clone();
+            let cef_id = self.current_workbench_mut().browser_pane.tab_id.clone();
             (format!("tab:browser:{cef_id}"), cef_id)
         };
         let initial_title = self.browser_tab_display_title(&cef_tab_id, url);
-        self.workbench.open_or_replace_new_tab(WorkbenchTab {
-            id: wb_tab_id,
-            kind: WorkbenchTabKind::Browser,
-            title: initial_title,
-            badge: None,
-            closable: true,
-            preview: false,
-        });
+        self.current_workbench_mut()
+            .open_or_replace_new_tab(WorkbenchTab {
+                id: wb_tab_id,
+                kind: WorkbenchTabKind::Browser,
+                title: initial_title,
+                badge: None,
+                closable: true,
+                preview: false,
+            });
         if let Some(target) = url {
-            self.workbench.browser_url_edit.replace_text(target);
-            self.workbench.browser_pane.navigate(target);
+            self.current_workbench_mut()
+                .browser_url_edit
+                .replace_text(target);
+            self.current_workbench_mut().browser_pane.navigate(target);
         }
-        self.probe_local_preview_url();
+        if self.nav != PrimaryNav::Bots {
+            self.probe_local_preview_url();
+        }
     }
 
     /// Opens a fresh top-level webpage tab directly on the primary Workbench tab bar (zero nested
     /// second-layer tab bar).
     pub fn open_new_workbench_browser_tab(&mut self) {
-        let home = self.workbench.browser_pane.effective_homepage();
-        self.workbench.browser_pane.open_new_webpage_tab(&home);
-        let new_cef_id = self.workbench.browser_pane.tab_id.clone();
-        self.nav = PrimaryNav::Home;
-        self.workbench.open = true;
+        if self.nav == PrimaryNav::Bots {
+            self.open_bot_workbench();
+            if self.bot_workbench_target().is_none() {
+                return;
+            }
+        } else {
+            self.nav = PrimaryNav::Home;
+            self.ensure_workbench_expanded_width();
+        }
+        let home = self
+            .current_workbench_mut()
+            .browser_pane
+            .effective_homepage();
+        self.current_workbench_mut()
+            .browser_pane
+            .open_new_webpage_tab(&home);
+        let new_cef_id = self.current_workbench_mut().browser_pane.tab_id.clone();
+        self.current_workbench_mut().open = true;
         self.ensure_workbench_expanded_width();
-        self.workbench.open_or_focus(WorkbenchTab {
+        self.current_workbench_mut().open_or_focus(WorkbenchTab {
             id: format!("tab:browser:{new_cef_id}"),
             kind: WorkbenchTabKind::Browser,
             title: "新标签页".into(),
@@ -7941,7 +8022,9 @@ impl DesktopState {
             closable: true,
             preview: false,
         });
-        self.workbench.browser_url_edit.replace_text(&home);
+        self.current_workbench_mut()
+            .browser_url_edit
+            .replace_text(&home);
     }
 
     /// Opens the Workbench `Browser` tab and attaches directly to the Agent's live CEF `tab_id`
@@ -7952,49 +8035,65 @@ impl DesktopState {
         owner_thread: Option<&str>,
         url_hint: Option<&str>,
     ) {
-        self.nav = PrimaryNav::Home;
-        self.workbench.open = true;
+        if self.nav == PrimaryNav::Bots {
+            self.open_bot_workbench();
+            if self.bot_workbench_target().is_none() {
+                return;
+            }
+        } else {
+            self.nav = PrimaryNav::Home;
+            self.ensure_workbench_expanded_width();
+        }
+        self.current_workbench_mut().open = true;
         self.ensure_workbench_expanded_width();
-        self.workbench
+        self.current_workbench_mut()
             .browser_pane
             .attach_agent_tab(tab_id, owner_thread, url_hint);
         let target_wb_id = format!("tab:browser:{tab_id}");
         let display_title = self.browser_tab_display_title(tab_id, url_hint);
         // Reuse an unused placeholder top-level browser tab in-place instead of duplicating tabs.
-        if let Some(placeholder_pos) = self.workbench.tabs.iter().position(|t| {
+        if let Some(placeholder_pos) = self.current_workbench().tabs.iter().position(|t| {
             t.kind == WorkbenchTabKind::Browser
                 && (t.id == "tab:browser"
                     || t.id == "tab:browser:workbench-browser"
                     || t.id == "tab:browser:workbench-browser-main")
                 && !self
-                    .workbench
+                    .current_workbench()
                     .browser_pane
                     .open_tabs
                     .iter()
                     .any(|e| Some(e.tab_id.as_str()) == t.id.strip_prefix("tab:browser:"))
         }) {
-            self.workbench.tabs[placeholder_pos].id = target_wb_id.clone();
-            self.workbench.tabs[placeholder_pos].title = display_title;
-            self.workbench.active_tab_id = Some(target_wb_id);
+            self.current_workbench_mut().tabs[placeholder_pos].id = target_wb_id.clone();
+            self.current_workbench_mut().tabs[placeholder_pos].title = display_title;
+            self.current_workbench_mut().active_tab_id = Some(target_wb_id);
         } else {
-            self.workbench.open_or_replace_new_tab(WorkbenchTab {
-                id: target_wb_id,
-                kind: WorkbenchTabKind::Browser,
-                title: display_title,
-                badge: None,
-                closable: true,
-                preview: false,
-            });
+            self.current_workbench_mut()
+                .open_or_replace_new_tab(WorkbenchTab {
+                    id: target_wb_id,
+                    kind: WorkbenchTabKind::Browser,
+                    title: display_title,
+                    badge: None,
+                    closable: true,
+                    preview: false,
+                });
         }
-        let active_url = self.workbench.browser_pane.url.trim().to_owned();
+        let active_url = self
+            .current_workbench_mut()
+            .browser_pane
+            .url
+            .trim()
+            .to_owned();
         if !active_url.is_empty() && active_url != "about:blank" {
-            self.workbench.browser_url_edit.replace_text(&active_url);
+            self.current_workbench_mut()
+                .browser_url_edit
+                .replace_text(&active_url);
         }
     }
 
     fn browser_tab_display_title(&self, cef_tab_id: &str, url_hint: Option<&str>) -> String {
         if let Some(entry) = self
-            .workbench
+            .current_workbench()
             .browser_pane
             .open_tabs
             .iter()
@@ -8024,9 +8123,10 @@ impl DesktopState {
     /// `Browser` tabs so every webpage behaves as a first-class single-level tab.
     pub fn sync_browser_workbench_tabs(&mut self) -> bool {
         let mut changed = false;
-        let active_cef = self.workbench.browser_pane.tab_id.clone();
-        let entries = self.workbench.browser_pane.open_tabs.clone();
-        for tab in &mut self.workbench.tabs {
+        let panel = self.current_workbench_mut();
+        let active_cef = panel.browser_pane.tab_id.clone();
+        let entries = panel.browser_pane.open_tabs.clone();
+        for tab in &mut panel.tabs {
             if tab.kind != WorkbenchTabKind::Browser {
                 continue;
             }
@@ -8780,7 +8880,18 @@ impl DesktopState {
     /// selected).
     #[must_use]
     pub fn effective_cua_pip_focus_thread(&self) -> Option<&str> {
-        if !self.window_focused || self.nav != PrimaryNav::Home {
+        if !self.window_focused {
+            return None;
+        }
+        if self.nav == PrimaryNav::Bots && self.bots.selected_channel.is_none() {
+            return self
+                .bots
+                .active_side_thread_id
+                .as_ref()
+                .or_else(|| self.selected_bot_summary()?.home_thread_id.as_ref())
+                .map(|id| id.0.as_str());
+        }
+        if self.nav != PrimaryNav::Home {
             return None;
         }
         match &self.home_view {

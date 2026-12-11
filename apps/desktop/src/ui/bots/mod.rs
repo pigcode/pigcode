@@ -13,6 +13,8 @@ pub mod drawer;
 pub mod list;
 pub mod transcript;
 
+pub(crate) mod workspace;
+
 use pigcode_protocol::{BotAvatarConfig, BotPermissionLevel, BotSummary, ProjectId};
 use rune::{Color, El, ScrollSpec, col, el, hairline, icon, row, text};
 use rune_kit::{Switch, TextArea, TextInput, scrim};
@@ -68,7 +70,7 @@ pub fn build_bots_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .fill(t.pane_bg)
         .child(chat_pane);
 
-    if state.bots.drawer_open && state.selected_bot_summary().is_some() {
+    if state.bots.drawer_open && !state.show_workbench() && state.selected_bot_summary().is_some() {
         container = attach_bot_drawer(
             container,
             drawer::build_bot_settings_drawer(state, t, layer),

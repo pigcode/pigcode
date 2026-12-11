@@ -187,6 +187,8 @@ pub struct BrowserPaneState {
     pub is_loading: bool,
     pub focused: bool,
     pub shared_profile: bool,
+    bot_profile: Option<String>,
+    bot_thread: Option<String>,
     pub ignore_certificate_errors: bool,
     pub control_state: TabControlState,
     pub pixels: Pixels,
@@ -268,6 +270,8 @@ impl Default for BrowserPaneState {
             is_loading: false,
             focused: false,
             shared_profile: true,
+            bot_profile: None,
+            bot_thread: None,
             ignore_certificate_errors: false,
             control_state: TabControlState::Idle,
             pixels: Pixels::new(),
@@ -392,14 +396,14 @@ impl BrowserPaneState {
     /// Lazily connects to `<profile_dir>/run/browser-engine.sock` (or starts the local Sidecar
     /// server bound to that profile socket) on a dedicated background Tokio worker thread.
     pub fn ensure_connected(&mut self, initial_url: &str) {
-        self.ensure_connected_with_owner(initial_url, None);
+        self.ensure_connected_with_owner(initial_url, self.bot_thread.clone());
     }
 
     fn ensure_connected_with_owner(&mut self, initial_url: &str, owner_thread: Option<String>) {
         if self.cmd_tx.is_some() {
             return;
         }
-        if owner_thread.is_none() {
+        if owner_thread.is_none() || owner_thread == self.bot_thread {
             self.desktop_owned_tabs.insert(self.tab_id.clone());
         }
         let profile_dir = self
@@ -785,11 +789,31 @@ impl BrowserPaneState {
 
     #[must_use]
     pub fn profile_kind(&self) -> BrowserProfileKind {
+        if let Some(thread_slug) = &self.bot_profile {
+            return BrowserProfileKind::IsolatedThread {
+                thread_slug: thread_slug.clone(),
+            };
+        }
         if self.shared_profile {
             BrowserProfileKind::UserShared
         } else {
             BrowserProfileKind::IsolatedMemory
         }
+    }
+
+    pub fn use_bot_profile(
+        &mut self,
+        bot: &pigcode_protocol::BotId,
+        thread: &pigcode_protocol::ThreadId,
+    ) {
+        self.bot_profile = Some(pigcode_protocol::bots::bot_browser_profile(bot));
+        self.bot_thread = Some(thread.0.clone());
+        self.shared_profile = false;
+        self.tab_id = format!("workbench-browser-{}", thread.0);
+        *self
+            .active_tab_shared
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = self.tab_id.clone();
     }
 
     pub fn send(&self, cmd: BrowserCommand) {
@@ -1024,7 +1048,7 @@ impl BrowserPaneState {
             self.ensure_connected(initial_url);
         } else {
             self.send(BrowserCommand::CreateTab {
-                owner_thread: None,
+                owner_thread: self.bot_thread.clone(),
                 tab_id: next_id,
                 url: initial_url.to_owned(),
                 profile: self.profile_kind(),
@@ -1350,6 +1374,9 @@ impl BrowserPaneState {
     }
 
     pub fn toggle_profile(&mut self) {
+        if self.bot_profile.is_some() {
+            return;
+        }
         let active_tab = self.tab_id.clone();
         self.cancel_ime_on(&active_tab);
         self.shared_profile = !self.shared_profile;

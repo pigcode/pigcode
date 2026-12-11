@@ -567,27 +567,30 @@ fn build_chat_top_bar(
                     ),
             );
         }
-        if !state.show_workbench() {
-            right_cluster = right_cluster.child(instant_interactive(
-                row()
-                    .key("bot-workbench-toggle")
-                    .role("button")
-                    .label("打开侧线程工作台（改动与检查点）")
-                    .help("打开侧线程工作台（Diff 与 Checkpoint 检查点）")
-                    .cursor(t.interactive_cursor())
-                    .h(28.0)
-                    .px(7.0)
-                    .gap(5.0)
-                    .radius(7.0)
-                    .center_y()
-                    .hover(t.hover)
-                    .press(t.selected)
-                    .on_press(|s: &mut DesktopState| s.toggle_workbench())
-                    .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_secondary))
-                    .child(text("工作台").font(t.ty_caption).color(t.text_secondary)),
-            ));
-        }
     }
+    let workbench_open = state.show_workbench();
+    right_cluster = right_cluster.child(instant_interactive(
+        el().key("bot-workbench-toggle")
+            .role("button")
+            .label(if workbench_open {
+                "收起助手工作台"
+            } else {
+                "打开助手工作台"
+            })
+            .cursor(t.interactive_cursor())
+            .size(28.0, 28.0)
+            .radius(7.0)
+            .center()
+            .fill(if workbench_open {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(|s: &mut DesktopState| s.toggle_workbench())
+            .child(icon(&icons::PANEL_RIGHT, 15.0).color(t.text_secondary)),
+    ));
 
     let compact_header =
         state.show_workbench() || state.bots.drawer_open || state.workbench_full_avail() < 760.0;

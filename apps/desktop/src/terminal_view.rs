@@ -69,8 +69,16 @@ pub enum TerminalBackend {
     LivePty(PtySession),
 }
 
+#[derive(Debug)]
+pub enum RemoteTerminalInput {
+    Write(String),
+    Resize(TerminalSize),
+}
+
 pub struct TerminalViewState {
     pub backend: TerminalBackend,
+    pub remote_id: Option<String>,
+    remote_tx: Option<tokio::sync::mpsc::UnboundedSender<RemoteTerminalInput>>,
     pub shell_name: String,
     pub cwd_name: String,
     pub focused: bool,
@@ -103,6 +111,8 @@ impl Default for TerminalViewState {
         let last_generation = snapshot.generation;
         let mut state = Self {
             backend: TerminalBackend::InMemory(Box::new(emu)),
+            remote_id: None,
+            remote_tx: None,
             shell_name: String::new(),
             cwd_name: "pigcode".into(),
             focused: false,
@@ -130,6 +140,33 @@ impl Default for TerminalViewState {
 }
 
 impl TerminalViewState {
+    pub fn connect_remote(
+        &mut self,
+        id: String,
+        cwd_label: String,
+        size: TerminalSize,
+        sender: tokio::sync::mpsc::UnboundedSender<RemoteTerminalInput>,
+    ) {
+        self.size = size;
+        self.cwd_name = cwd_label;
+        self.backend = TerminalBackend::InMemory(Box::new(TerminalEmulator::new(size)));
+        self.remote_id = Some(id);
+        self.remote_tx = Some(sender);
+        self.refresh_snapshot();
+    }
+
+    pub fn on_remote_output(&mut self, output: Option<&str>) {
+        if let TerminalBackend::InMemory(emu) = &mut self.backend {
+            if let Some(output) = output {
+                emu.feed(output.as_bytes());
+            } else {
+                emu.mark_exited();
+                self.remote_tx = None;
+            }
+        }
+        self.refresh_snapshot();
+    }
+
     pub fn attach_live_pty(
         &mut self,
         cwd: Option<&Path>,
@@ -216,6 +253,14 @@ impl TerminalViewState {
         self.sent_bytes_log.push(bytes.to_vec());
         if self.sent_bytes_log.len() > 16 {
             self.sent_bytes_log.remove(0);
+        }
+        if self.remote_id.is_some() {
+            if let Some(sender) = &self.remote_tx {
+                let _queued = sender.send(RemoteTerminalInput::Write(
+                    String::from_utf8_lossy(bytes).into_owned(),
+                ));
+            }
+            return;
         }
         match &mut self.backend {
             TerminalBackend::LivePty(pty) => {
@@ -343,6 +388,9 @@ impl TerminalViewState {
         }
         self.size = next;
         self.resize_count += 1;
+        if let Some(sender) = &self.remote_tx {
+            drop(sender.send(RemoteTerminalInput::Resize(next)));
+        }
         match &mut self.backend {
             TerminalBackend::LivePty(pty) => {
                 drop(pty.resize(next));

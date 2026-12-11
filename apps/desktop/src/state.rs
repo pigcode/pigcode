@@ -1244,6 +1244,9 @@ pub enum WorkbenchTabKind {
     Browser,
     #[serde(alias = "checkpoints")]
     Checkpoints,
+    BotTopics,
+    BotSettings,
+    BotComputer,
 }
 
 /// Scope for the right workbench `改动` (Diff) tab: strictly the current thread/session's
@@ -1735,8 +1738,12 @@ pub struct WorkbenchState {
 
 pub struct BotWorkbench {
     pub host_id: HostId,
+    pub bot_id: pigcode_protocol::BotId,
     pub thread_id: ThreadId,
-    pub worktree_id: WorktreeId,
+    pub worktree_id: Option<WorktreeId>,
+    pub home_dir: Option<PathBuf>,
+    pub topic_dir: Option<PathBuf>,
+    pub remote_home_label: Option<String>,
     pub panel: WorkbenchState,
     pub diff_request_id: Option<uuid::Uuid>,
     pub diff_error: Option<String>,
@@ -6380,6 +6387,12 @@ pub struct DesktopState {
     // Workbench + bottom terminal drawer
     pub workbench: WorkbenchState,
     pub bot_workbench: Option<BotWorkbench>,
+    pub bot_workbenches: HashMap<(HostId, pigcode_protocol::BotId, ThreadId), BotWorkbench>,
+    pub bot_workbench_width: Option<f32>,
+    pub bot_topic_rename: Option<(ThreadId, TextEdit)>,
+    pub desktop_leases: Option<pigcode_computer_use::DesktopLeaseManager>,
+    pub bot_desktop_lease: Option<pigcode_computer_use::DesktopLease>,
+    pub selected_bot_topics: HashMap<(HostId, pigcode_protocol::BotId), ThreadId>,
     pub terminal_drawer_open: bool,
     pub terminal_drawer_frac: f32,
     pub pty_status: String,
@@ -6910,6 +6923,12 @@ impl Default for DesktopState {
             pairing_poll_counter: 0,
             workbench,
             bot_workbench: None,
+            bot_workbenches: HashMap::new(),
+            bot_workbench_width: None,
+            bot_topic_rename: None,
+            desktop_leases: None,
+            bot_desktop_lease: None,
+            selected_bot_topics: HashMap::new(),
             terminal_drawer_open: true,
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "Headless 确定性仿真器".into(),
@@ -7167,6 +7186,12 @@ impl DesktopState {
             pairing_poll_counter: 0,
             workbench: WorkbenchState::empty_live(),
             bot_workbench: None,
+            bot_workbenches: HashMap::new(),
+            bot_workbench_width: None,
+            bot_topic_rename: None,
+            desktop_leases: None,
+            bot_desktop_lease: None,
+            selected_bot_topics: HashMap::new(),
             terminal_drawer_open: false,
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "正在启动本机 PTY…".into(),
@@ -7241,11 +7266,15 @@ impl DesktopState {
             return None;
         }
         let pane = self.bot_workbench.as_ref()?;
-        let task = self.active_bot_worktree_task()?;
-        (pane.host_id == task.host_id
-            && pane.thread_id == task.thread_id
-            && Some(&pane.worktree_id) == task.worktree_id.as_ref())
-        .then_some((&pane.host_id, &pane.thread_id))
+        let (host_id, bot_id) = self.bots.selected_bot.as_ref()?;
+        let (_, thread_id) = self.active_bot_thread_id()?;
+        (&pane.host_id == host_id && &pane.bot_id == bot_id && pane.thread_id == thread_id)
+            .then_some((&pane.host_id, &pane.thread_id))
+    }
+
+    pub fn bot_workbench_git_target(&self) -> Option<(&HostId, &ThreadId)> {
+        self.bot_workbench.as_ref()?.worktree_id.as_ref()?;
+        self.bot_workbench_target()
     }
 
     pub fn current_workbench(&self) -> &WorkbenchState {
@@ -7270,9 +7299,7 @@ impl DesktopState {
         match self.nav {
             PrimaryNav::Home => self.workbench.open,
             PrimaryNav::Bots => {
-                self.bot_workbench_target().is_some()
-                    && !self.bots.drawer_open
-                    && !self.bots.channel_drawer_open
+                self.bot_workbench_target().is_some() && self.current_workbench().open
             }
             _ => false,
         }
@@ -7385,6 +7412,10 @@ impl DesktopState {
                 workbench.width = requested.clamp(WORKBENCH_MIN_W, split_max);
                 workbench.preferred_width = Some(workbench.width);
                 workbench.width_user_customized = true;
+            }
+            if is_bot_nav {
+                self.bot_workbench_width = self.current_workbench().preferred_width;
+                self.persist_ui_prefs();
             }
             if !is_bot_nav && was_maximized {
                 self.workbench.full_view_chat.surface = FullViewSurface::SidePane;
@@ -8089,7 +8120,12 @@ impl DesktopState {
     pub fn toggle_workbench(&mut self) {
         if self.nav == PrimaryNav::Bots {
             if self.show_workbench() {
-                self.bot_workbench = None;
+                let panel = self.current_workbench_mut();
+                panel.open = false;
+                panel.maximized = false;
+                panel.browser_pane.handle_focus_change(false);
+                self.bot_desktop_lease = None;
+                self.bots.drawer_open = false;
             } else {
                 self.open_bot_workbench();
             }
@@ -8255,9 +8291,48 @@ impl DesktopState {
 
     pub fn open_new_workbench_terminal(&mut self) -> usize {
         let light = self.theme_mode != ThemeMode::Dark;
-        let cwd = self.workbench.files.root.clone();
+        let cwd = if self.nav == PrimaryNav::Bots {
+            self.open_bot_workbench();
+            if self.is_active_bot_thread_archived() {
+                self.show_toast("归档话题的终端需恢复后使用");
+                return 0;
+            }
+            if let Some(pane) = &self.bot_workbench
+                && self.local_host_id.as_ref() != Some(&pane.host_id)
+            {
+                self.send_bridge(BridgeCommand::BotTerminalOpen {
+                    host_id: pane.host_id.clone(),
+                    params: pigcode_protocol::methods::BotTerminalOpenParams {
+                        bot_id: pane.bot_id.clone(),
+                        thread_id: pane.thread_id.clone(),
+                        cols: 80,
+                        rows: 24,
+                    },
+                });
+                return 0;
+            }
+            if self
+                .bot_workbench
+                .as_ref()
+                .is_some_and(|pane| pane.worktree_id.is_some() && pane.topic_dir.is_none())
+            {
+                self.show_toast("正在确认话题的工作树目录");
+                return 0;
+            }
+            let Some(cwd) = self
+                .bot_workbench
+                .as_ref()
+                .and_then(|pane| pane.topic_dir.clone().or_else(|| pane.home_dir.clone()))
+            else {
+                self.show_toast("当前主机的助手目录尚未就绪");
+                return 0;
+            };
+            cwd
+        } else {
+            self.workbench.files.root.clone()
+        };
         let wake = self.wake_cb.clone();
-        self.workbench
+        self.current_workbench_mut()
             .open_new_terminal_tab_with_pty(light, Some(&cwd), wake)
     }
 
@@ -8298,11 +8373,13 @@ impl DesktopState {
     pub fn focus_workbench_terminal(&mut self, seq: usize, tx: &mut Tx) {
         self.composer.edit.focused = false;
         self.palette.query.focused = false;
-        self.workbench.browser_pane.handle_focus_change(false);
+        self.current_workbench_mut()
+            .browser_pane
+            .handle_focus_change(false);
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.menu_open = false;
         self.unfocus_all_terminals();
-        if let Some(term) = self.workbench.terminals.get_mut(&seq) {
+        if let Some(term) = self.current_workbench_mut().terminals.get_mut(&seq) {
             term.focused = true;
         }
         tx.focus(format!("wb_terminal_surface_{seq}"), false);
@@ -8326,6 +8403,15 @@ impl DesktopState {
         for term in self.workbench.terminals.values_mut() {
             if term.poll_updates() {
                 changed = true;
+            }
+        }
+        for pane in self
+            .bot_workbench
+            .iter_mut()
+            .chain(self.bot_workbenches.values_mut())
+        {
+            for term in pane.panel.terminals.values_mut() {
+                changed |= term.poll_updates();
             }
         }
         changed

@@ -21,6 +21,11 @@ id_newtype!(
     BotId,
     "Strongly-typed persistent Bot identifier (`bot_<uuid>`)."
 );
+
+/// A persistent browser profile, private to this Bot within a Host's profile directory.
+pub fn bot_browser_profile(bot: &BotId) -> String {
+    format!("assistant-{}", bot.0)
+}
 id_newtype!(
     BotItemId,
     "Strongly-typed Bot Item identifier (`item_<uuid>`)."
@@ -713,6 +718,29 @@ pub struct BotTaskArchiveParams {
 #[serde(rename_all = "camelCase")]
 pub struct BotTaskArchiveResult {
     pub task: BotTaskSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTaskRenameParams {
+    pub bot_id: BotId,
+    pub thread_id: ThreadId,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWorkspaceParams {
+    pub bot_id: BotId,
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWorkspaceResult {
+    pub home_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

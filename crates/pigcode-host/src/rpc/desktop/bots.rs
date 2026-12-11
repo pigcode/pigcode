@@ -130,6 +130,24 @@ pub(crate) async fn bot_task_create(
     encode_result(&BotTaskCreateResult { task })
 }
 
+pub(crate) async fn bot_workspace_get(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: pigcode_protocol::bots::BotWorkspaceParams = decode_required_params(params)?;
+    let result = require_bot_service(inner)?
+        .workspace_directories(parsed)
+        .await
+        .map_err(map_bot_error)?;
+    encode_result(&result)
+}
+
+pub(crate) async fn bot_task_rename(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: pigcode_protocol::bots::BotTaskRenameParams = decode_required_params(params)?;
+    let task = require_bot_service(inner)?
+        .rename_topic(parsed)
+        .await
+        .map_err(map_bot_error)?;
+    encode_result(&BotTaskCreateResult { task })
+}
+
 /// `bot.task.archive` — archives or unarchives a Bot side task thread.
 pub(crate) async fn bot_task_archive(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
     let parsed: BotTaskArchiveParams = decode_required_params(params)?;

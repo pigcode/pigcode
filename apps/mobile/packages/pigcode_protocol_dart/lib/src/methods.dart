@@ -4758,6 +4758,101 @@ final class BotTaskListResult {
   String toString() => 'BotTaskListResult(tasks: $tasks)';
 }
 
+final class BotTaskRenameParams {
+  const BotTaskRenameParams({
+    required this.botId,
+    required this.threadId,
+    required this.title,
+  });
+
+  factory BotTaskRenameParams.fromJson(Map<String, Object?> json) {
+    return BotTaskRenameParams(
+      botId: readJsonString(json, 'botId'),
+      threadId: readJsonString(json, 'threadId'),
+      title: readJsonString(json, 'title'),
+    );
+  }
+
+  final BotId botId;
+  final ThreadId threadId;
+  final String title;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        'threadId': threadId,
+        'title': title,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotTaskRenameParams &&
+          botId == other.botId &&
+          threadId == other.threadId &&
+          title == other.title);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        threadId.hashCode,
+        title.hashCode,
+      );
+
+  @override
+  String toString() => 'BotTaskRenameParams(botId: $botId, threadId: $threadId, title: $title)';
+}
+
+/// A desktop viewer opening a terminal in a particular assistant topic.
+final class BotTerminalOpenParams {
+  const BotTerminalOpenParams({
+    required this.botId,
+    required this.cols,
+    required this.rows,
+    required this.threadId,
+  });
+
+  factory BotTerminalOpenParams.fromJson(Map<String, Object?> json) {
+    return BotTerminalOpenParams(
+      botId: readJsonString(json, 'botId'),
+      cols: readJsonInt(json, 'cols'),
+      rows: readJsonInt(json, 'rows'),
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  final BotId botId;
+  final int cols;
+  final int rows;
+  final ThreadId threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        'cols': cols,
+        'rows': rows,
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotTerminalOpenParams &&
+          botId == other.botId &&
+          cols == other.cols &&
+          rows == other.rows &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        cols.hashCode,
+        rows.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'BotTerminalOpenParams(botId: $botId, cols: $cols, rows: $rows, threadId: $threadId)';
+}
+
 /// Parameters for `bot.topic.new`: rotates a Bot's main conversation to a fresh clean thread
 /// while archiving the previous non-empty main conversation so it remains revisit-able.
 final class BotTopicNewParams {
@@ -5023,6 +5118,82 @@ final class BotUpdateResult {
 
   @override
   String toString() => 'BotUpdateResult(bot: $bot)';
+}
+
+final class BotWorkspaceParams {
+  const BotWorkspaceParams({
+    required this.botId,
+    required this.threadId,
+  });
+
+  factory BotWorkspaceParams.fromJson(Map<String, Object?> json) {
+    return BotWorkspaceParams(
+      botId: readJsonString(json, 'botId'),
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  final BotId botId;
+  final ThreadId threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'botId': botId,
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotWorkspaceParams &&
+          botId == other.botId &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        botId.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'BotWorkspaceParams(botId: $botId, threadId: $threadId)';
+}
+
+final class BotWorkspaceResult {
+  const BotWorkspaceResult({
+    required this.homeDir,
+    this.topicDir,
+  });
+
+  factory BotWorkspaceResult.fromJson(Map<String, Object?> json) {
+    return BotWorkspaceResult(
+      homeDir: readJsonString(json, 'homeDir'),
+      topicDir: readOptionalJsonString(json, 'topicDir'),
+    );
+  }
+
+  final String homeDir;
+  final String? topicDir;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'homeDir': homeDir,
+        if (topicDir != null) 'topicDir': topicDir,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is BotWorkspaceResult &&
+          homeDir == other.homeDir &&
+          topicDir == other.topicDir);
+
+  @override
+  int get hashCode => Object.hash(
+        homeDir.hashCode,
+        topicDir.hashCode,
+      );
+
+  @override
+  String toString() => 'BotWorkspaceResult(homeDir: $homeDir, topicDir: $topicDir)';
 }
 
 final class CapabilitiesChangedParams {

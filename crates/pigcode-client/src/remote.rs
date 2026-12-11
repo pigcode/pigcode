@@ -145,12 +145,19 @@ pub enum RemoteClientError {
 }
 
 /// Active authenticated JSON-RPC 2.0 session to one remote Pigcode Host (`DeviceRole::Desktop`).
+#[derive(Debug, Clone)]
+pub enum RemoteTerminalEvent {
+    Output(pigcode_protocol::methods::TerminalOutputNotification),
+    Exit(pigcode_protocol::methods::TerminalExitNotification),
+}
+
 #[derive(Clone)]
 pub struct RemoteRpcSession {
     welcome: RemoteSessionWelcome,
     outbound_tx: mpsc::Sender<RpcMessage>,
     pending: PendingRpcMap,
     events_tx: broadcast::Sender<HostEvent>,
+    terminal_events_tx: broadcast::Sender<RemoteTerminalEvent>,
     disconnected_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -176,6 +183,10 @@ impl RemoteRpcSession {
     #[must_use]
     pub fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
         self.events_tx.subscribe()
+    }
+
+    pub fn subscribe_terminal_events(&self) -> broadcast::Receiver<RemoteTerminalEvent> {
+        self.terminal_events_tx.subscribe()
     }
 
     /// Returns a watch receiver that turns `true` when the underlying remote transport disconnects.
@@ -907,11 +918,13 @@ fn spawn_ready_session(
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<RpcMessage>(256);
     let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
     let (events_tx, _) = broadcast::channel::<HostEvent>(512);
+    let (terminal_events_tx, _) = broadcast::channel::<RemoteTerminalEvent>(256);
     let (disconnected_tx, _) = watch::channel(false);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let pending_bg = Arc::clone(&pending);
     let events_bg = events_tx.clone();
+    let terminal_events_bg = terminal_events_tx.clone();
     let disconnected_bg = disconnected_tx.clone();
 
     let _join = tokio::spawn(async move {
@@ -990,8 +1003,20 @@ fn spawn_ready_session(
                                     }
                                 }
                                 RpcMessage::Notification(notif) => {
-                                    if let Some(event) = notification_to_host_event(&notif) {
-                                        drop(events_bg.send(event));
+                                    match notif.method.as_str() {
+                                        pigcode_protocol::methods::notifications::TERMINAL_OUTPUT => {
+                                            if let Ok(output) = serde_json::from_value(notif.params) {
+                                                drop(terminal_events_bg.send(RemoteTerminalEvent::Output(output)));
+                                            }
+                                        }
+                                        pigcode_protocol::methods::notifications::TERMINAL_EXIT => {
+                                            if let Ok(exit) = serde_json::from_value(notif.params) {
+                                                drop(terminal_events_bg.send(RemoteTerminalEvent::Exit(exit)));
+                                            }
+                                        }
+                                        _ => if let Some(event) = notification_to_host_event(&notif) {
+                                            drop(events_bg.send(event));
+                                        }
                                     }
                                 }
                                 RpcMessage::Request(_) => {}
@@ -1024,6 +1049,7 @@ fn spawn_ready_session(
         outbound_tx,
         pending,
         events_tx,
+        terminal_events_tx,
         disconnected_tx,
         shutdown_tx,
     }

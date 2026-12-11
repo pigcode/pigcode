@@ -748,9 +748,26 @@ fn build_vertical_splitter_anchor(
         };
         hit = hit
             .hit()
+            .focusable(true)
             .fill(Color::TRANSPARENT)
             .cursor(Cursor::ResizeEw)
             .transition(Transition::none())
+            .on_key(move |s: &mut DesktopState, event: &KeyEvent, tx: &mut Tx| {
+                let delta = match event.key {
+                    Key::Left => -16.0,
+                    Key::Right => 16.0,
+                    _ => return false,
+                };
+                match id {
+                    SplitterId::Sidebar => s.set_sidebar_width(s.sidebar_width + delta),
+                    SplitterId::Workbench => {
+                        s.drag_workbench_to(s.current_workbench().width - delta)
+                    }
+                    _ => return false,
+                }
+                tx.instant();
+                true
+            })
             .on_hover_change(move |s: &mut DesktopState, inside, _tx: &mut Tx| {
                 if inside {
                     s.hovered_splitter = Some(id);
@@ -811,6 +828,10 @@ fn build_vertical_splitter_anchor(
                     s.current_workbench_mut().maximized = false;
                     s.current_workbench_mut().width_user_customized = false;
                     s.current_workbench_mut().preferred_width = None;
+                    if s.nav == PrimaryNav::Bots {
+                        s.bot_workbench_width = None;
+                        s.persist_ui_prefs();
+                    }
                     let target = s.workbench_default_expanded_width();
                     s.current_workbench_mut().width = target;
                     s.clamp_panes_to_content_width();
