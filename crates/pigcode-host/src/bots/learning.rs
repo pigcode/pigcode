@@ -262,7 +262,9 @@ fn extract_memory_candidates_from_user_text(raw: &str) -> Vec<String> {
         if trimmed.len() < 6 || trimmed.starts_with("> ") || contains_likely_secret(trimmed) {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = trimmed
+            .to_ascii_lowercase()
+            .replace(['\u{2018}', '\u{2019}'], "'");
         // Explicit memory negation ALWAYS wins over positive memory / recurring cues.
         if has_negated_memory_intent(trimmed, &lower) {
             continue;
@@ -1312,6 +1314,7 @@ mod tests {
             "不用记住我刚才说的习惯，这次临时这样就行",
             "请不要写进记忆，今后也不用记入记忆",
             "please don't remember that I always output JSON",
+            "Please don’t remember that I always output JSON",
             "do not remember this preference going forward",
             "never remember my temporary debug format",
         ];

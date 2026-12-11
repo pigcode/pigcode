@@ -692,8 +692,11 @@ pub enum AgentEvent {
     /// Emitted as soon as the native CLI/protocol assigns or confirms a session ID.
     SessionStarted {
         native_session_id: String,
+        /// Model reported by the adapter's native session, when available.
         model_id: Option<String>,
     },
+    /// The native runtime reported which model it selected for the current turn.
+    ModelObserved { model_id: String },
     /// Ephemeral streaming delta forwarded via `HostEvent::ThreadDelta` (not persisted per chunk).
     Delta {
         kind: DeltaKind,

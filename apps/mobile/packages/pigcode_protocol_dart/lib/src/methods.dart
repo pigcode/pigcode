@@ -9734,6 +9734,7 @@ final class ThreadSubscribeResult {
     required this.events,
     required this.hasMore,
     required this.latestSeq,
+    this.thread,
   });
 
   factory ThreadSubscribeResult.fromJson(Map<String, Object?> json) {
@@ -9743,6 +9744,7 @@ final class ThreadSubscribeResult {
       events: readJsonList<ThreadEvent>(json, 'events', (item) => ThreadEvent.fromJson(coerceJsonObject(item, 'events'))),
       hasMore: readJsonBool(json, 'hasMore'),
       latestSeq: readJsonInt(json, 'latestSeq'),
+      thread: readOptionalJsonModel(json, 'thread', ThreadSummary.fromJson),
     );
   }
 
@@ -9751,6 +9753,7 @@ final class ThreadSubscribeResult {
   final List<ThreadEvent> events;
   final bool hasMore;
   final int latestSeq;
+  final ThreadSummary? thread;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (activeRun case final value?) 'activeRun': value.toJson(),
@@ -9758,6 +9761,7 @@ final class ThreadSubscribeResult {
         'events': events.map((item) => item.toJson()).toList(),
         'hasMore': hasMore,
         'latestSeq': latestSeq,
+        if (thread case final value?) 'thread': value.toJson(),
       };
 
   @override
@@ -9768,7 +9772,8 @@ final class ThreadSubscribeResult {
           contextUsage == other.contextUsage &&
           jsonDeepEquals(events, other.events) &&
           hasMore == other.hasMore &&
-          latestSeq == other.latestSeq);
+          latestSeq == other.latestSeq &&
+          thread == other.thread);
 
   @override
   int get hashCode => Object.hash(
@@ -9777,10 +9782,11 @@ final class ThreadSubscribeResult {
         jsonDeepHash(events),
         hasMore.hashCode,
         latestSeq.hashCode,
+        thread.hashCode,
       );
 
   @override
-  String toString() => 'ThreadSubscribeResult(activeRun: $activeRun, contextUsage: $contextUsage, events: $events, hasMore: $hasMore, latestSeq: $latestSeq)';
+  String toString() => 'ThreadSubscribeResult(activeRun: $activeRun, contextUsage: $contextUsage, events: $events, hasMore: $hasMore, latestSeq: $latestSeq, thread: $thread)';
 }
 
 final class ThreadUnsubscribeParams {

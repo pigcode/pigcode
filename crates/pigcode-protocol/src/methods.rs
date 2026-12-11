@@ -524,6 +524,9 @@ pub struct ThreadSubscribeResult {
     pub active_run: Option<RunSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ThreadContextUsage>,
+    /// Current thread metadata, including whether a thread opened directly is archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -565,9 +565,19 @@ impl DesktopState {
                 result,
             } => {
                 let is_older = before_message_id.is_some();
-                self.bots
-                    .channel_loading_older
-                    .remove(&(host_id.clone(), channel_id.clone()));
+                if is_older {
+                    self.bots
+                        .channel_loading_older
+                        .remove(&(host_id.clone(), channel_id.clone()));
+                    if self
+                        .store
+                        .bots()
+                        .channel_next_before_message_id(&host_id, &channel_id)
+                        != before_message_id.as_ref()
+                    {
+                        return None;
+                    }
+                }
                 match result {
                     Ok(page) => {
                         if is_older
@@ -836,6 +846,10 @@ impl DesktopState {
             return;
         }
         self.bots.active_draft_key = Some(target_key.clone());
+        let is_running = self.is_active_bot_thread_running();
+        if !is_running {
+            self.consume_failed_send_for_composer(&target_key);
+        }
 
         let saved_quote = self.bots.reply_quote.take();
         let text = if let Some(ref quote) = saved_quote {
@@ -866,14 +880,12 @@ impl DesktopState {
         let images_draft = std::mem::take(&mut self.bots.composer_images);
 
         self.bots.chat_composer_edit.replace_text("");
-        self.bots
-            .thread_drafts
-            .remove(&(host_id.clone(), bot_id.clone(), thread_id.clone()));
+        self.bots.thread_drafts.remove(&target_key);
         self.bots.chat_stick_bottom = true;
         self.close_all_bot_popovers();
         self.persist_ui_prefs();
 
-        if self.is_active_bot_thread_running() {
+        if is_running {
             let queued_item = BotQueuedMessage {
                 host_id: host_id.clone(),
                 bot_id: bot_id.clone(),

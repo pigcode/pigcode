@@ -209,6 +209,8 @@ pub struct BotsState {
     channel_dispatches:
         BTreeMap<(HostId, BotChannelId, BotChannelMessageId, BotId), BotChannelDispatch>,
     channel_pagination: BTreeMap<(HostId, BotChannelId), (bool, Option<BotChannelMessageId>)>,
+    /// Newest message covered by the last server page. Live events do not advance this boundary.
+    channel_fetched_tail: BTreeMap<(HostId, BotChannelId), BotChannelMessageId>,
     /// Tracks channels where the user explicitly loaded older pages so live appends and further
     /// backward pagination NEVER truncate already-expanded history (even past 500 / 2,500 items).
     channel_history_expanded: BTreeSet<(HostId, BotChannelId)>,
@@ -1217,6 +1219,8 @@ impl BotsState {
         self.channel_dispatches
             .retain(|(hid, _, _, _), _| hid != host_id);
         self.channel_pagination.retain(|(hid, _), _| hid != host_id);
+        self.channel_fetched_tail
+            .retain(|(hid, _), _| hid != host_id);
         self.channel_history_expanded
             .retain(|(hid, _)| hid != host_id);
         let _ = self.hydrated_channel_hosts.remove(host_id);
@@ -1274,6 +1278,7 @@ impl BotsState {
         self.channels.remove(&key);
         self.channel_messages.remove(&key);
         self.channel_pagination.remove(&key);
+        self.channel_fetched_tail.remove(&key);
         self.channel_history_expanded.remove(&key);
         self.channel_dispatches
             .retain(|(hid, cid, _, _), _| !(hid == host_id && cid == channel_id));
@@ -1442,6 +1447,7 @@ impl BotsState {
                     self.channels.remove(&key);
                     self.channel_messages.remove(&key);
                     self.channel_pagination.remove(&key);
+                    self.channel_fetched_tail.remove(&key);
                     self.channel_history_expanded.remove(&key);
                     self.channel_dispatches
                         .retain(|(hid, cid, _, _), _| !(hid == host_id && cid == &channel.id));
@@ -1909,6 +1915,8 @@ impl BotsState {
                     .live_channel_upserts
                     .contains(&(host_id.clone(), cid.clone()))
         });
+        self.channel_fetched_tail
+            .retain(|key, _| self.channel_messages.contains_key(key));
 
         self.hydrated_channel_hosts.insert(host_id.clone());
         self.live_channel_upserts.retain(|(hid, _)| hid != host_id);
@@ -1974,34 +1982,38 @@ impl BotsState {
             self.channel_history_expanded.insert(key.clone());
         }
 
-        // Detect disconnected older island on latest-page refresh (`!is_older_page && has_more`):
-        // Checking mere `overlaps_existing` is insufficient because a live event (`#200`) can
-        // arrive on reconnect BEFORE the latest page (`101..=200`) returns on top of cached
-        // `1..=50`, leaving a permanent unreachable gap (`51..=100`). Instead verify boundary
-        // continuity right at `incoming_oldest`: older cached messages (`< incoming_oldest`) are
-        // contiguous ONLY if `max_seq(older) + 1 >= incoming_oldest.seq` (when both carry `seq`)
-        // OR `existing` explicitly contains `incoming_oldest.id` (legacy `seq == None` fallback).
         let incoming_oldest = messages
             .iter()
             .min_by(|a, b| compare_channel_messages(a, b));
-        let older_existing_max = incoming_oldest.and_then(|inc_oldest| {
+        let has_older_existing = incoming_oldest.is_some_and(|oldest| {
             existing
                 .iter()
-                .filter(|old| compare_channel_messages(old, inc_oldest) == std::cmp::Ordering::Less)
-                .max_by(|a, b| compare_channel_messages(a, b))
+                .any(|msg| compare_channel_messages(msg, oldest).is_lt())
         });
-        let existing_has_incoming_oldest = incoming_oldest
-            .is_some_and(|inc_oldest| existing.iter().any(|old| old.id == inc_oldest.id));
-        let older_is_contiguous = match (older_existing_max, incoming_oldest) {
-            (None, _) | (_, None) => true,
-            (Some(max_old), Some(inc_oldest)) => match (max_old.seq, inc_oldest.seq) {
-                (Some(old_seq), Some(inc_seq)) => old_seq.saturating_add(1) >= inc_seq,
-                _ => existing_has_incoming_oldest,
-            },
-        };
-        let has_older_existing = older_existing_max.is_some();
+        // The oldest message in the new page must overlap the fetched history. Finding it in
+        // the live tail alone does not connect older pages. Rowids are shared across channels.
+        let oldest_in_cache =
+            incoming_oldest.and_then(|oldest| existing.iter().find(|msg| msg.id == oldest.id));
+        let fetched_tail = self
+            .channel_fetched_tail
+            .get(&key)
+            .and_then(|id| existing.iter().find(|msg| &msg.id == id));
+        let older_is_contiguous = oldest_in_cache
+            .zip(fetched_tail)
+            .is_some_and(|(overlap, tail)| !compare_channel_messages(overlap, tail).is_gt());
         let disjoint_reconnect_gap =
             !is_older_page && has_older_existing && !older_is_contiguous && has_more;
+        if !is_older_page {
+            if let Some(newest) = messages
+                .iter()
+                .max_by(|a, b| compare_channel_messages(a, b))
+            {
+                self.channel_fetched_tail
+                    .insert(key.clone(), newest.id.clone());
+            } else {
+                self.channel_fetched_tail.remove(&key);
+            }
+        }
         if disjoint_reconnect_gap {
             self.channel_history_expanded.remove(&key);
         }
@@ -2656,7 +2668,14 @@ pub trait BotRpcExt: HostRpcCaller {
 }
 
 fn should_replace_dispatch(existing: &BotChannelDispatch, incoming: &BotChannelDispatch) -> bool {
-    if existing.run_id.is_some() && existing.run_id == incoming.run_id {
+    if let Some((existing_attempt, incoming_attempt)) = existing.attempt.zip(incoming.attempt)
+        && existing_attempt != incoming_attempt
+    {
+        return incoming_attempt > existing_attempt;
+    }
+    if (existing.attempt.is_some() && existing.attempt == incoming.attempt)
+        || (existing.run_id.is_some() && existing.run_id == incoming.run_id)
+    {
         if existing.status.is_terminal() && !incoming.status.is_terminal() {
             return false;
         }
@@ -5272,26 +5291,24 @@ mod tests {
         );
         assert!(state.active_channel_dispatches(&host, &ch_id).is_empty());
 
-        // Bot B fails, then user retries with a new run (newer updatedAt -> Queued replaces Failed!).
-        state.apply_event_at(
-            &host,
-            &HostEvent::BotChannelDispatchChanged {
-                dispatch: make_dispatch(
-                    &bot_b,
-                    BotChannelDispatchStatus::Failed,
-                    "2026-12-10T10:00:04Z",
-                    Some("Agent 启动失败"),
-                ),
-            },
-            1_004,
-        );
+        // The old failure and new attempt can share the same timestamp.
+        let old_failure = HostEvent::BotChannelDispatchChanged {
+            dispatch: make_dispatch(
+                &bot_b,
+                BotChannelDispatchStatus::Failed,
+                "2026-12-10T10:00:04Z",
+                Some("Agent 启动失败"),
+            ),
+        };
+        state.apply_event_at(&host, &old_failure, 1_004);
         let mut retry_dispatch = make_dispatch(
             &bot_b,
             BotChannelDispatchStatus::Queued,
-            "2026-12-10T10:00:10Z",
+            "2026-12-10T10:00:04Z",
             None,
         );
         retry_dispatch.run_id = Some(RunId("run_retry_2".into()));
+        retry_dispatch.attempt = Some(2);
         state.apply_event_at(
             &host,
             &HostEvent::BotChannelDispatchChanged {
@@ -5299,10 +5316,12 @@ mod tests {
             },
             1_010,
         );
+        state.apply_event_at(&host, &old_failure, 1_011);
         let active = state.active_channel_dispatches(&host, &ch_id);
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].bot_id, bot_b);
         assert_eq!(active[0].status, BotChannelDispatchStatus::Queued);
+        assert_eq!(active[0].attempt, Some(2));
     }
 
     #[test]
@@ -5505,6 +5524,37 @@ mod tests {
         for (idx, msg) in all_recovered.iter().enumerate() {
             assert_eq!(msg.seq, Some((idx + 1) as u64));
         }
+
+        // Interleaved rowids still form a continuous channel history when fetched pages overlap.
+        let sparse: Vec<_> = all_200
+            .iter()
+            .cloned()
+            .map(|mut message| {
+                message.seq = message.seq.map(|seq| seq * 2);
+                message
+            })
+            .collect();
+        let mut state = BotsState::new();
+        let cursor = Some(sparse[100].id.clone());
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            sparse[100..].to_vec(),
+            true,
+            cursor.clone(),
+            false,
+        );
+        state.merge_channel_messages_page(&host, &ch_id, sparse[..100].to_vec(), false, None, true);
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            sparse[100..].to_vec(),
+            true,
+            cursor,
+            false,
+        );
+        assert_eq!(state.channel_messages(&host, &ch_id).len(), 200);
+        assert!(!state.channel_has_more(&host, &ch_id));
 
         // 4. P2-2: Strict total order across mixed legacy (`seq: None`) and sequenced (`seq: Some`)
         //    messages sharing the exact same millisecond timestamp — verify reflexivity,

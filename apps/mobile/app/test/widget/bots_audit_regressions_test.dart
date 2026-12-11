@@ -10,6 +10,7 @@ import 'package:pigcode_mobile/core/formatters.dart';
 import 'package:pigcode_mobile/features/approval/approval_card.dart';
 import 'package:pigcode_mobile/features/bots/bot_channel_page.dart';
 import 'package:pigcode_mobile/features/bots/bots_page.dart';
+import 'package:pigcode_mobile/features/thread/thread_page.dart';
 import 'package:pigcode_mobile/state/providers.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
@@ -4238,7 +4239,9 @@ void main() {
             );
         await container.read(connectionProvider.notifier).connectToHost(hostId);
         await container.read(sidebarProvider.notifier).refresh();
-        await container.read(botsProvider.notifier).loadBotDetails(botShared.id);
+        await container
+            .read(botsProvider.notifier)
+            .loadBotDetails(botShared.id);
         await tester.pumpAndSettle();
 
         // P2-3: `bot.task.list` requested `includeArchived: true` and UI shows both sections.
@@ -4305,7 +4308,7 @@ void main() {
           find.byKey(const ValueKey<String>('create-side-task-submit-button')),
         );
         await tester.pumpAndSettle();
-        expect(submittedUseWorktree, equals(<bool?>[false]));
+        expect(submittedUseWorktree, equals(<bool?>[null]));
 
         // Pop pushed ThreadPage back to BotDetailPage, switch Bot policy to Auto, reload detail,
         // and confirm selecting a Git project now defaults `_useWorktree` to `true`.
@@ -4341,11 +4344,13 @@ void main() {
           reason:
               'P2-7: Bot with codeTaskWorktreeMode=Auto must default Worktree toggle to true on Git project',
         );
+        // The Host policy changes while the sheet still shows the cached Auto setting.
+        currentWorktreeMode = BotCodeWorktreeMode.shared;
         await tester.tap(
           find.byKey(const ValueKey<String>('create-side-task-submit-button')),
         );
         await tester.pumpAndSettle();
-        expect(submittedUseWorktree, equals(<bool?>[false, true]));
+        expect(submittedUseWorktree, equals(<bool?>[null, null]));
       },
     );
 
@@ -4384,6 +4389,8 @@ void main() {
           createdAt: '2026-12-10T00:00:00.000Z',
         );
         var archivedTopicState = BotTaskState.archived;
+        const directArchivedThread = 'th_bot_opened_from_notification';
+        String? directSubscribeRequest;
         const archivedTopicFlag = true;
         final submittedUseWorktree = <bool?>[];
         final restoreCalls = <Map<String, Object?>>[];
@@ -4553,6 +4560,13 @@ void main() {
                 ).toJson(),
               );
             case RpcMethods.threadSubscribe:
+              final params = ThreadSubscribeParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              if (params.threadId == directArchivedThread) {
+                directSubscribeRequest = req.id;
+                break;
+              }
               t.respondSuccess(
                 req.id,
                 const ThreadSubscribeResult(
@@ -4611,6 +4625,63 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        // A cold notification opens a thread without any cached summary or Bot task metadata.
+        final detailNavigator = Navigator.of(
+          tester.element(find.byType(BotDetailPage)),
+        );
+        unawaited(
+          detailNavigator.push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => const ThreadPage(
+                threadId: directArchivedThread,
+                verifyThreadState: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(directSubscribeRequest, isNotNull);
+        expect(
+          find.byKey(const ValueKey<String>('thread-composer-input')),
+          findsNothing,
+        );
+        final archivedSummary = buildTestThread(
+          id: directArchivedThread,
+          hostId: hostId,
+          projectId: 'proj-retest',
+          title: '从通知打开的历史',
+          archived: true,
+        );
+        transport.deliverNotification(
+          RpcNotifications.threadChanged,
+          ThreadChangedParams(thread: archivedSummary).toJson(),
+        );
+        await tester.pump();
+        transport.respondSuccess(
+          directSubscribeRequest!,
+          ThreadSubscribeResult(
+            events: const <ThreadEvent>[],
+            latestSeq: 0,
+            hasMore: false,
+            thread: ThreadSummary.fromJson({
+              ...archivedSummary.toJson(),
+              'archived': false,
+            }),
+          ).toJson(),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('thread-archived-readonly-banner')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('thread-composer-input')),
+          findsNothing,
+        );
+        detailNavigator.pop();
+        await tester.pumpAndSettle();
+
         // -----------------------------------------------------------------
         // P2-1 Mobile: Archived main topic `QA-MAIN-OLD` opens strictly
         // read-only (no composer / no send button) until explicitly restored!
@@ -4626,12 +4697,14 @@ void main() {
         expect(
           find.byKey(const ValueKey<String>('thread-archived-readonly-banner')),
           findsOneWidget,
-          reason: 'P2-1: archived main topic must display read-only banner on entry',
+          reason:
+              'P2-1: archived main topic must display read-only banner on entry',
         );
         expect(
           find.byKey(const ValueKey<String>('thread-composer-input')),
           findsNothing,
-          reason: 'P2-1: archived main topic must NOT render an editable composer before restore',
+          reason:
+              'P2-1: archived main topic must NOT render an editable composer before restore',
         );
         expect(
           find.byKey(const ValueKey<String>('thread-send-button')),
@@ -4688,7 +4761,8 @@ void main() {
         expect(
           find.byType(SwitchListTile),
           findsNothing,
-          reason: 'P2-3: must not show guessed Switch(true) while bot.get is pending',
+          reason:
+              'P2-3: must not show guessed Switch(true) while bot.get is pending',
         );
         expect(
           find.byKey(
@@ -4703,7 +4777,8 @@ void main() {
         expect(
           submittedUseWorktree,
           equals(<bool?>[null]),
-          reason: 'P2-3: pending bot.get must submit useWorktree=null so Host applies Shared policy',
+          reason:
+              'P2-3: pending bot.get must submit useWorktree=null so Host applies Shared policy',
         );
 
         // Pop pushed ThreadPage back to BotDetailPage.
@@ -4750,7 +4825,8 @@ void main() {
         expect(
           submittedUseWorktree,
           equals(<bool?>[null, null]),
-          reason: 'P2-3: failed bot.get must submit useWorktree=null (never guessed true)',
+          reason:
+              'P2-3: failed bot.get must submit useWorktree=null (never guessed true)',
         );
         Navigator.of(tester.element(find.byType(Scaffold))).pop();
         await tester.pumpAndSettle();
@@ -4791,13 +4867,16 @@ void main() {
         expect(
           lateSharedSwitch.value,
           isFalse,
-          reason: 'P2-3: delayed bot.get(shared) must reactively sync toggle to false',
+          reason:
+              'P2-3: delayed bot.get(shared) must reactively sync toggle to false',
         );
+        await tester.tap(find.byType(SwitchListTile));
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey<String>('create-side-task-submit-button')),
         );
         await tester.pumpAndSettle();
-        expect(submittedUseWorktree, equals(<bool?>[null, null, false]));
+        expect(submittedUseWorktree, equals(<bool?>[null, null, true]));
       },
     );
   });

@@ -23,7 +23,7 @@ use pigcode_protocol::{
     BotChannelUpdateParams, BotChannelUpdateResult, BotId, BotTaskState, BotThreadKind, HostEvent,
     InitiatorKind, PermissionMode, RunId, RunStatus, ThreadEventPayload, ThreadId,
 };
-use tokio::time::timeout;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use uuid::Uuid;
 
 use crate::agents::BoxFuture;
@@ -1922,9 +1922,16 @@ impl BotService {
         let mut collected = String::new();
         let mut last_seen_seq: u64 = 0;
         let check_interval = self.channel_watch_check_interval();
+        let mut reconcile = interval_at(Instant::now() + check_interval, check_interval);
+        reconcile.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let outcome = loop {
-            match timeout(check_interval, events_rx.recv()).await {
-                Ok(Ok(HostEvent::ThreadEvent { event }))
+            let received = tokio::select! {
+                biased;
+                _ = reconcile.tick() => None,
+                event = events_rx.recv() => Some(event),
+            };
+            match received {
+                Some(Ok(HostEvent::ThreadEvent { event }))
                     if event.run_id.as_ref() == Some(&run_id) =>
                 {
                     if event.seq <= last_seen_seq {
@@ -1972,8 +1979,8 @@ impl BotService {
                         _ => {}
                     }
                 }
-                Ok(Ok(_)) => {}
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {
+                Some(Ok(_)) => {}
+                Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | None => {
                     // Catch up any persisted thread events (handles both broadcast lag and
                     // periodic reconciliation checks without prematurely interrupting active runs).
                     let mut terminal_from_events: Option<WatchOutcome> = None;
@@ -2140,7 +2147,7 @@ impl BotService {
                     }
                     break WatchOutcome::Interrupted("主机已重启或运行已终止".to_owned());
                 }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     if let Ok(Some(run)) = self.storage().get_run(run_id.clone()).await {
                         match run.status {
                             RunStatus::Completed => break WatchOutcome::Completed,

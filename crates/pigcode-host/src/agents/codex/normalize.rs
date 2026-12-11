@@ -24,7 +24,6 @@ pub enum CodexTurnStatus {
 pub struct CodexTurnNormalizer {
     active_thread_id: String,
     active_turn_id: Option<String>,
-    model_id: Option<String>,
     /// Tracks item IDs that already emitted streaming text deltas.
     streamed_text_items: HashSet<String>,
     /// Accumulated assistant text per item for fallback final_text reporting.
@@ -68,12 +67,10 @@ impl CodexTurnNormalizer {
     pub fn new(active_thread_id: String, model_id: Option<String>) -> Self {
         let mut usage = TurnUsageStats::default();
         if let Some(ref m) = model_id {
-            usage.model_id = Some(m.clone());
             usage.context_window = resolve_thread_model_context_window(&[m], Some("codex"), None);
         }
         Self {
             active_thread_id,
-            model_id,
             usage,
             ..Self::default()
         }
@@ -322,6 +319,14 @@ impl CodexTurnNormalizer {
                 Vec::new()
             }
             "model/rerouted" => {
+                if let Some(turn_id) = params.get("turnId").and_then(Value::as_str)
+                    && self
+                        .active_turn_id
+                        .as_deref()
+                        .is_some_and(|active| active != turn_id)
+                {
+                    return Vec::new();
+                }
                 if let Some(to_model) = params
                     .get("toModel")
                     .or_else(|| params.get("model"))
@@ -329,8 +334,10 @@ impl CodexTurnNormalizer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    self.model_id = Some(to_model.to_owned());
                     self.usage.model_id = Some(to_model.to_owned());
+                    return vec![AgentEvent::ModelObserved {
+                        model_id: to_model.to_owned(),
+                    }];
                 }
                 vec![AgentEvent::Activity]
             }
@@ -812,6 +819,7 @@ fn is_thread_scoped_lifecycle(method: &str) -> bool {
             | "thread/archived"
             | "thread/closed"
             | "thread/tokenUsage/updated"
+            | "model/rerouted"
             | "turn/started"
             | "turn/completed"
             | "turn/plan/updated"
@@ -1103,6 +1111,29 @@ mod tests {
         assert_eq!(usage.cache_creation_tokens, 2000);
         assert_eq!(usage.context_used_tokens, Some(30000));
         assert_eq!(usage.context_window, Some(400000));
+        assert_eq!(usage.model_id, None);
+        assert!(
+            norm.handle_notification(
+                "model/rerouted",
+                &json!({"threadId": "another-thread", "toModel": "unrelated"}),
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            norm.handle_notification(
+                "model/rerouted",
+                &json!({"threadId": "th_1", "toModel": "gpt-observed"}),
+            ),
+            vec![AgentEvent::ModelObserved {
+                model_id: "gpt-observed".into(),
+            }]
+        );
+        assert_eq!(
+            norm.final_usage()
+                .and_then(|usage| usage.model_id)
+                .as_deref(),
+            Some("gpt-observed")
+        );
 
         norm.handle_notification(
             "turn/completed",

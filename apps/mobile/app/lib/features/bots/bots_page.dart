@@ -859,10 +859,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
     });
   }
 
-  Future<void> _openThread(
-    ThreadId threadId, {
-    BotTaskSummary? botTask,
-  }) async {
+  Future<void> _openThread(ThreadId threadId, {BotTaskSummary? botTask}) async {
     final summary = ref.read(sidebarProvider).findThread(threadId);
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
@@ -925,9 +922,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            res.archivedTopic != null
-                ? '已开启新话题，旧对话已归档可随时回看'
-                : '当前已是干净的新话题',
+            res.archivedTopic != null ? '已开启新话题，旧对话已归档可随时回看' : '当前已是干净的新话题',
           ),
         ),
       );
@@ -2458,7 +2453,9 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
       final botsState = ref.read(botsProvider);
       if (botsState.detailForBot(widget.bot.id) == null &&
           !botsState.loadingBotIds.contains(widget.bot.id)) {
-        unawaited(ref.read(botsProvider.notifier).loadBotDetails(widget.bot.id));
+        unawaited(
+          ref.read(botsProvider.notifier).loadBotDetails(widget.bot.id),
+        );
       }
     });
   }
@@ -2487,12 +2484,7 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
   BotCodeWorktreeMode? _currentWorktreeMode(BotCodeWorktreeMode? liveMode) =>
       liveMode ?? widget.worktreeMode;
 
-  /// Resolves the `useWorktree` parameter to submit to Host:
-  /// - BotHome or non-Git project: always `null`.
-  /// - Explicit user toggle: `_userWorktreeOverride`.
-  /// - Loaded Bot policy: `true` for `auto`, `false` for `shared`.
-  /// - Unloaded / failed Bot policy with no manual override: `null` so Host applies the
-  ///   Bot's saved `codeTaskWorktreeMode` instead of guessing `true` (P2-3).
+  /// Preview the override or the last known default. The Host resolves the default at creation.
   bool? _resolveEffectiveUseWorktree(BotCodeWorktreeMode? liveMode) {
     if (!_canUseWorktree) {
       return null;
@@ -2519,6 +2511,10 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
       return '运行目录：项目「${proj.name}」（非 Git 仓库，将直接运行，不支持 Worktree / Checkpoint）。';
     }
     final effective = _resolveEffectiveUseWorktree(liveMode);
+    if (_userWorktreeOverride == null && effective != null) {
+      final preview = effective ? '独立 Git Worktree' : '共享工作区';
+      return '运行目录：项目「${proj.name}」（由主机按创建时的策略决定。当前显示：$preview）。';
+    }
     if (effective == true) {
       return '运行目录：项目「${proj.name}」（将创建独立 Git Worktree，支持改动审阅与 Checkpoint）。';
     }
@@ -2545,10 +2541,6 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
     if (!_canSubmit) {
       return;
     }
-    final liveMode = ref
-        .read(botsProvider)
-        .detailForBot(widget.bot.id)
-        ?.codeTaskWorktreeMode;
     final created = await ref
         .read(botsProvider.notifier)
         .createSideTask(
@@ -2556,7 +2548,7 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
           title: _titleController.text.trim(),
           prompt: _promptController.text.trim(),
           projectId: _selectedProjectId,
-          useWorktree: _resolveEffectiveUseWorktree(liveMode),
+          useWorktree: _canUseWorktree ? _userWorktreeOverride : null,
         );
     if (created != null && mounted) {
       Navigator.of(context).pop(created);
@@ -2724,8 +2716,8 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
                           onPressed: isCreating
                               ? null
                               : () => setState(() {
-                                    _userWorktreeOverride = true;
-                                  }),
+                                  _userWorktreeOverride = true;
+                                }),
                           child: const Text('使用独立 Worktree'),
                         ),
                         OutlinedButton(
@@ -2735,8 +2727,8 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
                           onPressed: isCreating
                               ? null
                               : () => setState(() {
-                                    _userWorktreeOverride = false;
-                                  }),
+                                  _userWorktreeOverride = false;
+                                }),
                           child: const Text('使用共享工作区'),
                         ),
                       ],
@@ -2759,7 +2751,11 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
                 liveWorktreeMode,
                 isLoadingDetail: isLoadingDetail,
               ),
-              style: TextStyle(fontSize: 12, color: c.textSecondary, height: 1.4),
+              style: TextStyle(
+                fontSize: 12,
+                color: c.textSecondary,
+                height: 1.4,
+              ),
             ),
           ),
           const SizedBox(height: 14),

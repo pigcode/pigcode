@@ -33,7 +33,7 @@ use crate::agents::acp::extensions::{
 };
 use crate::agents::acp::permissions::{
     AcpSessionGrants, ApprovedModeSwitchPermit, build_acp_mcp_servers_with_diagnostics,
-    cancelled_outcome, handle_permission_request_with_meta,
+    cancelled_outcome, handle_permission_request_with_registered_mcp,
 };
 use crate::agents::acp::turn::{
     AcpAvailableModel, AcpCompactionOutcome, AcpConfigOption, AcpModeDescriptor, TurnNormalizer,
@@ -632,6 +632,7 @@ pub struct AcpSession {
     pub init_info: AcpInitializeInfo,
     pub mcp_endpoint: Option<McpBridgeEndpoint>,
     pub builtin_bridge_server_name: Option<String>,
+    builtin_delegation_server_name: Option<String>,
     pub capabilities_fingerprint: String,
     skipped_mcp_notice: Mutex<Option<String>>,
     preferred_auth_method_id: Option<String>,
@@ -783,6 +784,7 @@ impl AcpSession {
             ))
         };
         let builtin_bridge_server_name = mcp_outcome.builtin_bridge_server_name;
+        let builtin_delegation_server_name = mcp_outcome.builtin_delegation_server_name;
         let mcp_servers = mcp_outcome.servers;
 
         let cwd_str = params.cwd.to_string_lossy().into_owned();
@@ -1031,6 +1033,7 @@ impl AcpSession {
             init_info,
             mcp_endpoint: params.mcp_endpoint,
             builtin_bridge_server_name,
+            builtin_delegation_server_name,
             capabilities_fingerprint: params.capabilities_fingerprint,
             skipped_mcp_notice: Mutex::new(skipped_mcp_notice),
             preferred_auth_method_id,
@@ -1534,7 +1537,7 @@ impl AcpSession {
 
         sink.emit(AgentEvent::SessionStarted {
             native_session_id: self.native_session_id.clone(),
-            model_id: request.policy.model_id.clone(),
+            model_id: None,
         })
         .await?;
 
@@ -1680,6 +1683,7 @@ impl AcpSession {
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),
                                     self.builtin_bridge_server_name.clone(),
+                                    self.builtin_delegation_server_name.clone(),
                                     Arc::clone(&self.extension_registry),
                                     turn_ext_ctx.clone(),
                                     ext_cancel_tx.subscribe(),
@@ -1753,7 +1757,7 @@ impl AcpSession {
 
         sink.emit(AgentEvent::SessionStarted {
             native_session_id: self.native_session_id.clone(),
-            model_id: request.policy.model_id.clone(),
+            model_id: None,
         })
         .await?;
 
@@ -1915,6 +1919,7 @@ impl AcpSession {
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),
                                     self.builtin_bridge_server_name.clone(),
+                                    self.builtin_delegation_server_name.clone(),
                                     Arc::clone(&self.extension_registry),
                                     turn_ext_ctx.clone(),
                                     ext_cancel_tx.subscribe(),
@@ -2356,6 +2361,7 @@ fn spawn_turn_request_task(
     grants: Arc<Mutex<AcpSessionGrants>>,
     interactions: Arc<dyn AgentInteractionHandler>,
     builtin_bridge_server_name: Option<String>,
+    builtin_delegation_server_name: Option<String>,
     extension_registry: Arc<AcpExtensionRegistry>,
     ext_ctx: AcpExtensionContext,
     mut ext_cancel_rx: watch::Receiver<bool>,
@@ -2430,13 +2436,14 @@ fn spawn_turn_request_task(
         let (outcome, mode_switch_permit) = tokio::select! {
             biased;
             () = wait_ext_cancel(&mut ext_cancel_rx) => (cancelled_outcome(), None),
-            res = handle_permission_request_with_meta(
+            res = handle_permission_request_with_registered_mcp(
                 agent_request_id,
                 &req.params,
                 &policy,
                 &grants,
                 &interactions,
                 builtin_bridge_server_name.as_deref(),
+                builtin_delegation_server_name.as_deref(),
             ) => res,
         };
         if let Some(permit) = mode_switch_permit {

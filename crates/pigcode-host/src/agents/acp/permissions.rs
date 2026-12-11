@@ -15,7 +15,9 @@ use crate::agents::acp::catalog::AcpStdioMcpServerConfig;
 use crate::agents::adapter::{
     AgentInteractionHandler, ApprovalRequest, ExecutionPolicySnapshot, QuestionRequest,
 };
-use crate::agents::approval::is_auto_approved_tool_for_bridge;
+use crate::agents::approval::{
+    is_qualified_delegation_tool_for_server, is_qualified_thread_read_for_bridge,
+};
 use crate::agents::mcp_bridge::{MCP_SERVER_NAME, McpBridgeEndpoint};
 use crate::capabilities::{CompiledMcpServer, CompiledMcpTransport};
 
@@ -38,6 +40,8 @@ pub struct AcpPermissionToolCall {
     pub title: Option<String>,
     pub kind: Option<String>,
     pub tool_name: String,
+    /// Tool identity supplied by the adapter, independent of the presentation title.
+    pub reported_tool_name: Option<String>,
     pub command: Option<String>,
     pub raw_input: Option<Value>,
 }
@@ -104,16 +108,6 @@ impl AcpSessionGrants {
 /// Parses raw ACP `session/request_permission` `params` JSON.
 #[must_use]
 pub fn parse_permission_request(params: &Value) -> AcpPermissionRequest {
-    parse_permission_request_for_bridge(params, None)
-}
-
-/// Parses raw ACP `session/request_permission` `params` JSON using the active session's mounted
-/// built-in MCP bridge server identity (if any).
-#[must_use]
-pub fn parse_permission_request_for_bridge(
-    params: &Value,
-    builtin_bridge_server_name: Option<&str>,
-) -> AcpPermissionRequest {
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -159,12 +153,12 @@ pub fn parse_permission_request_for_bridge(
             Some(_) => {}
         }
     }
-    let tool_name = extract_permission_tool_name(
-        tool_call_val,
-        title.as_deref(),
-        kind.as_deref(),
-        builtin_bridge_server_name,
-    );
+    let reported_tool_name = reported_permission_tool_name(tool_call_val);
+    let tool_name = reported_tool_name
+        .or(kind.as_deref().filter(|k| !k.eq_ignore_ascii_case("other")))
+        .or(title.as_deref())
+        .unwrap_or("tool")
+        .to_owned();
     let command = raw_input.as_ref().and_then(extract_command_from_input);
 
     let mut options = Vec::new();
@@ -215,6 +209,7 @@ pub fn parse_permission_request_for_bridge(
             title,
             kind,
             tool_name,
+            reported_tool_name: reported_tool_name.map(ToOwned::to_owned),
             command,
             raw_input,
         },
@@ -401,7 +396,28 @@ pub async fn handle_permission_request_with_meta(
     interactions: &Arc<dyn AgentInteractionHandler>,
     builtin_bridge_server_name: Option<&str>,
 ) -> (Value, Option<ApprovedModeSwitchPermit>) {
-    let parsed = parse_permission_request_for_bridge(params, builtin_bridge_server_name);
+    handle_permission_request_with_registered_mcp(
+        agent_request_id,
+        params,
+        policy,
+        grants,
+        interactions,
+        builtin_bridge_server_name,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn handle_permission_request_with_registered_mcp(
+    agent_request_id: String,
+    params: &Value,
+    policy: &ExecutionPolicySnapshot,
+    grants: &Arc<Mutex<AcpSessionGrants>>,
+    interactions: &Arc<dyn AgentInteractionHandler>,
+    builtin_bridge_server_name: Option<&str>,
+    builtin_delegation_server_name: Option<&str>,
+) -> (Value, Option<ApprovedModeSwitchPermit>) {
+    let parsed = parse_permission_request(params);
 
     // 1. `interaction_` prefix -> ALWAYS route to single-select question card, never auto-approve.
     if is_interaction_question(&parsed) {
@@ -426,6 +442,7 @@ pub async fn handle_permission_request_with_meta(
             policy,
             grants,
             builtin_bridge_server_name,
+            builtin_delegation_server_name,
         ) {
             debug!(
                 tool_name = %parsed.tool_call.tool_name,
@@ -449,7 +466,21 @@ pub async fn handle_permission_request_with_meta(
     let approval_req = ApprovalRequest {
         agent_request_id: Some(agent_request_id),
         payload: ApprovalPayload {
-            tool_name: parsed.tool_call.tool_name.clone(),
+            tool_name: if policy.enforce_host_approval_hooks {
+                parsed
+                    .tool_call
+                    .reported_tool_name
+                    .as_deref()
+                    .or(parsed
+                        .tool_call
+                        .kind
+                        .as_deref()
+                        .filter(|kind| kind.bytes().all(|byte| byte.is_ascii_alphabetic())))
+                    .unwrap_or("tool")
+                    .to_owned()
+            } else {
+                parsed.tool_call.tool_name.clone()
+            },
             summary: parsed.tool_call.title.clone(),
             command: parsed.tool_call.command.clone(),
             input: parsed.tool_call.raw_input.clone(),
@@ -460,10 +491,9 @@ pub async fn handle_permission_request_with_meta(
         },
         permission_suggestions: None,
         is_mode_switch,
-        // Passing `forbid_auto_approve` whenever `plan_mode` or `is_mode_switch` prevents any
-        // downstream auto-approval in `ApprovalBridge` while keeping `is_mode_switch` strictly
-        // accurate for mode-switch policy checks.
-        forbid_auto_approve,
+        // Home ACP already evaluated its shortcuts above using the reported identity. The
+        // generic ApprovalBridge must not grant another shortcut based on the display name.
+        forbid_auto_approve: forbid_auto_approve || !policy.enforce_host_approval_hooks,
     };
 
     let resolution = match interactions.request_approval(approval_req).await {
@@ -560,6 +590,7 @@ pub struct AcpMcpBuildOutcome {
     /// Exact wire server name under which Pigcode's Host-owned built-in MCP bridge was mounted for
     /// this ACP session, or `None` if neither HTTP nor stdio Host bridge was mounted.
     pub builtin_bridge_server_name: Option<String>,
+    pub(crate) builtin_delegation_server_name: Option<String>,
 }
 
 /// Builds the ACP `mcpServers` array for `session/new`, `session/resume`, `session/load`, and
@@ -631,6 +662,9 @@ pub fn build_acp_mcp_servers_with_diagnostics(
                     outcome
                         .servers
                         .push(server.to_acp_json_with_name(wire_name));
+                    if server.id == crate::agents::delegation::ORCHESTRATOR_MCP_SERVER_ID {
+                        outcome.builtin_delegation_server_name = Some(wire_name.to_owned());
+                    }
                     seen_names.insert(key);
                     if !display_key.is_empty() {
                         seen_names.insert(display_key);
@@ -922,10 +956,15 @@ fn try_auto_approve_option<'a>(
     policy: &ExecutionPolicySnapshot,
     grants: &Arc<Mutex<AcpSessionGrants>>,
     builtin_bridge_server_name: Option<&str>,
+    builtin_delegation_server_name: Option<&str>,
 ) -> Option<&'a str> {
     // Built-in safe read-only tools bound strictly to this session's mounted Host MCP bridge.
-    if is_auto_approved_tool_for_bridge(&tool_call.tool_name, builtin_bridge_server_name) {
-        return select_allow_once_option(options);
+    if tool_call.reported_tool_name.as_deref().is_some_and(|name| {
+        is_qualified_thread_read_for_bridge(name, builtin_bridge_server_name)
+            || is_qualified_delegation_tool_for_server(name, builtin_delegation_server_name)
+    }) && let Some(option_id) = select_allow_once_strict(options)
+    {
+        return Some(option_id);
     }
 
     // Session-scoped `allow-for-session` grant previously approved by the user.
@@ -1066,13 +1105,8 @@ fn matches_mode_switch_token(value: &str) -> bool {
         || lower.contains("exitplanmode")
 }
 
-fn extract_permission_tool_name(
-    tool_call_val: &Value,
-    title: Option<&str>,
-    kind: Option<&str>,
-    builtin_bridge_server_name: Option<&str>,
-) -> String {
-    if let Some(explicit) = tool_call_val
+fn reported_permission_tool_name(tool_call_val: &Value) -> Option<&str> {
+    tool_call_val
         .get("toolName")
         .or_else(|| tool_call_val.get("_meta").and_then(|m| m.get("toolName")))
         .or_else(|| {
@@ -1085,23 +1119,6 @@ fn extract_permission_tool_name(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return explicit.to_owned();
-    }
-
-    if let Some(t) = title
-        && is_auto_approved_tool_for_bridge(t, builtin_bridge_server_name)
-    {
-        return t.to_owned();
-    }
-
-    if let Some(k) = kind
-        && !k.eq_ignore_ascii_case("other")
-    {
-        return k.to_owned();
-    }
-
-    title.unwrap_or("tool").to_owned()
 }
 
 fn extract_command_from_input(input: &Value) -> Option<String> {

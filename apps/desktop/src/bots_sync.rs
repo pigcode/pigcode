@@ -2866,6 +2866,11 @@ impl DesktopState {
             reply_quote: self.bots.reply_quote.clone(),
             skills: self.bots.composer_skills.clone(),
             images: self.bots.composer_images.clone(),
+            restored_failed_send_id: self
+                .bots
+                .thread_drafts
+                .get(&key)
+                .and_then(|draft| draft.restored_failed_send_id),
         };
         if draft.is_empty() {
             self.bots.thread_drafts.remove(&key);
@@ -3146,6 +3151,9 @@ impl DesktopState {
                     self.bots.composer_images.push(img);
                 }
                 self.save_active_bot_thread_draft();
+                if let Some(draft) = self.bots.thread_drafts.get_mut(&key) {
+                    draft.restored_failed_send_id = Some(snap.send_id);
+                }
                 self.persist_ui_prefs();
             }
         } else {
@@ -3162,6 +3170,7 @@ impl DesktopState {
                         reply_quote: snap.reply_quote,
                         skills: snap.skills,
                         images: snap.images,
+                        restored_failed_send_id: Some(snap.send_id),
                     },
                 );
                 self.persist_ui_prefs();
@@ -3178,25 +3187,11 @@ impl DesktopState {
         thread_id: ThreadId,
         send_id: u64,
     ) {
-        if send_id == 0 {
-            return;
-        }
         let key = (host_id.clone(), bot_id.clone(), thread_id.clone());
-        let snap = {
-            let Some(list) = self.bots.failed_bot_sends.get_mut(&key) else {
-                return;
-            };
-            // P1-4: Strict exact `send_id` match — stale/repeated button clicks MUST be a no-op
-            // and never fall back to sending list[0].
-            let Some(idx) = list.iter().position(|s| s.send_id == send_id) else {
-                return;
-            };
-            let item = list.remove(idx);
-            if list.is_empty() {
-                self.bots.failed_bot_sends.remove(&key);
-            }
-            item
+        let Some(snap) = self.take_failed_bot_send(&key, send_id) else {
+            return;
         };
+        self.clear_untouched_failed_send_draft(&key, &snap);
         let text = if let Some(ref quote) = snap.reply_quote {
             let clean_quote = quote.preview.replace('\n', " ");
             format!(
@@ -3225,17 +3220,74 @@ impl DesktopState {
         thread_id: ThreadId,
         send_id: u64,
     ) {
+        let key = (host_id, bot_id, thread_id);
+        if let Some(snap) = self.take_failed_bot_send(&key, send_id) {
+            self.clear_untouched_failed_send_draft(&key, &snap);
+        }
+    }
+
+    fn take_failed_bot_send(
+        &mut self,
+        key: &(HostId, BotId, ThreadId),
+        send_id: u64,
+    ) -> Option<crate::bots_types::BotPendingSendSnapshot> {
         if send_id == 0 {
+            return None;
+        }
+        let failures = self.bots.failed_bot_sends.get_mut(key)?;
+        let index = failures.iter().position(|item| item.send_id == send_id)?;
+        let snapshot = failures.remove(index);
+        if failures.is_empty() {
+            self.bots.failed_bot_sends.remove(key);
+        }
+        Some(snapshot)
+    }
+
+    fn clear_untouched_failed_send_draft(
+        &mut self,
+        key: &(HostId, BotId, ThreadId),
+        snapshot: &crate::bots_types::BotPendingSendSnapshot,
+    ) {
+        let composer_bound = self.bots.active_draft_key.as_ref() == Some(key);
+        if composer_bound {
+            self.save_active_bot_thread_draft();
+        }
+        let Some(draft) = self.bots.thread_drafts.get_mut(key) else {
+            return;
+        };
+        if draft.restored_failed_send_id != Some(snapshot.send_id) {
             return;
         }
-        let key = (host_id, bot_id, thread_id);
-        if let Some(list) = self.bots.failed_bot_sends.get_mut(&key) {
-            if let Some(idx) = list.iter().position(|s| s.send_id == send_id) {
-                list.remove(idx);
+        if draft.matches_failed_send(snapshot) {
+            self.bots.thread_drafts.remove(key);
+            if composer_bound {
+                self.load_bot_thread_draft(key);
             }
-            if list.is_empty() {
-                self.bots.failed_bot_sends.remove(&key);
-            }
+            self.persist_ui_prefs();
+        } else {
+            draft.restored_failed_send_id = None;
+        }
+    }
+
+    /// Sending an untouched restored draft is another way to retry that exact failed submission.
+    pub(crate) fn consume_failed_send_for_composer(&mut self, key: &(HostId, BotId, ThreadId)) {
+        let Some(send_id) = self
+            .bots
+            .thread_drafts
+            .get(key)
+            .and_then(|draft| draft.restored_failed_send_id)
+        else {
+            return;
+        };
+        self.save_active_bot_thread_draft();
+        if let Some(draft) = self.bots.thread_drafts.get(key)
+            && self
+                .bots
+                .failed_bot_sends
+                .get(key)
+                .is_some_and(|failures| failures.iter().any(|item| draft.matches_failed_send(item)))
+        {
+            self.take_failed_bot_send(key, send_id);
         }
     }
 

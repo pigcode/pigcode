@@ -66,6 +66,8 @@ pub struct BotThreadDraft {
     pub reply_quote: Option<BotReplyQuote>,
     pub skills: Vec<SkillRef>,
     pub images: Vec<crate::composer::ComposerImageDraft>,
+    /// The failed submission that automatically filled this draft, if any.
+    pub restored_failed_send_id: Option<u64>,
 }
 
 impl BotThreadDraft {
@@ -75,6 +77,14 @@ impl BotThreadDraft {
             && self.reply_quote.is_none()
             && self.skills.is_empty()
             && self.images.is_empty()
+    }
+
+    pub fn matches_failed_send(&self, snapshot: &BotPendingSendSnapshot) -> bool {
+        self.restored_failed_send_id == Some(snapshot.send_id)
+            && self.text == snapshot.raw_text
+            && self.reply_quote == snapshot.reply_quote
+            && self.skills == snapshot.skills
+            && self.images == snapshot.images
     }
 }
 

@@ -3323,7 +3323,7 @@ impl RunScheduler {
                         .activate_thread_subroute(make_delegation_ctx(), DELEGATION_SUBROUTE_ALL)
                 {
                     compiled_mcp.push(crate::capabilities::CompiledMcpServer {
-                        id: "builtin:delegation".to_owned(),
+                        id: super::delegation::ORCHESTRATOR_MCP_SERVER_ID.to_owned(),
                         name: ORCHESTRATOR_MCP_SERVER_NAME.to_owned(),
                         transport: crate::capabilities::CompiledMcpTransport::Http {
                             url: all_guard.endpoint().url.clone(),
@@ -4576,6 +4576,10 @@ impl RunEventSink for SchedulerEventSink {
 
             match event {
                 AgentEvent::Activity => Ok(()),
+                AgentEvent::ModelObserved { model_id } => {
+                    self.record_observed_model(&model_id).await;
+                    Ok(())
+                }
                 AgentEvent::SessionStarted {
                     native_session_id,
                     model_id,

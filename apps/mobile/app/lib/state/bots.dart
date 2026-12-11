@@ -43,6 +43,7 @@ final class HostBotsSnapshot {
     this.channelMessagesById = const <BotChannelId, List<BotChannelMessage>>{},
     this.channelHasMoreById = const <BotChannelId, bool>{},
     this.channelNextBeforeById = const <BotChannelId, BotChannelMessageId>{},
+    this.channelFetchedTailById = const <BotChannelId, BotChannelMessageId>{},
     this.estop = const BotEstopStatus(engaged: false),
     this.hasLoadedItems = false,
     this.hasLoadedChannels = false,
@@ -60,6 +61,7 @@ final class HostBotsSnapshot {
   final Map<BotChannelId, List<BotChannelMessage>> channelMessagesById;
   final Map<BotChannelId, bool> channelHasMoreById;
   final Map<BotChannelId, BotChannelMessageId> channelNextBeforeById;
+  final Map<BotChannelId, BotChannelMessageId> channelFetchedTailById;
   final BotEstopStatus estop;
   final bool hasLoadedItems;
   final bool hasLoadedChannels;
@@ -82,6 +84,7 @@ final class BotsState {
     this.channelMessagesById = const <BotChannelId, List<BotChannelMessage>>{},
     this.channelHasMoreById = const <BotChannelId, bool>{},
     this.channelNextBeforeById = const <BotChannelId, BotChannelMessageId>{},
+    this.channelFetchedTailById = const <BotChannelId, BotChannelMessageId>{},
     this.estop = const BotEstopStatus(engaged: false),
     this.focusedItemId,
     this.hasLoadedItems = false,
@@ -119,6 +122,9 @@ final class BotsState {
   final Map<BotChannelId, List<BotChannelMessage>> channelMessagesById;
   final Map<BotChannelId, bool> channelHasMoreById;
   final Map<BotChannelId, BotChannelMessageId> channelNextBeforeById;
+
+  /// Newest message covered by the last server page, excluding live appends.
+  final Map<BotChannelId, BotChannelMessageId> channelFetchedTailById;
   final BotEstopStatus estop;
   final BotItemId? focusedItemId;
   final bool hasLoadedItems;
@@ -434,6 +440,7 @@ final class BotsState {
     Map<BotChannelId, List<BotChannelMessage>>? channelMessagesById,
     Map<BotChannelId, bool>? channelHasMoreById,
     Map<BotChannelId, BotChannelMessageId>? channelNextBeforeById,
+    Map<BotChannelId, BotChannelMessageId>? channelFetchedTailById,
     BotEstopStatus? estop,
     BotItemId? focusedItemId,
     bool clearFocusedItemId = false,
@@ -474,6 +481,8 @@ final class BotsState {
       channelHasMoreById: channelHasMoreById ?? this.channelHasMoreById,
       channelNextBeforeById:
           channelNextBeforeById ?? this.channelNextBeforeById,
+      channelFetchedTailById:
+          channelFetchedTailById ?? this.channelFetchedTailById,
       estop: estop ?? this.estop,
       focusedItemId: clearFocusedItemId
           ? null
@@ -571,6 +580,8 @@ int _compareRoutineRuns(BotRoutineRunSummary a, BotRoutineRunSummary b) {
 /// `DesktopOnlyRpcMethods`).
 final class BotsNotifier extends Notifier<BotsState> {
   StreamSubscription<RpcNotification>? _notificationsSub;
+  final _pendingChannelDispatches =
+      <(BotChannelId, BotChannelMessageId), List<BotChannelDispatch>>{};
   RpcCancelToken? _refreshToken;
   RpcCancelToken? _extensionsToken;
   final Map<BotId, RpcCancelToken> _detailLearningTokens =
@@ -743,15 +754,23 @@ final class BotsNotifier extends Notifier<BotsState> {
           Map<BotChannelId, List<BotChannelMessage>>.unmodifiable(
             mergedChannelMessages,
           ),
-      channelHasMoreById: Map<BotChannelId, bool>.unmodifiable(<BotChannelId, bool>{
-        if (existing != null) ...existing.channelHasMoreById,
-        ...snapshot.channelHasMoreById,
-      }),
+      channelHasMoreById:
+          Map<BotChannelId, bool>.unmodifiable(<BotChannelId, bool>{
+            if (existing != null) ...existing.channelHasMoreById,
+            ...snapshot.channelHasMoreById,
+          }),
       channelNextBeforeById:
           Map<BotChannelId, BotChannelMessageId>.unmodifiable(
             <BotChannelId, BotChannelMessageId>{
               if (existing != null) ...existing.channelNextBeforeById,
               ...snapshot.channelNextBeforeById,
+            },
+          ),
+      channelFetchedTailById:
+          Map<BotChannelId, BotChannelMessageId>.unmodifiable(
+            <BotChannelId, BotChannelMessageId>{
+              if (existing != null) ...existing.channelFetchedTailById,
+              ...snapshot.channelFetchedTailById,
             },
           ),
       estop: snapshot.estop,
@@ -777,6 +796,7 @@ final class BotsNotifier extends Notifier<BotsState> {
         channelMessagesById: entry.channelMessagesById,
         channelHasMoreById: entry.channelHasMoreById,
         channelNextBeforeById: entry.channelNextBeforeById,
+        channelFetchedTailById: entry.channelFetchedTailById,
         estop: entry.estop,
         hasLoadedItems: entry.hasLoadedItems,
         hasLoadedChannels: entry.hasLoadedChannels,
@@ -898,6 +918,9 @@ final class BotsNotifier extends Notifier<BotsState> {
           channelNextBeforeById:
               restored?.channelNextBeforeById ??
               const <BotChannelId, BotChannelMessageId>{},
+          channelFetchedTailById:
+              restored?.channelFetchedTailById ??
+              const <BotChannelId, BotChannelMessageId>{},
           estop: restored?.estop ?? const BotEstopStatus(engaged: false),
           hasLoadedItems: restored?.hasLoadedItems ?? false,
           hasLoadedChannels: restored?.hasLoadedChannels ?? false,
@@ -970,6 +993,7 @@ final class BotsNotifier extends Notifier<BotsState> {
     if (_boundSessionId == sessionId && _notificationsSub != null) {
       return;
     }
+    _pendingChannelDispatches.clear();
     _boundSessionId = sessionId;
     unawaited(_notificationsSub?.cancel());
     _notificationsSub = rpc.notifications.listen((notification) {
@@ -995,6 +1019,7 @@ final class BotsNotifier extends Notifier<BotsState> {
   Future<void> _detachNotifications() async {
     _boundSessionId = 0;
     _attachedRefreshSessionId = 0;
+    _pendingChannelDispatches.clear();
     final sub = _notificationsSub;
     _notificationsSub = null;
     if (sub != null) {
@@ -1132,6 +1157,7 @@ final class BotsNotifier extends Notifier<BotsState> {
         channelMessagesById: current.channelMessagesById,
         channelHasMoreById: current.channelHasMoreById,
         channelNextBeforeById: current.channelNextBeforeById,
+        channelFetchedTailById: current.channelFetchedTailById,
         estop: current.estop,
         hasLoadedItems: current.hasLoadedItems,
         hasLoadedChannels: current.hasLoadedChannels,
@@ -1633,6 +1659,9 @@ final class BotsNotifier extends Notifier<BotsState> {
         return;
       }
       final validChannelIds = fetched.map((ch) => ch.id).toSet();
+      _pendingChannelDispatches.removeWhere(
+        (key, _) => !validChannelIds.contains(key.$1),
+      );
       final prunedMessages = <BotChannelId, List<BotChannelMessage>>{
         for (final entry in state.channelMessagesById.entries)
           if (validChannelIds.contains(entry.key)) entry.key: entry.value,
@@ -1643,6 +1672,10 @@ final class BotsNotifier extends Notifier<BotsState> {
       };
       final prunedNextBefore = <BotChannelId, BotChannelMessageId>{
         for (final entry in state.channelNextBeforeById.entries)
+          if (validChannelIds.contains(entry.key)) entry.key: entry.value,
+      };
+      final prunedFetchedTail = <BotChannelId, BotChannelMessageId>{
+        for (final entry in state.channelFetchedTailById.entries)
           if (validChannelIds.contains(entry.key)) entry.key: entry.value,
       };
       _commitState(
@@ -1658,6 +1691,10 @@ final class BotsNotifier extends Notifier<BotsState> {
           channelNextBeforeById:
               Map<BotChannelId, BotChannelMessageId>.unmodifiable(
                 prunedNextBefore,
+              ),
+          channelFetchedTailById:
+              Map<BotChannelId, BotChannelMessageId>.unmodifiable(
+                prunedFetchedTail,
               ),
           hasLoadedChannels: true,
         ),
@@ -1896,12 +1933,24 @@ final class BotsNotifier extends Notifier<BotsState> {
     BotChannelDispatch existing,
     BotChannelDispatch incoming,
   ) {
+    final oldAttempt = existing.attempt;
+    final newAttempt = incoming.attempt;
+    if (oldAttempt != null && newAttempt != null && oldAttempt != newAttempt) {
+      return newAttempt > oldAttempt;
+    }
+    final oldRank = _dispatchStatusRank(existing.status);
+    final newRank = _dispatchStatusRank(incoming.status);
+    if ((oldAttempt != null && oldAttempt == newAttempt) ||
+        (existing.runId != null && existing.runId == incoming.runId)) {
+      if (newRank != oldRank && (oldRank == 2 || newRank == 2)) {
+        return newRank > oldRank;
+      }
+    }
     final cmp = incoming.updatedAt.compareTo(existing.updatedAt);
     if (cmp != 0) {
       return cmp > 0;
     }
-    return _dispatchStatusRank(incoming.status) >=
-        _dispatchStatusRank(existing.status);
+    return newRank >= oldRank;
   }
 
   static List<BotChannelDispatch> _mergeDispatches(
@@ -1978,6 +2027,7 @@ final class BotsNotifier extends Notifier<BotsState> {
     if (requestSessionId <= 0) {
       return false;
     }
+    final cachedCursor = state.channelNextBeforeMessageId(channelId);
     if (beforeMessageId != null) {
       if (state.isLoadingOlderChannel(channelId)) {
         return false;
@@ -1993,6 +2043,9 @@ final class BotsNotifier extends Notifier<BotsState> {
         clearErrorMessage: true,
       );
     } else {
+      if (state.isLoadingChannel(channelId)) {
+        return false;
+      }
       final nextLoading = <BotChannelId>{...state.loadingChannelIds, channelId};
       state = state.copyWith(
         loadingChannelIds: Set<BotChannelId>.unmodifiable(nextLoading),
@@ -2012,56 +2065,56 @@ final class BotsNotifier extends Notifier<BotsState> {
       if (!_isCurrentSession(requestHostId, requestSessionId)) {
         return false;
       }
+      if (beforeMessageId != null &&
+          state.channelNextBeforeMessageId(channelId) != cachedCursor) {
+        return false;
+      }
       final existing =
           state.channelMessagesById[channelId] ?? const <BotChannelMessage>[];
       BotChannelMessage? incomingOldest;
+      BotChannelMessage? incomingNewest;
       for (final m in res.messages) {
         if (incomingOldest == null ||
             compareChannelMessages(m, incomingOldest) < 0) {
           incomingOldest = m;
         }
-      }
-      BotChannelMessage? olderExistingMax;
-      if (incomingOldest != null) {
-        for (final old in existing) {
-          if (compareChannelMessages(old, incomingOldest) < 0) {
-            if (olderExistingMax == null ||
-                compareChannelMessages(old, olderExistingMax) > 0) {
-              olderExistingMax = old;
-            }
-          }
+        if (incomingNewest == null ||
+            compareChannelMessages(m, incomingNewest) > 0) {
+          incomingNewest = m;
         }
       }
-      final existingHasIncomingOldest =
+      final hasOlderExisting =
           incomingOldest != null &&
-          existing.any((old) => old.id == incomingOldest!.id);
-      bool olderIsContiguous = true;
-      if (olderExistingMax != null && incomingOldest != null) {
-        final oldSeq = olderExistingMax.seq;
-        final incSeq = incomingOldest.seq;
-        if (oldSeq != null && incSeq != null) {
-          olderIsContiguous = oldSeq + 1 >= incSeq;
-        } else {
-          olderIsContiguous = existingHasIncomingOldest;
-        }
-      }
+          existing.any(
+            (old) => compareChannelMessages(old, incomingOldest!) < 0,
+          );
+      final oldestInCache = existing
+          .where((old) => old.id == incomingOldest?.id)
+          .firstOrNull;
+      final fetchedTail = existing
+          .where((old) => old.id == state.channelFetchedTailById[channelId])
+          .firstOrNull;
+      // Live copies of the overlapping message do not prove a historical page was fetched.
+      final olderIsContiguous =
+          oldestInCache != null &&
+          fetchedTail != null &&
+          compareChannelMessages(oldestInCache, fetchedTail) <= 0;
       final disjointReconnectGap =
           beforeMessageId == null &&
-          olderExistingMax != null &&
+          hasOlderExisting &&
           !olderIsContiguous &&
           res.hasMore;
       final keptExisting = disjointReconnectGap
           ? <BotChannelMessage>[
               for (final old in existing)
-                if (incomingOldest != null &&
-                    compareChannelMessages(old, incomingOldest) >= 0)
-                  old,
+                if (compareChannelMessages(old, incomingOldest) >= 0) old,
             ]
           : existing;
       final byId = <BotChannelMessageId, BotChannelMessage>{
         for (final msg in keptExisting) msg.id: msg,
       };
-      for (final incoming in res.messages) {
+      for (final message in res.messages) {
+        final incoming = _withPendingChannelDispatches(message);
         final cur = byId[incoming.id];
         if (cur == null) {
           byId[incoming.id] = incoming;
@@ -2084,10 +2137,20 @@ final class BotsNotifier extends Notifier<BotsState> {
       final nextBefore = Map<BotChannelId, BotChannelMessageId>.of(
         state.channelNextBeforeById,
       );
+      final nextFetchedTail = Map<BotChannelId, BotChannelMessageId>.of(
+        state.channelFetchedTailById,
+      );
+      if (beforeMessageId == null) {
+        if (incomingNewest == null) {
+          nextFetchedTail.remove(channelId);
+        } else {
+          nextFetchedTail[channelId] = incomingNewest.id;
+        }
+      }
       final alreadyLoadedOlder =
           beforeMessageId == null &&
           !disjointReconnectGap &&
-          olderExistingMax != null &&
+          hasOlderExisting &&
           olderIsContiguous;
       if (beforeMessageId != null ||
           disjointReconnectGap ||
@@ -2107,6 +2170,10 @@ final class BotsNotifier extends Notifier<BotsState> {
           channelHasMoreById: Map<BotChannelId, bool>.unmodifiable(nextHasMore),
           channelNextBeforeById:
               Map<BotChannelId, BotChannelMessageId>.unmodifiable(nextBefore),
+          channelFetchedTailById:
+              Map<BotChannelId, BotChannelMessageId>.unmodifiable(
+                nextFetchedTail,
+              ),
         ),
       );
       return true;
@@ -2299,10 +2366,7 @@ final class BotsNotifier extends Notifier<BotsState> {
   /// Starts a real new main topic for [botId] via `bot.topic.new`, archiving
   /// the previous non-empty main thread so its history stays revisit-able while
   /// preserving SOUL/MEMORY/BotItems.
-  Future<BotTopicNewResult?> startNewTopic(
-    BotId botId, {
-    String? title,
-  }) async {
+  Future<BotTopicNewResult?> startNewTopic(BotId botId, {String? title}) async {
     if (state.isStartingNewTopic(botId)) {
       return null;
     }
@@ -3251,6 +3315,9 @@ final class BotsNotifier extends Notifier<BotsState> {
   void _applyChannelChanged(BotChannelChangedParams params) {
     _channelsGen += 1;
     if (params.removed) {
+      _pendingChannelDispatches.removeWhere(
+        (key, _) => key.$1 == params.channel.id,
+      );
       final nextChannels = state.channels
           .where((ch) => ch.id != params.channel.id)
           .toList(growable: false);
@@ -3262,6 +3329,9 @@ final class BotsNotifier extends Notifier<BotsState> {
       final nextBefore = Map<BotChannelId, BotChannelMessageId>.of(
         state.channelNextBeforeById,
       )..remove(params.channel.id);
+      final nextFetchedTail = Map<BotChannelId, BotChannelMessageId>.of(
+        state.channelFetchedTailById,
+      )..remove(params.channel.id);
       _commitState(
         state.copyWith(
           channels: List<BotChannelSummary>.unmodifiable(nextChannels),
@@ -3270,6 +3340,10 @@ final class BotsNotifier extends Notifier<BotsState> {
           channelHasMoreById: Map<BotChannelId, bool>.unmodifiable(nextHasMore),
           channelNextBeforeById:
               Map<BotChannelId, BotChannelMessageId>.unmodifiable(nextBefore),
+          channelFetchedTailById:
+              Map<BotChannelId, BotChannelMessageId>.unmodifiable(
+                nextFetchedTail,
+              ),
         ),
       );
       return;
@@ -3286,7 +3360,21 @@ final class BotsNotifier extends Notifier<BotsState> {
     );
   }
 
-  void _appendChannelMessage(BotChannelMessage message) {
+  BotChannelMessage _withPendingChannelDispatches(BotChannelMessage message) {
+    final pending = _pendingChannelDispatches.remove((
+      message.channelId,
+      message.id,
+    ));
+    return pending == null
+        ? message
+        : _copyChannelMessageWithDispatches(
+            message,
+            _mergeDispatches(message.dispatches, pending),
+          );
+  }
+
+  void _appendChannelMessage(BotChannelMessage incoming) {
+    final message = _withPendingChannelDispatches(incoming);
     final existing =
         state.channelMessagesById[message.channelId] ??
         const <BotChannelMessage>[];
@@ -3317,10 +3405,9 @@ final class BotsNotifier extends Notifier<BotsState> {
   }
 
   void _upsertChannelDispatch(BotChannelDispatch dispatch) {
-    final existing = state.channelMessagesById[dispatch.channelId];
-    if (existing == null || existing.isEmpty) {
-      return;
-    }
+    final existing =
+        state.channelMessagesById[dispatch.channelId] ??
+        const <BotChannelMessage>[];
     var changed = false;
     final nextList = <BotChannelMessage>[
       for (final msg in existing)
@@ -3336,6 +3423,15 @@ final class BotsNotifier extends Notifier<BotsState> {
           msg,
     ];
     if (!changed) {
+      final key = (dispatch.channelId, dispatch.sourceMessageId);
+      _pendingChannelDispatches[key] = _mergeDispatches(
+        _pendingChannelDispatches[key] ?? const <BotChannelDispatch>[],
+        <BotChannelDispatch>[dispatch],
+      );
+      // Unopened histories can be fetched from the Host; keep only recent unmatched events.
+      if (_pendingChannelDispatches.length > 512) {
+        _pendingChannelDispatches.remove(_pendingChannelDispatches.keys.first);
+      }
       return;
     }
     final nextMap = Map<BotChannelId, List<BotChannelMessage>>.of(

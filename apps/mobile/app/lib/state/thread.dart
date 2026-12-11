@@ -74,6 +74,7 @@ final class ThreadViewState {
     this.latestSeq = 0,
     this.hasMoreOlder = false,
     this.isLoadingInitial = false,
+    this.isSubscribed = false,
     this.isLoadingOlder = false,
     this.isSending = false,
     this.isInterrupting = false,
@@ -89,6 +90,7 @@ final class ThreadViewState {
   final int latestSeq;
   final bool hasMoreOlder;
   final bool isLoadingInitial;
+  final bool isSubscribed;
   final bool isLoadingOlder;
   final bool isSending;
   final bool isInterrupting;
@@ -124,6 +126,7 @@ final class ThreadViewState {
     int? latestSeq,
     bool? hasMoreOlder,
     bool? isLoadingInitial,
+    bool? isSubscribed,
     bool? isLoadingOlder,
     bool? isSending,
     bool? isInterrupting,
@@ -142,6 +145,7 @@ final class ThreadViewState {
       latestSeq: latestSeq ?? this.latestSeq,
       hasMoreOlder: hasMoreOlder ?? this.hasMoreOlder,
       isLoadingInitial: isLoadingInitial ?? this.isLoadingInitial,
+      isSubscribed: isSubscribed ?? this.isSubscribed,
       isLoadingOlder: isLoadingOlder ?? this.isLoadingOlder,
       isSending: isSending ?? this.isSending,
       isInterrupting: isInterrupting ?? this.isInterrupting,
@@ -168,7 +172,10 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
   PigcodeRpcClient? _boundRpc;
   int _boundSessionId = 0;
   int _openGeneration = 0;
+  int _summaryRevision = 0;
   int _lastSyncedReadSeq = 0;
+  RpcCancelToken? _readSyncToken;
+  bool _verifyThreadState = false;
   bool _disposed = false;
 
   @override
@@ -181,6 +188,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       }
       if (previous?.activeHostId != next.activeHostId) {
         _openGeneration += 1;
+        _readSyncToken?.cancel();
         unawaited(_detachEvents());
         _lastSyncedReadSeq = 0;
         _attachmentLru.clear();
@@ -200,6 +208,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
 
     ref.onDispose(() {
       _disposed = true;
+      _readSyncToken?.cancel();
       final openId = state.threadId;
       final rpc = _boundRpc;
       if (openId != null && rpc != null && !rpc.isClosed) {
@@ -259,6 +268,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
   Future<void> openThread(
     ThreadId threadId, {
     ThreadSummary? initialSummary,
+    bool verifyThreadState = false,
     int limit = defaultPageSize,
   }) async {
     final previousId = state.threadId;
@@ -267,10 +277,13 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     }
 
     final generation = ++_openGeneration;
+    _readSyncToken?.cancel();
+    _verifyThreadState = verifyThreadState;
     _lastSyncedReadSeq = initialSummary?.readSeq ?? 0;
 
-    final resolvedSummary =
-        initialSummary ?? ref.read(sidebarProvider).findThread(threadId);
+    final resolvedSummary = verifyThreadState
+        ? null
+        : initialSummary ?? ref.read(sidebarProvider).findThread(threadId);
     state = ThreadViewState(
       threadId: threadId,
       summary: resolvedSummary,
@@ -297,6 +310,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     }
 
     try {
+      final summaryRevision = _summaryRevision;
       final result = await rpc.threadSubscribe(
         ThreadSubscribeParams(threadId: threadId, limit: limit),
       );
@@ -319,10 +333,12 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
 
       state = state.copyWith(
         threadId: threadId,
+        summary: _summaryRevision == summaryRevision ? result.thread : null,
         events: merged,
         latestSeq: latestSeq,
         hasMoreOlder: result.hasMore,
         isLoadingInitial: false,
+        isSubscribed: true,
         activeRun: activeRun,
         clearActiveRun: activeRun == null,
         clearStreaming: activeRun == null,
@@ -333,9 +349,9 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
           .read(approvalProvider.notifier)
           .hydrateFromThreadEvents(threadId, merged);
 
-      if (latestSeq > _lastSyncedReadSeq) {
-        unawaited(_syncReadSeq(threadId, latestSeq));
-      }
+      unawaited(
+        _syncReadSeq(threadId, latestSeq, fetchSummary: state.summary == null),
+      );
     } catch (err) {
       await _handleRpcFailure(err, requestHostId: requestHostId);
       if (!_disposed &&
@@ -709,6 +725,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
   Future<void> closeThread() async {
     final openId = state.threadId;
     _openGeneration += 1;
+    _readSyncToken?.cancel();
     _lastSyncedReadSeq = 0;
     if (openId != null) {
       _unsubscribeBestEffort(openId);
@@ -731,7 +748,12 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     if (rpc == null) {
       return;
     }
+    state = state.copyWith(
+      isSubscribed: false,
+      clearSummary: _verifyThreadState,
+    );
     final generation = _openGeneration;
+    final summaryRevision = _summaryRevision;
     try {
       final result = await rpc.threadSubscribe(
         ThreadSubscribeParams(
@@ -756,8 +778,10 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
           ? result.activeRun
           : null;
       state = state.copyWith(
+        summary: _summaryRevision == summaryRevision ? result.thread : null,
         events: merged,
         latestSeq: latestSeq,
+        isSubscribed: true,
         activeRun: activeRun,
         clearActiveRun: activeRun == null,
         clearStreaming: activeRun == null,
@@ -765,9 +789,9 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       ref
           .read(approvalProvider.notifier)
           .hydrateFromThreadEvents(threadId, result.events);
-      if (latestSeq > _lastSyncedReadSeq) {
-        unawaited(_syncReadSeq(threadId, latestSeq));
-      }
+      unawaited(
+        _syncReadSeq(threadId, latestSeq, fetchSummary: state.summary == null),
+      );
     } catch (_) {
       // Best-effort catch-up on reconnect.
     }
@@ -785,6 +809,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     switch (notification) {
       case ThreadChangedNotification(:final params):
         if (params.thread.id == currentThreadId) {
+          _summaryRevision++;
           state = state.copyWith(summary: params.thread);
         }
       case ThreadEventNotification(:final params):
@@ -985,29 +1010,48 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     state = state.copyWith(activeRun: activeRun, streaming: updated);
   }
 
-  Future<void> _syncReadSeq(ThreadId threadId, int seq) async {
-    if (seq <= _lastSyncedReadSeq) {
+  Future<void> _syncReadSeq(
+    ThreadId threadId,
+    int seq, {
+    bool fetchSummary = false,
+  }) async {
+    final readSeq = seq > _lastSyncedReadSeq ? seq : null;
+    if (readSeq == null && !fetchSummary) {
       return;
     }
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final requestHostId = ref.read(connectionProvider).activeHostId;
+    final generation = _openGeneration;
+    final summaryRevision = _summaryRevision;
     if (rpc == null) {
       return;
     }
-    _lastSyncedReadSeq = seq;
+    if (readSeq != null) {
+      _lastSyncedReadSeq = readSeq;
+    }
+    _readSyncToken?.cancel();
+    final token = RpcCancelToken();
+    _readSyncToken = token;
     try {
       final result = await rpc.threadUpdate(
-        ThreadUpdateParams(threadId: threadId, readSeq: seq),
+        ThreadUpdateParams(threadId: threadId, readSeq: readSeq),
+        cancelToken: token,
       );
       if (!_disposed &&
-          ref.read(connectionProvider).activeHostId == requestHostId) {
+          ref.read(connectionProvider).activeHostId == requestHostId &&
+          state.threadId == threadId &&
+          generation == _openGeneration &&
+          _summaryRevision == summaryRevision) {
         ref.read(sidebarProvider.notifier).upsertThreadLocal(result.thread);
-        if (state.threadId == threadId) {
-          state = state.copyWith(summary: result.thread);
-        }
+        _summaryRevision++;
+        state = state.copyWith(summary: result.thread);
       }
     } catch (_) {
       // Best-effort read cursor sync.
+    } finally {
+      if (identical(_readSyncToken, token)) {
+        _readSyncToken = null;
+      }
     }
   }
 

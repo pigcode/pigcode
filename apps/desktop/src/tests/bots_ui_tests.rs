@@ -6595,8 +6595,40 @@ fn p1_4_empty_composer_first_failure_preserved_independently_and_stale_retry_id_
     );
 
     // 6. Dismiss C by exact `id_c` clears it cleanly.
-    state.dismiss_failed_bot_send(hid, bid, home_tid, id_c);
+    state.dismiss_failed_bot_send(hid.clone(), bid.clone(), home_tid.clone(), id_c);
     assert!(!state.bots.failed_bot_sends.contains_key(&key));
+
+    // An untouched recovery draft is consumed by retry and dismissal alike.
+    for retry in [true, false] {
+        state.bots.chat_composer_edit.replace_text("待恢复正文");
+        state.send_bot_chat_message();
+        let (id, _, _, _) = take_run_start(&mut rx);
+        state.apply_bridge_event(BridgeEvent::SendFailed {
+            local_id: id,
+            error: "测试断连".into(),
+        });
+        assert_eq!(state.bots.chat_composer_edit.text, "待恢复正文");
+        if retry {
+            state.retry_failed_bot_send(hid.clone(), bid.clone(), home_tid.clone(), id);
+            let (_, text, _, _) = take_run_start(&mut rx);
+            assert_eq!(text, "待恢复正文");
+        } else {
+            state.dismiss_failed_bot_send(hid.clone(), bid.clone(), home_tid.clone(), id);
+        }
+        assert!(state.bots.chat_composer_edit.text.is_empty());
+        assert!(!state.bots.failed_bot_sends.contains_key(&key));
+    }
+
+    state.bots.chat_composer_edit.replace_text("失败项 A");
+    state.send_bot_chat_message();
+    let (id, _, _, _) = take_run_start(&mut rx);
+    state.apply_bridge_event(BridgeEvent::SendFailed {
+        local_id: id,
+        error: "测试断连".into(),
+    });
+    state.bots.chat_composer_edit.replace_text("用户修改的 B");
+    state.dismiss_failed_bot_send(hid, bid, home_tid, id);
+    assert_eq!(state.bots.chat_composer_edit.text, "用户修改的 B");
 }
 
 #[test]

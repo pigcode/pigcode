@@ -48,10 +48,18 @@ void main() {
             case RpcMethods.threadSubscribe:
               t.respondSuccess(
                 req.id,
-                const ThreadSubscribeResult(
-                  events: <ThreadEvent>[],
+                ThreadSubscribeResult(
+                  events: const <ThreadEvent>[],
                   hasMore: false,
                   latestSeq: 0,
+                  thread: buildTestThread(
+                    id:
+                        (req.params! as Map<String, Object?>)['threadId']!
+                            as String,
+                    hostId: hostId,
+                    projectId: 'project-approval',
+                    title: '审批测试',
+                  ),
                 ).toJson(),
               );
             case RpcMethods.runRespondApproval:
@@ -226,10 +234,18 @@ void main() {
             case RpcMethods.threadSubscribe:
               t.respondSuccess(
                 req.id,
-                const ThreadSubscribeResult(
-                  events: <ThreadEvent>[],
+                ThreadSubscribeResult(
+                  events: const <ThreadEvent>[],
                   hasMore: false,
                   latestSeq: 0,
+                  thread: buildTestThread(
+                    id:
+                        (req.params! as Map<String, Object?>)['threadId']!
+                            as String,
+                    hostId: hostId,
+                    projectId: 'project-question',
+                    title: '提问测试',
+                  ),
                 ).toJson(),
               );
             case RpcMethods.runAnswerQuestion:

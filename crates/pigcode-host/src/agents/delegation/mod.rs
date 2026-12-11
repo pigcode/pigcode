@@ -44,6 +44,8 @@ use crate::storage::{
     NewThreadEvent, NewWorktree, PendingRequestStatus, StorageHandle, delegated_task_status_to_str,
 };
 
+pub(crate) const ORCHESTRATOR_MCP_SERVER_ID: &str = "builtin:delegation";
+
 pub use instructions::{
     ALL_DELEGATION_TOOLS, CODEX_MAX_ADDITIONAL_CONTEXT_ENTRY_BYTES, DELEGATION_SUBROUTE_ALL,
     ORCHESTRATOR_MCP_SERVER_NAME, TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK,

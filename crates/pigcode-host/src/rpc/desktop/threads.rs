@@ -593,6 +593,7 @@ pub(crate) async fn thread_subscribe(
         has_more: page.has_more,
         active_run,
         context_usage,
+        thread: None,
     })
 }
 

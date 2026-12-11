@@ -621,10 +621,10 @@ impl CodexSession {
         let (tx, mut rx) = mpsc::unbounded_channel();
         process.attach_turn_channel(tx);
 
-        // Emit SessionStarted so host records native_session_id & active model.
+        // The native thread is known before the turn has selected a model.
         sink.emit(AgentEvent::SessionStarted {
             native_session_id: thread_id.clone(),
-            model_id: effective_model.clone(),
+            model_id: None,
         })
         .await?;
 
@@ -943,7 +943,7 @@ impl CodexSession {
 
         sink.emit(AgentEvent::SessionStarted {
             native_session_id: thread_id.clone(),
-            model_id: effective_model.clone(),
+            model_id: None,
         })
         .await?;
 

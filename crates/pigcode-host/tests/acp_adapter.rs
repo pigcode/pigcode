@@ -509,7 +509,8 @@ def handle_prompt_worker(req_id, params):
             }, std_opts)
             r3 = request_permission(sid, {
                 "toolCallId": "tc_read_thread",
-                "title": "mcp__pigcode-mcp-bridge__thread_read",
+                "title": "Read thread",
+                "toolName": "mcp__pigcode-mcp-bridge__thread_read",
                 "kind": "read",
                 "rawInput": {"threadId": "thr_1"},
             }, std_opts)

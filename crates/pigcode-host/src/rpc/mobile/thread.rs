@@ -589,8 +589,9 @@ pub(crate) async fn handle_thread_subscribe(
     }
 
     let inner = dispatcher.inner();
-    match inner.storage.get_thread(parsed.thread_id.clone()).await {
-        Ok(Some(_)) => {}
+    let is_bot_thread = match inner.storage.get_thread_bot_kind(&parsed.thread_id).await {
+        Ok(Some((None, pigcode_protocol::BotThreadKind::User))) => false,
+        Ok(Some(_)) => true,
         Ok(None) => {
             return rpc_err(
                 id,
@@ -598,12 +599,6 @@ pub(crate) async fn handle_thread_subscribe(
                 format!("thread not found: {}", parsed.thread_id.0),
             );
         }
-        Err(err) => return map_storage_error(id, err),
-    }
-
-    let is_bot_thread = match inner.storage.get_thread_bot_kind(&parsed.thread_id).await {
-        Ok(Some((None, pigcode_protocol::BotThreadKind::User))) => false,
-        Ok(_) => true,
         Err(err) => return map_storage_error(id, err),
     };
 
@@ -652,12 +647,26 @@ pub(crate) async fn handle_thread_subscribe(
         page.events
     };
 
+    // Read the current summary after subscribing so concurrent archive/restore updates can
+    // reach the client even while the initial RPC is still in flight.
+    let thread = match inner.storage.get_thread(parsed.thread_id.clone()).await {
+        Ok(Some(record)) => record.into_summary(inner.device_store.host_id()),
+        Ok(None) => {
+            return rpc_err(id, ErrorCode::NotFound, "thread no longer exists");
+        }
+        Err(err) => return map_storage_error(id, err),
+    };
     let result = ThreadSubscribeResult {
         events,
         latest_seq: page.latest_seq,
         has_more: page.has_more,
         active_run,
         context_usage,
+        thread: Some(if is_bot_thread {
+            super::bots::sanitize_bot_thread_summary_for_mobile(thread)
+        } else {
+            thread
+        }),
     };
     rpc_ok(id, &result)
 }

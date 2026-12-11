@@ -11621,7 +11621,7 @@ async fn channel_retry_versioned_cas_prevents_stale_claim_after_fast_fail() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn channel_reply_watcher_survives_interval_expiry_across_queued_running_and_approval() {
     use pigcode_host::agents::ApprovalBridge;
-    use pigcode_host::storage::PendingRequestStatus;
+    use pigcode_host::storage::{PendingRequestStatus, RunStatusUpdate};
     use pigcode_protocol::methods::RunRespondApprovalParams;
     use pigcode_protocol::{
         ApprovalDecision, ApprovalPayload, BotAvatarConfig, BotChannelCreateParams,
@@ -11747,6 +11747,12 @@ async fn channel_reply_watcher_survives_interval_expiry_across_queued_running_an
                     // Phase 3: Confirmed terminal failure to prove retry unlocks afterwards.
                     return Err(AgentError::Process {
                         message: "confirmed terminal failure".into(),
+                    });
+                } else if idx == 4 {
+                    run1_entered_running.notify_one();
+                    run1_after_approval.notified().await;
+                    return Err(AgentError::Process {
+                        message: "persisted terminal failure".into(),
                     });
                 }
                 sink.emit(AgentEvent::MessageAssistant {
@@ -12134,6 +12140,68 @@ async fn channel_reply_watcher_survives_interval_expiry_across_queued_running_an
         .status,
         RunStatus::Completed
     );
+
+    // Persist a terminal state without publishing its Run event. Unrelated traffic must not
+    // delay the channel watcher's storage reconciliation.
+    let mut events = scheduler.subscribe_events();
+    let event_sender = scheduler.event_sender();
+    let bot = bot_res.bot.summary.clone();
+    let noise = tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_millis(5));
+        loop {
+            ticks.tick().await;
+            if event_sender
+                .send(HostEvent::BotChanged {
+                    bot: bot.clone(),
+                    removed: false,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let msg4: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_id.clone(),
+            text: "@phased-watch 补查持久化终态".into(),
+            explicit_mention_bot_ids: vec![bot_id],
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(2), run1_entered_running.notified())
+        .await
+        .expect("fourth run entered adapter");
+    svc.storage()
+        .update_run_status(
+            msg4.dispatches[0].run_id.clone().expect("fourth run id"),
+            RunStatusUpdate {
+                status: RunStatus::Failed,
+                completed_at: None,
+                error_code: None,
+                error_message: Some("persisted terminal failure".into()),
+                checkpoint_id: None,
+            },
+        )
+        .await
+        .expect("persist terminal state without broadcasting the Run event");
+    let reconciled = timeout(Duration::from_secs(1), async {
+        while let Ok(event) = events.recv().await {
+            if let HostEvent::BotChannelDispatchChanged { dispatch } = event
+                && dispatch.source_message_id == msg4.message.id
+                && dispatch.status == BotChannelDispatchStatus::Failed
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    noise.abort();
+    run1_after_approval.notify_one();
+    assert_eq!(reconciled.ok(), Some(true));
 
     timeout(Duration::from_secs(10), runtime.shutdown())
         .await

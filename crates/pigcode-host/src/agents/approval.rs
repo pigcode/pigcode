@@ -83,33 +83,56 @@ pub fn is_thread_read_auto_approved_tool_for_bridge(
     tool_name: &str,
     trusted_bridge_server: Option<&str>,
 ) -> bool {
-    let Some(expected_bridge) = trusted_bridge_server
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
+    (trusted_bridge_server.is_some_and(|name| !name.trim().is_empty())
+        && tool_name
+            .trim()
+            .eq_ignore_ascii_case(BUILTIN_TOOL_THREAD_READ))
+        || is_qualified_thread_read_for_bridge(tool_name, trusted_bridge_server)
+}
+
+/// Requires a server-qualified tool identity. Providers with ambiguous tool metadata must use
+/// interactive approval for unqualified calls, even when the Host bridge is mounted.
+pub(crate) fn is_qualified_thread_read_for_bridge(
+    tool_name: &str,
+    trusted_bridge_server: Option<&str>,
+) -> bool {
+    is_qualified_tool_for_server(
+        tool_name,
+        trusted_bridge_server,
+        &["__", ".", "/"],
+        |tool| tool == BUILTIN_TOOL_THREAD_READ,
+    )
+}
+
+pub(crate) fn is_qualified_delegation_tool_for_server(
+    tool_name: &str,
+    registered_server: Option<&str>,
+) -> bool {
+    is_qualified_tool_for_server(
+        tool_name,
+        registered_server,
+        &["__", ".", "/", "_"],
+        |tool| DELEGATION_AUTO_APPROVE_TOOLS.contains(&tool),
+    )
+}
+
+fn is_qualified_tool_for_server(
+    tool_name: &str,
+    registered_server: Option<&str>,
+    separators: &[&str],
+    allowed_tool: impl Fn(&str) -> bool,
+) -> bool {
     let normalized = tool_name.trim().to_ascii_lowercase();
-    if normalized == BUILTIN_TOOL_THREAD_READ {
-        return true;
-    }
-    if let Some((server, tool)) = normalized
+    let (name, separators) = normalized
         .strip_prefix("mcp__")
-        .and_then(|rest| rest.split_once("__"))
-        && tool == BUILTIN_TOOL_THREAD_READ
-        && matches_builtin_mcp_bridge_server(server, Some(expected_bridge))
-    {
-        return true;
-    }
-    for sep in ["__", ".", "/"] {
-        if let Some((server, tool)) = normalized.split_once(sep)
-            && tool == BUILTIN_TOOL_THREAD_READ
-            && matches_builtin_mcp_bridge_server(server, Some(expected_bridge))
-        {
-            return true;
-        }
-    }
-    false
+        .map_or((normalized.as_str(), separators), |name| {
+            (name, &["__"][..])
+        });
+    separators.iter().copied().any(|separator| {
+        name.split_once(separator).is_some_and(|(server, tool)| {
+            allowed_tool(tool) && matches_builtin_mcp_bridge_server(server, registered_server)
+        })
+    })
 }
 
 /// Convenience wrapper checking `thread_read` strictly against canonical `MCP_SERVER_NAME`

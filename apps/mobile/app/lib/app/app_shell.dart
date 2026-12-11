@@ -416,8 +416,11 @@ class _AppShellState extends ConsumerState<AppShell> {
       navigator.popUntil((route) => route.isFirst);
       await navigator.push<void>(
         MaterialPageRoute<void>(
-          builder: (_) =>
-              ThreadPage(threadId: threadId, initialSummary: summary),
+          builder: (_) => ThreadPage(
+            threadId: threadId,
+            initialSummary: summary,
+            verifyThreadState: true,
+          ),
         ),
       );
     }

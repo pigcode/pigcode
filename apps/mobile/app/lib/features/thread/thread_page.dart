@@ -24,6 +24,7 @@ class ThreadPage extends ConsumerStatefulWidget {
     required this.threadId,
     this.initialSummary,
     this.initialBotTask,
+    this.verifyThreadState = false,
     this.expandWorkByDefault = false,
     this.expandSummaryGroupsByDefault = false,
   });
@@ -31,6 +32,9 @@ class ThreadPage extends ConsumerStatefulWidget {
   final ThreadId threadId;
   final ThreadSummary? initialSummary;
   final BotTaskSummary? initialBotTask;
+
+  /// Deep links can carry a stale summary. Wait for metadata from the current Host to enable input.
+  final bool verifyThreadState;
 
   /// Optional inspection flag to expand Layer-1 `WorkHeader` sections initially.
   final bool expandWorkByDefault;
@@ -52,7 +56,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
   String? _attachmentError;
   int _nextAttachmentSeq = 0;
   bool _composerFocused = false;
-  bool _restoredLocally = false;
+  ThreadSummary? _summaryBeforeRestore;
 
   @override
   void initState() {
@@ -74,6 +78,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
           _threadNotifier.openThread(
             widget.threadId,
             initialSummary: widget.initialSummary,
+            verifyThreadState: widget.verifyThreadState,
           ),
         );
       }
@@ -227,8 +232,12 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     final shouldWatchBots =
         widget.initialBotTask != null || ref.exists(botsProvider);
     final botsState = shouldWatchBots ? ref.watch(botsProvider) : null;
-    final pendingRequests = approvalState.pendingForThread(widget.threadId);
-    final summary = threadState.summary ?? widget.initialSummary;
+    final summary =
+        (threadState.threadId == widget.threadId
+            ? threadState.summary
+            : null) ??
+        widget.initialSummary ??
+        sidebarState.findThread(widget.threadId);
     BotTaskSummary? liveBotTask;
     if (botsState != null) {
       for (final tasks in botsState.tasksByBot.values) {
@@ -246,8 +255,18 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     final botTask = liveBotTask ?? widget.initialBotTask;
     final isBotTaskArchived =
         botTask != null && botTask.state == BotTaskState.archived;
-    final isSummaryArchived = (summary?.archived ?? false) && !_restoredLocally;
+    final isSummaryArchived =
+        (summary?.archived ?? false) &&
+        !identical(summary, _summaryBeforeRestore);
     final isArchived = isBotTaskArchived || isSummaryArchived;
+    final canCompose =
+        threadState.threadId == widget.threadId &&
+        threadState.isSubscribed &&
+        (summary != null || botTask != null) &&
+        (!widget.verifyThreadState || threadState.summary != null);
+    final pendingRequests = canCompose && !isArchived
+        ? approvalState.pendingForThread(widget.threadId)
+        : const <PendingRequestView>[];
     final isArchivedTopic = botTask?.isArchivedTopic ?? false;
     final isRestoring = botsState?.isArchivingThread(widget.threadId) ?? false;
     final threadInstance = sidebarState.findAgentInstance(
@@ -288,7 +307,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
       statusDotColor = threadStatusColor(summary.status, scheme);
       statusDotHollow = threadStatusDotHollow(summary.status);
     } else {
-      statusSubtitle = '';
+      statusSubtitle = threadState.isLoadingInitial ? '正在确认会话状态…' : '';
       statusDotColor = c.textMuted;
       statusDotHollow = true;
     }
@@ -477,7 +496,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
                 isConnected: connection.isReady,
                 isRestoring: isRestoring,
               )
-            else
+            else if (canCompose)
               _buildComposer(
                 context,
                 threadState: threadState,
@@ -490,6 +509,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
   }
 
   Future<void> _restoreArchivedBotTask(BotTaskSummary task) async {
+    final summary = ref.read(threadProvider).summary ?? widget.initialSummary;
     final restored = await ref
         .read(botsProvider.notifier)
         .archiveSideTask(
@@ -499,7 +519,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
         );
     if (restored != null && mounted) {
       setState(() {
-        _restoredLocally = true;
+        _summaryBeforeRestore = summary;
       });
     }
   }
@@ -535,11 +555,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: <Widget>[
-            Icon(
-              Icons.inventory_2_outlined,
-              size: 18,
-              color: c.textMuted,
-            ),
+            Icon(Icons.inventory_2_outlined, size: 18, color: c.textMuted),
             const SizedBox(width: 10),
             Expanded(
               child: Column(

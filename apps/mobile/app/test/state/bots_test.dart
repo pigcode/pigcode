@@ -2134,9 +2134,10 @@ void main() {
                       botId: botB.id,
                       botName: botB.name,
                       status: BotChannelDispatchStatus.queued,
+                      attempt: 2,
                       createdAt: fixedTestNow.toIso8601String(),
                       updatedAt: fixedTestNow
-                          .add(const Duration(seconds: 20))
+                          .add(const Duration(seconds: 10))
                           .toIso8601String(),
                     ),
                   ],
@@ -2166,9 +2167,7 @@ void main() {
               relayUrl: 'wss://relay.example.com/ws/v1/connect',
               relayToken: 'tok',
             );
-        await container
-            .read(connectionProvider.notifier)
-            .connectToHost(hostId);
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
         await container.read(botsProvider.notifier).refresh();
         await Future<void>.delayed(const Duration(milliseconds: 20));
 
@@ -2197,6 +2196,24 @@ void main() {
         expect(compactRes?.message, equals('上下文较短，无需压缩'));
 
         // 2. BOT-07: Load all 315 messages via backward cursor pagination without truncation or duplicates.
+        transport.deliverNotification(
+          RpcNotifications.botChannelDispatchChanged,
+          BotChannelDispatchChangedParams(
+            dispatch: BotChannelDispatch(
+              id: 'early-dispatch',
+              hostId: hostId,
+              channelId: channel.id,
+              sourceMessageId: allMessages.first.id,
+              botId: botA.id,
+              botName: botA.name,
+              status: BotChannelDispatchStatus.completed,
+              attempt: 2,
+              createdAt: fixedTestNow.toIso8601String(),
+              updatedAt: fixedTestNow.toIso8601String(),
+            ),
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
         await container
             .read(botsProvider.notifier)
             .loadChannelMessages(channel.id, limit: 100);
@@ -2214,6 +2231,7 @@ void main() {
         final loaded = container.read(botsProvider).channelMessages(channel.id);
         expect(loaded, hasLength(315));
         expect(loaded.first.id, equals('cmsg_0001'));
+        expect(loaded.first.dispatches.single.attempt, 2);
         expect(loaded.last.id, equals('cmsg_0315'));
 
         // 3. BOT-05: Live BotChannelDispatchChanged updates message dispatches, ignores stale regressions, and supports retry!
@@ -2228,6 +2246,7 @@ void main() {
               botId: botB.id,
               botName: botB.name,
               status: BotChannelDispatchStatus.failed,
+              attempt: 1,
               reason: '模型超时',
               createdAt: fixedTestNow.toIso8601String(),
               updatedAt: fixedTestNow
@@ -2278,7 +2297,7 @@ void main() {
           equals(BotChannelDispatchStatus.failed),
         );
 
-        // Retry transitions failed -> queued with newer timestamp!
+        // The retry is a new attempt even when the timestamps are equal.
         await container
             .read(botsProvider.notifier)
             .retryChannelDispatch(
@@ -2288,9 +2307,24 @@ void main() {
             );
         expect(capturedRetry?.messageId, equals('cmsg_0315'));
         expect(capturedRetry?.botId, equals(botB.id));
+        transport.deliverNotification(
+          RpcNotifications.botChannelDispatchChanged,
+          BotChannelDispatchChangedParams(
+            dispatch: failedMsg.dispatches.single,
+          ).toJson(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
         expect(
           container.read(botsProvider).activeChannelDispatches(channel.id),
           hasLength(1),
+        );
+        expect(
+          container
+              .read(botsProvider)
+              .activeChannelDispatches(channel.id)
+              .single
+              .attempt,
+          2,
         );
       },
     );
@@ -2322,7 +2356,8 @@ void main() {
               authorKind: BotChannelAuthorKind.user,
               authorName: '你',
               text: '消息 #$i',
-              seq: i,
+              // Global rowids are interleaved with messages in another channel.
+              seq: i * 2,
               createdAt: fixedTestNow.toIso8601String(),
             ),
         ];
@@ -2430,10 +2465,14 @@ void main() {
           RpcNotifications.botChannelMessageAppended,
           BotChannelMessageAppendedParams(message: all200[199]).toJson(),
         );
+        transport.deliverNotification(
+          RpcNotifications.botChannelMessageAppended,
+          BotChannelMessageAppendedParams(message: all200[100]).toJson(),
+        );
         await Future<void>.delayed(const Duration(milliseconds: 10));
         expect(
           container.read(botsProvider).channelMessages(channel.id),
-          hasLength(51),
+          hasLength(52),
         );
 
         await container
@@ -2442,7 +2481,8 @@ void main() {
         expect(
           container.read(botsProvider).channelMessages(channel.id),
           hasLength(100),
-          reason: 'disconnected 1..=50 island must be dropped despite #200 live overlap',
+          reason:
+              'disconnected 1..=50 island must be dropped despite #200 live overlap',
         );
         expect(
           container.read(botsProvider).channelHasMore(channel.id),
@@ -2460,8 +2500,22 @@ void main() {
             .channelMessages(channel.id);
         expect(recovered, hasLength(200));
         for (var i = 0; i < 200; i++) {
-          expect(recovered[i].seq, equals(i + 1));
+          expect(recovered[i].seq, equals((i + 1) * 2));
         }
+
+        // A refresh that overlaps the fetched history must keep the older page even when rowids
+        // are sparse. The server still advertises older data relative to the new latest page.
+        await container
+            .read(botsProvider.notifier)
+            .loadChannelMessages(channel.id, limit: 100);
+        expect(
+          container.read(botsProvider).channelMessages(channel.id),
+          hasLength(200),
+        );
+        expect(
+          container.read(botsProvider).channelHasMore(channel.id),
+          isFalse,
+        );
 
         // 4. Mixed legacy (seq == null) + sequenced (seq != null) same-ms strict total order!
         final sameTs = fixedTestNow.toIso8601String();

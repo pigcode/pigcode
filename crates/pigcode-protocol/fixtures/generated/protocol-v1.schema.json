@@ -11470,6 +11470,17 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "thread": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Current thread metadata, including whether a thread opened directly is archived."
         }
       },
       "required": [
