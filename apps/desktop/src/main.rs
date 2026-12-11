@@ -12730,6 +12730,36 @@ new file mode 100644
     }
 
     #[test]
+    fn settings_navigation_uses_one_page_transition() {
+        use crate::ui::theme::MotionPref;
+
+        let mut state = DesktopState::default();
+        state.open_settings(SettingsSection::General);
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        for (button, before, after) in [
+            ("settings-nav-Agents", "General", "Agents"),
+            ("settings-nav-Skills", "Agents", "Skills"),
+            ("settings-skills-new-btn", "Skills", "Skills-editor"),
+            ("skill-editor-back", "Skills-editor", "Skills"),
+        ] {
+            let previous = format!("settings-page-{before}");
+            let next = format!("settings-page-{after}");
+            rt.click(button);
+            assert!(rt.presented(&previous).is_none());
+            let (_, opacity) = rt.presented(&next).expect("new settings page");
+            assert!(opacity < 1.0, "{after} should fade in");
+            rt.frame(0.2);
+            assert_eq!(rt.presented(&next).unwrap().1, 1.0);
+        }
+
+        rt.update(|s, _| s.appearance.reduce_motion = MotionPref::On);
+        rt.frame(0.0);
+        rt.click("settings-nav-Appearance");
+        assert_eq!(rt.presented("settings-page-Appearance").unwrap().1, 1.0);
+    }
+
+    #[test]
     fn agent_detail_long_name_keeps_header_actions_visible() {
         let mut state = DesktopState::default();
         state.open_settings(SettingsSection::Agents);

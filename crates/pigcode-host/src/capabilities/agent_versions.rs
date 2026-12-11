@@ -59,6 +59,7 @@ const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Default npm registry base URL.
 pub const DEFAULT_NPM_REGISTRY_URL: &str = "https://registry.npmjs.org";
+const CODEX_NPM_PACKAGE: &str = "@openai/codex";
 
 /// Default Claude Code native installer latest release URL.
 pub const DEFAULT_CLAUDE_RELEASES_URL: &str =
@@ -607,7 +608,7 @@ pub fn detect_agent_install_method(input: &AgentInstallDetectInput<'_>) -> Detec
             supports_version_pinning: can_manage,
             update_command: package_name
                 .as_deref()
-                .map(|p| format!("bun add -g {p}@latest")),
+                .map(|package| plan_bun_global_update(package, "latest").display_command),
             brew_formula_or_cask: None,
             npm_prefix: None,
             resolved_binary,
@@ -859,7 +860,7 @@ fn resolve_package_name(
             {
                 Some("@zed-industries/codex-acp".to_owned())
             } else {
-                Some("@openai/codex".to_owned())
+                Some(CODEX_NPM_PACKAGE.to_owned())
             }
         }
         InstanceProviderKind::OpenCode => {
@@ -1058,6 +1059,28 @@ pub struct PlannedUpdateCommand {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub display_command: String,
+}
+
+fn plan_bun_global_update(package: &str, version: &str) -> PlannedUpdateCommand {
+    let package_spec = format!("{package}@{version}");
+    let mut args = vec![
+        OsString::from("add"),
+        OsString::from("-g"),
+        OsString::from(&package_spec),
+    ];
+    let mut display_command = format!("bun add -g {package_spec}");
+    if package == CODEX_NPM_PACKAGE {
+        // The version check reads the public release. Use the same registry for its platform packages.
+        let registry = format!("--registry={DEFAULT_NPM_REGISTRY_URL}");
+        display_command.push(' ');
+        display_command.push_str(&registry);
+        args.push(OsString::from(registry));
+    }
+    PlannedUpdateCommand {
+        program: PathBuf::from("bun"),
+        args,
+        display_command,
+    }
 }
 
 impl AgentVersionManager {
@@ -1308,16 +1331,7 @@ impl AgentVersionManager {
                 let pkg = detected.package_name.as_deref().ok_or_else(|| {
                     AgentVersionError::InvalidParams("无法解析 Bun 包名，请手动更新".to_owned())
                 })?;
-                let pkg_spec = format!("{pkg}@{spec_ver}");
-                Ok(PlannedUpdateCommand {
-                    program: PathBuf::from("bun"),
-                    args: vec![
-                        OsString::from("add"),
-                        OsString::from("-g"),
-                        OsString::from(&pkg_spec),
-                    ],
-                    display_command: format!("bun add -g {pkg_spec}"),
-                })
+                Ok(plan_bun_global_update(pkg, spec_ver))
             }
             AgentInstallMethod::PnpmGlobal => {
                 let pkg = detected.package_name.as_deref().ok_or_else(|| {
@@ -2116,6 +2130,35 @@ mod tests {
             assert!(
                 validate_target_version(bad).is_err(),
                 "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn bun_codex_updates_use_the_same_registry_as_the_version_check() {
+        let detected = detect_agent_install_method(&AgentInstallDetectInput {
+            instance_id: "codex",
+            agent_id: "codex",
+            preset_id: None,
+            origin: Some(AgentInstanceOrigin::BuiltinDefault),
+            registry_id: None,
+            binary_path: Some(Path::new("/fixture/.bun/bin/codex")),
+            current_version: Some("0.175.0"),
+        });
+        for (target, package) in [
+            (None, "@openai/codex@latest"),
+            (Some("0.177.1"), "@openai/codex@0.177.1"),
+        ] {
+            let plan = AgentVersionManager::plan_cli_update_command(&detected, target).unwrap();
+            assert_eq!(plan.program, Path::new("bun"));
+            assert_eq!(
+                plan.args,
+                [
+                    "add",
+                    "-g",
+                    package,
+                    "--registry=https://registry.npmjs.org"
+                ]
             );
         }
     }

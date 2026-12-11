@@ -560,8 +560,25 @@ async fn default_cli_slots_require_explicit_activation_and_keep_their_identity()
     .await;
     assert_eq!(error, ErrorCode::InvalidParams);
     let copy: AgentConfigureResult = call_ok(&fixture.dispatcher, desktop_only::AGENT_CONFIGURE,
-        Some(json!({"instanceId": "opencode-work", "agentId": "acp", "config": {"presetId": "opencode-acp"}}))).await;
+        Some(json!({"instanceId": "opencode-work", "agentId": "acp", "displayName": "Work OpenCode", "config": {"presetId": "opencode-acp", "accentColor": "#16A34A"}}))).await;
     assert_eq!(copy.instance.origin, Some(AgentInstanceOrigin::Custom));
+
+    let _: AgentConfigureResult = call_ok(&fixture.dispatcher, desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "opencode-acp", "agentId": "acp", "displayName": "Renamed OpenCode", "config": {"accentColor": "#2563EB", "customModels": ["test/override"]}}))).await;
+    let reset_params = || json!({"instanceId": "opencode-acp", "agentId": "acp", "config": {"resetToDefault": true}});
+    let reset: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(reset_params()),
+    )
+    .await;
+    assert_eq!(reset.instance.id, "opencode-acp");
+    assert_eq!(reset.instance.display_name, "OpenCode");
+    assert!(reset.instance.enabled, "reset must retain the activation");
+    assert_eq!(reset.instance.version.as_deref(), Some("1.2.3"));
+    assert!(reset.instance.accent_color.is_none());
+    assert!(reset.instance.custom_models.is_empty());
+    assert!(reset.instance.config_summary.unwrap().config_dir.is_none());
 
     let disabled: AgentConfigureResult = call_ok(
         &fixture.dispatcher,
@@ -578,13 +595,29 @@ async fn default_cli_slots_require_explicit_activation_and_keep_their_identity()
             .iter()
             .any(|i| i.id == "opencode-acp" && !i.enabled)
     );
-    let reset: AgentConfigureResult = call_ok(&fixture.dispatcher, desktop_only::AGENT_CONFIGURE,
-        Some(json!({"instanceId": "opencode-acp", "agentId": "acp", "config": {"resetToDefault": true}}))).await;
+    let reset: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(reset_params()),
+    )
+    .await;
     assert!(!reset.instance.enabled);
     let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    assert!(!listed.instances.iter().any(|i| i.id == "opencode-acp"));
-    assert!(listed.instances.iter().any(|i| i.id == "opencode-work"));
+    assert!(
+        listed
+            .instances
+            .iter()
+            .any(|i| i.id == "opencode-acp" && !i.enabled)
+    );
+    let listed_copy = listed
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-work")
+        .unwrap();
+    assert_eq!(listed_copy.display_name, "Work OpenCode");
+    assert_eq!(listed_copy.accent_color, copy.instance.accent_color);
+    assert_eq!(listed_copy.config_summary, copy.instance.config_summary);
     let deleted: AgentDeleteResult = call_ok(
         &fixture.dispatcher,
         desktop_only::AGENT_DELETE,

@@ -12,8 +12,8 @@ use pigcode_protocol::{
 };
 use qrcode::QrCode;
 use rune::{
-    Anim, Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el, hairline,
-    icon, row, text,
+    Anim, Color, Cursor, Curve, Drag, Easing, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el,
+    hairline, icon, row, text,
 };
 use rune_kit::{Placement, Slider, Switch, TextInput, popover, scrim};
 
@@ -32,38 +32,13 @@ use crate::ui::theme::{
 };
 
 pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    if state.settings.section == SettingsSection::Agents {
-        let page = super::settings_agents::build_agents_section(state, t, layer);
-        let mut content_col = col()
-            .key("settings-content-column")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .child(page);
-        if !state.appearance.full_width_page {
-            content_col = content_col.max_w(920.0);
-        }
-        return col()
-            .key("settings-main-scroll")
-            .grow(1.0)
-            .shrink()
-            .min_w(340.0)
-            .h_full()
-            .min_h(0.0)
-            .fill(t.pane_bg)
-            .px(28.0)
-            .pt(20.0)
-            .items_center()
-            .child(content_col);
-    }
-
-    let page = match state.settings.section {
+    let section = state.settings.section;
+    let page = match section {
         SettingsSection::General => build_general_section(state, t, layer),
         SettingsSection::Appearance => build_appearance_section(state, t, layer),
         SettingsSection::Mobile => build_mobile_section(state, t),
         SettingsSection::RemoteHosts => build_remote_hosts_section(state, t, layer),
-        SettingsSection::Agents => unreachable!(),
+        SettingsSection::Agents => super::settings_agents::build_agents_section(state, t, layer),
         SettingsSection::Subagents => {
             super::settings_subagents::build_subagents_section(state, t, layer)
         }
@@ -78,15 +53,53 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::Daemon => build_daemon_section(state, t),
     };
 
-    let mut content_col = col()
+    let is_agent_page = section == SettingsSection::Agents;
+    let content = col()
         .key("settings-content-column")
         .w_full()
-        .pb(28.0)
-        .gap(20.0)
+        .instant_entrances()
         .child(page);
+    let mut content = if is_agent_page {
+        content.grow(1.0).shrink().min_h(0.0)
+    } else {
+        content.pb(28.0).gap(20.0)
+    };
     if !state.appearance.full_width_page {
-        content_col = content_col.max_w(720.0);
+        content = content.max_w(if is_agent_page { 920.0 } else { 720.0 });
     }
+
+    // Keep the entire page on one presence track. A route change also gets a fresh scroll view.
+    let key = match section {
+        SettingsSection::Skills if state.settings.skill_editor.open => {
+            "settings-page-Skills-editor".into()
+        }
+        SettingsSection::Subagents if state.subagent_editor.editing_id.is_some() => {
+            "settings-page-Subagents-editor".into()
+        }
+        _ => format!("settings-page-{section:?}"),
+    };
+    let viewport = col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .items_center()
+        .child(content);
+    let viewport = if is_agent_page {
+        viewport.px(28.0).pt(20.0)
+    } else {
+        viewport.px(32.0).py(24.0).scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+    };
+    let viewport = if t.reduce_motion {
+        viewport.transition(Transition::none())
+    } else {
+        viewport
+            .transition(Transition::opacity())
+            .transition_motion(Curve::tween(0.14, Easing::EASE_OUT), Anim::INSTANT)
+            .enter_in_instant()
+    };
 
     col()
         .key("settings-main-scroll")
@@ -94,14 +107,9 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .shrink()
         .min_w(340.0)
         .h_full()
+        .min_h(0.0)
         .fill(t.pane_bg)
-        .px(32.0)
-        .py(24.0)
-        .items_center()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content_col)
+        .child(viewport)
 }
 
 pub(crate) fn section_header(

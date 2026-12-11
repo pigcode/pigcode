@@ -1134,13 +1134,24 @@ async fn reset_default_agent(
             format!("agent instance `{}` has active or queued runs", slot.id),
         ));
     }
+    let mut record = default_agent_record(slot);
     {
         let _lock = inner
             .agent_config_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut records = load_stored_instances(inner)?;
-        records.retain(|entry| entry.instance_id != slot.id);
+        if slot.enabled_by_default {
+            records.retain(|entry| entry.instance_id != slot.id);
+        } else {
+            // For optional slots this record also remembers that the slot was added.
+            let saved = records
+                .iter_mut()
+                .find(|entry| entry.instance_id == slot.id)
+                .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "默认实例尚未启用"))?;
+            record.enabled = saved.enabled;
+            *saved = record.clone();
+        }
         let (saved, _) = inner
             .deps
             .settings_store
@@ -1149,19 +1160,13 @@ async fn reset_default_agent(
         saved.map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
     }
 
-    let record = default_agent_record(slot);
-    let mut instance = build_instance_option(
-        adapter,
-        record.instance_id.clone(),
-        record.display_name.clone(),
-        &AgentDetection::default(),
-        Vec::new(),
-        None,
-    );
-    enrich_option_from_stored(&mut instance, &record, None, None);
-    instance.customized = false;
-    adapter.invalidate_model_cache(None);
+    let (launch, auth) = build_launch_config_with_auth(inner, &record)?;
+    adapter.invalidate_model_cache(Some(&launch));
     inner.deps.agent_usage.invalidate_instance(slot.id);
+    let mut instance =
+        build_probed_stored_option_inner(inner, adapter, &record, &launch, Some(auth)).await;
+    instance.customized = !slot.enabled_by_default;
+    attach_cached_version_info(inner, &mut instance);
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
         project_id: None,

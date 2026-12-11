@@ -13243,7 +13243,7 @@ impl DesktopState {
             return;
         }
 
-        if let Some(slot) = slot.filter(|slot| slot.enabled_by_default) {
+        if let Some(slot) = slot {
             if let Some(agent) = self
                 .settings
                 .agents
@@ -13251,19 +13251,21 @@ impl DesktopState {
                 .find(|a| a.id == instance_id)
             {
                 agent.name = slot.display_name.into();
-                agent.enabled = true;
+                agent.enabled |= slot.enabled_by_default;
                 agent.accent_color = None;
                 agent.config_dir.clear();
                 agent.shadow_home = None;
                 agent.gcp_project = None;
                 agent.gcp_location = None;
+                agent.default_model_id = None;
                 agent.custom_models.clear();
                 agent.hidden_models.clear();
                 agent.models.retain(|m| !m.is_custom);
                 for model in &mut agent.models {
                     model.enabled = true;
+                    model.is_default = false;
                 }
-                agent.customized = false;
+                agent.customized = !slot.enabled_by_default;
             }
             self.sync_sample_agent_to_store(instance_id);
             self.sync_agent_detail_from_item(instance_id, true);
