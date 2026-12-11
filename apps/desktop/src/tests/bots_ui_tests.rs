@@ -322,6 +322,10 @@ fn projectless_tools_share_a_local_draft_directory_and_the_sidebar_keeps_its_wid
     assert_eq!(state.sidebar_width, crate::state::SIDEBAR_MIN_W);
     let mut rt = Runtime::new(state, view, (1100.0, 720.0), Env::default());
     rt.frame(0.0);
+    let (x, y) = rt.find("topbar-search-pill").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), rune::Cursor::Pointer);
     rt.click("panel-right-toggle");
     assert!(rt.find("wb-launch-files").is_some());
     assert_eq!(
@@ -338,6 +342,53 @@ fn projectless_tools_share_a_local_draft_directory_and_the_sidebar_keeps_its_wid
     rt.click("rail-nav-home");
     let (list, _) = rt.presented("sidebar-shell").unwrap();
     assert!(list[2] >= crate::state::SIDEBAR_MIN_W - 1.0);
+}
+
+#[test]
+fn removing_the_final_project_switches_open_tools_to_the_draft_and_preserves_the_project_terminal()
+{
+    let root = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let mut state = DesktopState::new_live();
+    let host = pigcode_protocol::HostId("local-test".into());
+    state.store.set_host_projects(
+        &host,
+        vec![pigcode_protocol::ProjectSummary {
+            id: pigcode_protocol::ProjectId("only".into()),
+            name: "唯一项目".into(),
+            root_path: Some(project.path().to_string_lossy().into_owned()),
+            is_git: Some(false),
+            created_at: "2026-12-12T00:00:00Z".into(),
+            archived_at: None,
+        }],
+    );
+    state.sync_from_store();
+    state.selected_project_id = Some("only".into());
+    state.selected_host_id = host.0.clone();
+    state.local_profile_dir = Some(root.path().into());
+    state
+        .workbench
+        .switch_workspace_root_deferred_diff(project.path().into());
+    let original = state.open_new_bottom_terminal();
+    state.workbench.open = true;
+    state.store.set_host_projects(&host, vec![]);
+    state.sync_from_store(); // The refreshed project list is empty.
+    assert!(state.projects.is_empty());
+    assert!(state.selected_project_id.is_none());
+    assert_eq!(
+        state.workbench.files.root,
+        root.path().join("draft-workspace")
+    );
+    assert_eq!(
+        state
+            .active_bottom_terminal()
+            .unwrap()
+            .launch_directory
+            .as_ref(),
+        Some(&state.workbench.files.root)
+    );
+    assert!(state.bottom_terminals.iter().any(|tab| tab.seq == original
+        && tab.terminal.launch_directory.as_deref() == Some(project.path())));
 }
 
 #[test]

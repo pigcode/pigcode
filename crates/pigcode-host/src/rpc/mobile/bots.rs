@@ -531,7 +531,11 @@ pub(crate) async fn handle_bot_task_create(
         && parsed.use_worktree != Some(true)
     {
         service
-            .open_topic_for_client(&parsed.bot_id, &parsed.title, &peer.device_id.0)
+            .open_topic_for_client(
+                &parsed.bot_id,
+                &parsed.title,
+                &format!("mobile:{}", peer.device_id.0),
+            )
             .await
     } else {
         service
@@ -1197,7 +1201,10 @@ pub(crate) async fn handle_bot_topic_new(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    match service.start_new_bot_topic(parsed, &peer.device_id.0).await {
+    match service
+        .start_new_bot_topic(parsed, &format!("mobile:{}", peer.device_id.0))
+        .await
+    {
         Ok(res) => rpc_ok(id, &res.for_role(DeviceRole::Mobile)),
         Err(err) => map_bot_error(id, err),
     }

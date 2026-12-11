@@ -2881,7 +2881,33 @@ impl DesktopState {
                 .cmp(&a_local)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+        let selected_project_removed = self.selected_project_id.as_ref().is_some_and(|id| {
+            self.projects.iter().any(|p| &p.id == id) && !projects.iter().any(|p| &p.id == id)
+        });
         self.projects = projects;
+        if selected_project_removed {
+            self.selected_project_id = None;
+            self.selected_worktree_id = None;
+            self.selected_project_name = "未选择项目".into();
+            self.home_view = HomeView::NewThread;
+            if let Some(next) = self
+                .projects
+                .iter()
+                .find(|p| p.host_id == self.selected_host_id)
+                .map(|p| p.id.clone())
+            {
+                self.select_project(&next);
+            } else if self.workbench.open || self.terminal_drawer_open {
+                if self.prepare_home_tool_workspace() {
+                    if self.terminal_drawer_open {
+                        self.show_bottom_terminal_for_workspace();
+                    }
+                } else {
+                    self.workbench.open = false;
+                    self.terminal_drawer_open = false;
+                }
+            }
+        }
 
         // 3. Threads sorted by updated_at descending -> assign monotonic `updated_rank`.
         let mut raw_threads: Vec<_> = self.store.threads().cloned().collect();

@@ -91,9 +91,10 @@ impl TopicTitleRequest {
         self.launch.codex_dynamic_tools.clear();
         self.launch.codex_additional_context.clear();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-        let session = tokio::time::timeout_at(
-            deadline,
-            self.adapter.create_session(CreateSessionRequest {
+        // Each adapter owns its setup timeout and cleans up a failed handshake.
+        let session = self
+            .adapter
+            .create_session(CreateSessionRequest {
                 host_session_id: host_session_id.clone(),
                 thread_id: thread_id.clone(),
                 cwd: cwd.clone(),
@@ -105,11 +106,13 @@ impl TopicTitleRequest {
                 compiled_mcp: vec![],
                 claude_settings_json: None,
                 capabilities_fingerprint: String::new(),
-            }),
-        )
-        .await
-        .ok()?
-        .ok()?;
+            })
+            .await
+            .ok()?;
+        if tokio::time::Instant::now() >= deadline {
+            drop(self.adapter.dispose(&session.session_id).await);
+            return None;
+        }
         let io = Arc::new(TitleTurn::default());
         let (stop, cancel) = CancelSignal::channel();
         let data: String = self.prompt.chars().take(2000).collect();
@@ -152,13 +155,7 @@ impl TopicTitleRequest {
                 .await,
             );
         }
-        drop(
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                self.adapter.dispose(&session.session_id),
-            )
-            .await,
-        );
+        drop(self.adapter.dispose(&session.session_id).await);
         let answer = result
             .ok()?
             .ok()?

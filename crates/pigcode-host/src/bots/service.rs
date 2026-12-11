@@ -1626,6 +1626,8 @@ impl BotService {
         if title.is_empty() || title.chars().count() > MAX_BOT_TASK_TITLE_CHARS {
             return Err(BotError::InvalidInput("话题名称无效".into()));
         }
+        let lock = self.thread_state_lock(&params.thread_id);
+        let _guard = lock.lock().await;
         let task = self
             .storage()
             .get_bot_task(&params.thread_id)
@@ -3350,13 +3352,18 @@ impl BotService {
                     let title = naming.generate().await;
                     drop(permit);
                     if let Some(title) = title {
+                        // Publish renames and generated titles in the same order as their commits.
+                        let lock = service.thread_state_lock(&thread_id);
+                        let _guard = lock.lock().await;
                         match service
                             .storage()
                             .set_generated_topic_title(thread_id, title)
                             .await
                         {
                             Ok(Some(task)) => {
-                                service.emit_task_changed(&task.into_summary(service.host_id()))
+                                let id = task.thread_id.clone();
+                                service.emit_task_changed(&task.into_summary(service.host_id()));
+                                service.inner.scheduler.emit_thread_changed(&id).await;
                             }
                             Ok(None) => {}
                             Err(err) => warn!(%err, "could not save assistant topic title"),
@@ -4900,6 +4907,7 @@ impl BotService {
     /// Stops all managed outbound & MCP channel connector drivers unconditionally (used during
     /// `HostRuntime::shutdown` even if the local webhook HTTP listener failed to bind).
     pub async fn shutdown_connectors(&self) {
+        self.inner.topic_title_slots.close();
         self.inner.connector_manager.shutdown(None).await;
     }
 

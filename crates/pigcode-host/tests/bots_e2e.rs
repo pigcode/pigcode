@@ -11064,6 +11064,57 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
     )
     .await;
     assert_eq!(mob_topic.home_thread_id, rotated.home_thread_id);
+    assert_ne!(
+        mob_topic.topic.as_ref().unwrap().thread_id,
+        rotated.topic.as_ref().unwrap().thread_id
+    );
+    let mut remote_ids = vec![];
+    for id in ["dev_a", "dev_b", "dev_a"] {
+        let peer = AuthenticatedPeer {
+            role: DeviceRole::Desktop,
+            device_id: pigcode_protocol::DeviceId(id.into()),
+            ..mobile_peer.clone()
+        };
+        let req = RpcRequest::new(
+            format!("topic-{id}"),
+            shared::BOT_TASK_CREATE,
+            Some(serde_json::json!({
+                "botId": bot_a,"title":"新话题","prompt":""
+            })),
+        );
+        let RpcMessage::Success(response) = runtime
+            .desktop_rpc()
+            .unwrap()
+            .dispatch_for_peer(&peer, req)
+            .await
+        else {
+            panic!("remote topic creation failed")
+        };
+        let task: pigcode_protocol::bots::BotTaskCreateResult =
+            serde_json::from_value(response.result).unwrap();
+        let req = RpcRequest::new(
+            format!("again-{id}"),
+            shared::BOT_TOPIC_NEW,
+            Some(serde_json::json!({"botId":bot_a})),
+        );
+        let RpcMessage::Success(response) = runtime
+            .desktop_rpc()
+            .unwrap()
+            .dispatch_for_peer(&peer, req)
+            .await
+        else {
+            panic!("remote topic reopen failed")
+        };
+        let opened: BotTopicNewResult = serde_json::from_value(response.result).unwrap();
+        assert_eq!(opened.topic.unwrap().thread_id, task.task.thread_id);
+        assert_ne!(
+            task.task.thread_id,
+            rotated.topic.as_ref().unwrap().thread_id
+        );
+        remote_ids.push(task.task.thread_id);
+    }
+    assert_ne!(remote_ids[0], remote_ids[1]);
+    assert_eq!(remote_ids[0], remote_ids[2]);
 
     // -----------------------------------------------------------------------
     // BOT-05 & BOT-07: Duplicate-name disambiguation, partial failure ledger,

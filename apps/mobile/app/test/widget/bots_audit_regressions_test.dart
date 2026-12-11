@@ -4694,6 +4694,30 @@ void main() {
         await tester.tap(find.text('QA-MAIN-OLD'));
         await tester.pumpAndSettle();
 
+        final renamed = BotTaskSummary(
+          threadId: 'th_bot_legacy_qa_main_old',
+          botId: botShared.id,
+          hostId: hostId,
+          title: '模型生成的话题名',
+          state: archivedTopicState,
+          isArchivedTopic: true,
+          hasConversation: true,
+          unread: false,
+          updatedAt: nowIso,
+        );
+        transport.deliverNotification(
+          RpcNotifications.botTaskChanged,
+          BotTaskChangedParams(task: renamed).toJson(),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byType(AppBar),
+            matching: find.text('模型生成的话题名'),
+          ),
+          findsOneWidget,
+        );
+
         expect(
           find.byKey(const ValueKey<String>('thread-archived-readonly-banner')),
           findsOneWidget,

@@ -3,7 +3,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -81,6 +81,7 @@ pub struct TerminalViewState {
     remote_tx: Option<tokio::sync::mpsc::UnboundedSender<RemoteTerminalInput>>,
     pub shell_name: String,
     pub cwd_name: String,
+    pub launch_directory: Option<PathBuf>,
     pub focused: bool,
     pub light_theme: bool,
     pub size: TerminalSize,
@@ -115,6 +116,7 @@ impl Default for TerminalViewState {
             remote_tx: None,
             shell_name: String::new(),
             cwd_name: "pigcode".into(),
+            launch_directory: None,
             focused: false,
             light_theme: true,
             size,
@@ -175,6 +177,7 @@ impl TerminalViewState {
         let pty = PtySession::spawn_shell_in_dir_with_wake(self.size, cwd, Some(on_output))
             .map_err(|err| err.to_string())?;
         self.shell_name = pty.shell_name().to_owned();
+        self.launch_directory = cwd.map(Path::to_path_buf);
         if let Some(name) = cwd
             .and_then(Path::file_name)
             .and_then(|s| s.to_str())

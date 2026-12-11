@@ -334,7 +334,10 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
-                summary?.title ?? botTask?.title ?? '会话详情',
+                liveBotTask?.title ??
+                    summary?.title ??
+                    botTask?.title ??
+                    '会话详情',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(

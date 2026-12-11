@@ -8019,7 +8019,6 @@ impl DesktopState {
 
     // ---- Bottom terminal drawer multi-tab operations (matching legacy `terminal-drawer.tsx`) ----
 
-    #[cfg(test)]
     pub fn active_bottom_terminal(&self) -> Option<&TerminalViewState> {
         let active_seq = self.active_bottom_terminal_seq;
         self.bottom_terminals
@@ -8064,9 +8063,8 @@ impl DesktopState {
 
     /// Before a project exists the desktop has one local draft workspace shared by
     /// its file browser and terminals. It is outside the project list.
-    fn prepare_home_tool_workspace(&mut self) -> bool {
+    pub(crate) fn prepare_home_tool_workspace(&mut self) -> bool {
         if !self.live_mode
-            || self.nav != PrimaryNav::Home
             || !matches!(self.home_view, HomeView::NewThread)
             || self
                 .selected_project_id
@@ -8093,6 +8091,17 @@ impl DesktopState {
         }
         if self.workbench.switch_workspace_root_deferred_diff(dir) {
             self.workbench.files.root_name = "草稿工作区".into();
+            self.workbench
+                .recently_closed
+                .retain(|tab| !matches!(tab.kind, WorkbenchTabKind::FilePreview(_)));
+            if self.workbench.open
+                && self
+                    .workbench
+                    .active_tab()
+                    .is_some_and(|tab| matches!(tab.kind, WorkbenchTabKind::Terminal(_)))
+            {
+                self.workbench.open_new_tab();
+            }
             self.workspace_is_git = false;
             self.workspace_branches.clear();
             self.selected_branch.clear();
@@ -8111,6 +8120,7 @@ impl DesktopState {
         let mut term = TerminalViewState::default();
         term.set_light_theme(light);
         term.cwd_name = self.workbench.files.root_name.clone();
+        term.launch_directory = (!cwd.as_os_str().is_empty()).then(|| cwd.clone());
         if let Some(cb) = self.wake_cb.clone()
             && cwd.is_dir()
             && let Err(err) = term.attach_live_pty(Some(&cwd), cb)
@@ -8164,23 +8174,42 @@ impl DesktopState {
         if !self.prepare_home_tool_workspace() {
             return;
         }
+        self.show_bottom_terminal_for_workspace();
+    }
+
+    pub(crate) fn show_bottom_terminal_for_workspace(&mut self) {
         let cwd = self.workbench.files.root.clone();
         if self.bottom_terminals.is_empty() {
             self.open_new_bottom_terminal();
-        } else {
-            self.terminal_drawer_open = true;
-            if self.live_mode
-                && let Some(wake) = self.wake_cb.clone()
-                && let Some(term) = self.active_bottom_terminal_mut()
-                && matches!(
-                    term.backend,
-                    crate::terminal_view::TerminalBackend::InMemory(_)
-                )
-                && cwd.is_dir()
-                && let Err(err) = term.attach_live_pty(Some(&cwd), wake)
-            {
-                self.show_toast(format!("无法打开终端：{err}"));
+            return;
+        }
+        if self.live_mode
+            && self
+                .active_bottom_terminal()
+                .and_then(|t| t.launch_directory.as_ref())
+                .is_some_and(|path| path != &cwd)
+        {
+            if let Some(tab) = self.bottom_terminals.iter().find(|tab| {
+                tab.terminal.launch_directory.as_ref() == Some(&cwd) && !tab.terminal.is_exited()
+            }) {
+                self.active_bottom_terminal_seq = Some(tab.seq);
+            } else {
+                self.open_new_bottom_terminal();
+                return;
             }
+        }
+        self.terminal_drawer_open = true;
+        if self.live_mode
+            && cwd.is_dir()
+            && let Some(wake) = self.wake_cb.clone()
+            && let Some(term) = self.active_bottom_terminal_mut()
+            && matches!(
+                term.backend,
+                crate::terminal_view::TerminalBackend::InMemory(_)
+            )
+            && let Err(err) = term.attach_live_pty(Some(&cwd), wake)
+        {
+            self.show_toast(format!("无法打开终端：{err}"));
         }
     }
 
@@ -8381,7 +8410,7 @@ impl DesktopState {
     }
 
     pub fn open_new_workbench_terminal(&mut self) -> usize {
-        if !self.prepare_home_tool_workspace() {
+        if self.nav != PrimaryNav::Bots && !self.prepare_home_tool_workspace() {
             return 0;
         }
         let light = self.theme_mode != ThemeMode::Dark;
@@ -8473,10 +8502,10 @@ impl DesktopState {
         self.workbench.full_view_chat.answer_bubble = None;
         self.workbench.full_view_chat.menu_open = false;
         self.unfocus_all_terminals();
-        self.terminal_drawer_open = true;
-        if self.bottom_terminals.is_empty() {
-            let _ = self.open_new_bottom_terminal();
+        if !self.prepare_home_tool_workspace() {
+            return;
         }
+        self.show_bottom_terminal_for_workspace();
         if let Some(term) = self.active_bottom_terminal_mut() {
             term.focused = true;
         }

@@ -172,6 +172,12 @@ impl CallContext {
         Self::default()
     }
 
+    fn topic_draft_owner(&self) -> String {
+        self.device_id
+            .as_ref()
+            .map_or_else(|| "desktop".into(), |id| format!("desktop:{}", id.0))
+    }
+
     pub(crate) fn for_peer(peer: &AuthenticatedPeer) -> Self {
         Self {
             peer_connection_id: Some(peer.connection_id),
@@ -856,7 +862,7 @@ impl DesktopRpcDispatcher {
             }
             shared::BOT_CHANNEL_SEND => Box::pin(bots::bot_channel_send(&self.inner, params)),
             shared::BOT_CHANNEL_RETRY => Box::pin(bots::bot_channel_retry(&self.inner, params)),
-            shared::BOT_TOPIC_NEW => Box::pin(bots::bot_topic_new(&self.inner, params)),
+            shared::BOT_TOPIC_NEW => Box::pin(bots::bot_topic_new(&self.inner, ctx, params)),
             _ => return None,
         };
         Some(fut)
