@@ -16033,6 +16033,21 @@ new file mode 100644
     }
 
     #[test]
+    fn quota_notice_keeps_its_actions_below_the_message_in_a_narrow_chat() {
+        let mut state = DesktopState::default();
+        scene_wave13_workbench_newtab_light(&mut state);
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
+        rt.frame(0.0);
+        rt.settle_all();
+        let (message, _) = rt.presented("composer-quota-banner-message").unwrap();
+        let (action, _) = rt.presented("composer-quota-switch-btn").unwrap();
+        assert!(
+            message[1] + message[3] <= action[1] + 1.0,
+            "message {message:?}, action {action:?}"
+        );
+    }
+
+    #[test]
     fn agent_usage_limits_persistence_and_composer_quota_banner_headless() {
         use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
         use crate::ui::settings_agents::{

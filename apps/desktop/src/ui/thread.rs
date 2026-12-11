@@ -5387,6 +5387,36 @@ fn mount_composer_attach_menu(
     ));
 }
 
+fn composer_notice_row(
+    key: &'static str,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    color: Color,
+    message: String,
+    actions: El,
+) -> El {
+    let label =
+        status_dot_label(Some(color), message, t.text_primary, t).key(format!("{key}-message"));
+    let compact = super::transcript::effective_transcript_stage_width(state) < 650.0;
+    let body = if compact {
+        col().gap(4.0).child(label.w_full()).child(actions)
+    } else {
+        row()
+            .gap(10.0)
+            .center_y()
+            .child(label.grow(1.0).shrink())
+            .child(actions)
+    };
+    body.key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(7.0)
+        .radius(12.0)
+        .fill(t.field_bg)
+        .border(0.5, t.hairline)
+}
+
 fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
     let warn = state.active_composer_quota_warning()?;
     let now_ms = crate::state::now_unix_ms();
@@ -5422,7 +5452,7 @@ fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
 
     let cursor = t.interactive_cursor();
     let dismiss_key = warn.dismiss_key;
-    let mut actions = row().gap(6.0).center_y();
+    let mut actions = row().gap(6.0).center_y().min_w(0.0).flex_wrap();
     if let Some((target_id, target_name)) = warn.switch_target {
         let btn_label = format!("切换到 {target_name}");
         actions = actions.child(instant_interactive(
@@ -5432,6 +5462,9 @@ fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                 .label(btn_label.clone())
                 .cursor(cursor)
                 .h(26.0)
+                .max_w(220.0)
+                .shrink()
+                .min_w(0.0)
                 .px(10.0)
                 .center_y()
                 .radius(13.0)
@@ -5442,7 +5475,14 @@ fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                 .on_press(move |s: &mut DesktopState| {
                     s.switch_composer_to_quota_sibling(&target_id, &target_name);
                 })
-                .child(text(btn_label).font(t.ty_caption).color(t.text_primary)),
+                .child(
+                    text(btn_label)
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
         ));
     }
     actions = actions
@@ -5482,25 +5522,14 @@ fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                 .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
         ));
 
-    Some(
-        row()
-            .key("composer-quota-banner")
-            .w_full()
-            .px(12.0)
-            .py(7.0)
-            .gap(10.0)
-            .center_y()
-            .radius(12.0)
-            .fill(t.field_bg)
-            .border(0.5, t.hairline)
-            .child(el().grow(1.0).shrink().min_w(0.0).child(status_dot_label(
-                Some(dot_color),
-                msg,
-                t.text_primary,
-                t,
-            )))
-            .child(actions),
-    )
+    Some(composer_notice_row(
+        "composer-quota-banner",
+        state,
+        t,
+        dot_color,
+        msg,
+        actions,
+    ))
 }
 
 fn build_draft_fallback_banner(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
@@ -5510,64 +5539,52 @@ fn build_draft_fallback_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
         "{}「{}」额度已满，已自动回退到 {}",
         notice.from_display_name, notice.window_label, notice.to_display_name
     );
-    Some(
-        row()
-            .key("composer-fallback-banner")
-            .w_full()
-            .px(12.0)
-            .py(7.0)
-            .gap(10.0)
-            .center_y()
-            .radius(12.0)
-            .fill(t.field_bg)
-            .border(0.5, t.hairline)
-            .child(el().grow(1.0).shrink().min_w(0.0).child(status_dot_label(
-                Some(t.warning),
-                msg,
-                t.text_primary,
-                t,
-            )))
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(instant_interactive(
-                        el().key("composer-fallback-open-usage-btn")
-                            .role("button")
-                            .label("查看用量")
-                            .cursor(cursor)
-                            .h(26.0)
-                            .px(8.0)
-                            .radius(6.0)
-                            .center()
-                            .hover(t.hover)
-                            .press(t.selected)
-                            .on_press(|s: &mut DesktopState| {
-                                s.open_usage_page();
-                            })
-                            .child(
-                                text("查看用量 →")
-                                    .font(t.ty_caption)
-                                    .color(t.text_secondary),
-                            ),
-                    ))
-                    .child(instant_interactive(
-                        el().key("composer-fallback-dismiss-btn")
-                            .role("button")
-                            .label("关闭回退提示")
-                            .cursor(cursor)
-                            .size(24.0, 24.0)
-                            .radius(6.0)
-                            .center()
-                            .hover(t.hover)
-                            .press(t.selected)
-                            .on_press(|s: &mut DesktopState| {
-                                s.dismiss_draft_fallback_notice();
-                            })
-                            .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
-                    )),
-            ),
-    )
+    let actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(instant_interactive(
+            el().key("composer-fallback-open-usage-btn")
+                .role("button")
+                .label("查看用量")
+                .cursor(cursor)
+                .h(26.0)
+                .px(8.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.open_usage_page();
+                })
+                .child(
+                    text("查看用量 →")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
+        ))
+        .child(instant_interactive(
+            el().key("composer-fallback-dismiss-btn")
+                .role("button")
+                .label("关闭回退提示")
+                .cursor(cursor)
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.dismiss_draft_fallback_notice();
+                })
+                .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
+        ));
+    Some(composer_notice_row(
+        "composer-fallback-banner",
+        state,
+        t,
+        t.warning,
+        msg,
+        actions,
+    ))
 }
 
 fn build_composer_drop_hint(t: &PigcodeTheme) -> El {
