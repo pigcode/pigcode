@@ -331,7 +331,9 @@ fn build_file_toolbar(
     let files = &state.current_workbench().files;
     let explorer_open = files.explorer_open;
     let preview_mode = files.markdown_preview;
-    let is_editing = path.is_some_and(|p| files.is_editing(p));
+    let archived =
+        state.nav == crate::state::PrimaryNav::Bots && state.is_active_bot_thread_archived();
+    let is_editing = !archived && path.is_some_and(|p| files.is_editing(p));
     let is_dirty = path.is_some_and(|p| files.is_dirty(p));
     let is_editable = path.is_some_and(|p| files.is_editable_file(p));
     let showing_source =
@@ -536,7 +538,10 @@ fn build_file_toolbar(
         }
 
         // Inline edit controls (`编辑`/`完成`, plus `保存` & `放弃` when dirty).
-        if is_editable && let Some(rel) = path {
+        if !archived
+            && is_editable
+            && let Some(rel) = path
+        {
             let edit_rel = rel.to_owned();
             let mut edit_btn = row()
                 .key("wb-files-edit-btn")
@@ -1374,7 +1379,8 @@ fn build_file_viewer(
             .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
     }
 
-    if state.current_workbench().files.is_editing(path)
+    if (state.nav != crate::state::PrimaryNav::Bots || !state.is_active_bot_thread_archived())
+        && state.current_workbench().files.is_editing(path)
         && state.current_workbench().files.drafts.contains_key(path)
     {
         return build_inline_code_editor(path, file, state, t);

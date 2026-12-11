@@ -26,6 +26,18 @@ id_newtype!(
 pub fn bot_browser_profile(bot: &BotId) -> String {
     format!("assistant-{}", bot.0)
 }
+
+pub const ASSISTANT_BROWSER_TAB_PREFIX: &str = "workbench-browser-assistant-";
+
+pub fn assistant_browser_tab(thread: &str) -> String {
+    format!("{ASSISTANT_BROWSER_TAB_PREFIX}{thread}")
+}
+
+pub fn is_assistant_browser_tab_for(thread: &str, tab: &str) -> bool {
+    tab.strip_prefix(ASSISTANT_BROWSER_TAB_PREFIX)
+        .and_then(|tail| tail.strip_prefix(thread))
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with("--"))
+}
 id_newtype!(
     BotItemId,
     "Strongly-typed Bot Item identifier (`item_<uuid>`)."

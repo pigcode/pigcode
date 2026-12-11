@@ -27,8 +27,8 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
         .child(
             TextInput::new(&state.bots.search_edit)
                 .plain()
-                .label("搜索 Bot")
-                .placeholder("搜索 Bot")
+                .label("搜索助手")
+                .placeholder("搜索助手")
                 .leading_icon(&icons::SEARCH)
                 .text_style(t.ty_caption)
                 .height(24.0)
@@ -40,8 +40,8 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
     let add_btn = instant_interactive(
         el().key("bots-create-btn")
             .role("button")
-            .label("新建 Bot")
-            .help("新建 Bot")
+            .label("新建助手")
+            .help("新建助手")
             .cursor(t.interactive_cursor())
             .size(30.0, 30.0)
             .radius(15.0)
@@ -173,7 +173,7 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
                 .items_center()
                 .child(icon(&icons::BOT, 26.0).color(t.text_muted.alpha(0.75)))
                 .child(
-                    text("还没有 Bot")
+                    text("还没有助手")
                         .font(t.ty_ui_medium)
                         .color(t.text_primary),
                 )
@@ -186,7 +186,7 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
                 .child(el().h(4.0))
                 .child(pill_primary_btn(
                     "bots-empty-create-btn",
-                    "创建第一个 Bot",
+                    "创建第一个助手",
                     t,
                     |s| s.open_create_bot_modal(),
                 )),

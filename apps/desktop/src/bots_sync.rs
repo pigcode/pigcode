@@ -328,6 +328,7 @@ impl DesktopState {
                 self.bots.delete_purge_files = false;
                 match result {
                     Ok(_) => {
+                        self.remove_bot_workbench_resources(&host_id, &bot_id);
                         let item_keys: Vec<(HostId, BotItemId)> = self
                             .store
                             .bots()
@@ -479,6 +480,8 @@ impl DesktopState {
                 bot_id,
                 thread_id,
                 result,
+                home_entries,
+                topic_entries,
             } => {
                 let local = self.local_host_id.as_ref() == Some(&host_id);
                 let wake = self.wake_cb.clone();
@@ -495,9 +498,14 @@ impl DesktopState {
                     (Some(pane), Ok(workspace)) if local => {
                         let home = PathBuf::from(workspace.home_dir);
                         pane.topic_dir = workspace.topic_dir.map(PathBuf::from);
+                        pane.home_entries = home_entries;
+                        pane.topic_entries = topic_entries;
                         if pane.home_dir.as_ref() != Some(&home) {
                             pane.panel.files =
-                                crate::workspace_fs::WorkspaceFilesState::from_root(home.clone());
+                                crate::workspace_fs::WorkspaceFilesState::with_entries(
+                                    home.clone(),
+                                    pane.home_entries.clone(),
+                                );
                             if let Some(wake) = wake {
                                 pane.panel.files.attach_wake_cb(wake);
                             }
@@ -518,6 +526,15 @@ impl DesktopState {
                 terminal,
                 sender,
             } => {
+                if self
+                    .store
+                    .bots()
+                    .tasks_for_bot(&host_id, &bot_id)
+                    .iter()
+                    .any(|task| task.thread_id == thread_id && task.state == BotTaskState::Archived)
+                {
+                    return;
+                }
                 let light = self.theme_mode != crate::ui::theme::ThemeMode::Dark;
                 let pane = self
                     .bot_workbench
@@ -599,6 +616,9 @@ impl DesktopState {
                     let archived = task.state == BotTaskState::Archived;
                     let tid = task.thread_id.clone();
                     let task_bot_id = task.bot_id.clone();
+                    if archived {
+                        self.retire_bot_topic_tools(&host_id, &task_bot_id, &tid);
+                    }
                     self.store
                         .bots_mut()
                         .apply_event(&host_id, &HostEvent::BotTaskChanged { task });
@@ -3510,20 +3530,15 @@ impl DesktopState {
                 connector_id: None,
             });
             self.ensure_host_skills_loaded(&host_id);
-            if let Some(home_tid) = self
-                .store
-                .bots()
-                .bot(&host_id, &bot_id)
-                .and_then(|b| b.home_thread_id.clone())
-            {
+            if let Some((_, thread_id)) = self.active_bot_thread_id() {
                 let after_seq = self
                     .store
-                    .timeline(&home_tid)
+                    .timeline(&thread_id)
                     .map(|tl| tl.latest_seq)
                     .filter(|&seq| seq > 0);
                 self.send_bridge(BridgeCommand::ThreadOpen {
                     host_id,
-                    thread_id: home_tid,
+                    thread_id,
                     after_seq,
                 });
             }
@@ -3609,6 +3624,69 @@ impl DesktopState {
         }
     }
 
+    pub(crate) fn retire_bot_topic_tools(&mut self, host: &HostId, bot: &BotId, thread: &ThreadId) {
+        let active = self.bot_workbench.as_ref().is_some_and(|pane| {
+            &pane.host_id == host && &pane.bot_id == bot && &pane.thread_id == thread
+        });
+        if active {
+            self.bot_desktop_lease = None;
+        }
+        let pane = self.bot_workbench.as_mut().filter(|_| active).or_else(|| {
+            self.bot_workbenches
+                .get_mut(&(host.clone(), bot.clone(), thread.clone()))
+        });
+        if let Some(pane) = pane {
+            let terminal_tabs: Vec<_> = pane
+                .panel
+                .tabs
+                .iter()
+                .filter(|tab| matches!(tab.kind, WorkbenchTabKind::Terminal(_)))
+                .map(|tab| tab.id.clone())
+                .collect();
+            for id in terminal_tabs {
+                pane.panel.close_tab(&id);
+            }
+            pane.panel
+                .recently_closed
+                .retain(|tab| !matches!(tab.kind, WorkbenchTabKind::Terminal(_)));
+            pane.panel.files.editing_paths.clear();
+        }
+    }
+
+    pub(crate) fn remove_bot_workbench_resources(&mut self, host: &HostId, bot: &BotId) {
+        let active = self
+            .bot_workbench
+            .as_ref()
+            .is_some_and(|pane| &pane.host_id == host && &pane.bot_id == bot);
+        let mut roots = Vec::new();
+        let mut dispose = |pane: &BotWorkbench| {
+            roots.extend(pane.home_dir.clone());
+            if pane.worktree_id.is_some() {
+                roots.extend(pane.topic_dir.clone());
+            }
+        };
+        if active {
+            if let Some(pane) = self.bot_workbench.take() {
+                dispose(&pane);
+            }
+            self.bot_desktop_lease = None;
+        }
+        self.bot_workbenches
+            .retain(|(owner_host, owner_bot, _), pane| {
+                if owner_host == host && owner_bot == bot {
+                    dispose(pane);
+                    false
+                } else {
+                    true
+                }
+            });
+        for root in roots {
+            self.local_html_previews.remove(&root);
+        }
+        self.selected_bot_topics
+            .remove(&(host.clone(), bot.clone()));
+    }
+
     fn park_bot_workbench(&mut self) -> bool {
         self.bot_desktop_lease = None;
         let Some(mut pane) = self.bot_workbench.take() else {
@@ -3650,7 +3728,7 @@ impl DesktopState {
         let task = self.active_bot_worktree_task();
         let worktree_id = task.and_then(|task| task.worktree_id.clone());
         let local = self.local_host_id.as_ref() == Some(&host_id);
-        let home_dir = local
+        let home_dir = (local && self.host_bridge.is_none())
             .then_some(self.local_profile_dir.as_ref())
             .flatten()
             .zip(self.selected_bot_summary())
@@ -3725,6 +3803,8 @@ impl DesktopState {
             home_dir,
             topic_dir,
             remote_home_label: None,
+            home_entries: Vec::new(),
+            topic_entries: Vec::new(),
             panel,
             diff_request_id: None,
             diff_error: None,
@@ -3864,7 +3944,12 @@ impl DesktopState {
         pane.panel
             .tabs
             .retain(|tab| !matches!(tab.kind, WorkbenchTabKind::FilePreview(_)));
-        let mut files = crate::workspace_fs::WorkspaceFilesState::from_root(root);
+        let entries = if topic {
+            pane.topic_entries.clone()
+        } else {
+            pane.home_entries.clone()
+        };
+        let mut files = crate::workspace_fs::WorkspaceFilesState::with_entries(root, entries);
         if let Some(wake) = self.wake_cb.clone() {
             files.attach_wake_cb(wake);
         }
@@ -5477,6 +5562,9 @@ impl DesktopState {
             } else {
                 BotTaskState::Idle
             };
+            if archived {
+                self.retire_bot_topic_tools(&host_id, &bot_id, &thread_id);
+            }
             self.store
                 .bots_mut()
                 .apply_event(&host_id, &HostEvent::BotTaskChanged { task });

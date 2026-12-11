@@ -112,6 +112,7 @@ pub struct FileDraft {
 pub struct WorkspaceFilesState {
     pub root: PathBuf,
     pub root_name: String,
+    pub assistant_root: bool,
     pub dir_cache: HashMap<String, Vec<DirEntryInfo>>,
     pub expanded_dirs: HashSet<String>,
     pub search_edit: TextEdit,
@@ -157,6 +158,7 @@ impl WorkspaceFilesState {
         Self {
             root: PathBuf::new(),
             root_name: "未选择项目".into(),
+            assistant_root: false,
             dir_cache: HashMap::new(),
             expanded_dirs: HashSet::new(),
             search_edit: TextEdit::new(""),
@@ -183,6 +185,21 @@ impl WorkspaceFilesState {
         }
     }
 
+    pub fn with_entries(root: PathBuf, entries: Vec<DirEntryInfo>) -> Self {
+        let root_name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("workspace")
+            .to_owned();
+        let mut state = Self::empty();
+        state.root = root;
+        state.assistant_root = true;
+        state.root_name = root_name;
+        state.dir_cache.insert(String::new(), entries);
+        state
+    }
+
     pub fn from_root(root: PathBuf) -> Self {
         let root_name = root
             .file_name()
@@ -194,6 +211,7 @@ impl WorkspaceFilesState {
         let mut state = Self {
             root,
             root_name,
+            assistant_root: false,
             dir_cache: HashMap::new(),
             expanded_dirs: HashSet::new(),
             search_edit: TextEdit::new(""),
@@ -332,9 +350,31 @@ impl WorkspaceFilesState {
         self.ensure_loaded(rel_path);
     }
 
+    fn stays_in_assistant_root(&self, rel_path: &str) -> bool {
+        if !self.assistant_root {
+            return true;
+        }
+        let rel = Path::new(rel_path);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return false;
+        }
+        let Ok(root) = fs::canonicalize(&self.root) else {
+            return false;
+        };
+        fs::canonicalize(root.join(rel)).is_ok_and(|target| target.starts_with(&root))
+    }
+
     pub fn ensure_loaded(&mut self, rel_path: &str) {
         if !self.file_cache.contains_key(rel_path) {
-            let loaded = read_workspace_file(&self.root, rel_path);
+            let loaded = if self.stays_in_assistant_root(rel_path) {
+                read_workspace_file(&self.root, rel_path)
+            } else {
+                empty_loaded_error(rel_path, 0, "文件位于助手工作区之外".into())
+            };
             self.file_cache.insert(rel_path.to_owned(), loaded);
         }
         if self
@@ -347,6 +387,9 @@ impl WorkspaceFilesState {
     }
 
     pub fn ensure_image_loaded(&mut self, rel_path: &str) -> Option<Image> {
+        if !self.stays_in_assistant_root(rel_path) {
+            return None;
+        }
         if let Some(existing) = self.image_handles.get(rel_path) {
             return Some(existing.clone());
         }
@@ -728,39 +771,47 @@ impl WorkspaceFilesState {
     }
 
     fn load_dir(&mut self, dir_rel: &str) -> Vec<DirEntryInfo> {
-        let full = if dir_rel.is_empty() {
-            self.root.clone()
-        } else {
-            self.root.join(dir_rel)
-        };
-        let mut entries = Vec::new();
-        if let Ok(read_dir) = fs::read_dir(&full) {
-            for item in read_dir.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                if is_ignored(&name) {
-                    continue;
-                }
-                let is_dir = item.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                let rel_path = if dir_rel.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{dir_rel}/{name}")
-                };
-                entries.push(DirEntryInfo {
-                    name,
-                    rel_path,
-                    is_dir,
-                });
-            }
+        if !self.stays_in_assistant_root(dir_rel) {
+            return Vec::new();
         }
-        entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        let entries = read_directory_entries(&self.root, dir_rel);
         self.dir_cache.insert(dir_rel.to_owned(), entries.clone());
         entries
     }
+}
+
+pub(crate) fn read_directory_entries(root: &Path, dir_rel: &str) -> Vec<DirEntryInfo> {
+    let full = if dir_rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(dir_rel)
+    };
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = fs::read_dir(&full) {
+        for item in read_dir.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if is_ignored(&name) {
+                continue;
+            }
+            let is_dir = item.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            let rel_path = if dir_rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+            entries.push(DirEntryInfo {
+                name,
+                rel_path,
+                is_dir,
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries
 }
 
 /// Detects the active Pigcode repository root cleanly whether launched from the aggregate

@@ -333,6 +333,7 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
             use pigcode_client::HostRpcCaller;
             if let Ok(target) = resolve_rpc_target(ctx, &host_id) {
                 let emitter = ctx.emitter.clone();
+                let local = matches!(target, RpcTarget::Local(_));
                 drop(tokio::spawn(async move {
                     let result = target
                         .call_json_rpc(
@@ -342,13 +343,43 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                         .await
                         .map_err(|err| err.to_string())
                         .and_then(|value| {
-                            serde_json::from_value(value).map_err(|err| err.to_string())
+                            serde_json::from_value::<pigcode_protocol::bots::BotWorkspaceResult>(
+                                value,
+                            )
+                            .map_err(|err| err.to_string())
                         });
+                    let (home_entries, topic_entries) = if local {
+                        if let Ok(info) = &result {
+                            let info: pigcode_protocol::bots::BotWorkspaceResult = info.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let home = crate::workspace_fs::read_directory_entries(
+                                    std::path::Path::new(&info.home_dir),
+                                    "",
+                                );
+                                let topic =
+                                    info.topic_dir.as_deref().map_or_else(Vec::new, |path| {
+                                        crate::workspace_fs::read_directory_entries(
+                                            std::path::Path::new(path),
+                                            "",
+                                        )
+                                    });
+                                (home, topic)
+                            })
+                            .await
+                            .unwrap_or_default()
+                        } else {
+                            (Vec::new(), Vec::new())
+                        }
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                     emitter.send(BridgeEvent::BotWorkspaceLoaded {
                         host_id,
                         bot_id: params.bot_id,
                         thread_id: params.thread_id,
                         result,
+                        home_entries,
+                        topic_entries,
                     });
                 }));
             }
@@ -1612,12 +1643,13 @@ async fn run_bot_terminal(
         cols: initial_size.0,
         rows: initial_size.1,
     };
-    drop(
-        remote
-            .call_typed::<_, serde_json::Value>(shared::TERMINAL_RESIZE, Some(&resize))
-            .await,
-    );
-    loop {
+    let ready = remote
+        .call_typed::<_, serde_json::Value>(shared::TERMINAL_RESIZE, Some(&resize))
+        .await;
+    if let Err(err) = &ready {
+        emitter.send(BridgeEvent::Toast(format!("终端初始化失败：{err}")));
+    }
+    while ready.is_ok() {
         tokio::select! {
             _ = disconnected.changed() => break,
             event = events.recv() => match event {
@@ -1627,6 +1659,10 @@ async fn run_bot_terminal(
                     });
                 }
                 Ok(RemoteTerminalEvent::Exit(event)) if event.session_id == session_id => break,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    emitter.send(BridgeEvent::Toast("远程终端输出已中断，请重新打开终端".into()));
+                    break;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => {}
             },

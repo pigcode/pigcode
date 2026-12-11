@@ -12,8 +12,8 @@
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -22,15 +22,15 @@ const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub struct LocalHtmlPreviewServer {
     addr: SocketAddr,
     token: String,
-    root: Arc<RwLock<PathBuf>>,
+    root: Arc<PathBuf>,
     stop: Arc<AtomicBool>,
 }
 
 impl LocalHtmlPreviewServer {
     /// Starts a lazy loopback static file server anchored to `initial_root`.
     pub fn start(initial_root: &Path) -> Result<Self, String> {
-        let canonical_root =
-            std::fs::canonicalize(initial_root).unwrap_or_else(|_| initial_root.to_path_buf());
+        let canonical_root = std::fs::canonicalize(initial_root)
+            .map_err(|err| format!("无法解析工作区目录：{err}"))?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("无法启动本地 HTML 预览服务：{e}"))?;
         let addr = listener
@@ -41,7 +41,7 @@ impl LocalHtmlPreviewServer {
             .map_err(|e| format!("配置本地预览服务失败：{e}"))?;
 
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let root = Arc::new(RwLock::new(canonical_root));
+        let root = Arc::new(canonical_root);
         let stop = Arc::new(AtomicBool::new(false));
 
         let srv_root = Arc::clone(&root);
@@ -53,8 +53,7 @@ impl LocalHtmlPreviewServer {
                 while !srv_stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let root_snap =
-                                srv_root.read().unwrap_or_else(|p| p.into_inner()).clone();
+                            let root_snap = Arc::clone(&srv_root);
                             let tok = srv_token.clone();
                             drop(
                                 std::thread::Builder::new()
@@ -79,8 +78,7 @@ impl LocalHtmlPreviewServer {
         })
     }
 
-    /// Updates the served workspace root (if needed) and builds the loopback HTTP URL for
-    /// `rel_path` strictly inside `workspace_root`.
+    /// Builds the loopback HTTP URL for a file in this server's immutable workspace root.
     pub fn url_for_workspace_file(
         &self,
         workspace_root: &Path,
@@ -88,13 +86,15 @@ impl LocalHtmlPreviewServer {
     ) -> Result<String, String> {
         let canonical_root = std::fs::canonicalize(workspace_root)
             .map_err(|e| format!("无法解析工作区目录：{e}"))?;
+        if canonical_root != *self.root {
+            return Err("HTML 预览服务属于另一个工作区".into());
+        }
         let candidate = canonical_root.join(rel_path);
         let canonical_file =
             std::fs::canonicalize(&candidate).map_err(|e| format!("无法定位 HTML 文件：{e}"))?;
         if !canonical_file.starts_with(&canonical_root) || !canonical_file.is_file() {
             return Err("拒绝预览工作区目录之外的文件".to_owned());
         }
-        *self.root.write().unwrap_or_else(|p| p.into_inner()) = canonical_root.clone();
 
         let normalized_rel = canonical_file
             .strip_prefix(&canonical_root)
@@ -318,6 +318,29 @@ mod tests {
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         resp
+    }
+
+    #[test]
+    fn preview_token_only_serves_its_original_workspace() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("index.html"), "first").unwrap();
+        std::fs::write(second.path().join("index.html"), "second").unwrap();
+        let server = LocalHtmlPreviewServer::start(first.path()).unwrap();
+        let url = server
+            .url_for_workspace_file(first.path(), "index.html")
+            .unwrap();
+        assert!(
+            server
+                .url_for_workspace_file(second.path(), "index.html")
+                .is_err()
+        );
+        assert_eq!(
+            server
+                .url_for_workspace_file(first.path(), "index.html")
+                .unwrap(),
+            url
+        );
     }
 
     #[test]

@@ -906,6 +906,21 @@ fn handle_command(
             preserve_if_exists,
             remote_proxy: _,
         } => {
+            let isolated_assistant = |profile: &BrowserProfileKind| matches!(
+                profile, BrowserProfileKind::IsolatedThread { thread_slug } if thread_slug.starts_with("assistant-")
+            );
+            let registered = tabs.get(&tab_id).map(|tab| (&tab.profile, tab.agent_guard.owner()))
+                .or_else(|| pending_tabs.get(&tab_id).map(|tab| (&tab.request.profile, tab.request.agent_guard.owner())));
+            if let Some((existing_profile, existing_owner)) = registered
+                && (isolated_assistant(&profile) || isolated_assistant(existing_profile))
+                && (existing_profile != &profile || existing_owner != owner_thread)
+            {
+                sink(BrowserEvent::Error {
+                    tab_id: Some(tab_id),
+                    message: "标签页属于另一个浏览器作用域".into(),
+                });
+                return;
+            }
             let mut agent_guard = pigcode_browser_engine::ipc::AgentTabGuard::default();
             if let Some(owner) = &owner_thread {
                 let guard = if let Some(tab) = tabs.get_mut(&tab_id) {

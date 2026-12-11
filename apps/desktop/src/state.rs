@@ -1744,6 +1744,8 @@ pub struct BotWorkbench {
     pub home_dir: Option<PathBuf>,
     pub topic_dir: Option<PathBuf>,
     pub remote_home_label: Option<String>,
+    pub home_entries: Vec<crate::workspace_fs::DirEntryInfo>,
+    pub topic_entries: Vec<crate::workspace_fs::DirEntryInfo>,
     pub panel: WorkbenchState,
     pub diff_request_id: Option<uuid::Uuid>,
     pub diff_error: Option<String>,
@@ -6380,7 +6382,7 @@ pub struct DesktopState {
     /// Active file-tree right-click context menu (`(rel_path, [x, y])`).
     pub file_tree_context_menu: Option<(String, [f32; 2])>,
     /// Lazy loopback HTTP preview server for workspace `.html` files opened in the built-in browser.
-    pub local_html_preview: Option<crate::local_html_preview::LocalHtmlPreviewServer>,
+    pub local_html_previews: HashMap<PathBuf, crate::local_html_preview::LocalHtmlPreviewServer>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -6917,7 +6919,7 @@ impl Default for DesktopState {
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_chrome_import_results: Arc::new(Mutex::new(VecDeque::new())),
             file_tree_context_menu: None,
-            local_html_preview: None,
+            local_html_previews: HashMap::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -7180,7 +7182,7 @@ impl DesktopState {
             pending_background_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pending_chrome_import_results: Arc::new(Mutex::new(VecDeque::new())),
             file_tree_context_menu: None,
-            local_html_preview: None,
+            local_html_previews: HashMap::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -7415,7 +7417,6 @@ impl DesktopState {
             }
             if is_bot_nav {
                 self.bot_workbench_width = self.current_workbench().preferred_width;
-                self.persist_ui_prefs();
             }
             if !is_bot_nav && was_maximized {
                 self.workbench.full_view_chat.surface = FullViewSurface::SidePane;
@@ -8422,24 +8423,36 @@ impl DesktopState {
         if self.palette.open || self.onboarding.open || self.image_lightbox.is_some() {
             return false;
         }
-        let browser_visible = self.nav == PrimaryNav::Home
-            && self.workbench.open
-            && self
-                .workbench
+        if self.show_workbench()
+            && let Some(kind) = self
+                .current_workbench()
                 .active_tab()
-                .is_some_and(|t| t.kind == WorkbenchTabKind::Browser);
-        if browser_visible && self.workbench.browser_pane.handle_ime(ime) {
-            return true;
+                .map(|tab| tab.kind.clone())
+        {
+            match kind {
+                WorkbenchTabKind::Browser
+                    if self.current_workbench_mut().browser_pane.handle_ime(ime) =>
+                {
+                    return true;
+                }
+                WorkbenchTabKind::Terminal(seq)
+                    if (self.nav != PrimaryNav::Bots || !self.is_active_bot_thread_archived())
+                        && self
+                            .current_workbench_mut()
+                            .terminals
+                            .get_mut(&seq)
+                            .is_some_and(|terminal| terminal.handle_ime(ime)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
-        if let Some(term) = self.active_bottom_terminal_mut()
+        if self.nav == PrimaryNav::Home
+            && let Some(term) = self.active_bottom_terminal_mut()
             && term.handle_ime(ime)
         {
             return true;
-        }
-        for term in self.workbench.terminals.values_mut() {
-            if term.handle_ime(ime) {
-                return true;
-            }
         }
         false
     }

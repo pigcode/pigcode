@@ -186,6 +186,7 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
         let home_tab = state.workbench.active_tab_id.clone();
         let mut rt = Runtime::new(state, view, size, Env::new(dark, 1.0));
 
+        rt.frame(0.0);
         assert!(rt.find("bot-workbench-toggle").is_some());
         rt.click("bot-tab-side-th_bot_side_wt");
         assert!(
@@ -279,6 +280,14 @@ fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
             .unwrap()
             .is_locked("direct-host")
     );
+
+    rt.click("workbench-add-tab-btn");
+    rt.click("bot-wb-launch-topics");
+    rt.click(&format!("bot-topic-archive-{}", thread.0));
+    rt.click(&format!("bot-topic-{}", thread.0));
+    assert!(rt.state.is_active_bot_thread_archived());
+    assert!(rt.state.current_workbench().terminals.is_empty());
+    assert!(!rt.state.save_file_draft("preview.txt"));
 }
 
 #[test]
@@ -393,7 +402,9 @@ fn bots_workbench_routes_diff_and_checkpoint_actions_to_the_selected_host() {
         from_checkpoint_id: Some(from),
         to_checkpoint_id: None,
         request_id: Some(compare_request),
-    } = commands.try_recv().unwrap()
+    } = std::iter::from_fn(|| commands.try_recv().ok())
+        .find(|command| matches!(command, BridgeCommand::CheckpointDiff { .. }))
+        .unwrap()
     else {
         panic!("expected a comparison against the chosen checkpoint");
     };

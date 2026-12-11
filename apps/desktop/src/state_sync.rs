@@ -651,8 +651,14 @@ impl DesktopState {
                     HostEvent::CapabilitiesChanged { kind, .. } => {
                         cap_changed = Some(*kind);
                     }
+                    HostEvent::BotTaskChanged { task }
+                        if task.state == pigcode_protocol::BotTaskState::Archived =>
+                    {
+                        self.retire_bot_topic_tools(&host_id, &task.bot_id, &task.thread_id);
+                    }
                     HostEvent::BotChanged { bot, removed } => {
                         if *removed {
+                            self.remove_bot_workbench_resources(&host_id, &bot.id);
                             bot_removed_item_keys = self
                                 .store
                                 .bots()
@@ -5781,6 +5787,10 @@ impl DesktopState {
     }
 
     pub fn save_file_draft(&mut self, rel_path: &str) -> bool {
+        if self.nav == PrimaryNav::Bots && self.is_active_bot_thread_archived() {
+            self.show_toast("归档话题只能只读查看");
+            return false;
+        }
         match self.current_workbench_mut().files.save_draft(rel_path) {
             Ok(name) => {
                 self.refresh_active_diff();
@@ -8036,11 +8046,20 @@ impl DesktopState {
         url_hint: Option<&str>,
     ) {
         if self.nav == PrimaryNav::Bots {
+            if self.active_bot_thread_id().is_none_or(|(_, thread)| {
+                owner_thread != Some(&thread.0)
+                    || !pigcode_protocol::bots::is_assistant_browser_tab_for(&thread.0, tab_id)
+            }) {
+                return;
+            }
             self.open_bot_workbench();
             if self.bot_workbench_target().is_none() {
                 return;
             }
         } else {
+            if tab_id.starts_with(pigcode_protocol::bots::ASSISTANT_BROWSER_TAB_PREFIX) {
+                return;
+            }
             self.nav = PrimaryNav::Home;
             self.ensure_workbench_expanded_width();
         }
@@ -9289,16 +9308,18 @@ impl DesktopState {
             CuaPipAction::TakeOverBrowser => {
                 self.cua_pip.bring_to_front(thread_id, window_id);
                 self.open_browser_from_in_app_pip(&win_snapshot);
-                self.workbench.browser_pane.take_over();
+                self.current_workbench_mut().browser_pane.take_over();
             }
             CuaPipAction::ReturnBrowser => {
                 self.cua_pip.bring_to_front(thread_id, window_id);
                 if let Some(ref tab_id) = win_snapshot.browser_tab_id
                     && !tab_id.starts_with("pending:")
                 {
-                    self.workbench.browser_pane.return_control_for(tab_id);
+                    self.current_workbench_mut()
+                        .browser_pane
+                        .return_control_for(tab_id);
                 } else {
-                    self.workbench.browser_pane.return_control();
+                    self.current_workbench_mut().browser_pane.return_control();
                 }
             }
             CuaPipAction::ToggleKillSwitch => {
@@ -9699,37 +9720,38 @@ impl DesktopState {
     /// token-gated loopback workspace preview server so relative assets and CEF `SitePolicy`
     /// both work seamlessly.
     pub fn open_local_html_in_builtin_browser(&mut self, rel_path: &str) {
-        let root = self.workbench.files.root.clone();
-        if self.local_html_preview.is_none() {
+        let root = self.current_workbench().files.root.clone();
+        if root.as_os_str().is_empty() {
+            return;
+        }
+        if !self.local_html_previews.contains_key(&root) {
             match crate::local_html_preview::LocalHtmlPreviewServer::start(&root) {
-                Ok(server) => self.local_html_preview = Some(server),
+                Ok(server) => {
+                    self.local_html_previews.insert(root.clone(), server);
+                }
                 Err(err) => {
                     self.show_toast(err);
-                    self.workbench.files.select_file(rel_path);
+                    self.current_workbench_mut().files.select_file(rel_path);
                     return;
                 }
             }
         }
-        let preview_url = match self
-            .local_html_preview
-            .as_ref()
-            .expect("local html preview server initialized")
-            .url_for_workspace_file(&root, rel_path)
-        {
-            Ok(url) => url,
-            Err(err) => {
-                self.show_toast(err);
-                self.workbench.files.select_file(rel_path);
-                return;
-            }
-        };
+        let preview_url =
+            match self.local_html_previews[&root].url_for_workspace_file(&root, rel_path) {
+                Ok(url) => url,
+                Err(err) => {
+                    self.show_toast(err);
+                    self.current_workbench_mut().files.select_file(rel_path);
+                    return;
+                }
+            };
         self.open_workbench_browser(Some(&preview_url));
         let short_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
         if let Some(tab) = self
-            .workbench
+            .current_workbench_mut()
             .tabs
             .iter_mut()
-            .find(|t| t.kind == WorkbenchTabKind::Browser)
+            .find(|tab| tab.kind == WorkbenchTabKind::Browser)
         {
             tab.title = short_name.to_owned();
         }

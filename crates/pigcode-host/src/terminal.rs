@@ -350,6 +350,7 @@ impl StartupHandshakeGate {
 struct ActiveTerminalSession {
     owner_connection_id: Uuid,
     owner_device_id: DeviceId,
+    assistant_topic: Option<pigcode_protocol::ThreadId>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
@@ -435,7 +436,7 @@ impl RemoteTerminalManager {
             raw_cols,
             raw_rows,
             sink,
-            false,
+            None,
         )
         .await
     }
@@ -451,7 +452,7 @@ impl RemoteTerminalManager {
         raw_cols: u16,
         raw_rows: u16,
         sink: TerminalNotificationSink,
-        assistant_workspace: bool,
+        assistant_topic: Option<pigcode_protocol::ThreadId>,
     ) -> Result<TerminalOpenResult, RemoteTerminalError> {
         if project_id.0.trim().is_empty() {
             return Err(RemoteTerminalError::InvalidParams(
@@ -490,7 +491,7 @@ impl RemoteTerminalManager {
             storage,
             &project_id,
             worktree_id.as_ref(),
-            assistant_workspace,
+            assistant_topic.is_some(),
         )
         .await?;
 
@@ -512,6 +513,7 @@ impl RemoteTerminalManager {
         let session = Arc::new(ActiveTerminalSession {
             owner_connection_id: connection_id,
             owner_device_id: device_id,
+            assistant_topic,
             master: Mutex::new(spawned.master),
             writer: Arc::clone(&writer),
             child: Arc::clone(&child),
@@ -589,6 +591,18 @@ impl RemoteTerminalManager {
     }
 
     /// Writes user input bytes (`<= 8192 B`) to an owned remote terminal session.
+    pub(crate) fn assistant_topic_for_session(
+        &self,
+        connection_id: Uuid,
+        device_id: &DeviceId,
+        session_id: &str,
+    ) -> Result<Option<pigcode_protocol::ThreadId>, RemoteTerminalError> {
+        Ok(self
+            .lookup_owned_session(connection_id, device_id, session_id)?
+            .assistant_topic
+            .clone())
+    }
+
     pub fn write_session(
         &self,
         connection_id: Uuid,

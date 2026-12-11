@@ -152,10 +152,16 @@ pub(crate) fn build_topics(state: &DesktopState, t: &PigcodeTheme) -> El {
             let rename_id = id.clone();
             let rename_title = task.title.clone();
             let current = state.bots.active_side_thread_id.as_ref() == Some(&id);
+            let pending_approval = state
+                .store
+                .thread(&id)
+                .and_then(|thread| thread.pending_kind)
+                == Some(pigcode_protocol::PendingRequestKind::Approval);
             let status = match task.state {
+                BotTaskState::Archived => Some("只读"),
+                _ if pending_approval => Some("待审批"),
                 BotTaskState::Running => Some("运行中"),
                 BotTaskState::Queued => Some("排队中"),
-                BotTaskState::Archived => Some("只读"),
                 BotTaskState::Idle if task.unread => Some("未读"),
                 BotTaskState::Idle => None,
             };

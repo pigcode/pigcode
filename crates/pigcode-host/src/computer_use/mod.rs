@@ -2882,18 +2882,31 @@ impl BrowserUseMcpSubroute {
         let default_profile = bot_profile
             .clone()
             .unwrap_or_else(|| self.default_browser_profile());
+        let default_cef_tab = if bot_profile.is_some() {
+            pigcode_protocol::bots::assistant_browser_tab(thread)
+        } else {
+            format!("workbench-browser-{thread}")
+        };
         let default_tab = self
             .active_tabs
             .lock()
             .await
             .get(thread)
             .cloned()
-            .unwrap_or_else(|| format!("workbench-browser-{thread}"));
+            .unwrap_or_else(|| default_cef_tab.clone());
         let id = args
             .get("tabId")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&default_tab);
+        if bot_profile.is_some() {
+            if !pigcode_protocol::bots::is_assistant_browser_tab_for(thread, id) {
+                return Err("标签页不属于当前助手话题".into());
+            }
+            if tool_name == "browser_attach_chrome" {
+                return Err("助手话题使用专属浏览器配置".into());
+            }
+        }
         match tool_name {
             "browser_check_url" => {
                 let url = args
@@ -3045,7 +3058,7 @@ impl BrowserUseMcpSubroute {
                             .is_some_and(|t| !local_chrome::is_grant(t));
                     if has_existing_cef_tab {
                         let suffix = uuid::Uuid::new_v4().simple().to_string();
-                        format!("workbench-browser-{thread}-{}", &suffix[..8])
+                        format!("{default_cef_tab}--{}", &suffix[..8])
                     } else {
                         default_cef_tab
                     }

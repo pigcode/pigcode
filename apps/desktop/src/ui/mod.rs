@@ -149,7 +149,8 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             workbench_shell
                 .pin(None, Some(0.0), Some(0.0), Some(0.0))
                 .w(state.workbench_full_avail())
-                .fill(t.elevated_bg),
+                .fill(t.elevated_bg)
+                .hit(),
         )
     } else {
         panes_row = panes_row.child(workbench_shell);
@@ -765,6 +766,9 @@ fn build_vertical_splitter_anchor(
                     }
                     _ => return false,
                 }
+                if id == SplitterId::Workbench && s.nav == PrimaryNav::Bots {
+                    s.persist_ui_prefs();
+                }
                 tx.instant();
                 true
             })
@@ -816,7 +820,12 @@ fn build_vertical_splitter_anchor(
                         s.active_splitter = None;
                         match id {
                             SplitterId::Sidebar => s.sidebar_drag_origin_w = None,
-                            SplitterId::Workbench => s.workbench_drag_origin_w = None,
+                            SplitterId::Workbench => {
+                                s.workbench_drag_origin_w = None;
+                                if s.nav == PrimaryNav::Bots {
+                                    s.persist_ui_prefs();
+                                }
+                            }
                             SplitterId::Terminal | SplitterId::FileExplorer => {}
                         }
                     }
@@ -1122,10 +1131,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                 return true;
             }
             ('s', false) => {
-                if state.nav == PrimaryNav::Home
-                    && state.workbench.open
+                if state.show_workbench()
                     && state.active_workbench_file_path().is_some_and(|p| {
-                        state.workbench.files.is_editing(&p) || state.workbench.files.is_dirty(&p)
+                        state.current_workbench().files.is_editing(&p)
+                            || state.current_workbench().files.is_dirty(&p)
                     })
                 {
                     let _ = state.save_active_file_draft();
@@ -1133,9 +1142,8 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                 }
             }
             ('f', false) => {
-                if state.nav == PrimaryNav::Home
-                    && state.workbench.open
-                    && state.workbench.active_tab().is_some_and(|tab| {
+                if state.show_workbench()
+                    && state.current_workbench().active_tab().is_some_and(|tab| {
                         matches!(
                             tab.kind,
                             crate::state::WorkbenchTabKind::Files
@@ -1143,7 +1151,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                         )
                     })
                 {
-                    state.workbench.files.open_find(tx);
+                    state.current_workbench_mut().files.open_find(tx);
                     return true;
                 }
             }

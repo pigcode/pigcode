@@ -337,6 +337,13 @@ impl Default for BrowserPaneState {
     }
 }
 
+fn browser_tab_in_pane(bot_thread: Option<&str>, tab: &str) -> bool {
+    match bot_thread {
+        Some(thread) => pigcode_protocol::bots::is_assistant_browser_tab_for(thread, tab),
+        None => !tab.starts_with(pigcode_protocol::bots::ASSISTANT_BROWSER_TAB_PREFIX),
+    }
+}
+
 impl BrowserPaneState {
     pub fn attach_runtime_context(
         &mut self,
@@ -426,6 +433,7 @@ impl BrowserPaneState {
         let tab_id = self.tab_id.clone();
         let start_url = initial_url.to_owned();
         let profile = self.profile_kind();
+        let bot_thread = self.bot_thread.clone();
         let ignore_cert = self.ignore_certificate_errors;
         let width = self.viewport_w;
         let height = self.viewport_h;
@@ -575,6 +583,9 @@ impl BrowserPaneState {
                                             tab_id: evt_tab,
                                             frame,
                                         } => {
+                                            if !browser_tab_in_pane(bot_thread.as_deref(), evt_tab) {
+                                                continue;
+                                            }
                                             let is_active = active_tab_shared
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner())
@@ -809,7 +820,8 @@ impl BrowserPaneState {
         self.bot_profile = Some(pigcode_protocol::bots::bot_browser_profile(bot));
         self.bot_thread = Some(thread.0.clone());
         self.shared_profile = false;
-        self.tab_id = format!("workbench-browser-{}", thread.0);
+        self.tab_id = pigcode_protocol::bots::assistant_browser_tab(&thread.0);
+        self.open_tabs.clear();
         *self
             .active_tab_shared
             .lock()
@@ -1014,7 +1026,15 @@ impl BrowserPaneState {
     pub fn open_new_webpage_tab(&mut self, initial_url: &str) {
         let prev = self.tab_id.clone();
         self.cancel_ime_on(&prev);
-        let next_id = format!("workbench-browser-{}", self.next_tab_seq);
+        let next_id = if let Some(thread) = &self.bot_thread {
+            format!(
+                "{}--{}",
+                pigcode_protocol::bots::assistant_browser_tab(thread),
+                self.next_tab_seq
+            )
+        } else {
+            format!("workbench-browser-{}", self.next_tab_seq)
+        };
         self.next_tab_seq = self.next_tab_seq.saturating_add(1);
         self.desktop_owned_tabs.insert(next_id.clone());
         self.open_tabs.push(BrowserTabEntry::new_human(
@@ -2153,6 +2173,9 @@ impl BrowserPaneState {
                     can_go_forward,
                     is_loading,
                 } => {
+                    if !browser_tab_in_pane(self.bot_thread.as_deref(), &tab_id) {
+                        continue;
+                    }
                     if !self.open_tabs.iter().any(|entry| entry.tab_id == tab_id) {
                         // Auto-reuse the initial unused placeholder tab so opening an Agent
                         // page does not spawn a redundant second tab with a dead blank tab.
@@ -2265,7 +2288,14 @@ impl BrowserPaneState {
                 }
                 BrowserEvent::TabList { tabs } => {
                     for tab in tabs {
-                        if tab.owner_thread.is_none() {
+                        if !browser_tab_in_pane(self.bot_thread.as_deref(), &tab.tab_id)
+                            || self
+                                .bot_thread
+                                .as_ref()
+                                .map_or(tab.owner_thread.is_none(), |thread| {
+                                    tab.owner_thread.as_ref() != Some(thread)
+                                })
+                        {
                             continue;
                         }
                         if let Some(entry) =

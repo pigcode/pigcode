@@ -349,7 +349,7 @@ pub(crate) async fn terminal_open(
     params: Option<Value>,
 ) -> RpcResult {
     let parsed: TerminalOpenParams = decode_required_params(params)?;
-    open_remote_terminal(inner, ctx, parsed, false).await
+    open_remote_terminal(inner, ctx, parsed, None).await
 }
 
 pub(crate) async fn bot_terminal_open(
@@ -384,7 +384,7 @@ pub(crate) async fn bot_terminal_open(
             cols: parsed.cols,
             rows: parsed.rows,
         },
-        true,
+        Some(thread.id),
     )
     .await
 }
@@ -393,7 +393,7 @@ async fn open_remote_terminal(
     inner: &DesktopRpcInner,
     ctx: &CallContext,
     parsed: TerminalOpenParams,
-    assistant_workspace: bool,
+    assistant_topic: Option<pigcode_protocol::ThreadId>,
 ) -> RpcResult {
     let (Some(conn_id), Some(device_id)) = (ctx.peer_connection_id, ctx.device_id.clone()) else {
         return Err(RpcError::new(
@@ -419,7 +419,7 @@ async fn open_remote_terminal(
             parsed.cols,
             parsed.rows,
             sink,
-            assistant_workspace,
+            assistant_topic,
         )
         .await
         .map_err(|err| err.to_rpc_error())?;
@@ -450,6 +450,20 @@ pub(crate) async fn terminal_write(
         ));
     };
     let terminals = inner.deps.terminals.clone();
+    if let Some(thread_id) = terminals
+        .assistant_topic_for_session(conn_id, &device_id, &parsed.session_id)
+        .map_err(|err| err.to_rpc_error())?
+        && inner
+            .deps
+            .storage
+            .get_thread(thread_id)
+            .await
+            .map_err(map_storage_error)?
+            .is_none_or(|thread| thread.archived_at.is_some())
+    {
+        drop(terminals.close_session(conn_id, &device_id, &parsed.session_id));
+        return Err(RpcError::new(ErrorCode::Conflict, "归档话题的终端已关闭"));
+    }
     tokio::task::spawn_blocking(move || {
         terminals.write_session(conn_id, &device_id, &parsed.session_id, &parsed.data)
     })

@@ -1166,6 +1166,8 @@ pub enum BridgeEvent {
         bot_id: BotId,
         thread_id: ThreadId,
         result: Result<pigcode_protocol::bots::BotWorkspaceResult, String>,
+        home_entries: Vec<crate::workspace_fs::DirEntryInfo>,
+        topic_entries: Vec<crate::workspace_fs::DirEntryInfo>,
     },
     BotTerminalOpened {
         host_id: HostId,
