@@ -734,7 +734,16 @@ impl ThreadTimeline {
             }
             _ => {}
         }
-        self.merge_events(vec![event]);
+        // Live events normally arrive in sequence. Keep the existing allocation and avoid
+        // indexing the whole history again for every new event.
+        if self.events.last().is_none_or(|last| last.seq < event.seq) {
+            self.events.push(event);
+        } else {
+            match self.events.binary_search_by_key(&event.seq, |ev| ev.seq) {
+                Ok(index) => self.events[index] = event,
+                Err(index) => self.events.insert(index, event),
+            }
+        }
     }
 
     /// Applies one incremental `HostEvent::ThreadDelta`.
@@ -747,16 +756,35 @@ impl ThreadTimeline {
         tool_id: Option<&str>,
     ) {
         if self.streaming_run_id.as_ref() != Some(&run_id) {
+            // An old chunk can arrive after a terminal event, or even after another
+            // run has started. Check this only on a stream change, never per token.
+            if self.active_run.as_ref().is_none_or(|run| run.id != run_id)
+                && self.events.iter().rev().any(|event| {
+                    event.run_id.as_ref() == Some(&run_id)
+                        && matches!(
+                            event.payload,
+                            ThreadEventPayload::RunCompleted { .. }
+                                | ThreadEventPayload::RunFailed { .. }
+                                | ThreadEventPayload::RunInterrupted { .. }
+                        )
+                })
+            {
+                return;
+            }
             self.streaming_run_id = Some(run_id);
             self.streaming_revision = 0;
             self.streaming_text.clear();
             self.streaming_reasoning.clear();
             self.streaming_tool_outputs.clear();
         }
-        if revision < self.streaming_revision {
-            return;
+        // The desktop host numbers all delta kinds in one sequence per run.
+        // Legacy unnumbered chunks must not reset the last numbered revision.
+        if revision != 0 {
+            if revision <= self.streaming_revision {
+                return;
+            }
+            self.streaming_revision = revision;
         }
-        self.streaming_revision = revision;
         match kind {
             DeltaKind::Text => self.streaming_text.push_str(delta),
             DeltaKind::Reasoning => self.streaming_reasoning.push_str(delta),
@@ -1672,7 +1700,15 @@ impl ThreadTimeline {
     }
 
     fn merge_events(&mut self, incoming: Vec<ThreadEvent>) {
-        if incoming.is_empty() {
+        let Some(first) = incoming.first() else {
+            return;
+        };
+        // Initial snapshots and contiguous catch-up pages are already sorted. Keep the
+        // merge fallback for overlapping pages, repeated sequence numbers and backfills.
+        if self.events.last().is_none_or(|last| last.seq < first.seq)
+            && incoming.is_sorted_by(|a, b| a.seq < b.seq)
+        {
+            self.events.extend(incoming);
             return;
         }
         let mut by_seq: BTreeMap<u64, ThreadEvent> =
@@ -2935,6 +2971,98 @@ mod tests {
             created_at: created_at.into(),
             payload,
         }
+    }
+
+    #[test]
+    fn replayed_desktop_deltas_do_not_duplicate_text_or_reset_the_watermark() {
+        let mut tl = ThreadTimeline::default();
+        let run = RunId("run".into());
+        for (revision, delta) in [(1, "一"), (1, "一"), (2, "二"), (1, "一")] {
+            tl.apply_delta(run.clone(), revision, DeltaKind::Text, delta, None);
+        }
+        assert_eq!(tl.streaming_text, "一二");
+        for _ in 0..2 {
+            tl.apply_delta(run.clone(), 3, DeltaKind::Reasoning, "思考", None);
+            tl.apply_delta(run.clone(), 4, DeltaKind::Tool, "输出", Some("tool"));
+        }
+        tl.apply_delta(run.clone(), 0, DeltaKind::Text, "末", None);
+        tl.apply_delta(run, 4, DeltaKind::Tool, "重复", Some("tool"));
+        assert_eq!(tl.streaming_text, "一二末");
+        assert_eq!(tl.streaming_revision, 4);
+        assert_eq!(tl.streaming_reasoning, "思考");
+        assert_eq!(tl.streaming_tool_outputs["tool"], "输出");
+
+        let next = RunId("next".into());
+        for chunk in ["新", "消息"] {
+            tl.apply_delta(next.clone(), 0, DeltaKind::Text, chunk, None);
+        }
+        tl.apply_delta(next, 1, DeltaKind::Text, "。", None);
+        assert_eq!(tl.streaming_text, "新消息。");
+        assert!(tl.streaming_tool_outputs.is_empty());
+    }
+
+    #[test]
+    fn a_delayed_delta_from_a_finished_run_cannot_replace_the_live_reply() {
+        let mut tl = ThreadTimeline::default();
+        tl.apply_event(mk_event(
+            1,
+            Some("old"),
+            "2026-12-01T10:00:00Z",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+        let old = RunId("old".into());
+        tl.apply_delta(old.clone(), 2, DeltaKind::Text, "迟到", None);
+        assert!(tl.streaming_run_id.is_none());
+        let live = RunId("live".into());
+        tl.apply_delta(live.clone(), 1, DeltaKind::Text, "最新", None);
+        tl.apply_delta(old, 3, DeltaKind::Text, "过期", None);
+        assert_eq!(tl.streaming_run_id, Some(live));
+        assert_eq!(tl.streaming_text, "最新");
+    }
+
+    #[test]
+    fn timeline_merges_pages_and_live_events_in_order_with_last_write_winning() {
+        let mut tl = ThreadTimeline::default();
+        let event = |seq, text: &str| {
+            mk_event(
+                seq,
+                None,
+                "2026-12-01T10:00:00Z",
+                ThreadEventPayload::Reasoning {
+                    text: text.into(),
+                    parent_tool_use_id: None,
+                },
+            )
+        };
+        let mut expected = BTreeMap::new();
+        for seq in [10, 12, 11, 9, 13, 12] {
+            let ev = event(seq, "live");
+            expected.insert(seq, ev.clone());
+            tl.apply_event(ev);
+        }
+        for page in [vec![1, 2, 3], vec![14, 15], vec![4, 7, 6, 4, 9, 12], vec![]] {
+            let events: Vec<_> = page
+                .into_iter()
+                .enumerate()
+                .map(|(i, seq)| {
+                    let ev = event(seq, &format!("page {i}"));
+                    expected.insert(seq, ev.clone());
+                    ev
+                })
+                .collect();
+            tl.apply_events_page(ThreadEventsResult {
+                events,
+                latest_seq: 15,
+                has_more: false,
+            });
+            assert_eq!(tl.events, expected.values().cloned().collect::<Vec<_>>());
+        }
+        tl.apply_rewound(9, 7);
+        tl.apply_event(event(9, "after rewind"));
+        assert_eq!(tl.events.last(), Some(&event(9, "after rewind")));
+        assert_eq!(tl.latest_seq, 9);
     }
 
     #[test]
