@@ -700,8 +700,6 @@ fn mount_subagent_model_picker_popover(
         .center()
         .cursor(t.interactive_cursor())
         .fill(Color::TRANSPARENT)
-        .hover(t.hover)
-        .press(t.selected)
         .on_press(|s: &mut DesktopState| {
             s.subagent_editor.target_agent_id.clear();
             s.subagent_editor.target_instance_id.clear();
@@ -722,6 +720,8 @@ fn mount_subagent_model_picker_popover(
                 .pin(Some(2.0), Some(2.0), None, None)
                 .a11y_hidden(),
         );
+    } else {
+        auto_rail_btn = auto_rail_btn.hover(t.hover).press(t.selected);
     }
 
     let fav_selected = active_tab == FAVORITES_TAB;
@@ -1179,6 +1179,9 @@ fn mount_subagent_model_picker_popover(
         .key("settings-subagent-model-picker-popover")
         .w(464.0)
         .h(348.0)
+        .min_h(0.0)
+        .shrink()
+        .fill(t.elevated_bg.alpha(1.0))
         .clip_rounded(11.0)
         .child(rail)
         .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
@@ -1190,8 +1193,12 @@ fn mount_subagent_model_picker_popover(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = popover::raised(&t.kit, el().padding(1.0).child(frame), 12.0)
-        .on_press(|_: &mut DesktopState| {});
+    let surface = popover::raised(
+        &t.kit,
+        col().shrink().min_h(0.0).padding(1.0).child(frame),
+        12.0,
+    )
+    .on_press(|_: &mut DesktopState| {});
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -1739,4 +1746,29 @@ fn build_subagent_editor_view(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     }
 
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn compact_settings_model_picker_shrinks_the_list_within_the_window() {
+        let mut state = DesktopState::default();
+        crate::scene_settings_subagents_model_picker_dark(&mut state);
+        let mut rt = Runtime::new(state, crate::view, (960.0, 620.0), Env::new(true, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (panel, _) = rt
+            .presented("settings-subagent-model-picker-popover")
+            .unwrap();
+        let (list, _) = rt.presented("settings-subagent-mp-list").unwrap();
+        assert!(panel[1] >= 8.0 && panel[1] + panel[3] <= 612.5, "{panel:?}");
+        assert!(
+            list[3] > 100.0 && list[1] + list[3] <= panel[1] + panel[3] + 0.5,
+            "{list:?}"
+        );
+    }
 }

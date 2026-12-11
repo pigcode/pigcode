@@ -99,7 +99,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         mount_add_agent_wizard_modal(state, t, layer);
     }
 
-    let mut right_pane = col()
+    let right_pane = col()
         .key("settings-agents-detail-scroll")
         .grow(1.0)
         .shrink()
@@ -112,9 +112,11 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .pb(32.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
-    if compact {
-        right_pane = right_pane.child(super::settings::settings_back_btn(
+        })
+        .child(right_content);
+
+    let back = (compact && !show_list).then(|| {
+        super::settings::settings_back_btn(
             "settings-agent-back-to-list",
             "返回 Agent 列表",
             t,
@@ -122,9 +124,8 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 s.settings.agent_compact_list = true;
                 s.settings.agent_version_picker_open = false;
             },
-        ));
-    }
-    right_pane = right_pane.child(right_content);
+        )
+    });
 
     let mut body = row()
         .key("settings-agents-master-detail")
@@ -193,6 +194,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .pb(14.0)
         .center_y()
         .gap(12.0)
+        .children(back)
         .child(
             col()
                 .grow(1.0)
@@ -1913,7 +1915,9 @@ fn build_agent_version_section(
                 if let Some(src) = &source_part {
                     parts.push(src.clone());
                 }
-                parts.push("已是最新".to_owned());
+                if parts.is_empty() {
+                    parts.push("未提供版本号".to_owned());
+                }
                 parts.join(" · ")
             }
             AgentVersionStatus::Unknown => {
@@ -2029,7 +2033,7 @@ fn build_agent_version_section(
             "选择版本".to_owned()
         };
 
-        let mut controls = row().gap(8.0).center_y();
+        let mut controls = row().gap(8.0).center_y().flex_wrap().justify_end();
         if !available_versions.is_empty() {
             let picker_open =
                 state.settings.agent_version_picker_open && !state.settings.add_agent_wizard.open;
@@ -2052,9 +2056,25 @@ fn build_agent_version_section(
                 .on_press(|s: &mut DesktopState| {
                     s.settings.agent_version_picker_open = !s.settings.agent_version_picker_open;
                 })
-                .child(text(trigger_label).font(t.ty_caption).color(t.text_primary))
+                .max_w(152.0)
+                .child(
+                    text(trigger_label.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .truncate()
+                        .shrink()
+                        .help(trigger_label),
+                )
                 .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted));
-            if !picker_open {
+            if picker_open {
+                // Reflow between single and dual columns can move the anchor below the fold.
+                trigger = trigger.on_layout_tx(|_: &mut DesktopState, _, tx| {
+                    tx.scroll_center_unless_visible_in_instant(
+                        "settings-agents-detail-scroll",
+                        "agent-version-picker-trigger",
+                    );
+                });
+            } else {
                 trigger = trigger.hover(t.hover).press(t.selected);
             }
             controls = controls.child(instant_interactive(trigger));
@@ -2112,7 +2132,8 @@ fn build_agent_version_section(
                         );
                     if is_current {
                         item = item.child(text("当前").font(t.ty_small).color(t.text_muted));
-                    } else if is_picked {
+                    }
+                    if selected {
                         item = item.child(icon(&icons::CHECK, 12.0).color(t.text_primary));
                     }
                     if !selected {
@@ -2126,8 +2147,9 @@ fn build_agent_version_section(
                         s.settings.agent_version_picker_open = false;
                     },
                 ));
-                let surface =
-                    popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+                let surface = popover::raised(&t.kit, menu_col, 10.0)
+                    .fill(t.elevated_bg.alpha(1.0))
+                    .on_press(|_: &mut DesktopState| {});
                 layer.push(popover::anchored(
                     &t.kit,
                     surface,
@@ -2177,7 +2199,7 @@ fn build_agent_version_section(
             .child(hairline(t.hairline).w_full())
             .child(settings_flat_row(
                 "切换指定版本",
-                "升级或回滚到指定历史版本；共享同一可执行文件的多开实例将同步切换",
+                "使用同一程序的其他实例也会一起切换",
                 controls,
                 t,
             ));
@@ -2855,7 +2877,7 @@ fn build_agent_launch_section(
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
-            "启动参数（Args）",
+            "启动启动参数",
             "空格分隔的附加命令行参数，含空格的参数可用双引号包裹",
             settings_field_input(
                 Some(260.0),
@@ -3151,10 +3173,25 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
     let modal_body = col()
         .key("add-agent-wizard-body")
         .w_full()
+        // Fit the dialog inside the modal backdrop's 24pt inset, even on a short screen.
+        .max_h((state.window_size[1] - 48.0).clamp(240.0, 760.0))
         .child(header)
         .children(breadcrumb)
         .child(hairline(t.hairline).w_full())
-        .child(col().w_full().px(22.0).py(18.0).gap(14.0).child(step_body))
+        .child(
+            col()
+                .key(format!(
+                    "add-agent-wizard-content-{:?}-{}-{:?}",
+                    wizard.step, wizard.more_sources_open, wizard.more_sources_tab
+                ))
+                .w_full()
+                .min_h(0.0)
+                .shrink()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(col().w_full().px(22.0).py(18.0).child(step_body)),
+        )
         .child(hairline(t.hairline).w_full())
         .child(
             row()
@@ -3288,7 +3325,7 @@ fn build_wizard_breadcrumb(state: &DesktopState, t: &PigcodeTheme, cursor: rune:
     bar
 }
 
-// ---- Step 1: `选择类型` (2x2 ProviderOptionGrid + collapsible `更多来源`) ----
+// ---- Step 1: `选择类型` and its `更多来源` subpage ----
 
 fn build_wizard_step_select_type(
     state: &DesktopState,
@@ -3296,6 +3333,99 @@ fn build_wizard_step_select_type(
     cursor: rune::Cursor,
 ) -> (El, El) {
     let wizard = &state.settings.add_agent_wizard;
+    let footer = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(quiet_text_btn(
+            "wizard-cancel-btn",
+            "取消",
+            t.text_secondary,
+            t,
+            |s| s.close_add_agent_wizard(),
+        ))
+        .child(el().grow(1.0));
+
+    if wizard.more_sources_open {
+        let tab_bar = build_inline_choice_pill(
+            "wizard-more-sources-tabs",
+            &[
+                ("官方 ACP 目录", AddAgentMoreSourceTab::OfficialRegistry),
+                ("自定义本地命令", AddAgentMoreSourceTab::CustomCommand),
+            ],
+            wizard.more_sources_tab,
+            t,
+            |s, tab| s.wizard_select_more_sources_tab(tab),
+        );
+        let nav = row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(super::settings::settings_back_btn(
+                "wizard-more-sources-toggle",
+                "返回 Agent 类型",
+                t,
+                DesktopState::wizard_toggle_more_sources,
+            ))
+            .child(tab_bar);
+        let (content, footer) = match wizard.more_sources_tab {
+            AddAgentMoreSourceTab::OfficialRegistry => (build_acp_registry_group(state, t), footer),
+            AddAgentMoreSourceTab::CustomCommand => {
+                let probe_label = if state.settings.custom_acp.probing {
+                    "探测中…"
+                } else {
+                    "探测连接"
+                };
+                let draft = &state.settings.custom_acp;
+                let feedback = if let Some(err) = &draft.error {
+                    Some((err.as_str(), t.danger))
+                } else if !draft.probing {
+                    draft.probe_result.as_ref().map(|probe| {
+                        if probe.ok {
+                            ("连接正常", t.success)
+                        } else {
+                            ("探测失败", t.danger)
+                        }
+                    })
+                } else {
+                    None
+                };
+                let actions = footer
+                    .children(feedback.map(|(label, color)| {
+                        text(label.to_owned())
+                            .key("custom-acp-feedback")
+                            .font(t.ty_caption)
+                            .color(color)
+                            .truncate()
+                            .shrink()
+                            .help(label.to_owned())
+                    }))
+                    .child(pill_secondary_btn(
+                        "custom-acp-probe",
+                        probe_label,
+                        Some(&icons::REFRESH),
+                        false,
+                        t,
+                        DesktopState::probe_custom_acp_draft,
+                    ))
+                    .child(pill_primary_btn(
+                        "custom-acp-save",
+                        "保存自定义 ACP",
+                        t,
+                        DesktopState::save_custom_acp_draft,
+                    ));
+                (build_inline_custom_acp_form(state, t), actions)
+            }
+        };
+        let body = col()
+            .key("wizard-more-sources")
+            .w_full()
+            .gap(12.0)
+            .child(nav)
+            .child(content);
+        return (body, footer);
+    }
+
     let selected = state.settings.new_instance_draft.provider;
 
     let make_tile = |p: MultiInstanceProvider| -> El {
@@ -3412,7 +3542,6 @@ fn build_wizard_step_select_type(
             t,
         ));
     }
-    let more_open = wizard.more_sources_open;
     let more_toggle = instant_interactive(
         row()
             .key("wizard-more-sources-toggle")
@@ -3426,17 +3555,7 @@ fn build_wizard_step_select_type(
             .radius(6.0)
             .hover(t.hover)
             .on_press(|s: &mut DesktopState| s.wizard_toggle_more_sources())
-            .child(
-                icon(
-                    if more_open {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    12.0,
-                )
-                .color(t.text_muted),
-            )
+            .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(t.text_muted))
             .child(
                 text("更多来源（官方 ACP 目录 / 自定义命令）")
                     .font(t.ty_caption)
@@ -3444,7 +3563,7 @@ fn build_wizard_step_select_type(
             ),
     );
 
-    let mut body = col()
+    let body = col()
         .key("wizard-step-select-type")
         .w_full()
         .gap(12.0)
@@ -3464,58 +3583,19 @@ fn build_wizard_step_select_type(
         .child(hairline(t.hairline).w_full())
         .child(more_toggle);
 
-    if more_open {
-        let tab_bar = build_inline_choice_pill(
-            "wizard-more-sources-tabs",
-            &[
-                ("官方 ACP 目录", AddAgentMoreSourceTab::OfficialRegistry),
-                ("自定义本地命令", AddAgentMoreSourceTab::CustomCommand),
-            ],
-            wizard.more_sources_tab,
-            t,
-            |s, tab| s.wizard_select_more_sources_tab(tab),
-        );
-        let drawer_content = match wizard.more_sources_tab {
-            AddAgentMoreSourceTab::OfficialRegistry => build_acp_registry_group(state, t),
-            AddAgentMoreSourceTab::CustomCommand => build_inline_custom_acp_form(state, t),
-        };
-        body = body
-            .child(row().w_full().child(tab_bar))
-            .child(drawer_content);
-    }
-
-    let showing_custom_cmd =
-        more_open && wizard.more_sources_tab == AddAgentMoreSourceTab::CustomCommand;
-
-    let mut footer = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(quiet_text_btn(
-            "wizard-cancel-btn",
-            "取消",
-            t.text_secondary,
-            t,
-            |s| s.close_add_agent_wizard(),
-        ))
-        .child(el().grow(1.0));
-
-    if !showing_custom_cmd {
-        let activates_default = selected
-            .default_agent_slot()
-            .is_some_and(|slot| state.adds_default_agent_slot(slot));
-        footer = footer.child(pill_primary_btn(
-            "wizard-next-btn",
-            if activates_default {
-                "启用默认实例"
-            } else {
-                "下一步"
-            },
-            t,
-            |s| s.wizard_confirm_agent_type(),
-        ));
-    }
-
+    let activates_default = selected
+        .default_agent_slot()
+        .is_some_and(|slot| state.adds_default_agent_slot(slot));
+    let footer = footer.child(pill_primary_btn(
+        "wizard-next-btn",
+        if activates_default {
+            "启用默认实例"
+        } else {
+            "下一步"
+        },
+        t,
+        |s| s.wizard_confirm_agent_type(),
+    ));
     (body, footer)
 }
 
@@ -4730,7 +4810,7 @@ fn build_inline_custom_acp_form(state: &DesktopState, t: &PigcodeTheme) -> El {
             .w_full()
             .center_y()
             .child(
-                text("环境变量（Env / secretEnv，可选）")
+                text("环境变量（可选）")
                     .font(t.ty_caption)
                     .color(t.text_secondary)
                     .grow(1.0),
@@ -4757,12 +4837,11 @@ fn build_inline_custom_acp_form(state: &DesktopState, t: &PigcodeTheme) -> El {
         ));
     }
 
-    let mut form = col()
-        .key("settings-custom-acp-modal")
+    let fields = col()
         .w_full()
         .child(settings_flat_row(
             "显示名称",
-            "例如 Codex Internal / My Local Agent",
+            "用于侧栏和模型列表",
             settings_field_input(
                 Some(240.0),
                 8.0,
@@ -4777,7 +4856,7 @@ fn build_inline_custom_acp_form(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "可执行命令",
-            "可执行文件名或绝对路径（如 npx、uvx、codex-acp）",
+            "可执行文件名或绝对路径",
             settings_field_input(
                 Some(240.0),
                 8.0,
@@ -4791,8 +4870,8 @@ fn build_inline_custom_acp_form(state: &DesktopState, t: &PigcodeTheme) -> El {
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
-            "参数（Args）",
-            "空格分隔的参数，含空格参数请用双引号包裹",
+            "启动参数",
+            "含空格的参数请用双引号括起",
             settings_field_input(
                 Some(240.0),
                 8.0,
@@ -4818,51 +4897,22 @@ fn build_inline_custom_acp_form(state: &DesktopState, t: &PigcodeTheme) -> El {
                 |s| &mut s.settings.custom_acp.config_dir_edit,
             ),
             t,
-        ))
-        .child(hairline(t.hairline).w_full())
+        ));
+    let mut form = col()
+        .key("settings-custom-acp-modal")
+        .w_full()
+        .gap(12.0)
+        .child(super::settings::settings_group_card(fields, t))
         .child(env_section);
 
-    if let Some(probe) = &draft.probe_result {
+    if draft.error.is_none()
+        && !draft.probing
+        && let Some(probe) = &draft.probe_result
+    {
         form = form.child(build_probe_result_strip("draft", probe, true, t));
     }
-    if let Some(err) = &draft.error {
-        form = form.child(
-            row()
-                .w_full()
-                .pt(8.0)
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.danger))
-                .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
-        );
-    }
 
-    form.child(hairline(t.hairline).w_full()).child(
-        row()
-            .w_full()
-            .pt(10.0)
-            .gap(8.0)
-            .center_y()
-            .child(pill_secondary_btn(
-                "custom-acp-probe",
-                if draft.probing {
-                    "探测中…"
-                } else {
-                    "探测连接"
-                },
-                Some(&icons::REFRESH),
-                false,
-                t,
-                |s| s.probe_custom_acp_draft(),
-            ))
-            .child(el().grow(1.0))
-            .child(pill_primary_btn(
-                "custom-acp-save",
-                "保存自定义 ACP",
-                t,
-                |s| s.save_custom_acp_draft(),
-            )),
-    )
+    form
 }
 
 fn build_acp_registry_group(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -5302,4 +5352,79 @@ fn probe_capability_badges(probe: &AcpProbeResult) -> Vec<&'static str> {
         caps.push("图片输入");
     }
     caps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn compact_settings_version_menu_stays_with_its_trigger_when_resized() {
+        let mut state = DesktopState::default();
+        crate::scene_version_control_picker_light(&mut state);
+        let mut rt = Runtime::new(state, crate::view, (1360.0, 860.0), Env::new(false, 1.0));
+        for width in [1360.0, 1006.0, 960.0] {
+            rt.set_viewport((width, 620.0), 1.0);
+            for _ in 0..4 {
+                rt.frame(0.1);
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            for key in [
+                "agent-version-picker-popover",
+                "agent-version-picker-trigger",
+            ] {
+                let (rect, _) = rt.presented(key).unwrap();
+                assert!(
+                    rect[1] > 0.0 && rect[1] + rect[3] <= 620.0,
+                    "{key} {rect:?} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_settings_dialog_keeps_wizard_actions_visible() {
+        for (width, height) in [(960.0, 620.0), (1120.0, 740.0), (1360.0, 860.0)] {
+            let mut state = DesktopState::default();
+            crate::scene_m3_settings_custom_acp_light(&mut state);
+            let mut rt = Runtime::new(state, crate::view, (width, height), Env::new(false, 1.0));
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            let (early_panel, _) = rt.presented("add-agent-wizard-modal").unwrap();
+            rt.settle_all();
+            rt.frame(0.0);
+            let (panel, _) = rt.presented("add-agent-wizard-modal").unwrap();
+            assert!(early_panel[1] >= 23.5, "{early_panel:?}");
+            let (header, _) = rt.presented("add-agent-wizard-header").unwrap();
+            let (footer, _) = rt.presented("add-agent-wizard-footer").unwrap();
+            assert!(
+                panel[1] >= 23.5 && panel[1] + panel[3] <= height - 23.5,
+                "{panel:?}"
+            );
+            assert!(header[1] >= panel[1] - 0.5);
+            assert!(
+                footer[1] + footer[3] <= panel[1] + panel[3] + 0.5,
+                "{footer:?}"
+            );
+            assert!(footer[1] - header[1] - header[3] > 200.0);
+            for key in ["custom-acp-probe", "custom-acp-save", "custom-acp-feedback"] {
+                let (button, _) = rt.presented(key).unwrap();
+                assert!(
+                    button[1] >= footer[1] && button[1] + button[3] <= footer[1] + footer[3],
+                    "{key} {button:?}"
+                );
+            }
+            assert!(rt.find("new-instance-provider-bar").is_none());
+            let (x, y) = rt.find("wizard-more-sources-toggle").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+            assert!(!rt.state.settings.add_agent_wizard.more_sources_open);
+            assert!(rt.find("new-instance-provider-bar").is_some());
+            assert_eq!(rt.state.settings.custom_acp.command_edit.text, "npx");
+        }
+    }
 }

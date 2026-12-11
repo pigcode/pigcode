@@ -95,67 +95,76 @@ pub fn mount_onboarding_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 }
 
 fn build_onboarding_breadcrumb(current: OnboardingStep, t: &PigcodeTheme, cursor: Cursor) -> El {
-    let rank = step_rank(current);
     let steps = [
-        (OnboardingStep::Welcome, 0u8, "1 欢迎"),
-        (OnboardingStep::SetupAgent, 1u8, "2 确认 Agent"),
-        (OnboardingStep::AddProject, 2u8, "3 添加项目"),
+        (OnboardingStep::Welcome, "欢迎"),
+        (OnboardingStep::SetupAgent, "确认 Agent"),
+        (OnboardingStep::AddProject, "添加项目"),
     ];
-
     let mut bar = row()
         .key("onboarding-breadcrumb")
         .w_full()
-        .px(22.0)
+        .px(18.0)
         .pb(12.0)
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
         .flex_wrap();
 
-    for (idx, (step, step_idx, label)) in steps.into_iter().enumerate() {
+    let mut completed = true;
+    for (idx, (step, label)) in steps.into_iter().enumerate() {
         if idx > 0 {
-            bar = bar.child(text("›").font(t.ty_caption).color(t.text_muted));
+            bar = bar.child(el().size(18.0, 1.0).fill(t.hairline).a11y_hidden());
         }
-        let is_active = step_idx == rank;
-        let is_done = step_idx < rank;
-        let color = if is_active {
+        let active = current == step;
+        if active {
+            completed = false;
+        }
+        let ink = if active {
             t.text_primary
-        } else if is_done {
-            t.text_secondary
         } else {
-            t.text_muted
+            t.text_secondary
         };
-        let label_el = text(label).font(t.ty_caption).color(color);
-        if is_done {
-            bar = bar.child(instant_interactive(
-                el().key(format!("onboarding-crumb-{idx}"))
+        let marker = el()
+            .size(18.0, 18.0)
+            .radius(9.0)
+            .center()
+            .fill(if active { t.primary_bg } else { t.selected })
+            .a11y_hidden();
+        let marker = if completed {
+            marker.child(icon(&icons::CHECK, 11.0).color(t.success))
+        } else {
+            marker.child(
+                text((idx + 1).to_string())
+                    .font(t.ty_small)
+                    .color(if active {
+                        t.primary_fg
+                    } else {
+                        t.text_secondary
+                    }),
+            )
+        };
+        let mut crumb = row()
+            .key(format!("onboarding-crumb-{idx}"))
+            .center_y()
+            .gap(6.0)
+            .px(4.0)
+            .h(28.0)
+            .child(marker)
+            .child(text(label).font(t.ty_caption).color(ink));
+        if completed {
+            crumb = instant_interactive(
+                crumb
                     .role("button")
+                    .label(format!("返回{label}"))
                     .cursor(cursor)
-                    .px(6.0)
-                    .py(2.0)
                     .radius(6.0)
                     .hover(t.hover)
                     .press(t.selected)
-                    .on_press(move |s: &mut DesktopState| s.onboarding_go_to_step(step))
-                    .child(label_el),
-            ));
-        } else {
-            bar = bar.child(
-                el().key(format!("onboarding-crumb-{idx}"))
-                    .px(4.0)
-                    .py(2.0)
-                    .child(label_el),
+                    .on_press(move |s: &mut DesktopState| s.onboarding_go_to_step(step)),
             );
         }
+        bar = bar.child(crumb);
     }
     bar
-}
-
-const fn step_rank(step: OnboardingStep) -> u8 {
-    match step {
-        OnboardingStep::Welcome => 0,
-        OnboardingStep::SetupAgent => 1,
-        OnboardingStep::AddProject => 2,
-    }
 }
 
 fn build_step_welcome(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
@@ -165,7 +174,13 @@ fn build_step_welcome(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
             .py(10.0)
             .gap(12.0)
             .center_y()
-            .child(icon(glyph, 16.0).color(t.text_secondary))
+            .child(
+                el().size(32.0, 32.0)
+                    .radius(9.0)
+                    .center()
+                    .fill(t.field_bg)
+                    .child(icon(glyph, 17.0).color(t.text_secondary)),
+            )
             .child(
                 col()
                     .grow(1.0)
@@ -208,7 +223,7 @@ fn build_step_welcome(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
         .w_full()
         .gap(6.0)
         .child(
-            text("在单一原生工作台中驱动本机与远程主机上的编码 Agent，完整掌控会话、变更审阅、检查点与内嵌终端。")
+            text("在一个窗口里管理本机和远程主机上的编程任务。")
                 .font(t.ty_ui)
                 .color(t.text_secondary)
                 .wrap(),
@@ -216,20 +231,20 @@ fn build_step_welcome(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
         .child(el().h(4.0))
         .child(feature_row(
             &icons::HOST_NODE,
-            "本地主机驱动",
-            "会话历史、检查点与工作区文件留在你的主机上，凭据永不上传至中继。",
+            "项目留在你的主机上",
+            "在工作台查看会话、审阅改动，或从检查点恢复文件。",
         ))
         .child(hairline(t.hairline).w_full())
         .child(feature_row(
             &icons::BOT,
-            "多 Agent 并发实例",
-            "在同一窗口并行管理 Claude、Codex、Antigravity 与 OpenCode 等多账号隔离实例。",
+            "同时使用多个 Agent",
+            "为不同任务选择模型和账号，分别跟进运行进度。",
         ))
         .child(hairline(t.hairline).w_full())
         .child(feature_row(
             &icons::SMARTPHONE,
-            "手机端远程协同",
-            "配置端到端加密中继后即可生成手机配对邀请，配对完成后支持局域网直连或中继访问、审批执行与离线推送。",
+            "在手机上跟进",
+            "配对后，离开电脑也能查看会话、处理审批和接收通知。",
         ))
         .child(hairline(t.hairline).w_full())
         .child(status_strip);
@@ -372,12 +387,10 @@ fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
     if state.settings.agents.is_empty() {
         list_col = list_col.child(
             el().w_full().py(20.0).child(
-                text(
-                    "暂无已发现的 Agent 实例，点击下方「前往 Agent 设置」可快速安装或自定义接入。",
-                )
-                .font(t.ty_caption)
-                .color(t.text_muted)
-                .wrap(),
+                text("未找到可用的 Agent。你可以前往 Agent 设置添加。")
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
             ),
         );
     } else {
@@ -513,7 +526,7 @@ fn build_step_add_project(state: &DesktopState, t: &PigcodeTheme, cursor: Cursor
         .w_full()
         .gap(12.0)
         .child(
-            text("添加一个本地代码目录到本机主机，Pigcode 将自动识别 Git 分支与工作区文件树，准备就绪后即可直接对话。")
+            text("选择项目文件夹后，Pigcode 会读取文件列表和 Git 分支。")
                 .font(t.ty_ui)
                 .color(t.text_secondary)
                 .wrap(),
@@ -535,7 +548,7 @@ fn build_step_add_project(state: &DesktopState, t: &PigcodeTheme, cursor: Cursor
     if state.projects.is_empty() {
         body = body.child(hairline(t.hairline).w_full()).child(
             el().w_full().py(10.0).child(
-                text("尚未添加项目。你也可以先点击「进入工作台」，之后随时在左侧栏添加本地或远程主机项目。")
+                text("也可以先进入工作台，稍后从侧栏添加本地或远程项目。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
                     .wrap(),
@@ -586,13 +599,6 @@ fn build_step_add_project(state: &DesktopState, t: &PigcodeTheme, cursor: Cursor
         .w_full()
         .center_y()
         .gap(8.0)
-        .child(quiet_text_btn(
-            "onboarding-later-btn",
-            "稍后再说",
-            t.text_secondary,
-            t,
-            |s| s.complete_onboarding(),
-        ))
         .child(el().grow(1.0))
         .child(pill_secondary_btn(
             "onboarding-prev-3-btn",

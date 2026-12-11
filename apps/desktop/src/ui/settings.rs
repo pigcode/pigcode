@@ -2302,14 +2302,18 @@ pub(crate) fn mount_settings_modal(
         ))
         .a11y_hidden();
 
-    let dialog_box = el()
+    let dialog_box = col()
         .key(dialog_key)
         .role("dialog")
         .w(width)
         .max_w(width)
         .max_h(760.0)
+        .min_h(0.0)
+        .shrink()
+        .instant_changes()
         .radius(14.0)
-        .fill(t.elevated_bg)
+        // Window glass must not let the underlying conversation show through form fields.
+        .fill(t.elevated_bg.alpha(1.0))
         .border(0.5, t.hairline)
         .box_shadow(t.overlay_shadow_ambient)
         .clip_rounded(14.0)
@@ -2318,6 +2322,8 @@ pub(crate) fn mount_settings_modal(
             col()
                 .w_full()
                 .max_h(760.0)
+                .min_h(0.0)
+                .shrink()
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
