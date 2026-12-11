@@ -1,11 +1,10 @@
 //! Append-only `thread_events` log with atomic `thread_items` projection and pure `seq` cursor pagination.
 
 use pigcode_protocol::{PROTOCOL_VERSION, RunId, ThreadEvent, ThreadEventPayload, ThreadId};
-use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
 use super::items::{ItemAttribution, ThreadItem, project_event_in_tx};
-use super::threads::ensure_thread_exists_conn;
 use super::{StorageError, StorageHandle, i64_to_u64, map_sqlite_err, now_utc_iso8601, u64_to_i64};
 
 /// Default page size for pure `seq` event pagination.
@@ -210,7 +209,7 @@ pub(crate) fn get_event_conn(
     seq: u64,
 ) -> Result<Option<ThreadEvent>, StorageError> {
     let seq_i64 = u64_to_i64(seq, "thread_events.seq")?;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT seq, thread_id, run_id, payload_json, created_at
          FROM thread_events
          WHERE seq = ?1",
@@ -226,12 +225,18 @@ pub(crate) fn latest_seq_conn(
     conn: &Connection,
     thread_id: &ThreadId,
 ) -> Result<u64, StorageError> {
-    ensure_thread_exists_conn(conn, thread_id)?;
-    let max_seq: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(seq), 0) FROM thread_events WHERE thread_id = ?1",
-        params![thread_id.0],
-        |row| row.get(0),
-    )?;
+    // Distinguish a missing thread from one with no events in the same indexed read.
+    let max_seq = conn
+        .prepare_cached(
+            "SELECT COALESCE((SELECT MAX(seq) FROM thread_events WHERE thread_id = t.id), 0)
+         FROM threads t WHERE t.id = ?1",
+        )?
+        .query_row(params![thread_id.0], |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "thread",
+            id: thread_id.0.clone(),
+        })?;
     i64_to_u64(max_seq, "thread_events.latest_seq")
 }
 
@@ -239,99 +244,117 @@ pub(crate) fn query_events_conn(
     conn: &Connection,
     query: ThreadEventsQuery,
 ) -> Result<ThreadEventsPage, StorageError> {
-    ensure_thread_exists_conn(conn, &query.thread_id)?;
-
     let limit = query
         .limit
         .unwrap_or(DEFAULT_EVENTS_LIMIT)
         .clamp(1, MAX_EVENTS_LIMIT) as usize;
-    let fetch_limit = (limit + 1) as i64;
+    let fetch_limit = limit as i64;
     let latest_seq = latest_seq_conn(conn, &query.thread_id)?;
 
-    let mut events = Vec::with_capacity(limit + 1);
-    let reverse_result;
-
-    match (query.after_seq, query.before_seq) {
-        // Forward catch-up: strictly newer than `after_seq`.
-        (Some(after_seq), None) => {
-            reverse_result = false;
-            let after_i64 = u64_to_i64(after_seq, "after_seq")?;
-            let mut stmt = conn.prepare(
+    let mut stmt;
+    let reverse_result = query.after_seq.is_none();
+    let mut rows = match (query.after_seq, query.before_seq) {
+        (Some(after), Some(before)) if after >= before => {
+            return Ok(ThreadEventsPage {
+                events: Vec::new(),
+                latest_seq,
+                has_more: false,
+            });
+        }
+        (Some(after), Some(before)) => {
+            stmt = conn.prepare_cached(
+                "SELECT seq, thread_id, run_id, payload_json, created_at
+                 FROM thread_events
+                 WHERE thread_id = ?1 AND seq > ?2 AND seq < ?3
+                 ORDER BY seq ASC LIMIT ?4",
+            )?;
+            stmt.query(params![
+                query.thread_id.0,
+                u64_to_i64(after, "after_seq")?,
+                u64_to_i64(before, "before_seq")?,
+                fetch_limit
+            ])?
+        }
+        (Some(after), None) => {
+            stmt = conn.prepare_cached(
                 "SELECT seq, thread_id, run_id, payload_json, created_at
                  FROM thread_events
                  WHERE thread_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC
-                 LIMIT ?3",
+                 ORDER BY seq ASC LIMIT ?3",
             )?;
-            let mut rows = stmt.query(params![query.thread_id.0, after_i64, fetch_limit])?;
-            while let Some(row) = rows.next()? {
-                events.push(row_to_event(row)?);
-            }
+            stmt.query(params![
+                query.thread_id.0,
+                u64_to_i64(after, "after_seq")?,
+                fetch_limit
+            ])?
         }
-        // Backward history scroll: strictly older than `before_seq`, returned in ascending order.
-        (None, Some(before_seq)) => {
-            reverse_result = true;
-            let before_i64 = u64_to_i64(before_seq, "before_seq")?;
-            let mut stmt = conn.prepare(
+        (None, Some(before)) => {
+            stmt = conn.prepare_cached(
                 "SELECT seq, thread_id, run_id, payload_json, created_at
                  FROM thread_events
                  WHERE thread_id = ?1 AND seq < ?2
-                 ORDER BY seq DESC
-                 LIMIT ?3",
+                 ORDER BY seq DESC LIMIT ?3",
             )?;
-            let mut rows = stmt.query(params![query.thread_id.0, before_i64, fetch_limit])?;
-            while let Some(row) = rows.next()? {
-                events.push(row_to_event(row)?);
-            }
+            stmt.query(params![
+                query.thread_id.0,
+                u64_to_i64(before, "before_seq")?,
+                fetch_limit
+            ])?
         }
-        // Initial tail: most recent `limit` events, returned in ascending order.
         (None, None) => {
-            reverse_result = true;
-            let mut stmt = conn.prepare(
+            stmt = conn.prepare_cached(
                 "SELECT seq, thread_id, run_id, payload_json, created_at
                  FROM thread_events
                  WHERE thread_id = ?1
-                 ORDER BY seq DESC
-                 LIMIT ?2",
+                 ORDER BY seq DESC LIMIT ?2",
             )?;
-            let mut rows = stmt.query(params![query.thread_id.0, fetch_limit])?;
-            while let Some(row) = rows.next()? {
-                events.push(row_to_event(row)?);
-            }
+            stmt.query(params![query.thread_id.0, fetch_limit])?
         }
-        // Bounded window: `after_seq < seq < before_seq` in ascending order.
-        (Some(after_seq), Some(before_seq)) => {
-            reverse_result = false;
-            if after_seq < before_seq {
-                let after_i64 = u64_to_i64(after_seq, "after_seq")?;
-                let before_i64 = u64_to_i64(before_seq, "before_seq")?;
-                let mut stmt = conn.prepare(
-                    "SELECT seq, thread_id, run_id, payload_json, created_at
-                     FROM thread_events
-                     WHERE thread_id = ?1 AND seq > ?2 AND seq < ?3
-                     ORDER BY seq ASC
-                     LIMIT ?4",
-                )?;
-                let mut rows = stmt.query(params![
-                    query.thread_id.0,
-                    after_i64,
-                    before_i64,
-                    fetch_limit
-                ])?;
-                while let Some(row) = rows.next()? {
-                    events.push(row_to_event(row)?);
-                }
-            }
-        }
-    }
+    };
 
-    let has_more = events.len() > limit;
-    if has_more {
-        events.truncate(limit);
+    let mut events = Vec::with_capacity(limit);
+    while let Some(row) = rows.next()? {
+        events.push(row_to_event(row)?);
     }
     if reverse_result {
         events.reverse();
     }
+
+    // Only read the requested payloads. The thread tip covers forward catch-up.
+    // For a full history page or bounded window, look up one key in the
+    // (thread_id, seq) index without fetching a potentially large JSON blob.
+    let has_more = if events.len() < limit {
+        false
+    } else if reverse_result {
+        conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM thread_events WHERE thread_id = ?1 AND seq < ?2)",
+        )?
+        .query_row(
+            params![
+                query.thread_id.0,
+                u64_to_i64(events[0].seq, "thread_events.seq")?
+            ],
+            |row| row.get(0),
+        )?
+    } else {
+        let last_seq = events[limit - 1].seq;
+        if let Some(before) = query.before_seq {
+            conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM thread_events
+                 WHERE thread_id = ?1 AND seq > ?2 AND seq < ?3)",
+            )?
+            .query_row(
+                params![
+                    query.thread_id.0,
+                    u64_to_i64(last_seq, "thread_events.seq")?,
+                    u64_to_i64(before, "before_seq")?
+                ],
+                |row| row.get(0),
+            )?
+        } else {
+            last_seq < latest_seq
+        }
+    };
 
     Ok(ThreadEventsPage {
         events,
@@ -428,5 +451,78 @@ impl StorageHandle {
             limit,
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::db::open_connection;
+
+    #[test]
+    fn pagination_does_not_decode_the_lookahead_row() {
+        let conn = open_connection(std::path::Path::new(":memory:")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, root_path, name, created_at) VALUES ('p','/tmp/p','p','now');
+             INSERT INTO threads (id, project_id, title, default_agent_id, permission_mode, created_at, updated_at)
+             VALUES ('t','p','t','test','workspace','now','now');",
+        ).unwrap();
+        assert_eq!(latest_seq_conn(&conn, &ThreadId("t".into())).unwrap(), 0);
+        assert!(matches!(
+            latest_seq_conn(&conn, &ThreadId("missing".into())),
+            Err(StorageError::NotFound { .. })
+        ));
+        let json = serde_json::to_string(&ThreadEventPayload::Reasoning {
+            text: "visible".into(),
+            parent_tool_use_id: None,
+        })
+        .unwrap();
+        // A damaged middle event should fail its own page, never either adjacent one.
+        for (seq, data) in [(10, json.as_str()), (20, "{"), (30, json.as_str())] {
+            conn.execute(
+                "INSERT INTO thread_events (seq,thread_id,kind,payload_json,created_at)
+                 VALUES (?1,'t','reasoning',?2,'now')",
+                params![seq, data],
+            )
+            .unwrap();
+        }
+        let page = |after_seq, before_seq| {
+            query_events_conn(
+                &conn,
+                ThreadEventsQuery {
+                    thread_id: ThreadId("t".into()),
+                    after_seq,
+                    before_seq,
+                    limit: Some(1),
+                },
+            )
+        };
+        for (after, before, expected) in [
+            (None, None, 30),
+            (None, Some(31), 30),
+            (Some(0), None, 10),
+            (Some(0), Some(30), 10),
+        ] {
+            let p = page(after, before).unwrap();
+            assert!(p.has_more);
+            assert_eq!(p.latest_seq, 30);
+            assert_eq!(p.events.len(), 1);
+            assert_eq!(p.events[0].seq, expected);
+        }
+        assert!(matches!(
+            page(Some(10), Some(30)),
+            Err(StorageError::Serde(_))
+        ));
+        for (after, before, expected) in [
+            (None, Some(20), 10),
+            (Some(20), None, 30),
+            (Some(0), Some(20), 10),
+        ] {
+            let p = page(after, before).unwrap();
+            assert!(!p.has_more);
+            assert_eq!(p.events[0].seq, expected);
+        }
+        let empty = page(Some(30), Some(30)).unwrap();
+        assert!(empty.events.is_empty() && !empty.has_more);
     }
 }
