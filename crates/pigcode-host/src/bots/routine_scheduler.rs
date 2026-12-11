@@ -2609,6 +2609,7 @@ pub async fn migrate_legacy_desktop_schedules(
             default_agent_id: "claude".to_owned(),
             default_instance_id: None,
             default_model_id: None,
+            default_effort: None,
             permission_level: BotPermissionLevel::Workspace,
             linked_project_ids: valid_project_ids,
         };
@@ -3577,6 +3578,7 @@ mod tests {
                     default_agent_id: "mock".to_owned(),
                     default_instance_id: Some("mock-primary".to_owned()),
                     default_model_id: Some("mock-v1".to_owned()),
+                    default_effort: None,
                     permission_level: BotPermissionLevel::Workspace,
                     linked_project_ids: Vec::new(),
                 })
@@ -3650,6 +3652,7 @@ mod tests {
                 default_agent_id: "mock".to_owned(),
                 default_instance_id: Some("mock-primary".to_owned()),
                 default_model_id: Some("mock-v1".to_owned()),
+                default_effort: None,
                 permission_level: BotPermissionLevel::Ask,
                 linked_project_ids: Vec::new(),
             })
@@ -6033,6 +6036,7 @@ mod tests {
                 default_agent_id: "acp".to_owned(),
                 default_instance_id: Some("codex-acp".to_owned()),
                 default_model_id: Some("gpt-5.3-codex".to_owned()),
+                default_effort: None,
                 permission_level: BotPermissionLevel::Workspace,
                 linked_project_ids: Vec::new(),
             })

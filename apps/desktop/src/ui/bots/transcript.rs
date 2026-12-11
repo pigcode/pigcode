@@ -39,22 +39,20 @@ pub fn build_bot_im_transcript(
     crate::ui::transcript::mount_user_message_menu(state, false, t, layer);
 
     let full_width = state.appearance.full_width_page;
-    let stage_w = if state.transcript_stage_width > 200.0 {
-        state.transcript_stage_width
+    let stage_w = crate::ui::transcript::effective_transcript_stage_width(state);
+    let padding = if stage_w < 500.0 { 12.0 } else { 24.0 };
+    let available = (stage_w - 2.0 * padding - 2.0).max(1.0);
+    let column_w = if full_width {
+        available
     } else {
-        760.0
-    };
-    let col_max_w = if full_width {
-        (stage_w - 48.0).max(420.0)
-    } else {
-        TRANSCRIPT_DOCK_W
+        available.min(TRANSCRIPT_DOCK_W)
     };
     let bot_bubble_max_w = if full_width {
-        (col_max_w * 0.78).max(BOT_BUBBLE_MAX_W)
+        (column_w * 0.82).max(BOT_BUBBLE_MAX_W).min(column_w)
     } else {
-        BOT_BUBBLE_MAX_W.min((col_max_w - 32.0).max(280.0))
+        column_w.min(BOT_BUBBLE_MAX_W)
     };
-    let user_bubble_max_w = USER_BUBBLE_MAX_W.min((col_max_w - 48.0).max(260.0));
+    let user_bubble_max_w = (column_w * 0.86).min(USER_BUBBLE_MAX_W);
 
     let mut column = col()
         .key("bot-im-transcript-column")
@@ -145,7 +143,7 @@ pub fn build_bot_im_transcript(
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .px(24.0)
+        .px(padding)
         .pt(8.0)
         .pb(16.0)
         .items_center()
@@ -257,7 +255,10 @@ fn build_bot_welcome_stage(
 
     let mut welcome_card = col()
         .key("bot-welcome-card")
-        .max_w(max_w.min(520.0))
+        .w(max_w.min(520.0))
+        .max_w(max_w)
+        .min_w(0.0)
+        .shrink()
         .px(16.0)
         .py(13.0)
         .gap(10.0)
@@ -302,13 +303,16 @@ fn build_bot_welcome_stage(
             "给我创建一个定时巡检例程",
             "介绍一下你的职责边界与工作方式",
         ];
-        let mut chips = row().w_full().gap(6.0).flex_wrap();
+        let mut chips = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
         for (idx, prompt) in starters.iter().enumerate() {
             let prompt_owned = (*prompt).to_owned();
             chips = chips.child(instant_interactive(
                 el().key(format!("bot-welcome-starter-{idx}"))
                     .role("button")
                     .label(prompt_owned.clone())
+                    .max_w((max_w.min(520.0) - 32.0).max(1.0))
+                    .min_w(0.0)
+                    .shrink()
                     .cursor(t.interactive_cursor())
                     .px(10.0)
                     .py(5.5)
@@ -320,7 +324,12 @@ fn build_bot_welcome_stage(
                     .on_press(move |s: &mut DesktopState| {
                         s.send_bot_starter_prompt(prompt_owned.clone());
                     })
-                    .child(text(*prompt).font(t.ty_caption).color(t.text_primary)),
+                    .child(
+                        text(*prompt)
+                            .font(t.ty_caption)
+                            .color(t.text_primary)
+                            .wrap(),
+                    ),
             ));
         }
 
@@ -359,6 +368,9 @@ fn build_bot_welcome_stage(
     if dismissed {
         let mut ready_bubble = el()
             .key("bot-welcome-ready-bubble")
+            .max_w(max_w)
+            .min_w(0.0)
+            .shrink()
             .px(15.0)
             .py(10.0)
             .radius(18.0)
@@ -394,7 +406,7 @@ fn build_bot_user_row(
     let mut bubble = col()
         .key(format!("bot-user-bubble-{}", turn.key))
         .max_w(max_w)
-        .min_w(44.0)
+        .min_w(0.0)
         .shrink()
         .px(14.0)
         .py(9.5)
@@ -655,6 +667,8 @@ fn build_bot_assistant_row(
         let mut bubble = if compact_plain {
             el().key(format!("bot-msg-bubble-{}", turn.key))
                 .max_w(bubble_max_w)
+                .min_w(0.0)
+                .shrink()
                 .px(15.0)
                 .py(10.0)
                 .radius(18.0)
@@ -663,10 +677,11 @@ fn build_bot_assistant_row(
                     text(answer_text.to_owned())
                         .font(t.ty_cv_ui)
                         .color(t.text_primary)
+                        .wrap()
                         .selectable(true),
                 )
         } else {
-            let inner_w = (bubble_max_w - 32.0).max(220.0);
+            let inner_w = (bubble_max_w - 32.0).max(1.0);
             let md = render_styled_markdown(
                 format!("bot-md-{}-{}", thread_id.0, turn.key),
                 answer_text,
@@ -678,7 +693,8 @@ fn build_bot_assistant_row(
             col()
                 .key(format!("bot-msg-bubble-{}", turn.key))
                 .max_w(bubble_max_w)
-                .min_w(120.0)
+                .min_w(0.0)
+                .shrink()
                 .px(16.0)
                 .py(12.0)
                 .radius(18.0)
@@ -704,6 +720,8 @@ fn build_bot_assistant_row(
         let mut bubble = el()
             .key(format!("bot-msg-bubble-{}", turn.key))
             .max_w(bubble_max_w)
+            .min_w(0.0)
+            .shrink()
             .px(14.0)
             .py(10.0)
             .radius(18.0)
@@ -1030,6 +1048,8 @@ fn build_bot_assistant_row(
             row()
                 .key(format!("bot-turn-notice-{}", notice.key))
                 .max_w(bubble_max_w)
+                .min_w(0.0)
+                .shrink()
                 .px(11.0)
                 .py(7.0)
                 .gap(6.0)
@@ -1072,6 +1092,8 @@ fn build_live_thinking_bubble(
     let mut bubble = row()
         .key("bot-live-thinking-bubble")
         .max_w(max_w)
+        .min_w(0.0)
+        .shrink()
         .px(14.0)
         .py(9.5)
         .gap(8.0)
@@ -1156,6 +1178,8 @@ fn build_agent_step_list(turn: &ProjectedTurn, max_w: f32, t: &PigcodeTheme) -> 
         .key(format!("bot-step-list-{}", turn.key))
         .w_full()
         .max_w(max_w)
+        .min_w(0.0)
+        .shrink()
         .max_h(220.0)
         .pl(12.0)
         .pr(6.0)
@@ -1777,8 +1801,7 @@ fn build_bot_turn_error_card(
                         s.open_settings(SettingsSection::Agents);
                     }
                     BotErrorNavAction::OpenBotSettings => {
-                        s.bots.drawer_open = true;
-                        s.bots.drawer_page = BotDrawerPage::Root;
+                        s.open_bot_drawer_page(BotDrawerPage::Root);
                     }
                 })
                 .child(text(btn_label).font(t.ty_small).color(t.text_secondary)),
@@ -1792,6 +1815,8 @@ fn build_bot_turn_error_card(
     row()
         .key(format!("bot-turn-error-{}", turn.key))
         .max_w(bubble_max_w)
+        .min_w(0.0)
+        .shrink()
         .px(12.0)
         .py(9.5)
         .gap(8.0)

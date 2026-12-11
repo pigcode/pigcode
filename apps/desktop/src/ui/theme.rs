@@ -1045,7 +1045,12 @@ impl PigcodeTheme {
         } else {
             blend_rgb(bg_rgb, (0xFF, 0xFF, 0xFF), 0.35)
         };
-        let elevated_bg = hex_rgb(elevated_rgb.0, elevated_rgb.1, elevated_rgb.2);
+        let elevated_bg = hex_rgba(
+            elevated_rgb.0,
+            elevated_rgb.1,
+            elevated_rgb.2,
+            if window_glass { 0.94 } else { 1.0 },
+        );
 
         let field_rgb = if is_default_surfaces {
             if dark {
@@ -1057,7 +1062,12 @@ impl PigcodeTheme {
         } else {
             blend_rgb(bg_rgb, fg_rgb, 0.04)
         };
-        let field_bg = hex_rgb(field_rgb.0, field_rgb.1, field_rgb.2);
+        let field_bg = hex_rgba(
+            field_rgb.0,
+            field_rgb.1,
+            field_rgb.2,
+            if window_glass { 0.60 } else { 1.0 },
+        );
 
         let container_bg = if window_glass {
             if dark {
@@ -1081,6 +1091,12 @@ impl PigcodeTheme {
         };
         let pane_bg = if window_glass {
             Color::TRANSPARENT
+        } else {
+            content_bg
+        };
+        // Structural panes expose the window material; nested controls add a tinted surface.
+        let content_bg = if window_glass {
+            content_bg.alpha(if dark { 0.54 } else { 0.65 })
         } else {
             content_bg
         };
@@ -1779,7 +1795,7 @@ impl PigcodeTheme {
             .table_min_column(80.0)
             .table_row_hover(None)
             .table_margin(12.0, 16.0)
-            .text_width(text_width.max(240.0))
+            .text_width(text_width.max(1.0))
             .wide_fade(0.0)
             .table_fade(0.0)
             .table_scroll_bar(self.hairline, self.control_border)

@@ -812,6 +812,7 @@ pub struct NewBotWithHome {
     pub default_agent_id: String,
     pub default_instance_id: Option<String>,
     pub default_model_id: Option<String>,
+    pub default_effort: Option<String>,
     pub permission_level: BotPermissionLevel,
     pub avatar: BotAvatarConfig,
     pub linked_project_ids: Vec<ProjectId>,
@@ -878,6 +879,7 @@ pub struct BotTaskRecord {
     pub hold_reason: Option<String>,
     pub routine_id: Option<BotRoutineId>,
     pub is_archived_topic: bool,
+    pub has_conversation: bool,
     pub silent_unread: bool,
     pub read_seq: u64,
     pub latest_seq: u64,
@@ -909,6 +911,7 @@ impl BotTaskRecord {
             worktree_id: self.worktree_id,
             routine_id: self.routine_id,
             is_archived_topic: self.is_archived_topic,
+            has_conversation: self.has_conversation,
             unread,
             updated_at: self.updated_at,
         }
@@ -1367,7 +1370,10 @@ const BOT_TASK_SELECT_COLUMNS: &str = "
     t.updated_at,
     t.archived_at,
     COALESCE(t.is_archived_topic, 0) AS is_archived_topic,
-    t.parent_thread_id
+    t.parent_thread_id,
+    (t.last_run_id IS NOT NULL OR COALESCE(t.task_state, 'idle') IN ('running', 'queued') OR EXISTS (
+        SELECT 1 FROM thread_events e WHERE e.thread_id = t.id AND e.kind IN ('message-user', 'message-assistant')
+    )) AS has_conversation
 ";
 
 fn row_to_bot_task_record(row: &Row<'_>) -> Result<BotTaskRecord, StorageError> {
@@ -1413,6 +1419,7 @@ fn row_to_bot_task_record(row: &Row<'_>) -> Result<BotTaskRecord, StorageError> 
         hold_reason: row.get(8)?,
         routine_id,
         is_archived_topic,
+        has_conversation: row.get(18)?,
         silent_unread: i64_to_bool(silent_unread_raw, "threads.silent_unread")?,
         read_seq: i64_to_u64(read_seq_raw, "threads.read_seq")?,
         latest_seq: i64_to_u64(latest_seq_raw, "thread_events.latest_seq")?,
@@ -1710,7 +1717,7 @@ pub(crate) fn create_bot_with_home_in_tx(
             created_at, updated_at, archived_at
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
-            ?7, ?8, ?9, NULL,
+            ?7, ?8, ?9, ?19,
             '[]', ?10, NULL,
             ?11, '[]',
             ?12, ?13, ?14,
@@ -1737,6 +1744,7 @@ pub(crate) fn create_bot_with_home_in_tx(
             memory_mode_to_str(BotMemoryMode::default()),
             notify_policy_json,
             now,
+            input.default_effort,
         ],
     )
     .map_err(|err| map_sqlite_err(err, "bot"))?;
@@ -5085,6 +5093,7 @@ mod tests {
             default_agent_id: "claude".to_owned(),
             default_instance_id: Some("claude-primary".to_owned()),
             default_model_id: Some("claude-sonnet-4-5".to_owned()),
+            default_effort: None,
             permission_level: BotPermissionLevel::Workspace,
             avatar: BotAvatarConfig {
                 accent_hex: Some("#4f46e5".to_owned()),
@@ -7557,6 +7566,7 @@ mod tests {
                 default_agent_id: "claude".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Ask,
                 home_dir: "/tmp/pigcode-legacy-topic-qa".into(),
                 linked_project_ids: Vec::new(),

@@ -2800,6 +2800,7 @@ final class BotCreateParams {
   const BotCreateParams({
     this.avatar = const BotAvatarConfig(),
     required this.defaultAgentId,
+    this.defaultEffort,
     this.defaultInstanceId,
     this.defaultModelId,
     this.description = '',
@@ -2815,6 +2816,7 @@ final class BotCreateParams {
     return BotCreateParams(
       avatar: readOptionalJsonModel(json, 'avatar', BotAvatarConfig.fromJson) ?? const BotAvatarConfig(),
       defaultAgentId: readJsonString(json, 'defaultAgentId'),
+      defaultEffort: readOptionalJsonString(json, 'defaultEffort'),
       defaultInstanceId: readOptionalJsonString(json, 'defaultInstanceId'),
       defaultModelId: readOptionalJsonString(json, 'defaultModelId'),
       description: readOptionalJsonString(json, 'description') ?? '',
@@ -2829,6 +2831,7 @@ final class BotCreateParams {
 
   final BotAvatarConfig avatar;
   final String defaultAgentId;
+  final String? defaultEffort;
   final String? defaultInstanceId;
   final String? defaultModelId;
   final String description;
@@ -2842,6 +2845,7 @@ final class BotCreateParams {
   Map<String, Object?> toJson() => <String, Object?>{
         'avatar': avatar.toJson(),
         'defaultAgentId': defaultAgentId,
+        if (defaultEffort != null) 'defaultEffort': defaultEffort,
         if (defaultInstanceId != null) 'defaultInstanceId': defaultInstanceId,
         if (defaultModelId != null) 'defaultModelId': defaultModelId,
         'description': description,
@@ -2859,6 +2863,7 @@ final class BotCreateParams {
       (other is BotCreateParams &&
           avatar == other.avatar &&
           defaultAgentId == other.defaultAgentId &&
+          defaultEffort == other.defaultEffort &&
           defaultInstanceId == other.defaultInstanceId &&
           defaultModelId == other.defaultModelId &&
           description == other.description &&
@@ -2873,6 +2878,7 @@ final class BotCreateParams {
   int get hashCode => Object.hash(
         avatar.hashCode,
         defaultAgentId.hashCode,
+        defaultEffort.hashCode,
         defaultInstanceId.hashCode,
         defaultModelId.hashCode,
         description.hashCode,
@@ -2885,7 +2891,7 @@ final class BotCreateParams {
       );
 
   @override
-  String toString() => 'BotCreateParams(avatar: $avatar, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, defaultModelId: $defaultModelId, description: $description, linkedProjectIds: $linkedProjectIds, name: $name, permissionLevel: $permissionLevel, requestId: $requestId, slug: $slug, title: $title)';
+  String toString() => 'BotCreateParams(avatar: $avatar, defaultAgentId: $defaultAgentId, defaultEffort: $defaultEffort, defaultInstanceId: $defaultInstanceId, defaultModelId: $defaultModelId, description: $description, linkedProjectIds: $linkedProjectIds, name: $name, permissionLevel: $permissionLevel, requestId: $requestId, slug: $slug, title: $title)';
 }
 
 final class BotCreateResult {

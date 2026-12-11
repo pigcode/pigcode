@@ -583,7 +583,7 @@ impl DesktopState {
                 result,
             } => {
                 let is_selected =
-                    self.bots.selected_bot.as_ref() == Some(&(host_id.clone(), bot_id));
+                    self.bots.selected_bot.as_ref() == Some(&(host_id.clone(), bot_id.clone()));
                 let matches_draft = draft_submit_gen == self.bots.side_task_draft_gen;
                 if is_selected && matches_draft {
                     self.bots.side_task_draft.submitting = false;
@@ -592,6 +592,17 @@ impl DesktopState {
                     Ok(task) => {
                         let tid = task.thread_id.clone();
                         let title = task.title.clone();
+                        if !is_selected {
+                            let tabs = self
+                                .bots
+                                .open_topics
+                                .entry((host_id.clone(), bot_id))
+                                .or_default();
+                            if !tabs.contains(&tid) {
+                                tabs.push(tid.clone());
+                            }
+                            self.persist_ui_prefs();
+                        }
                         self.store
                             .bots_mut()
                             .apply_event(&host_id, &HostEvent::BotTaskChanged { task });
@@ -1209,6 +1220,14 @@ impl DesktopState {
     /// Cleans up all Bots UI state scoped to a removed remote host.
     pub(crate) fn cleanup_removed_host_bots_state(&mut self, host_id: &HostId) {
         self.bots
+            .open_topics
+            .retain(|(owner, _), _| owner != host_id);
+        self.bots
+            .channel_read_at
+            .retain(|(owner, _), _| owner != host_id);
+        self.selected_bot_topics
+            .retain(|(owner, _), _| owner != host_id);
+        self.bots
             .item_reply_edits
             .retain(|(hid, _), _| hid != host_id);
         self.bots
@@ -1311,7 +1330,8 @@ impl DesktopState {
             .is_some_and(|(hid, _)| hid == host_id)
         {
             self.bots.selected_channel = None;
-            self.bots.channel_drawer_open = false;
+            self.channel_workbench.open = false;
+            self.channel_workbench.maximized = false;
             self.bots.channel_delete_confirm_open = false;
         }
         if self
@@ -2863,7 +2883,9 @@ impl DesktopState {
     /// Closes every mutually-exclusive Bot popover (archived threads, snooze menu, model pickers).
     pub fn close_all_bot_popovers(&mut self) {
         self.bots.create_draft.model_menu_open = false;
-        self.bots.archived_popover_open = false;
+        self.bots.create_menu_open = false;
+        self.bots.topic_tabs_menu_open = false;
+        self.bots.header_model_menu_open = false;
         self.bots.snooze_menu_item_id = None;
         self.bots.model_menu_open = false;
         self.bots.backup_model_menu_open = false;
@@ -2891,7 +2913,6 @@ impl DesktopState {
         self.bots.selected_bot = None;
         self.bots.active_side_thread_id = None;
         self.bot_workbench = None;
-        self.bots.drawer_open = false;
         self.bots.drawer_page = BotDrawerPage::Root;
         self.bots.delete_confirm_open = false;
         self.bots.delete_purge_files = false;
@@ -3410,7 +3431,8 @@ impl DesktopState {
             self.save_active_bot_thread_draft();
         }
         self.bots.selected_channel = None;
-        self.bots.channel_drawer_open = false;
+        self.channel_workbench.open = false;
+        self.channel_workbench.maximized = false;
         self.bots.channel_delete_confirm_open = false;
         self.bots.selected_bot = Some((host_id.clone(), bot_id.clone()));
         if changed {
@@ -3578,6 +3600,10 @@ impl DesktopState {
         }
         if let Some(key) = self.bots.selected_bot.clone() {
             if let Some(id) = &side_thread_id {
+                let tabs = self.bots.open_topics.entry(key.clone()).or_default();
+                if !tabs.contains(id) {
+                    tabs.push(id.clone());
+                }
                 self.selected_bot_topics.insert(key, id.clone());
             } else {
                 self.selected_bot_topics.remove(&key);
@@ -3624,6 +3650,48 @@ impl DesktopState {
                 after_seq,
             });
         }
+    }
+
+    pub(crate) fn select_bot_topic_from_list(&mut self, thread: Option<ThreadId>) {
+        let covered = self.workbench_uses_overlay() || self.current_workbench().maximized;
+        self.select_bot_thread(thread);
+        if covered && self.show_workbench() {
+            self.toggle_workbench();
+        }
+    }
+
+    /// Closing a tab affects the local tab strip. Sent conversations remain in the topic list.
+    pub(crate) fn close_bot_topic_tab(&mut self, thread: &ThreadId) {
+        let Some(key) = self.bots.selected_bot.clone() else {
+            return;
+        };
+        if self.bots.active_side_thread_id.as_ref() == Some(thread) {
+            self.select_bot_thread(None);
+        }
+        if let Some(tabs) = self.bots.open_topics.get_mut(&key) {
+            tabs.retain(|id| id != thread);
+        }
+        self.persist_ui_prefs();
+    }
+
+    pub(crate) fn bot_topic_has_conversation(&self, task: &BotTaskSummary) -> bool {
+        task.has_conversation
+            || self
+                .store
+                .thread(&task.thread_id)
+                .is_some_and(|thread| thread.last_run_id.is_some())
+            || self
+                .store
+                .timeline(&task.thread_id)
+                .is_some_and(|timeline| {
+                    timeline.events.iter().any(|event| {
+                        matches!(
+                            event.payload,
+                            ThreadEventPayload::MessageUser { .. }
+                                | ThreadEventPayload::MessageAssistant { .. }
+                        )
+                    })
+                })
     }
 
     pub(crate) fn retire_bot_topic_tools(&mut self, host: &HostId, bot: &BotId, thread: &ThreadId) {
@@ -3687,9 +3755,10 @@ impl DesktopState {
         }
         self.selected_bot_topics
             .remove(&(host.clone(), bot.clone()));
+        self.bots.open_topics.remove(&(host.clone(), bot.clone()));
     }
 
-    fn park_bot_workbench(&mut self) -> bool {
+    pub(crate) fn park_bot_workbench(&mut self) -> bool {
         self.bot_desktop_lease = None;
         let Some(mut pane) = self.bot_workbench.take() else {
             return false;
@@ -3709,7 +3778,12 @@ impl DesktopState {
 
     pub(super) fn open_bot_workbench(&mut self) {
         if self.bot_workbench_target().is_some() {
-            self.current_workbench_mut().open = true;
+            let panel = self.current_workbench_mut();
+            if panel.tabs.is_empty() {
+                panel.open_new_tab();
+            } else {
+                panel.open = true;
+            }
             return;
         }
         let Some((host_id, bot_id)) = self.bots.selected_bot.clone() else {
@@ -3720,7 +3794,11 @@ impl DesktopState {
         };
         let key = (host_id.clone(), bot_id.clone(), thread_id.clone());
         if let Some(mut existing) = self.bot_workbenches.remove(&key) {
-            existing.panel.open = true;
+            if existing.panel.tabs.is_empty() {
+                existing.panel.open_new_tab();
+            } else {
+                existing.panel.open = true;
+            }
             existing.panel.preferred_width = self.bot_workbench_width;
             self.bot_workbench = Some(existing);
             self.clamp_panes_to_content_width();
@@ -4435,6 +4513,7 @@ impl DesktopState {
                     worktree_id: None,
                     routine_id: None,
                     is_archived_topic: true,
+                    has_conversation: true,
                     unread: false,
                     updated_at: now.clone(),
                 };
@@ -4537,30 +4616,26 @@ impl DesktopState {
         }
     }
 
-    /// Toggles the collapsible right flat-hairline Bot Settings Drawer.
-    pub fn toggle_bot_drawer(&mut self) {
-        if (self.bot_workbench_target().is_none() && self.bots.drawer_open)
-            || self
+    pub fn bot_settings_open(&self) -> bool {
+        self.nav == PrimaryNav::Bots
+            && self.bots.selected_channel.is_none()
+            && self.show_workbench()
+            && self
                 .current_workbench()
                 .active_tab()
                 .is_some_and(|tab| tab.kind == WorkbenchTabKind::BotSettings)
-        {
-            self.bots.drawer_open = false;
-            if self.bot_workbench_target().is_some() {
-                self.current_workbench_mut().close_tab("tab:bot-settings");
-            }
-            self.close_all_bot_popovers();
-            self.bots.clear_confirmations();
-        } else {
-            self.open_bot_workbench_tool(WorkbenchTabKind::BotSettings);
-            self.bots.drawer_open = true;
-        }
     }
 
-    /// Navigates to an in-place sub-page inside the right Bot Settings Drawer, triggering lazy
-    /// loads for `SOUL.md`, `MEMORY.md`, `Routines`, or `Items`.
+    pub fn close_bot_settings(&mut self) {
+        if self.bot_settings_open() {
+            self.current_workbench_mut().close_tab("tab:bot-settings");
+        }
+        self.close_all_bot_popovers();
+        self.bots.clear_confirmations();
+    }
+
     pub fn open_bot_drawer_page(&mut self, page: BotDrawerPage) {
-        self.bots.drawer_open = true;
+        self.open_bot_workbench_tool(WorkbenchTabKind::BotSettings);
         self.bots.drawer_page = page;
         self.bots.clear_confirmations();
         self.close_all_bot_popovers();
@@ -4963,21 +5038,30 @@ impl DesktopState {
         instance_id: Option<String>,
         model_id: Option<String>,
     ) {
-        self.bots.model_menu_open = false;
-        let Some((host_id, bot_id)) = self.bots.selected_bot.clone() else {
+        let Some((host, bot)) = self.bots.selected_bot.clone() else {
             return;
         };
+        if self.selected_bot_summary().is_some_and(|summary| {
+            summary.default_agent_id == agent_id
+                && summary.default_instance_id == instance_id
+                && summary.default_model_id == model_id
+        }) {
+            return;
+        }
+        if let Some(mut detail) = self.selected_bot_detail().cloned() {
+            detail.summary.default_agent_id.clone_from(&agent_id);
+            detail.summary.default_instance_id.clone_from(&instance_id);
+            detail.summary.default_model_id.clone_from(&model_id);
+            detail.default_effort = None;
+            self.store.bots_mut().set_bot_detail(&host, detail);
+        }
         if self.host_bridge.is_some() {
-            let mut params = empty_bot_update(bot_id);
+            let mut params = empty_bot_update(bot);
             params.default_agent_id = Some(agent_id);
             params.default_instance_id = Some(instance_id);
             params.default_model_id = Some(model_id);
-            self.send_bot_update(host_id, params, None);
-        } else if let Some(mut detail) = self.store.bots().bot_detail(&host_id, &bot_id).cloned() {
-            detail.summary.default_agent_id = agent_id;
-            detail.summary.default_instance_id = instance_id;
-            detail.summary.default_model_id = model_id;
-            self.store.bots_mut().set_bot_detail(&host_id, detail);
+            params.default_effort = Some(None);
+            self.send_bot_update(host, params, None);
         }
     }
 
@@ -5315,6 +5399,7 @@ impl DesktopState {
             default_agent_id: agent.agent_id.clone(),
             default_instance_id: Some(agent.id.clone()),
             default_model_id: self.bot_create_model_id(agent),
+            default_effort: self.bots.create_draft.effort.clone(),
             permission_level: pigcode_protocol::BotPermissionLevel::Workspace,
             linked_project_ids: Vec::new(),
         };
@@ -5353,7 +5438,7 @@ impl DesktopState {
                     last_preview: Some("随时可以给我发消息，想做什么都行。".into()),
                     updated_at: now.clone(),
                 },
-                default_effort: None,
+                default_effort: params.default_effort,
                 backup_models: Vec::new(),
                 linked_project_ids: params.linked_project_ids,
                 excluded_folders: Vec::new(),
@@ -5486,6 +5571,38 @@ impl DesktopState {
         };
         self.close_all_bot_popovers();
         self.bots.dismiss_side_task_modal();
+        // A closed unsent draft can be reopened with + without becoming a history entry.
+        let key = (host_id.clone(), bot_id.clone());
+        let draft = self
+            .store
+            .bots()
+            .tasks_for_bot(&host_id, &bot_id)
+            .iter()
+            .find(|task| {
+                let draft_key = (host_id.clone(), bot_id.clone(), task.thread_id.clone());
+                task.state != BotTaskState::Archived
+                    && !self.bot_topic_has_conversation(task)
+                    && !self
+                        .bots
+                        .open_topics
+                        .get(&key)
+                        .is_some_and(|open| open.contains(&task.thread_id))
+                    && (self
+                        .bots
+                        .thread_drafts
+                        .get(&draft_key)
+                        .is_some_and(|draft| !draft.is_empty())
+                        || self
+                            .bots
+                            .failed_bot_sends
+                            .get(&draft_key)
+                            .is_some_and(|sends| !sends.is_empty()))
+            })
+            .map(|task| task.thread_id.clone());
+        if let Some(draft) = draft {
+            self.select_bot_thread(Some(draft));
+            return;
+        }
         self.submit_bot_topic(
             host_id,
             BotTaskCreateParams {
@@ -5526,6 +5643,7 @@ impl DesktopState {
                     .then(|| WorktreeId(format!("wt_{}", uuid::Uuid::new_v4().simple()))),
                 routine_id: None,
                 is_archived_topic: false,
+                has_conversation: !params.prompt.is_empty(),
                 unread: false,
                 updated_at: chrono::Utc::now().to_rfc3339(),
             };
@@ -6046,6 +6164,10 @@ impl DesktopState {
         let home_tid_code = ThreadId("th_bot_code_home".into());
         let side_tid_wt = ThreadId("th_bot_side_wt".into());
         let side_tid_ci = ThreadId("th_bot_side_ci".into());
+        self.bots.open_topics.insert(
+            (local_hid.clone(), bot_code_id.clone()),
+            vec![side_tid_wt.clone(), side_tid_ci.clone()],
+        );
         let side_tid_archived = ThreadId("th_bot_side_archived".into());
         let home_tid_ops = ThreadId("th_bot_ops_home".into());
         let home_tid_res = ThreadId("th_bot_res_home".into());
@@ -6222,6 +6344,7 @@ impl DesktopState {
                     worktree_id: Some(WorktreeId("wt_bot_clippy".into())),
                     routine_id: None,
                     is_archived_topic: false,
+                    has_conversation: true,
                     unread: true,
                     updated_at: "2026-12-06T09:36:00.000Z".into(),
                 },
@@ -6236,6 +6359,7 @@ impl DesktopState {
                     worktree_id: None,
                     routine_id: None,
                     is_archived_topic: false,
+                    has_conversation: true,
                     unread: false,
                     updated_at: "2026-12-06T09:10:00.000Z".into(),
                 },
@@ -6250,6 +6374,7 @@ impl DesktopState {
                     worktree_id: None,
                     routine_id: None,
                     is_archived_topic: false,
+                    has_conversation: true,
                     unread: false,
                     updated_at: "2026-12-04T18:20:00.000Z".into(),
                 },

@@ -414,7 +414,8 @@ impl DesktopState {
                             && self.store.bots().channel(&sel_h, &sel_c).is_none()
                         {
                             self.bots.selected_channel = None;
-                            self.bots.channel_drawer_open = false;
+                            self.channel_workbench.open = false;
+                            self.channel_workbench.maximized = false;
                             self.bots.channel_delete_confirm_open = false;
                         }
                     }
@@ -547,7 +548,8 @@ impl DesktopState {
                         == Some(&(host_id.clone(), channel_id.clone()))
                     {
                         self.bots.selected_channel = None;
-                        self.bots.channel_drawer_open = false;
+                        self.channel_workbench.open = false;
+                        self.channel_workbench.maximized = false;
                         self.bots.channel_delete_confirm_open = false;
                     }
                     self.request_bot_channel_list(host_id.clone());
@@ -2337,7 +2339,8 @@ impl DesktopState {
             && self.bots.selected_channel.as_ref() == Some(&(host_id.clone(), channel_id.clone()))
         {
             self.bots.selected_channel = None;
-            self.bots.channel_drawer_open = false;
+            self.channel_workbench.open = false;
+            self.channel_workbench.maximized = false;
             self.bots.channel_delete_confirm_open = false;
         }
         if removed || !affected_bot_ids.is_empty() {
@@ -2349,7 +2352,7 @@ impl DesktopState {
     /// broadcast arrives for the Bot currently open in `连接器与 Webhook`.
     pub(crate) fn on_bot_connector_host_event(&mut self, host_id: &HostId, bot_id: &BotId) {
         if self.host_bridge.is_some()
-            && self.bots.drawer_open
+            && self.bot_settings_open()
             && self.bots.drawer_page == BotDrawerPage::Connectors
             && self.bots.selected_bot.as_ref() == Some(&(host_id.clone(), bot_id.clone()))
         {
@@ -2416,6 +2419,9 @@ impl DesktopState {
     /// Selects a multi-Bot group channel, preserves per-thread & per-channel drafts, loads its
     /// latest chronological page, and syncs drawer fields.
     pub fn select_bot_channel(&mut self, host_id: HostId, channel_id: BotChannelId) {
+        if self.bots.create_draft.open {
+            self.bots.dismiss_create_bot_modal();
+        }
         if self.bots.selected_channel.is_none() {
             self.save_active_bot_thread_draft();
         } else {
@@ -2423,9 +2429,18 @@ impl DesktopState {
         }
         let changed =
             self.bots.selected_channel.as_ref() != Some(&(host_id.clone(), channel_id.clone()));
+        if let Some(at) = self
+            .store
+            .bots()
+            .channel(&host_id, &channel_id)
+            .and_then(|ch| ch.last_message_at.as_ref())
+        {
+            self.bots
+                .channel_read_at
+                .insert((host_id.clone(), channel_id.clone()), at.clone());
+        }
         self.bots.selected_channel = Some((host_id.clone(), channel_id.clone()));
-        self.bots.drawer_open = false;
-        self.bot_workbench = None;
+        self.park_bot_workbench();
         self.bots.channel_delete_confirm_open = false;
         self.bots.delete_confirm_open = false;
         self.bots.delete_purge_files = false;
@@ -2893,7 +2908,8 @@ impl DesktopState {
             });
         } else if let Some(ch) = self.store.bots().channel(&host_id, &channel_id).cloned() {
             self.bots.selected_channel = None;
-            self.bots.channel_drawer_open = false;
+            self.channel_workbench.open = false;
+            self.channel_workbench.maximized = false;
             self.bots.channel_delete_confirm_open = false;
             self.store.bots_mut().apply_event(
                 &host_id,

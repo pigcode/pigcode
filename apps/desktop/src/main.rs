@@ -3238,8 +3238,9 @@ fn configure_bots_scene(
     s.terminal_drawer_open = false;
     s.populate_sample_bots();
     s.open_bots_page();
-    s.bots.drawer_open = drawer_open;
-    s.bots.drawer_page = page;
+    if drawer_open {
+        s.open_bot_drawer_page(page);
+    }
 }
 
 fn scene_bots_collapsed_light(s: &mut DesktopState) {
@@ -3330,7 +3331,7 @@ fn scene_bots_channel_light(s: &mut DesktopState) {
         .map(|c| (c.host_id.clone(), c.id.clone()))
     {
         s.select_bot_channel(hid, cid);
-        s.bots.channel_drawer_open = true;
+        s.toggle_workbench();
     }
 }
 
@@ -3442,7 +3443,7 @@ fn scene_bots_channel_dark(s: &mut DesktopState) {
         .map(|c| (c.host_id.clone(), c.id.clone()))
     {
         s.select_bot_channel(hid, cid);
-        s.bots.channel_drawer_open = true;
+        s.toggle_workbench();
     }
 }
 
@@ -4559,8 +4560,7 @@ mod tests {
             true,
         );
 
-        // Glass mode makes pane fills transparent and container/settings cards translucent while
-        // keeping popovers/modals (`content_bg` & `elevated_bg`) strictly opaque.
+        // Chrome and controls share the native backdrop, with stronger tint for floating surfaces.
         assert_eq!(dark_solid.pane_bg.a, 1.0);
         assert_eq!(dark_solid.container_bg.a, 1.0);
         assert_eq!(dark_solid.settings_card_bg.a, 1.0);
@@ -4570,8 +4570,8 @@ mod tests {
         assert_eq!(dark_glass.pane_bg.a, 0.0);
         assert!(dark_glass.container_bg.a > 0.02 && dark_glass.container_bg.a < 0.20);
         assert!(dark_glass.settings_card_bg.a > 0.02 && dark_glass.settings_card_bg.a < 0.20);
-        assert_eq!(dark_glass.content_bg.a, 1.0);
-        assert_eq!(dark_glass.elevated_bg.a, 1.0);
+        assert!(dark_glass.content_bg.a < 1.0 && dark_glass.content_bg.a > 0.0);
+        assert!(dark_glass.elevated_bg.a < 1.0 && dark_glass.elevated_bg.a > 0.0);
 
         assert_eq!(light_glass.pane_bg.a, 0.0);
         assert!(light_glass.container_bg.a > 0.35 && light_glass.container_bg.a < 0.75);
@@ -4580,8 +4580,8 @@ mod tests {
             light_glass.composer_tray_bg.a > 0.03 && light_glass.composer_tray_bg.a < 0.15,
             "light glass new-thread composer outer tray must use a subtle translucent tint so it stays visible over frosted light container_bg"
         );
-        assert_eq!(light_glass.content_bg.a, 1.0);
-        assert_eq!(light_glass.elevated_bg.a, 1.0);
+        assert!(light_glass.content_bg.a < 1.0 && light_glass.content_bg.a > 0.0);
+        assert!(light_glass.elevated_bg.a < 1.0 && light_glass.elevated_bg.a > 0.0);
 
         // Mounted unified inner container always renders its dedicated top border rim, and
         // Settings -> 外观 exposes the primary `透明窗口` toggle (`appearance-window-glass-toggle`).
@@ -12738,9 +12738,14 @@ new file mode 100644
         rt.frame(0.0);
         rt.frame(0.3);
         assert!(rt.find("bot-settings-drawer").is_some());
-        let (chat, _) = rt.presented("bots-chat-pane").expect("chat under settings");
+        assert!(rt.state.workbench_uses_overlay());
+        assert!(rt.find("bot-drawer-header").is_none());
+        rt.click("workbench-right-toggle");
+        rt.frame(0.3);
+        let (chat, _) = rt
+            .presented("bots-chat-pane")
+            .expect("chat after closing settings");
         assert!(chat[2] >= 340.0, "settings squeezed chat to {chat:?}");
-        rt.click("bot-drawer-close-btn");
         assert_eq!(rt.state.bots.chat_composer_edit.text, "保留这条草稿");
     }
 

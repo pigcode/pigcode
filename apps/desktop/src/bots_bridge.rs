@@ -21,7 +21,7 @@ use crate::host_bridge::{
 
 /// Dispatches all Bots and `HostDesktopActivity` bridge commands against the resolved local or
 /// remote RPC target.
-pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
+pub(crate) fn dispatch_bot_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
     match cmd {
         BridgeCommand::BotList { host_id } => match resolve_rpc_target(ctx, &host_id) {
             Ok(target) => {
@@ -101,7 +101,22 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                 Ok(target) => {
                     let emitter = ctx.emitter.clone();
                     let hid = host_id.clone();
+                    // Register in UI dispatch order, before spawning: adjacent model and effort
+                    // clicks must reach the same assistant in that order, including over a relay.
+                    ctx.bot_update_tails.retain(|_, tail| {
+                        matches!(
+                            tail.try_recv(),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                        )
+                    });
+                    let (completed, tail) = tokio::sync::oneshot::channel();
+                    let previous = ctx
+                        .bot_update_tails
+                        .insert((hid.clone(), bot_id.clone()), tail);
                     drop(tokio::spawn(async move {
+                        if let Some(previous) = previous {
+                            let _previous_finished = previous.await;
+                        }
                         let result = target
                             .bot_update(&params)
                             .await
@@ -114,6 +129,7 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                             update_gen,
                             result,
                         });
+                        let _next_notified = completed.send(());
                     }));
                 }
                 Err(err) => ctx.emitter.send(BridgeEvent::BotUpdated {
@@ -693,6 +709,7 @@ pub(crate) fn dispatch_bot_command(ctx: &BridgeContext, cmd: BridgeCommand) {
                             default_agent_id: default_agent_id.clone(),
                             default_instance_id: default_instance_id.clone(),
                             default_model_id: default_model_id.clone(),
+                            default_effort: None,
                             permission_level: pigcode_protocol::BotPermissionLevel::Workspace,
                             linked_project_ids: params
                                 .target_project_id

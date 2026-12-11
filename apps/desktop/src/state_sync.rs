@@ -432,7 +432,8 @@ impl DesktopState {
                         && self.store.bots().channel(&sel_h, &sel_c).is_none()
                     {
                         self.bots.selected_channel = None;
-                        self.bots.channel_drawer_open = false;
+                        self.channel_workbench.open = false;
+                        self.channel_workbench.maximized = false;
                         self.bots.channel_delete_confirm_open = false;
                     }
                 }
@@ -693,6 +694,9 @@ impl DesktopState {
                         self.bump_bot_channel_list_gen(&host_id);
                         if *removed {
                             self.bots
+                                .channel_read_at
+                                .remove(&(host_id.clone(), channel.id.clone()));
+                            self.bots
                                 .channel_pending_bots
                                 .remove(&(host_id.clone(), channel.id.clone()));
                             bot_channel_purged = Some((
@@ -737,6 +741,18 @@ impl DesktopState {
                         }
                     }
                     HostEvent::BotChannelMessageAppended { message } => {
+                        let key = (host_id.clone(), message.channel_id.clone());
+                        if self.nav == PrimaryNav::Bots
+                            && self.window_focused
+                            && !self.bots.create_draft.open
+                            && self.bots.selected_channel.as_ref() == Some(&key)
+                        {
+                            let seen = self.bots.channel_read_at.entry(key).or_default();
+                            if message.created_at > *seen {
+                                seen.clone_from(&message.created_at);
+                                self.persist_ui_prefs();
+                            }
+                        }
                         if let Some(ref author_bid) = message.author_bot_id
                             && let Some(pending) = self
                                 .bots
@@ -6612,6 +6628,19 @@ impl DesktopState {
             show_cua_composer_entry: Some(self.settings.show_cua_composer_entry),
             workbench_layout: None,
             bot_workbench_width: self.bot_workbench_width.map(|width| width.round() as u16),
+            bot_open_topics: self
+                .bots
+                .open_topics
+                .iter()
+                .filter(|(_, topics)| !topics.is_empty())
+                .map(|((host, bot), ids)| (host.clone(), bot.clone(), ids.clone()))
+                .collect(),
+            bot_channel_read_at: self
+                .bots
+                .channel_read_at
+                .iter()
+                .map(|((host, channel), at)| (host.clone(), channel.clone(), at.clone()))
+                .collect(),
             bot_chat_drafts,
             bot_channel_drafts,
             bot_pinned_messages,
@@ -6691,6 +6720,16 @@ impl DesktopState {
         }
         self.usage_ring_instance_id = prefs.usage_ring_instance_id;
         self.pending_restore_thread_id = prefs.last_thread_id;
+        self.bots.open_topics = prefs
+            .bot_open_topics
+            .into_iter()
+            .map(|(host, bot, ids)| ((host, bot), ids))
+            .collect();
+        self.bots.channel_read_at = prefs
+            .bot_channel_read_at
+            .into_iter()
+            .map(|(host, channel, at)| ((host, channel), at))
+            .collect();
         self.bot_workbench_width = prefs
             .bot_workbench_width
             .filter(|width| *width > 0)

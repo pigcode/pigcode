@@ -1014,6 +1014,7 @@ impl BotService {
                     default_agent_id,
                     default_instance_id: normalize_optional_string(params.default_instance_id),
                     default_model_id: normalize_optional_string(params.default_model_id),
+                    default_effort: normalize_optional_string(params.default_effort),
                     permission_level: params.permission_level,
                     avatar: params.avatar,
                     linked_project_ids,
@@ -6103,6 +6104,7 @@ mod tests {
             default_agent_id: "mock".to_owned(),
             default_instance_id: None,
             default_model_id: Some("mock-v1".to_owned()),
+            default_effort: None,
             permission_level: BotPermissionLevel::Workspace,
             linked_project_ids: Vec::new(),
         }
@@ -6215,6 +6217,7 @@ mod tests {
         let mut params = base_create_params("Workspace assistant");
         params.request_id = Some(Uuid::new_v4().to_string());
         params.description = "负责检查代码发布".into();
+        params.default_effort = Some("high".into());
         let bot = env.service.create_bot(params.clone()).await.unwrap();
         assert!(
             env.service
@@ -6230,6 +6233,7 @@ mod tests {
             .unwrap();
         let repeated = env.service.create_bot(params).await.unwrap();
         assert_eq!(repeated.summary.id, bot.summary.id);
+        assert_eq!(repeated.default_effort.as_deref(), Some("high"));
         assert_eq!(
             env.service
                 .read_soul(&bot.summary.id)
@@ -6251,6 +6255,36 @@ mod tests {
         assert_ne!(first.thread_id, second.thread_id);
         assert_eq!(first.state, BotTaskState::Idle);
         assert_eq!(second.state, BotTaskState::Idle);
+        assert!(!first.has_conversation && !second.has_conversation);
+        env.service
+            .storage()
+            .append_event(crate::storage::NewThreadEvent::new(
+                first.thread_id.clone(),
+                None,
+                ThreadEventPayload::MessageUser {
+                    text: "开始核对发布".into(),
+                    attachments: vec![],
+                    skill_refs: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+        let tasks = env
+            .service
+            .list_tasks(&bot.summary.id, false)
+            .await
+            .unwrap();
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.thread_id == first.thread_id && t.has_conversation)
+        );
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.thread_id == second.thread_id && !t.has_conversation)
+        );
+
         let workspace = env
             .service
             .workspace_directories(pigcode_protocol::bots::BotWorkspaceParams {
@@ -8375,6 +8409,7 @@ mod tests {
                 default_agent_id: "mock".to_owned(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Workspace,
                 linked_project_ids: Vec::new(),
             })
@@ -8467,6 +8502,7 @@ mod tests {
                 default_agent_id: "mock".to_owned(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Workspace,
                 linked_project_ids: vec![project.id.clone()],
             })
@@ -8805,6 +8841,7 @@ mod tests {
                 default_agent_id: "claude".to_owned(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Workspace,
                 linked_project_ids: Vec::new(),
             })
@@ -10028,6 +10065,7 @@ mod tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Workspace,
                 linked_project_ids: Vec::new(),
             })
@@ -10056,6 +10094,7 @@ mod tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Ask,
                 linked_project_ids: Vec::new(),
             })
@@ -10361,6 +10400,7 @@ mod tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Full,
                 linked_project_ids: Vec::new(),
             })
@@ -10931,6 +10971,7 @@ mod tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Full,
                 linked_project_ids: Vec::new(),
             })
@@ -11307,6 +11348,7 @@ mod tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Full,
                 linked_project_ids: Vec::new(),
             })
@@ -11336,6 +11378,7 @@ mod tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Full,
                 linked_project_ids: Vec::new(),
             })
@@ -13929,6 +13972,7 @@ mod tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Workspace,
                 linked_project_ids: Vec::new(),
             })
@@ -14155,6 +14199,7 @@ mod tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Workspace,
                 linked_project_ids: vec![proj.id.clone()],
             })

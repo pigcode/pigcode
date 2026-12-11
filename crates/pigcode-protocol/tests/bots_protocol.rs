@@ -290,6 +290,7 @@ fn bot_rpc_payloads_and_host_events_roundtrip_in_camel_case() {
         worktree_id: Some(WorktreeId("wt_1".into())),
         routine_id: Some(BotRoutineId("rtn_01".into())),
         is_archived_topic: false,
+        has_conversation: true,
         unread: true,
         updated_at: "2026-12-05T11:05:00Z".into(),
     };
@@ -519,6 +520,7 @@ fn bot_rpc_payloads_and_host_events_roundtrip_in_camel_case() {
         default_agent_id: "claude".into(),
         default_instance_id: None,
         default_model_id: None,
+        default_effort: None,
         permission_level: BotPermissionLevel::Workspace,
         linked_project_ids: vec![ProjectId("proj_1".into())],
     };

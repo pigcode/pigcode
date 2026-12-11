@@ -2413,6 +2413,7 @@ mod tests {
             default_agent_id: "mock".to_owned(),
             default_instance_id: None,
             default_model_id: Some("mock-v1".to_owned()),
+            default_effort: None,
             permission_level: BotPermissionLevel::Workspace,
             linked_project_ids: Vec::new(),
         }

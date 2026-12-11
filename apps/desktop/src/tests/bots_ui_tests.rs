@@ -151,13 +151,13 @@ fn bots_drawer_defaults_collapsed_and_navigates_subpages_cleanly() {
     state.populate_sample_bots();
     state.open_bots_page();
     assert!(
-        !state.bots.drawer_open,
+        !state.bot_settings_open(),
         "right Bot Settings Drawer MUST default to collapsed"
     );
 
     let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
-    rt.click("bot-drawer-toggle");
-    assert!(rt.state.bots.drawer_open);
+    rt.click("bot-tab-main");
+    assert!(rt.state.bot_settings_open());
     assert_eq!(rt.state.bots.drawer_page, BotDrawerPage::Root);
 
     for (nav_key, expected_page) in [
@@ -190,8 +190,15 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
         let mut rt = Runtime::new(state, view, size, Env::new(compact, 1.0));
 
         rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.2);
         assert!(rt.find("bot-workbench-toggle").is_some());
-        rt.click("bot-tab-side-th_bot_side_wt");
+        if rt.find("bot-tab-side-th_bot_side_wt").is_some() {
+            rt.click("bot-tab-side-th_bot_side_wt");
+        } else {
+            rt.click("bot-tabs-more");
+            rt.click("bot-menu-tab-th_bot_side_wt");
+        }
         assert!(
             rt.find("bot-workbench-toggle").is_some(),
             "the selected Worktree side thread should provide a workbench entry"
@@ -240,6 +247,98 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
 }
 
 #[test]
+fn assistant_identity_group_menu_and_settings_use_the_workbench() {
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let channel = state.store.bots().all_channels()[0].clone();
+    let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("bots-channels-section-header").is_none());
+    assert!(
+        rt.find(&format!(
+            "bot-channel-row-{}-{}",
+            channel.host_id.0, channel.id.0
+        ))
+        .is_some()
+    );
+    rt.click("bots-create-btn");
+    assert!(rt.find("bots-new-assistant").is_some());
+    rt.click("bots-channel-create-btn");
+    assert!(rt.state.bots.channel_create_draft.open);
+    rt.click("bot-channel-create-cancel");
+    assert!(!rt.state.bots.channel_create_draft.open);
+    rt.click("bot-tab-side-th_bot_side_ci");
+    assert_eq!(
+        rt.state
+            .bots
+            .active_side_thread_id
+            .as_ref()
+            .map(|id| id.0.as_str()),
+        Some("th_bot_side_ci")
+    );
+    rt.click("bot-tab-main");
+    assert!(rt.state.bots.active_side_thread_id.is_none());
+    assert!(!rt.state.bot_settings_open());
+    rt.click("bot-tab-main");
+    assert!(rt.state.bot_settings_open());
+    assert!(rt.find("bot-drawer-header").is_none());
+    rt.click("bot-tab-main");
+    assert_eq!(rt.state.current_workbench().tabs.len(), 1);
+    let (left, _) = rt.presented("bots-chat-topbar").unwrap();
+    let (right, _) = rt.presented("workbench-top-bar").unwrap();
+    assert!((left[1] - right[1]).abs() < 1.0 && (left[3] - right[3]).abs() < 1.0);
+    rt.click("wb-tab-close-tab:bot-settings");
+    rt.frame(0.4);
+    assert!(rt.find("bot-settings-drawer").is_none());
+    rt.click("bot-chat-model-chip");
+    assert!(rt.find("model-picker-popover").is_some());
+    assert!(rt.find("model-picker-rail").is_some());
+    rt.key(key(Key::Escape));
+    rt.click("bots-create-btn");
+    rt.click("bots-new-assistant");
+    rt.click("bot-create-model-trigger");
+    assert!(rt.find("model-picker-popover").is_some());
+    assert!(rt.find("model-picker-search-input").is_some());
+}
+
+#[test]
+fn assistant_replies_fit_the_chat_column_as_the_workbench_is_resized() {
+    for full_width in [false, true] {
+        let mut state = DesktopState::default();
+        state.populate_sample_bots();
+        state.open_bots_page();
+        state.appearance.full_width_page = full_width;
+        state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
+        let (_, thread) = state.active_bot_thread_id().unwrap();
+        let reply_keys: Vec<_> = state
+            .store
+            .timeline(&thread)
+            .unwrap()
+            .projected_turns()
+            .iter()
+            .filter(|turn| turn.answer.is_some())
+            .map(|turn| format!("bot-msg-bubble-{}", turn.key))
+            .collect();
+        assert!(!reply_keys.is_empty());
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
+        for width in [390.0, 640.0, 460.0] {
+            rt.update(|s, _| s.drag_workbench_to(width));
+            rt.frame(0.0);
+            rt.frame(0.5);
+            let (chat, _) = rt.presented("bots-chat-pane").unwrap();
+            for key in &reply_keys {
+                let (bubble, _) = rt.presented(key).unwrap();
+                assert!(
+                    bubble[0] >= chat[0] && bubble[0] + bubble[2] <= chat[0] + chat[2] - 8.0,
+                    "reply {key} at {bubble:?} escapes chat {chat:?} with tool width {width}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
     use crate::state::WorkbenchTabKind;
     use pigcode_host::bots::home::BotHome;
@@ -271,8 +370,34 @@ fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
     rt.update(|s, _| s.bots.chat_composer_edit.replace_text("这个话题的草稿"));
     rt.click("bot-topic-home");
     assert_ne!(rt.state.bots.chat_composer_edit.text, "这个话题的草稿");
-    rt.click(&format!("bot-topic-{}", thread.0));
+    assert!(rt.find(&format!("bot-topic-{}", thread.0)).is_none());
+    rt.click(&format!("bot-tab-side-{}", thread.0));
     assert_eq!(rt.state.bots.chat_composer_edit.text, "这个话题的草稿");
+    rt.click(&format!("bot-tab-close-{}", thread.0));
+    assert!(rt.find(&format!("bot-tab-side-{}", thread.0)).is_none());
+    rt.click("bot-new-side-task-btn");
+    assert_eq!(rt.state.bots.active_side_thread_id.as_ref(), Some(&thread));
+    assert_eq!(rt.state.bots.chat_composer_edit.text, "这个话题的草稿");
+    rt.update(|s, _| s.send_bot_chat_message());
+    rt.frame(0.2);
+    let task = rt
+        .state
+        .store
+        .bots()
+        .tasks_for_bot(&bot.host_id, &bot.id)
+        .iter()
+        .find(|task| task.thread_id == thread)
+        .unwrap();
+    assert!(rt.state.bot_topic_has_conversation(task));
+    if rt.find("bot-workbench-topics").is_none() {
+        rt.click("workbench-add-tab-btn");
+        rt.click("bot-wb-launch-topics");
+    }
+    assert!(rt.find(&format!("bot-topic-{}", thread.0)).is_some());
+    rt.click(&format!("bot-tab-close-{}", thread.0));
+    assert!(rt.find(&format!("bot-tab-side-{}", thread.0)).is_none());
+    rt.click(&format!("bot-topic-{}", thread.0));
+    assert_eq!(rt.state.bots.active_side_thread_id.as_ref(), Some(&thread));
     rt.click("workbench-add-tab-btn");
     rt.click("bot-wb-launch-terminal");
     assert!(matches!(
@@ -480,7 +605,7 @@ fn bots_permission_widening_requires_confirmation_while_narrowing_dispatches_imm
     let mut state = DesktopState::default();
     state.populate_sample_bots();
     state.open_bots_page();
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.host_bridge = Some(bridge);
     // Drain any initial commands.
     while cmd_rx.try_recv().is_ok() {}
@@ -641,7 +766,7 @@ fn bots_list_needs_you_filter_and_badge_update_immediately_plus_avatar_emoji_pic
     let mut state = DesktopState::default();
     state.populate_sample_bots();
     state.open_bots_page();
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.host_bridge = Some(bridge);
     let stale_interaction = Instant::now() - Duration::from_secs(60);
     state.last_user_interaction = stale_interaction;
@@ -925,9 +1050,16 @@ fn bots_create_rejects_unavailable_and_signed_out_agents() {
 
     let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
     rt.click("bot-create-model-trigger");
-    assert!(rt.find("bot-create-model-rail-agent-kiro-acp").is_none());
-    assert!(rt.find("bot-create-model-rail-agent-signed-out").is_none());
-    rt.click("bot-create-model-ready-codex");
+    assert!(rt.find("model-rail-agent-kiro-acp").is_none());
+    assert!(rt.find("model-rail-agent-signed-out").is_none());
+    rt.click("model-row-ready-codex-default");
+    assert_eq!(
+        rt.state.bots.create_draft.instance_id.as_deref(),
+        Some("ready-codex")
+    );
+    rt.key(key(Key::Escape));
+    rt.frame(0.1);
+    assert!(rt.state.bots.create_draft.open && !rt.state.bots.create_draft.model_menu_open);
     rt.update(|s, _| {
         let mut refreshed = s
             .store
@@ -952,8 +1084,9 @@ fn bots_create_rejects_unavailable_and_signed_out_agents() {
 
     rt.click("bot-create-avatar-1");
     rt.click("bot-create-model-trigger");
-    rt.click("bot-create-model-rail-agent-custom-acp");
-    rt.click("bot-create-model-custom-acp");
+    rt.click("model-rail-agent-custom-acp");
+    rt.click("model-row-custom-acp-default");
+    rt.key(key(Key::Escape));
     rt.click("bot-create-submit-btn");
     let Ok(BridgeCommand::BotCreate {
         host_id: target,
@@ -1099,6 +1232,7 @@ fn bots_c4_switching_bots_clears_state_and_ignores_stale_rpc_results() {
             worktree_id: None,
             routine_id: None,
             is_archived_topic: false,
+            has_conversation: true,
             unread: false,
             updated_at: "2026-12-06T10:01:00Z".into(),
         }),
@@ -1241,10 +1375,9 @@ fn bots_i1_i4_i6_i7_question_card_send_failed_archived_popovers_and_pruning() {
         other => panic!("expected AnswerQuestion, got {other:?}"),
     }
 
-    // I6: Mutually exclusive popovers — opening archived popover closes any other open
-    // popover (e.g. model menu / snooze) and opening a modal closes all Bot popovers.
-    rt.click("bot-archived-popover-btn");
-    assert!(rt.state.bots.archived_popover_open);
+    // Opening a create form dismisses the sidebar menu and existing popovers.
+    rt.click("bots-create-btn");
+    assert!(rt.state.bots.create_menu_open);
     rt.update({
         let hid_s = hid.clone();
         let iid_s = item_id.clone();
@@ -1254,7 +1387,7 @@ fn bots_i1_i4_i6_i7_question_card_send_failed_archived_popovers_and_pruning() {
         }
     });
     assert!(
-        !rt.state.bots.archived_popover_open && rt.state.bots.snooze_menu_item_id.is_none(),
+        !rt.state.bots.create_menu_open && rt.state.bots.snooze_menu_item_id.is_none(),
         "opening modal must close all Bot popovers"
     );
     rt.update(|s, _| s.bots.create_draft.open = false);
@@ -1534,7 +1667,7 @@ fn bots_openbot_composer_add_menu_skills_chat_color_visual_routine_and_advanced_
     let mut state = DesktopState::default();
     state.populate_sample_bots();
     state.open_bots_page();
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.host_bridge = Some(bridge);
     while cmd_rx.try_recv().is_ok() {}
 
@@ -1654,7 +1787,7 @@ fn bots_pillar1_learning_proposals_readd_guard_and_bot_skills_work() {
     let mut state = DesktopState::default();
     state.populate_sample_bots();
     state.open_bots_page();
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     let (hid, bid) = state.bots.selected_bot.clone().expect("selected bot");
     let mut rt = Runtime::new(state, view, (1440.0, 900.0), Env::default());
     rt.frame(0.0);
@@ -1730,7 +1863,7 @@ fn bots_pillar2_connectors_create_toggle_test_and_delete_work() {
     let mut state = DesktopState::default();
     state.populate_sample_bots();
     state.open_bots_page();
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     let (hid, bid) = state.bots.selected_bot.clone().expect("selected bot");
     let mut rt = Runtime::new(state, view, (1440.0, 1120.0), Env::default());
     rt.frame(0.0);
@@ -1916,9 +2049,9 @@ fn bots_milestone5_channel_clears_workbench_routine_edit_and_ime_guards() {
     assert!(state.bot_workbench.is_none());
 
     // 2. Esc closes channel drawer and channel create modal.
-    state.bots.channel_drawer_open = true;
+    state.toggle_workbench();
     assert!(crate::ui::bots::handle_bots_escape(&mut state));
-    assert!(!state.bots.channel_drawer_open);
+    assert!(!state.channel_workbench.open);
 
     state.open_create_channel_modal();
     assert!(state.bots.channel_create_draft.open);
@@ -2013,7 +2146,8 @@ fn bots_pillar3_group_channels_mentions_drawer_and_creation_work() {
         None
     );
 
-    // 4. Create new channel modal creates & selects a second channel.
+    // 4. The shared sidebar menu creates and selects a second channel.
+    rt.click("bots-create-btn");
     rt.click("bots-channel-create-btn");
     assert!(rt.find("bot-channel-create-modal").is_some());
     rt.update(|s, _| {
@@ -3169,7 +3303,7 @@ fn round2_desktop_bots_identity_draft_gen_skill_scope_and_drawer_cleanup() {
     assert!(state.bots.routine_draft.error.is_none());
 
     // D5: Closing the drawer and switching to a channel cleans up lingering delete confirmations.
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.bots.confirm_delete_connector = Some((
         hid.clone(),
         bid.clone(),
@@ -3178,8 +3312,8 @@ fn round2_desktop_bots_identity_draft_gen_skill_scope_and_drawer_cleanup() {
     ));
     state.bots.confirm_delete_skill = Some((hid.clone(), bid.clone(), "ops".into()));
     state.bots.delete_confirm_open = true;
-    state.toggle_bot_drawer();
-    assert!(!state.bots.drawer_open);
+    state.close_bot_settings();
+    assert!(!state.bot_settings_open());
     assert!(state.bots.confirm_delete_connector.is_none());
     assert!(state.bots.confirm_delete_skill.is_none());
     assert!(!state.bots.delete_confirm_open);
@@ -3248,7 +3382,7 @@ fn round3_desktop_global_skills_scope_confirmation_cleanup_and_identity_gen_prun
 
     // 2. Navigating drawer pages, pressing Esc on `delete_confirm_open`, and switching from channel
     //    back to a Bot clears all hidden confirmations so Esc is never silently swallowed.
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.bots.drawer_page = BotDrawerPage::Skills;
     state.bots.confirm_delete_skill = Some((hid.clone(), bid.clone(), "ops".into()));
     state.bots.delete_confirm_open = true;
@@ -3265,10 +3399,10 @@ fn round3_desktop_global_skills_scope_confirmation_cleanup_and_identity_gen_prun
     assert!(!state.bots.delete_purge_files);
 
     state.select_bot_channel(hid.clone(), BotChannelId("ch_r3".into()));
-    state.bots.channel_drawer_open = true;
+    state.toggle_workbench();
     state.bots.channel_delete_confirm_open = true;
     state.select_bot(hid.clone(), bid.clone());
-    assert!(!state.bots.channel_drawer_open);
+    assert!(!state.channel_workbench.open);
     assert!(!state.bots.channel_delete_confirm_open);
 
     // 3. Deleting a Bot or removing a remote host prunes `identity_last_applied_gen`.
@@ -3315,7 +3449,7 @@ fn round4_desktop_escape_z_order_routine_confirm_update_gen_and_draft_gen() {
 
     // 1. Esc follows strict top-to-bottom Z-order: topmost modal (`clear_history_modal_open`)
     //    closes BEFORE inline `confirm_delete_routine` / `delete_confirm_open`.
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.bots.confirm_delete_routine = Some((
         hid.clone(),
         bid.clone(),
@@ -3331,7 +3465,7 @@ fn round4_desktop_escape_z_order_routine_confirm_update_gen_and_draft_gen() {
     );
     assert!(crate::ui::bots::handle_bots_escape(&mut state));
     assert!(state.bots.confirm_delete_routine.is_none());
-    assert!(state.bots.drawer_open);
+    assert!(state.bot_settings_open());
 
     // 2. Non-identity `BotUpdated` honors monotonic `update_gen` so an older out-of-order response
     //    cannot overwrite a newer policy change.
@@ -3423,7 +3557,7 @@ fn round5_desktop_stale_update_dirty_esc_popovers_modal_dismiss_gen_and_skills_r
     let (hid, bid) = state.bots.selected_bot.clone().expect("selected bot");
 
     // 1. D3: Floating overlay popovers close BEFORE inline drawer confirmations on `Esc`.
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.bots.confirm_delete_routine = Some((
         hid.clone(),
         bid.clone(),
@@ -3934,7 +4068,7 @@ fn round7_desktop_hydrated_items_live_guard_disconnect_gen_bump_stale_bot_detail
     // 2. R7-P2-11: Fresh `BotChannelsLoaded` omitting the currently selected channel MUST clear
     //    `selected_channel`, `channel_drawer_open`, and `channel_delete_confirm_open`.
     state.select_bot_channel(hid.clone(), hydrated_ch.id.clone());
-    state.bots.channel_drawer_open = true;
+    state.toggle_workbench();
     state.bots.channel_delete_confirm_open = true;
     while cmd_rx.try_recv().is_ok() {}
     state.request_bot_channel_list(hid.clone());
@@ -3948,7 +4082,7 @@ fn round7_desktop_hydrated_items_live_guard_disconnect_gen_bump_stale_bot_detail
         result: Ok(Vec::new()),
     });
     assert!(state.bots.selected_channel.is_none());
-    assert!(!state.bots.channel_drawer_open);
+    assert!(!state.channel_workbench.open);
     assert!(!state.bots.channel_delete_confirm_open);
 
     // 3. R7-P2-10: Stale `BotDetailLoaded` (`request_gen < last_applied_gen`) MUST NOT revert a
@@ -5291,7 +5425,7 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
     );
 
     // 4. Bug #2b & #3 UI tree verification via Rune TestRuntime:
-    //    - Bot primary model picker renders searchable two-pane popover (`bot-model-opt-search-input`)
+    //    - Bot primary model picker renders searchable two-pane popover (`model-picker-search-input`)
     //      and filters to DeepSeek 1017.
     //    - Group Channel renders live working strip after `BotChannelSent`, amber pending-approval
     //      banner with `前往审批` when member has `NeedsYou`, and `bot-estop-banner` on ESTOP.
@@ -5317,7 +5451,7 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
     );
     state.nav = PrimaryNav::Bots;
     state.bots.selected_bot = Some((hid.clone(), bid.clone()));
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.bots.drawer_page = BotDrawerPage::Root;
 
     let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
@@ -5329,11 +5463,11 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
         "clicking bot-drawer-model-trigger must open the primary model picker"
     );
     assert!(
-        rt.find("bot-model-menu-popover").is_some(),
+        rt.find("model-picker-popover").is_some(),
         "Bot primary model picker popover must mount"
     );
     assert!(
-        rt.find("bot-model-opt-search-input").is_some(),
+        rt.find("model-picker-search-input").is_some(),
         "Bot primary model picker must render searchable two-pane popover"
     );
     rt.update(|s, _| {
@@ -5341,13 +5475,12 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
     });
     rt.frame(1.0);
     assert!(
-        rt.find("bot-model-opt-claude-opencode-go/deepseek-v4.1-flash")
+        rt.find("model-row-claude-opencode-go/deepseek-v4.1-flash")
             .is_some(),
         "search query `1017` must match DeepSeek V4.1 Flash 1017"
     );
     assert!(
-        rt.find("bot-model-opt-claude-opencode-go/big-pickle")
-            .is_none(),
+        rt.find("model-row-claude-opencode-go/big-pickle").is_none(),
         "search query `1017` must filter out non-matching Big Pickle"
     );
 
@@ -5672,7 +5805,7 @@ fn bots_round2_qa_regressions_routine_interval_seconds_and_drawer_items_reviewab
             updated_at: "2026-12-10T12:00:00Z".into(),
         }],
     );
-    state.bots.drawer_open = true;
+    state.open_bot_drawer_page(crate::state::BotDrawerPage::Root);
     state.bots.drawer_page = BotDrawerPage::Items;
 
     let mut rt = Runtime::new(state, view, (1366.0, 864.0), Env::default());
@@ -5808,6 +5941,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                 worktree_id: None,
                 routine_id: None,
                 is_archived_topic: false,
+                has_conversation: true,
                 hold_reason: None,
                 unread: false,
                 updated_at: "2026-12-10T10:00:00Z".into(),
@@ -5931,6 +6065,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                 worktree_id: None,
                 routine_id: None,
                 is_archived_topic: true,
+                has_conversation: true,
                 hold_reason: None,
                 unread: false,
                 updated_at: "2026-12-10T10:05:00Z".into(),
@@ -6515,6 +6650,7 @@ fn bots_pr6_p2_3_and_p2_8_onboarding_readiness_and_bot_chat_header_info() {
                     worktree_id: None,
                     routine_id: None,
                     is_archived_topic: true,
+                    has_conversation: true,
                     unread: false,
                     updated_at: "2026-12-11T00:00:00Z".into(),
                 },
@@ -6527,15 +6663,15 @@ fn bots_pr6_p2_3_and_p2_8_onboarding_readiness_and_bot_chat_header_info() {
         "P2-8: Bot chat header must render active model chip"
     );
     assert!(
-        rt.find("bot-chat-scope-chip").is_some(),
-        "P2-8: Bot chat header must render working scope chip"
+        rt.find("bot-chat-scope-chip").is_none(),
+        "workspace paths belong in the file tool"
     );
-    rt.click("bot-archived-popover-btn");
+    rt.click("bot-workbench-toggle");
+    rt.click("bot-wb-launch-topics");
     rt.frame(0.0);
     assert!(
-        rt.find("bot-archived-item-th_archived_main_topic_1")
-            .is_some(),
-        "P2-3: archived main topic must appear in archived popover"
+        rt.find("bot-topic-th_archived_main_topic_1").is_some(),
+        "P2-3: archived main topic must appear in the topics panel"
     );
 }
 
@@ -6782,7 +6918,7 @@ fn p2_5_bot_chat_header_distinguishes_no_session_starting_fallback_and_completed
     state.store.timeline_mut(&home_tid).events.clear();
     let d1 = resolve_bot_header_model_display(&state, &bot);
     assert!(
-        d1.label.starts_with("默认模型 · "),
+        d1.help.contains("默认配置模型"),
         "no-session must label default model explicitly, got: {}",
         d1.label
     );
@@ -6821,7 +6957,7 @@ fn p2_5_bot_chat_header_distinguishes_no_session_starting_fallback_and_completed
     );
     let d2 = resolve_bot_header_model_display(&state, &bot);
     assert!(
-        d2.label.starts_with("启动模型 · "),
+        d2.help.contains("启动计划模型"),
         "starting turn before adapter confirmation must label planned start model, got: {}",
         d2.label
     );
@@ -6842,7 +6978,7 @@ fn p2_5_bot_chat_header_distinguishes_no_session_starting_fallback_and_completed
     );
     let d3 = resolve_bot_header_model_display(&state, &bot);
     assert!(
-        d3.label.starts_with("执行模型 · "),
+        d3.help.contains("实际执行模型"),
         "adapter-confirmed model must label actual execution model, got: {}",
         d3.label
     );
@@ -6886,7 +7022,7 @@ fn p2_5_bot_chat_header_distinguishes_no_session_starting_fallback_and_completed
     );
     let d4 = resolve_bot_header_model_display(&state, &bot);
     assert!(
-        d4.label.starts_with("执行模型 · "),
+        d4.help.contains("实际执行模型"),
         "completed run with adapter-reported model must display actual executed model, got: {}",
         d4.label
     );
@@ -6924,7 +7060,7 @@ fn p2_5_bot_chat_header_distinguishes_no_session_starting_fallback_and_completed
     );
     let d4b = resolve_bot_header_model_display(&state, &bot);
     assert!(
-        d4b.label.starts_with("默认模型 · "),
+        d4b.help.contains("默认配置模型"),
         "new native-default turn must NOT attribute previous run's observed model, got: {}",
         d4b.label
     );

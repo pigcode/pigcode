@@ -64,8 +64,9 @@ const BUBBLE_MAX: f32 = 570.5;
 /// visibility (`content_width` minus sidebar, workbench, and docked `ThreadDetails`) and adopts
 /// the layout-measured `transcript_stage_width` once it converges within `24pt`, eliminating
 /// 1-frame stale widths whenever a side panel opens, closes, or docks.
-fn effective_transcript_stage_width(state: &DesktopState) -> f32 {
-    if state.workbench.open
+pub(super) fn effective_transcript_stage_width(state: &DesktopState) -> f32 {
+    if state.nav == crate::state::PrimaryNav::Home
+        && state.workbench.open
         && state.workbench.maximized
         && state.workbench.full_view_chat.surface == crate::state::FullViewSurface::SidePane
         && state.workbench.full_view_chat.floating_mode == crate::state::FloatingChatMode::Expanded
@@ -78,18 +79,14 @@ fn effective_transcript_stage_width(state: &DesktopState) -> f32 {
         0.0
     };
     let workbench = state.current_workbench();
-    let workbench_used = if state.show_workbench() && !workbench.maximized {
-        workbench.width + 1.0
-    } else {
-        0.0
-    };
-    let (right_used, docked_details_used) = if state.nav == crate::state::PrimaryNav::Bots {
-        let right = if state.bots.drawer_open {
-            crate::state::BOT_DRAWER_W + 1.0
+    let workbench_used =
+        if state.show_workbench() && !workbench.maximized && !state.workbench_uses_overlay() {
+            workbench.width + 1.0
         } else {
-            workbench_used
+            0.0
         };
-        (right, 0.0)
+    let (right_used, docked_details_used) = if state.nav == crate::state::PrimaryNav::Bots {
+        (workbench_used, 0.0)
     } else {
         let details = if state.can_dock_thread_details() && state.thread_details_open {
             288.0

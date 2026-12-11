@@ -132,6 +132,10 @@ pub struct DesktopUiPrefs {
     pub workbench_layout: Option<crate::state::PersistedWorkbenchLayout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_workbench_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_open_topics: Vec<(HostId, BotId, Vec<ThreadId>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_channel_read_at: Vec<(HostId, BotChannelId, String)>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bot_chat_drafts: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1513,6 +1517,7 @@ pub(crate) struct BridgeContext {
     remote_creds: HashMap<HostId, RemoteHostCredentials>,
     pub(crate) remote_sessions: HashMap<HostId, RemoteRpcSession>,
     oauth_poll_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
+    pub(crate) bot_update_tails: HashMap<(HostId, BotId), tokio::sync::oneshot::Receiver<()>>,
     agent_list_gen: Arc<AtomicU64>,
     allow_insecure_loopback: bool,
     pub(crate) emitter: UiEmitter,
@@ -1646,6 +1651,7 @@ async fn run_bridge_actor(
         remote_creds,
         remote_sessions: HashMap::new(),
         oauth_poll_tasks: HashMap::new(),
+        bot_update_tails: HashMap::new(),
         agent_list_gen: Arc::new(AtomicU64::new(0)),
         allow_insecure_loopback,
         emitter: emitter.clone(),

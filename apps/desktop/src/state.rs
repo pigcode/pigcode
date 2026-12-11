@@ -6391,6 +6391,7 @@ pub struct DesktopState {
     pub bot_workbench: Option<BotWorkbench>,
     pub bot_workbenches: HashMap<(HostId, pigcode_protocol::BotId, ThreadId), BotWorkbench>,
     pub bot_workbench_width: Option<f32>,
+    pub channel_workbench: WorkbenchState,
     pub bot_topic_rename: Option<(ThreadId, TextEdit)>,
     pub desktop_leases: Option<pigcode_computer_use::DesktopLeaseManager>,
     pub bot_desktop_lease: Option<pigcode_computer_use::DesktopLease>,
@@ -6927,6 +6928,7 @@ impl Default for DesktopState {
             bot_workbench: None,
             bot_workbenches: HashMap::new(),
             bot_workbench_width: None,
+            channel_workbench: WorkbenchState::empty_live(),
             bot_topic_rename: None,
             desktop_leases: None,
             bot_desktop_lease: None,
@@ -7190,6 +7192,7 @@ impl DesktopState {
             bot_workbench: None,
             bot_workbenches: HashMap::new(),
             bot_workbench_width: None,
+            channel_workbench: WorkbenchState::empty_live(),
             bot_topic_rename: None,
             desktop_leases: None,
             bot_desktop_lease: None,
@@ -7280,6 +7283,9 @@ impl DesktopState {
     }
 
     pub fn current_workbench(&self) -> &WorkbenchState {
+        if self.nav == PrimaryNav::Bots && self.bots.selected_channel.is_some() {
+            return &self.channel_workbench;
+        }
         if self.nav == PrimaryNav::Bots
             && let Some(workbench) = &self.bot_workbench
         {
@@ -7289,6 +7295,9 @@ impl DesktopState {
     }
 
     pub fn current_workbench_mut(&mut self) -> &mut WorkbenchState {
+        if self.nav == PrimaryNav::Bots && self.bots.selected_channel.is_some() {
+            return &mut self.channel_workbench;
+        }
         if self.nav == PrimaryNav::Bots
             && let Some(workbench) = &mut self.bot_workbench
         {
@@ -7299,7 +7308,9 @@ impl DesktopState {
 
     pub fn show_workbench(&self) -> bool {
         match self.nav {
+            PrimaryNav::Bots if self.bots.create_draft.open => false,
             PrimaryNav::Home => self.workbench.open,
+            PrimaryNav::Bots if self.bots.selected_channel.is_some() => self.channel_workbench.open,
             PrimaryNav::Bots => {
                 self.bot_workbench_target().is_some() && self.current_workbench().open
             }
@@ -7344,10 +7355,6 @@ impl DesktopState {
             } else {
                 workbench.width + MAIN_MIN_W + 2.0
             }
-        } else if self.nav == PrimaryNav::Bots
-            && (self.bots.drawer_open || self.bots.channel_drawer_open)
-        {
-            BOT_DRAWER_W + MAIN_MIN_W + 2.0
         } else {
             MAIN_MIN_W + 1.0
         };
@@ -8119,6 +8126,29 @@ impl DesktopState {
     }
 
     pub fn toggle_workbench(&mut self) {
+        if self.nav == PrimaryNav::Bots && self.bots.selected_channel.is_some() {
+            if self.channel_workbench.open {
+                self.channel_workbench.open = false;
+                self.channel_workbench.maximized = false;
+                self.bots.channel_delete_confirm_open = false;
+            } else {
+                if let Some(channel) = self.selected_bot_channel_summary().cloned() {
+                    self.bots.channel_name_edit.replace_text(&channel.name);
+                    self.bots.channel_topic_edit.replace_text(&channel.topic);
+                }
+                self.channel_workbench.preferred_width = self.bot_workbench_width;
+                self.channel_workbench.open_or_focus(WorkbenchTab {
+                    id: "tab:channel-settings".into(),
+                    kind: WorkbenchTabKind::BotSettings,
+                    title: "群聊设置".into(),
+                    badge: None,
+                    closable: false,
+                    preview: false,
+                });
+                self.clamp_panes_to_content_width();
+            }
+            return;
+        }
         if self.nav == PrimaryNav::Bots {
             if self.show_workbench() {
                 let panel = self.current_workbench_mut();
@@ -8126,7 +8156,6 @@ impl DesktopState {
                 panel.maximized = false;
                 panel.browser_pane.handle_focus_change(false);
                 self.bot_desktop_lease = None;
-                self.bots.drawer_open = false;
             } else {
                 self.open_bot_workbench();
             }

@@ -1,7 +1,5 @@
 //! Center Bot Chat pane (`ui/bots/chat.rs`):
-//! - 44px flat header with Bot identity badge, inline thread tabs (`主对话`, active parallel side
-//!   threads with `WT` badge, `+` launch side thread, `已归档 ▾` popover), optional pinned-message
-//!   bar, quick model chip, host indicator, and right `[⚙]` settings drawer toggle.
+//! - Pinned assistant tab, closable topic tabs, model picker, and right workbench toggle.
 //! - Global `ESTOP` banner when engaged on the active Bot's Host.
 //! - Dedicated OpenBot-style IM bubble conversation stream (`ui/bots/transcript.rs`).
 //! - Inline pending approval card, `AskUserQuestion` card, and `Needs you` decision cards.
@@ -40,16 +38,7 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .bots()
         .tasks_for_bot(&bot.host_id, &bot.id)
         .to_vec();
-    let active_tasks: Vec<&BotTaskSummary> = tasks
-        .iter()
-        .filter(|task| task.state != BotTaskState::Archived)
-        .collect();
-    let archived_tasks: Vec<&BotTaskSummary> = tasks
-        .iter()
-        .filter(|task| task.state == BotTaskState::Archived)
-        .collect();
-
-    let header = build_chat_top_bar(&bot, &active_tasks, &archived_tasks, state, t, layer);
+    let header = build_chat_top_bar(&bot, &tasks, state, t, layer);
 
     let estop = state.store.bots().estop_for_host(&bot.host_id);
     let estop_banner = estop
@@ -97,10 +86,9 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         })
     });
     let active_archived_task = state.bots.active_side_thread_id.as_ref().and_then(|tid| {
-        archived_tasks
+        tasks
             .iter()
-            .find(|task| &task.thread_id == tid)
-            .copied()
+            .find(|task| &task.thread_id == tid && task.state == BotTaskState::Archived)
     });
 
     let now_ms = crate::state::now_unix_ms();
@@ -277,7 +265,7 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .key("bots-chat-pane")
         .grow(1.0)
         .shrink()
-        .min_w(320.0)
+        .min_w(0.0)
         .h_full()
         .fill(t.pane_bg)
         .child(header)
@@ -293,7 +281,7 @@ fn build_no_bot_selected_view(t: &PigcodeTheme) -> El {
         .key("bots-chat-empty-pane")
         .grow(1.0)
         .shrink()
-        .min_w(320.0)
+        .min_w(0.0)
         .h_full()
         .fill(t.pane_bg)
         .center()
@@ -320,555 +308,291 @@ fn build_no_bot_selected_view(t: &PigcodeTheme) -> El {
 
 fn build_chat_top_bar(
     bot: &BotSummary,
-    active_tasks: &[&BotTaskSummary],
-    archived_tasks: &[&BotTaskSummary],
+    tasks: &[BotTaskSummary],
     state: &DesktopState,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) -> El {
+    use crate::ui::model_picker::{ModelPickerTarget, assistant_model_chip};
     let main_active = state.bots.active_side_thread_id.is_none();
-
-    let mut main_tab = row()
+    let width = crate::ui::transcript::effective_transcript_stage_width(state);
+    let mut home = row()
         .key("bot-tab-main")
         .role("tab")
-        .label("主对话")
-        .cursor(t.interactive_cursor())
+        .checked(main_active)
+        .label(bot.name.clone())
+        .help(if main_active {
+            "打开助手设置"
+        } else {
+            "回到助手主对话"
+        })
         .h(28.0)
-        .px(10.0)
-        .gap(5.0)
+        .px(6.0)
+        .gap(6.0)
         .center_y()
         .radius(8.0)
-        .fill(if main_active {
-            t.selected
-        } else {
-            Color::TRANSPARENT
+        .cursor(t.interactive_cursor())
+        .on_press(|s: &mut DesktopState| {
+            if s.bots.active_side_thread_id.is_some() {
+                s.select_bot_thread(None);
+            } else {
+                s.open_bot_drawer_page(BotDrawerPage::Root);
+            }
         })
-        .on_press(|s: &mut DesktopState| s.select_bot_thread(None))
-        .child(text("主对话").font(t.ty_caption).color(if main_active {
-            t.text_primary
-        } else {
-            t.text_muted
-        }));
-    if bot.main_unread && !main_active {
-        main_tab = main_tab.child(el().size(5.5, 5.5).radius(2.75).fill(t.primary_bg));
-    }
-    if !main_active {
-        main_tab = main_tab.hover(t.hover).press(t.selected);
-    }
-
-    let bot_identity = row()
-        .key("bot-header-identity")
-        .gap(7.0)
-        .center_y()
-        .child(build_bot_avatar(bot, 22.0, 6.0, None, t))
+        .child(build_bot_avatar(bot, 21.0, 6.0, None, t))
         .child(
             text(bot.name.clone())
                 .font(t.ty_ui_medium)
                 .color(t.text_primary)
                 .truncate()
-                .max_w(136.0),
+                .max_w((width * 0.22).clamp(48.0, 148.0)),
         );
-
-    let mut tabs_bar = row()
-        .key("bot-thread-tabs")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .center_y()
-        .scroll_x()
-        .child(bot_identity)
-        .child(el().w(1.0).h(14.0).mx(4.0).fill(t.hairline).a11y_hidden())
-        .child(instant_interactive(main_tab));
-
-    for task in active_tasks {
-        let is_active = state.bots.active_side_thread_id.as_ref() == Some(&task.thread_id);
-        let tid = task.thread_id.clone();
-
-        let status_dot = match task.state {
-            BotTaskState::Running => Some(t.success),
-            BotTaskState::Queued => Some(t.warning),
-            BotTaskState::Idle if task.unread && !is_active => Some(t.primary_bg),
-            _ => None,
-        };
-
-        let mut tab = row()
-            .key(format!("bot-tab-side-{}", task.thread_id.0))
-            .role("tab")
-            .label(task.title.clone())
-            .cursor(t.interactive_cursor())
-            .h(28.0)
-            .px(9.0)
-            .gap(5.0)
-            .center_y()
-            .radius(8.0)
-            .fill(if is_active {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut DesktopState| {
-                s.select_bot_thread(Some(tid.clone()));
-            });
-
-        if let Some(dot_col) = status_dot {
-            tab = tab.child(el().size(5.5, 5.5).radius(2.75).fill(dot_col));
-        }
-        tab = tab.child(
-            text(task.title.clone())
-                .font(t.ty_caption)
-                .color(if is_active {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                })
-                .truncate()
-                .max_w(140.0),
-        );
-        if task.worktree_id.is_some() {
-            tab = tab.child(
-                row()
-                    .key(format!("bot-tab-wt-badge-{}", task.thread_id.0))
-                    .h(17.0)
-                    .px(5.0)
-                    .gap(3.0)
-                    .radius(5.0)
-                    .center_y()
-                    .fill(t.success.alpha(if t.dark { 0.18 } else { 0.12 }))
-                    .child(icon(&icons::GIT_BRANCH, 10.0).color(t.success))
-                    .child(text("WT").font(t.ty_small).color(t.success)),
-            );
-        }
-        if !is_active {
-            tab = tab.hover(t.hover).press(t.selected);
-        }
-        tabs_bar = tabs_bar.child(instant_interactive(tab));
+    if main_active {
+        home = home.fill(t.selected);
+    } else {
+        home = home.hover(t.hover).press(t.selected);
+    }
+    if bot.main_unread && !main_active {
+        home = home.child(el().size(5.0, 5.0).radius(2.5).fill(t.primary_bg));
     }
 
-    // `+` launch new parallel side thread button.
-    let new_side_btn = instant_interactive(
+    let mut strip = row()
+        .key("bot-thread-tabs")
+        .min_w(0.0)
+        .shrink()
+        .gap(3.0)
+        .center_y()
+        .scroll_x();
+    let open: Vec<_> = state
+        .bots
+        .open_topics
+        .get(&(bot.host_id.clone(), bot.id.clone()))
+        .into_iter()
+        .flatten()
+        .filter_map(|id| tasks.iter().find(|t| &t.thread_id == id))
+        .collect();
+    let title_w = (width * 0.22).clamp(48.0, 148.0);
+    let model_w = if width >= 420.0 {
+        (width * 0.22).clamp(60.0, 180.0)
+    } else {
+        0.0
+    };
+    let tab_room = (width - title_w - model_w - 158.0).max(44.0);
+    let capacity = (tab_room / 105.0).floor().max(1.0) as usize;
+    let overflow = open.len() > capacity;
+    let first_visible = open.len().saturating_sub(capacity);
+    let mut visible = open[first_visible..].to_vec();
+    if let Some(active) = open[..first_visible]
+        .iter()
+        .find(|task| Some(&task.thread_id) == state.bots.active_side_thread_id.as_ref())
+    {
+        visible[0] = *active;
+    }
+    let label_w = (tab_room / visible.len().max(1) as f32 - 45.0).clamp(30.0, 124.0);
+    for task in visible {
+        let topic = &task.thread_id;
+        let active = state.bots.active_side_thread_id.as_ref() == Some(topic);
+        let select = topic.clone();
+        let close = topic.clone();
+        let accent = match task.state {
+            BotTaskState::Running => Some(t.success),
+            BotTaskState::Queued => Some(t.warning),
+            BotTaskState::Idle if task.unread && !active => Some(t.primary_bg),
+            _ => None,
+        };
+        let mut tab = row()
+            .key(format!("bot-tab-side-{}", topic.0))
+            .role("tab")
+            .checked(active)
+            .label(task.title.clone())
+            .help(task.title.clone())
+            .cursor(t.interactive_cursor())
+            .h(26.0)
+            .px(6.0)
+            .gap(4.0)
+            .center_y()
+            .radius(6.0)
+            .on_press(move |s: &mut DesktopState| s.select_bot_thread(Some(select.clone())))
+            .children(accent.map(|color| el().size(5.0, 5.0).radius(2.5).fill(color)))
+            .child(
+                text(task.title.clone())
+                    .font(t.ty_caption)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .truncate()
+                    .max_w(label_w),
+            );
+        if task.worktree_id.is_some() {
+            tab = tab.child(
+                icon(&icons::GIT_BRANCH, 11.0)
+                    .key(format!("bot-tab-wt-badge-{}", topic.0))
+                    .color(t.success),
+            );
+        }
+        if !active {
+            tab = tab.hover(t.hover).press(t.selected);
+        }
+        strip = strip.child(
+            row()
+                .key(format!("bot-tab-slot-{}", topic.0))
+                .h(28.0)
+                .gap(1.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if active {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .child(instant_interactive(tab))
+                .child(instant_interactive(
+                    el().key(format!("bot-tab-close-{}", topic.0))
+                        .role("button")
+                        .label(format!("关闭话题标签 · {}", task.title))
+                        .help("关闭标签")
+                        .size(20.0, 22.0)
+                        .center()
+                        .radius(5.0)
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .on_press(move |s: &mut DesktopState| s.close_bot_topic_tab(&close))
+                        .child(icon(&icons::CLOSE, 10.0).color(t.text_muted)),
+                )),
+        );
+    }
+
+    let add = instant_interactive(
         el().key("bot-new-side-task-btn")
             .role("button")
             .label("新建话题")
             .help("新建话题")
             .cursor(t.interactive_cursor())
             .size(26.0, 26.0)
-            .radius(7.0)
             .center()
+            .radius(6.0)
             .hover(t.hover)
-            .press(t.selected)
             .on_press(|s: &mut DesktopState| s.open_blank_bot_topic())
-            .child(icon(&icons::PLUS, 13.0).color(t.text_secondary)),
+            .child(icon(&icons::PLUS, 14.0).color(t.text_secondary)),
     );
-    tabs_bar = tabs_bar.child(new_side_btn);
-
-    // `历史与归档 ▾` popover button (clearly covers both archived main topics & archived side tasks).
-    if !archived_tasks.is_empty() {
-        let arch_open = state.bots.archived_popover_open;
-        let mut arch_btn = row()
-            .key("bot-archived-popover-btn")
-            .role("button")
-            .label("历史与归档话题")
-            .cursor(t.interactive_cursor())
-            .h(26.0)
-            .px(8.0)
-            .gap(4.0)
-            .center_y()
-            .radius(7.0)
-            .fill(if arch_open {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(|s: &mut DesktopState| {
-                let next = !s.bots.archived_popover_open;
-                s.close_all_bot_popovers();
-                s.bots.archived_popover_open = next;
-            })
-            .child(
-                text(format!("历史与归档 ({})", archived_tasks.len()))
-                    .font(t.ty_small)
-                    .color(if arch_open {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
-            )
-            .child(icon(&icons::CHEVRON_DOWN, 10.5).color(t.text_muted));
-        if !arch_open {
-            arch_btn = arch_btn.hover(t.hover).press(t.selected);
-        }
-        tabs_bar = tabs_bar.child(instant_interactive(arch_btn));
-
-        if arch_open {
-            mount_archived_tasks_popover(archived_tasks, t, layer);
-        }
-    }
-
-    // Right cluster: optional archive active side thread + host chip + `[⚙]` drawer toggle.
-    let mut right_cluster = row().gap(6.0).center_y();
-
-    if let Some(active_side_tid) = state.bots.active_side_thread_id.as_ref()
-        && active_tasks
-            .iter()
-            .any(|tk| &tk.thread_id == active_side_tid)
-    {
-        let tid_archive = active_side_tid.clone();
-        right_cluster = right_cluster.child(quiet_text_btn(
-            "bot-archive-active-side-btn",
-            "归档",
-            t.text_muted,
-            t,
-            move |s| s.archive_bot_side_task(tid_archive.clone(), true),
-        ));
-    }
-
-    if let Some(wt_task) = state.active_bot_worktree_task() {
-        let wt_branch = wt_task
-            .worktree_id
-            .as_ref()
-            .and_then(|wid| {
-                wt_task.project_id.as_ref().and_then(|pid| {
-                    state
-                        .store
-                        .worktrees_for_project(pid)
-                        .iter()
-                        .find(|wt| &wt.id == wid)
-                        .and_then(|wt| wt.branch.clone())
+    let more = overflow.then(|| {
+        instant_interactive(
+            el().key("bot-tabs-more")
+                .role("button")
+                .label("切换打开的话题")
+                .help("打开的话题")
+                .size(24.0, 26.0)
+                .center()
+                .radius(6.0)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    let next = !s.bots.topic_tabs_menu_open;
+                    s.close_all_bot_popovers();
+                    s.bots.topic_tabs_menu_open = next;
                 })
-            })
-            .or_else(|| {
-                wt_task.project_id.as_ref().and_then(|pid| {
-                    state
-                        .projects
-                        .iter()
-                        .find(|p| p.host_id == wt_task.host_id.0 && p.id == pid.0)
-                        .and_then(|p| p.default_branch.clone())
-                })
-            });
-        if let Some(branch) = wt_branch {
-            right_cluster = right_cluster.child(
-                row()
-                    .key("bot-chat-wt-branch-chip")
-                    .help(format!("Worktree 分支：{branch}"))
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(12.0)
-                    .fill(t.success.alpha(if t.dark { 0.18 } else { 0.11 }))
-                    .child(icon(&icons::GIT_BRANCH, 11.0).color(t.success))
-                    .child(
-                        text(branch)
-                            .font(t.ty_small)
-                            .color(t.success)
-                            .truncate()
-                            .max_w(118.0),
-                    ),
-            );
-        }
-    }
-    let workbench_open = state.show_workbench();
-    right_cluster = right_cluster.child(instant_interactive(
-        el().key("bot-workbench-toggle")
-            .role("button")
-            .label(if workbench_open {
-                "收起助手工作台"
-            } else {
-                "打开助手工作台"
-            })
-            .cursor(t.interactive_cursor())
-            .size(28.0, 28.0)
-            .radius(7.0)
-            .center()
-            .fill(if workbench_open {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover(t.hover)
-            .press(t.selected)
-            .on_press(|s: &mut DesktopState| s.toggle_workbench())
-            .child(icon(&icons::PANEL_RIGHT, 15.0).color(t.text_secondary)),
-    ));
-
-    let compact_header =
-        state.show_workbench() || state.bots.drawer_open || state.workbench_full_avail() < 760.0;
-
-    // Active model chip (P2-5): strictly distinguishes Adapter-reported actual executed model
-    // (`ThreadSummary.observed_model_id` bound to the latest run) vs planned start model
-    // (`RunStarted.model_id`) vs configured default (`bot.default_model_id`).
-    let model_display = resolve_bot_header_model_display(state, bot);
-    let model_chip_label = model_display.label;
-    let model_chip_help = model_display.help;
-
-    // Working scope chip (P2-8): shows active thread working directory scope (`BotHome` vs bound project).
-    let active_side_task = state.bots.active_side_thread_id.as_ref().and_then(|tid| {
-        state
-            .store
-            .bots()
-            .tasks_for_bot(&bot.host_id, &bot.id)
-            .iter()
-            .find(|tk| &tk.thread_id == tid)
+                .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted)),
+        )
     });
-    let linked_count = state
-        .store
-        .bots()
-        .bot_detail(&bot.host_id, &bot.id)
-        .map_or(0, |d| d.linked_project_ids.len());
-    let (scope_chip_label, scope_chip_help) = if let Some(task) = active_side_task {
-        if let Some(pid) = task.project_id.as_ref() {
-            let proj_name = state
-                .projects
-                .iter()
-                .find(|p| p.host_id == task.host_id.0 && p.id == pid.0)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| pid.0.clone());
-            if task.worktree_id.is_some() {
-                (
-                    format!("{proj_name} · WT"),
-                    format!("当前工作范围：项目「{proj_name}」（独立 Git Worktree 隔离）"),
-                )
-            } else {
-                (
-                    proj_name.clone(),
-                    format!("当前工作范围：项目「{proj_name}」（共享工作目录）"),
-                )
-            }
-        } else {
-            (
-                "BotHome".to_owned(),
-                "当前工作范围：Bot 专属主目录 (BotHome)".to_owned(),
-            )
-        }
-    } else if linked_count > 0 {
-        (
-            format!("BotHome · {linked_count}项目"),
-            format!("当前工作范围：Bot 专属主目录 (BotHome)，已关联 {linked_count} 个授权项目"),
-        )
-    } else {
-        (
-            "BotHome".to_owned(),
-            "当前工作范围：Bot 专属主目录 (BotHome)".to_owned(),
-        )
-    };
-
-    if !compact_header {
-        right_cluster = right_cluster.child(instant_interactive(
-            row()
-                .key("bot-chat-model-chip")
-                .role("button")
-                .label(model_chip_help.clone())
-                .help(model_chip_help)
-                .cursor(t.interactive_cursor())
-                .h(24.0)
-                .px(8.0)
-                .gap(4.0)
-                .center_y()
-                .radius(12.0)
-                .fill(t.field_bg)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(|s: &mut DesktopState| {
-                    s.bots.drawer_open = true;
-                    s.open_bot_drawer_page(BotDrawerPage::Root);
-                })
-                .child(icon(&icons::CPU, 11.0).color(t.text_muted))
-                .child(
-                    text(model_chip_label)
-                        .font(t.ty_small)
-                        .color(t.text_secondary)
-                        .truncate()
-                        .max_w(132.0),
-                ),
-        ));
-        right_cluster = right_cluster.child(instant_interactive(
-            row()
-                .key("bot-chat-scope-chip")
-                .role("button")
-                .label(scope_chip_help.clone())
-                .help(scope_chip_help)
-                .cursor(t.interactive_cursor())
-                .h(24.0)
-                .px(8.0)
-                .gap(4.0)
-                .center_y()
-                .radius(12.0)
-                .fill(t.field_bg)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(|s: &mut DesktopState| {
-                    s.bots.drawer_open = true;
-                    s.open_bot_drawer_page(BotDrawerPage::Root);
-                })
-                .child(icon(&icons::FOLDER, 11.0).color(t.text_muted))
-                .child(
-                    text(scope_chip_label)
-                        .font(t.ty_small)
-                        .color(t.text_secondary)
-                        .truncate()
-                        .max_w(108.0),
-                ),
-        ));
-    }
-
-    if let Some(host) = state.host_meta(&bot.host_id.0) {
-        let compact = state.show_workbench()
-            && state.workbench_full_avail() - state.current_workbench().width < 440.0;
-        right_cluster = right_cluster.child(
-            row()
-                .key("bot-chat-host-chip")
-                .help(host.name.clone())
-                .h(24.0)
-                .px(8.0)
-                .gap(5.0)
-                .center_y()
-                .radius(12.0)
-                .fill(t.field_bg)
-                .child(el().size(6.0, 6.0).radius(3.0).fill(host.dot.color(t.dark)))
-                .children((!compact).then(|| {
-                    text(host.name.clone())
-                        .font(t.ty_small)
-                        .color(t.text_secondary)
-                        .truncate()
-                        .max_w(108.0)
-                })),
+    if overflow && state.bots.topic_tabs_menu_open {
+        layer.push(
+            scrim::<DesktopState>("bot-tabs-menu-scrim", |s| {
+                s.bots.topic_tabs_menu_open = false
+            })
+            .fill(Color::TRANSPARENT),
         );
+        let mut menu = col()
+            .key("bot-tabs-menu")
+            .w(222.0)
+            .max_h(300.0)
+            .padding(5.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for task in &open {
+            let id = task.thread_id.clone();
+            let active = state.bots.active_side_thread_id.as_ref() == Some(&id);
+            let item = row()
+                .key(format!("bot-menu-tab-{}", id.0))
+                .role("button")
+                .label(task.title.clone())
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
+                .cursor(t.interactive_cursor())
+                .on_press(move |s: &mut DesktopState| s.select_bot_thread(Some(id.clone())))
+                .child(
+                    text(task.title.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .children(active.then(|| icon(&icons::CHECK, 12.0).color(t.text_primary)));
+            menu = menu.child(instant_interactive(if active {
+                item.fill(t.selected)
+            } else {
+                item.hover(t.hover)
+            }));
+        }
+        layer.push(popover::anchored(
+            &t.kit,
+            popover::raised(&t.kit, menu, 9.0),
+            "bot-tabs-more",
+            Placement::BottomEnd,
+            4.0,
+        ));
     }
-
-    let drawer_open = state.bots.drawer_open;
-    let mut gear_btn = el()
-        .key("bot-drawer-toggle")
+    let model = assistant_model_chip(
+        ModelPickerTarget::AssistantDefault,
+        "bot-chat-model-chip",
+        Some(resolve_bot_header_model_display(state, bot)),
+        state,
+        t,
+        layer,
+    );
+    let panel = state.show_workbench();
+    let mut toggle = el()
+        .key("bot-workbench-toggle")
         .role("button")
-        .label("Bot 设置")
-        .help("Bot 设置")
-        .cursor(t.interactive_cursor())
-        .size(28.0, 28.0)
-        .radius(7.0)
-        .center()
-        .fill(if drawer_open {
-            t.selected
+        .label(if panel {
+            "收起助手工作台"
         } else {
-            Color::TRANSPARENT
+            "打开助手工作台"
         })
-        .on_press(|s: &mut DesktopState| s.toggle_bot_drawer())
-        .child(icon(&icons::SETTINGS, 15.0).color(if drawer_open {
-            t.text_primary
-        } else {
-            t.text_secondary
-        }));
-    if !drawer_open {
-        gear_btn = gear_btn.hover(t.hover).press(t.selected);
+        .help("切换右侧工作台")
+        .cursor(t.interactive_cursor())
+        .size(26.0, 26.0)
+        .radius(6.0)
+        .center()
+        .on_press(|s: &mut DesktopState| s.toggle_workbench())
+        .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_primary));
+    if panel {
+        toggle = toggle.fill(t.selected);
+    } else {
+        toggle = toggle.hover(t.hover).press(t.selected);
     }
-    right_cluster = right_cluster.child(instant_interactive(gear_btn));
-
     row()
         .key("bots-chat-topbar")
         .w_full()
-        .h(44.0)
-        .px(14.0)
-        .gap(10.0)
+        .min_w(0.0)
+        .h(crate::ui::workbench::TAB_BAR_HEIGHT)
+        .px(8.0)
+        .gap(4.0)
         .center_y()
-        .child(tabs_bar)
-        .child(right_cluster)
-}
-
-fn mount_archived_tasks_popover(
-    archived: &[&BotTaskSummary],
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) {
-    layer.push(scrim::<DesktopState>("bot-archived-scrim", |s| {
-        s.bots.archived_popover_open = false;
-    }));
-
-    let archived_topics: Vec<&BotTaskSummary> = archived
-        .iter()
-        .copied()
-        .filter(|task| task.is_archived_topic)
-        .collect();
-    let archived_sides: Vec<&BotTaskSummary> = archived
-        .iter()
-        .copied()
-        .filter(|task| !task.is_archived_topic)
-        .collect();
-
-    let mut list_col = col().w(292.0).padding(6.0).gap(2.0);
-    let append_group =
-        |col_el: El, heading: &str, items: &[&BotTaskSummary], restore_label: &str| {
-            if items.is_empty() {
-                return col_el;
-            }
-            let mut out = col_el.child(
-                el().w_full()
-                    .px(8.0)
-                    .pt(4.0)
-                    .pb(2.0)
-                    .child(text(heading).font(t.ty_small).color(t.text_muted)),
-            );
-            for task in items {
-                let tid_view = task.thread_id.clone();
-                let tid_restore = task.thread_id.clone();
-                let tid_key = task.thread_id.0.as_str();
-                out = out.child(
-                    row()
-                        .key(format!("bot-archived-item-{tid_key}"))
-                        .w_full()
-                        .h(32.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(7.0)
-                        .child(instant_interactive(
-                            row()
-                                .role("button")
-                                .cursor(t.interactive_cursor())
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .h(26.0)
-                                .px(4.0)
-                                .radius(6.0)
-                                .center_y()
-                                .hover(t.hover)
-                                .on_press(move |s: &mut DesktopState| {
-                                    s.select_bot_thread(Some(tid_view.clone()));
-                                })
-                                .child(
-                                    text(task.title.clone())
-                                        .font(t.ty_caption)
-                                        .color(t.text_primary)
-                                        .truncate(),
-                                ),
-                        ))
-                        .child(quiet_text_btn(
-                            format!("bot-archived-restore-{tid_key}"),
-                            restore_label,
-                            t.text_secondary,
-                            t,
-                            move |s| s.archive_bot_side_task(tid_restore.clone(), false),
-                        )),
-                );
-            }
-            out
-        };
-
-    list_col = append_group(list_col, "历史主话题", &archived_topics, "恢复为话题");
-    if !archived_topics.is_empty() && !archived_sides.is_empty() {
-        list_col = list_col.child(hairline(t.hairline).w_full().my(2.0));
-    }
-    list_col = append_group(list_col, "已归档话题", &archived_sides, "恢复");
-
-    let surface = popover::raised(&t.kit, list_col, 10.0)
-        .key("bot-archived-popover")
-        .on_press(|_: &mut DesktopState| {});
-    layer.push(popover::anchored(
-        &t.kit,
-        surface,
-        "bot-archived-popover-btn",
-        Placement::BottomStart,
-        6.0,
-    ));
+        .child(instant_interactive(home))
+        .child(strip)
+        .children(more)
+        .child(add)
+        .child(el().grow(1.0).min_w(0.0))
+        .child(model)
+        .child(instant_interactive(toggle))
 }
 
 pub(super) fn build_estop_banner(host_id: &HostId, reason: Option<&str>, t: &PigcodeTheme) -> El {
@@ -2754,6 +2478,8 @@ fn build_bot_composer(
 pub(crate) struct BotHeaderModelDisplay {
     pub label: String,
     pub help: String,
+    pub agent_id: String,
+    pub instance_id: Option<String>,
 }
 
 /// Computes the Bot chat header model chip strictly distinguishing:
@@ -2883,15 +2609,17 @@ pub(crate) fn resolve_bot_header_model_display(
             });
         let help = if let Some(planned_name) = fallback_from {
             format!(
-                "实际执行模型：{actual_name}（启动计划：{planned_name}，运行时已回退；点击打开 Bot 设置）"
+                "实际执行模型：{actual_name}（启动计划：{planned_name}，运行时已回退；点击选择模型）"
             )
         } else if is_run_active {
-            format!("当前实际执行模型：{actual_name}（由 Agent 返回，点击打开 Bot 设置）")
+            format!("当前实际执行模型：{actual_name}（由 Agent 返回，点击选择模型）")
         } else {
-            format!("最近实际执行模型：{actual_name}（由 Agent 返回，点击打开 Bot 设置）")
+            format!("最近实际执行模型：{actual_name}（由 Agent 返回，点击选择模型）")
         };
         return BotHeaderModelDisplay {
-            label: format!("执行模型 · {actual_name}"),
+            label: actual_name,
+            agent_id: effective_agent_id.to_owned(),
+            instance_id: effective_instance_id.map(str::to_owned),
             help,
         };
     }
@@ -2904,14 +2632,14 @@ pub(crate) fn resolve_bot_header_model_display(
             Some(planned_id),
         );
         let help = if is_run_active {
-            format!(
-                "启动计划模型：{planned_name}（等待 Agent 返回实际执行模型，点击打开 Bot 设置）"
-            )
+            format!("启动计划模型：{planned_name}（等待 Agent 返回实际执行模型，点击选择模型）")
         } else {
-            format!("最近启动模型：{planned_name}（Agent 未返回实际执行模型，点击打开 Bot 设置）")
+            format!("最近启动模型：{planned_name}（Agent 未返回实际执行模型，点击选择模型）")
         };
         return BotHeaderModelDisplay {
-            label: format!("启动模型 · {planned_name}"),
+            label: planned_name,
+            agent_id: effective_agent_id.to_owned(),
+            instance_id: effective_instance_id.map(str::to_owned),
             help,
         };
     }
@@ -2929,15 +2657,17 @@ pub(crate) fn resolve_bot_header_model_display(
     );
     let help = if is_run_active {
         format!(
-            "默认配置模型：{default_name}（正在启动，等待 Agent 返回实际执行模型，点击打开 Bot 设置）"
+            "默认配置模型：{default_name}（正在启动，等待 Agent 返回实际执行模型，点击选择模型）"
         )
     } else if latest_run_id.is_some() {
-        format!("默认配置模型：{default_name}（Agent 未返回实际执行模型，点击打开 Bot 设置）")
+        format!("默认配置模型：{default_name}（Agent 未返回实际执行模型，点击选择模型）")
     } else {
-        format!("默认配置模型：{default_name}（尚未执行，点击打开 Bot 设置）")
+        format!("默认配置模型：{default_name}（尚未执行，点击选择模型）")
     };
     BotHeaderModelDisplay {
-        label: format!("默认模型 · {default_name}"),
+        label: default_name,
+        agent_id: effective_agent_id.to_owned(),
+        instance_id: effective_instance_id.map(str::to_owned),
         help,
     }
 }

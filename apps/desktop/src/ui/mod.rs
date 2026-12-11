@@ -98,6 +98,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let workbench_width = state.current_workbench().width;
     let maximized = show_workbench && state.current_workbench().maximized;
     let compact_workbench = state.workbench_uses_overlay();
+    let compact_bot_workbench = compact_workbench && state.nav == PrimaryNav::Bots;
     let show_wb_splitter = show_workbench && !maximized && !compact_workbench;
     let workbench_divider =
         build_vertical_divider(SplitterId::Workbench, show_wb_splitter, state, &t);
@@ -125,7 +126,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     if state.nav != PrimaryNav::Bots || show_workbench {
         workbench_shell = workbench_shell.child(workbench::build_workbench(state, &t, &mut layer));
     }
-    workbench_shell = if maximized {
+    workbench_shell = if maximized || compact_bot_workbench {
         workbench_shell.grow(1.0).shrink()
     } else if show_workbench {
         workbench_shell.w(workbench_width)
@@ -142,9 +143,21 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .child(sidebar_shell)
         .child(sidebar_divider);
     if let Some(pane) = main_pane {
+        // Keep the chat mounted for scroll and draft restoration. Its controls are out of the
+        // hit-test and accessibility trees while a compact tool occupies the chat column.
+        let pane = if compact_bot_workbench {
+            el().w(0.0)
+                .min_w(0.0)
+                .h_full()
+                .clip_rounded(0.0)
+                .a11y_hidden()
+                .child(pane)
+        } else {
+            pane
+        };
         panes_row = panes_row.child(pane).child(workbench_divider);
     }
-    let workbench_overlay = if compact_workbench {
+    let workbench_overlay = if compact_workbench && !compact_bot_workbench {
         Some(
             workbench_shell
                 .pin(None, Some(0.0), Some(0.0), Some(0.0))
@@ -319,7 +332,6 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                 s.window_size = [rect[2], rect[3]];
             }
         })
-        .on_key_preview(handle_global_shortcut)
         .child(frost_surface);
 
     if state.frosted_chrome {
@@ -342,6 +354,9 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         window_root = window_root.fill(t.ring_bg);
     }
 
+    if state.nav == PrimaryNav::Bots {
+        bots::mount_dialogs(state, &t, &mut layer);
+    }
     command_palette::mount_command_palette(state, &t, &mut layer);
     onboarding::mount_onboarding_modal(state, &t, &mut layer);
     mount_image_lightbox(state, &t, &mut layer);
@@ -418,6 +433,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     }
 
     rune_kit::root(window_root, layer)
+        .on_key_preview(handle_global_shortcut)
         .on_any_press(|s: &mut DesktopState, _btn, _ev, tx| {
             s.record_user_interaction(std::time::Instant::now());
             tx.live_only();
@@ -855,7 +871,7 @@ fn build_vertical_splitter_anchor(
 
 pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     state.record_user_interaction(std::time::Instant::now());
-    if state.agent_picker_open && model_picker::handle_model_picker_key(state, ev, tx) {
+    if model_picker::handle_model_picker_key(state, ev, tx) {
         return true;
     }
     if state.nav == PrimaryNav::Home

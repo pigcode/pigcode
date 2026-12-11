@@ -1208,6 +1208,7 @@ mod tests {
             worktree_id: Some(WorktreeId("wt_1".into())),
             routine_id: Some(BotRoutineId("rtn_01".into())),
             is_archived_topic: false,
+            has_conversation: true,
             unread: true,
             updated_at: "2026-12-05T11:31:00Z".into(),
         };

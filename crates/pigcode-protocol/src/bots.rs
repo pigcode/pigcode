@@ -402,6 +402,9 @@ pub struct BotTaskSummary {
     /// (`bot.topic.new`) rather than a parallel side task.
     #[serde(default)]
     pub is_archived_topic: bool,
+    /// A prompt has been accepted or a message exists in this topic. Older hosts listed histories without this field.
+    #[serde(default = "default_true")]
+    pub has_conversation: bool,
     pub unread: bool,
     pub updated_at: String,
 }
@@ -564,6 +567,8 @@ pub struct BotCreateParams {
     pub default_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     #[serde(default)]
     pub permission_level: BotPermissionLevel,
     #[serde(default)]

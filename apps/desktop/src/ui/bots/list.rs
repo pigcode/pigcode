@@ -3,7 +3,7 @@
 
 use pigcode_protocol::{BotChannelSummary, BotSummary};
 use rune::{Color, El, ScrollSpec, col, el, hairline, icon, row, text};
-use rune_kit::TextInput;
+use rune_kit::{Placement, TextInput, popover, scrim};
 
 use crate::state::{BotListFilter, DesktopState};
 use crate::ui::bots::{build_bot_avatar, format_short_bot_time};
@@ -11,7 +11,7 @@ use crate::ui::icons;
 use crate::ui::settings::{build_inline_choice_pill, instant_interactive, pill_primary_btn};
 use crate::ui::theme::PigcodeTheme;
 
-pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<El>) -> El {
+pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     // 1. Header row: rounded search pill + circular `+` button (matching OpenBot Screenshot 1).
     let search_pill = el()
         .key("bots-search-pill")
@@ -27,8 +27,8 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
         .child(
             TextInput::new(&state.bots.search_edit)
                 .plain()
-                .label("搜索助手")
-                .placeholder("搜索助手")
+                .label("搜索助手或群聊")
+                .placeholder("搜索助手或群聊")
                 .leading_icon(&icons::SEARCH)
                 .text_style(t.ty_caption)
                 .height(24.0)
@@ -40,16 +40,61 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
     let add_btn = instant_interactive(
         el().key("bots-create-btn")
             .role("button")
-            .label("新建助手")
-            .help("新建助手")
+            .label("新建助手或群聊")
+            .help("新建助手或群聊")
             .cursor(t.interactive_cursor())
             .size(30.0, 30.0)
             .radius(15.0)
             .center()
             .fill(t.primary_bg)
-            .on_press(|s: &mut DesktopState| s.open_create_bot_modal())
+            .on_press(|s: &mut DesktopState| {
+                let open = !s.bots.create_menu_open;
+                s.close_all_bot_popovers();
+                s.bots.create_menu_open = open;
+            })
             .child(icon(&icons::PLUS, 14.5).color(t.primary_fg)),
     );
+
+    if state.bots.create_menu_open {
+        layer.push(
+            scrim::<DesktopState>("bots-create-menu-scrim", |s| {
+                s.bots.create_menu_open = false
+            })
+            .fill(Color::TRANSPARENT),
+        );
+        let menu = col()
+            .key("bots-create-menu")
+            .w(160.0)
+            .padding(5.0)
+            .gap(2.0)
+            .child(create_menu_item(
+                "bots-new-assistant",
+                "新建助手",
+                &icons::BOT,
+                t,
+                |s| {
+                    s.close_all_bot_popovers();
+                    s.open_create_bot_modal();
+                },
+            ))
+            .child(create_menu_item(
+                "bots-channel-create-btn",
+                "新建群聊",
+                &icons::MESSAGE_SQUARE,
+                t,
+                |s| {
+                    s.close_all_bot_popovers();
+                    s.open_create_channel_modal();
+                },
+            ));
+        layer.push(popover::anchored(
+            &t.kit,
+            popover::raised(&t.kit, menu, 10.0),
+            "bots-create-btn",
+            Placement::BottomEnd,
+            5.0,
+        ));
+    }
 
     let header_row = row()
         .key("bots-list-header")
@@ -111,7 +156,7 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
         hosts.len() > 1
     };
 
-    let mut filtered: Vec<&BotSummary> = all_bots
+    let filtered: Vec<&BotSummary> = all_bots
         .iter()
         .copied()
         .filter(|bot| {
@@ -139,13 +184,70 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
         })
         .collect();
 
-    filtered.sort_by(|a, b| {
-        let a_att = state.bot_attention_count(&a.host_id, &a.id);
-        let b_att = state.bot_attention_count(&b.host_id, &b.id);
-        b_att
-            .cmp(&a_att)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-            .then_with(|| a.name.cmp(&b.name))
+    let channels = state.store.bots().all_channels();
+    let mut entries = Vec::new();
+    for bot in filtered {
+        entries.push((
+            state.bot_attention_count(&bot.host_id, &bot.id),
+            bot.updated_at.as_str(),
+            bot.name.as_str(),
+            bot.id.0.as_str(),
+            build_bot_list_row(bot, multi_host, state, t),
+        ));
+    }
+    for ch in &channels {
+        let key = (ch.host_id.clone(), ch.id.clone());
+        let unread = state.bots.selected_channel.as_ref() != Some(&key)
+            && ch.last_message_at.as_ref().is_some_and(|at| {
+                state
+                    .bots
+                    .channel_read_at
+                    .get(&key)
+                    .is_none_or(|seen| at > seen)
+            });
+        let attention = state
+            .store
+            .bots()
+            .channel_messages(&ch.host_id, &ch.id)
+            .iter()
+            .flat_map(|msg| &msg.dispatches)
+            .any(|dispatch| {
+                dispatch.status.can_retry()
+                    || dispatch
+                        .thread_id
+                        .as_ref()
+                        .and_then(|id| state.store.thread(id))
+                        .is_some_and(|th| th.pending_kind.is_some())
+            });
+        if (state.bots.filter == BotListFilter::Unread && !unread && !attention)
+            || (state.bots.filter == BotListFilter::NeedsYou && !attention)
+        {
+            continue;
+        }
+        if !query.is_empty()
+            && ![
+                ch.name.as_str(),
+                ch.topic.as_str(),
+                ch.last_message_preview.as_deref().unwrap_or(""),
+            ]
+            .iter()
+            .any(|value| value.to_ascii_lowercase().contains(&query))
+        {
+            continue;
+        }
+        entries.push((
+            u32::from(attention),
+            ch.last_message_at.as_deref().unwrap_or(&ch.updated_at),
+            ch.name.as_str(),
+            ch.id.0.as_str(),
+            build_channel_list_row(ch, state, t, unread),
+        ));
+    }
+    entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(a.1))
+            .then_with(|| a.2.cmp(b.2))
+            .then_with(|| a.3.cmp(b.3))
     });
 
     // 4. Scrollable Bot rows or calm empty state.
@@ -162,7 +264,7 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
             stick_bottom: false,
         });
 
-    if all_bots.is_empty() {
+    if all_bots.is_empty() && channels.is_empty() {
         body = body.child(
             col()
                 .key("bots-list-empty")
@@ -191,7 +293,7 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
                     |s| s.open_create_bot_modal(),
                 )),
         );
-    } else if filtered.is_empty() {
+    } else if entries.is_empty() {
         body = body.child(
             el().key("bots-list-no-match")
                 .w_full()
@@ -199,76 +301,13 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
                 .py(28.0)
                 .center()
                 .child(
-                    text("没有匹配的 Bot")
+                    text("没有匹配的对话")
                         .font(t.ty_caption)
                         .color(t.text_muted),
                 ),
         );
     } else {
-        for bot in filtered {
-            body = body.child(build_bot_list_row(bot, multi_host, state, t));
-        }
-    }
-
-    // 5. Multi-Bot Group Channels section (`群聊频道` + `+` create button).
-    let channels = state.store.bots().all_channels();
-    let filtered_channels: Vec<&BotChannelSummary> = channels
-        .into_iter()
-        .filter(|ch| {
-            query.is_empty()
-                || ch.name.to_ascii_lowercase().contains(&query)
-                || ch.topic.to_ascii_lowercase().contains(&query)
-                || ch
-                    .last_message_preview
-                    .as_deref()
-                    .is_some_and(|p| p.to_ascii_lowercase().contains(&query))
-        })
-        .collect();
-
-    if !all_bots.is_empty() || !filtered_channels.is_empty() {
-        let ch_header = row()
-            .key("bots-channels-section-header")
-            .w_full()
-            .px(8.0)
-            .pt(12.0)
-            .pb(4.0)
-            .gap(6.0)
-            .center_y()
-            .child(
-                text("群聊频道")
-                    .font(t.ty_small)
-                    .color(t.text_muted)
-                    .grow(1.0),
-            )
-            .child(instant_interactive(
-                el().key("bots-channel-create-btn")
-                    .role("button")
-                    .label("新建群聊频道")
-                    .help("新建群聊频道")
-                    .cursor(t.interactive_cursor())
-                    .size(22.0, 22.0)
-                    .radius(6.0)
-                    .center()
-                    .hover(t.hover)
-                    .press(t.selected)
-                    .on_press(|s: &mut DesktopState| s.open_create_channel_modal())
-                    .child(icon(&icons::PLUS, 12.5).color(t.text_muted)),
-            ));
-        body = body.child(ch_header);
-
-        if filtered_channels.is_empty() {
-            body = body.child(
-                el().px(8.0).py(6.0).child(
-                    text("点击 + 创建多 Bot 群聊")
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
-            );
-        } else {
-            for ch in filtered_channels {
-                body = body.child(build_channel_list_row(ch, state, t));
-            }
-        }
+        body = body.children(entries.into_iter().map(|(_, _, _, _, item)| item));
     }
 
     col()
@@ -282,6 +321,32 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<E
         .child(filter_row)
         .child(hairline(t.hairline).w_full())
         .child(body)
+}
+
+fn create_menu_item(
+    key: &'static str,
+    name: &'static str,
+    glyph: &'static rune::Icon,
+    t: &PigcodeTheme,
+    action: fn(&mut DesktopState),
+) -> El {
+    instant_interactive(
+        row()
+            .key(key)
+            .role("button")
+            .label(name)
+            .w_full()
+            .h(32.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .on_press(action)
+            .child(icon(glyph, 15.0).color(t.text_secondary))
+            .child(text(name).font(t.ty_ui).color(t.text_primary)),
+    )
 }
 
 fn build_bot_list_row(
@@ -431,7 +496,12 @@ fn build_bot_list_row(
     instant_interactive(item)
 }
 
-fn build_channel_list_row(ch: &BotChannelSummary, state: &DesktopState, t: &PigcodeTheme) -> El {
+fn build_channel_list_row(
+    ch: &BotChannelSummary,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    unread: bool,
+) -> El {
     let selected =
         state.bots.selected_channel.as_ref() == Some(&(ch.host_id.clone(), ch.id.clone()));
     let preview = ch
@@ -443,19 +513,15 @@ fn build_channel_list_row(ch: &BotChannelSummary, state: &DesktopState, t: &Pigc
             let tp = ch.topic.trim();
             (!tp.is_empty()).then_some(tp)
         })
-        .unwrap_or("多 Bot @mention 协作群");
-    let time_str = ch
-        .last_message_at
-        .as_deref()
-        .map(format_short_bot_time)
-        .unwrap_or_default();
-
+        .unwrap_or("还没有消息");
+    let time_str = format_short_bot_time(ch.last_message_at.as_deref().unwrap_or(&ch.created_at));
+    let avatar = super::build_channel_avatar(ch, state, 36.0, t);
     let hid = ch.host_id.clone();
     let cid = ch.id.clone();
     let mut item = row()
         .key(format!("bot-channel-row-{}-{}", ch.host_id.0, ch.id.0))
         .role("button")
-        .label(format!("#{}", ch.name))
+        .label(format!("群聊 · {}", ch.name))
         .w_full()
         .min_w(0.0)
         .px(8.0)
@@ -472,13 +538,7 @@ fn build_channel_list_row(ch: &BotChannelSummary, state: &DesktopState, t: &Pigc
         .on_press(move |s: &mut DesktopState| {
             s.select_bot_channel(hid.clone(), cid.clone());
         })
-        .child(
-            el().size(34.0, 34.0)
-                .radius(10.0)
-                .fill(t.field_bg)
-                .center()
-                .child(text("#").font(t.ty_ui_semibold).color(t.text_primary)),
-        )
+        .child(avatar)
         .child(
             col()
                 .grow(1.0)
@@ -502,6 +562,9 @@ fn build_channel_list_row(ch: &BotChannelSummary, state: &DesktopState, t: &Pigc
                                 .grow(1.0)
                                 .shrink()
                                 .min_w(0.0),
+                        )
+                        .children(
+                            unread.then(|| el().size(6.0, 6.0).radius(3.0).fill(t.primary_bg)),
                         )
                         .child(text(time_str).font(t.ty_small).color(t.text_muted)),
                 )

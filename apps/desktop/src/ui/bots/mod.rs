@@ -2,7 +2,7 @@
 //! - Left Bot list (`list.rs`, rendered inside the unified secondary sidebar)
 //! - Center Bot chat pane (`chat.rs`) with Main + parallel Side Threads (`WT` badge), inline
 //!   `Needs you` decision cards, global `ESTOP` banner, and wide rounded composer
-//! - Collapsible right Bot Settings Drawer (`drawer.rs`) styled after macOS System Settings &
+//! - Tabbed assistant settings workbench (`drawer.rs`) styled after macOS System Settings &
 //!   OpenBot grouped bordered cards (`settings_group_section` / `settings_group_card` on
 //!   `t.pane_bg`, `12px` radius with crisp `1px` top border rim, hairline row dividers, and
 //!   in-place `← 返回` drill-down sub-pages).
@@ -28,81 +28,31 @@ use crate::ui::settings::{instant_interactive, pill_primary_btn, pill_secondary_
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 /// Main right-of-sidebar area for `PrimaryNav::Bots`:
-/// Center Bot Chat pane + optional collapsible right macOS-bordered Bot Settings Drawer (`320px`).
+/// The chat column. Assistant and group settings are mounted by the shared right workbench.
 pub fn build_bots_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     if state.bots.create_draft.open {
         return build_create_bot_page(state, t, layer);
     }
-    mount_permission_confirm_modal(state, t, layer);
-    mount_clear_history_confirm_modal(state, t, layer);
-    mount_create_side_task_modal(state, t, layer);
-    channels::mount_create_channel_modal(state, t, layer);
-
-    if state.bots.selected_channel.is_some() {
-        let channel_pane = channels::build_bot_channel_pane(state, t, layer);
-        let mut container = row()
-            .key("bots-main-container")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .h_full()
-            .fill(t.pane_bg)
-            .child(channel_pane);
-        if state.bots.channel_drawer_open && state.selected_bot_channel_summary().is_some() {
-            container = attach_bot_drawer(
-                container,
-                channels::build_bot_channel_drawer(state, t),
-                state,
-                t,
-            );
-        }
-        return container;
-    }
-
-    let chat_pane = chat::build_bot_chat_pane(state, t, layer);
-
-    let mut container = row()
+    let pane = if state.bots.selected_channel.is_some() {
+        channels::build_bot_channel_pane(state, t, layer)
+    } else {
+        chat::build_bot_chat_pane(state, t, layer)
+    };
+    row()
         .key("bots-main-container")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
         .fill(t.pane_bg)
-        .child(chat_pane);
-
-    if state.bots.drawer_open && !state.show_workbench() && state.selected_bot_summary().is_some() {
-        container = attach_bot_drawer(
-            container,
-            drawer::build_bot_settings_drawer(state, t, layer),
-            state,
-            t,
-        );
-    }
-
-    container
+        .child(pane)
 }
 
-fn attach_bot_drawer(container: El, drawer: El, state: &DesktopState, t: &PigcodeTheme) -> El {
-    use crate::state::{BOT_DRAWER_W, MAIN_MIN_W};
-    if state.workbench_full_avail() < MAIN_MIN_W + BOT_DRAWER_W + 1.0 {
-        return container
-            .child(
-                scrim::<DesktopState>("bot-drawer-compact-scrim", |s| {
-                    if s.bots.selected_channel.is_some() {
-                        s.bots.channel_drawer_open = false;
-                    } else {
-                        s.toggle_bot_drawer();
-                    }
-                })
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(Color::BLACK.alpha(if t.dark { 0.42 } else { 0.22 })),
-            )
-            .child(drawer.pin(None, Some(0.0), Some(0.0), Some(0.0)));
-    }
-
-    container
-        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
-        .child(drawer)
+pub(super) fn mount_dialogs(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    mount_permission_confirm_modal(state, t, layer);
+    mount_clear_history_confirm_modal(state, t, layer);
+    mount_create_side_task_modal(state, t, layer);
+    channels::mount_create_channel_modal(state, t, layer);
 }
 
 /// Resolves a Bot's accent tile color from `BotAvatarConfig::accent_hex` or deterministic slug fallback.
@@ -171,6 +121,38 @@ pub(crate) fn build_bot_avatar(
     } else {
         tile
     }
+}
+
+pub(super) fn build_channel_avatar(
+    ch: &pigcode_protocol::BotChannelSummary,
+    state: &DesktopState,
+    size: f32,
+    t: &PigcodeTheme,
+) -> El {
+    let mut members = ch
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| state.store.bots().bot(&ch.host_id, id));
+    let small = size * 0.70;
+    let member = |bot| build_bot_avatar(bot, small, small * 0.30, None, t);
+    let group_icon = || {
+        el().size(small, small)
+            .radius(small * 0.3)
+            .center()
+            .fill(t.settings_control_bg)
+            .child(icon(&icons::MESSAGE_SQUARE, small * 0.55).color(t.text_secondary))
+    };
+    let Some(first) = members.next() else {
+        return group_icon();
+    };
+    el().size(size, size)
+        .child(member(first).pin(Some(0.0), Some(1.0), None, None))
+        .child(
+            members
+                .next()
+                .map_or_else(group_icon, member)
+                .pin(None, None, Some(0.0), Some(1.0)),
+        )
 }
 
 #[must_use]
@@ -309,7 +291,9 @@ pub(crate) fn handle_bots_escape(state: &mut DesktopState) -> bool {
         return true;
     }
     // 2. Floating overlay popovers & menus (painted above the Bot drawer and inline confirmations).
-    if state.bots.archived_popover_open
+    if state.bots.create_menu_open
+        || state.bots.topic_tabs_menu_open
+        || state.bots.header_model_menu_open
         || state.bots.model_menu_open
         || state.bots.backup_model_menu_open
         || state.bots.avatar_popover_open
@@ -351,17 +335,17 @@ pub(crate) fn handle_bots_escape(state: &mut DesktopState) -> bool {
         state.bots.clear_history_confirm_open = false;
         return true;
     }
-    if state.bots.channel_drawer_open {
-        state.bots.channel_drawer_open = false;
+    if state.bots.selected_channel.is_some() && state.show_workbench() {
+        state.toggle_workbench();
         state.bots.channel_delete_confirm_open = false;
         return true;
     }
-    if state.bots.drawer_open {
+    if state.bot_settings_open() {
         state.bots.clear_confirmations();
         if state.bots.drawer_page != crate::state::BotDrawerPage::Root {
             state.bots.drawer_page = crate::state::BotDrawerPage::Root;
         } else {
-            state.bots.drawer_open = false;
+            state.close_bot_settings();
         }
         return true;
     }
@@ -566,7 +550,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
 /// Modal form for creating a new persistent Bot (`+` button in left Bot list).
 fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     use crate::state::BOT_AVATAR_EMOJIS;
-    use crate::ui::model_picker::{BotModelPickerMode, mount_bot_model_picker_popover};
+    use crate::ui::model_picker::{ModelPickerTarget, assistant_model_chip};
     let draft = &state.bots.create_draft;
     let agent = state.bot_create_selected_agent();
     let can_submit = !draft.submitting
@@ -635,68 +619,35 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         ));
     }
 
-    let model_label = agent.map_or_else(
-        || "选择模型".to_owned(),
-        |agent| {
-            let model = state.bot_create_model_id(agent);
-            let label = model
-                .as_deref()
-                .and_then(|id| agent.models.iter().find(|model| model.id == id))
-                .map(|model| model.display_name.as_str())
-                .unwrap_or("跟随 CLI 默认");
-            format!("{} · {label}", agent.display_name)
-        },
-    );
     let current_host = state.bot_create_target_host();
     let host_label = state
         .hosts
         .iter()
         .find(|host| host.id == current_host.0)
         .map(|host| host.name.as_str());
-    let model_trigger = instant_interactive(
-        row()
-            .key("bot-create-model-trigger")
-            .role("button")
-            .label("选择助手模型")
-            .cursor(t.interactive_cursor())
-            .w_full()
-            .min_h(44.0)
-            .px(12.0)
-            .gap(10.0)
-            .center_y()
-            .radius(10.0)
-            .border(0.5, t.settings_card_border)
-            .fill(t.settings_card_bg)
-            .hover(t.hover)
-            .on_press(|s: &mut DesktopState| {
-                let open = s.bots.create_draft.model_menu_open;
-                s.close_all_bot_popovers();
-                s.bots.create_draft.model_menu_open = !open;
-                s.bots.model_picker_tab = s
-                    .bot_create_selected_agent()
-                    .map_or(String::new(), |a| a.id.clone());
-            })
-            .child(text("模型").font(t.ty_ui_medium).color(t.text_primary))
-            .child(
-                text(model_label)
-                    .font(t.ty_ui)
-                    .color(t.text_primary)
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            )
-            .child(icon(&icons::CHEVRON_DOWN, 14.0).color(t.text_muted)),
-    );
-    if draft.model_menu_open {
-        mount_bot_model_picker_popover(
-            BotModelPickerMode::Create {
-                anchor_key: "bot-create-model-trigger",
-            },
+    let model_trigger = row()
+        .w_full()
+        .min_h(42.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(10.0)
+        .border(0.5, t.settings_card_border)
+        .fill(t.settings_card_bg)
+        .child(
+            text("模型")
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .child(assistant_model_chip(
+            ModelPickerTarget::AssistantCreate,
+            "bot-create-model-trigger",
+            None,
             state,
             t,
             layer,
-        );
-    }
+        ));
 
     let mut form = col()
         .w_full()

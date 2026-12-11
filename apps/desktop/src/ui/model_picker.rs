@@ -30,6 +30,306 @@ struct PickerRowItem {
     context_window: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModelPickerTarget {
+    Conversation,
+    AssistantCreate,
+    AssistantDefault,
+    AssistantBackup,
+}
+
+impl ModelPickerTarget {
+    fn options(self, state: &DesktopState) -> Vec<AgentInstanceOption> {
+        match self {
+            Self::Conversation => state.enabled_composer_agent_options(),
+            Self::AssistantCreate => state
+                .bot_create_agent_options()
+                .iter()
+                .filter(|agent| {
+                    crate::bots_types::BotCreateAgentStatus::from_instance(agent).can_create()
+                })
+                .cloned()
+                .collect(),
+            Self::AssistantDefault | Self::AssistantBackup => state
+                .selected_bot_summary()
+                .map(|bot| state.home_schedule_agent_options_for_host(&bot.host_id.0))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn selection(
+        self,
+        state: &DesktopState,
+        options: &[AgentInstanceOption],
+    ) -> (Option<String>, Option<String>) {
+        match self {
+            Self::Conversation => (
+                state.selected_instance_id.clone(),
+                state.selected_model_id.clone(),
+            ),
+            Self::AssistantCreate => state
+                .bot_create_selected_agent()
+                .map(|agent| (Some(agent.id.clone()), state.bot_create_model_id(agent)))
+                .unwrap_or_default(),
+            Self::AssistantDefault | Self::AssistantBackup => state
+                .selected_bot_summary()
+                .map(|bot| {
+                    (
+                        bot.default_instance_id.clone().or_else(|| {
+                            options
+                                .iter()
+                                .find(|inst| inst.agent_id == bot.default_agent_id)
+                                .map(|inst| inst.id.clone())
+                        }),
+                        bot.default_model_id.clone(),
+                    )
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn search(self, state: &DesktopState) -> &rune::TextEdit {
+        if self == Self::Conversation {
+            &state.model_picker_search
+        } else {
+            &state.bots.model_picker_search
+        }
+    }
+
+    fn search_mut(self, state: &mut DesktopState) -> &mut rune::TextEdit {
+        if self == Self::Conversation {
+            &mut state.model_picker_search
+        } else {
+            &mut state.bots.model_picker_search
+        }
+    }
+
+    fn active_tab(
+        self,
+        state: &DesktopState,
+        options: &[AgentInstanceOption],
+        current: Option<&str>,
+    ) -> String {
+        let requested = if self == Self::Conversation {
+            &state.model_picker_tab
+        } else {
+            &state.bots.model_picker_tab
+        };
+        if requested == FAVORITES_TAB || options.iter().any(|inst| &inst.id == requested) {
+            return requested.clone();
+        }
+        current
+            .filter(|id| options.iter().any(|inst| inst.id == *id))
+            .map(str::to_owned)
+            .or_else(|| options.first().map(|inst| inst.id.clone()))
+            .unwrap_or_else(|| FAVORITES_TAB.into())
+    }
+
+    fn set_tab(self, state: &mut DesktopState, tab: &str) {
+        if self == Self::Conversation {
+            state.model_picker_tab = tab.to_owned();
+            state.model_picker_permission_open = false;
+        } else {
+            state.bots.model_picker_tab = tab.to_owned();
+        }
+    }
+
+    fn select(self, state: &mut DesktopState, agent: &str, instance: &str, model: Option<String>) {
+        match self {
+            Self::Conversation => state.select_composer_agent_keep_open(instance, model),
+            Self::AssistantCreate => {
+                let draft = &mut state.bots.create_draft;
+                if draft.instance_id.as_deref() != Some(instance) || draft.model_id != model {
+                    draft.effort = None;
+                }
+                draft.instance_id = Some(instance.to_owned());
+                draft.model_id = model;
+            }
+            Self::AssistantDefault => {
+                state.set_bot_primary_model(agent.to_owned(), Some(instance.to_owned()), model)
+            }
+            Self::AssistantBackup => state.add_bot_backup_model(BotBackupModel {
+                agent_id: agent.into(),
+                instance_id: Some(instance.into()),
+                model_id: model,
+                effort: None,
+            }),
+        }
+    }
+
+    fn effort(self, state: &DesktopState) -> Option<String> {
+        match self {
+            Self::Conversation => state.effective_selected_effort(),
+            Self::AssistantCreate => state.bots.create_draft.effort.clone(),
+            Self::AssistantDefault => state
+                .selected_bot_detail()
+                .and_then(|bot| bot.default_effort.clone()),
+            Self::AssistantBackup => None,
+        }
+    }
+
+    fn set_effort(self, state: &mut DesktopState, value: Option<String>) {
+        match self {
+            Self::Conversation => state.set_composer_effort(value),
+            Self::AssistantCreate => state.bots.create_draft.effort = value,
+            Self::AssistantDefault => state.update_bot_policy_patch(|params, detail| {
+                detail.default_effort.clone_from(&value);
+                // Send the selected model and its effort together if the preceding model update is still in flight.
+                params.default_agent_id = Some(detail.summary.default_agent_id.clone());
+                params.default_instance_id = Some(detail.summary.default_instance_id.clone());
+                params.default_model_id = Some(detail.summary.default_model_id.clone());
+                params.default_effort = Some(value);
+            }),
+            Self::AssistantBackup => {}
+        }
+    }
+
+    fn close(self, state: &mut DesktopState) {
+        if self == Self::Conversation {
+            state.agent_picker_open = false;
+            state.model_picker_permission_open = false;
+        } else {
+            state.close_all_bot_popovers();
+        }
+    }
+}
+
+pub(super) fn model_chip(key: &'static str, label: String, open: bool, t: &PigcodeTheme) -> El {
+    let chip = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(26.0)
+        .px(7.0)
+        .gap(5.0)
+        .center_y()
+        .radius(13.0)
+        .cursor(t.interactive_cursor());
+    if open {
+        chip.fill(t.selected)
+    } else {
+        chip.hover(t.hover).press(t.selected)
+    }
+}
+
+/// The same model chip and picker are mounted at the chat header, creation form, and settings row.
+pub(super) fn assistant_model_chip(
+    target: ModelPickerTarget,
+    anchor: &'static str,
+    header: Option<super::bots::chat::BotHeaderModelDisplay>,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let is_header = header.is_some();
+    let create = target == ModelPickerTarget::AssistantCreate;
+    let open = if create {
+        state.bots.create_draft.model_menu_open
+    } else if is_header {
+        state.bots.header_model_menu_open
+    } else {
+        state.bots.model_menu_open
+    };
+    let options = target.options(state);
+    let (selected_instance, selected_model) = target.selection(state, &options);
+    let instance_id = selected_instance
+        .as_deref()
+        .or_else(|| header.as_ref().and_then(|h| h.instance_id.as_deref()));
+    let instance = options
+        .iter()
+        .find(|inst| Some(inst.id.as_str()) == instance_id);
+    let agent_id = instance
+        .map(|inst| inst.agent_id.as_str())
+        .or_else(|| header.as_ref().map(|h| h.agent_id.as_str()))
+        .unwrap_or("");
+    let model = instance.and_then(|inst| {
+        selected_model
+            .as_ref()
+            .or(inst.default_model_id.as_ref())
+            .and_then(|id| inst.models.iter().find(|model| &model.id == id))
+    });
+    let name = model
+        .map(|m| m.display_name.as_str())
+        .or(selected_model.as_deref())
+        .or_else(|| header.as_ref().map(|h| h.label.as_str()))
+        .unwrap_or(if instance.is_some() {
+            "跟随 CLI 默认"
+        } else {
+            "选择模型"
+        });
+    let instance_name = instance.map_or(agent_id, |inst| inst.display_name.as_str());
+    let accent = instance.and_then(|inst| inst.accent_color.as_deref());
+    let same_brand = icons::count_same_brand(
+        agent_id,
+        instance_id,
+        instance_name,
+        options.iter().map(|inst| {
+            (
+                inst.agent_id.as_str(),
+                Some(inst.id.as_str()),
+                inst.display_name.as_str(),
+            )
+        }),
+    );
+    let width = super::transcript::effective_transcript_stage_width(state);
+    let help = header.as_ref().map_or_else(
+        || format!("选择模型 · {name}"),
+        |h| format!("已选 {name}。{}", h.help),
+    );
+    let mut chip = model_chip(anchor, help.clone(), open, t)
+        .help(help)
+        .on_press_tx(move |s: &mut DesktopState, tx| {
+            s.close_all_bot_popovers();
+            if !open {
+                if create {
+                    s.bots.create_draft.model_menu_open = true;
+                } else if is_header {
+                    s.bots.header_model_menu_open = true;
+                } else {
+                    s.bots.model_menu_open = true;
+                }
+                tx.focus_when_shown("model-picker-search-input", false);
+            }
+        })
+        .child(icons::agent_instance_icon(
+            agent_id,
+            instance_id,
+            instance_name,
+            accent,
+            icons::should_show_instance_badge(same_brand, accent),
+            15.0,
+            if open { t.selected } else { t.pane_bg },
+            t,
+        ));
+    if !is_header || width >= 420.0 {
+        let label_w = if is_header {
+            (width * 0.22).clamp(60.0, 180.0)
+        } else {
+            164.0
+        };
+        chip = chip.child(
+            text(name.to_owned())
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .truncate()
+                .max_w(label_w),
+        );
+        if (!is_header || width >= 560.0)
+            && let Some(effort) = target.effort(state)
+        {
+            chip = chip.child(
+                text(effort_short_label(&effort, &effort).to_owned())
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            );
+        }
+    }
+    if open {
+        mount_model_picker(target, anchor, Placement::BottomEnd, state, t, layer);
+    }
+    instant_interactive(chip.child(icon(&icons::CHEVRON_DOWN, 10.5).color(t.text_muted)))
+}
+
 /// Builds the composer Agent/Model pill trigger and mounts the two-pane floating picker popover
 /// onto `layer` when open (works in both live mode and deterministic showcase/snap mode).
 pub fn build_composer_agent_selector(
@@ -70,50 +370,45 @@ pub fn build_composer_agent_selector(
     let (perm_icon, perm_color) = permission_icon_and_color(state.selected_permission_mode, t);
     let open = state.agent_picker_open;
 
-    let mut chip = row()
-        .key("composer-agent-chip")
-        .role("button")
-        .label(format!("切换 Agent 与模型：{}", state.selected_agent_label))
-        .h(26.0)
-        .px(7.0)
-        .gap(5.0)
-        .center_y()
-        .radius(13.0)
-        .cursor(t.interactive_cursor())
-        .fill(if open { t.selected } else { Color::TRANSPARENT })
-        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-            let next = !s.agent_picker_open;
-            s.agent_picker_open = next;
-            s.model_picker_permission_open = false;
-            s.project_picker_open = false;
-            s.host_picker_open = false;
-            s.workdir_picker_open = false;
-            s.branch_picker_open = false;
-            s.composer_attach_menu_open = false;
-            s.composer_context_popover_open = false;
-            if next {
-                s.model_picker_search.replace_text("");
-                let enabled = s.enabled_composer_agent_options();
-                let default_tab = s
-                    .selected_instance_id
-                    .clone()
-                    .filter(|id| enabled.iter().any(|a| &a.id == id))
-                    .or_else(|| enabled.first().map(|a| a.id.clone()))
-                    .unwrap_or_else(|| FAVORITES_TAB.into());
-                s.model_picker_tab = default_tab;
-                tx.focus_when_shown("model-picker-search-input", false);
-            }
-        })
-        .child(icons::agent_instance_icon(
-            chip_agent_id,
-            chip_instance_id,
-            chip_agent_name,
-            selected_accent_hex,
-            chip_show_badge,
-            15.0,
-            if open { t.selected } else { t.content_bg },
-            t,
-        ));
+    let mut chip = model_chip(
+        "composer-agent-chip",
+        format!("切换 Agent 与模型：{}", state.selected_agent_label),
+        open,
+        t,
+    )
+    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+        let next = !s.agent_picker_open;
+        s.agent_picker_open = next;
+        s.model_picker_permission_open = false;
+        s.project_picker_open = false;
+        s.host_picker_open = false;
+        s.workdir_picker_open = false;
+        s.branch_picker_open = false;
+        s.composer_attach_menu_open = false;
+        s.composer_context_popover_open = false;
+        if next {
+            s.model_picker_search.replace_text("");
+            let enabled = s.enabled_composer_agent_options();
+            let default_tab = s
+                .selected_instance_id
+                .clone()
+                .filter(|id| enabled.iter().any(|a| &a.id == id))
+                .or_else(|| enabled.first().map(|a| a.id.clone()))
+                .unwrap_or_else(|| FAVORITES_TAB.into());
+            s.model_picker_tab = default_tab;
+            tx.focus_when_shown("model-picker-search-input", false);
+        }
+    })
+    .child(icons::agent_instance_icon(
+        chip_agent_id,
+        chip_instance_id,
+        chip_agent_name,
+        selected_accent_hex,
+        chip_show_badge,
+        15.0,
+        if open { t.selected } else { t.content_bg },
+        t,
+    ));
     chip = chip.child(
         text(state.selected_agent_label.clone())
             .font(t.ty_caption)
@@ -146,20 +441,31 @@ pub fn build_composer_agent_selector(
         .child(icon(perm_icon, 12.5).color(perm_color))
         .child(icon(&icons::CHEVRON_DOWN, 10.5).color(t.text_muted));
 
-    if !open {
-        chip = chip.hover(t.hover).press(t.selected);
-    }
-
     if open {
-        mount_model_picker_popover(state, t, layer);
+        mount_model_picker(
+            ModelPickerTarget::Conversation,
+            "composer-agent-chip",
+            Placement::TopEnd,
+            state,
+            t,
+            layer,
+        );
     }
 
     chip
 }
 
-fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
-    let options = state.enabled_composer_agent_options();
-    let active_tab = resolve_active_tab(state, &options);
+pub(super) fn mount_model_picker(
+    target: ModelPickerTarget,
+    anchor: &'static str,
+    placement: Placement,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let options = target.options(state);
+    let (instance, model) = target.selection(state, &options);
+    let active_tab = target.active_tab(state, &options, instance.as_deref());
     let fav_gold = if t.dark {
         hex_rgb(0xE8, 0xB3, 0x39)
     } else {
@@ -171,6 +477,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     let mut fav_btn = el()
         .key("model-rail-favorites")
         .role("tab")
+        .checked(fav_selected)
         .label("收藏的模型")
         .size(32.0, 32.0)
         .radius(8.0)
@@ -181,10 +488,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         } else {
             Color::TRANSPARENT
         })
-        .on_press(|s: &mut DesktopState| {
-            s.model_picker_tab = FAVORITES_TAB.into();
-            s.model_picker_permission_open = false;
-        })
+        .on_press(move |s: &mut DesktopState| target.set_tab(s, FAVORITES_TAB))
         .child(
             icon(
                 if fav_selected {
@@ -220,7 +524,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 
     for inst in &options {
         let selected = active_tab == inst.id;
-        let is_current = state.selected_instance_id.as_deref() == Some(inst.id.as_str());
+        let is_current = instance.as_deref() == Some(inst.id.as_str());
         let tab_id = inst.id.clone();
         let same_brand_count = icons::count_same_brand(
             &inst.agent_id,
@@ -258,6 +562,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         let mut tab_btn = el()
             .key(format!("model-rail-agent-{}", inst.id))
             .role("tab")
+            .checked(selected)
             .label(inst.display_name.clone())
             .help(inst.display_name.clone())
             .size(34.0, 34.0)
@@ -269,10 +574,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             } else {
                 Color::TRANSPARENT
             })
-            .on_press(move |s: &mut DesktopState| {
-                s.model_picker_tab = tab_id.clone();
-                s.model_picker_permission_open = false;
-            })
+            .on_press(move |s: &mut DesktopState| target.set_tab(s, &tab_id))
             .child(brand_el);
 
         if is_current {
@@ -292,7 +594,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     }
 
     // --- Right pane: Search header + scrollable Model rows ---
-    let query_raw = state.model_picker_search.text.clone();
+    let query_raw = target.search(state).text.clone();
     let query = query_raw.trim().to_ascii_lowercase();
 
     let mut search_bar = row()
@@ -305,12 +607,12 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .child(icon(&icons::SEARCH, 13.0).color(t.text_muted))
         .child(
             el().grow(1.0).shrink().min_w(0.0).child(
-                TextInput::new(&state.model_picker_search)
+                TextInput::new(target.search(state))
                     .plain()
                     .label("搜索模型")
                     .placeholder("搜索模型…")
                     .width(None)
-                    .on_edit(|s: &mut DesktopState| &mut s.model_picker_search)
+                    .on_edit(move |s: &mut DesktopState| target.search_mut(s))
                     .build(&t.kit)
                     .key("model-picker-search-input"),
             ),
@@ -325,9 +627,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .center()
                 .cursor(t.interactive_cursor())
                 .hover(t.hover)
-                .on_press(|s: &mut DesktopState| {
-                    s.model_picker_search.replace_text("");
-                })
+                .on_press(move |s: &mut DesktopState| target.search_mut(s).replace_text(""))
                 .child(icon(&icons::CLOSE, 10.5).color(t.text_muted)),
         );
     }
@@ -374,9 +674,8 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                         .border(0.5, t.control_border)
                         .hover(t.hover)
                         .press(t.selected)
-                        .on_press(|s: &mut DesktopState| {
-                            s.agent_picker_open = false;
-                            s.model_picker_permission_open = false;
+                        .on_press(move |s: &mut DesktopState| {
+                            target.close(s);
                             s.open_settings(SettingsSection::Agents);
                         })
                         .child(
@@ -407,10 +706,19 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         );
     } else {
         for (idx, item) in rows.into_iter().enumerate() {
-            let is_current = state.selected_instance_id.as_deref()
-                == Some(item.instance_id.as_str())
-                && (item.model_id.is_none()
-                    || state.selected_model_id.as_deref() == item.model_id.as_deref());
+            let is_current = if target == ModelPickerTarget::AssistantBackup {
+                state.selected_bot_detail().is_some_and(|detail| {
+                    detail.backup_models.iter().any(|backup| {
+                        backup.agent_id == item.agent_id
+                            && backup.instance_id.as_deref() == Some(&item.instance_id)
+                            && backup.model_id == item.model_id
+                    })
+                })
+            } else {
+                instance.as_deref() == Some(&item.instance_id)
+                    && (item.model_id.is_none() || model == item.model_id)
+            };
+            let agent_choose = item.agent_id.clone();
             let fav_model_key = item.model_id.as_deref().unwrap_or(DEFAULT_FAV_MODEL_KEY);
             let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key)
                 || (item.model_id.is_none()
@@ -513,6 +821,9 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             let mut row_el = row()
                 .key(row_key)
                 .role("option")
+                .checked(is_current)
+                .focusable(true)
+                .focus_on_press()
                 .w_full()
                 .min_w(0.0)
                 .px(10.0)
@@ -527,7 +838,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     Color::TRANSPARENT
                 })
                 .on_press(move |s: &mut DesktopState| {
-                    s.select_composer_agent_keep_open(&iid_choose, mid_choose.clone());
+                    target.select(s, &agent_choose, &iid_choose, mid_choose.clone());
                 });
 
             if active_tab == FAVORITES_TAB {
@@ -635,7 +946,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .fill(t.elevated_bg)
+        .fill(t.pane_bg)
         .clip_rounded(0.0)
         .child(search_bar)
         .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden());
@@ -658,24 +969,54 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .child(right_pane);
 
     // --- Bottom footer bar: Effort selector (left) + Plan toggle & Permission switch (right) ---
-    let footer = build_picker_footer(state, t);
-
-    let frame = col()
+    let selected = options
+        .iter()
+        .find(|inst| Some(inst.id.as_str()) == instance.as_deref())
+        .and_then(|inst| {
+            let id = model.as_ref().or(inst.default_model_id.as_ref())?;
+            inst.models.iter().find(|option| &option.id == id)
+        });
+    let efforts = selected.map_or(&[][..], |model| model.efforts.as_slice());
+    let show_footer = target == ModelPickerTarget::Conversation
+        || (target != ModelPickerTarget::AssistantBackup && !efforts.is_empty());
+    let mut frame = col()
         .key("model-picker-popover")
-        .w(492.0)
-        .h(344.0)
+        .w(492.0_f32.min((state.window_size[0] - 16.0).max(160.0)))
+        .h(344.0_f32.min((state.window_size[1] - 16.0).max(140.0)))
         .clip_rounded(11.0)
-        .on_key_preview(handle_model_picker_key)
-        .child(body)
-        .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden())
-        .child(footer);
+        .on_key_preview(handle_model_picker_key);
+    if target == ModelPickerTarget::AssistantCreate && state.hosts.len() > 1 {
+        let mut hosts = row().w_full().px(8.0).py(6.0).gap(4.0).flex_wrap();
+        for host in &state.hosts {
+            let id = host.id.clone();
+            hosts = hosts.child(crate::ui::settings::pill_secondary_btn(
+                format!("bot-create-host-{id}"),
+                host.name.clone(),
+                None,
+                state.bots.create_draft.host_id == id,
+                t,
+                move |s| {
+                    s.bots.create_draft.host_id = id.clone();
+                    s.bots.create_draft.instance_id = None;
+                    s.bots.create_draft.model_id = None;
+                    s.bots.create_draft.effort = None;
+                    s.bots.model_picker_tab.clear();
+                    s.bots.model_picker_search.replace_text("");
+                },
+            ));
+        }
+        frame = frame.child(hosts);
+    }
+    frame = frame.child(body);
+    if show_footer {
+        frame = frame
+            .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden())
+            .child(build_picker_footer(target, efforts, state, t));
+    }
 
     layer.push(
-        scrim::<DesktopState>("model-picker-scrim", |s| {
-            s.agent_picker_open = false;
-            s.model_picker_permission_open = false;
-        })
-        .fill(Color::TRANSPARENT),
+        scrim::<DesktopState>("model-picker-scrim", move |s| target.close(s))
+            .fill(Color::TRANSPARENT),
     );
     // Inset inner clipped surface by 1px so opaque rail/pane/footer fills never paint over
     // `popover::raised`'s outer 1px rounded border.
@@ -684,27 +1025,20 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             s.model_picker_permission_open = false;
         },
     );
-    layer.push(popover::anchored(
-        &t.kit,
-        surface,
-        "composer-agent-chip",
-        Placement::TopEnd,
-        8.0,
-    ));
+    layer.push(popover::anchored(&t.kit, surface, anchor, placement, 8.0));
 
-    if state.model_picker_permission_open {
+    if target == ModelPickerTarget::Conversation && state.model_picker_permission_open {
         mount_permission_submenu(state, t, layer);
     }
 }
 
-fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
-    // Left: dynamic per-model reasoning effort selector (omitted cleanly when the selected model
-    // exposes no `efforts`, matching Orca's per-model thinking depth UX).
-    let model_efforts = state
-        .selected_composer_model()
-        .map_or(&[][..], |m| m.efforts.as_slice());
-    let effective_effort = state.effective_selected_effort();
-
+fn build_picker_footer(
+    target: ModelPickerTarget,
+    model_efforts: &[pigcode_protocol::ModelEffortOption],
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let effective_effort = target.effort(state);
     let effort_control = if model_efforts.is_empty() {
         None
     } else {
@@ -733,8 +1067,8 @@ fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
             } else {
                 Color::TRANSPARENT
             })
-            .on_press(|s: &mut DesktopState| {
-                s.set_composer_effort(None);
+            .on_press(move |s: &mut DesktopState| {
+                target.set_effort(s, None);
             })
             .child(text("默认").font(t.ty_small).color(if default_active {
                 t.text_primary
@@ -768,7 +1102,7 @@ fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .on_press(move |s: &mut DesktopState| {
-                    s.set_composer_effort(next_val.clone());
+                    target.set_effort(s, next_val.clone());
                 })
                 .child(text(label).font(t.ty_small).color(if active {
                     t.text_primary
@@ -783,6 +1117,19 @@ fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
 
         Some(effort_bar)
     };
+
+    let footer = row()
+        .key("model-picker-footer")
+        .w_full()
+        .h(42.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(t.field_bg)
+        .children(effort_control);
+    if target != ModelPickerTarget::Conversation {
+        return footer;
+    }
 
     // Right: Plan toggle + Permission mode switcher
     let plan_on = state.selected_plan_mode;
@@ -872,15 +1219,7 @@ fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
         perm_btn = perm_btn.hover(t.hover).press(t.selected);
     }
 
-    row()
-        .key("model-picker-footer")
-        .w_full()
-        .h(42.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .fill(t.field_bg)
-        .children(effort_control)
+    footer
         .child(el().grow(1.0))
         .child(row().gap(4.0).center_y().child(plan_btn).child(perm_btn))
 }
@@ -962,22 +1301,6 @@ fn mount_permission_submenu(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         Placement::TopEnd,
         6.0,
     ));
-}
-
-fn resolve_active_tab(state: &DesktopState, options: &[AgentInstanceOption]) -> String {
-    if state.model_picker_tab == FAVORITES_TAB {
-        return FAVORITES_TAB.into();
-    }
-    if !state.model_picker_tab.is_empty() && options.iter().any(|a| a.id == state.model_picker_tab)
-    {
-        return state.model_picker_tab.clone();
-    }
-    state
-        .selected_instance_id
-        .clone()
-        .filter(|id| options.iter().any(|a| &a.id == id))
-        .or_else(|| options.first().map(|a| a.id.clone()))
-        .unwrap_or_else(|| FAVORITES_TAB.into())
 }
 
 fn visible_models(inst: &AgentInstanceOption) -> Vec<&pigcode_protocol::AgentModelOption> {
@@ -1139,19 +1462,28 @@ pub(crate) fn handle_model_picker_key(
     ev: &KeyEvent,
     _tx: &mut Tx,
 ) -> bool {
-    if !state.agent_picker_open {
-        return false;
-    }
-
+    let target =
+        if state.nav == crate::state::PrimaryNav::Bots && state.bots.create_draft.model_menu_open {
+            ModelPickerTarget::AssistantCreate
+        } else if state.nav == crate::state::PrimaryNav::Bots
+            && (state.bots.header_model_menu_open || state.bots.model_menu_open)
+        {
+            ModelPickerTarget::AssistantDefault
+        } else if state.nav == crate::state::PrimaryNav::Bots && state.bots.backup_model_menu_open {
+            ModelPickerTarget::AssistantBackup
+        } else if state.agent_picker_open {
+            ModelPickerTarget::Conversation
+        } else {
+            return false;
+        };
     if ev.key == Key::Escape {
-        if state.model_picker_permission_open {
+        if target == ModelPickerTarget::Conversation && state.model_picker_permission_open {
             state.model_picker_permission_open = false;
-            return true;
+        } else {
+            target.close(state);
         }
-        state.agent_picker_open = false;
         return true;
     }
-
     let primary = if cfg!(target_os = "macos") {
         ev.mods.cmd
     } else {
@@ -1169,29 +1501,37 @@ pub(crate) fn handle_model_picker_key(
 
     if let Some(ch) = digit_char {
         let idx = (ch as u8 - b'1') as usize;
-        if select_picker_row_at(state, idx) {
-            state.model_picker_permission_open = false;
+        if select_picker_row_at(target, state, idx) {
+            if target == ModelPickerTarget::Conversation {
+                state.model_picker_permission_open = false;
+            }
             return true;
         }
     }
 
     ev.key == Key::Enter
-        && !state.model_picker_permission_open
+        && (target != ModelPickerTarget::Conversation || !state.model_picker_permission_open)
         && !ev.mods.shift
         && !ev.mods.cmd
         && !ev.mods.ctrl
-        && select_picker_row_at(state, 0)
+        && select_picker_row_at(target, state, 0)
 }
 
-fn select_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
-    let options = state.enabled_composer_agent_options();
-    let active_tab = resolve_active_tab(state, &options);
-    let query = state.model_picker_search.text.trim().to_ascii_lowercase();
+fn select_picker_row_at(target: ModelPickerTarget, state: &mut DesktopState, idx: usize) -> bool {
+    let options = target.options(state);
+    let (instance, _) = target.selection(state, &options);
+    let active_tab = target.active_tab(state, &options, instance.as_deref());
+    let query = target.search(state).text.trim().to_ascii_lowercase();
     let rows = collect_picker_rows(state, &options, &active_tab, &query);
     let Some(chosen) = rows.get(idx) else {
         return false;
     };
-    state.select_composer_agent_keep_open(&chosen.instance_id, chosen.model_id.clone());
+    target.select(
+        state,
+        &chosen.agent_id,
+        &chosen.instance_id,
+        chosen.model_id.clone(),
+    );
     true
 }
 
@@ -1894,7 +2234,7 @@ fn mount_schedule_model_picker_popover(
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .fill(t.elevated_bg)
+        .fill(t.pane_bg)
         .clip_rounded(0.0)
         .child(search_bar)
         .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden());
@@ -2152,649 +2492,6 @@ fn select_schedule_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
     };
     state.select_home_schedule_model(&host_id, &chosen.instance_id, chosen.model_id.clone());
     true
-}
-
-/// Target mode for the two-pane searchable Bot Settings model picker popover.
-pub enum BotModelPickerMode<'a> {
-    Create {
-        anchor_key: &'static str,
-    },
-    Primary {
-        bot: &'a BotSummary,
-        anchor_key: &'static str,
-    },
-    Backup {
-        bot: &'a BotSummary,
-        backups: &'a [BotBackupModel],
-        anchor_key: &'static str,
-    },
-}
-
-fn resolve_bot_picker_tab(
-    state: &DesktopState,
-    options: &[AgentInstanceOption],
-    effective_instance_id: Option<&str>,
-) -> String {
-    let tab = state.bots.model_picker_tab.as_str();
-    if tab == FAVORITES_TAB {
-        return FAVORITES_TAB.into();
-    }
-    if !tab.is_empty() && options.iter().any(|a| a.id == tab) {
-        return tab.to_owned();
-    }
-    effective_instance_id
-        .filter(|id| options.iter().any(|a| a.id == *id))
-        .map(str::to_owned)
-        .or_else(|| options.first().map(|a| a.id.clone()))
-        .unwrap_or_else(|| FAVORITES_TAB.into())
-}
-
-/// Mounts a two-pane searchable Agent + Favorites + Model picker popover for Bot primary or backup
-/// model selection, matching the Home Composer & Schedules Model Picker experience.
-pub fn mount_bot_model_picker_popover(
-    mode: BotModelPickerMode<'_>,
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) {
-    let is_create = matches!(mode, BotModelPickerMode::Create { .. });
-    let (bot, backups_slice, anchor_key, is_backup, scrim_key, popover_key, key_prefix) = match mode
-    {
-        BotModelPickerMode::Create { anchor_key } => (
-            None,
-            &[][..],
-            anchor_key,
-            false,
-            "bot-create-model-scrim",
-            "bot-create-model-popover",
-            "bot-create-model",
-        ),
-        BotModelPickerMode::Primary { bot, anchor_key } => (
-            Some(bot),
-            &[][..],
-            anchor_key,
-            false,
-            "bot-model-menu-scrim",
-            "bot-model-menu-popover",
-            "bot-model-opt",
-        ),
-        BotModelPickerMode::Backup {
-            bot,
-            backups,
-            anchor_key,
-        } => (
-            Some(bot),
-            backups,
-            anchor_key,
-            true,
-            "bot-backup-menu-scrim",
-            "bot-backup-menu-popover",
-            "bot-backup-pick",
-        ),
-    };
-
-    layer.push(scrim::<DesktopState>(scrim_key, |s| {
-        s.close_all_bot_popovers();
-    }));
-
-    let options = if let Some(bot) = bot {
-        state.home_schedule_agent_options_for_host(&bot.host_id.0)
-    } else {
-        state
-            .bot_create_agent_options()
-            .iter()
-            .filter(|agent| {
-                crate::bots_types::BotCreateAgentStatus::from_instance(agent).can_create()
-            })
-            .cloned()
-            .collect()
-    };
-    let creation_agent = is_create
-        .then(|| state.bot_create_selected_agent())
-        .flatten();
-    let effective_iid = if let Some(bot) = bot {
-        bot.default_instance_id.as_deref().or_else(|| {
-            options
-                .iter()
-                .find(|a| a.agent_id == bot.default_agent_id)
-                .map(|a| a.id.as_str())
-        })
-    } else {
-        creation_agent.map(|agent| agent.id.as_str())
-    };
-    let creation_model = creation_agent.and_then(|agent| state.bot_create_model_id(agent));
-    let current_model = bot
-        .and_then(|bot| bot.default_model_id.as_deref())
-        .or(creation_model.as_deref());
-    let active_tab = resolve_bot_picker_tab(state, &options, effective_iid);
-
-    let fav_gold = if t.dark {
-        hex_rgb(0xE8, 0xB3, 0x39)
-    } else {
-        hex_rgb(0xC9, 0x8A, 0x18)
-    };
-
-    // --- Left vertical rail: Favorites + Agent brand icon tabs ---
-    let fav_selected = active_tab == FAVORITES_TAB;
-    let mut fav_btn = el()
-        .key(format!("{key_prefix}-rail-favorites"))
-        .role("tab")
-        .label("收藏的模型")
-        .size(32.0, 32.0)
-        .radius(8.0)
-        .center()
-        .cursor(t.interactive_cursor())
-        .fill(if fav_selected {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press(|s: &mut DesktopState| {
-            s.bots.model_picker_tab = FAVORITES_TAB.into();
-        })
-        .child(
-            icon(
-                if fav_selected {
-                    &icons::STAR_FILLED
-                } else {
-                    &icons::STAR
-                },
-                15.0,
-            )
-            .color(if fav_selected {
-                fav_gold
-            } else {
-                t.text_secondary
-            }),
-        );
-    if !fav_selected {
-        fav_btn = fav_btn.hover(t.hover).press(t.selected);
-    }
-
-    let mut rail = col()
-        .key(format!("{key_prefix}-rail"))
-        .w(46.0)
-        .h_full()
-        .py(8.0)
-        .gap(4.0)
-        .items_center()
-        .fill(t.field_bg)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(instant_interactive(fav_btn))
-        .child(el().w(22.0).h(1.0).my(2.0).fill(t.hairline).a11y_hidden());
-
-    for inst in &options {
-        let selected = active_tab == inst.id;
-        let is_current = effective_iid == Some(inst.id.as_str());
-        let tab_id = inst.id.clone();
-        let same_brand_count = icons::count_same_brand(
-            &inst.agent_id,
-            Some(&inst.id),
-            &inst.display_name,
-            options.iter().map(|a| {
-                (
-                    a.agent_id.as_str(),
-                    Some(a.id.as_str()),
-                    a.display_name.as_str(),
-                )
-            }),
-        );
-        let show_badge =
-            icons::should_show_instance_badge(same_brand_count, inst.accent_color.as_deref());
-        let cutout_bg = if selected { t.selected } else { t.field_bg };
-
-        let mut brand_el = icons::agent_instance_icon(
-            &inst.agent_id,
-            Some(&inst.id),
-            &inst.display_name,
-            inst.accent_color.as_deref(),
-            show_badge,
-            19.0,
-            cutout_bg,
-            t,
-        );
-        if show_badge {
-            brand_el = brand_el.key(format!("{key_prefix}-rail-accent-{}", inst.id));
-        }
-        if !inst.available {
-            brand_el = brand_el.opacity(0.48);
-        }
-
-        let mut tab_btn = el()
-            .key(format!("{key_prefix}-rail-agent-{}", inst.id))
-            .role("tab")
-            .label(inst.display_name.clone())
-            .help(inst.display_name.clone())
-            .size(34.0, 34.0)
-            .radius(8.0)
-            .center()
-            .cursor(t.interactive_cursor())
-            .fill(if selected {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut DesktopState| {
-                s.bots.model_picker_tab = tab_id.clone();
-            })
-            .child(brand_el);
-        if is_current {
-            tab_btn = tab_btn.child(
-                el().key(format!("{key_prefix}-rail-dot-{}", inst.id))
-                    .size(6.5, 6.5)
-                    .radius(3.25)
-                    .fill(t.success)
-                    .border(1.5, cutout_bg)
-                    .pin(Some(2.0), Some(2.0), None, None)
-                    .a11y_hidden(),
-            );
-        }
-        if !selected {
-            tab_btn = tab_btn.hover(t.hover).press(t.selected);
-        }
-        rail = rail.child(instant_interactive(tab_btn));
-    }
-
-    // --- Right pane: Search header + Agent header + scrollable Model rows ---
-    let query_raw = state.bots.model_picker_search.text.clone();
-    let query = query_raw.trim().to_ascii_lowercase();
-
-    let mut search_bar = row()
-        .key(format!("{key_prefix}-search-bar"))
-        .w_full()
-        .h(38.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(&icons::SEARCH, 13.0).color(t.text_muted))
-        .child(
-            el().grow(1.0).shrink().min_w(0.0).child(
-                TextInput::new(&state.bots.model_picker_search)
-                    .plain()
-                    .label("搜索 Bot 模型")
-                    .placeholder("搜索模型…")
-                    .width(None)
-                    .on_edit(|s: &mut DesktopState| &mut s.bots.model_picker_search)
-                    .build(&t.kit)
-                    .key(format!("{key_prefix}-search-input")),
-            ),
-        );
-    if !query_raw.is_empty() {
-        search_bar = search_bar.child(instant_interactive(
-            el().key(format!("{key_prefix}-search-clear"))
-                .role("button")
-                .label("清空搜索")
-                .size(20.0, 20.0)
-                .radius(5.0)
-                .center()
-                .cursor(t.interactive_cursor())
-                .hover(t.hover)
-                .on_press(|s: &mut DesktopState| {
-                    s.bots.model_picker_search.replace_text("");
-                })
-                .child(icon(&icons::CLOSE, 10.5).color(t.text_muted)),
-        ));
-    }
-
-    let rows = collect_picker_rows(state, &options, &active_tab, &query);
-    let mut list_col = col()
-        .key(format!("{key_prefix}-list"))
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .px(8.0)
-        .pt(6.0)
-        .pb(12.0)
-        .gap(2.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_edge_fade(20.0)
-        .scroll_margin(12.0);
-
-    if options.is_empty() {
-        list_col = list_col.child(
-            col()
-                .key(format!("{key_prefix}-empty-agents"))
-                .w_full()
-                .grow(1.0)
-                .center()
-                .px(16.0)
-                .child(
-                    text("当前主机暂无可用模型")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                ),
-        );
-    } else if rows.is_empty() {
-        let empty_msg = if active_tab == FAVORITES_TAB && query.is_empty() {
-            "暂无收藏模型，点击星标收藏常用模型"
-        } else {
-            "没有匹配的模型"
-        };
-        list_col = list_col.child(
-            col()
-                .key(format!("{key_prefix}-empty-rows"))
-                .w_full()
-                .grow(1.0)
-                .center()
-                .gap(6.0)
-                .px(16.0)
-                .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
-        );
-    } else {
-        for item in rows {
-            let candidate_backup = BotBackupModel {
-                agent_id: item.agent_id.clone(),
-                instance_id: Some(item.instance_id.clone()),
-                model_id: item.model_id.clone(),
-                effort: None,
-            };
-            let is_current = if is_backup {
-                backups_slice.iter().any(|b| {
-                    b.agent_id == candidate_backup.agent_id
-                        && b.instance_id == candidate_backup.instance_id
-                        && b.model_id == candidate_backup.model_id
-                })
-            } else {
-                effective_iid == Some(item.instance_id.as_str())
-                    && current_model == item.model_id.as_deref()
-            };
-
-            let fav_model_key = item.model_id.as_deref().unwrap_or(DEFAULT_FAV_MODEL_KEY);
-            let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key)
-                || (item.model_id.is_none()
-                    && state.is_favorite_model(&item.instance_id, &item.instance_name));
-
-            let row_key = match item.model_id.as_deref() {
-                Some(mid) => format!("{key_prefix}-{}-{mid}", item.instance_id),
-                None => format!("{key_prefix}-{}", item.instance_id),
-            };
-            let row_brand_key = format!("{row_key}-brand");
-            let row_meta_key = format!("{row_key}-meta");
-            let row_trail_key = format!("{row_key}-trail");
-            let check_key = format!("{row_key}-check");
-            let star_key = format!("{row_key}-star");
-
-            let iid_fav = item.instance_id.clone();
-            let mid_fav = fav_model_key.to_owned();
-            let aid_choose = item.agent_id.clone();
-            let iid_choose = Some(item.instance_id.clone());
-            let mid_choose = item.model_id.clone();
-
-            let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y().child(
-                text(item.model_label.clone())
-                    .font(t.ty_ui)
-                    .color(t.text_primary)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0),
-            );
-            if item.is_default {
-                line1 = line1.child(text("默认").font(t.ty_small).color(t.text_muted));
-            }
-
-            let mut sub_parts = vec![item.instance_name.clone()];
-            if let Some(ctx) = item.context_window {
-                sub_parts.push(format_context_window(ctx));
-            }
-            if !item.available {
-                sub_parts.push("未安装".into());
-            }
-            let line2 = text(sub_parts.join(" · "))
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .truncate();
-
-            let star_btn = el()
-                .key(star_key)
-                .role("button")
-                .label(if is_fav {
-                    "取消收藏"
-                } else {
-                    "收藏模型"
-                })
-                .size(22.0, 22.0)
-                .radius(6.0)
-                .center()
-                .cursor(t.interactive_cursor())
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
-                    s.toggle_favorite_model(&iid_fav, &mid_fav);
-                })
-                .child(
-                    icon(
-                        if is_fav {
-                            &icons::STAR_FILLED
-                        } else {
-                            &icons::STAR
-                        },
-                        12.0,
-                    )
-                    .color(if is_fav { fav_gold } else { t.text_muted }),
-                );
-
-            let mut trailing = row().key(row_trail_key).gap(5.0).center_y();
-            if is_current {
-                trailing = trailing.child(
-                    icon(&icons::CHECK, 12.5)
-                        .key(check_key)
-                        .color(t.text_primary),
-                );
-            }
-            trailing = trailing.child(instant_interactive(star_btn));
-
-            let mut row_el = row()
-                .key(row_key)
-                .role("option")
-                .label(format!("{} · {}", item.instance_name, item.model_label))
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .cursor(t.interactive_cursor())
-                .fill(if is_current {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut DesktopState| {
-                    if is_create {
-                        s.bots.create_draft.instance_id = iid_choose.clone();
-                        s.bots.create_draft.model_id = mid_choose.clone();
-                        s.bots.create_draft.model_menu_open = false;
-                    } else if is_backup {
-                        s.add_bot_backup_model(candidate_backup.clone());
-                    } else {
-                        s.set_bot_primary_model(
-                            aid_choose.clone(),
-                            iid_choose.clone(),
-                            mid_choose.clone(),
-                        );
-                    }
-                    s.bots.model_picker_search.replace_text("");
-                    s.bots.model_picker_tab.clear();
-                });
-
-            if active_tab == FAVORITES_TAB {
-                let fav_inst = options.iter().find(|a| a.id == item.instance_id);
-                let fav_accent = fav_inst.and_then(|a| a.accent_color.as_deref());
-                let fav_same = icons::count_same_brand(
-                    &item.agent_id,
-                    Some(&item.instance_id),
-                    &item.instance_name,
-                    options.iter().map(|a| {
-                        (
-                            a.agent_id.as_str(),
-                            Some(a.id.as_str()),
-                            a.display_name.as_str(),
-                        )
-                    }),
-                );
-                let fav_badge = icons::should_show_instance_badge(fav_same, fav_accent);
-                row_el = row_el.child(
-                    icons::agent_instance_icon(
-                        &item.agent_id,
-                        Some(&item.instance_id),
-                        &item.instance_name,
-                        fav_accent,
-                        fav_badge,
-                        16.0,
-                        if is_current {
-                            t.selected
-                        } else {
-                            t.elevated_bg
-                        },
-                        t,
-                    )
-                    .key(row_brand_key),
-                );
-            }
-
-            row_el = row_el
-                .child(
-                    col()
-                        .key(row_meta_key)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(line1)
-                        .child(line2),
-                )
-                .child(trailing);
-
-            if !is_current {
-                row_el = row_el.hover(t.hover).press(t.selected);
-            }
-            if !item.available {
-                row_el = row_el.opacity(0.65);
-            }
-            list_col = list_col.child(instant_interactive(row_el));
-        }
-    }
-
-    let active_agent_header = if active_tab == FAVORITES_TAB {
-        None
-    } else {
-        options.iter().find(|a| a.id == active_tab).map(|inst| {
-            let accent = inst
-                .accent_color
-                .as_deref()
-                .and_then(parse_hex_rgb)
-                .map(|(r, g, b)| hex_rgb(r, g, b));
-            let acct_label = state.resolve_effective_account_label(inst);
-            let mut hdr = row()
-                .key(format!("{key_prefix}-agent-header-{}", inst.id))
-                .w_full()
-                .h(28.0)
-                .px(12.0)
-                .gap(6.0)
-                .center_y()
-                .fill(t.field_bg.alpha(0.55));
-            if let Some(ac) = accent {
-                hdr = hdr.child(el().size(6.0, 6.0).radius(3.0).fill(ac).a11y_hidden());
-            }
-            hdr = hdr.child(
-                text(inst.display_name.clone())
-                    .font(t.ty_small)
-                    .color(t.text_secondary)
-                    .truncate(),
-            );
-            if let Some(lbl) = acct_label {
-                hdr = hdr
-                    .child(text("·").font(t.ty_small).color(t.text_muted))
-                    .child(
-                        el().key(format!("{key_prefix}-account-badge-{}", inst.id))
-                            .px(6.0)
-                            .py(1.0)
-                            .radius(5.0)
-                            .fill(t.content_bg)
-                            .border(0.5, t.hairline)
-                            .child(text(lbl).font(t.ty_small).color(t.text_primary).truncate()),
-                    );
-            }
-            hdr
-        })
-    };
-
-    let mut right_pane = col()
-        .key(format!("{key_prefix}-pane"))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .fill(t.elevated_bg)
-        .clip_rounded(0.0)
-        .child(search_bar)
-        .child(
-            el().key(format!("{key_prefix}-search-sep"))
-                .w_full()
-                .h(1.0)
-                .fill(t.hairline)
-                .a11y_hidden(),
-        );
-    if let Some(hdr) = active_agent_header {
-        right_pane = right_pane.child(hdr).child(
-            el().key(format!("{key_prefix}-hdr-sep"))
-                .w_full()
-                .h(1.0)
-                .fill(t.hairline)
-                .a11y_hidden(),
-        );
-    }
-    let right_pane = right_pane.child(list_col);
-
-    let body = row()
-        .key(format!("{key_prefix}-body"))
-        .w(380.0)
-        .h(340.0)
-        .clip_rounded(10.0)
-        .child(rail)
-        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
-        .child(right_pane);
-
-    let body = if is_create && state.hosts.len() > 1 {
-        let mut hosts = row().w_full().px(8.0).py(6.0).gap(4.0).flex_wrap();
-        for host in &state.hosts {
-            let host_id = host.id.clone();
-            let active = host_id == state.bots.create_draft.host_id;
-            hosts = hosts.child(crate::ui::settings::pill_secondary_btn(
-                format!("bot-create-host-{host_id}"),
-                host.name.clone(),
-                None,
-                active,
-                t,
-                move |s| {
-                    s.bots.create_draft.host_id = host_id.clone();
-                    s.bots.create_draft.instance_id = None;
-                    s.bots.create_draft.model_id = None;
-                    s.bots.model_picker_tab.clear();
-                },
-            ));
-        }
-        col().w(380.0).child(hosts).child(body)
-    } else {
-        body
-    };
-    let surface = popover::raised(&t.kit, body, 10.0)
-        .key(popover_key)
-        .on_press(|_: &mut DesktopState| {});
-    layer.push(popover::anchored(
-        &t.kit,
-        surface,
-        anchor_key,
-        Placement::BottomEnd,
-        6.0,
-    ));
 }
 
 #[cfg(test)]

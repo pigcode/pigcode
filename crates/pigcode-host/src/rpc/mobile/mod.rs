@@ -2978,6 +2978,7 @@ mod round3_delta_redaction_tests {
                 default_agent_id: "mock".into(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: pigcode_protocol::BotPermissionLevel::Workspace,
                 avatar: pigcode_protocol::BotAvatarConfig::default(),
                 linked_project_ids: Vec::new(),

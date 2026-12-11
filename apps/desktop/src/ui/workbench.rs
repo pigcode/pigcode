@@ -41,6 +41,8 @@ use crate::ui::transcript::{
     strip_subagent_brand_prefix,
 };
 
+pub(super) const TAB_BAR_HEIGHT: f32 = 36.0;
+
 pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let tab_bar = build_workbench_tab_bar(state, t);
     let dirty_guard = build_dirty_close_guard(state, t);
@@ -356,12 +358,15 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
     row()
         .key("workbench-top-bar")
         .w_full()
-        .h(36.0)
+        .h(TAB_BAR_HEIGHT)
         .px(8.0)
         .gap(2.0)
         .center_y()
         .child(strip)
-        .child(add_btn)
+        .children(
+            (state.nav != PrimaryNav::Bots || state.bots.selected_channel.is_none())
+                .then_some(add_btn),
+        )
         .child(el().grow(1.0))
         .child(trailing_controls)
 }
@@ -388,6 +393,7 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &Pigco
     let mut pill = row()
         .key(format!("wb-tab-{}", tab.id))
         .role("tab")
+        .checked(active)
         .h(26.0)
         .min_w(64.0)
         .max_w(max_tab_w)
@@ -489,6 +495,9 @@ fn tab_icon(kind: &WorkbenchTabKind) -> &'static Icon {
 }
 
 fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    if state.nav == PrimaryNav::Bots && state.bots.selected_channel.is_some() {
+        return crate::ui::bots::channels::build_bot_channel_drawer(state, t);
+    }
     let Some(active) = state.current_workbench().active_tab() else {
         return build_new_tab_home(state, t);
     };
@@ -1002,7 +1011,10 @@ pub(crate) fn new_tab_surface_card(
                 .min_w(0.0)
                 .gap(2.0)
                 .child(title_row)
-                .child(text(desc).font(t.ty_small).color(t.text_muted).truncate()),
+                .children(
+                    (!desc.is_empty())
+                        .then(|| text(desc).font(t.ty_small).color(t.text_muted).truncate()),
+                ),
         )
 }
 

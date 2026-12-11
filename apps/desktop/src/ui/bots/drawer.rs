@@ -18,9 +18,8 @@ use rune::{Color, El, Icon, Key, ScrollSpec, col, el, hairline, icon, row, text}
 use rune_kit::{Placement, Switch, TextArea, TextInput, popover, scrim};
 
 use crate::state::{
-    BOT_AVATAR_COLORS, BOT_AVATAR_EMOJIS, BOT_CHAT_COLORS, BOT_DRAWER_W, BotDrawerPage,
-    BotItemFilter, BotRoutineSchedulePreset, DesktopState, RunningSendMode,
-    format_routine_schedule_label,
+    BOT_AVATAR_COLORS, BOT_AVATAR_EMOJIS, BOT_CHAT_COLORS, BotDrawerPage, BotItemFilter,
+    BotRoutineSchedulePreset, DesktopState, RunningSendMode, format_routine_schedule_label,
 };
 use crate::ui::bots::{
     bot_col_field_input, bot_col_secret_input, build_bot_avatar, format_short_bot_time,
@@ -42,7 +41,6 @@ pub fn build_bot_settings_drawer(
     };
     let detail = state.selected_bot_detail().cloned();
 
-    let header = build_drawer_header(state.bots.drawer_page, t);
     let content = match state.bots.drawer_page {
         BotDrawerPage::Root => build_drawer_root(&bot, detail.as_ref(), state, t, layer),
         BotDrawerPage::BackupModels => {
@@ -61,12 +59,14 @@ pub fn build_bot_settings_drawer(
 
     col()
         .key("bot-settings-drawer")
-        .w(BOT_DRAWER_W)
-        .min_w(BOT_DRAWER_W)
+        .w_full()
+        .min_w(0.0)
         .h_full()
         .fill(t.pane_bg)
-        .child(header)
-        .child(hairline(t.hairline).w_full())
+        .children(
+            (state.bots.drawer_page != BotDrawerPage::Root)
+                .then(|| build_drawer_header(state.bots.drawer_page, t)),
+        )
         .child(
             col()
                 .key("bot-drawer-scroll")
@@ -101,78 +101,46 @@ fn drawer_page_title(page: BotDrawerPage) -> &'static str {
 }
 
 fn build_drawer_header(page: BotDrawerPage, t: &PigcodeTheme) -> El {
-    let close_btn = instant_interactive(
-        el().key("bot-drawer-close-btn")
+    let back_btn = instant_interactive(
+        row()
+            .key("bot-drawer-back-btn")
             .role("button")
-            .label("关闭 Bot 设置")
+            .label("返回 Bot 设置")
             .cursor(t.interactive_cursor())
-            .size(26.0, 26.0)
+            .h(28.0)
+            .px(6.0)
+            .gap(3.0)
+            .center_y()
             .radius(6.0)
-            .center()
             .hover(t.hover)
             .press(t.selected)
-            .on_press(|s: &mut DesktopState| s.toggle_bot_drawer())
-            .child(icon(&icons::CLOSE, 14.0).color(t.text_muted)),
+            .on_press(|s: &mut DesktopState| {
+                s.bots.drawer_page = BotDrawerPage::Root;
+                s.bots.clear_confirmations();
+                s.close_all_bot_popovers();
+            })
+            .child(icon(&icons::CHEVRON_LEFT, 13.5).color(t.text_secondary))
+            .child(text("返回").font(t.ty_caption).color(t.text_secondary)),
     );
 
-    if page == BotDrawerPage::Root {
-        row()
-            .key("bot-drawer-header")
-            .w_full()
-            .h(44.0)
-            .px(16.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(drawer_page_title(page))
-                    .font(t.ty_ui_medium)
-                    .color(t.text_primary)
-                    .grow(1.0),
-            )
-            .child(close_btn)
-    } else {
-        let back_btn = instant_interactive(
-            row()
-                .key("bot-drawer-back-btn")
-                .role("button")
-                .label("返回 Bot 设置")
-                .cursor(t.interactive_cursor())
-                .h(28.0)
-                .px(6.0)
-                .gap(3.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(|s: &mut DesktopState| {
-                    s.bots.drawer_page = BotDrawerPage::Root;
-                    s.bots.clear_confirmations();
-                    s.close_all_bot_popovers();
-                })
-                .child(icon(&icons::CHEVRON_LEFT, 13.5).color(t.text_secondary))
-                .child(text("返回").font(t.ty_caption).color(t.text_secondary)),
-        );
-
-        row()
-            .key("bot-drawer-header")
-            .w_full()
-            .h(44.0)
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .child(back_btn)
-            .child(el().w(1.0).h(14.0).fill(t.hairline).a11y_hidden())
-            .child(
-                text(drawer_page_title(page))
-                    .font(t.ty_ui_medium)
-                    .color(t.text_primary)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            )
-            .child(close_btn)
-    }
+    row()
+        .key("bot-drawer-header")
+        .w_full()
+        .h(44.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .child(back_btn)
+        .child(el().w(1.0).h(14.0).fill(t.hairline).a11y_hidden())
+        .child(
+            text(drawer_page_title(page))
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
 }
 
 /// Shared macOS Settings drill-down navigation row inside a grouped bordered card.
@@ -422,56 +390,14 @@ fn build_drawer_root(
         .key("bot-drawer-identity");
 
     // 3. Group `核心`: primary model selector, backup models drill-down, chat color, pause flat switch.
-    let model_display = state.resolve_bot_model_display_name(
-        &bot.host_id,
-        &bot.default_agent_id,
-        bot.default_instance_id.as_deref(),
-        bot.default_model_id.as_deref(),
+    let model_trigger = crate::ui::model_picker::assistant_model_chip(
+        crate::ui::model_picker::ModelPickerTarget::AssistantDefault,
+        "bot-drawer-model-trigger",
+        None,
+        state,
+        t,
+        layer,
     );
-    let model_menu_open = state.bots.model_menu_open;
-    let mut model_trigger = row()
-        .key("bot-drawer-model-trigger")
-        .role("button")
-        .label("选择主模型")
-        .cursor(t.interactive_cursor())
-        .h(32.0)
-        .px(11.0)
-        .gap(6.0)
-        .center_y()
-        .radius(16.0)
-        .fill(if model_menu_open {
-            t.selected
-        } else {
-            t.settings_control_bg
-        })
-        .border(0.5, t.control_border)
-        .on_press(|s: &mut DesktopState| {
-            let next = !s.bots.model_menu_open;
-            s.close_all_bot_popovers();
-            s.bots.model_menu_open = next;
-        })
-        .child(
-            text(model_display)
-                .font(t.ty_caption)
-                .color(t.text_primary)
-                .truncate()
-                .max_w(165.0),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, 11.0).color(t.text_muted));
-    if !model_menu_open {
-        model_trigger = model_trigger.hover(t.hover).press(t.selected);
-    }
-    if model_menu_open {
-        crate::ui::model_picker::mount_bot_model_picker_popover(
-            crate::ui::model_picker::BotModelPickerMode::Primary {
-                bot,
-                anchor_key: "bot-drawer-model-trigger",
-            },
-            state,
-            t,
-            layer,
-        );
-    }
 
     let chat_color_open = state.bots.chat_color_popover_open;
     let (chat_color_name, chat_color_swatch) = match bot.avatar.chat_color_hex.as_deref() {
@@ -547,7 +473,7 @@ fn build_drawer_root(
                         .color(t.text_primary)
                         .grow(1.0),
                 )
-                .child(instant_interactive(model_trigger)),
+                .child(model_trigger),
         )
         .child(hairline(t.hairline).w_full())
         .child(drawer_drill_row(
@@ -996,12 +922,10 @@ fn build_subpage_backup_models(
     );
 
     if menu_open {
-        crate::ui::model_picker::mount_bot_model_picker_popover(
-            crate::ui::model_picker::BotModelPickerMode::Backup {
-                bot,
-                backups,
-                anchor_key: "bot-backup-add-btn",
-            },
+        crate::ui::model_picker::mount_model_picker(
+            crate::ui::model_picker::ModelPickerTarget::AssistantBackup,
+            "bot-backup-add-btn",
+            Placement::BottomEnd,
             state,
             t,
             layer,

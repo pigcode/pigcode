@@ -3240,6 +3240,12 @@
         "defaultAgentId": {
           "type": "string"
         },
+        "defaultEffort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "defaultInstanceId": {
           "type": [
             "string",
@@ -4995,6 +5001,11 @@
       "properties": {
         "botId": {
           "$ref": "#/$defs/BotId"
+        },
+        "hasConversation": {
+          "default": true,
+          "description": "A prompt has been accepted or a message exists in this topic. Older hosts listed histories without this field.",
+          "type": "boolean"
         },
         "holdReason": {
           "type": [

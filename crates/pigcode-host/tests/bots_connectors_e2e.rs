@@ -314,6 +314,7 @@ async fn create_auto_bot(runtime: &HostRuntime, name: &str, agent_id: &str) -> B
             default_agent_id: agent_id.to_owned(),
             default_instance_id: None,
             default_model_id: None,
+            default_effort: None,
             permission_level: BotPermissionLevel::Workspace,
             linked_project_ids: Vec::new(),
         }),

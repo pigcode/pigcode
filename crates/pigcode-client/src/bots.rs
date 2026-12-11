@@ -2808,6 +2808,7 @@ mod tests {
             worktree_id: None,
             routine_id: None,
             is_archived_topic: false,
+            has_conversation: true,
             unread: false,
             updated_at: updated_at.to_owned(),
         }
@@ -3317,6 +3318,7 @@ mod tests {
                 default_agent_id: "claude".to_owned(),
                 default_instance_id: None,
                 default_model_id: None,
+                default_effort: None,
                 permission_level: BotPermissionLevel::Workspace,
                 linked_project_ids: Vec::new(),
             })

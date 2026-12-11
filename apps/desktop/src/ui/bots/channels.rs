@@ -13,7 +13,7 @@ use pigcode_protocol::{
 use rune::{Color, El, Key, ScrollSpec, col, el, hairline, icon, row, text};
 use rune_kit::{Switch, TextArea, scrim};
 
-use crate::state::{BOT_DRAWER_W, DesktopState};
+use crate::state::DesktopState;
 use crate::ui::bots::{
     bot_avatar_color, bot_col_field_input, build_bot_avatar, format_short_bot_time,
 };
@@ -53,95 +53,47 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         .bots()
         .channel_messages(&channel.host_id, &channel.id);
 
-    // 1. Top header bar: `# 频道名称` + member Bot mini avatar stack + host pill + settings toggle.
-    let mut avatar_stack = row().gap(4.0).center_y();
-    for mb in member_bots.iter().take(5) {
-        avatar_stack = avatar_stack.child(build_bot_avatar(mb, 20.0, 6.0, None, t));
-    }
-
-    let host_name = state
-        .store
-        .host_slot(&channel.host_id)
-        .map(|s| s.summary.name.clone())
-        .unwrap_or_else(|| channel.host_id.0.clone());
-    let host_dot = state
-        .host_meta(&channel.host_id.0)
-        .map(|h| h.dot.color(t.dark))
-        .unwrap_or(t.primary_bg);
-
-    let drawer_open = state.bots.channel_drawer_open;
+    let drawer_open = state.show_workbench();
     let mut settings_btn = el()
         .key("bot-channel-drawer-btn")
         .role("button")
-        .label("群聊频道设置")
-        .help("群聊频道设置")
+        .label("切换群聊工作台")
+        .help("切换群聊工作台")
         .cursor(t.interactive_cursor())
-        .size(28.0, 28.0)
-        .radius(8.0)
+        .size(26.0, 26.0)
+        .radius(6.0)
         .center()
-        .fill(if drawer_open {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press(|s: &mut DesktopState| {
-            s.bots.channel_drawer_open = !s.bots.channel_drawer_open;
-            if s.bots.channel_drawer_open {
-                if let Some(ch) = s.selected_bot_channel_summary().cloned() {
-                    s.bots.channel_name_edit.replace_text(&ch.name);
-                    s.bots.channel_topic_edit.replace_text(&ch.topic);
-                }
-            } else {
-                s.bots.channel_delete_confirm_open = false;
-            }
-        })
-        .child(icon(&icons::SETTINGS, 15.0).color(if drawer_open {
-            t.text_primary
-        } else {
-            t.text_secondary
-        }));
-    if !drawer_open {
+        .on_press(|s: &mut DesktopState| s.toggle_workbench())
+        .child(icon(&icons::PANEL_RIGHT, 14.5).color(t.text_primary));
+    if drawer_open {
+        settings_btn = settings_btn.fill(t.selected);
+    } else {
         settings_btn = settings_btn.hover(t.hover).press(t.selected);
     }
 
     let header = row()
         .key("bot-channel-header")
         .w_full()
-        .h(48.0)
-        .px(18.0)
-        .gap(10.0)
+        .h(crate::ui::workbench::TAB_BAR_HEIGHT)
+        .px(8.0)
+        .gap(7.0)
         .center_y()
-        .child(
-            el().size(24.0, 24.0)
-                .radius(7.0)
-                .fill(t.field_bg)
-                .center()
-                .child(text("#").font(t.ty_ui_semibold).color(t.text_primary)),
-        )
+        .child(super::build_channel_avatar(&channel, state, 26.0, t))
         .child(
             text(channel.name.clone())
-                .font(t.ty_ui_semibold)
+                .font(t.ty_ui_medium)
                 .color(t.text_primary)
-                .truncate(),
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .help(channel.name.clone()),
         )
-        .child(avatar_stack)
         .child(
-            text(format!("{} 位 Bot", member_bots.len()))
-                .font(t.ty_caption)
+            text(format!("{} 位成员", channel.member_bot_ids.len()))
+                .font(t.ty_small)
                 .color(t.text_muted),
         )
         .child(el().grow(1.0))
-        .child(
-            row()
-                .h(24.0)
-                .px(9.0)
-                .gap(6.0)
-                .radius(12.0)
-                .center_y()
-                .fill(t.field_bg)
-                .child(el().size(6.0, 6.0).radius(3.0).fill(host_dot))
-                .child(text(host_name).font(t.ty_small).color(t.text_secondary)),
-        )
         .child(instant_interactive(settings_btn));
 
     // 2. Scrollable Multi-Bot IM Bubble Stream.
@@ -205,7 +157,7 @@ pub fn build_bot_channel_pane(state: &DesktopState, t: &PigcodeTheme, _layer: &m
                         .color(t.text_primary),
                 )
                 .child(
-                    text("输入 @Bot名称 精准指派对应 Bot 协作，未 @ 时仅交由默认主协调 Bot（绝不群发风暴）。")
+                    text("输入 @ 选择成员，或直接发消息给默认助手。")
                         .font(t.ty_caption)
                         .color(t.text_muted)
                         .wrap(),
@@ -558,6 +510,10 @@ fn build_channel_message_row(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
+    let available =
+        (crate::ui::transcript::effective_transcript_stage_width(state) - 48.0).max(1.0);
+    let user_width = GROUP_USER_BUBBLE_MAX_W.min(available * 0.86);
+    let bot_width = GROUP_BOT_BUBBLE_MAX_W.min((available - 40.0).max(1.0));
     let time_str = format_short_bot_time(&msg.created_at);
     match msg.author_kind {
         BotChannelAuthorKind::System => row()
@@ -574,14 +530,14 @@ fn build_channel_message_row(
             ),
         BotChannelAuthorKind::User => {
             let mut bubble_col = col()
-                .max_w(GROUP_USER_BUBBLE_MAX_W)
+                .max_w(user_width)
                 .shrink()
                 .min_w(0.0)
                 .gap(4.0)
                 .items_end()
                 .child(
                     col()
-                        .max_w(GROUP_USER_BUBBLE_MAX_W)
+                        .max_w(user_width)
                         .min_w(44.0)
                         .shrink()
                         .px(14.0)
@@ -652,7 +608,7 @@ fn build_channel_message_row(
             meta_row = meta_row.child(text(time_str).font(t.ty_small).color(t.text_muted));
 
             let mut bot_col = col()
-                .max_w(GROUP_BOT_BUBBLE_MAX_W)
+                .max_w(bot_width)
                 .shrink()
                 .min_w(0.0)
                 .gap(4.0)
@@ -661,7 +617,7 @@ fn build_channel_message_row(
                     render_styled_markdown(
                         format!("bot-ch-md-{}", msg.id.0),
                         &msg.text,
-                        GROUP_BOT_BUBBLE_MAX_W - 28.0,
+                        (bot_width - 28.0).max(1.0),
                         false,
                         state,
                         t,
@@ -815,38 +771,6 @@ pub fn build_bot_channel_drawer(state: &DesktopState, t: &PigcodeTheme) -> El {
         .filter(|b| b.host_id == channel.host_id)
         .cloned()
         .collect();
-
-    let close_btn = instant_interactive(
-        el().key("bot-channel-drawer-close")
-            .role("button")
-            .label("关闭频道设置")
-            .cursor(t.interactive_cursor())
-            .size(26.0, 26.0)
-            .radius(6.0)
-            .center()
-            .hover(t.hover)
-            .press(t.selected)
-            .on_press(|s: &mut DesktopState| {
-                s.bots.channel_drawer_open = false;
-                s.bots.channel_delete_confirm_open = false;
-            })
-            .child(icon(&icons::CLOSE, 14.0).color(t.text_muted)),
-    );
-
-    let header = row()
-        .key("bot-channel-drawer-header")
-        .w_full()
-        .h(44.0)
-        .px(16.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("频道设置")
-                .font(t.ty_ui_medium)
-                .color(t.text_primary)
-                .grow(1.0),
-        )
-        .child(close_btn);
 
     // 1. Metadata group (macOS bordered card).
     let save_btn = pill_secondary_btn("bot-channel-meta-save-btn", "保存", None, false, t, |s| {
@@ -1081,12 +1005,10 @@ pub fn build_bot_channel_drawer(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     col()
         .key("bot-channel-drawer")
-        .w(BOT_DRAWER_W)
-        .min_w(BOT_DRAWER_W)
+        .w_full()
+        .min_w(0.0)
         .h_full()
         .fill(t.pane_bg)
-        .child(header)
-        .child(hairline(t.hairline).w_full())
         .child(
             col()
                 .w_full()

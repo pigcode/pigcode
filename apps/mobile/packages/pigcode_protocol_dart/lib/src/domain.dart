@@ -4525,6 +4525,7 @@ final class BotSummary {
 final class BotTaskSummary {
   const BotTaskSummary({
     required this.botId,
+    this.hasConversation = true,
     this.holdReason,
     required this.hostId,
     this.isArchivedTopic = false,
@@ -4541,6 +4542,7 @@ final class BotTaskSummary {
   factory BotTaskSummary.fromJson(Map<String, Object?> json) {
     return BotTaskSummary(
       botId: readJsonString(json, 'botId'),
+      hasConversation: readOptionalJsonBool(json, 'hasConversation') ?? true,
       holdReason: readOptionalJsonString(json, 'holdReason'),
       hostId: readJsonString(json, 'hostId'),
       isArchivedTopic: readOptionalJsonBool(json, 'isArchivedTopic') ?? false,
@@ -4556,6 +4558,7 @@ final class BotTaskSummary {
   }
 
   final BotId botId;
+  final bool hasConversation;
   final String? holdReason;
   final HostId hostId;
   final bool isArchivedTopic;
@@ -4570,6 +4573,7 @@ final class BotTaskSummary {
 
   Map<String, Object?> toJson() => <String, Object?>{
         'botId': botId,
+        'hasConversation': hasConversation,
         if (holdReason != null) 'holdReason': holdReason,
         'hostId': hostId,
         'isArchivedTopic': isArchivedTopic,
@@ -4588,6 +4592,7 @@ final class BotTaskSummary {
       identical(this, other) ||
       (other is BotTaskSummary &&
           botId == other.botId &&
+          hasConversation == other.hasConversation &&
           holdReason == other.holdReason &&
           hostId == other.hostId &&
           isArchivedTopic == other.isArchivedTopic &&
@@ -4603,6 +4608,7 @@ final class BotTaskSummary {
   @override
   int get hashCode => Object.hash(
         botId.hashCode,
+        hasConversation.hashCode,
         holdReason.hashCode,
         hostId.hashCode,
         isArchivedTopic.hashCode,
@@ -4617,7 +4623,7 @@ final class BotTaskSummary {
       );
 
   @override
-  String toString() => 'BotTaskSummary(botId: $botId, holdReason: $holdReason, hostId: $hostId, isArchivedTopic: $isArchivedTopic, projectId: $projectId, routineId: $routineId, state: $state, threadId: $threadId, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
+  String toString() => 'BotTaskSummary(botId: $botId, hasConversation: $hasConversation, holdReason: $holdReason, hostId: $hostId, isArchivedTopic: $isArchivedTopic, projectId: $projectId, routineId: $routineId, state: $state, threadId: $threadId, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
 }
 
 /// Per-Bot third-party MCP server & tool allow/deny grants enforced by Host `BotToolRelay`.

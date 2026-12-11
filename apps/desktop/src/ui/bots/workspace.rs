@@ -66,7 +66,7 @@ pub(crate) fn build_launcher(state: &DesktopState, t: &PigcodeTheme) -> El {
             "",
             None,
             t,
-            |s| s.open_bot_workbench_tool(WorkbenchTabKind::BotSettings),
+            |s| s.open_bot_drawer_page(crate::state::BotDrawerPage::Root),
         ),
     ];
     let list = col().w_full().max_w(420.0).gap(8.0).children(cards);
@@ -95,14 +95,15 @@ pub(crate) fn build_topics(state: &DesktopState, t: &PigcodeTheme) -> El {
         state.bots.active_side_thread_id.is_none(),
         t,
         |s| {
-            s.select_bot_thread(None);
+            s.select_bot_topic_from_list(None);
         },
     ));
     let tasks = state.store.bots().tasks_for_bot(&bot.host_id, &bot.id);
     for archived in [false, true] {
-        let matching = tasks
-            .iter()
-            .filter(|task| (task.state == BotTaskState::Archived) == archived);
+        let matching = tasks.iter().filter(|task| {
+            (task.state == BotTaskState::Archived) == archived
+                && state.bot_topic_has_conversation(task)
+        });
         if archived && matching.clone().next().is_some() {
             list = list
                 .child(hairline(t.hairline).w_full())
@@ -173,7 +174,7 @@ pub(crate) fn build_topics(state: &DesktopState, t: &PigcodeTheme) -> El {
                 status,
                 current,
                 t,
-                move |s| s.select_bot_thread(Some(id.clone())),
+                move |s| s.select_bot_topic_from_list(Some(id.clone())),
             );
             let toggle = if archived { "恢复" } else { "归档" };
             list = list.child(
