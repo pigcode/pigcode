@@ -88,16 +88,37 @@ pub(crate) fn build_topics(state: &DesktopState, t: &PigcodeTheme) -> El {
     let Some(bot) = state.selected_bot_summary() else {
         return el();
     };
-    let mut list = col().w_full().gap(5.0).child(topic_row(
+    let main = topic_row(
         "bot-topic-home".into(),
         "主对话",
         None,
         state.bots.active_side_thread_id.is_none(),
         t,
-        |s| {
-            s.select_bot_topic_from_list(None);
-        },
-    ));
+        |s| s.select_bot_topic_from_list(None),
+    );
+    let mut list =
+        col()
+            .w_full()
+            .gap(5.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(5.0)
+                    .center_y()
+                    .child(main)
+                    .child(pill_secondary_btn(
+                        "bot-topics-archive-main",
+                        "归档主对话",
+                        None,
+                        false,
+                        t,
+                        |s| {
+                            s.close_all_bot_popovers();
+                            s.bots.clear_confirmations();
+                            s.bots.clear_history_modal_open = true;
+                        },
+                    )),
+            );
     let tasks = state.store.bots().tasks_for_bot(&bot.host_id, &bot.id);
     for archived in [false, true] {
         let matching = tasks.iter().filter(|task| {

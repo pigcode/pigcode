@@ -1,7 +1,7 @@
 //! UI-agnostic multi-host Pigcode Bots state reducer ([`BotsState`]) and strongly-typed
 //! JSON-RPC 2.0 client extension trait ([`BotRpcExt`]).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pigcode_protocol::bots::{
@@ -137,6 +137,14 @@ fn compare_channel_messages(a: &BotChannelMessage, b: &BotChannelMessage) -> std
         .cmp(&b.created_at)
         .then_with(|| a.seq.cmp(&b.seq))
         .then_with(|| a.id.cmp(&b.id))
+}
+
+fn merge_topic_history(previous: Option<bool>, incoming: Option<bool>) -> Option<bool> {
+    if previous == Some(true) {
+        previous
+    } else {
+        incoming.or(previous)
+    }
 }
 
 fn sort_tasks(tasks: &mut [BotTaskSummary]) {
@@ -475,6 +483,21 @@ impl BotsState {
             || !self.bots.contains_key(&(host_id.clone(), bot_id.clone()))
         {
             return;
+        }
+        if let Some(previous) = self.tasks.get(&(host_id.clone(), bot_id.clone())) {
+            let by_id: HashMap<_, _> = previous
+                .iter()
+                .map(|task| (&task.thread_id, task))
+                .collect();
+            for task in &mut tasks {
+                if let Some(old) = by_id.get(&task.thread_id) {
+                    let history = merge_topic_history(old.has_conversation, task.has_conversation);
+                    if old.updated_at > task.updated_at {
+                        *task = (*old).clone();
+                    }
+                    task.has_conversation = history;
+                }
+            }
         }
         sort_tasks(&mut tasks);
         self.tasks.insert((host_id.clone(), bot_id.clone()), tasks);
@@ -1329,7 +1352,10 @@ impl BotsState {
                 }
                 let entry = self.tasks.entry(key).or_default();
                 if let Some(existing) = entry.iter_mut().find(|t| t.thread_id == task.thread_id) {
+                    let history =
+                        merge_topic_history(existing.has_conversation, task.has_conversation);
                     *existing = task.clone();
+                    existing.has_conversation = history;
                 } else {
                     entry.push(task.clone());
                 }
@@ -2808,7 +2834,7 @@ mod tests {
             worktree_id: None,
             routine_id: None,
             is_archived_topic: false,
-            has_conversation: true,
+            has_conversation: Some(true),
             unread: false,
             updated_at: updated_at.to_owned(),
         }
@@ -3389,6 +3415,7 @@ mod tests {
             .unwrap();
         let _ = caller
             .bot_task_list(&BotTaskListParams {
+                draft_thread_ids: Vec::new(),
                 bot_id: BotId("bot_1".to_owned()),
                 include_archived: false,
             })
@@ -3806,6 +3833,7 @@ mod tests {
             topic: String::new(),
             member_bot_ids: vec![BotId("bot_a".into())],
             default_bot_id: Some(BotId("bot_a".into())),
+            needs_attention: false,
             message_count: msg_count,
             last_message_at: None,
             last_message_preview: None,
@@ -3941,6 +3969,7 @@ mod tests {
             topic: String::new(),
             member_bot_ids: vec![bot_id.clone()],
             default_bot_id: Some(bot_id.clone()),
+            needs_attention: false,
             message_count: 1,
             last_message_at: None,
             last_message_preview: None,
@@ -4240,6 +4269,7 @@ mod tests {
             default_bot_id: Some(BotId("bot_1".into())),
             last_message_preview: None,
             last_message_at: None,
+            needs_attention: false,
             message_count: 1,
             created_at: "2026-12-07T00:00:00Z".into(),
             updated_at: "2026-12-07T00:00:00Z".into(),

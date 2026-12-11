@@ -498,6 +498,7 @@ pub(crate) async fn handle_bot_task_list(
             &BotTaskListResult {
                 tasks: tasks
                     .into_iter()
+                    .filter(|task| task.has_conversation != Some(false))
                     .map(sanitize_bot_task_for_mobile)
                     .collect(),
             },
@@ -1734,6 +1735,7 @@ mod tests {
             &mobile_peer,
             shared::BOT_TASK_LIST,
             Some(&BotTaskListParams {
+                draft_thread_ids: Vec::new(),
                 bot_id: bot_id.clone(),
                 include_archived: false,
             }),

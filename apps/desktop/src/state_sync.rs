@@ -605,6 +605,17 @@ impl DesktopState {
                         newly_added_project = Some(project.id.0.clone());
                     }
                     HostEvent::ThreadChanged { thread } => {
+                        if self.nav == PrimaryNav::Bots
+                            && self.bots.filter == crate::state::BotListFilter::NeedsYou
+                            && self.host_bridge.is_some()
+                            && self
+                                .store
+                                .thread(&thread.id)
+                                .and_then(|prior| prior.pending_kind)
+                                != thread.pending_kind
+                        {
+                            self.request_bot_channel_list(host_id.clone());
+                        }
                         if !matches!(
                             thread.status,
                             pigcode_protocol::ThreadStatus::Running
@@ -768,6 +779,9 @@ impl DesktopState {
                         }
                     }
                     HostEvent::BotChannelDispatchChanged { dispatch } => {
+                        if self.nav == PrimaryNav::Bots && self.host_bridge.is_some() {
+                            self.request_bot_channel_list(host_id.clone());
+                        }
                         let key = (host_id.clone(), dispatch.channel_id.clone());
                         if dispatch.status.is_terminal() {
                             if let Some(pending) = self.bots.channel_pending_bots.get_mut(&key) {
@@ -2573,7 +2587,22 @@ impl DesktopState {
                 }
             }
             BridgeEvent::SendAccepted { local_id } => {
-                self.bots.pending_bot_sends.remove(&local_id);
+                if let Some(sent) = self.bots.pending_bot_sends.remove(&local_id)
+                    && let Some(mut task) = self
+                        .store
+                        .bots()
+                        .tasks_for_bot(&sent.host_id, &sent.bot_id)
+                        .iter()
+                        .find(|task| {
+                            task.thread_id == sent.thread_id && task.has_conversation != Some(true)
+                        })
+                        .cloned()
+                {
+                    task.has_conversation = Some(true);
+                    self.store
+                        .bots_mut()
+                        .apply_event(&sent.host_id, &HostEvent::BotTaskChanged { task });
+                }
             }
             BridgeEvent::SendFailed { local_id, error } => {
                 if let Some(mut snap) = self.bots.pending_bot_sends.remove(&local_id) {
@@ -6628,6 +6657,12 @@ impl DesktopState {
             show_cua_composer_entry: Some(self.settings.show_cua_composer_entry),
             workbench_layout: None,
             bot_workbench_width: self.bot_workbench_width.map(|width| width.round() as u16),
+            bot_topic_models: self
+                .bots
+                .topic_models
+                .iter()
+                .map(|((h, b, t), choice)| (h.clone(), b.clone(), t.clone(), choice.clone()))
+                .collect(),
             bot_open_topics: self
                 .bots
                 .open_topics
@@ -6720,6 +6755,11 @@ impl DesktopState {
         }
         self.usage_ring_instance_id = prefs.usage_ring_instance_id;
         self.pending_restore_thread_id = prefs.last_thread_id;
+        self.bots.topic_models = prefs
+            .bot_topic_models
+            .into_iter()
+            .map(|(h, b, t, choice)| ((h, b, t), choice))
+            .collect();
         self.bots.open_topics = prefs
             .bot_open_topics
             .into_iter()

@@ -135,6 +135,8 @@ pub struct DesktopUiPrefs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bot_open_topics: Vec<(HostId, BotId, Vec<ThreadId>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_topic_models: Vec<(HostId, BotId, ThreadId, crate::bots_types::BotChatModel)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bot_channel_read_at: Vec<(HostId, BotChannelId, String)>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bot_chat_drafts: HashMap<String, String>,
@@ -630,8 +632,7 @@ pub enum BridgeCommand {
     },
     BotTaskList {
         host_id: HostId,
-        bot_id: BotId,
-        include_archived: bool,
+        params: pigcode_protocol::BotTaskListParams,
     },
     BotTerminalOpen {
         host_id: HostId,
@@ -4381,7 +4382,7 @@ impl HostRpcCaller for RpcTarget {
 }
 
 impl RpcTarget {
-    async fn call_typed<P: Serialize, R: serde::de::DeserializeOwned>(
+    pub(crate) async fn call_typed<P: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: Option<&P>,

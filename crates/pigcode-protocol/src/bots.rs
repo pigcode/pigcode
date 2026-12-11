@@ -403,8 +403,8 @@ pub struct BotTaskSummary {
     #[serde(default)]
     pub is_archived_topic: bool,
     /// A prompt has been accepted or a message exists in this topic. Older hosts listed histories without this field.
-    #[serde(default = "default_true")]
-    pub has_conversation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_conversation: Option<bool>,
     pub unread: bool,
     pub updated_at: String,
 }
@@ -696,6 +696,9 @@ pub struct BotTaskListParams {
     pub bot_id: BotId,
     #[serde(default)]
     pub include_archived: bool,
+    /// Empty topics known to the requesting desktop through its own tabs or drafts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_thread_ids: Vec<ThreadId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1599,6 +1602,9 @@ pub struct BotChannelSummary {
     pub last_message_at: Option<String>,
     #[serde(default)]
     pub message_count: u32,
+    /// This group has a retryable dispatch or a participant run waiting for a response.
+    #[serde(default)]
+    pub needs_attention: bool,
     pub created_at: String,
     pub updated_at: String,
 }

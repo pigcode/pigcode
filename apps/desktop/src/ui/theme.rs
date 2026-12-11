@@ -1173,7 +1173,12 @@ impl PigcodeTheme {
         } else {
             blend_rgb(bg_rgb, fg_rgb, 0.02)
         };
-        let code_inset_bg = hex_rgb(code_inset_rgb.0, code_inset_rgb.1, code_inset_rgb.2);
+        let code_inset_bg = hex_rgba(
+            code_inset_rgb.0,
+            code_inset_rgb.1,
+            code_inset_rgb.2,
+            if window_glass { 0.63 } else { 1.0 },
+        );
 
         let hover = if dark {
             hex_rgba(0xFF, 0xFF, 0xFF, (0.06 * cf).clamp(0.03, 0.12))
@@ -1400,17 +1405,22 @@ impl PigcodeTheme {
         };
 
         // Lock rune-kit semantic surfaces to unified `content_bg` and graphite controls.
-        kit.c.page = ring_bg;
+        kit.c.page = if window_glass { pane_bg } else { ring_bg };
         kit.c.bg_base = content_bg;
-        kit.c.bg_deep = ring_bg;
+        kit.c.bg_deep = if window_glass {
+            ring_bg.alpha(0.64)
+        } else {
+            ring_bg
+        };
         kit.c.layer_01 = content_bg;
         kit.c.layer_02 = field_bg;
         kit.c.layer_03 = elevated_bg;
-        kit.c.layer_04 = if dark {
+        kit.c.layer_04 = (if dark {
             hex_rgb(0x3A, 0x3A, 0x3F)
         } else {
             hex_rgb(0xD4, 0xD4, 0xD8)
-        };
+        })
+        .alpha(if window_glass { 0.8 } else { 1.0 });
         kit.c.surface_base = content_bg;
         kit.c.surface_raised = elevated_bg;
         kit.c.surface_float = elevated_bg;

@@ -184,6 +184,15 @@ impl DesktopState {
                 update_gen,
                 result,
             } => {
+                let key = (host_id.clone(), bot_id.clone());
+                if self
+                    .bots
+                    .pending_default_models
+                    .get(&key)
+                    .is_some_and(|(generation, _)| *generation == update_gen)
+                {
+                    self.bots.pending_default_models.remove(&key);
+                }
                 let is_selected =
                     self.bots.selected_bot.as_ref() == Some(&(host_id.clone(), bot_id.clone()));
                 let host_floor = self
@@ -469,8 +478,22 @@ impl DesktopState {
             BridgeEvent::BotTasksLoaded {
                 host_id,
                 bot_id,
-                tasks,
+                mut tasks,
             } => {
+                // A list request can have left before a new local tab was acknowledged.
+                if let Some(open) = self
+                    .bots
+                    .open_topics
+                    .get(&(host_id.clone(), bot_id.clone()))
+                {
+                    for task in self.store.bots().tasks_for_bot(&host_id, &bot_id) {
+                        if open.contains(&task.thread_id)
+                            && !tasks.iter().any(|t| t.thread_id == task.thread_id)
+                        {
+                            tasks.push(task.clone());
+                        }
+                    }
+                }
                 self.store
                     .bots_mut()
                     .set_bot_tasks(&host_id, &bot_id, tasks);
@@ -582,8 +605,12 @@ impl DesktopState {
                 draft_submit_gen,
                 result,
             } => {
-                let is_selected =
-                    self.bots.selected_bot.as_ref() == Some(&(host_id.clone(), bot_id.clone()));
+                if self.store.bots().bot(&host_id, &bot_id).is_none() {
+                    return;
+                }
+                let is_selected = self.nav == PrimaryNav::Bots
+                    && self.bots.selected_channel.is_none()
+                    && self.bots.selected_bot.as_ref() == Some(&(host_id.clone(), bot_id.clone()));
                 let matches_draft = draft_submit_gen == self.bots.side_task_draft_gen;
                 if is_selected && matches_draft {
                     self.bots.side_task_draft.submitting = false;
@@ -592,15 +619,13 @@ impl DesktopState {
                     Ok(task) => {
                         let tid = task.thread_id.clone();
                         let title = task.title.clone();
-                        if !is_selected {
-                            let tabs = self
-                                .bots
-                                .open_topics
-                                .entry((host_id.clone(), bot_id))
-                                .or_default();
-                            if !tabs.contains(&tid) {
-                                tabs.push(tid.clone());
-                            }
+                        let tabs = self
+                            .bots
+                            .open_topics
+                            .entry((host_id.clone(), bot_id))
+                            .or_default();
+                        if !tabs.contains(&tid) {
+                            tabs.push(tid.clone());
                             self.persist_ui_prefs();
                         }
                         self.store
@@ -1219,6 +1244,10 @@ impl DesktopState {
 
     /// Cleans up all Bots UI state scoped to a removed remote host.
     pub(crate) fn cleanup_removed_host_bots_state(&mut self, host_id: &HostId) {
+        self.bots.topic_models.retain(|(h, _, _), _| h != host_id);
+        self.bots
+            .pending_default_models
+            .retain(|(h, _), _| h != host_id);
         self.bots
             .open_topics
             .retain(|(owner, _), _| owner != host_id);
@@ -1389,6 +1418,28 @@ impl DesktopState {
         identity_save_gen: Option<u64>,
     ) {
         let update_gen = self.alloc_bot_update_gen();
+        if (params.default_agent_id.is_some()
+            || params.default_instance_id.is_some()
+            || params.default_model_id.is_some()
+            || params.default_effort.is_some())
+            && let Some(mut choice) = self.bot_default_model(&host_id, &params.bot_id)
+        {
+            if let Some(instance) = &params.default_instance_id
+                && let Some(id) = instance.as_ref().or(params.default_agent_id.as_ref())
+            {
+                choice.instance_id.clone_from(id);
+            }
+            if let Some(model) = &params.default_model_id {
+                choice.model_id.clone_from(model);
+            }
+            if let Some(effort) = &params.default_effort {
+                choice.effort.clone_from(effort);
+            }
+            self.bots.pending_default_models.insert(
+                (host_id.clone(), params.bot_id.clone()),
+                (update_gen, choice),
+            );
+        }
         self.send_bridge(BridgeCommand::BotUpdate {
             host_id,
             params: Box::new(params),
@@ -2932,7 +2983,6 @@ impl DesktopState {
         self.bots.reply_quote = None;
         self.bots.composer_skills.clear();
         self.bots.composer_images.clear();
-        self.bots.clear_history_confirm_open = false;
         self.bots.clear_history_modal_open = false;
         self.bots.edit_bot_key = None;
         self.bots.name_edit.replace_text("");
@@ -3201,11 +3251,7 @@ impl DesktopState {
                     thread_id: new_key.2.clone(),
                     after_seq: None,
                 });
-                self.send_bridge(BridgeCommand::BotTaskList {
-                    host_id: new_key.0.clone(),
-                    bot_id: new_key.1.clone(),
-                    include_archived: true,
-                });
+                self.request_bot_topics(new_key.0.clone(), new_key.1.clone());
             }
             self.persist_ui_prefs();
             return;
@@ -3460,7 +3506,6 @@ impl DesktopState {
             self.bots.confirm_delete_connector = None;
             self.bots.confirm_delete_skill = None;
             self.bots.confirm_delete_routine = None;
-            self.bots.clear_history_confirm_open = false;
             self.bots.clear_history_modal_open = false;
             self.bots.soul_edit.replace_text("");
             self.bots.soul_loaded_for = None;
@@ -3515,11 +3560,7 @@ impl DesktopState {
                 bot_id: bot_id.clone(),
                 request_gen,
             });
-            self.send_bridge(BridgeCommand::BotTaskList {
-                host_id: host_id.clone(),
-                bot_id: bot_id.clone(),
-                include_archived: true,
-            });
+            self.request_bot_topics(host_id.clone(), bot_id.clone());
             self.request_bot_item_list(
                 host_id.clone(),
                 BotItemListParams {
@@ -3611,7 +3652,6 @@ impl DesktopState {
         }
         self.bots.active_side_thread_id = side_thread_id;
         self.bots.chat_stick_bottom = true;
-        self.bots.clear_history_confirm_open = false;
         self.bots.clear_history_modal_open = false;
         self.bots.pending_question_selected.clear();
         self.bots.pending_question_custom.clear();
@@ -3652,6 +3692,33 @@ impl DesktopState {
         }
     }
 
+    fn request_bot_topics(&self, host_id: HostId, bot_id: BotId) {
+        let mut drafts = self
+            .bots
+            .open_topics
+            .get(&(host_id.clone(), bot_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        drafts.extend(
+            self.bots
+                .thread_drafts
+                .keys()
+                .chain(self.bots.failed_bot_sends.keys())
+                .filter(|(host, bot, _)| host == &host_id && bot == &bot_id)
+                .map(|(_, _, thread)| thread.clone()),
+        );
+        drafts.sort_by(|a, b| a.0.cmp(&b.0));
+        drafts.dedup();
+        self.send_bridge(BridgeCommand::BotTaskList {
+            host_id,
+            params: pigcode_protocol::BotTaskListParams {
+                bot_id,
+                include_archived: true,
+                draft_thread_ids: drafts,
+            },
+        });
+    }
+
     pub(crate) fn select_bot_topic_from_list(&mut self, thread: Option<ThreadId>) {
         let covered = self.workbench_uses_overlay() || self.current_workbench().maximized;
         self.select_bot_thread(thread);
@@ -3675,7 +3742,7 @@ impl DesktopState {
     }
 
     pub(crate) fn bot_topic_has_conversation(&self, task: &BotTaskSummary) -> bool {
-        task.has_conversation
+        task.has_conversation.unwrap_or(true)
             || self
                 .store
                 .thread(&task.thread_id)
@@ -3756,6 +3823,12 @@ impl DesktopState {
         self.selected_bot_topics
             .remove(&(host.clone(), bot.clone()));
         self.bots.open_topics.remove(&(host.clone(), bot.clone()));
+        self.bots
+            .pending_default_models
+            .remove(&(host.clone(), bot.clone()));
+        self.bots
+            .topic_models
+            .retain(|(h, b, _), _| h != host || b != bot);
     }
 
     pub(crate) fn park_bot_workbench(&mut self) -> bool {
@@ -4477,7 +4550,6 @@ impl DesktopState {
         }
 
         self.save_active_bot_thread_draft();
-        self.bots.clear_history_confirm_open = false;
         self.bots.clear_history_modal_open = false;
         self.close_all_bot_popovers();
 
@@ -4513,7 +4585,7 @@ impl DesktopState {
                     worktree_id: None,
                     routine_id: None,
                     is_archived_topic: true,
-                    has_conversation: true,
+                    has_conversation: Some(true),
                     unread: false,
                     updated_at: now.clone(),
                 };
@@ -5031,6 +5103,60 @@ impl DesktopState {
         }
     }
 
+    pub(crate) fn bot_default_model(
+        &self,
+        host: &HostId,
+        bot: &BotId,
+    ) -> Option<crate::bots_types::BotChatModel> {
+        if let Some((_, selection)) = self
+            .bots
+            .pending_default_models
+            .get(&(host.clone(), bot.clone()))
+        {
+            return Some(selection.clone());
+        }
+        let summary = self.store.bots().bot(host, bot)?;
+        let instance_id = summary
+            .default_instance_id
+            .clone()
+            .or_else(|| {
+                self.store
+                    .host_slot(host)
+                    .and_then(|slot| {
+                        slot.agents
+                            .iter()
+                            .find(|agent| agent.id == summary.default_agent_id)
+                            .or_else(|| {
+                                slot.agents
+                                    .iter()
+                                    .find(|agent| agent.agent_id == summary.default_agent_id)
+                            })
+                    })
+                    .map(|agent| agent.id.clone())
+            })
+            .unwrap_or_else(|| summary.default_agent_id.clone());
+        Some(crate::bots_types::BotChatModel {
+            instance_id,
+            model_id: summary.default_model_id.clone(),
+            effort: self
+                .store
+                .bots()
+                .bot_detail(host, bot)
+                .and_then(|detail| detail.default_effort.clone()),
+        })
+    }
+
+    pub(crate) fn bot_chat_model(
+        &self,
+        key: &(HostId, BotId, ThreadId),
+    ) -> Option<crate::bots_types::BotChatModel> {
+        self.bots
+            .topic_models
+            .get(key)
+            .cloned()
+            .or_else(|| self.bot_default_model(&key.0, &key.1))
+    }
+
     /// Updates the selected Bot's primary Agent/Instance/Model.
     pub fn set_bot_primary_model(
         &mut self,
@@ -5041,10 +5167,9 @@ impl DesktopState {
         let Some((host, bot)) = self.bots.selected_bot.clone() else {
             return;
         };
-        if self.selected_bot_summary().is_some_and(|summary| {
-            summary.default_agent_id == agent_id
-                && summary.default_instance_id == instance_id
-                && summary.default_model_id == model_id
+        if self.bot_default_model(&host, &bot).is_some_and(|current| {
+            current.instance_id == instance_id.as_deref().unwrap_or(&agent_id)
+                && current.model_id == model_id
         }) {
             return;
         }
@@ -5571,38 +5696,6 @@ impl DesktopState {
         };
         self.close_all_bot_popovers();
         self.bots.dismiss_side_task_modal();
-        // A closed unsent draft can be reopened with + without becoming a history entry.
-        let key = (host_id.clone(), bot_id.clone());
-        let draft = self
-            .store
-            .bots()
-            .tasks_for_bot(&host_id, &bot_id)
-            .iter()
-            .find(|task| {
-                let draft_key = (host_id.clone(), bot_id.clone(), task.thread_id.clone());
-                task.state != BotTaskState::Archived
-                    && !self.bot_topic_has_conversation(task)
-                    && !self
-                        .bots
-                        .open_topics
-                        .get(&key)
-                        .is_some_and(|open| open.contains(&task.thread_id))
-                    && (self
-                        .bots
-                        .thread_drafts
-                        .get(&draft_key)
-                        .is_some_and(|draft| !draft.is_empty())
-                        || self
-                            .bots
-                            .failed_bot_sends
-                            .get(&draft_key)
-                            .is_some_and(|sends| !sends.is_empty()))
-            })
-            .map(|task| task.thread_id.clone());
-        if let Some(draft) = draft {
-            self.select_bot_thread(Some(draft));
-            return;
-        }
         self.submit_bot_topic(
             host_id,
             BotTaskCreateParams {
@@ -5643,7 +5736,7 @@ impl DesktopState {
                     .then(|| WorktreeId(format!("wt_{}", uuid::Uuid::new_v4().simple()))),
                 routine_id: None,
                 is_archived_topic: false,
-                has_conversation: !params.prompt.is_empty(),
+                has_conversation: Some(!params.prompt.is_empty()),
                 unread: false,
                 updated_at: chrono::Utc::now().to_rfc3339(),
             };
@@ -6344,7 +6437,7 @@ impl DesktopState {
                     worktree_id: Some(WorktreeId("wt_bot_clippy".into())),
                     routine_id: None,
                     is_archived_topic: false,
-                    has_conversation: true,
+                    has_conversation: Some(true),
                     unread: true,
                     updated_at: "2026-12-06T09:36:00.000Z".into(),
                 },
@@ -6359,7 +6452,7 @@ impl DesktopState {
                     worktree_id: None,
                     routine_id: None,
                     is_archived_topic: false,
-                    has_conversation: true,
+                    has_conversation: Some(true),
                     unread: false,
                     updated_at: "2026-12-06T09:10:00.000Z".into(),
                 },
@@ -6374,7 +6467,7 @@ impl DesktopState {
                     worktree_id: None,
                     routine_id: None,
                     is_archived_topic: false,
-                    has_conversation: true,
+                    has_conversation: Some(true),
                     unread: false,
                     updated_at: "2026-12-04T18:20:00.000Z".into(),
                 },
@@ -6812,6 +6905,7 @@ impl DesktopState {
                     "技术晨报: 外部依赖与安全公告已核对完毕，随时可发布。".into(),
                 ),
                 last_message_at: Some("2026-12-06T09:50:05.000Z".into()),
+                needs_attention: false,
                 message_count: 3,
                 created_at: "2026-12-05T14:00:00.000Z".into(),
                 updated_at: "2026-12-06T09:50:05.000Z".into(),

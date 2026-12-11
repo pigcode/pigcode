@@ -245,7 +245,6 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
 
     if let Some(archived_task) = active_archived_task {
         dock_col = dock_col.child(build_archived_thread_banner(
-            archived_task.thread_id.clone(),
             archived_task.is_archived_topic,
             state.appearance.full_width_page,
             t,
@@ -380,6 +379,20 @@ fn build_chat_top_bar(
     let tab_room = (width - title_w - model_w - 158.0).max(44.0);
     let capacity = (tab_room / 105.0).floor().max(1.0) as usize;
     let overflow = open.len() > capacity;
+    let drafts: Vec<_> = tasks
+        .iter()
+        .filter(|task| {
+            !state.bot_topic_has_conversation(task)
+                && task.state != BotTaskState::Archived
+                && !open.iter().any(|tab| tab.thread_id == task.thread_id)
+                && state
+                    .bots
+                    .thread_drafts
+                    .get(&(bot.host_id.clone(), bot.id.clone(), task.thread_id.clone()))
+                    .is_some_and(|draft| !draft.is_empty())
+        })
+        .collect();
+    let show_topic_menu = overflow || !drafts.is_empty();
     let first_visible = open.len().saturating_sub(capacity);
     let mut visible = open[first_visible..].to_vec();
     if let Some(active) = open[..first_visible]
@@ -477,7 +490,7 @@ fn build_chat_top_bar(
             .on_press(|s: &mut DesktopState| s.open_blank_bot_topic())
             .child(icon(&icons::PLUS, 14.0).color(t.text_secondary)),
     );
-    let more = overflow.then(|| {
+    let more = show_topic_menu.then(|| {
         instant_interactive(
             el().key("bot-tabs-more")
                 .role("button")
@@ -496,7 +509,7 @@ fn build_chat_top_bar(
                 .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted)),
         )
     });
-    if overflow && state.bots.topic_tabs_menu_open {
+    if show_topic_menu && state.bots.topic_tabs_menu_open {
         layer.push(
             scrim::<DesktopState>("bot-tabs-menu-scrim", |s| {
                 s.bots.topic_tabs_menu_open = false
@@ -541,6 +554,43 @@ fn build_chat_top_bar(
                 item.hover(t.hover)
             }));
         }
+        if !drafts.is_empty() {
+            menu = menu.child(text("未发送草稿").font(t.ty_small).color(t.text_muted));
+            for task in drafts {
+                let id = task.thread_id.clone();
+                let draft =
+                    &state.bots.thread_drafts[&(bot.host_id.clone(), bot.id.clone(), id.clone())];
+                let label = if draft.text.trim().is_empty() {
+                    task.title.as_str()
+                } else {
+                    draft.text.trim()
+                };
+                menu = menu.child(instant_interactive(
+                    row()
+                        .key(format!("bot-menu-draft-{}", id.0))
+                        .role("button")
+                        .label(format!("继续草稿 · {label}"))
+                        .w_full()
+                        .h(30.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(5.0)
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .on_press(move |s: &mut DesktopState| s.select_bot_thread(Some(id.clone())))
+                        .child(icon(&icons::PENCIL, 12.0).color(t.text_muted))
+                        .child(
+                            text(label.to_owned())
+                                .font(t.ty_caption)
+                                .color(t.text_primary)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                ));
+            }
+        }
         layer.push(popover::anchored(
             &t.kit,
             popover::raised(&t.kit, menu, 9.0),
@@ -550,7 +600,7 @@ fn build_chat_top_bar(
         ));
     }
     let model = assistant_model_chip(
-        ModelPickerTarget::AssistantDefault,
+        ModelPickerTarget::AssistantChat,
         "bot-chat-model-chip",
         Some(resolve_bot_header_model_display(state, bot)),
         state,
@@ -1129,15 +1179,14 @@ fn build_bot_question_card(
 }
 
 fn build_archived_thread_banner(
-    thread_id: pigcode_protocol::ThreadId,
     is_archived_topic: bool,
     full_width_page: bool,
     t: &PigcodeTheme,
 ) -> El {
-    let (banner_copy, restore_label) = if is_archived_topic {
-        ("此历史主话题已归档（只读回访）", "恢复为话题")
+    let banner_copy = if is_archived_topic {
+        "此历史主对话已归档，只读查看"
     } else {
-        ("此话题已归档（只读）", "恢复话题")
+        "此话题已归档，只读查看"
     };
     let mut bar = row()
         .key("bot-archived-thread-banner")
@@ -1157,12 +1206,12 @@ fn build_archived_thread_banner(
                 .grow(1.0),
         )
         .child(pill_secondary_btn(
-            "bot-archived-banner-restore-btn",
-            restore_label,
+            "bot-archived-banner-topics",
+            "查看话题",
             None,
             false,
             t,
-            move |s| s.archive_bot_side_task(thread_id.clone(), false),
+            |s| s.open_bot_workbench_tool(crate::state::WorkbenchTabKind::BotTopics),
         ));
     if !full_width_page {
         bar = bar.max_w(TRANSCRIPT_DOCK_W);
@@ -1760,32 +1809,6 @@ fn mount_bot_composer_add_menu(t: &PigcodeTheme, layer: &mut Vec<El>) {
                 .child(icon(&icons::GIT_BRANCH, 14.0).color(t.text_secondary))
                 .child(
                     text("新建项目话题")
-                        .font(t.ty_caption)
-                        .color(t.text_primary),
-                ),
-        ))
-        .child(hairline(t.hairline).w_full())
-        .child(instant_interactive(
-            row()
-                .key("bot-composer-new-chat")
-                .role("button")
-                .cursor(t.interactive_cursor())
-                .w_full()
-                .h(32.0)
-                .px(9.0)
-                .gap(8.0)
-                .center_y()
-                .radius(7.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(|s: &mut DesktopState| {
-                    s.bots.composer_add_menu_open = false;
-                    s.bots.clear_confirmations();
-                    s.bots.clear_history_modal_open = true;
-                })
-                .child(icon(&icons::REFRESH, 13.5).color(t.text_secondary))
-                .child(
-                    text("归档主对话并新建")
                         .font(t.ty_caption)
                         .color(t.text_primary),
                 ),

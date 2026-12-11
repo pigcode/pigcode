@@ -1064,6 +1064,8 @@ impl DesktopState {
             .collect();
 
         if self.host_bridge.is_some() {
+            let selection =
+                self.bot_chat_model(&(host_id.clone(), bot_id.clone(), thread_id.clone()));
             let local_send_id = self.next_local_send_id;
             self.next_local_send_id = self.next_local_send_id.saturating_add(1);
             self.bots.pending_bot_sends.insert(
@@ -1085,9 +1087,11 @@ impl DesktopState {
                 host_id,
                 thread_id,
                 text,
-                instance_id: None,
-                model_id: None,
-                effort: None,
+                instance_id: selection.as_ref().map(|choice| choice.instance_id.clone()),
+                model_id: selection
+                    .as_ref()
+                    .and_then(|choice| choice.model_id.clone()),
+                effort: selection.and_then(|choice| choice.effort),
                 permission_mode: None,
                 plan_mode: None,
                 images: upload_images,
@@ -2178,8 +2182,21 @@ impl DesktopState {
             .insert(host_id.clone(), next_gen);
     }
 
-    /// Dispatches a generation-tagged `BotChannelList` request so late responses cannot clobber
-    /// newer live or local channel deletes/edits.
+    pub(crate) fn set_bot_list_filter(&mut self, filter: crate::state::BotListFilter) {
+        self.bots.filter = filter;
+        if filter == crate::state::BotListFilter::NeedsYou && self.host_bridge.is_some() {
+            let hosts: Vec<_> = self
+                .store
+                .host_slots()
+                .map(|slot| slot.summary.id.clone())
+                .collect();
+            for host in hosts {
+                self.request_bot_channel_list(host);
+            }
+        }
+    }
+
+    /// Requests an authoritative group list while guarding against stale responses.
     pub(crate) fn request_bot_channel_list(&mut self, host_id: HostId) {
         let request_gen = self.alloc_bot_list_req_gen();
         self.bots
@@ -2448,7 +2465,6 @@ impl DesktopState {
         self.bots.confirm_delete_skill = None;
         self.bots.confirm_delete_routine = None;
         self.bots.permission_confirm = None;
-        self.bots.clear_history_confirm_open = false;
         self.bots.clear_history_modal_open = false;
         self.bots.channel_stick_bottom = true;
         self.close_all_bot_popovers();
@@ -2640,6 +2656,7 @@ impl DesktopState {
                 default_bot_id,
                 last_message_preview: None,
                 last_message_at: None,
+                needs_attention: false,
                 message_count: 0,
                 created_at: "2026-12-06T10:10:00.000Z".into(),
                 updated_at: "2026-12-06T10:10:00.000Z".into(),

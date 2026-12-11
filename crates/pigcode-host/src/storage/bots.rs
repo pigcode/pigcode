@@ -53,6 +53,7 @@ const THREADS_BOT_COLUMNS: &[(&str, &str)] = &[
     ("routine_id", "TEXT"),
     ("silent_unread", "INTEGER NOT NULL DEFAULT 0"),
     ("is_archived_topic", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_topic_started", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 const RUNS_BOT_COLUMNS: &[(&str, &str)] = &[
@@ -911,7 +912,7 @@ impl BotTaskRecord {
             worktree_id: self.worktree_id,
             routine_id: self.routine_id,
             is_archived_topic: self.is_archived_topic,
-            has_conversation: self.has_conversation,
+            has_conversation: Some(self.has_conversation),
             unread,
             updated_at: self.updated_at,
         }
@@ -1371,7 +1372,7 @@ const BOT_TASK_SELECT_COLUMNS: &str = "
     t.archived_at,
     COALESCE(t.is_archived_topic, 0) AS is_archived_topic,
     t.parent_thread_id,
-    (t.last_run_id IS NOT NULL OR COALESCE(t.task_state, 'idle') IN ('running', 'queued') OR EXISTS (
+    (t.bot_topic_started = 1 OR t.last_run_id IS NOT NULL OR t.routine_id IS NOT NULL OR t.worktree_id IS NOT NULL OR (t.thread_kind = 'bot-side-task' AND p.is_bot_home = 0) OR COALESCE(t.task_state, 'idle') IN ('running', 'queued') OR EXISTS (
         SELECT 1 FROM thread_events e WHERE e.thread_id = t.id AND e.kind IN ('message-user', 'message-assistant')
     )) AS has_conversation
 ";
@@ -2221,13 +2222,13 @@ pub(crate) fn create_bot_side_thread_in_tx(
             default_agent_id, default_instance_id, last_agent_id, last_instance_id, last_model_id,
             permission_mode, plan_mode, pinned, last_run_id, read_seq, read_at,
             created_at, updated_at, archived_at,
-            bot_id, thread_kind, task_state, task_hold_reason, routine_id, silent_unread
+            bot_id, thread_kind, task_state, task_hold_reason, routine_id, silent_unread, bot_topic_started
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, NULL, NULL, NULL,
             ?8, 0, 0, NULL, 0, NULL,
             ?9, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15, ?16
+            ?11, ?12, ?13, ?14, ?15, ?16, CASE WHEN ?12 IN ('queued','running') THEN 1 ELSE 0 END
          )",
         params![
             id.0,
@@ -2316,7 +2317,8 @@ pub(crate) fn update_bot_task_state_in_tx(
              task_hold_reason = ?2,
              silent_unread = ?3,
              archived_at = ?4,
-             updated_at = ?5
+             updated_at = ?5,
+             bot_topic_started = MAX(bot_topic_started, ?7)
          WHERE id = ?6",
         params![
             bot_task_state_to_str(state),
@@ -2325,6 +2327,10 @@ pub(crate) fn update_bot_task_state_in_tx(
             archived_at,
             now,
             thread_id.0,
+            bool_to_i64(
+                existing.has_conversation
+                    || matches!(state, BotTaskState::Running | BotTaskState::Queued)
+            ),
         ],
     )
     .map_err(|err| map_sqlite_err(err, "thread"))?;

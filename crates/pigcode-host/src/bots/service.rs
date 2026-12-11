@@ -1687,9 +1687,8 @@ impl BotService {
                 created_at: None,
             })
             .await?;
-        let summary = task.into_summary(self.host_id());
-        self.emit_task_changed(&summary);
-        Ok(summary)
+        // The creating desktop owns the empty tab. Publish it to other clients after the first accepted turn.
+        Ok(task.into_summary(self.host_id()))
     }
 
     /// Starts a new parallel side task thread for a Bot, enforcing concurrency admission BEFORE
@@ -2658,6 +2657,11 @@ impl BotService {
                 },
             )
             .await?;
+        if let Some(task) = side_task.filter(|task| !task.has_conversation)
+            && let Ok(Some(updated)) = self.storage().get_bot_task(&task.thread_id).await
+        {
+            self.emit_task_changed(&updated.into_summary(self.host_id()));
+        }
         Ok(started)
     }
 
@@ -6255,7 +6259,8 @@ mod tests {
         assert_ne!(first.thread_id, second.thread_id);
         assert_eq!(first.state, BotTaskState::Idle);
         assert_eq!(second.state, BotTaskState::Idle);
-        assert!(!first.has_conversation && !second.has_conversation);
+        assert_eq!(first.has_conversation, Some(false));
+        assert_eq!(second.has_conversation, Some(false));
         env.service
             .storage()
             .append_event(crate::storage::NewThreadEvent::new(
@@ -6277,14 +6282,32 @@ mod tests {
         assert!(
             tasks
                 .iter()
-                .any(|t| t.thread_id == first.thread_id && t.has_conversation)
+                .any(|t| t.thread_id == first.thread_id && t.has_conversation == Some(true))
         );
         assert!(
             tasks
                 .iter()
-                .any(|t| t.thread_id == second.thread_id && !t.has_conversation)
+                .any(|t| t.thread_id == second.thread_id && t.has_conversation == Some(false))
         );
 
+        let storage = env.service.storage();
+        storage
+            .update_bot_task_state(&second.thread_id, BotTaskState::Queued, None, None)
+            .await
+            .unwrap();
+        let archived = storage
+            .update_bot_task_state(&second.thread_id, BotTaskState::Archived, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            archived.has_conversation,
+            "archiving a queued prompt must preserve its history entry"
+        );
+        storage
+            .update_bot_task_state(&second.thread_id, BotTaskState::Idle, None, None)
+            .await
+            .unwrap();
         let workspace = env
             .service
             .workspace_directories(pigcode_protocol::bots::BotWorkspaceParams {

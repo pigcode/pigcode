@@ -683,6 +683,7 @@ void main() {
             container.dispose();
           }
         }
+
         addTearDown(disposeContainerOnce);
 
         await container
@@ -828,7 +829,10 @@ void main() {
         expect(find.text('WT'), findsOneWidget);
         expect(find.text('夜间构建检查'), findsOneWidget);
         expect(find.textContaining('连续失败 3 次已自动暂停'), findsOneWidget);
-        expect(find.textContaining('SECRET_PRECHECK_CMD_DO_NOT_SHOW'), findsNothing);
+        expect(
+          find.textContaining('SECRET_PRECHECK_CMD_DO_NOT_SHOW'),
+          findsNothing,
+        );
 
         await tester.tap(
           find.byKey(const ValueKey<String>('bot-routine-run-now-rtn_nightly')),
@@ -969,6 +973,16 @@ void main() {
         ];
 
         var tasks = <BotTaskSummary>[
+          BotTaskSummary(
+            botId: bot.id,
+            hostId: hostId,
+            threadId: 'th-unsent-desktop',
+            title: '桌面未发送草稿',
+            hasConversation: false,
+            state: BotTaskState.idle,
+            unread: false,
+            updatedAt: fixedTestNow.toIso8601String(),
+          ),
           BotTaskSummary(
             botId: bot.id,
             hostId: hostId,
@@ -1182,6 +1196,7 @@ void main() {
             container.dispose();
           }
         }
+
         addTearDown(disposeContainerOnce);
 
         await container
@@ -1211,7 +1226,9 @@ void main() {
 
         // Free-text reply submits cleanly.
         await tester.enterText(
-          find.byKey(const ValueKey<String>('bot-item-reply-input-item_free_1')),
+          find.byKey(
+            const ValueKey<String>('bot-item-reply-input-item_free_1'),
+          ),
           '包含性能与安全修复',
         );
         await tester.pumpAndSettle();
@@ -1225,8 +1242,11 @@ void main() {
         expect(freeTextAnswer?.expectedVersion, equals(1));
 
         // Open BotDetailPage -> archive task, toggle routine, create side task.
-        await tester.tap(find.byKey(const ValueKey<String>('bot-row-bot_dark')));
+        await tester.tap(
+          find.byKey(const ValueKey<String>('bot-row-bot_dark')),
+        );
         await tester.pumpAndSettle();
+        expect(find.text('桌面未发送草稿'), findsNothing);
 
         await tester.tap(
           find.byKey(
@@ -1383,7 +1403,9 @@ void main() {
             case RpcMethods.botItemList:
               t.respondSuccess(
                 req.id,
-                BotItemListResult(items: <BotItemSummary>[needsYouItem]).toJson(),
+                BotItemListResult(
+                  items: <BotItemSummary>[needsYouItem],
+                ).toJson(),
               );
             case RpcMethods.botTaskList:
               t.respondSuccess(
@@ -1428,6 +1450,7 @@ void main() {
             container.dispose();
           }
         }
+
         addTearDown(disposeContainerOnce);
 
         await container
@@ -1486,7 +1509,9 @@ void main() {
 
         // Bots tab = 1 NeedsYou + 1 Bot side-thread approval = 2.
         // 会话 tab = 1 user-thread approval ONLY (zero double-counting!).
-        final threadsTab = find.byKey(const ValueKey<String>('nav-threads-tab'));
+        final threadsTab = find.byKey(
+          const ValueKey<String>('nav-threads-tab'),
+        );
         final botsTab = find.byKey(const ValueKey<String>('nav-bots-tab'));
         expect(
           find.descendant(of: botsTab, matching: find.text('2')),
@@ -1602,7 +1627,9 @@ void main() {
             case RpcMethods.botItemList:
               t.respondSuccess(
                 req.id,
-                BotItemListResult(items: <BotItemSummary>[itemA, itemB]).toJson(),
+                BotItemListResult(
+                  items: <BotItemSummary>[itemA, itemB],
+                ).toJson(),
               );
             case RpcMethods.botItemAnswer:
               if (failAnswer) {
@@ -1660,6 +1687,7 @@ void main() {
             container.dispose();
           }
         }
+
         addTearDown(disposeContainerOnce);
 
         await container
@@ -1845,7 +1873,9 @@ void main() {
         await container
             .read(hostProfilesProvider.notifier)
             .markHostRevoked(hostIdRevoked);
-        await container.read(connectionProvider.notifier).connectToHost(hostIdA);
+        await container
+            .read(connectionProvider.notifier)
+            .connectToHost(hostIdA);
 
         await tester.pumpWidget(
           UncontrolledProviderScope(
@@ -1877,7 +1907,10 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byType(BotDetailPage), findsOneWidget);
-        expect(container.read(connectionProvider).activeHostId, equals(hostIdA));
+        expect(
+          container.read(connectionProvider).activeHostId,
+          equals(hostIdA),
+        );
         expect(container.read(botsProvider).focusedItemId, isNull);
 
         // 2. Revoked hostId tap -> ignored cleanly.
@@ -1889,7 +1922,10 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byType(BotDetailPage), findsOneWidget);
-        expect(container.read(connectionProvider).activeHostId, equals(hostIdA));
+        expect(
+          container.read(connectionProvider).activeHostId,
+          equals(hostIdA),
+        );
         expect(container.read(botsProvider).focusedItemId, isNull);
       },
     );
@@ -2040,6 +2076,7 @@ void main() {
             container.dispose();
           }
         }
+
         addTearDown(disposeContainerOnce);
 
         await container
@@ -2152,7 +2189,9 @@ void main() {
 
         // Close sheet and scroll back to top -> BotDetailPage shows error banner; disconnect -> shows offline banner.
         Navigator.of(
-          tester.element(find.byKey(const ValueKey<String>('create-side-task-title-input'))),
+          tester.element(
+            find.byKey(const ValueKey<String>('create-side-task-title-input')),
+          ),
         ).pop();
         keyboardInset.value = 0;
         await tester.pumpAndSettle();
@@ -2351,10 +2390,13 @@ void main() {
               t.respondSuccess(
                 req.id,
                 BotConnectorPairingResolveResult(
-                  request: BotConnectorPairingSummary.fromJson(<String, Object?>{
-                    ...pairing.toJson(),
-                    'status': resolvedPairing!.approve ? 'approved' : 'rejected',
-                  }),
+                  request:
+                      BotConnectorPairingSummary.fromJson(<String, Object?>{
+                        ...pairing.toJson(),
+                        'status': resolvedPairing!.approve
+                            ? 'approved'
+                            : 'rejected',
+                      }),
                 ).toJson(),
               );
             case RpcMethods.botLearningList:
@@ -2376,7 +2418,9 @@ void main() {
                 BotLearningDecideResult(
                   proposal: BotLearningProposal.fromJson(<String, Object?>{
                     ...learning.toJson(),
-                    'status': decidedLearning!.approve ? 'approved' : 'rejected',
+                    'status': decidedLearning!.approve
+                        ? 'approved'
+                        : 'rejected',
                   }),
                 ).toJson(),
               );
@@ -2441,10 +2485,7 @@ void main() {
             case RpcMethods.botList:
               t.respondSuccess(
                 req.id,
-                BotListResult(
-                  bots: <BotSummary>[botB],
-                  estop: estopB,
-                ).toJson(),
+                BotListResult(bots: <BotSummary>[botB], estop: estopB).toJson(),
               );
             case RpcMethods.botItemList:
               t.respondSuccess(
@@ -2470,9 +2511,8 @@ void main() {
         };
 
         final factory = FakeHostConnectionDriverFactory(
-          driverBuilder: (index) => FakeHostConnectionDriver(
-            transport: index == 0 ? rpcA : rpcB,
-          ),
+          driverBuilder: (index) =>
+              FakeHostConnectionDriver(transport: index == 0 ? rpcA : rpcB),
         );
         final container = ProviderContainer(
           overrides: <Override>[
@@ -2488,6 +2528,7 @@ void main() {
             container.dispose();
           }
         }
+
         addTearDown(disposeOnce);
 
         for (final entry in [(hostA, keyA, '甲主机'), (hostB, keyB, '乙主机')]) {
@@ -2553,10 +2594,7 @@ void main() {
         // 4. Review learnings card displays oldText + proposedText and approves cleanly.
         expect(find.text('待审核学习'), findsOneWidget);
         expect(find.text('灰度观察 5 分钟后全量'), findsOneWidget);
-        expect(
-          find.text('灰度观察 20 分钟且错误率 < 0.1% 后再全量'),
-          findsOneWidget,
-        );
+        expect(find.text('灰度观察 20 分钟且错误率 < 0.1% 后再全量'), findsOneWidget);
         final approveLearning = find.byKey(
           const ValueKey<String>('bot-learning-approve-lrn_ui_1'),
         );
@@ -2884,9 +2922,7 @@ void main() {
               relayUrl: 'wss://relay.example.com/ws/v1/connect',
               relayToken: 'tok',
             );
-        await container
-            .read(connectionProvider.notifier)
-            .connectToHost(hostId);
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
         await container.read(sidebarProvider.notifier).refresh();
         await container.read(botsProvider.notifier).refresh();
         await tester.runAsync(

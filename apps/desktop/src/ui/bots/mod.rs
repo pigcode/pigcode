@@ -331,10 +331,6 @@ pub(crate) fn handle_bots_escape(state: &mut DesktopState) -> bool {
         state.bots.channel_delete_confirm_open = false;
         return true;
     }
-    if state.bots.clear_history_confirm_open {
-        state.bots.clear_history_confirm_open = false;
-        return true;
-    }
     if state.bots.selected_channel.is_some() && state.show_workbench() {
         state.toggle_workbench();
         state.bots.channel_delete_confirm_open = false;
@@ -508,7 +504,7 @@ fn mount_clear_history_confirm_modal(state: &DesktopState, t: &PigcodeTheme, lay
         )
         .child(
             text(format!(
-                "确定为「{bot_name}」重开主对话？原对话会归档，可在「历史与归档」中回访或恢复。"
+                "确定为「{bot_name}」重开主对话？原对话会归档，可在右侧话题列表中查看或恢复。"
             ))
             .font(t.ty_caption)
             .color(t.text_secondary)

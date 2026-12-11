@@ -1636,7 +1636,9 @@ impl SubscriptionHubState {
                 }
             }
             HostEvent::BotTaskChanged { task } => {
-                if self.is_bot_channel_thread(&task.thread_id).await {
+                if task.has_conversation == Some(false)
+                    || self.is_bot_channel_thread(&task.thread_id).await
+                {
                     return;
                 }
                 let payload = BotTaskChangedParams {

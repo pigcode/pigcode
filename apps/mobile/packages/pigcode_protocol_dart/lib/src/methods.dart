@@ -4699,21 +4699,25 @@ final class BotTaskCreateResult {
 final class BotTaskListParams {
   const BotTaskListParams({
     required this.botId,
+    this.draftThreadIds = const <ThreadId>[],
     this.includeArchived = false,
   });
 
   factory BotTaskListParams.fromJson(Map<String, Object?> json) {
     return BotTaskListParams(
       botId: readJsonString(json, 'botId'),
+      draftThreadIds: readOptionalJsonList<ThreadId>(json, 'draftThreadIds', (item) => coerceJsonString(item, 'draftThreadIds')) ?? const <ThreadId>[],
       includeArchived: readOptionalJsonBool(json, 'includeArchived') ?? false,
     );
   }
 
   final BotId botId;
+  final List<ThreadId> draftThreadIds;
   final bool includeArchived;
 
   Map<String, Object?> toJson() => <String, Object?>{
         'botId': botId,
+        if (draftThreadIds.isNotEmpty) 'draftThreadIds': draftThreadIds,
         'includeArchived': includeArchived,
       };
 
@@ -4722,16 +4726,18 @@ final class BotTaskListParams {
       identical(this, other) ||
       (other is BotTaskListParams &&
           botId == other.botId &&
+          jsonDeepEquals(draftThreadIds, other.draftThreadIds) &&
           includeArchived == other.includeArchived);
 
   @override
   int get hashCode => Object.hash(
         botId.hashCode,
+        jsonDeepHash(draftThreadIds),
         includeArchived.hashCode,
       );
 
   @override
-  String toString() => 'BotTaskListParams(botId: $botId, includeArchived: $includeArchived)';
+  String toString() => 'BotTaskListParams(botId: $botId, draftThreadIds: $draftThreadIds, includeArchived: $includeArchived)';
 }
 
 final class BotTaskListResult {

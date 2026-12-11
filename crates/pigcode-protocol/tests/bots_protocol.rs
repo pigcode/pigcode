@@ -290,7 +290,7 @@ fn bot_rpc_payloads_and_host_events_roundtrip_in_camel_case() {
         worktree_id: Some(WorktreeId("wt_1".into())),
         routine_id: Some(BotRoutineId("rtn_01".into())),
         is_archived_topic: false,
-        has_conversation: true,
+        has_conversation: Some(true),
         unread: true,
         updated_at: "2026-12-05T11:05:00Z".into(),
     };
@@ -550,6 +550,7 @@ fn bot_rpc_payloads_and_host_events_roundtrip_in_camel_case() {
         updated_at: "2026-12-05T11:12:00Z".into(),
     };
     let task_list_params = BotTaskListParams {
+        draft_thread_ids: Vec::new(),
         bot_id: BotId("bot_01".into()),
         include_archived: false,
     };
@@ -1167,6 +1168,7 @@ fn bot_connector_pairing_and_mobile_redaction_roundtrip() {
         default_bot_id: Some(BotId("bot_01".into())),
         last_message_preview: Some("See /Users/dev/log".into()),
         last_message_at: None,
+        needs_attention: false,
         message_count: 1,
         created_at: "2026-12-07T04:00:00Z".into(),
         updated_at: "2026-12-07T04:00:00Z".into(),

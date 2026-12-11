@@ -1208,7 +1208,7 @@ mod tests {
             worktree_id: Some(WorktreeId("wt_1".into())),
             routine_id: Some(BotRoutineId("rtn_01".into())),
             is_archived_topic: false,
-            has_conversation: true,
+            has_conversation: Some(true),
             unread: true,
             updated_at: "2026-12-05T11:31:00Z".into(),
         };
@@ -1319,6 +1319,7 @@ mod tests {
             default_bot_id: Some(BotId("bot_01".into())),
             last_message_preview: Some("Hello".into()),
             last_message_at: Some("2026-12-05T11:32:00Z".into()),
+            needs_attention: false,
             message_count: 1,
             created_at: "2026-12-05T11:30:00Z".into(),
             updated_at: "2026-12-05T11:32:00Z".into(),

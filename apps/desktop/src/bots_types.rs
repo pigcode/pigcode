@@ -58,6 +58,15 @@ pub struct BotPinnedMessage {
     pub preview: String,
 }
 
+/// Model and reasoning effort for a desktop conversation's next turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChatModel {
+    pub instance_id: String,
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// Complete per-thread Bot chat draft isolated by `(HostId, BotId, ThreadId)` so switching
 /// between Main, Side Threads, or different Bots never leaks or destroys unsent content.
 #[derive(Debug, Clone, Default)]
@@ -712,6 +721,8 @@ pub struct BotsUiState {
     /// `None` => Main permanent thread (`home_thread_id`); `Some(tid)` => specific side thread.
     pub active_side_thread_id: Option<ThreadId>,
     pub open_topics: HashMap<(HostId, BotId), Vec<ThreadId>>,
+    pub topic_models: HashMap<(HostId, BotId, ThreadId), BotChatModel>,
+    pub pending_default_models: HashMap<(HostId, BotId), (u64, BotChatModel)>,
     pub create_menu_open: bool,
     pub topic_tabs_menu_open: bool,
     pub header_model_menu_open: bool,
@@ -821,7 +832,6 @@ pub struct BotsUiState {
     pub expanded_bot_skill_slugs: HashSet<(HostId, BotId, String)>,
     pub confirm_delete_skill: Option<(HostId, BotId, String)>,
     pub confirm_delete_routine: Option<(HostId, BotId, BotRoutineId, String)>,
-    pub clear_history_confirm_open: bool,
     pub clear_history_modal_open: bool,
     pub starting_new_topic: bool,
     /// Pillar 1 Auto-Learning UI busy states (scoped per Host).
@@ -865,6 +875,8 @@ impl Default for BotsUiState {
             selected_bot: None,
             active_side_thread_id: None,
             open_topics: HashMap::new(),
+            topic_models: HashMap::new(),
+            pending_default_models: HashMap::new(),
             create_menu_open: false,
             topic_tabs_menu_open: false,
             header_model_menu_open: false,
@@ -965,7 +977,6 @@ impl Default for BotsUiState {
             expanded_bot_skill_slugs: HashSet::new(),
             confirm_delete_skill: None,
             confirm_delete_routine: None,
-            clear_history_confirm_open: false,
             clear_history_modal_open: false,
             starting_new_topic: false,
             learning_reviewing: HashSet::new(),
@@ -1059,7 +1070,6 @@ impl BotsUiState {
         self.confirm_delete_connector = None;
         self.confirm_delete_skill = None;
         self.confirm_delete_routine = None;
-        self.clear_history_confirm_open = false;
         self.clear_history_modal_open = false;
         self.permission_confirm = None;
     }

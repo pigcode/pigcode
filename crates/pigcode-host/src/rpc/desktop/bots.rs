@@ -93,10 +93,12 @@ pub(crate) async fn bot_task_list(inner: &DesktopRpcInner, params: Option<Value>
     let parsed: BotTaskListParams = decode_required_params(params)?;
     require_non_empty_id(&parsed.bot_id.0, "botId")?;
     let service = require_bot_service(inner)?;
-    let tasks = service
+    let mut tasks = service
         .list_tasks(&parsed.bot_id, parsed.include_archived)
         .await
         .map_err(map_bot_error)?;
+    let drafts: std::collections::HashSet<_> = parsed.draft_thread_ids.into_iter().collect();
+    tasks.retain(|task| task.has_conversation != Some(false) || drafts.contains(&task.thread_id));
     encode_result(&BotTaskListResult { tasks })
 }
 
@@ -1258,10 +1260,39 @@ mod tests {
         .await;
         let side_tid = task_created.task.thread_id.clone();
 
+        let blank: BotTaskCreateResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_TASK_CREATE,
+            Some(&BotTaskCreateParams {
+                bot_id: bot_id.clone(),
+                title: "新话题".into(),
+                prompt: String::new(),
+                project_id: None,
+                use_worktree: None,
+            }),
+        )
+        .await;
+        assert_eq!(blank.task.has_conversation, Some(false));
+        let tabs: BotTaskListResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_TASK_LIST,
+            Some(&BotTaskListParams {
+                bot_id: bot_id.clone(),
+                include_archived: false,
+                draft_thread_ids: vec![blank.task.thread_id.clone()],
+            }),
+        )
+        .await;
+        assert!(
+            tabs.tasks
+                .iter()
+                .any(|task| task.thread_id == blank.task.thread_id)
+        );
         let task_list: BotTaskListResult = call_desktop_ok(
             &runtime,
             shared::BOT_TASK_LIST,
             Some(&BotTaskListParams {
+                draft_thread_ids: Vec::new(),
                 bot_id: bot_id.clone(),
                 include_archived: false,
             }),

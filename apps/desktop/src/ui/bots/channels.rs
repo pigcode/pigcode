@@ -2,7 +2,7 @@
 //! - Center Group Chat pane: header with member Bot avatar stack, multi-Bot IM bubbles (each Bot's
 //!   own avatar, name, optional handoff depth caption, and markdown body), centered system loop-guard
 //!   notices, `@` quick-mention pills above the rounded IM composer.
-//! - Collapsible right Channel Settings Drawer (`320px`) styled after macOS System Settings &
+//! - Resizable channel settings tab in the shared right workbench, with
 //!   OpenBot grouped bordered cards (`settings_group_section` on `t.pane_bg`).
 //! - Centered "新建群聊频道" modal.
 
@@ -757,7 +757,7 @@ fn build_single_dispatch_badge(
     badge
 }
 
-/// Builds the collapsible right flat-hairline Channel Settings Drawer (`320px`).
+/// Builds the channel settings tab body. The workbench owns navigation and layout.
 pub fn build_bot_channel_drawer(state: &DesktopState, t: &PigcodeTheme) -> El {
     let Some(channel) = state.selected_bot_channel_summary().cloned() else {
         return el().w(0.0).h_full();

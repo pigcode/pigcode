@@ -303,6 +303,72 @@ fn assistant_identity_group_menu_and_settings_use_the_workbench() {
 }
 
 #[test]
+fn assistant_header_sends_the_topic_model_and_preserves_other_conversations() {
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let (host, bot_id) = state.bots.selected_bot.clone().unwrap();
+    let agent = |id: &str, brand: &str, model: &str| {
+        serde_json::from_value(serde_json::json!({
+            "id":id, "agentId":brand,"displayName":id,"available":true,"enabled":true,
+            "models":[{"id":model,"displayName":model,"efforts":[{"value":"high","label":"高"}]}],
+            "defaultModelId":model
+        }))
+        .unwrap()
+    };
+    state.store.set_host_agents(
+        &host,
+        vec![
+            agent("one", "claude", "first"),
+            agent("two", "codex", "second"),
+        ],
+        Some("one".into()),
+    );
+    state.set_bot_primary_model("claude".into(), Some("one".into()), Some("first".into()));
+    let home = state.current_bot_draft_key().unwrap();
+    let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::default());
+    rt.click("bot-tab-side-th_bot_side_ci");
+    let topic = rt.state.current_bot_draft_key().unwrap();
+    rt.click("bot-chat-model-chip");
+    rt.click("model-rail-agent-two");
+    rt.click("model-row-two-second");
+    rt.click("model-effort-high");
+    assert_eq!(rt.state.bot_chat_model(&home).unwrap().instance_id, "one");
+    assert_eq!(
+        rt.state
+            .bot_default_model(&host, &bot_id)
+            .unwrap()
+            .model_id
+            .as_deref(),
+        Some("first")
+    );
+    let (bridge, mut rx) = crate::host_bridge::HostBridge::mock_channel();
+    rt.update(|s, _| {
+        s.host_bridge = Some(bridge);
+        s.bots.chat_composer_edit.replace_text("测试话题模型");
+        s.send_bot_chat_message();
+    });
+    let mut sent = false;
+    while let Ok(command) = rx.try_recv() {
+        if let crate::host_bridge::BridgeCommand::RunStart {
+            thread_id,
+            instance_id,
+            model_id,
+            effort,
+            ..
+        } = command
+        {
+            assert_eq!(thread_id, topic.2);
+            assert_eq!(instance_id.as_deref(), Some("two"));
+            assert_eq!(model_id.as_deref(), Some("second"));
+            assert_eq!(effort.as_deref(), Some("high"));
+            sent = true;
+        }
+    }
+    assert!(sent);
+}
+
+#[test]
 fn assistant_replies_fit_the_chat_column_as_the_workbench_is_resized() {
     for full_width in [false, true] {
         let mut state = DesktopState::default();
@@ -376,7 +442,10 @@ fn assistant_workbench_uses_its_home_and_preserves_an_open_topic() {
     rt.click(&format!("bot-tab-close-{}", thread.0));
     assert!(rt.find(&format!("bot-tab-side-{}", thread.0)).is_none());
     rt.click("bot-new-side-task-btn");
-    assert_eq!(rt.state.bots.active_side_thread_id.as_ref(), Some(&thread));
+    assert_ne!(rt.state.bots.active_side_thread_id.as_ref(), Some(&thread));
+    assert!(rt.state.bots.chat_composer_edit.text.is_empty());
+    rt.click("bot-tabs-more");
+    rt.click(&format!("bot-menu-draft-{}", thread.0));
     assert_eq!(rt.state.bots.chat_composer_edit.text, "这个话题的草稿");
     rt.update(|s, _| s.send_bot_chat_message());
     rt.frame(0.2);
@@ -1232,12 +1301,20 @@ fn bots_c4_switching_bots_clears_state_and_ignores_stale_rpc_results() {
             worktree_id: None,
             routine_id: None,
             is_archived_topic: false,
-            has_conversation: true,
+            has_conversation: Some(true),
             unread: false,
             updated_at: "2026-12-06T10:01:00Z".into(),
         }),
     });
     assert_eq!(state.bots.active_side_thread_id, None);
+    assert!(
+        state
+            .bots
+            .open_topics
+            .get(&(hid_a.clone(), bid_a.clone()))
+            .unwrap()
+            .contains(&stale_tid)
+    );
     assert_eq!(
         state.bots.selected_bot,
         Some((hid_b.clone(), bid_b.clone()))
@@ -1776,8 +1853,10 @@ fn bots_openbot_composer_add_menu_skills_chat_color_visual_routine_and_advanced_
         rt.find("bot-advanced-compact-btn").is_some(),
         "P2-3: explicit `压缩当前上下文` button must be rendered"
     );
-    rt.click("bot-advanced-new-chat-btn");
-    assert!(rt.find("bot-advanced-clear-confirm").is_some());
+    rt.click("workbench-add-tab-btn");
+    rt.click("bot-wb-launch-topics");
+    rt.click("bot-topics-archive-main");
+    assert!(rt.find("bot-clear-history-dialog").is_some());
 }
 
 #[test]
@@ -2255,6 +2334,7 @@ fn bots_pillar3_group_channels_mentions_drawer_and_creation_work() {
             topic: String::new(),
             member_bot_ids: vec![b_id.clone()],
             default_bot_id: Some(b_id.clone()),
+            needs_attention: false,
             message_count: 1,
             last_message_at: None,
             last_message_preview: None,
@@ -2451,6 +2531,7 @@ fn bots_desktop_host_hydrated_merges_without_clobbering_live_channel_events() {
         topic: String::new(),
         member_bot_ids: vec![pigcode_protocol::BotId("bot_a".into())],
         default_bot_id: Some(pigcode_protocol::BotId("bot_a".into())),
+        needs_attention: false,
         message_count: 1,
         last_message_at: None,
         last_message_preview: None,
@@ -3999,6 +4080,7 @@ fn round7_desktop_hydrated_items_live_guard_disconnect_gen_bump_stale_bot_detail
         topic: String::new(),
         member_bot_ids: vec![bid.clone()],
         default_bot_id: None,
+        needs_attention: false,
         message_count: 0,
         last_message_at: None,
         last_message_preview: None,
@@ -4421,6 +4503,7 @@ fn round8_desktop_same_host_eviction_detail_gen_hydrated_ui_prune_and_dirty_draf
         topic: "原主题".into(),
         member_bot_ids: vec![bid.clone()],
         default_bot_id: Some(bid.clone()),
+        needs_attention: false,
         message_count: 0,
         last_message_preview: None,
         last_message_at: None,
@@ -4592,6 +4675,7 @@ fn round9_desktop_bot_updated_floor_hydrated_bot_get_soul_save_gen_channel_sync_
         topic: "最新主题".into(),
         member_bot_ids: vec![bid.clone()],
         default_bot_id: Some(bid.clone()),
+        needs_attention: false,
         message_count: 0,
         last_message_preview: None,
         last_message_at: None,
@@ -4684,6 +4768,7 @@ fn round10_desktop_channel_survives_list_hydrated_open_and_soul_memory_load_gen(
         topic: "值班".into(),
         member_bot_ids: vec![bot_a.clone(), bot_b.clone()],
         default_bot_id: Some(bot_b.clone()),
+        needs_attention: false,
         message_count: 0,
         last_message_preview: None,
         last_message_at: None,
@@ -5440,6 +5525,7 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
                 topic: "多 Bot 协同".into(),
                 member_bot_ids: vec![bid.clone()],
                 default_bot_id: Some(bid.clone()),
+                needs_attention: false,
                 message_count: 0,
                 last_message_preview: None,
                 last_message_at: None,
@@ -5941,7 +6027,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                 worktree_id: None,
                 routine_id: None,
                 is_archived_topic: false,
-                has_conversation: true,
+                has_conversation: Some(true),
                 hold_reason: None,
                 unread: false,
                 updated_at: "2026-12-10T10:00:00Z".into(),
@@ -6065,7 +6151,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                 worktree_id: None,
                 routine_id: None,
                 is_archived_topic: true,
-                has_conversation: true,
+                has_conversation: Some(true),
                 hold_reason: None,
                 unread: false,
                 updated_at: "2026-12-10T10:05:00Z".into(),
@@ -6128,6 +6214,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
         default_bot_id: Some(dup_a.id.clone()),
         last_message_preview: None,
         last_message_at: None,
+        needs_attention: false,
         message_count: 2,
         created_at: "2026-12-10T09:00:00Z".into(),
         updated_at: "2026-12-10T09:00:00Z".into(),
@@ -6525,6 +6612,7 @@ fn bots_pr6_p1_4_p1_5_p2_4_desktop_regressions() {
         default_bot_id: Some(def_bot.id.clone()),
         last_message_preview: None,
         last_message_at: None,
+        needs_attention: false,
         message_count: 0,
         created_at: "2026-12-11T00:00:00Z".into(),
         updated_at: "2026-12-11T00:00:00Z".into(),
@@ -6650,7 +6738,7 @@ fn bots_pr6_p2_3_and_p2_8_onboarding_readiness_and_bot_chat_header_info() {
                     worktree_id: None,
                     routine_id: None,
                     is_archived_topic: true,
-                    has_conversation: true,
+                    has_conversation: Some(true),
                     unread: false,
                     updated_at: "2026-12-11T00:00:00Z".into(),
                 },

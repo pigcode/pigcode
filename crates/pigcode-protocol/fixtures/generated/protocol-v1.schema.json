@@ -2326,6 +2326,11 @@
         "name": {
           "type": "string"
         },
+        "needsAttention": {
+          "default": false,
+          "description": "This group has a retryable dispatch or a participant run waiting for a response.",
+          "type": "boolean"
+        },
         "topic": {
           "default": "",
           "type": "string"
@@ -4943,6 +4948,13 @@
         "botId": {
           "$ref": "#/$defs/BotId"
         },
+        "draftThreadIds": {
+          "description": "Empty topics known to the requesting desktop through its own tabs or drafts.",
+          "items": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": "array"
+        },
         "includeArchived": {
           "default": false,
           "type": "boolean"
@@ -5003,9 +5015,11 @@
           "$ref": "#/$defs/BotId"
         },
         "hasConversation": {
-          "default": true,
           "description": "A prompt has been accepted or a message exists in this topic. Older hosts listed histories without this field.",
-          "type": "boolean"
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "holdReason": {
           "type": [

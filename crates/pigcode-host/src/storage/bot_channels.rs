@@ -352,7 +352,16 @@ fn load_channel_summary_sync(
     let raw = conn
         .query_row(
             "SELECT id, name, topic, default_bot_id, last_message_preview, last_message_at,
-                    created_at, updated_at
+                    created_at, updated_at,
+                    EXISTS (
+                        SELECT 1 FROM bot_channel_dispatches d WHERE d.channel_id = ?1 AND (
+                            d.status IN ('failed', 'skipped', 'interrupted') OR
+                            (d.status IN ('queued', 'running') AND EXISTS (
+                                SELECT 1 FROM pending_requests r WHERE r.thread_id = d.thread_id
+                                AND r.status = 'pending' AND (d.run_id IS NULL OR r.run_id = d.run_id)
+                            ))
+                        )
+                    )
              FROM bot_channels
              WHERE id = ?1",
             params![channel_id],
@@ -366,12 +375,22 @@ fn load_channel_summary_sync(
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, bool>(8)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, name, topic, default_bot_id, last_preview, last_at, created_at, updated_at)) =
-        raw
+    let Some((
+        id,
+        name,
+        topic,
+        default_bot_id,
+        last_preview,
+        last_at,
+        created_at,
+        updated_at,
+        needs_attention,
+    )) = raw
     else {
         return Ok(None);
     };
@@ -386,6 +405,7 @@ fn load_channel_summary_sync(
         default_bot_id: default_bot_id.map(BotId),
         last_message_preview: last_preview,
         last_message_at: last_at,
+        needs_attention,
         message_count,
         created_at,
         updated_at,

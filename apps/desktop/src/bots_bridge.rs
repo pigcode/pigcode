@@ -10,8 +10,8 @@ use pigcode_protocol::{
     BotConnectorPairingListParams, BotConnectorPairingResolveParams, BotConnectorTestParams,
     BotDocReadParams, BotDocWriteParams, BotGetParams, BotLearningClearGuardsParams,
     BotLearningListParams, BotLearningReviewParams, BotListParams, BotRoutineIdParams,
-    BotRoutineListParams, BotSkillDeleteParams, BotSkillListParams, BotTaskListParams,
-    BotTopicNewParams, HostDesktopActivityParams, HostId,
+    BotRoutineListParams, BotSkillDeleteParams, BotSkillListParams, BotTopicNewParams,
+    HostDesktopActivityParams, HostId,
 };
 use tracing::{debug, warn};
 
@@ -299,41 +299,37 @@ pub(crate) fn dispatch_bot_command(ctx: &mut BridgeContext, cmd: BridgeCommand) 
                 result: Err(err),
             }),
         },
-        BridgeCommand::BotTaskList {
-            host_id,
-            bot_id,
-            include_archived,
-        } => match resolve_rpc_target(ctx, &host_id) {
-            Ok(target) => {
-                let emitter = ctx.emitter.clone();
-                let hid = host_id.clone();
-                let bid = bot_id.clone();
-                drop(tokio::spawn(async move {
-                    match target
-                        .bot_task_list(&BotTaskListParams {
-                            bot_id: bid.clone(),
-                            include_archived,
-                        })
-                        .await
-                    {
-                        Ok(res) => emitter.send(BridgeEvent::BotTasksLoaded {
-                            host_id: hid,
-                            bot_id: bid,
-                            tasks: res.tasks,
-                        }),
-                        Err(err) => {
-                            warn!(host_id = %hid.0, bot_id = %bid.0, %err, "bot.task.list failed");
+        BridgeCommand::BotTaskList { host_id, params } => {
+            let bot_id = params.bot_id.clone();
+            match resolve_rpc_target(ctx, &host_id) {
+                Ok(target) => {
+                    let emitter = ctx.emitter.clone();
+                    drop(tokio::spawn(async move {
+                        match target.bot_task_list(&params).await {
+                            Ok(res) => {
+                                use futures_util::{StreamExt, stream};
+                                let tasks = stream::iter(res.tasks)
+                                    .map(|task| resolve_legacy_topic_history(&target, task))
+                                    .buffered(4)
+                                    .collect()
+                                    .await;
+                                emitter.send(BridgeEvent::BotTasksLoaded {
+                                    host_id,
+                                    bot_id,
+                                    tasks,
+                                });
+                            }
+                            Err(err) => {
+                                warn!(host_id=%host_id.0,bot_id=%bot_id.0,%err,"bot.task.list failed")
+                            }
                         }
-                    }
-                }));
+                    }));
+                }
+                Err(err) => {
+                    warn!(host_id=%host_id.0,bot_id=%bot_id.0,%err,"bot.task.list target unavailable")
+                }
             }
-            Err(err) => warn!(
-                host_id = %host_id.0,
-                bot_id = %bot_id.0,
-                %err,
-                "bot.task.list target unavailable"
-            ),
-        },
+        }
         BridgeCommand::BotTerminalOpen { host_id, params } => {
             if let Ok(RpcTarget::Remote(remote)) = resolve_rpc_target(ctx, &host_id) {
                 let emitter = ctx.emitter.clone();
@@ -443,7 +439,12 @@ pub(crate) fn dispatch_bot_command(ctx: &mut BridgeContext, cmd: BridgeCommand) 
                         let result = target
                             .bot_task_create(&params)
                             .await
-                            .map(|r| r.task)
+                            .map(|mut r| {
+                                r.task
+                                    .has_conversation
+                                    .get_or_insert(!params.prompt.trim().is_empty());
+                                r.task
+                            })
                             .map_err(|e| e.to_string());
                         emitter.send(BridgeEvent::BotTaskCreated {
                             host_id: hid,
@@ -1619,6 +1620,36 @@ pub(crate) fn dispatch_bot_command(ctx: &mut BridgeContext, cmd: BridgeCommand) 
         },
         _ => {}
     }
+}
+
+/// Older hosts reserve empty topics without emitting any timeline events.
+async fn resolve_legacy_topic_history(
+    target: &RpcTarget,
+    mut task: pigcode_protocol::BotTaskSummary,
+) -> pigcode_protocol::BotTaskSummary {
+    if task.has_conversation.is_none()
+        && task.project_id.is_none()
+        && task.worktree_id.is_none()
+        && task.routine_id.is_none()
+        && task.state == pigcode_protocol::BotTaskState::Idle
+    {
+        let params = pigcode_protocol::methods::ThreadEventsParams {
+            thread_id: task.thread_id.clone(),
+            after_seq: Some(0),
+            before_seq: None,
+            limit: Some(1),
+        };
+        if let Ok(events) = target
+            .call_typed::<_, pigcode_protocol::methods::ThreadEventsResult>(
+                pigcode_protocol::methods::shared::THREAD_EVENTS,
+                Some(&params),
+            )
+            .await
+        {
+            task.has_conversation = Some(events.latest_seq > 0);
+        }
+    }
+    task
 }
 
 async fn run_bot_terminal(

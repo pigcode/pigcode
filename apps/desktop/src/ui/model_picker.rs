@@ -34,6 +34,7 @@ struct PickerRowItem {
 pub(super) enum ModelPickerTarget {
     Conversation,
     AssistantCreate,
+    AssistantChat,
     AssistantDefault,
     AssistantBackup,
 }
@@ -50,18 +51,14 @@ impl ModelPickerTarget {
                 })
                 .cloned()
                 .collect(),
-            Self::AssistantDefault | Self::AssistantBackup => state
+            Self::AssistantChat | Self::AssistantDefault | Self::AssistantBackup => state
                 .selected_bot_summary()
                 .map(|bot| state.home_schedule_agent_options_for_host(&bot.host_id.0))
                 .unwrap_or_default(),
         }
     }
 
-    fn selection(
-        self,
-        state: &DesktopState,
-        options: &[AgentInstanceOption],
-    ) -> (Option<String>, Option<String>) {
+    fn selection(self, state: &DesktopState) -> (Option<String>, Option<String>) {
         match self {
             Self::Conversation => (
                 state.selected_instance_id.clone(),
@@ -71,20 +68,20 @@ impl ModelPickerTarget {
                 .bot_create_selected_agent()
                 .map(|agent| (Some(agent.id.clone()), state.bot_create_model_id(agent)))
                 .unwrap_or_default(),
-            Self::AssistantDefault | Self::AssistantBackup => state
-                .selected_bot_summary()
-                .map(|bot| {
-                    (
-                        bot.default_instance_id.clone().or_else(|| {
-                            options
-                                .iter()
-                                .find(|inst| inst.agent_id == bot.default_agent_id)
-                                .map(|inst| inst.id.clone())
-                        }),
-                        bot.default_model_id.clone(),
-                    )
-                })
-                .unwrap_or_default(),
+            Self::AssistantChat | Self::AssistantDefault | Self::AssistantBackup => {
+                let choice = state.bots.selected_bot.as_ref().and_then(|(h, b)| {
+                    if self == Self::AssistantChat {
+                        state
+                            .current_bot_draft_key()
+                            .and_then(|key| state.bot_chat_model(&key))
+                    } else {
+                        state.bot_default_model(h, b)
+                    }
+                });
+                choice
+                    .map(|value| (Some(value.instance_id), value.model_id))
+                    .unwrap_or_default()
+            }
         }
     }
 
@@ -145,6 +142,23 @@ impl ModelPickerTarget {
                 draft.instance_id = Some(instance.to_owned());
                 draft.model_id = model;
             }
+            Self::AssistantChat => {
+                if let Some(key) = state.current_bot_draft_key() {
+                    let previous = state.bot_chat_model(&key);
+                    let effort = previous
+                        .filter(|p| p.instance_id == instance && p.model_id == model)
+                        .and_then(|p| p.effort);
+                    state.bots.topic_models.insert(
+                        key,
+                        crate::bots_types::BotChatModel {
+                            instance_id: instance.into(),
+                            model_id: model,
+                            effort,
+                        },
+                    );
+                    state.persist_ui_prefs();
+                }
+            }
             Self::AssistantDefault => {
                 state.set_bot_primary_model(agent.to_owned(), Some(instance.to_owned()), model)
             }
@@ -161,9 +175,16 @@ impl ModelPickerTarget {
         match self {
             Self::Conversation => state.effective_selected_effort(),
             Self::AssistantCreate => state.bots.create_draft.effort.clone(),
+            Self::AssistantChat => state
+                .current_bot_draft_key()
+                .and_then(|key| state.bot_chat_model(&key))
+                .and_then(|choice| choice.effort),
             Self::AssistantDefault => state
-                .selected_bot_detail()
-                .and_then(|bot| bot.default_effort.clone()),
+                .bots
+                .selected_bot
+                .as_ref()
+                .and_then(|(h, b)| state.bot_default_model(h, b))
+                .and_then(|choice| choice.effort),
             Self::AssistantBackup => None,
         }
     }
@@ -172,12 +193,17 @@ impl ModelPickerTarget {
         match self {
             Self::Conversation => state.set_composer_effort(value),
             Self::AssistantCreate => state.bots.create_draft.effort = value,
+            Self::AssistantChat => {
+                if let Some(key) = state.current_bot_draft_key()
+                    && let Some(mut choice) = state.bot_chat_model(&key)
+                {
+                    choice.effort = value;
+                    state.bots.topic_models.insert(key, choice);
+                    state.persist_ui_prefs();
+                }
+            }
             Self::AssistantDefault => state.update_bot_policy_patch(|params, detail| {
                 detail.default_effort.clone_from(&value);
-                // Send the selected model and its effort together if the preceding model update is still in flight.
-                params.default_agent_id = Some(detail.summary.default_agent_id.clone());
-                params.default_instance_id = Some(detail.summary.default_instance_id.clone());
-                params.default_model_id = Some(detail.summary.default_model_id.clone());
                 params.default_effort = Some(value);
             }),
             Self::AssistantBackup => {}
@@ -231,7 +257,7 @@ pub(super) fn assistant_model_chip(
         state.bots.model_menu_open
     };
     let options = target.options(state);
-    let (selected_instance, selected_model) = target.selection(state, &options);
+    let (selected_instance, selected_model) = target.selection(state);
     let instance_id = selected_instance
         .as_deref()
         .or_else(|| header.as_ref().and_then(|h| h.instance_id.as_deref()));
@@ -276,7 +302,20 @@ pub(super) fn assistant_model_chip(
         || format!("选择模型 · {name}"),
         |h| format!("已选 {name}。{}", h.help),
     );
-    let mut chip = model_chip(anchor, help.clone(), open, t)
+    let mut base = model_chip(anchor, help.clone(), open, t);
+    if target == ModelPickerTarget::AssistantDefault {
+        base = base
+            .h(32.0)
+            .px(11.0)
+            .radius(16.0)
+            .border(0.5, t.control_border)
+            .fill(if open {
+                t.selected
+            } else {
+                t.settings_control_bg
+            });
+    }
+    let mut chip = base
         .help(help)
         .on_press_tx(move |s: &mut DesktopState, tx| {
             s.close_all_bot_popovers();
@@ -464,7 +503,7 @@ pub(super) fn mount_model_picker(
     layer: &mut Vec<El>,
 ) {
     let options = target.options(state);
-    let (instance, model) = target.selection(state, &options);
+    let (instance, model) = target.selection(state);
     let active_tab = target.active_tab(state, &options, instance.as_deref());
     let fav_gold = if t.dark {
         hex_rgb(0xE8, 0xB3, 0x39)
@@ -976,8 +1015,18 @@ pub(super) fn mount_model_picker(
             let id = model.as_ref().or(inst.default_model_id.as_ref())?;
             inst.models.iter().find(|option| &option.id == id)
         });
+    let selected = if target == ModelPickerTarget::Conversation {
+        state.selected_composer_model()
+    } else {
+        selected
+    };
     let efforts = selected.map_or(&[][..], |model| model.efforts.as_slice());
+    let can_inherit = target == ModelPickerTarget::AssistantChat
+        && state
+            .current_bot_draft_key()
+            .is_some_and(|key| state.bots.topic_models.contains_key(&key));
     let show_footer = target == ModelPickerTarget::Conversation
+        || can_inherit
         || (target != ModelPickerTarget::AssistantBackup && !efforts.is_empty());
     let mut frame = col()
         .key("model-picker-popover")
@@ -1127,6 +1176,26 @@ fn build_picker_footer(
         .center_y()
         .fill(t.field_bg)
         .children(effort_control);
+    if target == ModelPickerTarget::AssistantChat
+        && state
+            .current_bot_draft_key()
+            .is_some_and(|key| state.bots.topic_models.contains_key(&key))
+    {
+        return footer
+            .child(el().grow(1.0))
+            .child(crate::ui::settings::quiet_text_btn(
+                "bot-model-inherit",
+                "跟随助手默认",
+                t.text_secondary,
+                t,
+                |s| {
+                    if let Some(key) = s.current_bot_draft_key() {
+                        s.bots.topic_models.remove(&key);
+                        s.persist_ui_prefs();
+                    }
+                },
+            ));
+    }
     if target != ModelPickerTarget::Conversation {
         return footer;
     }
@@ -1465,9 +1534,9 @@ pub(crate) fn handle_model_picker_key(
     let target =
         if state.nav == crate::state::PrimaryNav::Bots && state.bots.create_draft.model_menu_open {
             ModelPickerTarget::AssistantCreate
-        } else if state.nav == crate::state::PrimaryNav::Bots
-            && (state.bots.header_model_menu_open || state.bots.model_menu_open)
-        {
+        } else if state.nav == crate::state::PrimaryNav::Bots && state.bots.header_model_menu_open {
+            ModelPickerTarget::AssistantChat
+        } else if state.nav == crate::state::PrimaryNav::Bots && state.bots.model_menu_open {
             ModelPickerTarget::AssistantDefault
         } else if state.nav == crate::state::PrimaryNav::Bots && state.bots.backup_model_menu_open {
             ModelPickerTarget::AssistantBackup
@@ -1519,7 +1588,7 @@ pub(crate) fn handle_model_picker_key(
 
 fn select_picker_row_at(target: ModelPickerTarget, state: &mut DesktopState, idx: usize) -> bool {
     let options = target.options(state);
-    let (instance, _) = target.selection(state, &options);
+    let (instance, _) = target.selection(state);
     let active_tab = target.active_tab(state, &options, instance.as_deref());
     let query = target.search(state).text.trim().to_ascii_lowercase();
     let rows = collect_picker_rows(state, &options, &active_tab, &query);

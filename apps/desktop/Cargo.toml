@@ -10,6 +10,7 @@ description = "Native GPU desktop client for Pigcode built on anomalyco/rune."
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
+futures-util = { workspace = true }
 hex = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

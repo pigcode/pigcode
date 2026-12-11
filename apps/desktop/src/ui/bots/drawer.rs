@@ -54,7 +54,7 @@ pub fn build_bot_settings_drawer(
         BotDrawerPage::Items => build_subpage_items(&bot, state, t),
         BotDrawerPage::Permissions => build_subpage_permissions(&bot, detail.as_ref(), state, t),
         BotDrawerPage::Policies => build_subpage_policies(detail.as_ref(), t),
-        BotDrawerPage::Advanced => build_subpage_advanced(&bot, state, t),
+        BotDrawerPage::Advanced => build_subpage_advanced(state, t),
     };
 
     col()
@@ -4501,7 +4501,7 @@ fn build_subpage_connectors(bot: &BotSummary, state: &DesktopState, t: &PigcodeT
     )
 }
 
-fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeTheme) -> El {
+fn build_subpage_advanced(state: &DesktopState, t: &PigcodeTheme) -> El {
     let busy_pill = build_inline_choice_pill(
         "bot-advanced-busy-pill",
         &[
@@ -4533,90 +4533,7 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
         .child(busy_pill);
     let behavior_group = settings_group_section("对话行为", None, behavior_body, t);
 
-    let mut history_body = col()
-        .w_full()
-        .child(
-            row()
-                .w_full()
-                .min_h(54.0)
-                .px(14.0)
-                .py(11.0)
-                .gap(16.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("重开主对话")
-                                .font(t.ty_ui_medium)
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            text(
-                                "归档当前主对话，创建新的主对话。原对话可在「历史与归档」中回访。",
-                            )
-                            .font(t.ty_caption)
-                            .color(t.text_muted)
-                            .wrap(),
-                        ),
-                )
-                .child(pill_secondary_btn(
-                    "bot-advanced-new-chat-btn",
-                    "重开",
-                    Some(&icons::REFRESH),
-                    false,
-                    t,
-                    |s| s.bots.clear_history_confirm_open = true,
-                )),
-        )
-        .child(hairline(t.hairline).w_full());
-
-    if state.bots.clear_history_confirm_open {
-        history_body = history_body
-            .child(
-                col()
-                    .key("bot-advanced-clear-confirm")
-                    .w_full()
-                    .px(14.0)
-                    .py(12.0)
-                    .gap(8.0)
-                    .child(
-                        text(format!(
-                            "确定为「{}」重开主对话？原对话会归档，可在「历史与归档」中回访或恢复。",
-                            bot.name
-                        ))
-                        .font(t.ty_caption)
-                        .color(t.text_secondary)
-                        .wrap(),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_end()
-                            .gap(8.0)
-                            .child(quiet_text_btn(
-                                "bot-advanced-clear-cancel",
-                                "取消",
-                                t.text_muted,
-                                t,
-                                |s| s.bots.clear_history_confirm_open = false,
-                            ))
-                            .child(quiet_text_btn(
-                                "bot-advanced-clear-confirm-btn",
-                                "确认重开",
-                                t.primary_bg,
-                                t,
-                                |s| s.start_new_bot_topic(),
-                            )),
-                    ),
-            )
-            .child(hairline(t.hairline).w_full());
-    }
-
-    history_body = history_body.child(
+    let history_body = col().w_full().child(
         row()
             .w_full()
             .min_h(54.0)

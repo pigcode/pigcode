@@ -117,7 +117,7 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         ],
         state.bots.filter,
         t,
-        |s, filter| s.bots.filter = filter,
+        |s, filter| s.set_bot_list_filter(filter),
     );
 
     let mut filter_row = row()
@@ -205,20 +205,21 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                     .get(&key)
                     .is_none_or(|seen| at > seen)
             });
-        let attention = state
-            .store
-            .bots()
-            .channel_messages(&ch.host_id, &ch.id)
-            .iter()
-            .flat_map(|msg| &msg.dispatches)
-            .any(|dispatch| {
-                dispatch.status.can_retry()
-                    || dispatch
-                        .thread_id
-                        .as_ref()
-                        .and_then(|id| state.store.thread(id))
-                        .is_some_and(|th| th.pending_kind.is_some())
-            });
+        let attention = ch.needs_attention
+            || state
+                .store
+                .bots()
+                .channel_messages(&ch.host_id, &ch.id)
+                .iter()
+                .flat_map(|msg| &msg.dispatches)
+                .any(|dispatch| {
+                    dispatch.status.can_retry()
+                        || dispatch
+                            .thread_id
+                            .as_ref()
+                            .and_then(|id| state.store.thread(id))
+                            .is_some_and(|th| th.pending_kind.is_some())
+                });
         if (state.bots.filter == BotListFilter::Unread && !unread && !attention)
             || (state.bots.filter == BotListFilter::NeedsYou && !attention)
         {

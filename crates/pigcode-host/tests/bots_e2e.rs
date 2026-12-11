@@ -11008,6 +11008,7 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         &runtime,
         shared::BOT_TASK_LIST,
         Some(&BotTaskListParams {
+            draft_thread_ids: Vec::new(),
             bot_id: bot_a.clone(),
             include_archived: true,
         }),
@@ -12888,6 +12889,18 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let handoff_src_msg_id = handoff_src_msg_id.expect("skipped depth-1 handoff dispatch recorded");
+
+    let channel_list = svc
+        .list_bot_channels(pigcode_protocol::BotChannelListParams::default())
+        .await
+        .unwrap();
+    assert!(
+        channel_list
+            .channels
+            .iter()
+            .any(|c| c.id == ch_h_id && c.needs_attention),
+        "a newly connected client can filter a retryable group before loading its messages"
+    );
 
     // Unpause `bot_mid` and fire TWO concurrent retries (simulating Desktop + Mobile simultaneous tap).
     let mut mid_unpause = make_bot_update(bot_mid_id.clone());

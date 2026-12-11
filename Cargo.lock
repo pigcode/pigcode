@@ -3450,6 +3450,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "futures-util",
  "hex",
  "http-body-util",
  "hyper",

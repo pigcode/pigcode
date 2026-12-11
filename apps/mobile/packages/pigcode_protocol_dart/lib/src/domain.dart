@@ -3071,6 +3071,7 @@ final class BotChannelSummary {
     this.memberBotIds = const <BotId>[],
     this.messageCount = 0,
     required this.name,
+    this.needsAttention = false,
     this.topic = '',
     required this.updatedAt,
   });
@@ -3086,6 +3087,7 @@ final class BotChannelSummary {
       memberBotIds: readOptionalJsonList<BotId>(json, 'memberBotIds', (item) => coerceJsonString(item, 'memberBotIds')) ?? const <BotId>[],
       messageCount: readOptionalJsonInt(json, 'messageCount') ?? 0,
       name: readJsonString(json, 'name'),
+      needsAttention: readOptionalJsonBool(json, 'needsAttention') ?? false,
       topic: readOptionalJsonString(json, 'topic') ?? '',
       updatedAt: readJsonString(json, 'updatedAt'),
     );
@@ -3100,6 +3102,7 @@ final class BotChannelSummary {
   final List<BotId> memberBotIds;
   final int messageCount;
   final String name;
+  final bool needsAttention;
   final String topic;
   final String updatedAt;
 
@@ -3113,6 +3116,7 @@ final class BotChannelSummary {
         'memberBotIds': memberBotIds,
         'messageCount': messageCount,
         'name': name,
+        'needsAttention': needsAttention,
         'topic': topic,
         'updatedAt': updatedAt,
       };
@@ -3130,6 +3134,7 @@ final class BotChannelSummary {
           jsonDeepEquals(memberBotIds, other.memberBotIds) &&
           messageCount == other.messageCount &&
           name == other.name &&
+          needsAttention == other.needsAttention &&
           topic == other.topic &&
           updatedAt == other.updatedAt);
 
@@ -3144,12 +3149,13 @@ final class BotChannelSummary {
         jsonDeepHash(memberBotIds),
         messageCount.hashCode,
         name.hashCode,
+        needsAttention.hashCode,
         topic.hashCode,
         updatedAt.hashCode,
       );
 
   @override
-  String toString() => 'BotChannelSummary(createdAt: $createdAt, defaultBotId: $defaultBotId, hostId: $hostId, id: $id, lastMessageAt: $lastMessageAt, lastMessagePreview: $lastMessagePreview, memberBotIds: $memberBotIds, messageCount: $messageCount, name: $name, topic: $topic, updatedAt: $updatedAt)';
+  String toString() => 'BotChannelSummary(createdAt: $createdAt, defaultBotId: $defaultBotId, hostId: $hostId, id: $id, lastMessageAt: $lastMessageAt, lastMessagePreview: $lastMessagePreview, memberBotIds: $memberBotIds, messageCount: $messageCount, name: $name, needsAttention: $needsAttention, topic: $topic, updatedAt: $updatedAt)';
 }
 
 /// Recorded inbound or outbound connector delivery/webhook event.
@@ -4525,7 +4531,7 @@ final class BotSummary {
 final class BotTaskSummary {
   const BotTaskSummary({
     required this.botId,
-    this.hasConversation = true,
+    this.hasConversation,
     this.holdReason,
     required this.hostId,
     this.isArchivedTopic = false,
@@ -4542,7 +4548,7 @@ final class BotTaskSummary {
   factory BotTaskSummary.fromJson(Map<String, Object?> json) {
     return BotTaskSummary(
       botId: readJsonString(json, 'botId'),
-      hasConversation: readOptionalJsonBool(json, 'hasConversation') ?? true,
+      hasConversation: readOptionalJsonBool(json, 'hasConversation'),
       holdReason: readOptionalJsonString(json, 'holdReason'),
       hostId: readJsonString(json, 'hostId'),
       isArchivedTopic: readOptionalJsonBool(json, 'isArchivedTopic') ?? false,
@@ -4558,7 +4564,7 @@ final class BotTaskSummary {
   }
 
   final BotId botId;
-  final bool hasConversation;
+  final bool? hasConversation;
   final String? holdReason;
   final HostId hostId;
   final bool isArchivedTopic;
@@ -4573,7 +4579,7 @@ final class BotTaskSummary {
 
   Map<String, Object?> toJson() => <String, Object?>{
         'botId': botId,
-        'hasConversation': hasConversation,
+        if (hasConversation != null) 'hasConversation': hasConversation,
         if (holdReason != null) 'holdReason': holdReason,
         'hostId': hostId,
         'isArchivedTopic': isArchivedTopic,
