@@ -1319,7 +1319,7 @@ mod tests {
             default_bot_id: Some(BotId("bot_01".into())),
             last_message_preview: Some("Hello".into()),
             last_message_at: Some("2026-12-05T11:32:00Z".into()),
-            needs_attention: false,
+            needs_attention: Some(false),
             message_count: 1,
             created_at: "2026-12-05T11:30:00Z".into(),
             updated_at: "2026-12-05T11:32:00Z".into(),

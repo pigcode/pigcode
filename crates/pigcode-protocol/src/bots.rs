@@ -409,6 +409,18 @@ pub struct BotTaskSummary {
     pub updated_at: String,
 }
 
+impl BotTaskSummary {
+    /// Legacy hosts emitted the same idle task summary for a reserved tab and a real conversation.
+    pub fn needs_history_probe(&self) -> bool {
+        self.has_conversation.is_none()
+            && self.state == BotTaskState::Idle
+            && self.project_id.is_none()
+            && self.worktree_id.is_none()
+            && self.routine_id.is_none()
+            && !self.is_archived_topic
+    }
+}
+
 /// Summary of a tracked Bot work item or `NeedsYou` decision card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1603,8 +1615,8 @@ pub struct BotChannelSummary {
     #[serde(default)]
     pub message_count: u32,
     /// This group has a retryable dispatch or a participant run waiting for a response.
-    #[serde(default)]
-    pub needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_attention: Option<bool>,
     pub created_at: String,
     pub updated_at: String,
 }

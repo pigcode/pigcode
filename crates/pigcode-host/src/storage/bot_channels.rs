@@ -405,7 +405,7 @@ fn load_channel_summary_sync(
         default_bot_id: default_bot_id.map(BotId),
         last_message_preview: last_preview,
         last_message_at: last_at,
-        needs_attention,
+        needs_attention: Some(needs_attention),
         message_count,
         created_at,
         updated_at,

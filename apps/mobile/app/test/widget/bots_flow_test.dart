@@ -983,6 +983,16 @@ void main() {
             unread: false,
             updatedAt: fixedTestNow.toIso8601String(),
           ),
+          for (final id in ['legacy-blank', 'legacy-sent'])
+            BotTaskSummary(
+              botId: bot.id,
+              hostId: hostId,
+              threadId: id,
+              title: '新话题',
+              state: BotTaskState.idle,
+              unread: false,
+              updatedAt: fixedTestNow.toIso8601String(),
+            ),
           BotTaskSummary(
             botId: bot.id,
             hostId: hostId,
@@ -1076,6 +1086,22 @@ void main() {
               t.respondSuccess(
                 req.id,
                 BotTaskListResult(tasks: tasks).toJson(),
+              );
+            case RpcMethods.threadEvents:
+              final params = ThreadEventsParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              t.respondSuccess(
+                req.id,
+                ThreadEventsResult(
+                  events: const [],
+                  hasMore: false,
+                  latestSeq:
+                      params.threadId == 'legacy-sent' ||
+                          params.threadId == 'legacy-live-sent'
+                      ? 1
+                      : 0,
+                ).toJson(),
               );
             case RpcMethods.botRoutineList:
               t.respondSuccess(
@@ -1247,6 +1273,39 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('桌面未发送草稿'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('bot-task-archive-legacy-blank')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('bot-task-archive-legacy-sent')),
+          findsOneWidget,
+        );
+        for (final id in ['legacy-live-blank', 'legacy-live-sent']) {
+          transport.deliverNotification(
+            RpcNotifications.botTaskChanged,
+            BotTaskChangedParams(
+              task: BotTaskSummary(
+                botId: bot.id,
+                hostId: hostId,
+                threadId: id,
+                title: '新话题',
+                state: BotTaskState.idle,
+                unread: false,
+                updatedAt: fixedTestNow.toIso8601String(),
+              ),
+            ).toJson(),
+          );
+        }
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('bot-task-archive-legacy-live-blank')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('bot-task-archive-legacy-live-sent')),
+          findsOneWidget,
+        );
 
         await tester.tap(
           find.byKey(
@@ -1256,15 +1315,29 @@ void main() {
         await tester.pumpAndSettle();
         expect(archivedTask?.archived, isTrue);
 
-        await tester.tap(
-          find.byKey(const ValueKey<String>('bot-routine-switch-rtn_dark')),
+        final detailList = find
+            .descendant(
+              of: find.byType(BotDetailPage),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        final routineSwitch = find.byKey(
+          const ValueKey<String>('bot-routine-switch-rtn_dark'),
         );
+        await tester.scrollUntilVisible(
+          routineSwitch,
+          180,
+          scrollable: detailList,
+        );
+        await tester.tap(routineSwitch);
         await tester.pumpAndSettle();
         expect(toggledRoutine?.enabled, isFalse);
 
-        await tester.tap(
-          find.byKey(const ValueKey<String>('bot-detail-new-task-bot_dark')),
+        final newTask = find.byKey(
+          const ValueKey<String>('bot-detail-new-task-bot_dark'),
         );
+        await tester.scrollUntilVisible(newTask, -180, scrollable: detailList);
+        await tester.tap(newTask);
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey<String>('create-side-task-title-input')),

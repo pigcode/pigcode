@@ -1627,12 +1627,7 @@ async fn resolve_legacy_topic_history(
     target: &RpcTarget,
     mut task: pigcode_protocol::BotTaskSummary,
 ) -> pigcode_protocol::BotTaskSummary {
-    if task.has_conversation.is_none()
-        && task.project_id.is_none()
-        && task.worktree_id.is_none()
-        && task.routine_id.is_none()
-        && task.state == pigcode_protocol::BotTaskState::Idle
-    {
+    if task.needs_history_probe() {
         let params = pigcode_protocol::methods::ThreadEventsParams {
             thread_id: task.thread_id.clone(),
             after_seq: Some(0),

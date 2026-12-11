@@ -1064,8 +1064,26 @@ impl DesktopState {
             .collect();
 
         if self.host_bridge.is_some() {
-            let selection =
-                self.bot_chat_model(&(host_id.clone(), bot_id.clone(), thread_id.clone()));
+            let assistant = (host_id.clone(), bot_id.clone());
+            let selection = self
+                .bots
+                .topic_models
+                .get(&(host_id.clone(), bot_id.clone(), thread_id.clone()))
+                .or_else(|| {
+                    self.bots
+                        .pending_default_models
+                        .get(&assistant)
+                        .map(|(_, choice)| choice)
+                })
+                .cloned();
+            // The host owns the saved default model and effort, even before BotDetail arrives.
+            let instance_id = selection
+                .as_ref()
+                .map(|choice| choice.instance_id.clone())
+                .or_else(|| {
+                    self.bot_default_model(&host_id, &bot_id)
+                        .map(|choice| choice.instance_id)
+                });
             let local_send_id = self.next_local_send_id;
             self.next_local_send_id = self.next_local_send_id.saturating_add(1);
             self.bots.pending_bot_sends.insert(
@@ -1087,7 +1105,7 @@ impl DesktopState {
                 host_id,
                 thread_id,
                 text,
-                instance_id: selection.as_ref().map(|choice| choice.instance_id.clone()),
+                instance_id,
                 model_id: selection
                     .as_ref()
                     .and_then(|choice| choice.model_id.clone()),
@@ -2656,7 +2674,7 @@ impl DesktopState {
                 default_bot_id,
                 last_message_preview: None,
                 last_message_at: None,
-                needs_attention: false,
+                needs_attention: Some(false),
                 message_count: 0,
                 created_at: "2026-12-06T10:10:00.000Z".into(),
                 updated_at: "2026-12-06T10:10:00.000Z".into(),

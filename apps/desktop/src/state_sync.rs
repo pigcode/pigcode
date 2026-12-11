@@ -668,6 +668,22 @@ impl DesktopState {
                     {
                         self.retire_bot_topic_tools(&host_id, &task.bot_id, &task.thread_id);
                     }
+                    HostEvent::BotTaskChanged { task }
+                        if task.needs_history_probe()
+                            && self.bots.selected_bot.as_ref()
+                                == Some(&(host_id.clone(), task.bot_id.clone()))
+                            && !self
+                                .store
+                                .bots()
+                                .tasks_for_bot(&host_id, &task.bot_id)
+                                .iter()
+                                .any(|known| {
+                                    known.thread_id == task.thread_id
+                                        && known.has_conversation == Some(true)
+                                }) =>
+                    {
+                        self.request_bot_topics(host_id.clone(), task.bot_id.clone());
+                    }
                     HostEvent::BotChanged { bot, removed } => {
                         if *removed {
                             self.remove_bot_workbench_resources(&host_id, &bot.id);

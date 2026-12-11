@@ -12898,7 +12898,7 @@ async fn bots_pr6_p1_channel_dispatch_e2e() {
         channel_list
             .channels
             .iter()
-            .any(|c| c.id == ch_h_id && c.needs_attention),
+            .any(|c| c.id == ch_h_id && c.needs_attention == Some(true)),
         "a newly connected client can filter a retryable group before loading its messages"
     );
 

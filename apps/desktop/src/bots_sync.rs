@@ -3692,7 +3692,7 @@ impl DesktopState {
         }
     }
 
-    fn request_bot_topics(&self, host_id: HostId, bot_id: BotId) {
+    pub(crate) fn request_bot_topics(&self, host_id: HostId, bot_id: BotId) {
         let mut drafts = self
             .bots
             .open_topics
@@ -3742,7 +3742,8 @@ impl DesktopState {
     }
 
     pub(crate) fn bot_topic_has_conversation(&self, task: &BotTaskSummary) -> bool {
-        task.has_conversation.unwrap_or(true)
+        task.has_conversation
+            .unwrap_or_else(|| !(task.needs_history_probe() && task.title == "新话题"))
             || self
                 .store
                 .thread(&task.thread_id)
@@ -6905,7 +6906,7 @@ impl DesktopState {
                     "技术晨报: 外部依赖与安全公告已核对完毕，随时可发布。".into(),
                 ),
                 last_message_at: Some("2026-12-06T09:50:05.000Z".into()),
-                needs_attention: false,
+                needs_attention: Some(false),
                 message_count: 3,
                 created_at: "2026-12-05T14:00:00.000Z".into(),
                 updated_at: "2026-12-06T09:50:05.000Z".into(),

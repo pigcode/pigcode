@@ -2336,6 +2336,28 @@ pub(crate) fn update_bot_task_state_in_tx(
     .map_err(|err| map_sqlite_err(err, "thread"))?;
 
     if state == BotTaskState::Archived {
+        // Admission normally records the prompt. Keep it readable when an unstarted
+        // task is archived, without admitting a run on archive or restore.
+        let pending_prompt: Option<String> = tx.query_row(
+            "SELECT json_extract(q.request_json, '$.prompt') FROM bot_side_task_queue q
+             WHERE q.thread_id = ?1 AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = q.run_id)
+               AND NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.thread_id = q.thread_id AND e.kind = 'message-user')",
+            params![thread_id.0], |row| row.get(0),
+        ).optional()?;
+        if let Some(text) = pending_prompt {
+            super::events::append_event_in_tx(
+                tx,
+                &super::events::NewThreadEvent::new(
+                    thread_id.clone(),
+                    None,
+                    pigcode_protocol::ThreadEventPayload::MessageUser {
+                        text,
+                        attachments: Vec::new(),
+                        skill_refs: Vec::new(),
+                    },
+                ),
+            )?;
+        }
         tx.execute(
             "DELETE FROM bot_side_task_queue WHERE thread_id = ?1",
             params![thread_id.0],
@@ -5621,23 +5643,35 @@ mod tests {
             .expect("create running task");
 
         let task_queued = storage
-            .create_bot_side_thread(NewBotSideThread {
-                id: None,
-                bot_id: bot.id.clone(),
-                project_id: home_project_id.clone(),
-                parent_thread_id: bot.home_thread_id.clone(),
-                worktree_id: None,
-                title: "Research RFC".to_owned(),
-                default_agent_id: "claude".to_owned(),
-                default_instance_id: None,
-                permission_mode: PermissionMode::AutoAcceptEdits,
-                thread_kind: BotThreadKind::BotSideTask,
-                task_state: BotTaskState::Queued,
-                hold_reason: Some("task-limit".to_owned()),
-                routine_id: None,
-                silent_unread: false,
-                created_at: None,
-            })
+            .enqueue_bot_side_task(
+                NewBotSideThread {
+                    id: None,
+                    bot_id: bot.id.clone(),
+                    project_id: home_project_id.clone(),
+                    parent_thread_id: bot.home_thread_id.clone(),
+                    worktree_id: None,
+                    title: "Research RFC".to_owned(),
+                    default_agent_id: "claude".to_owned(),
+                    default_instance_id: None,
+                    permission_mode: PermissionMode::AutoAcceptEdits,
+                    thread_kind: BotThreadKind::BotSideTask,
+                    task_state: BotTaskState::Queued,
+                    hold_reason: Some("task-limit".to_owned()),
+                    routine_id: None,
+                    silent_unread: false,
+                    created_at: None,
+                },
+                RunId("run_waiting_for_capacity".into()),
+                crate::storage::bot_task_queue::QueuedTaskRequest {
+                    prompt: "保留完整的排队任务请求".into(),
+                    project_id: None,
+                    use_worktree: None,
+                    initiator: InitiatorKind::Person,
+                    initiator_ref: None,
+                    root_run_id: None,
+                    handoff_depth: 0,
+                },
+            )
             .await
             .expect("create queued task");
 
@@ -5750,6 +5784,23 @@ mod tests {
             .expect("get bot")
             .expect("bot exists");
         assert!(!hydrated2.side_unread_dot);
+
+        for state in [BotTaskState::Archived, BotTaskState::Idle] {
+            storage
+                .update_bot_task_state(&task_queued.thread_id, state, None, None)
+                .await
+                .unwrap();
+            let page = storage
+                .catch_up_events(task_queued.thread_id.clone(), 0, None)
+                .await
+                .unwrap();
+            assert_eq!(page.events.len(), 1);
+            assert!(page.events[0].run_id.is_none());
+            assert!(
+                matches!(&page.events[0].payload, ThreadEventPayload::MessageUser { text, .. }
+                if text == "保留完整的排队任务请求")
+            );
+        }
 
         // Test `tag_run_initiator` on a real run.
         let session = storage

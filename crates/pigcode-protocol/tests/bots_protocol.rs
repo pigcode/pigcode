@@ -1168,7 +1168,7 @@ fn bot_connector_pairing_and_mobile_redaction_roundtrip() {
         default_bot_id: Some(BotId("bot_01".into())),
         last_message_preview: Some("See /Users/dev/log".into()),
         last_message_at: None,
-        needs_attention: false,
+        needs_attention: Some(false),
         message_count: 1,
         created_at: "2026-12-07T04:00:00Z".into(),
         updated_at: "2026-12-07T04:00:00Z".into(),

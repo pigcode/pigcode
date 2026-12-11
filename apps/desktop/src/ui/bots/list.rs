@@ -205,8 +205,8 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                     .get(&key)
                     .is_none_or(|seen| at > seen)
             });
-        let attention = ch.needs_attention
-            || state
+        let attention = ch.needs_attention.unwrap_or_else(|| {
+            state
                 .store
                 .bots()
                 .channel_messages(&ch.host_id, &ch.id)
@@ -219,7 +219,8 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                             .as_ref()
                             .and_then(|id| state.store.thread(id))
                             .is_some_and(|th| th.pending_kind.is_some())
-                });
+                })
+        });
         if (state.bots.filter == BotListFilter::Unread && !unread && !attention)
             || (state.bots.filter == BotListFilter::NeedsYou && !attention)
         {

@@ -369,6 +369,77 @@ fn assistant_header_sends_the_topic_model_and_preserves_other_conversations() {
 }
 
 #[test]
+fn assistant_inherits_host_effort_before_detail_load_and_verifies_legacy_notifications() {
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+    use pigcode_protocol::{BotId, BotTaskState, BotTaskSummary, HostEvent, ThreadId};
+
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let mut summary = state.selected_bot_summary().unwrap().clone();
+    let host = summary.host_id.clone();
+    summary.id = BotId("bot_summary_only".into());
+    summary.default_model_id = Some("host-model".into());
+    summary.default_instance_id = Some("host-instance".into());
+    let bot = summary.id.clone();
+    state.store.bots_mut().apply_event(
+        &host,
+        &HostEvent::BotChanged {
+            bot: summary,
+            removed: false,
+        },
+    );
+    state.bots.selected_bot = Some((host.clone(), bot.clone()));
+    assert!(state.store.bots().bot_detail(&host, &bot).is_none());
+    let thread = ThreadId("legacy-side".into());
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    state.host_bridge = Some(bridge);
+    state.dispatch_bot_chat_payload(
+        host.clone(),
+        bot.clone(),
+        thread.clone(),
+        "继承主机设置".into(),
+        vec![],
+        vec![],
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(BridgeCommand::RunStart { instance_id: Some(id), model_id: None, effort: None, .. }) if id == "host-instance")
+    );
+
+    let mut task = BotTaskSummary {
+        bot_id: bot.clone(),
+        host_id: host.clone(),
+        thread_id: thread.clone(),
+        title: "新话题".into(),
+        has_conversation: None,
+        state: BotTaskState::Idle,
+        project_id: None,
+        worktree_id: None,
+        routine_id: None,
+        hold_reason: None,
+        is_archived_topic: false,
+        unread: false,
+        updated_at: "2026-12-11T00:00:00Z".into(),
+    };
+    state.apply_bridge_event(BridgeEvent::HostEvent {
+        host_id: host.clone(),
+        event: HostEvent::BotTaskChanged { task: task.clone() },
+    });
+    assert!(!state.bot_topic_has_conversation(&task));
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|cmd| matches!(cmd, BridgeCommand::BotTaskList {params,..} if params.bot_id==bot))
+    );
+    task.has_conversation = Some(true);
+    state.apply_bridge_event(BridgeEvent::BotTasksLoaded {
+        host_id: host.clone(),
+        bot_id: bot.clone(),
+        tasks: vec![task],
+    });
+    assert!(state.bot_topic_has_conversation(&state.store.bots().tasks_for_bot(&host, &bot)[0]));
+}
+
+#[test]
 fn assistant_replies_fit_the_chat_column_as_the_workbench_is_resized() {
     for full_width in [false, true] {
         let mut state = DesktopState::default();
@@ -2334,7 +2405,7 @@ fn bots_pillar3_group_channels_mentions_drawer_and_creation_work() {
             topic: String::new(),
             member_bot_ids: vec![b_id.clone()],
             default_bot_id: Some(b_id.clone()),
-            needs_attention: false,
+            needs_attention: Some(false),
             message_count: 1,
             last_message_at: None,
             last_message_preview: None,
@@ -2531,7 +2602,7 @@ fn bots_desktop_host_hydrated_merges_without_clobbering_live_channel_events() {
         topic: String::new(),
         member_bot_ids: vec![pigcode_protocol::BotId("bot_a".into())],
         default_bot_id: Some(pigcode_protocol::BotId("bot_a".into())),
-        needs_attention: false,
+        needs_attention: Some(false),
         message_count: 1,
         last_message_at: None,
         last_message_preview: None,
@@ -4080,7 +4151,7 @@ fn round7_desktop_hydrated_items_live_guard_disconnect_gen_bump_stale_bot_detail
         topic: String::new(),
         member_bot_ids: vec![bid.clone()],
         default_bot_id: None,
-        needs_attention: false,
+        needs_attention: Some(false),
         message_count: 0,
         last_message_at: None,
         last_message_preview: None,
@@ -4503,7 +4574,7 @@ fn round8_desktop_same_host_eviction_detail_gen_hydrated_ui_prune_and_dirty_draf
         topic: "原主题".into(),
         member_bot_ids: vec![bid.clone()],
         default_bot_id: Some(bid.clone()),
-        needs_attention: false,
+        needs_attention: Some(false),
         message_count: 0,
         last_message_preview: None,
         last_message_at: None,
@@ -4675,7 +4746,7 @@ fn round9_desktop_bot_updated_floor_hydrated_bot_get_soul_save_gen_channel_sync_
         topic: "最新主题".into(),
         member_bot_ids: vec![bid.clone()],
         default_bot_id: Some(bid.clone()),
-        needs_attention: false,
+        needs_attention: Some(false),
         message_count: 0,
         last_message_preview: None,
         last_message_at: None,
@@ -4768,7 +4839,7 @@ fn round10_desktop_channel_survives_list_hydrated_open_and_soul_memory_load_gen(
         topic: "值班".into(),
         member_bot_ids: vec![bot_a.clone(), bot_b.clone()],
         default_bot_id: Some(bot_b.clone()),
-        needs_attention: false,
+        needs_attention: Some(false),
         message_count: 0,
         last_message_preview: None,
         last_message_at: None,
@@ -5525,7 +5596,7 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
                 topic: "多 Bot 协同".into(),
                 member_bot_ids: vec![bid.clone()],
                 default_bot_id: Some(bid.clone()),
-                needs_attention: false,
+                needs_attention: Some(false),
                 message_count: 0,
                 last_message_preview: None,
                 last_message_at: None,
@@ -6214,7 +6285,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
         default_bot_id: Some(dup_a.id.clone()),
         last_message_preview: None,
         last_message_at: None,
-        needs_attention: false,
+        needs_attention: Some(false),
         message_count: 2,
         created_at: "2026-12-10T09:00:00Z".into(),
         updated_at: "2026-12-10T09:00:00Z".into(),
@@ -6322,6 +6393,28 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
         .is_some(),
         "Failed Bot dispatch must render per-Bot retry button"
     );
+
+    let row_key = format!("bot-channel-row-{}-{}", hid.0, ch_id.0);
+    for (flag, visible) in [(None, true), (Some(false), false), (Some(true), true)] {
+        rt.update(|s, _| {
+            s.bots.filter = crate::state::BotListFilter::NeedsYou;
+            let mut channel = s.store.bots().channel(&hid, &ch_id).unwrap().clone();
+            channel.needs_attention = flag;
+            s.store.bots_mut().apply_event(
+                &hid,
+                &HostEvent::BotChannelChanged {
+                    channel,
+                    removed: false,
+                },
+            );
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.find(&row_key).is_some(),
+            visible,
+            "host attention {flag:?}"
+        );
+    }
 
     // BOT-09 Desktop: Mobile pairing modal shows Relay prerequisite jump & navigates to Daemon when clicked
     rt.update(|s, _| {
@@ -6612,7 +6705,7 @@ fn bots_pr6_p1_4_p1_5_p2_4_desktop_regressions() {
         default_bot_id: Some(def_bot.id.clone()),
         last_message_preview: None,
         last_message_at: None,
-        needs_attention: false,
+        needs_attention: Some(false),
         message_count: 0,
         created_at: "2026-12-11T00:00:00Z".into(),
         updated_at: "2026-12-11T00:00:00Z".into(),

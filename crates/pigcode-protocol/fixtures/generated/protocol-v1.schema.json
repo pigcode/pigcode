@@ -2327,9 +2327,11 @@
           "type": "string"
         },
         "needsAttention": {
-          "default": false,
           "description": "This group has a retryable dispatch or a participant run waiting for a response.",
-          "type": "boolean"
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "topic": {
           "default": "",

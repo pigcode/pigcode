@@ -3071,7 +3071,7 @@ final class BotChannelSummary {
     this.memberBotIds = const <BotId>[],
     this.messageCount = 0,
     required this.name,
-    this.needsAttention = false,
+    this.needsAttention,
     this.topic = '',
     required this.updatedAt,
   });
@@ -3087,7 +3087,7 @@ final class BotChannelSummary {
       memberBotIds: readOptionalJsonList<BotId>(json, 'memberBotIds', (item) => coerceJsonString(item, 'memberBotIds')) ?? const <BotId>[],
       messageCount: readOptionalJsonInt(json, 'messageCount') ?? 0,
       name: readJsonString(json, 'name'),
-      needsAttention: readOptionalJsonBool(json, 'needsAttention') ?? false,
+      needsAttention: readOptionalJsonBool(json, 'needsAttention'),
       topic: readOptionalJsonString(json, 'topic') ?? '',
       updatedAt: readJsonString(json, 'updatedAt'),
     );
@@ -3102,7 +3102,7 @@ final class BotChannelSummary {
   final List<BotId> memberBotIds;
   final int messageCount;
   final String name;
-  final bool needsAttention;
+  final bool? needsAttention;
   final String topic;
   final String updatedAt;
 
@@ -3116,7 +3116,7 @@ final class BotChannelSummary {
         'memberBotIds': memberBotIds,
         'messageCount': messageCount,
         'name': name,
-        'needsAttention': needsAttention,
+        if (needsAttention != null) 'needsAttention': needsAttention,
         'topic': topic,
         'updatedAt': updatedAt,
       };

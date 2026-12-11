@@ -12,6 +12,22 @@ const int _maxCachedRoutineRunsPerBot = 50;
 /// Maximum concurrent `bot.task.list` requests dispatched during `refresh()`.
 const int _activeTaskHydrationChunkSize = 4;
 
+extension BotTopicHistory on BotTaskSummary {
+  bool get _needsEvidence =>
+      hasConversation == null &&
+      title == '新话题' &&
+      state == BotTaskState.idle &&
+      projectId == null &&
+      worktreeId == null &&
+      routineId == null &&
+      !isArchivedTopic;
+
+  bool get visibleInHistory => hasConversation ?? !_needsEvidence;
+
+  BotTaskSummary _withEvidence(bool started) =>
+      BotTaskSummary.fromJson({...toJson(), 'hasConversation': started});
+}
+
 /// Returns `true` when [item] carries a non-empty `snoozedUntil` timestamp
 /// strictly after [now], failing closed (`true`) on unparseable timestamps to
 /// stay aligned with Rust `pigcode-client`.
@@ -1503,13 +1519,10 @@ final class BotsNotifier extends Notifier<BotsState> {
               for (final bot in chunk)
                 () async {
                   try {
-                    final res = await rpc.callTyped<BotTaskListResult>(
-                      RpcMethods.botTaskList,
-                      params: BotTaskListParams(
-                        botId: bot.id,
-                        includeArchived: false,
-                      ).toJson(),
-                      fromJson: BotTaskListResult.fromJson,
+                    final res = await _loadTopicList(
+                      rpc,
+                      bot.id,
+                      includeArchived: false,
                       cancelToken: cancelToken,
                     );
                     final sorted = List<BotTaskSummary>.of(res.tasks)
@@ -2470,6 +2483,92 @@ final class BotsNotifier extends Notifier<BotsState> {
     }
   }
 
+  Future<BotTaskSummary> _probeTopicHistory(
+    PigcodeRpcClient rpc,
+    BotTaskSummary task, {
+    RpcCancelToken? cancelToken,
+  }) async {
+    try {
+      final result = await rpc.callTyped<ThreadEventsResult>(
+        RpcMethods.threadEvents,
+        params: ThreadEventsParams(
+          threadId: task.threadId,
+          afterSeq: 0,
+          limit: 1,
+        ).toJson(),
+        fromJson: ThreadEventsResult.fromJson,
+        cancelToken: cancelToken,
+      );
+      return task._withEvidence(result.latestSeq > 0);
+    } on RpcRemoteException catch (err) {
+      if (err.code == ErrorCode.deviceRevoked) rethrow;
+      return task;
+    } on RpcClientException {
+      return task;
+    }
+  }
+
+  Future<BotTaskListResult> _loadTopicList(
+    PigcodeRpcClient rpc,
+    BotId botId, {
+    required bool includeArchived,
+    RpcCancelToken? cancelToken,
+  }) async {
+    final result = await rpc.callTyped<BotTaskListResult>(
+      RpcMethods.botTaskList,
+      params: BotTaskListParams(
+        botId: botId,
+        includeArchived: includeArchived,
+      ).toJson(),
+      fromJson: BotTaskListResult.fromJson,
+      cancelToken: cancelToken,
+    );
+    final tasks = result.tasks.toList();
+    final pending = [
+      for (var i = 0; i < tasks.length; i++)
+        if (tasks[i]._needsEvidence) i,
+    ];
+    for (
+      var offset = 0;
+      offset < pending.length;
+      offset += _activeTaskHydrationChunkSize
+    ) {
+      await Future.wait(
+        pending.skip(offset).take(_activeTaskHydrationChunkSize).map((
+          index,
+        ) async {
+          tasks[index] = await _probeTopicHistory(
+            rpc,
+            tasks[index],
+            cancelToken: cancelToken,
+          );
+        }),
+      );
+    }
+    return BotTaskListResult(tasks: tasks);
+  }
+
+  Future<void> _verifyLiveTopic(
+    PigcodeRpcClient rpc,
+    BotTaskSummary task,
+    int session,
+    int generation,
+  ) async {
+    try {
+      final resolved = await _probeTopicHistory(rpc, task);
+      if (_isCurrentSession(task.hostId, session) &&
+          !_deletedBotGens.containsKey(task.botId) &&
+          _taskLiveMutationGens[task.threadId] == generation &&
+          resolved.hasConversation != null) {
+        _upsertTask(resolved);
+      }
+    } on RpcRemoteException catch (err) {
+      if (_isCurrentSession(task.hostId, session)) {
+        await _handleRpcFailure(err, requestHostId: task.hostId);
+      }
+    }
+  }
+
   /// Loads side tasks (`bot.task.list`), routines (`bot.routine.list`), and
   /// pending learnings (`bot.learning.list`) for [botId].
   Future<void> loadBotDetails(BotId botId) async {
@@ -2487,14 +2586,7 @@ final class BotsNotifier extends Notifier<BotsState> {
     final startTasksGen = _tasksLiveGen;
     try {
       final results = await Future.wait<Object>(<Future<Object>>[
-        rpc.callTyped<BotTaskListResult>(
-          RpcMethods.botTaskList,
-          params: BotTaskListParams(
-            botId: botId,
-            includeArchived: true,
-          ).toJson(),
-          fromJson: BotTaskListResult.fromJson,
-        ),
+        _loadTopicList(rpc, botId, includeArchived: true),
         rpc.callTyped<BotRoutineListResult>(
           RpcMethods.botRoutineList,
           params: BotRoutineListParams(botId: botId).toJson(),
@@ -3046,7 +3138,31 @@ final class BotsNotifier extends Notifier<BotsState> {
           _applyBotChanged(params);
         case RpcNotifications.botTaskChanged:
           final params = BotTaskChangedParams.fromJson(rawParams);
-          _upsertTask(params.task);
+          final task = params.task;
+          final known = state
+              .tasksForBot(task.botId)
+              .where((t) => t.threadId == task.threadId)
+              .firstOrNull;
+          _upsertTask(
+            task._needsEvidence && known?.hasConversation == true
+                ? task._withEvidence(true)
+                : task,
+          );
+          if (task._needsEvidence &&
+              known?.hasConversation != true &&
+              !_deletedBotGens.containsKey(task.botId)) {
+            final rpc = ref.read(connectionProvider.notifier).rpcClient;
+            if (rpc != null) {
+              unawaited(
+                _verifyLiveTopic(
+                  rpc,
+                  task,
+                  _boundSessionId,
+                  _taskLiveMutationGens[task.threadId]!,
+                ),
+              );
+            }
+          }
         case RpcNotifications.botItemChanged:
           final params = BotItemChangedParams.fromJson(rawParams);
           _upsertItemWithVersionGuard(params.item);
@@ -3189,6 +3305,11 @@ final class BotsNotifier extends Notifier<BotsState> {
     for (final current in existing) {
       if ((_taskLiveMutationGens[current.threadId] ?? 0) > startTasksGen) {
         byThreadId[current.threadId] = current;
+      } else if (current.hasConversation == true) {
+        final remote = byThreadId[current.threadId];
+        if (remote != null && remote.hasConversation != true) {
+          byThreadId[current.threadId] = remote._withEvidence(true);
+        }
       }
     }
     final merged = byThreadId.values.toList(growable: true)

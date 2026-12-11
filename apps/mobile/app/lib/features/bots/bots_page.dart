@@ -976,7 +976,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
     final botPendingLearnings = botsState.pendingLearningsForBot(bot.id);
     final tasks = botsState
         .tasksForBot(bot.id)
-        .where((task) => task.hasConversation ?? true);
+        .where((task) => task.visibleInHistory);
     final activeTasks = tasks
         .where((task) => task.state != BotTaskState.archived)
         .toList(growable: false);
