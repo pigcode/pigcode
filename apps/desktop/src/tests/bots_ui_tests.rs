@@ -179,12 +179,15 @@ fn bots_drawer_defaults_collapsed_and_navigates_subpages_cleanly() {
 
 #[test]
 fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
-    for (size, dark) in [((1360.0, 860.0), false), ((960.0, 620.0), true)] {
+    for (size, compact) in [((1360.0, 860.0), false), ((960.0, 620.0), true)] {
         let mut state = DesktopState::default();
         state.populate_sample_bots();
         state.open_bots_page();
+        if compact {
+            state.sidebar_width = 320.0;
+        }
         let home_tab = state.workbench.active_tab_id.clone();
-        let mut rt = Runtime::new(state, view, size, Env::new(dark, 1.0));
+        let mut rt = Runtime::new(state, view, size, Env::new(compact, 1.0));
 
         rt.frame(0.0);
         assert!(rt.find("bot-workbench-toggle").is_some());
@@ -207,12 +210,30 @@ fn bots_side_thread_opens_worktree_diff_and_checkpoints_in_place() {
         rt.click("workbench-maximize-btn");
         assert!(rt.state.current_workbench().maximized);
         rt.click("workbench-maximize-btn");
+        assert!(!rt.state.current_workbench().maximized);
 
-        rt.click("bot-tab-main");
+        assert_eq!(rt.state.workbench_uses_overlay(), compact);
+        if compact {
+            rt.click("workbench-add-tab-btn");
+            rt.click("bot-wb-launch-topics");
+            rt.click("bot-topic-home");
+            assert!(!rt.state.show_workbench());
+        } else {
+            rt.click("bot-tab-main");
+        }
         rt.frame(0.4);
+        assert!(rt.state.bots.active_side_thread_id.is_none());
         assert!(rt.find("bot-workbench-toggle").is_some());
         assert!(rt.find("wb-checkpoints-pane").is_none());
         rt.click("bot-tab-side-th_bot_side_ci");
+        assert_eq!(
+            rt.state
+                .bots
+                .active_side_thread_id
+                .as_ref()
+                .map(|id| id.0.as_str()),
+            Some("th_bot_side_ci")
+        );
         assert!(rt.find("bot-workbench-toggle").is_some());
         assert_eq!(rt.state.workbench.active_tab_id, home_tab);
     }

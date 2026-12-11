@@ -3566,6 +3566,8 @@ impl DesktopState {
     /// saving and restoring per-thread composer drafts so unsent text/images/quotes/skills never leak.
     pub fn select_bot_thread(&mut self, side_thread_id: Option<ThreadId>) {
         let changed = self.bots.active_side_thread_id != side_thread_id;
+        let workbench_covers_chat = self.show_workbench()
+            && (self.workbench_uses_overlay() || self.current_workbench().maximized);
         let retain_topics_tab = self
             .current_workbench()
             .active_tab()
@@ -3602,7 +3604,7 @@ impl DesktopState {
             }
             self.persist_ui_prefs();
         }
-        if reopen_workbench {
+        if reopen_workbench && !workbench_covers_chat {
             self.open_bot_workbench();
             if retain_topics_tab {
                 self.open_bot_workbench_tool(WorkbenchTabKind::BotTopics);
