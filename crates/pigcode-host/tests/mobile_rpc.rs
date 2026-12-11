@@ -425,15 +425,15 @@ async fn recv_notification_timeout(
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Strict Role Isolation — All 21 Desktop-Only Methods -> FORBIDDEN
+// Test 1: Strict Role Isolation — All Desktop-Only Methods -> FORBIDDEN
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn all_21_desktop_only_methods_hard_rejected_with_forbidden() {
+async fn all_desktop_only_methods_hard_rejected_with_forbidden() {
     assert_eq!(
         DESKTOP_ONLY_METHODS.len(),
-        73,
-        "protocol must define exactly 73 desktop-only methods"
+        76,
+        "protocol must define exactly 76 desktop-only methods"
     );
 
     let env = MobileTestEnv::new(simple_echo_adapter(), None, None).await;

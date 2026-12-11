@@ -2678,18 +2678,18 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 6: DesktopRpcDispatcher Management Methods, Pairing/Revoke, and All 37 Methods Coverage
+// Test 6: DesktopRpcDispatcher Management Methods, Pairing/Revoke, and All Registered Methods Coverage
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn desktop_rpc_management_methods_and_all_37_methods_routed() {
+async fn desktop_rpc_management_methods_and_all_registered_methods_routed() {
     let relay = MockRelayServer::start("desktop-rpc-relay-token").await;
     let fixture = build_test_host_fixture().await;
     let dispatcher = &fixture.dispatcher;
 
-    // Confirm total canonical Desktop method count is exactly 126 (53 shared + 73 desktop-only)
+    // Confirm total canonical Desktop method count is exactly 129 (53 shared + 76 desktop-only)
     assert_eq!(MOBILE_ALLOWED_METHODS.len(), 53);
-    assert_eq!(DESKTOP_ONLY_METHODS.len(), 73);
+    assert_eq!(DESKTOP_ONLY_METHODS.len(), 76);
 
     for method in MOBILE_ALLOWED_METHODS
         .iter()
