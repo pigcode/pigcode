@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use futures_util::future::join_all;
 use pigcode_protocol::PROTOCOL_VERSION;
+use pigcode_protocol::bots::BotWorkspaceParams;
 use pigcode_protocol::domain::{
     AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState, AgentConfigSummary,
     AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOption,
@@ -358,17 +359,14 @@ pub(crate) async fn bot_terminal_open(
     params: Option<Value>,
 ) -> RpcResult {
     let parsed: pigcode_protocol::methods::BotTerminalOpenParams = decode_required_params(params)?;
-    let storage = &inner.deps.storage;
-    let owner = storage
-        .get_bot_by_thread(&parsed.thread_id)
+    let workspace = super::bots::require_bot_service(inner)?
+        .workspace_directories(BotWorkspaceParams {
+            bot_id: parsed.bot_id,
+            thread_id: parsed.thread_id.clone(),
+        })
         .await
-        .map_err(map_storage_error)?;
-    if !owner.is_some_and(|bot| bot.id == parsed.bot_id && bot.archived_at.is_none()) {
-        return Err(RpcError::new(
-            ErrorCode::Forbidden,
-            "这个话题不属于当前助手",
-        ));
-    }
+        .map_err(super::bots::map_bot_error)?;
+    let storage = &inner.deps.storage;
     let thread = storage
         .get_thread(parsed.thread_id)
         .await
@@ -384,7 +382,10 @@ pub(crate) async fn bot_terminal_open(
             cols: parsed.cols,
             rows: parsed.rows,
         },
-        Some(thread.id),
+        Some((
+            thread.id,
+            PathBuf::from(workspace.topic_dir.unwrap_or(workspace.home_dir)),
+        )),
     )
     .await
 }
@@ -393,7 +394,7 @@ async fn open_remote_terminal(
     inner: &DesktopRpcInner,
     ctx: &CallContext,
     parsed: TerminalOpenParams,
-    assistant_topic: Option<pigcode_protocol::ThreadId>,
+    assistant_workspace: Option<(pigcode_protocol::ThreadId, PathBuf)>,
 ) -> RpcResult {
     let (Some(conn_id), Some(device_id)) = (ctx.peer_connection_id, ctx.device_id.clone()) else {
         return Err(RpcError::new(
@@ -419,7 +420,7 @@ async fn open_remote_terminal(
             parsed.cols,
             parsed.rows,
             sink,
-            assistant_topic,
+            assistant_workspace,
         )
         .await
         .map_err(|err| err.to_rpc_error())?;

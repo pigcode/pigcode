@@ -2,7 +2,7 @@
 //! `terminal.resize`, `terminal.close`, plus `terminal.output` and `terminal.exit` notifications).
 //!
 //! Security and resource invariants:
-//! - Working directory is ALWAYS resolved from `(project_id, worktree_id)` via `StorageHandle`;
+//! - The Host resolves the working directory from the project, worktree, or verified assistant workspace;
 //!   raw filesystem paths are never accepted from peers or echoed back (`cwd_label` only).
 //! - Dimensions are clamped to `20..=240` cols x `5..=100` rows; writes are capped at `8192` bytes.
 //! - Every session is strictly bound to `(connection_id, device_id)`; cross-peer access is rejected.
@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -452,7 +452,7 @@ impl RemoteTerminalManager {
         raw_cols: u16,
         raw_rows: u16,
         sink: TerminalNotificationSink,
-        assistant_topic: Option<pigcode_protocol::ThreadId>,
+        assistant_workspace: Option<(pigcode_protocol::ThreadId, PathBuf)>,
     ) -> Result<TerminalOpenResult, RemoteTerminalError> {
         if project_id.0.trim().is_empty() {
             return Err(RemoteTerminalError::InvalidParams(
@@ -491,7 +491,7 @@ impl RemoteTerminalManager {
             storage,
             &project_id,
             worktree_id.as_ref(),
-            assistant_topic.is_some(),
+            assistant_workspace.as_ref().map(|(_, path)| path.as_path()),
         )
         .await?;
 
@@ -513,7 +513,7 @@ impl RemoteTerminalManager {
         let session = Arc::new(ActiveTerminalSession {
             owner_connection_id: connection_id,
             owner_device_id: device_id,
-            assistant_topic,
+            assistant_topic: assistant_workspace.map(|(thread_id, _)| thread_id),
             master: Mutex::new(spawned.master),
             writer: Arc::clone(&writer),
             child: Arc::clone(&child),
@@ -774,7 +774,7 @@ async fn resolve_terminal_cwd(
     storage: &StorageHandle,
     project_id: &ProjectId,
     worktree_id: Option<&WorktreeId>,
-    assistant_workspace: bool,
+    assistant_root: Option<&Path>,
 ) -> Result<(PathBuf, String, Option<WorktreeId>), RemoteTerminalError> {
     let project = storage
         .get_project(project_id.clone())
@@ -786,7 +786,7 @@ async fn resolve_terminal_cwd(
             project.id.0
         )));
     }
-    if !assistant_workspace && storage.is_project_bot_home(&project.id).await? == Some(true) {
+    if assistant_root.is_none() && storage.is_project_bot_home(&project.id).await? == Some(true) {
         return Err(RemoteTerminalError::Forbidden(
             "cannot open terminal in an internal Bot home project".to_owned(),
         ));
@@ -809,7 +809,7 @@ async fn resolve_terminal_cwd(
                 wt_id.0
             )));
         }
-        if !assistant_workspace && storage.is_worktree_owned_by_bot(wt_id).await? {
+        if assistant_root.is_none() && storage.is_worktree_owned_by_bot(wt_id).await? {
             return Err(RemoteTerminalError::Forbidden(format!(
                 "worktree `{}` is isolated to a Bot and cannot be opened in a remote terminal",
                 wt_id.0
@@ -836,6 +836,7 @@ async fn resolve_terminal_cwd(
         (PathBuf::from(root_path), project.name.clone(), None)
     };
 
+    let cwd = assistant_root.map_or(cwd, Path::to_path_buf);
     if !cwd.is_dir() {
         return Err(RemoteTerminalError::NotFound(
             "project workspace directory does not exist on host".to_owned(),

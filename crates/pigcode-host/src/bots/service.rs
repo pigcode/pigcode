@@ -1587,6 +1587,13 @@ impl BotService {
             .get_thread(params.thread_id)
             .await?
             .ok_or_else(|| BotError::NotFound("助手话题".into()))?;
+        let in_home = bot.home_project_id.as_ref() == Some(&thread.project_id);
+        if !in_home
+            && bot.permission_level == BotPermissionLevel::Workspace
+            && !bot.linked_project_ids.contains(&thread.project_id)
+        {
+            return Err(BotError::Forbidden("话题所属项目未关联到助手".into()));
+        }
         let topic = if let Some(worktree_id) = thread.worktree_id {
             let worktree = storage
                 .get_worktree(worktree_id)
@@ -1597,12 +1604,7 @@ impl BotService {
                 })
                 .ok_or_else(|| BotError::NotFound("话题工作树".into()))?;
             Some(worktree.cwd.unwrap_or(worktree.path))
-        } else if bot.home_project_id.as_ref() != Some(&thread.project_id) {
-            if bot.permission_level == BotPermissionLevel::Workspace
-                && !bot.linked_project_ids.contains(&thread.project_id)
-            {
-                return Err(BotError::Forbidden("话题所属项目未关联到助手".into()));
-            }
+        } else if !in_home {
             self.load_user_project(&thread.project_id).await?.root_path
         } else {
             None
@@ -6249,6 +6251,30 @@ mod tests {
         assert_ne!(first.thread_id, second.thread_id);
         assert_eq!(first.state, BotTaskState::Idle);
         assert_eq!(second.state, BotTaskState::Idle);
+        let workspace = env
+            .service
+            .workspace_directories(pigcode_protocol::bots::BotWorkspaceParams {
+                bot_id: bot.summary.id.clone(),
+                thread_id: first.thread_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(Path::new(&workspace.home_dir).join("SOUL.md").is_file());
+        assert!(workspace.topic_dir.is_none());
+        let other = env
+            .service
+            .create_bot(base_create_params("Another assistant"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            env.service
+                .workspace_directories(pigcode_protocol::bots::BotWorkspaceParams {
+                    bot_id: other.summary.id,
+                    thread_id: first.thread_id,
+                })
+                .await,
+            Err(BotError::NotFound(_))
+        ));
         assert_eq!(
             env.service
                 .list_tasks(&bot.summary.id, false)

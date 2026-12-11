@@ -29,7 +29,7 @@ use crate::rpc::desktop::{
 };
 use crate::storage::DEFAULT_BOT_LOG_LIMIT;
 
-fn require_bot_service(inner: &DesktopRpcInner) -> Result<BotService, RpcError> {
+pub(super) fn require_bot_service(inner: &DesktopRpcInner) -> Result<BotService, RpcError> {
     inner
         .bot_service()
         .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "当前主机未启用 Bot 服务"))
