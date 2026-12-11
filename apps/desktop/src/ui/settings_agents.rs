@@ -401,6 +401,7 @@ fn build_master_agent_row(
                 t.text_muted
             })
             .truncate()
+            .help_when_truncated(agent.name.clone())
             .shrink()
             .min_w(0.0),
     );
@@ -551,19 +552,17 @@ fn build_agent_detail_pane(
         (t.text_muted.alpha(0.55), "未安装".to_owned())
     };
 
-    let mut title_badges = row()
+    let mut metadata = row()
+        .w_full()
         .gap(6.0)
         .center_y()
         .flex_wrap()
-        .child(
-            text(agent.name.clone())
-                .font(t.ty_page_title)
-                .color(t.text_primary),
-        )
         .child(quiet_badge(origin_label, t.text_secondary, t));
     if let Some(ver) = agent.version.as_deref().and_then(format_display_version) {
-        title_badges = title_badges.child(quiet_badge(ver, t.text_muted, t));
+        metadata = metadata.child(quiet_badge(ver, t.text_muted, t));
     }
+    metadata = metadata
+        .child(status_dot_label(Some(status_dot), status_text, t.text_secondary, t).shrink());
 
     let id_probe = agent.id.clone();
     let id_toggle = agent.id.clone();
@@ -572,14 +571,21 @@ fn build_agent_detail_pane(
     let confirming_delete =
         state.settings.pending_confirm_delete_agent_id.as_deref() == Some(agent.id.as_str());
 
-    let mut header_actions = row().gap(8.0).center_y().child(pill_secondary_btn(
-        "agent-detail-probe",
-        if probing { "探测中…" } else { "探测" },
-        Some(&icons::REFRESH),
-        false,
-        t,
-        move |s| s.probe_agent_instance(&id_probe),
-    ));
+    let mut header_actions = row()
+        .key("settings-agent-detail-actions")
+        .gap(8.0)
+        .center_y()
+        .justify_end()
+        .flex_wrap()
+        .shrink()
+        .child(pill_secondary_btn(
+            "agent-detail-probe",
+            if probing { "探测中…" } else { "探测" },
+            Some(&icons::REFRESH),
+            false,
+            t,
+            move |s| s.probe_agent_instance(&id_probe),
+        ));
     header_actions = header_actions.child(
         Switch::new(agent.enabled)
             .flat()
@@ -635,10 +641,11 @@ fn build_agent_detail_pane(
         ));
     }
 
-    let detail_header = row()
-        .key(format!("settings-agent-header-{}", agent.id))
-        .w_full()
-        .center_y()
+    // Reserve room for the name before wrapping the actions onto a separate line.
+    let identity = row()
+        .grow(1.0)
+        .min_w(180.0)
+        .items_start()
         .gap(12.0)
         .child(icons::agent_instance_icon(
             &agent.agent_id,
@@ -655,15 +662,27 @@ fn build_agent_detail_pane(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(3.0)
-                .child(title_badges)
-                .child(status_dot_label(
-                    Some(status_dot),
-                    status_text,
-                    t.text_secondary,
-                    t,
-                )),
-        )
+                .gap(4.0)
+                .child(
+                    text(agent.name.clone())
+                        .key("settings-agent-detail-name")
+                        .font(t.ty_page_title)
+                        .color(t.text_primary)
+                        .w_full()
+                        .wrap_anywhere()
+                        .max_lines(2)
+                        .help_when_truncated(agent.name.clone()),
+                )
+                .child(metadata),
+        );
+    let detail_header = row()
+        .key(format!("settings-agent-header-{}", agent.id))
+        .w_full()
+        .items_start()
+        .justify_end()
+        .flex_wrap()
+        .gap(12.0)
+        .child(identity)
         .child(header_actions);
 
     let mut page = col()

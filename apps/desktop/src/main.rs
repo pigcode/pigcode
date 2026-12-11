@@ -12730,6 +12730,64 @@ new file mode 100644
     }
 
     #[test]
+    fn agent_detail_long_name_keeps_header_actions_visible() {
+        let mut state = DesktopState::default();
+        state.open_settings(SettingsSection::Agents);
+        state.appearance.full_width_page = true;
+        let instance_id = "opencode-company";
+        let long_name = "用于检查窄窗口自动换行的 OpenCode 独立实例".repeat(6);
+        let agent = state
+            .settings
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == instance_id)
+            .expect("sample OpenCode instance");
+        agent.name = long_name.clone();
+        state.select_agent_instance(instance_id);
+
+        let mut rt = Runtime::new(state, view, (960.0, 620.0), Env::new(false, 2.0));
+        for (width, actions_wrap) in [(1360.0, false), (960.0, true)] {
+            rt.set_viewport((width, 620.0), 2.0);
+            rt.frame(0.0);
+            let (header, _) = rt
+                .presented("settings-agent-header-opencode-company")
+                .expect("detail header");
+            let (name, _) = rt
+                .presented("settings-agent-detail-name")
+                .expect("detail name");
+            let (actions, _) = rt
+                .presented("settings-agent-detail-actions")
+                .expect("header actions");
+            assert!(name[2] > 0.0);
+            assert!(actions[0] + actions[2] <= header[0] + header[2] + 0.5);
+            if actions_wrap {
+                assert!(
+                    name[1] + name[3] <= actions[1],
+                    "expected actions below the name at {width}px: {header:?} {name:?} {actions:?}"
+                );
+            } else {
+                assert!(
+                    name[0] + name[2] <= actions[0],
+                    "expected actions beside the name at {width}px: {header:?} {name:?} {actions:?}"
+                );
+            }
+        }
+
+        let name = rt
+            .elements()
+            .into_iter()
+            .find(|elem| elem.key.as_deref() == Some("settings-agent-detail-name"))
+            .expect("detail name help");
+        assert_eq!(name.help.as_deref(), Some(long_name.as_str()));
+
+        rt.click("agent-delete-opencode-company");
+        assert_eq!(
+            rt.state.settings.pending_confirm_delete_agent_id.as_deref(),
+            Some(instance_id)
+        );
+    }
+
+    #[test]
     fn m3_settings_sidebar_mcp_skills_agents_and_full_width_headless() {
         let mut rt = Runtime::new(
             DesktopState::default(),
