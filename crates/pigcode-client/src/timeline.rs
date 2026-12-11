@@ -565,10 +565,43 @@ pub struct ThreadTimeline {
 impl ThreadTimeline {
     /// Applies the initial/catch-up snapshot returned by `thread.subscribe`.
     pub fn apply_subscribe_snapshot(&mut self, res: ThreadSubscribeResult) {
+        // A paged tail ends at the host tip. Keep older cached pages only when the
+        // boundary is known to overlap: seq is global and gaps are not evidence of
+        // missing events. With a disjoint cache, paging must start from the new tail.
+        let mut has_more = res.has_more;
+        if res.has_more
+            && res.events.last().is_some_and(|ev| ev.seq == res.latest_seq)
+            && let Some(first) = res.events.first()
+        {
+            match self.events.binary_search_by_key(&first.seq, |ev| ev.seq) {
+                Ok(0) => {}
+                Ok(_) => has_more = self.has_more,
+                Err(start) => {
+                    self.events.drain(..start);
+                }
+            }
+        }
+        let newer_live_run = self
+            .events
+            .iter()
+            .rev()
+            .take_while(|ev| ev.seq > res.latest_seq)
+            .any(|ev| {
+                matches!(
+                    ev.payload,
+                    ThreadEventPayload::RunQueued { .. }
+                        | ThreadEventPayload::RunStarted { .. }
+                        | ThreadEventPayload::RunCompleted { .. }
+                        | ThreadEventPayload::RunFailed { .. }
+                        | ThreadEventPayload::RunInterrupted { .. }
+                )
+            });
         self.merge_events(res.events);
         self.latest_seq = self.latest_seq.max(res.latest_seq);
-        self.has_more = res.has_more;
-        self.active_run = res.active_run;
+        self.has_more = has_more;
+        if !newer_live_run {
+            self.active_run = res.active_run;
+        }
         if res.context_usage.is_some() {
             self.context_usage = res.context_usage;
         }
@@ -606,8 +639,22 @@ impl ThreadTimeline {
         self.rebuild_derived_state();
     }
 
+    /// A subscription snapshot and the live stream can overlap. Match the
+    /// whole event so corrected payloads at an existing seq can still replace it.
+    #[must_use]
+    pub fn contains_event(&self, event: &ThreadEvent) -> bool {
+        self.events.last().is_some_and(|last| last.seq >= event.seq)
+            && self
+                .events
+                .binary_search_by_key(&event.seq, |ev| ev.seq)
+                .is_ok_and(|index| self.events[index] == *event)
+    }
+
     /// Applies one incremental `HostEvent::ThreadEvent`.
     pub fn apply_event(&mut self, event: ThreadEvent) {
+        if self.contains_event(&event) {
+            return;
+        }
         self.latest_seq = self.latest_seq.max(event.seq);
         match &event.payload {
             ThreadEventPayload::RunQueued { .. } => {
@@ -3020,6 +3067,56 @@ mod tests {
         tl.apply_delta(old, 3, DeltaKind::Text, "过期", None);
         assert_eq!(tl.streaming_run_id, Some(live));
         assert_eq!(tl.streaming_text, "最新");
+    }
+
+    #[test]
+    fn disconnected_tail_keeps_missing_history_reachable_and_preserves_live_updates() {
+        let ev = |seq| {
+            mk_event(
+                seq,
+                None,
+                "2026-12-01T10:00:00Z",
+                ThreadEventPayload::Reasoning {
+                    text: seq.to_string(),
+                    parent_tool_use_id: None,
+                },
+            )
+        };
+        let mut tl = ThreadTimeline::default();
+        for seq in [2, 10, 70] {
+            tl.apply_event(ev(seq));
+        }
+        tl.apply_subscribe_snapshot(ThreadSubscribeResult {
+            events: vec![ev(41), ev(60)],
+            latest_seq: 60,
+            has_more: true,
+            active_run: None,
+            context_usage: None,
+            thread: None,
+        });
+        // An older cache ending at 10 would make 10..41 unreachable via before_seq.
+        assert_eq!(tl.events.first().unwrap().seq, 41);
+        assert_eq!(tl.events.last().unwrap().seq, 70);
+        assert!(tl.has_more);
+        tl.apply_events_page(ThreadEventsResult {
+            events: vec![ev(2), ev(10), ev(31)],
+            latest_seq: 70,
+            has_more: false,
+        });
+        // An overlapping snapshot should not discard the older pages just loaded.
+        tl.apply_subscribe_snapshot(ThreadSubscribeResult {
+            events: vec![ev(60), ev(70)],
+            latest_seq: 70,
+            has_more: true,
+            active_run: None,
+            context_usage: None,
+            thread: None,
+        });
+        assert_eq!(
+            tl.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [2, 10, 31, 41, 60, 70]
+        );
+        assert!(!tl.has_more);
     }
 
     #[test]

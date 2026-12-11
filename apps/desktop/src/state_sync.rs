@@ -606,6 +606,16 @@ impl DesktopState {
                 self.send_bridge(BridgeCommand::SaveOfflineSnapshot(snap));
             }
             BridgeEvent::HostEvent { host_id, event } => {
+                // Skip a replay before it can update the sidebar, finish a newer run,
+                // trigger notifications, or advance the read cursor a second time.
+                if let HostEvent::ThreadEvent { event } = &event
+                    && self
+                        .store
+                        .timeline(&event.thread_id)
+                        .is_some_and(|tl| tl.contains_event(event))
+                {
+                    return;
+                }
                 let mut should_refresh_thread_artifacts = None;
                 let mut should_mark_read = None;
                 let mut should_fetch_attachments = None;
@@ -17193,5 +17203,66 @@ impl DesktopState {
                 custom_text: Some(text),
             }],
         });
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use pigcode_protocol::{DeltaKind, RunId, ThreadEvent, ThreadStatus};
+
+    #[test]
+    fn replayed_completion_does_not_clear_a_newer_run_or_downgrade_its_summary() {
+        let mut state = DesktopState::default();
+        let thread = state.store.threads().next().unwrap().clone();
+        let host_id = &thread.host_id;
+        let event = |seq, run: &str, payload| HostEvent::ThreadEvent {
+            event: ThreadEvent {
+                thread_id: thread.id.clone(),
+                seq,
+                run_id: Some(RunId(run.into())),
+                created_at: format!("2026-12-01T12:00:0{seq}Z"),
+                payload,
+            },
+        };
+        let completed = event(
+            7,
+            "old",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        );
+        for event in [
+            completed.clone(),
+            event(
+                8,
+                "new",
+                ThreadEventPayload::RunStarted {
+                    agent_id: None,
+                    instance_id: None,
+                    model_id: None,
+                },
+            ),
+            HostEvent::ThreadDelta {
+                thread_id: thread.id.clone(),
+                run_id: RunId("new".into()),
+                revision: 1,
+                kind: DeltaKind::Text,
+                delta: "new reply".into(),
+                tool_id: None,
+            },
+            completed,
+        ] {
+            state.apply_bridge_event(BridgeEvent::HostEvent {
+                host_id: host_id.clone(),
+                event,
+            });
+        }
+        let summary = state.store.thread(&thread.id).unwrap();
+        assert_eq!(summary.status, ThreadStatus::Running);
+        assert_eq!(summary.updated_at, "2026-12-01T12:00:08Z");
+        let timeline = state.store.timeline(&thread.id).unwrap();
+        assert_eq!(timeline.active_run.as_ref().unwrap().id.0, "new");
+        assert_eq!(timeline.streaming_text, "new reply");
     }
 }
