@@ -269,6 +269,39 @@ void main() {
         expect(streaming?.reasoning, equals('先检查热点函数…'));
         expect(streaming?.text, equals('你好，这是实时流式输出。'));
 
+        // Nested subagent events do not commit the parent run's live buffers.
+        for (final (seq, payload) in const <(int, ThreadEventPayload)>[
+          (
+            7,
+            ThreadEventPayloadReasoning(parentToolUseId: 'sub', text: '子任务思考'),
+          ),
+          (
+            8,
+            ThreadEventPayloadMessageAssistant(
+              parentToolUseId: 'sub',
+              text: '子任务结果',
+            ),
+          ),
+        ]) {
+          transport.deliverNotification(
+            RpcNotifications.threadEvent,
+            ThreadEventParams(
+              event: ThreadEvent(
+                seq: seq,
+                threadId: 'th-1',
+                runId: 'run-99',
+                createdAt: '2026-11-30T11:06:30Z',
+                payload: payload,
+              ),
+            ).toJson(),
+          );
+        }
+        await Future<void>.delayed(Duration.zero);
+        final nested = container.read(threadProvider);
+        expect(nested.events.last.seq, 8);
+        expect(nested.streaming?.text, streaming?.text);
+        expect(nested.streaming?.reasoning, streaming?.reasoning);
+
         // Interrupt active run.
         final interruptRes = await notifier.interruptRun();
         expect(interruptCalled, isTrue);
@@ -279,7 +312,7 @@ void main() {
           RpcNotifications.threadEvent,
           const ThreadEventParams(
             event: ThreadEvent(
-              seq: 7,
+              seq: 9,
               threadId: 'th-1',
               runId: 'run-99',
               createdAt: '2026-11-30T11:07:00Z',
@@ -292,7 +325,7 @@ void main() {
         final finalState = container.read(threadProvider);
         expect(finalState.isRunActive, isFalse);
         expect(finalState.streaming, isNull);
-        expect(finalState.latestSeq, equals(7));
+        expect(finalState.latestSeq, equals(9));
       },
     );
 
@@ -469,6 +502,21 @@ void main() {
         await send2;
 
         expect(container.read(threadProvider).isRunActive, isFalse);
+        expect(container.read(threadProvider).activeRun, isNull);
+        expect(container.read(threadProvider).streaming, isNull);
+
+        // A delayed chunk must not restart the completed run.
+        transport.deliverNotification(
+          RpcNotifications.threadDelta,
+          const ThreadDeltaParams(
+            threadId: 'th-race',
+            runId: 'run-fast-2',
+            revision: 5,
+            kind: DeltaKind.text,
+            delta: '延迟抵达的消息',
+          ).toJson(),
+        );
+        await Future<void>.delayed(Duration.zero);
         expect(container.read(threadProvider).activeRun, isNull);
         expect(container.read(threadProvider).streaming, isNull);
 

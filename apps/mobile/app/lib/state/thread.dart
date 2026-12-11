@@ -174,6 +174,10 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
   int _openGeneration = 0;
   int _summaryRevision = 0;
   int _lastSyncedReadSeq = 0;
+  // A live notification may jump ahead while the preceding pages are in flight.
+  // Keep the start of the gap across a failed request or another reconnect.
+  int? _catchUpAfter;
+  int _catchUpGeneration = 0;
   RpcCancelToken? _readSyncToken;
   bool _verifyThreadState = false;
   bool _disposed = false;
@@ -188,6 +192,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       }
       if (previous?.activeHostId != next.activeHostId) {
         _openGeneration += 1;
+        _catchUpAfter = null;
         _readSyncToken?.cancel();
         unawaited(_detachEvents());
         _lastSyncedReadSeq = 0;
@@ -199,7 +204,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
         _attach(next);
         final openThreadId = state.threadId;
         if (openThreadId != null) {
-          unawaited(_resubscribeAfterReconnect(openThreadId));
+          unawaited(_catchUp(openThreadId, resubscribe: true));
         }
       } else if (!next.isReady && _boundSessionId != 0) {
         unawaited(_detachEvents());
@@ -277,6 +282,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     }
 
     final generation = ++_openGeneration;
+    _catchUpAfter = null;
     _readSyncToken?.cancel();
     _verifyThreadState = verifyThreadState;
     _lastSyncedReadSeq = initialSummary?.readSeq ?? 0;
@@ -402,7 +408,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       final merged = _mergeSortedEvents(result.events, state.events);
       state = state.copyWith(
         events: merged,
-        latestSeq: max(state.latestSeq, result.latestSeq),
+        // A history page's latestSeq is the host tip, not the last loaded event.
         hasMoreOlder: result.hasMore,
         isLoadingOlder: false,
       );
@@ -419,52 +425,134 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     }
   }
 
-  /// Forward pure-`seq` pagination (`afterSeq`) catching up newer events.
+  /// Load all newer pages through the thread head seen in the first response.
   Future<void> syncNewerEvents({int limit = defaultPageSize}) async {
     final threadId = state.threadId;
-    if (threadId == null) {
-      return;
+    if (threadId != null && !state.isLoadingInitial) {
+      await _catchUp(threadId, resubscribe: !state.isSubscribed, limit: limit);
     }
+  }
+
+  Future<void> _catchUp(
+    ThreadId threadId, {
+    bool resubscribe = false,
+    int limit = defaultPageSize,
+  }) async {
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final requestHostId = ref.read(connectionProvider).activeHostId;
-    if (rpc == null) {
-      return;
-    }
+    if (rpc == null) return;
+
     final generation = _openGeneration;
+    final attempt = ++_catchUpGeneration;
+    final summaryRevision = _summaryRevision;
+    final initialRun = state.activeRun;
+    bool current() =>
+        !_disposed &&
+        generation == _openGeneration &&
+        attempt == _catchUpGeneration &&
+        identical(_boundRpc, rpc) &&
+        state.threadId == threadId;
+
+    final after =
+        _catchUpAfter ?? (state.isSubscribed ? state.latestSeq : null);
+    _catchUpAfter = after;
+    if (resubscribe) {
+      state = state.copyWith(
+        isSubscribed: false,
+        clearSummary: _verifyThreadState,
+      );
+    }
     try {
-      final result = await rpc.threadEvents(
-        ThreadEventsParams(
-          threadId: threadId,
-          afterSeq: state.latestSeq,
-          limit: limit,
-        ),
-      );
-      if (_disposed ||
-          generation != _openGeneration ||
-          state.threadId != threadId) {
-        return;
+      final subscription = resubscribe
+          ? await rpc.threadSubscribe(
+              ThreadSubscribeParams(
+                threadId: threadId,
+                afterSeq: after,
+                limit: limit,
+              ),
+            )
+          : null;
+      if (!current()) return;
+      var page = subscription == null
+          ? await rpc.threadEvents(
+              ThreadEventsParams(
+                threadId: threadId,
+                afterSeq: after,
+                limit: limit,
+              ),
+            )
+          : ThreadEventsResult(
+              events: subscription.events,
+              latestSeq: subscription.latestSeq,
+              hasMore: subscription.hasMore,
+            );
+      if (!current()) return;
+      final target = page.latestSeq;
+      final incoming = [...page.events];
+      // With no cursor the first response is a tail page and hasMore points backwards.
+      if (after != null) {
+        var cursor = after;
+        while (page.hasMore && cursor < target) {
+          if (page.events.isEmpty || page.events.last.seq <= cursor) {
+            throw StateError('会话分页没有前进，请重新同步。');
+          }
+          cursor = page.events.last.seq;
+          if (cursor >= target) break;
+          page = await rpc.threadEvents(
+            ThreadEventsParams(
+              threadId: threadId,
+              afterSeq: cursor,
+              beforeSeq: target + 1,
+              limit: limit,
+            ),
+          );
+          if (!current()) return;
+          incoming.addAll(page.events);
+        }
       }
-
-      final merged = _mergeSortedEvents(state.events, result.events);
-      final nextLatest = max(
-        max(state.latestSeq, result.latestSeq),
-        merged.isEmpty ? 0 : merged.last.seq,
+      final merged = _mergeSortedEvents(state.events, incoming);
+      final latest = max(
+        state.latestSeq,
+        max(target, merged.isEmpty ? 0 : merged.last.seq),
       );
-      state = state.copyWith(events: merged, latestSeq: nextLatest);
-
+      // Live run changes take precedence over a snapshot captured before paging.
+      final run = subscription != null && identical(initialRun, state.activeRun)
+          ? subscription.activeRun
+          : state.activeRun;
+      final finished = run == null || _hasTerminalEventForRun(merged, run.id);
+      _catchUpAfter = null;
+      state = state.copyWith(
+        summary: _summaryRevision == summaryRevision
+            ? subscription?.thread
+            : null,
+        events: merged,
+        latestSeq: latest,
+        hasMoreOlder: after == null ? page.hasMore : null,
+        isLoadingInitial: false,
+        isSubscribed: true,
+        activeRun: run,
+        clearActiveRun: finished,
+        clearStreaming: finished || state.streaming?.runId != run.id,
+        clearErrorMessage: true,
+      );
       ref
           .read(approvalProvider.notifier)
-          .hydrateFromThreadEvents(threadId, result.events);
-
-      if (nextLatest > _lastSyncedReadSeq) {
-        unawaited(_syncReadSeq(threadId, nextLatest));
-      }
+          .hydrateFromThreadEvents(
+            threadId,
+            after == null
+                ? merged
+                : merged.where((e) => e.seq > after).toList(),
+          );
+      unawaited(
+        _syncReadSeq(threadId, latest, fetchSummary: state.summary == null),
+      );
     } catch (err) {
       await _handleRpcFailure(err, requestHostId: requestHostId);
-      if (!_disposed &&
-          generation == _openGeneration &&
-          state.threadId == threadId) {
-        state = state.copyWith(errorMessage: describeError(err));
+      if (current()) {
+        state = state.copyWith(
+          isLoadingInitial: false,
+          errorMessage: describeError(err),
+        );
       }
     }
   }
@@ -725,6 +813,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
   Future<void> closeThread() async {
     final openId = state.threadId;
     _openGeneration += 1;
+    _catchUpAfter = null;
     _readSyncToken?.cancel();
     _lastSyncedReadSeq = 0;
     if (openId != null) {
@@ -741,60 +830,6 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       return;
     }
     await closeThread();
-  }
-
-  Future<void> _resubscribeAfterReconnect(ThreadId threadId) async {
-    final rpc = ref.read(connectionProvider.notifier).rpcClient;
-    if (rpc == null) {
-      return;
-    }
-    state = state.copyWith(
-      isSubscribed: false,
-      clearSummary: _verifyThreadState,
-    );
-    final generation = _openGeneration;
-    final summaryRevision = _summaryRevision;
-    try {
-      final result = await rpc.threadSubscribe(
-        ThreadSubscribeParams(
-          threadId: threadId,
-          afterSeq: state.latestSeq > 0 ? state.latestSeq : null,
-          limit: defaultPageSize,
-        ),
-      );
-      if (_disposed ||
-          generation != _openGeneration ||
-          state.threadId != threadId) {
-        return;
-      }
-      final merged = _mergeSortedEvents(state.events, result.events);
-      final latestSeq = max(
-        max(state.latestSeq, result.latestSeq),
-        merged.isEmpty ? 0 : merged.last.seq,
-      );
-      final activeRun =
-          result.activeRun != null &&
-              !_hasTerminalEventForRun(merged, result.activeRun!.id)
-          ? result.activeRun
-          : null;
-      state = state.copyWith(
-        summary: _summaryRevision == summaryRevision ? result.thread : null,
-        events: merged,
-        latestSeq: latestSeq,
-        isSubscribed: true,
-        activeRun: activeRun,
-        clearActiveRun: activeRun == null,
-        clearStreaming: activeRun == null,
-      );
-      ref
-          .read(approvalProvider.notifier)
-          .hydrateFromThreadEvents(threadId, result.events);
-      unawaited(
-        _syncReadSeq(threadId, latestSeq, fetchSummary: state.summary == null),
-      );
-    } catch (_) {
-      // Best-effort catch-up on reconnect.
-    }
   }
 
   void _handleNotification(HostNotification notification) {
@@ -834,7 +869,15 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
   }
 
   void _applyThreadEvent(ThreadEvent event) {
-    final merged = _mergeSortedEvents(state.events, <ThreadEvent>[event]);
+    final events = state.events;
+    final appending = events.isEmpty || events.last.seq < event.seq;
+    if (!appending && events.contains(event)) {
+      // Subscriptions can overlap live delivery. Don't replay state transitions.
+      return;
+    }
+    final merged = appending
+        ? List<ThreadEvent>.unmodifiable(events.followedBy([event]))
+        : _mergeSortedEvents(events, [event]);
     final nextLatest = max(state.latestSeq, event.seq);
 
     RunSummary? nextActiveRun = state.activeRun;
@@ -866,16 +909,15 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
             nextStreaming = StreamingRunBuffer(runId: event.runId!);
           }
         }
-      case ThreadEventPayloadMessageAssistant():
+      case ThreadEventPayloadMessageAssistant(:final parentToolUseId):
         if (nextStreaming != null &&
+            (parentToolUseId == null || parentToolUseId.isEmpty) &&
             (event.runId == null || nextStreaming.runId == event.runId)) {
           nextStreaming = nextStreaming.copyWith(text: '');
-          if (!nextStreaming.hasVisibleContent) {
-            nextStreaming = nextStreaming.copyWith(text: '');
-          }
         }
-      case ThreadEventPayloadReasoning():
+      case ThreadEventPayloadReasoning(:final parentToolUseId):
         if (nextStreaming != null &&
+            (parentToolUseId == null || parentToolUseId.isEmpty) &&
             (event.runId == null || nextStreaming.runId == event.runId)) {
           nextStreaming = nextStreaming.copyWith(reasoning: '');
         }
@@ -946,12 +988,18 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       clearStreaming: clearStreaming,
     );
 
-    if (nextLatest > _lastSyncedReadSeq) {
+    if (_catchUpAfter == null && nextLatest > _lastSyncedReadSeq) {
       unawaited(_syncReadSeq(event.threadId, nextLatest));
     }
   }
 
   void _applyThreadDelta(ThreadDeltaParams params) {
+    // A delayed notification can follow completion, even after the next run
+    // starts. Check history only when entering a different run.
+    if (state.activeRun?.id != params.runId &&
+        _hasTerminalEventForRun(state.events, params.runId)) {
+      return;
+    }
     final current = state.streaming;
     final StreamingRunBuffer base =
         (current != null && current.runId == params.runId)
@@ -970,7 +1018,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     }
 
     final nextRevisions = Map<String, int>.of(base.lastRevisions)
-      ..[streamKey] = params.revision;
+      ..[streamKey] = max(params.revision, previousRevision);
 
     final StreamingRunBuffer updated;
     switch (params.kind) {
@@ -1026,9 +1074,6 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     if (rpc == null) {
       return;
     }
-    if (readSeq != null) {
-      _lastSyncedReadSeq = readSeq;
-    }
     _readSyncToken?.cancel();
     final token = RpcCancelToken();
     _readSyncToken = token;
@@ -1041,7 +1086,11 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
           ref.read(connectionProvider).activeHostId == requestHostId &&
           state.threadId == threadId &&
           generation == _openGeneration &&
-          _summaryRevision == summaryRevision) {
+          identical(_readSyncToken, token)) {
+        // Only acknowledge the cursor after the host accepted the update. A cancelled
+        // or failed write must remain eligible for retry on the next synchronization.
+        _lastSyncedReadSeq = max(_lastSyncedReadSeq, result.thread.readSeq);
+        if (_summaryRevision != summaryRevision) return;
         ref.read(sidebarProvider.notifier).upsertThreadLocal(result.thread);
         _summaryRevision++;
         state = state.copyWith(summary: result.thread);
@@ -1080,7 +1129,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
 }
 
 bool _hasTerminalEventForRun(List<ThreadEvent> events, RunId runId) {
-  for (final event in events) {
+  for (final event in events.reversed) {
     if (event.runId != runId) {
       continue;
     }
