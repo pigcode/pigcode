@@ -1063,6 +1063,9 @@ pub enum BridgeEvent {
         branches: Vec<String>,
         patch_text: String,
     },
+    SendAccepted {
+        local_id: u64,
+    },
     SendFailed {
         local_id: u64,
         error: String,
@@ -1499,6 +1502,7 @@ async fn run_bridge_actor(
 ) {
     let profile_dir = options.config.profile_dir.clone();
     let allow_insecure_loopback = options.relay_connect_options.allow_insecure_loopback;
+    let disable_ambient_cli_discovery = options.disable_ambient_cli_discovery;
     let settings_store = SettingsStore::in_profile_dir(&profile_dir);
 
     // Load desktop UI preferences and offline remote-host cache immediately.
@@ -1611,30 +1615,40 @@ async fn run_bridge_actor(
     };
 
     // Hydrate local host immediately.
-    if let Ok(hydrated) = hydrate_local_host(&ctx.local_rpc, &ctx.local_host_id).await {
-        ctx.emitter
-            .send(BridgeEvent::HostHydrated(Box::new(hydrated)));
-        // Non-blocking warm-up so the bottom-rail remaining-quota ring populates shortly after launch.
-        let warm_rpc = ctx.local_rpc.clone();
-        let warm_host_id = ctx.local_host_id.clone();
-        let warm_emitter = ctx.emitter.clone();
-        drop(tokio::spawn(async move {
-            let params = AgentUsageCheckParams {
-                instance_id: None,
-                force_refresh: false,
-            };
-            let result = local_call::<_, AgentUsageCheckResult>(
-                &warm_rpc,
-                desktop_only::AGENT_USAGE_CHECK,
-                Some(&params),
-            )
-            .await;
-            warm_emitter.send(BridgeEvent::AgentUsageChecked {
-                host_id: warm_host_id,
-                instance_id: None,
-                result,
-            });
-        }));
+    match hydrate_local_host(&ctx.local_rpc, &ctx.local_host_id).await {
+        Ok(hydrated) => {
+            ctx.emitter
+                .send(BridgeEvent::HostHydrated(Box::new(hydrated)));
+            // Non-blocking warm-up so the bottom-rail remaining-quota ring populates shortly after launch.
+            if !disable_ambient_cli_discovery {
+                let warm_rpc = ctx.local_rpc.clone();
+                let warm_host_id = ctx.local_host_id.clone();
+                let warm_emitter = ctx.emitter.clone();
+                drop(tokio::spawn(async move {
+                    let params = AgentUsageCheckParams {
+                        instance_id: None,
+                        force_refresh: false,
+                    };
+                    let result = local_call::<_, AgentUsageCheckResult>(
+                        &warm_rpc,
+                        desktop_only::AGENT_USAGE_CHECK,
+                        Some(&params),
+                    )
+                    .await;
+                    warm_emitter.send(BridgeEvent::AgentUsageChecked {
+                        host_id: warm_host_id,
+                        instance_id: None,
+                        result,
+                    });
+                }));
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "initial local host hydration failed");
+            ctx.emitter.send(BridgeEvent::LocalHostError(format!(
+                "本机 Host 初始化水合失败：{err}"
+            )));
+        }
     }
 
     // Attempt background reconnect to any saved remote hosts.
@@ -1688,24 +1702,26 @@ async fn run_bridge_actor(
                                     hydrated.slot.summary.name = creds.host_name.clone();
                                 }
                                 ctx.emitter.send(BridgeEvent::HostHydrated(Box::new(hydrated)));
-                                let warm_session = session.clone();
-                                let warm_host_id = hid.clone();
-                                let warm_emitter = ctx.emitter.clone();
-                                drop(tokio::spawn(async move {
-                                    let params = AgentUsageCheckParams {
-                                        instance_id: None,
-                                        force_refresh: false,
-                                    };
-                                    let result = warm_session
-                                        .agent_usage_check(&params)
-                                        .await
-                                        .map_err(|e| e.to_string());
-                                    warm_emitter.send(BridgeEvent::AgentUsageChecked {
-                                        host_id: warm_host_id,
-                                        instance_id: None,
-                                        result,
-                                    });
-                                }));
+                                if !disable_ambient_cli_discovery {
+                                    let warm_session = session.clone();
+                                    let warm_host_id = hid.clone();
+                                    let warm_emitter = ctx.emitter.clone();
+                                    drop(tokio::spawn(async move {
+                                        let params = AgentUsageCheckParams {
+                                            instance_id: None,
+                                            force_refresh: false,
+                                        };
+                                        let result = warm_session
+                                            .agent_usage_check(&params)
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        warm_emitter.send(BridgeEvent::AgentUsageChecked {
+                                            host_id: warm_host_id,
+                                            instance_id: None,
+                                            result,
+                                        });
+                                    }));
+                                }
                             }
                             Err(err) => {
                                 ctx.emitter.send(BridgeEvent::Error(format!(
@@ -2211,11 +2227,18 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 }),
             )
             .await;
-            if let Err(err) = res {
-                ctx.emitter.send(BridgeEvent::SendFailed {
-                    local_id: local_send_id,
-                    error: format!("发送消息失败: {err}"),
-                });
+            match res {
+                Ok(_started) => {
+                    ctx.emitter.send(BridgeEvent::SendAccepted {
+                        local_id: local_send_id,
+                    });
+                }
+                Err(err) => {
+                    ctx.emitter.send(BridgeEvent::SendFailed {
+                        local_id: local_send_id,
+                        error: format!("发送消息失败: {err}"),
+                    });
+                }
             }
         }
         BridgeCommand::AttachmentRead {
@@ -4399,86 +4422,96 @@ async fn hydrate_local_host(
     rpc: &RoleRpcDispatcher,
     host_id: &HostId,
 ) -> Result<HostHydrationPayload, String> {
-    let status: HostStatusResult = local_call::<Value, _>(rpc, shared::HOST_STATUS, None).await?;
-    let projects: ProjectListResult =
-        local_call::<Value, _>(rpc, shared::PROJECT_LIST, None).await?;
-    let threads: ThreadListResult = local_call(
-        rpc,
-        shared::THREAD_LIST,
-        Some(&ThreadListParams {
-            project_id: None,
-            include_archived: Some(true),
-            cursor: None,
-            limit: Some(200),
-        }),
-    )
-    .await?;
-    let draft: ThreadDraftOptionsResult =
-        local_call::<Value, _>(rpc, shared::THREAD_DRAFT_OPTIONS, None)
-            .await
-            .unwrap_or(ThreadDraftOptionsResult {
-                instances: Vec::new(),
-                default_instance_id: None,
-                default_model_id: None,
-                fallback_notice: None,
-            });
-    let agent_defaults =
-        local_call::<Value, AgentDefaultsGetResult>(rpc, desktop_only::AGENT_DEFAULTS_GET, None)
-            .await
-            .map(|r| r.defaults)
-            .unwrap_or_default();
-    let relay_view = local_call::<Value, RelayViewResult>(rpc, desktop_only::RELAY_VIEW, None)
-        .await
-        .ok();
-    let pairing_view =
-        local_call::<Value, PairingViewResult>(rpc, desktop_only::PAIRING_VIEW, None)
-            .await
-            .ok();
-    let devices = local_call::<Value, DevicesListResult>(rpc, desktop_only::DEVICES_LIST, None)
-        .await
-        .map(|d| d.devices)
-        .unwrap_or_default();
-    let bots = local_call::<_, BotListResult>(
-        rpc,
-        shared::BOT_LIST,
-        Some(&BotListParams {
-            include_archived: false,
-        }),
-    )
-    .await
-    .ok();
-    let bot_items = local_call::<_, pigcode_protocol::BotItemListResult>(
-        rpc,
-        shared::BOT_ITEM_LIST,
-        Some(&BotItemListParams {
-            bot_id: None,
-            only_needs_you: false,
-            include_closed: true,
-        }),
-    )
-    .await
-    .map(|r| r.items)
-    .ok();
-    let bot_channels = local_call::<_, pigcode_protocol::BotChannelListResult>(
-        rpc,
-        shared::BOT_CHANNEL_LIST,
-        Some(&BotChannelListParams {}),
-    )
-    .await
-    .map(|r| r.channels)
-    .ok();
-    let bot_pairings = local_call::<_, BotConnectorPairingListResult>(
-        rpc,
-        shared::BOT_CONNECTOR_PAIRING_LIST,
-        Some(&BotConnectorPairingListParams {
-            bot_id: None,
-            connector_id: None,
-            only_pending: true,
-        }),
-    )
-    .await
-    .map(|r| r.requests)
-    .ok();
+    let started_at = std::time::Instant::now();
+    let (
+        status_res,
+        projects_res,
+        threads_res,
+        draft_res,
+        agent_defaults_res,
+        relay_view_res,
+        pairing_view_res,
+        devices_res,
+        bots_res,
+        bot_items_res,
+        bot_channels_res,
+        bot_pairings_res,
+    ) = tokio::join!(
+        local_call::<Value, HostStatusResult>(rpc, shared::HOST_STATUS, None),
+        local_call::<Value, ProjectListResult>(rpc, shared::PROJECT_LIST, None),
+        local_call::<_, ThreadListResult>(
+            rpc,
+            shared::THREAD_LIST,
+            Some(&ThreadListParams {
+                project_id: None,
+                include_archived: Some(true),
+                cursor: None,
+                limit: Some(200),
+            }),
+        ),
+        local_call::<Value, ThreadDraftOptionsResult>(rpc, shared::THREAD_DRAFT_OPTIONS, None),
+        local_call::<Value, AgentDefaultsGetResult>(rpc, desktop_only::AGENT_DEFAULTS_GET, None),
+        local_call::<Value, RelayViewResult>(rpc, desktop_only::RELAY_VIEW, None),
+        local_call::<Value, PairingViewResult>(rpc, desktop_only::PAIRING_VIEW, None),
+        local_call::<Value, DevicesListResult>(rpc, desktop_only::DEVICES_LIST, None),
+        local_call::<_, BotListResult>(
+            rpc,
+            shared::BOT_LIST,
+            Some(&BotListParams {
+                include_archived: false,
+            }),
+        ),
+        local_call::<_, pigcode_protocol::BotItemListResult>(
+            rpc,
+            shared::BOT_ITEM_LIST,
+            Some(&BotItemListParams {
+                bot_id: None,
+                only_needs_you: false,
+                include_closed: true,
+            }),
+        ),
+        local_call::<_, pigcode_protocol::BotChannelListResult>(
+            rpc,
+            shared::BOT_CHANNEL_LIST,
+            Some(&BotChannelListParams {}),
+        ),
+        local_call::<_, BotConnectorPairingListResult>(
+            rpc,
+            shared::BOT_CONNECTOR_PAIRING_LIST,
+            Some(&BotConnectorPairingListParams {
+                bot_id: None,
+                connector_id: None,
+                only_pending: true,
+            }),
+        ),
+    );
+
+    let status = status_res.map_err(|e| format!("stage {}: {e}", shared::HOST_STATUS))?;
+    let projects = projects_res.map_err(|e| format!("stage {}: {e}", shared::PROJECT_LIST))?;
+    let threads = threads_res.map_err(|e| format!("stage {}: {e}", shared::THREAD_LIST))?;
+    let draft = draft_res.unwrap_or(ThreadDraftOptionsResult {
+        instances: Vec::new(),
+        default_instance_id: None,
+        default_model_id: None,
+        fallback_notice: None,
+    });
+    let agent_defaults = agent_defaults_res.map(|r| r.defaults).unwrap_or_default();
+    let relay_view = relay_view_res.ok();
+    let pairing_view = pairing_view_res.ok();
+    let devices = devices_res.map(|d| d.devices).unwrap_or_default();
+    let bots = bots_res.ok();
+    let bot_items = bot_items_res.map(|r| r.items).ok();
+    let bot_channels = bot_channels_res.map(|r| r.channels).ok();
+    let bot_pairings = bot_pairings_res.map(|r| r.requests).ok();
+    let rpc_elapsed = started_at.elapsed();
+    if rpc_elapsed >= std::time::Duration::from_secs(2) {
+        warn!(
+            elapsed_ms = rpc_elapsed.as_millis() as u64,
+            agent_count = draft.instances.len(),
+            project_count = projects.projects.len(),
+            "local host hydration RPC batch completed slowly"
+        );
+    }
 
     let host_status = HostM3Status::from_status_result(&status);
     let summary = HostSummary {
@@ -4896,6 +4929,9 @@ fn spawn_remote_event_pump(
     let mut disconnected = session.disconnected_rx();
     drop(tokio::spawn(async move {
         loop {
+            if *disconnected.borrow() {
+                break;
+            }
             tokio::select! {
                 biased;
                 _ = disconnected.changed() => {

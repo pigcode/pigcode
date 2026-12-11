@@ -2054,6 +2054,15 @@
             }
           ]
         },
+        "seq": {
+          "description": "Monotonic Host-assigned storage sequence (`rowid`) preserving exact insertion order even\nwhen multiple messages share the same millisecond timestamp.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "text": {
           "type": "string"
         }
@@ -4933,6 +4942,11 @@
         },
         "hostId": {
           "$ref": "#/$defs/HostId"
+        },
+        "isArchivedTopic": {
+          "default": false,
+          "description": "`true` when this archived entry originated as a rotated Bot main conversation topic\n(`bot.topic.new`) rather than a parallel side task.",
+          "type": "boolean"
         },
         "projectId": {
           "anyOf": [

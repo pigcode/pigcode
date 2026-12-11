@@ -569,10 +569,13 @@ pub fn build_codex_command(binary: &Path, args: &[String], config: &AgentLaunchC
     cmd
 }
 
-/// Fingerprint-scoped cache for `codex app-server` `model/list` + `account/read` probes.
+/// Fingerprint-scoped cache for `codex app-server` `model/list` + `account/read` probes,
+/// with per-key single-flight serialization so concurrent `detect_codex` and
+/// `list_codex_models` calls never spawn duplicate `codex app-server` subprocesses.
 #[derive(Debug, Default, Clone)]
 pub struct CodexProbeCache {
     entries: Arc<Mutex<HashMap<String, CachedProbeEntry>>>,
+    in_flight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -656,10 +659,57 @@ impl CodexProbeCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.clear();
     }
+
+    fn key_gate(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() > 64 {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            guard
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Returns a fresh cached snapshot or executes `probe` once under a per-key async lock,
+    /// coalescing concurrent cold-cache callers (`detect_codex` + `list_codex_models`).
+    pub async fn get_or_probe_with<F, Fut, E>(
+        &self,
+        key: String,
+        probe: F,
+    ) -> Option<CodexAppServerProbeSnapshot>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<CodexAppServerProbeSnapshot, E>>,
+    {
+        if let Some(cached) = self.get(&key) {
+            return Some(cached);
+        }
+        let gate = self.key_gate(&key);
+        let _permit = gate.lock().await;
+        if let Some(cached) = self.get(&key) {
+            return Some(cached);
+        }
+        match probe().await {
+            Ok(snap) => {
+                let positive = !snap.models.is_empty();
+                self.insert(key, snap.clone(), positive);
+                Some(snap)
+            }
+            Err(_) => {
+                self.insert(key, CodexAppServerProbeSnapshot::default(), false);
+                None
+            }
+        }
+    }
 }
 
 /// Full detection flow: resolves `codex` binary, reads `codex --version`, and queries
-/// `codex app-server` (`account/read` + `model/list`, cached by account fingerprint).
+/// `codex app-server` (`account/read` + `model/list`, cached + single-flight by account fingerprint).
 pub async fn detect_codex(
     config: &AgentLaunchConfig,
     cache: &CodexProbeCache,
@@ -679,20 +729,13 @@ pub async fn detect_codex(
         }
     };
 
-    let version = probe_codex_version(&binary, config, detect_timeout).await;
     let cache_key = CodexProbeCache::cache_key(&binary, config);
-    let snapshot = if let Some(cached) = cache.get(&cache_key) {
-        Some(cached)
-    } else {
-        match probe_codex_app_server(&binary, config, probe_timeout).await {
-            Ok(snap) => {
-                let positive = !snap.models.is_empty();
-                cache.insert(cache_key, snap.clone(), positive);
-                Some(snap)
-            }
-            Err(_) => None,
-        }
-    };
+    let (version, snapshot) = tokio::join!(
+        probe_codex_version(&binary, config, detect_timeout),
+        cache.get_or_probe_with(cache_key, || {
+            probe_codex_app_server(&binary, config, probe_timeout)
+        })
+    );
 
     let version_final = version.or_else(|| {
         snapshot
@@ -710,8 +753,8 @@ pub async fn detect_codex(
     }
 }
 
-/// Lists models for Codex via cached `codex app-server` `model/list`, falling back to
-/// [`fallback_codex_models`] if the live probe returns empty or errors.
+/// Lists models for Codex via cached + single-flight `codex app-server` `model/list`, falling back
+/// to [`fallback_codex_models`] if the live probe returns empty or errors.
 pub async fn list_codex_models(
     config: &AgentLaunchConfig,
     cache: &CodexProbeCache,
@@ -720,29 +763,16 @@ pub async fn list_codex_models(
     let binary = resolve_codex_binary(config)?.path;
     let cache_key = CodexProbeCache::cache_key(&binary, config);
 
-    if let Some(cached) = cache.get(&cache_key) {
-        if !cached.models.is_empty() {
-            return Ok(cached.models);
-        }
-        return Ok(fallback_codex_models());
+    if let Some(snap) = cache
+        .get_or_probe_with(cache_key, || {
+            probe_codex_app_server(&binary, config, probe_timeout)
+        })
+        .await
+        && !snap.models.is_empty()
+    {
+        return Ok(snap.models);
     }
-
-    match probe_codex_app_server(&binary, config, probe_timeout).await {
-        Ok(snap) => {
-            let positive = !snap.models.is_empty();
-            let models = if positive {
-                snap.models.clone()
-            } else {
-                fallback_codex_models()
-            };
-            cache.insert(cache_key, snap, positive);
-            Ok(models)
-        }
-        Err(_) => {
-            cache.insert(cache_key, CodexAppServerProbeSnapshot::default(), false);
-            Ok(fallback_codex_models())
-        }
-    }
+    Ok(fallback_codex_models())
 }
 
 /// Re-exported grace constant so tests stay aligned with process-tree cleanup defaults.
@@ -825,5 +855,44 @@ mod tests {
         assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
         assert_eq!(models[0].efforts.len(), 2);
         assert_eq!(models[1].id, "m-secondary");
+    }
+
+    #[tokio::test]
+    async fn probe_cache_coalesces_concurrent_cold_cache_probes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = CodexProbeCache::new();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let inv1 = Arc::clone(&invocations);
+        let inv2 = Arc::clone(&invocations);
+
+        let (a, b) = tokio::join!(
+            cache.get_or_probe_with("same-key".to_owned(), move || async move {
+                inv1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok::<_, ()>(CodexAppServerProbeSnapshot {
+                    user_agent: Some("codex-cli 0.175.0".to_owned()),
+                    auth: None,
+                    models: fallback_codex_models(),
+                })
+            }),
+            cache.get_or_probe_with("same-key".to_owned(), move || async move {
+                inv2.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok::<_, ()>(CodexAppServerProbeSnapshot {
+                    user_agent: Some("codex-cli 0.175.0".to_owned()),
+                    auth: None,
+                    models: fallback_codex_models(),
+                })
+            })
+        );
+
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            1,
+            "concurrent cold-cache probes for the same key must execute only once"
+        );
+        assert!(a.is_some());
+        assert!(b.is_some());
     }
 }

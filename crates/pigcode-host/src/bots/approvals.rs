@@ -16,8 +16,8 @@ use super::policy::{
 };
 use super::{BotError, BotRunRequest, BotService};
 use crate::agents::{
-    ApprovalPolicyDecision, ApprovalRequest, BoxFuture, MCP_SERVER_NAME, McpToolEffect,
-    McpToolHandler, McpToolOutput, RunApprovalPolicy, ToolCallContext,
+    ApprovalPolicyDecision, ApprovalRequest, BoxFuture, McpToolEffect, McpToolHandler,
+    McpToolOutput, RunApprovalPolicy, ToolCallContext,
 };
 use crate::storage::bot_approvals::{APPROVAL_ALLOWED_OPTION, ToolApprovalClaim};
 use crate::storage::{
@@ -1491,10 +1491,15 @@ impl RunApprovalPolicy for BotRunApprovalPolicy {
     ) -> BoxFuture<'a, ApprovalPolicyDecision> {
         Box::pin(async move {
             let normalized = request.payload.tool_name.trim().to_ascii_lowercase();
-            let bridge_prefix = format!("mcp__{MCP_SERVER_NAME}__");
-            if let Some(suffix) = normalized.strip_prefix(&bridge_prefix)
-                && BUILTIN_BOT_TOOL_NAMES.contains(&suffix)
-            {
+            let builtin_bot_tool = normalized
+                .strip_prefix("mcp__")
+                .and_then(|rest| rest.split_once("__"))
+                .and_then(|(server, suffix)| {
+                    (crate::agents::codex::is_codex_builtin_mcp_bridge_server_name(server)
+                        && BUILTIN_BOT_TOOL_NAMES.contains(&suffix))
+                    .then_some(suffix)
+                });
+            if let Some(suffix) = builtin_bot_tool {
                 if (self.initiator == InitiatorKind::Handoff || self.handoff_depth > 0)
                     && HANDOFF_STRIPPED_BOT_TOOLS.contains(&suffix)
                 {

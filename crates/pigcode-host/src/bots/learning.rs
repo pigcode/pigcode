@@ -107,6 +107,83 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     out
 }
 
+/// Returns `true` when `line` expresses an explicit one-turn / ephemeral task constraint
+/// (e.g., `"只回复这次的测试回执，不要调用工具"`, `"don't call tools this time"`).
+fn has_ephemeral_turn_scope(line: &str, lower: &str) -> bool {
+    const ZH_EPHEMERAL: &[&str] = &[
+        "这次",
+        "本次",
+        "这轮",
+        "本轮",
+        "这一轮",
+        "当前这轮",
+        "这条消息",
+        "只回复",
+        "仅回复",
+        "只输出",
+        "仅输出",
+        "只返回",
+        "仅返回",
+        "临时",
+        "先别",
+        "先不要",
+        "测试回执",
+        "不要调用工具",
+        "别调用工具",
+        "不要使用工具",
+        "不要运行工具",
+    ];
+    const EN_EPHEMERAL: &[&str] = &[
+        "this time",
+        "for this turn",
+        "this turn",
+        "for now",
+        "just reply",
+        "only reply",
+        "just output",
+        "only output",
+        "temporarily",
+        "one-off",
+        "one off",
+        "do not call tools",
+        "don't call tools",
+        "no tool calls",
+    ];
+    ZH_EPHEMERAL.iter().any(|k| line.contains(k)) || EN_EPHEMERAL.iter().any(|k| lower.contains(k))
+}
+
+/// Returns `true` when `line` contains an explicit long-term / recurring intent cue rather than
+/// an ordinary single-turn instruction (`不要`, `优先`, `默认`, `务必` alone are NOT sufficient).
+fn has_explicit_durable_memory_intent(line: &str, lower: &str) -> (bool, bool) {
+    let explicit_save = line.contains("记住")
+        || lower.starts_with("remember ")
+        || lower.starts_with("remember:")
+        || lower.starts_with("remember,")
+        || lower.contains("please remember")
+        || lower.contains("remember to ")
+        || lower.contains("remember that ");
+    let explicit_recurring = line.contains("以后")
+        || line.contains("今后")
+        || line.contains("往后")
+        || line.contains("每次")
+        || line.contains("总是")
+        || line.contains("一直")
+        || line.contains("长期")
+        || line.contains("始终")
+        || line.contains("从现在开始")
+        || line.contains("后续都")
+        || line.contains("之后都")
+        || line.contains("默认都")
+        || lower.contains("always ")
+        || lower.contains("from now on")
+        || lower.contains("in the future")
+        || lower.contains("in future")
+        || lower.contains("every time")
+        || lower.contains("going forward")
+        || lower.contains("as a rule");
+    (explicit_save, explicit_save || explicit_recurring)
+}
+
 /// Extracts durable preference / directive statements from a user message.
 fn extract_memory_candidates_from_user_text(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -116,22 +193,14 @@ fn extract_memory_candidates_from_user_text(raw: &str) -> Vec<String> {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        let is_directive = trimmed.contains("记住")
-            || trimmed.contains("以后")
-            || trimmed.contains("每次")
-            || trimmed.contains("务必")
-            || trimmed.contains("不要")
-            || trimmed.contains("禁止")
-            || trimmed.contains("优先")
-            || trimmed.contains("默认")
-            || lower.contains("remember")
-            || lower.contains("always ")
-            || lower.contains("never ")
-            || lower.contains("prefer ")
-            || lower.contains("make sure ")
-            || lower.contains("do not ")
-            || lower.contains("don't ");
-        if !is_directive {
+        let (explicit_save, has_durable_intent) =
+            has_explicit_durable_memory_intent(trimmed, &lower);
+        if !has_durable_intent {
+            continue;
+        }
+        // Single-turn output format / tool constraints never belong in long-term MEMORY.md unless
+        // the user explicitly wrote a save command like `"请记住：..."` / `"remember: ..."`.
+        if !explicit_save && has_ephemeral_turn_scope(trimmed, &lower) {
             continue;
         }
         let cleaned = trimmed
@@ -1146,6 +1215,45 @@ mod tests {
         assert!(contains_likely_secret(
             "记住：发到 https://hooks.slack.com/services/T1/B2/SECRETTOKEN"
         ));
+    }
+
+    #[test]
+    fn memory_extractor_rejects_ephemeral_turn_constraints_and_keeps_explicit_durable_intent() {
+        // Real on-device false positives from PR #6 review: one-shot output/tool instructions MUST
+        // NOT enter the long-term MEMORY.md review queue.
+        let one_shot_prompts = [
+            "只回复这次的测试回执，不要调用工具",
+            "不要调用工具，直接告诉我当前时间",
+            "本次优先检查 auth.rs，不要修改其他文件",
+            "默认按上面的格式只输出 JSON",
+            "务必在 5 分钟内给我回复这次排查结果",
+            "don't call tools for this turn, just reply OK",
+            "do not run cargo test this time",
+            "prefer checking Cargo.toml first on this turn",
+        ];
+        for prompt in one_shot_prompts {
+            assert!(
+                extract_memory_candidates_from_user_text(prompt).is_empty(),
+                "P2-9: ephemeral turn prompt must NOT trigger MEMORY.md proposal: `{prompt}`"
+            );
+        }
+
+        // Explicit durable / recurring preferences MUST still be extracted for human review.
+        let durable_prompts = [
+            "以后每次回复都使用中文并给出文件路径链接",
+            "请记住：提交代码前先运行 cargo clippy --workspace -- -D warnings",
+            "从现在开始，所有脚本默认都使用 zsh 语法",
+            "Please remember to use pnpm instead of npm in this repo",
+            "From now on always include unit tests for parser fixes",
+        ];
+        for prompt in durable_prompts {
+            let extracted = extract_memory_candidates_from_user_text(prompt);
+            assert_eq!(
+                extracted.len(),
+                1,
+                "P2-9: durable preference must enter MEMORY.md review: `{prompt}`"
+            );
+        }
     }
 
     #[test]

@@ -2119,6 +2119,24 @@ impl RunScheduler {
             })
     }
 
+    /// Returns `true` if the specific `run_id` is currently reserved, queued, or actively running
+    /// in this scheduler (including runs paused on an interactive approval waiter).
+    pub(crate) fn is_run_active_or_queued(&self, run_id: &RunId) -> bool {
+        let guard = self
+            .inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.running_runs.contains_key(run_id)
+            || guard.busy_threads.values().any(|rid| rid == run_id)
+            || guard.reserved_threads.values().any(|rid| rid == run_id)
+            || guard.queued.iter().any(|q| q.job.run_id == *run_id)
+            || guard
+                .completions
+                .get(run_id)
+                .is_some_and(|tx| tx.borrow().is_none())
+    }
+
     async fn dispose_stopped_sessions(&self, stopped: &[(String, String)]) {
         for (agent_id, host_session_id) in stopped {
             if let Some(adapter) = self.inner.registry.get(agent_id)

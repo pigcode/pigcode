@@ -126,8 +126,13 @@ pub async fn detect_claude(config: &AgentLaunchConfig, timeout: Duration) -> Age
     };
 
     let version_args = vec!["--version".to_owned()];
-    let version_probe = match run_probe_command(&binary_path, &version_args, config, timeout).await
-    {
+    let auth_args = vec!["auth".to_owned(), "status".to_owned()];
+    let (version_res, auth_res) = tokio::join!(
+        run_probe_command(&binary_path, &version_args, config, timeout),
+        run_probe_command(&binary_path, &auth_args, config, timeout)
+    );
+
+    let version_probe = match version_res {
         Ok(output) => output,
         Err(reason) => {
             return AgentDetection {
@@ -156,9 +161,7 @@ pub async fn detect_claude(config: &AgentLaunchConfig, timeout: Duration) -> Age
     let version = parse_version_output(&version_probe.stdout)
         .or_else(|| parse_version_output(&version_probe.stderr));
 
-    let auth_args = vec!["auth".to_owned(), "status".to_owned()];
-    let (auth, auth_note) = match run_probe_command(&binary_path, &auth_args, config, timeout).await
-    {
+    let (auth, auth_note) = match auth_res {
         Ok(output) => {
             // Note: `claude auth status` may exit non-zero when `loggedIn: false` while still
             // writing valid JSON to stdout; always attempt JSON parsing first.

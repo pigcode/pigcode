@@ -61,7 +61,13 @@ impl DesktopState {
                 self.bots
                     .bot_detail_last_applied_gen
                     .retain(|(hid, bid), _| hid != &host_id || retained_ids.contains(bid));
+                let prev_draft_key = self
+                    .bots
+                    .active_draft_key
+                    .clone()
+                    .or_else(|| self.current_bot_draft_key());
                 self.store.bots_mut().set_host_bots(&host_id, result);
+                self.reconcile_bot_active_draft_binding(prev_draft_key);
                 self.reconcile_home_schedules_after_bot_list(&host_id);
                 // P1 #29: Hydrate pending Auto-Learning proposals for all Bots on this host so
                 // left-rail badge, list filter, and row counts are accurate immediately on launch.
@@ -132,21 +138,14 @@ impl DesktopState {
                         .bot_detail_last_applied_gen
                         .insert(key, request_gen);
                 }
+                let prev_draft_key = self
+                    .bots
+                    .active_draft_key
+                    .clone()
+                    .or_else(|| self.current_bot_draft_key());
                 self.store.bots_mut().set_bot_detail(&host_id, detail);
+                self.reconcile_bot_active_draft_binding(prev_draft_key);
                 self.sync_bot_identity_edits_from_store(false);
-                if let Some(active_key) = self.current_bot_draft_key()
-                    && self.bots.active_draft_key.as_ref() != Some(&active_key)
-                {
-                    if self.bots.chat_composer_edit.text.is_empty()
-                        && self.bots.composer_images.is_empty()
-                        && self.bots.composer_skills.is_empty()
-                        && self.bots.reply_quote.is_none()
-                    {
-                        self.load_bot_thread_draft(&active_key);
-                    } else {
-                        self.bots.active_draft_key = Some(active_key);
-                    }
-                }
             }
             BridgeEvent::BotCreated {
                 host_id,
@@ -1132,6 +1131,9 @@ impl DesktopState {
         self.bots
             .pending_bot_sends
             .retain(|_, snap| &snap.host_id != host_id);
+        self.bots
+            .failed_bot_sends
+            .retain(|(hid, _, _), _| hid != host_id);
         self.bots
             .queued_messages
             .retain(|(hid, _), _| hid != host_id);
@@ -3035,17 +3037,92 @@ impl DesktopState {
         changed
     }
 
+    /// Reconciles `bots.active_draft_key` after a Bot summary/detail update (for example a remote
+    /// `bot.topic.new` rotating `home_thread_id` while Desktop was editing the old main topic):
+    /// saves the composer draft under the OLD topic key before rebinding & loading the NEW topic's
+    /// draft so unsent old text can never leak into or be submitted onto the brand-new topic.
+    pub(crate) fn reconcile_bot_active_draft_binding(
+        &mut self,
+        prev_key: Option<(HostId, BotId, ThreadId)>,
+    ) {
+        let Some(new_key) = self.current_bot_draft_key() else {
+            return;
+        };
+        let bound_key = self.bots.active_draft_key.clone().or(prev_key);
+        if bound_key.as_ref() == Some(&new_key) {
+            self.bots.active_draft_key = Some(new_key);
+            return;
+        }
+        if let Some(old_key) = bound_key
+            && old_key.0 == new_key.0
+            && old_key.1 == new_key.1
+            && old_key.2 != new_key.2
+        {
+            self.bots.active_draft_key = Some(old_key);
+            self.save_active_bot_thread_draft();
+            self.load_bot_thread_draft(&new_key);
+            self.bots.chat_stick_bottom = true;
+            self.bots.highlighted_message_key = None;
+            if self.host_bridge.is_some() {
+                self.send_bridge(BridgeCommand::ThreadOpen {
+                    host_id: new_key.0.clone(),
+                    thread_id: new_key.2.clone(),
+                    after_seq: None,
+                });
+                self.send_bridge(BridgeCommand::BotTaskList {
+                    host_id: new_key.0.clone(),
+                    bot_id: new_key.1.clone(),
+                    include_archived: true,
+                });
+            }
+            self.persist_ui_prefs();
+            return;
+        }
+        // Initial hydration binding when `active_draft_key` was unset before bots loaded.
+        if self.bots.chat_composer_edit.text.is_empty()
+            && self.bots.composer_images.is_empty()
+            && self.bots.composer_skills.is_empty()
+            && self.bots.reply_quote.is_none()
+        {
+            self.load_bot_thread_draft(&new_key);
+        } else {
+            self.bots.active_draft_key = Some(new_key);
+        }
+    }
+
     /// Restores a failed Bot send snapshot (`text + quote + skills + images`) back to its original
-    /// `(host_id, bot_id, thread_id)` without ever overwriting a newer user draft or leaking into
-    /// another thread.
+    /// `(host_id, bot_id, thread_id)` without ever overwriting a newer user draft, clobbering
+    /// earlier preserved failures, or leaking into another thread.
     pub fn restore_failed_bot_send(&mut self, snap: crate::bots_types::BotPendingSendSnapshot) {
         let key = (
             snap.host_id.clone(),
             snap.bot_id.clone(),
             snap.thread_id.clone(),
         );
+        let has_existing_failed = self
+            .bots
+            .failed_bot_sends
+            .get(&key)
+            .is_some_and(|list| !list.is_empty());
         let is_active = self.bots.selected_channel.is_none()
             && self.current_bot_draft_key().as_ref() == Some(&key);
+
+        let push_failed = |state: &mut Self, snap: crate::bots_types::BotPendingSendSnapshot| {
+            let entry = state.bots.failed_bot_sends.entry(key.clone()).or_default();
+            if let Some(existing) = entry
+                .iter_mut()
+                .find(|s| snap.send_id != 0 && s.send_id == snap.send_id)
+            {
+                *existing = snap;
+            } else {
+                entry.push(snap);
+            }
+        };
+
+        if has_existing_failed {
+            push_failed(self, snap);
+            return;
+        }
 
         if is_active {
             let active_empty = self.bots.chat_composer_edit.text.trim().is_empty()
@@ -3067,7 +3144,7 @@ impl DesktopState {
                 self.save_active_bot_thread_draft();
                 self.persist_ui_prefs();
             } else {
-                self.bots.failed_bot_sends.insert(key, snap);
+                push_failed(self, snap);
             }
         } else {
             let saved_empty = self
@@ -3087,17 +3164,37 @@ impl DesktopState {
                 );
                 self.persist_ui_prefs();
             } else {
-                self.bots.failed_bot_sends.insert(key, snap);
+                push_failed(self, snap);
             }
         }
     }
 
-    /// Retries a preserved failed Bot send payload directly onto its original target thread
-    /// without disturbing the user's current composer draft.
-    pub fn retry_failed_bot_send(&mut self, host_id: HostId, bot_id: BotId, thread_id: ThreadId) {
+    /// Retries a specific preserved failed Bot send payload (`send_id`) directly onto its original
+    /// target thread without disturbing the user's current composer draft or other failed items.
+    pub fn retry_failed_bot_send(
+        &mut self,
+        host_id: HostId,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        send_id: u64,
+    ) {
         let key = (host_id.clone(), bot_id.clone(), thread_id.clone());
-        let Some(snap) = self.bots.failed_bot_sends.remove(&key) else {
-            return;
+        let snap = {
+            let Some(list) = self.bots.failed_bot_sends.get_mut(&key) else {
+                return;
+            };
+            let pos = list
+                .iter()
+                .position(|s| s.send_id == send_id)
+                .or_else(|| (!list.is_empty()).then_some(0));
+            let Some(idx) = pos else {
+                return;
+            };
+            let item = list.remove(idx);
+            if list.is_empty() {
+                self.bots.failed_bot_sends.remove(&key);
+            }
+            item
         };
         let text = if let Some(ref quote) = snap.reply_quote {
             let clean_quote = quote.preview.replace('\n', " ");
@@ -3120,10 +3217,22 @@ impl DesktopState {
         );
     }
 
-    pub fn dismiss_failed_bot_send(&mut self, host_id: HostId, bot_id: BotId, thread_id: ThreadId) {
-        self.bots
-            .failed_bot_sends
-            .remove(&(host_id, bot_id, thread_id));
+    pub fn dismiss_failed_bot_send(
+        &mut self,
+        host_id: HostId,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        send_id: u64,
+    ) {
+        let key = (host_id, bot_id, thread_id);
+        if let Some(list) = self.bots.failed_bot_sends.get_mut(&key) {
+            if let Some(idx) = list.iter().position(|s| s.send_id == send_id) {
+                list.remove(idx);
+            }
+            if list.is_empty() {
+                self.bots.failed_bot_sends.remove(&key);
+            }
+        }
     }
 
     /// Selects a Bot, preserves per-thread & per-channel drafts, resets transient popovers, loads
@@ -3842,6 +3951,7 @@ impl DesktopState {
                     project_id: None,
                     worktree_id: None,
                     routine_id: None,
+                    is_archived_topic: true,
                     unread: false,
                     updated_at: now.clone(),
                 };
@@ -4867,6 +4977,7 @@ impl DesktopState {
                     .use_worktree
                     .then(|| WorktreeId(format!("wt_{}", uuid::Uuid::new_v4().simple()))),
                 routine_id: None,
+                is_archived_topic: false,
                 unread: false,
                 updated_at: chrono::Utc::now().to_rfc3339(),
             };
@@ -5559,6 +5670,7 @@ impl DesktopState {
                     project_id: Some(ProjectId("proj_pigcode".into())),
                     worktree_id: Some(WorktreeId("wt_bot_clippy".into())),
                     routine_id: None,
+                    is_archived_topic: false,
                     unread: true,
                     updated_at: "2026-12-06T09:36:00.000Z".into(),
                 },
@@ -5572,6 +5684,7 @@ impl DesktopState {
                     project_id: Some(ProjectId("proj_pigcode".into())),
                     worktree_id: None,
                     routine_id: None,
+                    is_archived_topic: false,
                     unread: false,
                     updated_at: "2026-12-06T09:10:00.000Z".into(),
                 },
@@ -5585,6 +5698,7 @@ impl DesktopState {
                     project_id: Some(ProjectId("proj_pigcode".into())),
                     worktree_id: None,
                     routine_id: None,
+                    is_archived_topic: false,
                     unread: false,
                     updated_at: "2026-12-04T18:20:00.000Z".into(),
                 },
@@ -6043,6 +6157,7 @@ impl DesktopState {
                     handoff_depth: 0,
                     run_id: None,
                     dispatches: Vec::new(),
+                    seq: Some(1),
                     created_at: "2026-12-06T09:48:00.000Z".into(),
                 },
                 BotChannelMessage {
@@ -6057,6 +6172,7 @@ impl DesktopState {
                     handoff_depth: 1,
                     run_id: None,
                     dispatches: Vec::new(),
+                    seq: Some(2),
                     created_at: "2026-12-06T09:49:12.000Z".into(),
                 },
                 BotChannelMessage {
@@ -6071,6 +6187,7 @@ impl DesktopState {
                     handoff_depth: 2,
                     run_id: None,
                     dispatches: Vec::new(),
+                    seq: Some(3),
                     created_at: "2026-12-06T09:50:05.000Z".into(),
                 },
             ],

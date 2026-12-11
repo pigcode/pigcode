@@ -25,7 +25,7 @@ use crate::agents::delegation::{
     TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK, TOOL_ORCHESTRATOR_CAPABILITIES,
     TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS,
 };
-use crate::agents::mcp_bridge::{BUILTIN_TOOL_THREAD_READ, MCP_SERVER_NAME};
+use crate::agents::mcp_bridge::BUILTIN_TOOL_THREAD_READ;
 use crate::storage::{
     ItemAttribution, NewPendingRequest, NewThreadEvent, PendingRequestStatus, RunStatusUpdate,
     StorageError, StorageHandle,
@@ -56,17 +56,32 @@ const DELEGATION_AUTO_APPROVE_TOOLS: &[&str] = &[
 ];
 
 /// Returns `true` if `tool_name` refers specifically to Pigcode's built-in read-only `thread_read`
-/// tool (exact `thread_read`, canonical `mcp__pigcode-mcp-bridge__thread_read`, or legacy reserved
-/// `mcp__pigcode__thread_read` — never third-party `*__thread_read`).
+/// tool (exact `thread_read`, canonical `mcp__pigcode-mcp-bridge__thread_read`, isolated Codex
+/// alias `mcp__pigcode_bot_pigcode-mcp-bridge__thread_read` / `mcp__pigcode_mcp_pigcode-mcp-bridge__thread_read`,
+/// or legacy reserved `mcp__pigcode__thread_read` — never third-party `*__thread_read`).
 #[must_use]
 pub fn is_thread_read_auto_approved_tool(tool_name: &str) -> bool {
     let normalized = tool_name.trim().to_ascii_lowercase();
-    normalized == BUILTIN_TOOL_THREAD_READ
-        || normalized == format!("mcp__{MCP_SERVER_NAME}__{BUILTIN_TOOL_THREAD_READ}")
-        || normalized == format!("mcp__pigcode__{BUILTIN_TOOL_THREAD_READ}")
-        || normalized == format!("{MCP_SERVER_NAME}__{BUILTIN_TOOL_THREAD_READ}")
-        || normalized == format!("{MCP_SERVER_NAME}.{BUILTIN_TOOL_THREAD_READ}")
-        || normalized == format!("{MCP_SERVER_NAME}/{BUILTIN_TOOL_THREAD_READ}")
+    if normalized == BUILTIN_TOOL_THREAD_READ {
+        return true;
+    }
+    if let Some((server, tool)) = normalized
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        && tool == BUILTIN_TOOL_THREAD_READ
+        && crate::agents::codex::is_codex_builtin_mcp_bridge_server_name(server)
+    {
+        return true;
+    }
+    for sep in ["__", ".", "/"] {
+        if let Some((server, tool)) = normalized.split_once(sep)
+            && tool == BUILTIN_TOOL_THREAD_READ
+            && crate::agents::codex::is_codex_builtin_mcp_bridge_server_name(server)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `true` if `tool_name` refers specifically to one of Pigcode's cross-agent delegation

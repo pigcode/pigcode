@@ -736,6 +736,11 @@ impl DesktopState {
                 self.bots.starting_new_topic = false;
                 match result {
                     Ok(res) => {
+                        let prev_draft_key = self
+                            .bots
+                            .active_draft_key
+                            .clone()
+                            .or_else(|| self.current_bot_draft_key());
                         let archived_prev = res.archived_topic.is_some();
                         let new_tid = res.home_thread_id.clone();
                         if let Some(archived) = res.archived_topic {
@@ -754,15 +759,19 @@ impl DesktopState {
                         if self.bots.selected_bot.as_ref()
                             == Some(&(host_id.clone(), bot_id.clone()))
                         {
+                            let new_key = (host_id.clone(), bot_id.clone(), new_tid.clone());
+                            if let Some(old_key) = prev_draft_key
+                                && old_key != new_key
+                            {
+                                self.bots.active_draft_key = Some(old_key);
+                                self.save_active_bot_thread_draft();
+                            }
                             self.bots.active_side_thread_id = None;
                             self.bot_workbench = None;
                             self.bots.chat_stick_bottom = true;
                             self.bots.highlighted_message_key = None;
-                            self.load_bot_thread_draft(&(
-                                host_id.clone(),
-                                bot_id.clone(),
-                                new_tid.clone(),
-                            ));
+                            self.load_bot_thread_draft(&new_key);
+                            self.persist_ui_prefs();
                             if self.host_bridge.is_some() {
                                 self.send_bridge(BridgeCommand::ThreadOpen {
                                     host_id,
@@ -813,6 +822,21 @@ impl DesktopState {
             return;
         };
 
+        // P1-5 defense-in-depth: if the live composer was still bound to an earlier thread/topic
+        // (for instance during a remote `bot.topic.new` race), save it back to the old topic and
+        // rebind to the new topic instead of silently submitting the old draft into the new topic.
+        let target_key = (host_id.clone(), bot_id.clone(), thread_id.clone());
+        if let Some(bound_key) = self.bots.active_draft_key.clone()
+            && bound_key != target_key
+        {
+            self.save_active_bot_thread_draft();
+            self.load_bot_thread_draft(&target_key);
+            self.persist_ui_prefs();
+            self.show_toast("检测到话题已切换，原草稿已自动保存到旧话题，未误发到新话题");
+            return;
+        }
+        self.bots.active_draft_key = Some(target_key.clone());
+
         let saved_quote = self.bots.reply_quote.take();
         let text = if let Some(ref quote) = saved_quote {
             let clean_quote = quote.preview.replace('\n', " ");
@@ -844,9 +868,6 @@ impl DesktopState {
         self.bots.chat_composer_edit.replace_text("");
         self.bots
             .thread_drafts
-            .remove(&(host_id.clone(), bot_id.clone(), thread_id.clone()));
-        self.bots
-            .failed_bot_sends
             .remove(&(host_id.clone(), bot_id.clone(), thread_id.clone()));
         self.bots.chat_stick_bottom = true;
         self.close_all_bot_popovers();
@@ -1034,6 +1055,7 @@ impl DesktopState {
             self.bots.pending_bot_sends.insert(
                 local_send_id,
                 crate::bots_types::BotPendingSendSnapshot {
+                    send_id: local_send_id,
                     host_id: host_id.clone(),
                     bot_id,
                     thread_id: thread_id.clone(),
@@ -2628,22 +2650,11 @@ impl DesktopState {
         let active_explicit: Vec<BotId> = if text.is_empty() {
             Vec::new()
         } else {
-            self.bots
-                .channel_explicit_mentions
-                .iter()
-                .filter(|bid| {
-                    member_bots.iter().any(|b| {
-                        &b.id == *bid
-                            && (text
-                                .to_lowercase()
-                                .contains(&format!("@{}", b.name.to_lowercase()))
-                                || text
-                                    .to_lowercase()
-                                    .contains(&format!("@{}", b.slug.to_lowercase())))
-                    })
-                })
-                .cloned()
-                .collect()
+            pigcode_host::bots::channels::filter_valid_explicit_mentions(
+                text,
+                &roster,
+                &self.bots.channel_explicit_mentions,
+            )
         };
         let mentioned =
             pigcode_host::bots::channels::resolve_channel_mentions(text, &roster, &active_explicit);
@@ -2672,20 +2683,26 @@ impl DesktopState {
         if text.is_empty() || self.bots.channel_sending.contains(&busy_key) {
             return;
         }
-        // Keep only explicit Bot IDs whose `@name` or `@slug` is still present in the text.
-        let lower_text = text.to_lowercase();
-        let explicit_mention_bot_ids: Vec<BotId> = self
-            .bots
-            .channel_explicit_mentions
-            .iter()
-            .filter(|bid| {
-                self.store.bots().bot(&host_id, bid).is_some_and(|b| {
-                    lower_text.contains(&format!("@{}", b.name.to_lowercase()))
-                        || lower_text.contains(&format!("@{}", b.slug.to_lowercase()))
-                })
+        // Keep only explicit Bot IDs that still have an active, boundary-valid, unmasked `@name`
+        // or `@slug` mention span in `text` (matching Host's exact mention router).
+        let roster: Vec<(BotId, String, String)> = self
+            .store
+            .bots()
+            .channel(&host_id, &channel_id)
+            .map(|ch| {
+                ch.member_bot_ids
+                    .iter()
+                    .filter_map(|bid| self.store.bots().bot(&host_id, bid))
+                    .map(|b| (b.id.clone(), b.slug.clone(), b.name.clone()))
+                    .collect()
             })
-            .cloned()
-            .collect();
+            .unwrap_or_default();
+        let explicit_mention_bot_ids: Vec<BotId> =
+            pigcode_host::bots::channels::filter_valid_explicit_mentions(
+                &text,
+                &roster,
+                &self.bots.channel_explicit_mentions,
+            );
 
         self.bots.channel_composer_edit.replace_text("");
         self.bots.channel_explicit_mentions.clear();
@@ -2716,6 +2733,7 @@ impl DesktopState {
                 handoff_depth: 0,
                 run_id: None,
                 dispatches: Vec::new(),
+                seq: None,
                 created_at: chrono::Utc::now().to_rfc3339(),
             };
             self.store.bots_mut().apply_event(

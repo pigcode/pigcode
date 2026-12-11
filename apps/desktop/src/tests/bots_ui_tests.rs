@@ -1010,6 +1010,7 @@ fn bots_c4_switching_bots_clears_state_and_ignores_stale_rpc_results() {
             project_id: None,
             worktree_id: None,
             routine_id: None,
+            is_archived_topic: false,
             unread: false,
             updated_at: "2026-12-06T10:01:00Z".into(),
         }),
@@ -1546,7 +1547,15 @@ fn bots_openbot_composer_add_menu_skills_chat_color_visual_routine_and_advanced_
     rt.update(|s, _| s.bots.busy_message_mode = RunningSendMode::Steer);
     rt.frame(0.0);
     assert_eq!(rt.state.bots.busy_message_mode, RunningSendMode::Steer);
-    rt.click("bot-advanced-clear-btn");
+    assert!(
+        rt.find("bot-advanced-clear-btn").is_none(),
+        "P2-3: conflicting `清空历史记录` button must be removed"
+    );
+    assert!(
+        rt.find("bot-advanced-compact-btn").is_some(),
+        "P2-3: explicit `压缩当前上下文` button must be rendered"
+    );
+    rt.click("bot-advanced-new-chat-btn");
     assert!(rt.find("bot-advanced-clear-confirm").is_some());
 }
 
@@ -5274,6 +5283,7 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
                     handoff_depth: 0,
                     run_id: None,
                     dispatches: Vec::new(),
+                    seq: Some(1),
                     created_at: "2026-12-10T13:00:00Z".into(),
                 },
                 dispatched_bot_ids: vec![bid.clone()],
@@ -5707,6 +5717,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                 project_id: None,
                 worktree_id: None,
                 routine_id: None,
+                is_archived_topic: false,
                 hold_reason: None,
                 unread: false,
                 updated_at: "2026-12-10T10:00:00Z".into(),
@@ -5736,6 +5747,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
     assert_eq!(state.bots.composer_skills.len(), 1);
 
     state.restore_failed_bot_send(BotPendingSendSnapshot {
+        send_id: 9001,
         host_id: hid.clone(),
         bot_id: bid.clone(),
         thread_id: home_tid.clone(),
@@ -5746,11 +5758,14 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
         error: Some("离线发送失败".into()),
     });
     assert_eq!(state.bots.chat_composer_edit.text, "主线程草稿");
-    assert!(state.bots.failed_bot_sends.contains_key(&(
-        hid.clone(),
-        bid.clone(),
-        home_tid.clone()
-    )));
+    assert_eq!(
+        state
+            .bots
+            .failed_bot_sends
+            .get(&(hid.clone(), bid.clone(), home_tid.clone()))
+            .map(Vec::len),
+        Some(1)
+    );
 
     state.toggle_bot_pin_message(
         hid.clone(),
@@ -5825,6 +5840,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                 project_id: None,
                 worktree_id: None,
                 routine_id: None,
+                is_archived_topic: true,
                 hold_reason: None,
                 unread: false,
                 updated_at: "2026-12-10T10:05:00Z".into(),
@@ -5945,6 +5961,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                     created_at: "2026-12-10T10:00:00Z".into(),
                     updated_at: "2026-12-10T10:00:05Z".into(),
                 }],
+                seq: Some(2),
                 created_at: "2026-12-10T10:00:00Z".into(),
             }],
             has_more: true,
@@ -5968,6 +5985,7 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
                 handoff_depth: 0,
                 run_id: None,
                 dispatches: Vec::new(),
+                seq: Some(1),
                 created_at: "2026-12-10T09:50:00Z".into(),
             }],
             has_more: false,
@@ -6018,4 +6036,414 @@ fn bots_review_fixes_bot01_to_bot10_desktop_ui_regressions() {
         bot_id: bid,
         title: None,
     };
+}
+
+#[test]
+fn bots_pr6_p1_4_p1_5_p2_4_desktop_regressions() {
+    use crate::bots_types::BotReplyQuote;
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+    use pigcode_protocol::{
+        BotChannelId, BotChannelSummary, BotId, HostEvent, RunId, SkillRef, ThreadEvent,
+        ThreadEventPayload, ThreadId,
+    };
+
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.open_bots_page();
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    state.host_bridge = Some(bridge);
+    state.live_mode = true;
+    while rx.try_recv().is_ok() {}
+    let take_run_start = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<BridgeCommand>| -> u64 {
+        while let Ok(cmd) = rx.try_recv() {
+            if let BridgeCommand::RunStart { local_send_id, .. } = cmd {
+                return local_send_id;
+            }
+        }
+        panic!("expected BridgeCommand::RunStart");
+    };
+    let take_channel_send =
+        |rx: &mut tokio::sync::mpsc::UnboundedReceiver<BridgeCommand>| -> pigcode_protocol::BotChannelSendParams {
+            while let Ok(cmd) = rx.try_recv() {
+                if let BridgeCommand::BotChannelSend { params, .. } = cmd {
+                    return params;
+                }
+            }
+            panic!("expected BridgeCommand::BotChannelSend");
+        };
+    let (hid, bid) = state.bots.selected_bot.clone().expect("selected bot");
+    let home_v1 = state
+        .store
+        .bots()
+        .bot(&hid, &bid)
+        .and_then(|b| b.home_thread_id.clone())
+        .expect("home_v1");
+
+    // -----------------------------------------------------------------------
+    // P1-4: Per-submission tracking & multi-failure preservation
+    // -----------------------------------------------------------------------
+    // 1. Submit A (with quote + skill) while bridge is connected.
+    state.bots.chat_composer_edit.replace_text("消息 A 待上传");
+    state.bots.reply_quote = Some(BotReplyQuote {
+        message_key: "m_1".into(),
+        author_name: "Bot".into(),
+        preview: "引用片段".into(),
+    });
+    state.bots.composer_skills.push(SkillRef {
+        id: "sk_a".into(),
+        name: "Skill A".into(),
+    });
+    state.send_bot_chat_message();
+    let cmd_a_id = take_run_start(&mut rx);
+    assert!(state.bots.pending_bot_sends.contains_key(&cmd_a_id));
+
+    // 2. A remote device (Mobile) posts a MessageUser + RunStarted on the SAME thread:
+    //    must NOT wipe out pending submission A!
+    state.apply_bridge_event(BridgeEvent::HostEvent {
+        host_id: hid.clone(),
+        event: HostEvent::ThreadEvent {
+            event: ThreadEvent {
+                seq: 900,
+                thread_id: home_v1.clone(),
+                run_id: Some(RunId("run_mobile_other".into())),
+                created_at: "2026-12-11T00:00:00Z".into(),
+                payload: ThreadEventPayload::MessageUser {
+                    text: "手机发来的消息".into(),
+                    attachments: Vec::new(),
+                    skill_refs: Vec::new(),
+                },
+            },
+        },
+    });
+    state.apply_bridge_event(BridgeEvent::HostEvent {
+        host_id: hid.clone(),
+        event: HostEvent::ThreadEvent {
+            event: ThreadEvent {
+                seq: 901,
+                thread_id: home_v1.clone(),
+                run_id: Some(RunId("run_mobile_other".into())),
+                created_at: "2026-12-11T00:00:01Z".into(),
+                payload: ThreadEventPayload::RunStarted {
+                    agent_id: Some("codex".into()),
+                    instance_id: None,
+                    model_id: None,
+                },
+            },
+        },
+    });
+    assert!(
+        state.bots.pending_bot_sends.contains_key(&cmd_a_id),
+        "P1-4: other device's MessageUser/RunStarted must NOT drop pending submission A"
+    );
+    // Complete the other device's run so the thread is idle for sending message B next.
+    state.apply_bridge_event(BridgeEvent::HostEvent {
+        host_id: hid.clone(),
+        event: HostEvent::ThreadEvent {
+            event: ThreadEvent {
+                seq: 902,
+                thread_id: home_v1.clone(),
+                run_id: Some(RunId("run_mobile_other".into())),
+                created_at: "2026-12-11T00:00:02Z".into(),
+                payload: ThreadEventPayload::RunCompleted {
+                    checkpoint_id: None,
+                },
+            },
+        },
+    });
+
+    // 3. User starts typing draft B while A fails -> A is preserved in failed_bot_sends (not overwriting B!).
+    state.bots.chat_composer_edit.replace_text("消息 B 新草稿");
+    state.apply_bridge_event(BridgeEvent::SendFailed {
+        local_id: cmd_a_id,
+        error: "上传附件超时".into(),
+    });
+    let key_v1 = (hid.clone(), bid.clone(), home_v1.clone());
+    assert_eq!(state.bots.chat_composer_edit.text, "消息 B 新草稿");
+    assert_eq!(
+        state.bots.failed_bot_sends.get(&key_v1).map(Vec::len),
+        Some(1)
+    );
+
+    // 4. User submits B -> B is accepted (SendAccepted) while A MUST remain in failed_bot_sends!
+    state.send_bot_chat_message();
+    let cmd_b_id = take_run_start(&mut rx);
+    assert_eq!(
+        state.bots.failed_bot_sends.get(&key_v1).map(Vec::len),
+        Some(1),
+        "P1-4: submitting message B must NOT delete previously failed message A"
+    );
+    state.apply_bridge_event(BridgeEvent::SendAccepted { local_id: cmd_b_id });
+    assert!(!state.bots.pending_bot_sends.contains_key(&cmd_b_id));
+    assert_eq!(
+        state.bots.failed_bot_sends.get(&key_v1).map(Vec::len),
+        Some(1)
+    );
+
+    // 5. User submits C which also fails -> BOTH A and C exist independently in failed_bot_sends!
+    state
+        .bots
+        .chat_composer_edit
+        .replace_text("消息 C 第二次失败");
+    state.send_bot_chat_message();
+    let cmd_c_id = take_run_start(&mut rx);
+    state.apply_bridge_event(BridgeEvent::SendFailed {
+        local_id: cmd_c_id,
+        error: "主机离线".into(),
+    });
+    let failed_list = state
+        .bots
+        .failed_bot_sends
+        .get(&key_v1)
+        .expect("both A and C preserved");
+    assert_eq!(failed_list.len(), 2);
+    assert_eq!(failed_list[0].raw_text, "消息 A 待上传");
+    assert!(failed_list[0].reply_quote.is_some());
+    assert_eq!(failed_list[0].skills.len(), 1);
+    assert_eq!(failed_list[1].raw_text, "消息 C 第二次失败");
+
+    // Dismissing A leaves C intact.
+    state.dismiss_failed_bot_send(hid.clone(), bid.clone(), home_v1.clone(), cmd_a_id);
+    let remaining = state.bots.failed_bot_sends.get(&key_v1).expect("C remains");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].send_id, cmd_c_id);
+
+    // -----------------------------------------------------------------------
+    // P1-5: Cross-device `bot.topic.new` rebinds composer before send
+    // -----------------------------------------------------------------------
+    state
+        .bots
+        .chat_composer_edit
+        .replace_text("旧话题未发草稿内容");
+    state.bots.active_draft_key = Some(key_v1.clone());
+    let home_v2 = ThreadId("th_remote_new_topic_v2".into());
+    let mut rotated_bot = state.store.bots().bot(&hid, &bid).expect("bot").clone();
+    rotated_bot.home_thread_id = Some(home_v2.clone());
+    state.apply_bridge_event(BridgeEvent::HostEvent {
+        host_id: hid.clone(),
+        event: HostEvent::BotChanged {
+            bot: rotated_bot,
+            removed: false,
+        },
+    });
+    assert_eq!(
+        state.bots.chat_composer_edit.text, "",
+        "P1-5: Desktop composer must switch to empty new-topic draft after remote bot.topic.new"
+    );
+    assert_eq!(
+        state.bots.active_draft_key,
+        Some((hid.clone(), bid.clone(), home_v2.clone()))
+    );
+    assert_eq!(
+        state
+            .bots
+            .thread_drafts
+            .get(&key_v1)
+            .map(|d| d.text.as_str()),
+        Some("旧话题未发草稿内容"),
+        "P1-5: old draft must be saved under old topic key so it can be recovered"
+    );
+
+    // Defense-in-depth fast-submit race: if active_draft_key still pointed to an older thread when
+    // Send is triggered, send_bot_chat_message MUST save & rebind instead of sending into new topic!
+    while rx.try_recv().is_ok() {}
+    state.bots.active_draft_key = Some(key_v1.clone());
+    state.bots.chat_composer_edit.replace_text("快手误触旧草稿");
+    state.send_bot_chat_message();
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(
+            !matches!(cmd, BridgeCommand::RunStart { .. }),
+            "P1-5: mismatched active_draft_key must refuse sending stale draft into new topic"
+        );
+    }
+    assert_eq!(
+        state
+            .bots
+            .thread_drafts
+            .get(&key_v1)
+            .map(|d| d.text.as_str()),
+        Some("快手误触旧草稿")
+    );
+    assert_eq!(state.bots.chat_composer_edit.text, "");
+
+    // -----------------------------------------------------------------------
+    // P2-4: Edited `@mention` drops stale picker IDs and matches Host boundaries
+    // -----------------------------------------------------------------------
+    let mut qa_a = state.store.bots().bot(&hid, &bid).expect("bot").clone();
+    qa_a.id = BotId("bot_qa_a".into());
+    qa_a.slug = "qa-alpha".into();
+    qa_a.name = "QA Alpha".into();
+    let mut qa_b = qa_a.clone();
+    qa_b.id = BotId("bot_qa_b".into());
+    qa_b.slug = "qa-beta".into();
+    qa_b.name = "QA Alpha".into();
+    let mut def_bot = qa_a.clone();
+    def_bot.id = BotId("bot_coord".into());
+    def_bot.slug = "coord".into();
+    def_bot.name = "主协调".into();
+    for b in [&qa_a, &qa_b, &def_bot] {
+        state.store.bots_mut().apply_event(
+            &hid,
+            &HostEvent::BotChanged {
+                bot: b.clone(),
+                removed: false,
+            },
+        );
+    }
+    let ch_id = BotChannelId("chn_p2_4".into());
+    let ch = BotChannelSummary {
+        id: ch_id.clone(),
+        host_id: hid.clone(),
+        name: "P2-4点名校验".into(),
+        topic: String::new(),
+        member_bot_ids: vec![qa_a.id.clone(), qa_b.id.clone(), def_bot.id.clone()],
+        default_bot_id: Some(def_bot.id.clone()),
+        last_message_preview: None,
+        last_message_at: None,
+        message_count: 0,
+        created_at: "2026-12-11T00:00:00Z".into(),
+        updated_at: "2026-12-11T00:00:00Z".into(),
+    };
+    state.store.bots_mut().apply_event(
+        &hid,
+        &HostEvent::BotChannelChanged {
+            channel: ch.clone(),
+            removed: false,
+        },
+    );
+    state.select_bot_channel(hid.clone(), ch_id.clone());
+    let members = vec![qa_a.clone(), qa_b.clone(), def_bot.clone()];
+
+    // Case 1: Pick `qa_b` (duplicate name "QA Alpha"), keep exact `@QA Alpha 检查` -> ONLY `qa_b`!
+    state.bots.channel_explicit_mentions = vec![qa_b.id.clone()];
+    state
+        .bots
+        .channel_composer_edit
+        .replace_text("@QA Alpha 检查");
+    let (preview_dup, is_def_dup) = state.preview_channel_recipients(&ch, &members);
+    assert!(!is_def_dup);
+    assert_eq!(preview_dup.len(), 1);
+    assert_eq!(preview_dup[0].id, qa_b.id);
+
+    // Case 2: Edit `@QA Alpha` into `@QA Alpha-别名 检查` -> boundary broken -> falls back to default coordinator!
+    state
+        .bots
+        .channel_composer_edit
+        .replace_text("@QA Alpha-别名 检查");
+    let (preview_edited, is_def_edited) = state.preview_channel_recipients(&ch, &members);
+    assert!(
+        is_def_edited,
+        "P2-4: edited `@QA Alpha-别名` must drop stale picker ID and fall back to default coordinator"
+    );
+    assert_eq!(preview_edited.len(), 1);
+    assert_eq!(preview_edited[0].id, def_bot.id);
+
+    // Submitting must also send empty `explicit_mention_bot_ids`!
+    while rx.try_recv().is_ok() {}
+    state.send_bot_channel_message();
+    let sent_params = take_channel_send(&mut rx);
+    assert!(
+        sent_params.explicit_mention_bot_ids.is_empty(),
+        "P2-4: edited `@QA Alpha-别名` must NOT send stale explicit_mention_bot_ids"
+    );
+    state.bots.channel_sending.clear();
+
+    // Case 3: Move `@QA Alpha` into inline code or blockquote -> falls back to default coordinator!
+    state.bots.channel_explicit_mentions = vec![qa_a.id.clone()];
+    state
+        .bots
+        .channel_composer_edit
+        .replace_text("`@QA Alpha` 和\n> @QA Alpha 仅引用");
+    let (preview_masked, is_def_masked) = state.preview_channel_recipients(&ch, &members);
+    assert!(
+        is_def_masked,
+        "P2-4: `@QA Alpha` inside inline code or blockquote must NOT trigger mention"
+    );
+    assert_eq!(preview_masked[0].id, def_bot.id);
+}
+
+#[test]
+fn bots_pr6_p2_3_and_p2_8_onboarding_readiness_and_bot_chat_header_info() {
+    use pigcode_protocol::{AgentAuthState, BotTaskState, BotTaskSummary, HostEvent, ThreadId};
+
+    // 1. P2-8: Onboarding must NOT count an installed-but-unauthenticated CLI as ready.
+    let mut state = DesktopState::default();
+    state.populate_sample_bots();
+    state.settings.agents.truncate(1);
+    let codex_unauthed = state
+        .settings
+        .agents
+        .first_mut()
+        .expect("sample agent item");
+    codex_unauthed.id = "codex".into();
+    codex_unauthed.agent_id = "codex".into();
+    codex_unauthed.name = "Codex".into();
+    codex_unauthed.installed = true;
+    codex_unauthed.enabled = true;
+    codex_unauthed.auth_state = Some(AgentAuthState::Unauthenticated);
+    state.onboarding.open = true;
+    state.onboarding.step = crate::state::OnboardingStep::SetupAgent;
+
+    let theme = crate::ui::theme::PigcodeTheme::build_with_appearance(
+        false,
+        state.accent,
+        &state.appearance,
+    );
+    let (_, row_status, _, is_ready, is_needs_auth, _) =
+        crate::ui::onboarding::classify_onboarding_agent_status(&state.settings.agents[0], &theme);
+    assert_eq!(row_status, "待认证");
+    assert!(!is_ready);
+    assert!(is_needs_auth);
+    let summary =
+        crate::ui::onboarding::onboarding_agent_summary_text(&state.settings.agents, &theme);
+    assert!(
+        summary.contains("待认证") && !summary.contains("随时可开启会话"),
+        "P2-8: unauthenticated CLI must NOT be counted as ready to start sessions: {summary}"
+    );
+
+    let mut rt = Runtime::new(state, view, (1366.0, 864.0), Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("onboarding-agent-row-codex").is_some());
+
+    // 2. P2-8 & P2-3: Bot chat header exposes active model chip & working scope chip, and archived
+    //    popover separates `历史主话题` from `已归档侧线程`.
+    rt.update(|s, _| {
+        s.onboarding.open = false;
+        s.open_bots_page();
+        let (hid, bid) = s.bots.selected_bot.clone().expect("selected bot");
+        s.store.bots_mut().apply_event(
+            &hid,
+            &HostEvent::BotTaskChanged {
+                task: BotTaskSummary {
+                    thread_id: ThreadId("th_archived_main_topic_1".into()),
+                    bot_id: bid,
+                    host_id: hid.clone(),
+                    title: "历史话题 · 上周排查".into(),
+                    state: BotTaskState::Archived,
+                    hold_reason: None,
+                    project_id: None,
+                    worktree_id: None,
+                    routine_id: None,
+                    is_archived_topic: true,
+                    unread: false,
+                    updated_at: "2026-12-11T00:00:00Z".into(),
+                },
+            },
+        );
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("bot-chat-model-chip").is_some(),
+        "P2-8: Bot chat header must render active model chip"
+    );
+    assert!(
+        rt.find("bot-chat-scope-chip").is_some(),
+        "P2-8: Bot chat header must render working scope chip"
+    );
+    rt.click("bot-archived-popover-btn");
+    rt.frame(0.0);
+    assert!(
+        rt.find("bot-archived-item-th_archived_main_topic_1")
+            .is_some(),
+        "P2-3: archived main topic must appear in archived popover"
+    );
 }

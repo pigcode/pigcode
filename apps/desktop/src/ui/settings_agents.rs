@@ -324,28 +324,42 @@ fn build_master_agent_row(
         agent.auth_state,
         Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
     ) {
-        (t.warning, "未登录".to_owned())
+        (t.warning, "待认证".to_owned())
     } else if let Some(p) = probe {
         if p.ok {
             if update_available {
                 let label = formatted_ver
-                    .map(|v| format!("就绪 · {v} · 可更新"))
-                    .unwrap_or_else(|| "就绪 · 可更新".to_owned());
+                    .map(|v| format!("已就绪 · {v} · 可更新"))
+                    .unwrap_or_else(|| "已就绪 · 可更新".to_owned());
                 (t.success, label)
             } else {
-                (t.success, format!("就绪 · {}ms", p.latency_ms))
+                (t.success, format!("已就绪 · {}ms", p.latency_ms))
             }
         } else {
             (t.danger, "探测失败".to_owned())
         }
     } else if agent.installed {
-        let suffix = match (formatted_ver, update_available) {
-            (Some(v), true) => format!("就绪 · {v} · 可更新"),
-            (None, true) => "就绪 · 可更新".to_owned(),
-            (Some(v), false) => format!("就绪 · {v}"),
-            (None, false) => "就绪".to_owned(),
+        let is_verified_ready = matches!(
+            agent.auth_state,
+            Some(AgentAuthState::Authenticated | AgentAuthState::Configured)
+        );
+        let state_word = if is_verified_ready {
+            "已就绪"
+        } else {
+            "暂无法验证"
         };
-        (t.success, suffix)
+        let dot = if is_verified_ready {
+            t.success
+        } else {
+            t.text_muted
+        };
+        let suffix = match (formatted_ver, update_available) {
+            (Some(v), true) => format!("{state_word} · {v} · 可更新"),
+            (None, true) => format!("{state_word} · 可更新"),
+            (Some(v), false) => format!("{state_word} · {v}"),
+            (None, false) => state_word.to_owned(),
+        };
+        (dot, suffix)
     } else {
         (t.text_muted.alpha(0.55), "未安装".to_owned())
     };

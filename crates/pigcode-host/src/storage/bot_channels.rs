@@ -5,11 +5,15 @@
 
 use pigcode_protocol::{
     BotChannelAuthorKind, BotChannelDispatch, BotChannelDispatchStatus, BotChannelId,
-    BotChannelMessage, BotChannelMessageId, BotChannelSummary, BotId, HostId, RunId, ThreadId,
+    BotChannelMessage, BotChannelMessageId, BotChannelSummary, BotId, HostId, InitiatorKind,
+    PermissionMode, RunId, ThreadId,
 };
 use rusqlite::{OptionalExtension, params};
 
-use super::{StorageError, StorageHandle, now_utc_iso8601};
+use super::bots::{initiator_kind_from_str, initiator_kind_to_str};
+use super::{
+    StorageError, StorageHandle, now_utc_iso8601, permission_mode_from_str, permission_mode_to_str,
+};
 
 /// Additive DDL invoked from `ensure_bots_schema` without bumping `PRAGMA user_version`.
 pub const BOT_CHANNELS_SQL: &str = r#"
@@ -66,6 +70,10 @@ CREATE TABLE IF NOT EXISTS bot_channel_dispatches (
     reply_message_id   TEXT REFERENCES bot_channel_messages(id) ON DELETE SET NULL,
     status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'skipped', 'interrupted')),
     reason             TEXT,
+    initiator_kind     TEXT,
+    root_run_id        TEXT,
+    permission_cap     TEXT,
+    policy_cap_json    TEXT,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
     UNIQUE (source_message_id, bot_id)
@@ -77,6 +85,15 @@ CREATE INDEX IF NOT EXISTS idx_bot_channel_dispatches_run
 CREATE INDEX IF NOT EXISTS idx_bot_channel_dispatches_status
     ON bot_channel_dispatches(status);
 "#;
+
+/// Additive columns ensured on pre-existing `bot_channel_dispatches` tables without bumping
+/// `PRAGMA user_version`.
+pub const BOT_CHANNEL_DISPATCHES_EXTRA_COLUMNS: &[(&str, &str)] = &[
+    ("initiator_kind", "TEXT"),
+    ("root_run_id", "TEXT"),
+    ("permission_cap", "TEXT"),
+    ("policy_cap_json", "TEXT"),
+];
 
 /// Additive columns ensured on pre-existing `bot_channel_members` tables without bumping
 /// `PRAGMA user_version`.
@@ -117,6 +134,38 @@ pub struct NewBotChannelMessage {
     pub mentioned_bot_ids: Vec<BotId>,
     pub handoff_depth: u8,
     pub run_id: Option<RunId>,
+}
+
+/// Persisted provenance and effective permission/policy ceilings captured on a channel dispatch
+/// row so retries and downstream handoffs can never drop origin traceability or escalate privilege.
+#[derive(Debug, Clone, Default)]
+pub struct BotChannelDispatchProvenance {
+    pub initiator_kind: Option<InitiatorKind>,
+    pub root_run_id: Option<RunId>,
+    pub permission_cap: Option<PermissionMode>,
+    pub policy_cap_json: Option<String>,
+}
+
+/// Internal storage view of a channel dispatch row paired with its persisted provenance ceilings.
+#[derive(Debug, Clone)]
+pub struct BotChannelDispatchRecord {
+    pub dispatch: BotChannelDispatch,
+    pub provenance: BotChannelDispatchProvenance,
+}
+
+/// Input payload for atomically claiming a brand-new `(source_message_id, bot_id)` dispatch row.
+#[derive(Debug, Clone)]
+pub struct ClaimNewBotChannelDispatch {
+    pub id: String,
+    pub channel_id: BotChannelId,
+    pub source_message_id: BotChannelMessageId,
+    pub bot_id: BotId,
+    pub bot_name: String,
+    pub thread_id: Option<ThreadId>,
+    pub run_id: Option<RunId>,
+    pub status: BotChannelDispatchStatus,
+    pub reason: Option<String>,
+    pub provenance: BotChannelDispatchProvenance,
 }
 
 /// Input payload for upserting a durable channel dispatch status row.
@@ -186,6 +235,32 @@ fn row_to_channel_dispatch(
         reason: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+    })
+}
+
+fn row_to_channel_dispatch_record(
+    row: &rusqlite::Row<'_>,
+    host_id: &HostId,
+) -> Result<BotChannelDispatchRecord, StorageError> {
+    let dispatch = row_to_channel_dispatch(row, host_id)?;
+    let initiator_kind = row
+        .get::<_, Option<String>>(12)?
+        .map(|raw| initiator_kind_from_str(&raw))
+        .transpose()?;
+    let root_run_id = row.get::<_, Option<String>>(13)?.map(RunId);
+    let permission_cap = row
+        .get::<_, Option<String>>(14)?
+        .map(|raw| permission_mode_from_str(&raw))
+        .transpose()?;
+    let policy_cap_json: Option<String> = row.get(15)?;
+    Ok(BotChannelDispatchRecord {
+        dispatch,
+        provenance: BotChannelDispatchProvenance {
+            initiator_kind,
+            root_run_id,
+            permission_cap,
+            policy_cap_json,
+        },
     })
 }
 
@@ -312,6 +387,7 @@ fn row_to_channel_message(
     let mentions_json: String = row.get(6)?;
     let depth: i64 = row.get(7)?;
     let run_id: Option<String> = row.get(8)?;
+    let rowid: i64 = row.get(10)?;
     let mentioned_bot_ids: Vec<BotId> = serde_json::from_str(&mentions_json).unwrap_or_default();
     Ok(BotChannelMessage {
         id: BotChannelMessageId(row.get(0)?),
@@ -325,6 +401,7 @@ fn row_to_channel_message(
         handoff_depth: u8::try_from(depth.max(0)).unwrap_or(u8::MAX),
         run_id: run_id.map(RunId),
         dispatches: Vec::new(),
+        seq: u64::try_from(rowid).ok(),
         created_at: row.get(9)?,
     })
 }
@@ -592,7 +669,7 @@ impl StorageHandle {
             {
                 let mut stmt = tx.prepare(
                     "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
-                            mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                            mentioned_bot_ids_json, handoff_depth, run_id, created_at, rowid
                      FROM bot_channel_messages
                      WHERE channel_id = ?1 AND author_kind = 'bot' AND run_id = ?2
                      LIMIT 1",
@@ -638,6 +715,7 @@ impl StorageHandle {
                     now,
                 ],
             )?;
+            let inserted_rowid = tx.last_insert_rowid();
             tx.execute(
                 "UPDATE bot_channels
                  SET last_message_preview = ?1, last_message_at = ?2, updated_at = ?2
@@ -658,6 +736,7 @@ impl StorageHandle {
                 handoff_depth: input.handoff_depth,
                 run_id: input.run_id,
                 dispatches: Vec::new(),
+                seq: u64::try_from(inserted_rowid).ok(),
                 created_at: now,
             };
             Ok((msg, summary))
@@ -676,7 +755,7 @@ impl StorageHandle {
         self.run(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
-                        mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                        mentioned_bot_ids_json, handoff_depth, run_id, created_at, rowid
                  FROM bot_channel_messages
                  WHERE channel_id = ?1 AND id = ?2",
             )?;
@@ -702,7 +781,7 @@ impl StorageHandle {
         self.run(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
-                        mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                        mentioned_bot_ids_json, handoff_depth, run_id, created_at, rowid
                  FROM bot_channel_messages
                  WHERE channel_id = ?1 AND author_kind = 'bot' AND run_id = ?2
                  LIMIT 1",
@@ -775,6 +854,348 @@ impl StorageHandle {
         .await
     }
 
+    /// Atomically claims a brand-new `(source_message_id, bot_id)` dispatch row with optional
+    /// pre-allocated `run_id` and persisted provenance ceilings. Returns `Ok(None)` if a dispatch
+    /// row for `(source_message_id, bot_id)` already exists (preventing duplicate concurrent starts).
+    pub async fn claim_new_bot_channel_dispatch(
+        &self,
+        host_id: &HostId,
+        input: ClaimNewBotChannelDispatch,
+    ) -> Result<Option<BotChannelDispatch>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO bot_channel_dispatches (
+                    id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                    reply_message_id, status, reason, initiator_kind, root_run_id,
+                    permission_cap, policy_cap_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                params![
+                    input.id,
+                    input.channel_id.0,
+                    input.source_message_id.0,
+                    input.bot_id.0,
+                    input.bot_name,
+                    input.thread_id.as_ref().map(|t| t.0.as_str()),
+                    input.run_id.as_ref().map(|r| r.0.as_str()),
+                    dispatch_status_to_db(input.status),
+                    input.reason,
+                    input.provenance.initiator_kind.map(initiator_kind_to_str),
+                    input.provenance.root_run_id.as_ref().map(|r| r.0.as_str()),
+                    input.provenance.permission_cap.map(permission_mode_to_str),
+                    input.provenance.policy_cap_json,
+                    now,
+                ],
+            )?;
+            if inserted == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1 AND bot_id = ?2",
+            )?;
+            let mut rows = stmt.query(params![input.source_message_id.0, input.bot_id.0])?;
+            let record = match rows.next()? {
+                Some(row) => Some(row_to_channel_dispatch(row, &host_id)?),
+                None => None,
+            };
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Atomically claims a retryable (`failed` / `skipped` / `interrupted`) dispatch row for a new
+    /// pre-allocated `planned_run_id`, transitioning it to `queued` inside an `IMMEDIATE`
+    /// transaction. Returns `Ok(None)` if another concurrent caller already claimed it or if the
+    /// row is already active/completed.
+    pub async fn claim_bot_channel_dispatch_for_retry(
+        &self,
+        host_id: &HostId,
+        source_message_id: BotChannelMessageId,
+        bot_id: BotId,
+        bot_name: Option<String>,
+        planned_run_id: RunId,
+    ) -> Result<Option<BotChannelDispatchRecord>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            let updated = tx.execute(
+                "UPDATE bot_channel_dispatches
+                 SET status = 'queued',
+                     run_id = ?1,
+                     reply_message_id = NULL,
+                     reason = NULL,
+                     bot_name = COALESCE(?2, bot_name),
+                     updated_at = ?3
+                 WHERE source_message_id = ?4
+                   AND bot_id = ?5
+                   AND status IN ('failed', 'skipped', 'interrupted')",
+                params![
+                    planned_run_id.0,
+                    bot_name,
+                    now,
+                    source_message_id.0,
+                    bot_id.0,
+                ],
+            )?;
+            if updated == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at,
+                        initiator_kind, root_run_id, permission_cap, policy_cap_json
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1 AND bot_id = ?2",
+            )?;
+            let mut rows = stmt.query(params![source_message_id.0, bot_id.0])?;
+            let record = match rows.next()? {
+                Some(row) => Some(row_to_channel_dispatch_record(row, &host_id)?),
+                None => None,
+            };
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Updates `thread_id` and effective permission/policy ceilings on an actively claimed dispatch
+    /// row only when its `run_id` still matches `expected_run_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_bot_channel_dispatch_context_for_run(
+        &self,
+        host_id: &HostId,
+        source_message_id: BotChannelMessageId,
+        bot_id: BotId,
+        expected_run_id: RunId,
+        thread_id: Option<ThreadId>,
+        permission_cap: Option<PermissionMode>,
+        policy_cap_json: Option<String>,
+    ) -> Result<Option<BotChannelDispatch>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            let updated = tx.execute(
+                "UPDATE bot_channel_dispatches
+                 SET thread_id = COALESCE(?1, thread_id),
+                     permission_cap = COALESCE(?2, permission_cap),
+                     policy_cap_json = COALESCE(?3, policy_cap_json),
+                     updated_at = ?4
+                 WHERE source_message_id = ?5 AND bot_id = ?6 AND run_id = ?7",
+                params![
+                    thread_id.as_ref().map(|t| t.0.as_str()),
+                    permission_cap.map(permission_mode_to_str),
+                    policy_cap_json,
+                    now,
+                    source_message_id.0,
+                    bot_id.0,
+                    expected_run_id.0,
+                ],
+            )?;
+            if updated == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1 AND bot_id = ?2",
+            )?;
+            let mut rows = stmt.query(params![source_message_id.0, bot_id.0])?;
+            let record = match rows.next()? {
+                Some(row) => Some(row_to_channel_dispatch(row, &host_id)?),
+                None => None,
+            };
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Transitions a dispatch row only if both `run_id == expected_run_id` and
+    /// `status == expected_status` (e.g. `Queued -> Running`), preventing post-admission updates
+    /// from ever reverting a fast-completing run out of a terminal status.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn transition_bot_channel_dispatch_if_status_matches(
+        &self,
+        host_id: &HostId,
+        source_message_id: BotChannelMessageId,
+        bot_id: BotId,
+        expected_run_id: RunId,
+        expected_status: BotChannelDispatchStatus,
+        next_status: BotChannelDispatchStatus,
+        reason: Option<String>,
+    ) -> Result<Option<BotChannelDispatch>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            let updated = tx.execute(
+                "UPDATE bot_channel_dispatches
+                 SET status = ?1,
+                     reason = ?2,
+                     updated_at = ?3
+                 WHERE source_message_id = ?4
+                   AND bot_id = ?5
+                   AND run_id = ?6
+                   AND status = ?7",
+                params![
+                    dispatch_status_to_db(next_status),
+                    reason,
+                    now,
+                    source_message_id.0,
+                    bot_id.0,
+                    expected_run_id.0,
+                    dispatch_status_to_db(expected_status),
+                ],
+            )?;
+            if updated == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1 AND bot_id = ?2",
+            )?;
+            let mut rows = stmt.query(params![source_message_id.0, bot_id.0])?;
+            let record = match rows.next()? {
+                Some(row) => Some(row_to_channel_dispatch(row, &host_id)?),
+                None => None,
+            };
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Atomically updates a retryable (`failed` / `skipped` / `interrupted`) dispatch row with an
+    /// auditable status/reason (for example when refusing a legacy handoff retry missing provenance)
+    /// without ever clobbering a concurrently claimed active run.
+    pub async fn transition_retryable_bot_channel_dispatch(
+        &self,
+        host_id: &HostId,
+        source_message_id: BotChannelMessageId,
+        bot_id: BotId,
+        next_status: BotChannelDispatchStatus,
+        reason: Option<String>,
+    ) -> Result<Option<BotChannelDispatch>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            let updated = tx.execute(
+                "UPDATE bot_channel_dispatches
+                 SET status = ?1,
+                     reason = ?2,
+                     updated_at = ?3
+                 WHERE source_message_id = ?4
+                   AND bot_id = ?5
+                   AND status IN ('failed', 'skipped', 'interrupted')",
+                params![
+                    dispatch_status_to_db(next_status),
+                    reason,
+                    now,
+                    source_message_id.0,
+                    bot_id.0,
+                ],
+            )?;
+            if updated == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1 AND bot_id = ?2",
+            )?;
+            let mut rows = stmt.query(params![source_message_id.0, bot_id.0])?;
+            let record = match rows.next()? {
+                Some(row) => Some(row_to_channel_dispatch(row, &host_id)?),
+                None => None,
+            };
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Transitions a legacy active dispatch row that has `run_id IS NULL` without clobbering any
+    /// row that has since been claimed with a real `run_id`.
+    pub async fn transition_null_run_bot_channel_dispatch(
+        &self,
+        host_id: &HostId,
+        source_message_id: BotChannelMessageId,
+        bot_id: BotId,
+        next_status: BotChannelDispatchStatus,
+        reason: Option<String>,
+    ) -> Result<Option<BotChannelDispatch>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = now_utc_iso8601();
+            let updated = tx.execute(
+                "UPDATE bot_channel_dispatches
+                 SET status = ?1,
+                     reason = ?2,
+                     updated_at = ?3
+                 WHERE source_message_id = ?4
+                   AND bot_id = ?5
+                   AND status IN ('queued', 'running')
+                   AND run_id IS NULL",
+                params![
+                    dispatch_status_to_db(next_status),
+                    reason,
+                    now,
+                    source_message_id.0,
+                    bot_id.0,
+                ],
+            )?;
+            if updated == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1 AND bot_id = ?2",
+            )?;
+            let mut rows = stmt.query(params![source_message_id.0, bot_id.0])?;
+            let record = match rows.next()? {
+                Some(row) => Some(row_to_channel_dispatch(row, &host_id)?),
+                None => None,
+            };
+            drop(rows);
+            drop(stmt);
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
     /// Transitions a dispatch row only if its active `run_id` still matches `expected_run_id`,
     /// preventing stale watchers from clobbering a newer retry dispatch.
     #[allow(clippy::too_many_arguments)]
@@ -828,6 +1249,33 @@ impl StorageHandle {
             drop(stmt);
             tx.commit()?;
             Ok(record)
+        })
+        .await
+    }
+
+    /// Lists all dispatch rows recorded for a single source channel message, including persisted
+    /// provenance and permission/policy ceilings.
+    pub async fn list_bot_channel_dispatch_records_for_message(
+        &self,
+        host_id: &HostId,
+        source_message_id: BotChannelMessageId,
+    ) -> Result<Vec<BotChannelDispatchRecord>, StorageError> {
+        let host_id = host_id.clone();
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_id, source_message_id, bot_id, bot_name, thread_id, run_id,
+                        reply_message_id, status, reason, created_at, updated_at,
+                        initiator_kind, root_run_id, permission_cap, policy_cap_json
+                 FROM bot_channel_dispatches
+                 WHERE source_message_id = ?1
+                 ORDER BY rowid ASC",
+            )?;
+            let mut rows = stmt.query(params![source_message_id.0])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row_to_channel_dispatch_record(row, &host_id)?);
+            }
+            Ok(out)
         })
         .await
     }
@@ -974,7 +1422,7 @@ impl StorageHandle {
                 };
                 let mut stmt = conn.prepare(
                     "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
-                            mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                            mentioned_bot_ids_json, handoff_depth, run_id, created_at, rowid
                      FROM bot_channel_messages
                      WHERE channel_id = ?1 AND rowid < ?2
                      ORDER BY rowid DESC
@@ -987,7 +1435,7 @@ impl StorageHandle {
             } else {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel_id, author_kind, author_bot_id, author_name, text,
-                            mentioned_bot_ids_json, handoff_depth, run_id, created_at
+                            mentioned_bot_ids_json, handoff_depth, run_id, created_at, rowid
                      FROM bot_channel_messages
                      WHERE channel_id = ?1
                      ORDER BY rowid DESC

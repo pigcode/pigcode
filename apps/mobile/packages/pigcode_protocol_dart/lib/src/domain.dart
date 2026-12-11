@@ -2962,6 +2962,7 @@ final class BotChannelMessage {
     required this.id,
     this.mentionedBotIds = const <BotId>[],
     this.runId,
+    this.seq,
     required this.text,
   });
 
@@ -2978,6 +2979,7 @@ final class BotChannelMessage {
       id: readJsonString(json, 'id'),
       mentionedBotIds: readOptionalJsonList<BotId>(json, 'mentionedBotIds', (item) => coerceJsonString(item, 'mentionedBotIds')) ?? const <BotId>[],
       runId: readOptionalJsonString(json, 'runId'),
+      seq: readOptionalJsonInt(json, 'seq'),
       text: readJsonString(json, 'text'),
     );
   }
@@ -2993,6 +2995,7 @@ final class BotChannelMessage {
   final BotChannelMessageId id;
   final List<BotId> mentionedBotIds;
   final RunId? runId;
+  final int? seq;
   final String text;
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -3007,6 +3010,7 @@ final class BotChannelMessage {
         'id': id,
         if (mentionedBotIds.isNotEmpty) 'mentionedBotIds': mentionedBotIds,
         if (runId != null) 'runId': runId,
+        if (seq != null) 'seq': seq,
         'text': text,
       };
 
@@ -3025,6 +3029,7 @@ final class BotChannelMessage {
           id == other.id &&
           jsonDeepEquals(mentionedBotIds, other.mentionedBotIds) &&
           runId == other.runId &&
+          seq == other.seq &&
           text == other.text);
 
   @override
@@ -3040,11 +3045,12 @@ final class BotChannelMessage {
         id.hashCode,
         jsonDeepHash(mentionedBotIds),
         runId.hashCode,
+        seq.hashCode,
         text.hashCode,
       );
 
   @override
-  String toString() => 'BotChannelMessage(authorBotId: $authorBotId, authorKind: $authorKind, authorName: $authorName, channelId: $channelId, createdAt: $createdAt, dispatches: $dispatches, handoffDepth: $handoffDepth, hostId: $hostId, id: $id, mentionedBotIds: $mentionedBotIds, runId: $runId, text: $text)';
+  String toString() => 'BotChannelMessage(authorBotId: $authorBotId, authorKind: $authorKind, authorName: $authorName, channelId: $channelId, createdAt: $createdAt, dispatches: $dispatches, handoffDepth: $handoffDepth, hostId: $hostId, id: $id, mentionedBotIds: $mentionedBotIds, runId: $runId, seq: $seq, text: $text)';
 }
 
 /// Summary & configuration of a multi-Bot group chat channel.
@@ -4515,6 +4521,7 @@ final class BotTaskSummary {
     required this.botId,
     this.holdReason,
     required this.hostId,
+    this.isArchivedTopic = false,
     this.projectId,
     this.routineId,
     required this.state,
@@ -4530,6 +4537,7 @@ final class BotTaskSummary {
       botId: readJsonString(json, 'botId'),
       holdReason: readOptionalJsonString(json, 'holdReason'),
       hostId: readJsonString(json, 'hostId'),
+      isArchivedTopic: readOptionalJsonBool(json, 'isArchivedTopic') ?? false,
       projectId: readOptionalJsonString(json, 'projectId'),
       routineId: readOptionalJsonString(json, 'routineId'),
       state: BotTaskState.fromJson(readJsonString(json, 'state')),
@@ -4544,6 +4552,7 @@ final class BotTaskSummary {
   final BotId botId;
   final String? holdReason;
   final HostId hostId;
+  final bool isArchivedTopic;
   final ProjectId? projectId;
   final BotRoutineId? routineId;
   final BotTaskState state;
@@ -4557,6 +4566,7 @@ final class BotTaskSummary {
         'botId': botId,
         if (holdReason != null) 'holdReason': holdReason,
         'hostId': hostId,
+        'isArchivedTopic': isArchivedTopic,
         if (projectId != null) 'projectId': projectId,
         if (routineId != null) 'routineId': routineId,
         'state': state.toJson(),
@@ -4574,6 +4584,7 @@ final class BotTaskSummary {
           botId == other.botId &&
           holdReason == other.holdReason &&
           hostId == other.hostId &&
+          isArchivedTopic == other.isArchivedTopic &&
           projectId == other.projectId &&
           routineId == other.routineId &&
           state == other.state &&
@@ -4588,6 +4599,7 @@ final class BotTaskSummary {
         botId.hashCode,
         holdReason.hashCode,
         hostId.hashCode,
+        isArchivedTopic.hashCode,
         projectId.hashCode,
         routineId.hashCode,
         state.hashCode,
@@ -4599,7 +4611,7 @@ final class BotTaskSummary {
       );
 
   @override
-  String toString() => 'BotTaskSummary(botId: $botId, holdReason: $holdReason, hostId: $hostId, projectId: $projectId, routineId: $routineId, state: $state, threadId: $threadId, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
+  String toString() => 'BotTaskSummary(botId: $botId, holdReason: $holdReason, hostId: $hostId, isArchivedTopic: $isArchivedTopic, projectId: $projectId, routineId: $routineId, state: $state, threadId: $threadId, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
 }
 
 /// Per-Bot third-party MCP server & tool allow/deny grants enforced by Host `BotToolRelay`.

@@ -9,6 +9,7 @@ import 'package:pigcode_mobile/core/apns_bridge.dart';
 import 'package:pigcode_mobile/core/formatters.dart';
 import 'package:pigcode_mobile/features/approval/approval_card.dart';
 import 'package:pigcode_mobile/features/bots/bot_channel_page.dart';
+import 'package:pigcode_mobile/features/bots/bots_page.dart';
 import 'package:pigcode_mobile/state/providers.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
@@ -3933,6 +3934,418 @@ void main() {
         expect(container.read(connectionProvider.notifier).rpcClient, isNull);
         expect(container.read(approvalProvider).errorMessage, isNull);
         respondAGate.complete();
+      },
+    );
+
+    testWidgets(
+      'PR6 P2-3, P2-5, P2-7: Mobile archived topics, disjoint reconnect + seq order, and Shared/Auto Worktree mode',
+      (WidgetTester tester) async {
+        final hostKey = await testHostKeyPair(seedByte: 91);
+        final hostId = await hostKey.fingerprintHex();
+        final store = InMemorySecureStore();
+
+        final botShared = BotSummary(
+          id: 'bot_shared_wt',
+          hostId: hostId,
+          slug: 'shared-bot',
+          name: '共享目录助手',
+          title: 'Shared Bot',
+          description: '',
+          avatar: const BotAvatarConfig(),
+          defaultAgentId: 'opencode',
+          homeThreadId: 'th_home_v2',
+          permissionLevel: BotPermissionLevel.workspace,
+          paused: false,
+          needsYouCount: 0,
+          activeTaskCount: 1,
+          mainUnread: false,
+          sideUnreadDot: false,
+          updatedAt: '2026-12-11T00:00:00.000Z',
+        );
+        var currentWorktreeMode = BotCodeWorktreeMode.shared;
+        BotDetail currentBotDetail() => BotDetail(
+          summary: botShared,
+          externalActionPolicy: BotExternalActionPolicy.ask,
+          unattendedPolicy: BotUnattendedPolicy.parkNeedsYou,
+          codeTaskWorktreeMode: currentWorktreeMode,
+          maxConcurrentTasks: 2,
+          memoryMode: BotMemoryMode.review,
+          notifyPolicy: const BotNotifyPolicy(),
+          createdAt: '2026-12-10T00:00:00.000Z',
+        );
+
+        const gitProject = ProjectSummary(
+          id: 'proj_git_1',
+          name: 'Git App',
+          rootPath: '/repo/git-app',
+          isGit: true,
+          createdAt: '2026-12-10T00:00:00.000Z',
+        );
+        const chId = 'chn_pr6_disjoint';
+        final all200 = <BotChannelMessage>[
+          for (var i = 1; i <= 200; i++)
+            BotChannelMessage(
+              id: 'cmsg_${(9999 - i).toString().padLeft(4, '0')}',
+              channelId: chId,
+              hostId: hostId,
+              authorKind: BotChannelAuthorKind.user,
+              authorName: '你',
+              text: 'msg #$i',
+              handoffDepth: 0,
+              seq: i,
+              createdAt: '2026-12-11T00:00:00.000Z',
+            ),
+        ];
+
+        var taskListIncludedArchived = false;
+        var channelFetchCall = 0;
+        final submittedUseWorktree = <bool?>[];
+
+        final transport = FakeRpcTransport();
+        transport.onRequest = (req, t) {
+          final paramsMap = req.params is Map<String, Object?>
+              ? req.params! as Map<String, Object?>
+              : const <String, Object?>{};
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '测试 Mac',
+                  protocolVersion: ProtocolConstants.protocolVersion,
+                  runtime: 'pigcode-host',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.projectList:
+              t.respondSuccess(
+                req.id,
+                const ProjectListResult(
+                  projects: <ProjectSummary>[gitProject],
+                ).toJson(),
+              );
+            case RpcMethods.threadList:
+              t.respondSuccess(
+                req.id,
+                const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+              );
+            case RpcMethods.threadDraftOptions:
+              t.respondSuccess(req.id, buildTestDraftOptions().toJson());
+            case RpcMethods.threadSubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadSubscribeResult(
+                  latestSeq: 0,
+                  hasMore: false,
+                  events: <ThreadEvent>[],
+                ).toJson(),
+              );
+            case RpcMethods.threadUnsubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadUnsubscribeResult(unsubscribed: true).toJson(),
+              );
+            case RpcMethods.botList:
+              t.respondSuccess(
+                req.id,
+                BotListResult(
+                  bots: <BotSummary>[botShared],
+                  estop: const BotEstopStatus(engaged: false),
+                ).toJson(),
+              );
+            case RpcMethods.botGet:
+              t.respondSuccess(
+                req.id,
+                BotGetResult(bot: currentBotDetail()).toJson(),
+              );
+            case RpcMethods.botItemList:
+              t.respondSuccess(
+                req.id,
+                const BotItemListResult(items: <BotItemSummary>[]).toJson(),
+              );
+            case RpcMethods.botConnectorPairingList:
+              t.respondSuccess(
+                req.id,
+                const BotConnectorPairingListResult(
+                  requests: <BotConnectorPairingSummary>[],
+                ).toJson(),
+              );
+            case RpcMethods.botChannelList:
+              t.respondSuccess(
+                req.id,
+                BotChannelListResult(
+                  channels: <BotChannelSummary>[
+                    BotChannelSummary(
+                      id: chId,
+                      hostId: hostId,
+                      name: '断页回归频道',
+                      topic: '',
+                      memberBotIds: <BotId>[botShared.id],
+                      messageCount: 200,
+                      createdAt: '2026-12-11T00:00:00.000Z',
+                      updatedAt: '2026-12-11T00:00:00.000Z',
+                    ),
+                  ],
+                ).toJson(),
+              );
+            case RpcMethods.botChannelMessages:
+              final before = paramsMap['beforeMessageId'] as String?;
+              if (before == null) {
+                channelFetchCall += 1;
+                if (channelFetchCall == 1) {
+                  // Initial cache: 1..=50 (no more older).
+                  t.respondSuccess(
+                    req.id,
+                    BotChannelMessagesResult(
+                      messages: all200.sublist(0, 50),
+                      hasMore: false,
+                      nextBeforeMessageId: null,
+                    ).toJson(),
+                  );
+                } else {
+                  // Reconnect after 150 offline msgs: latest 100 (101..=200).
+                  t.respondSuccess(
+                    req.id,
+                    BotChannelMessagesResult(
+                      messages: all200.sublist(100, 200),
+                      hasMore: true,
+                      nextBeforeMessageId: all200[100].id,
+                    ).toJson(),
+                  );
+                }
+              } else {
+                // Older page before #101 -> 1..=100.
+                t.respondSuccess(
+                  req.id,
+                  BotChannelMessagesResult(
+                    messages: all200.sublist(0, 100),
+                    hasMore: false,
+                    nextBeforeMessageId: null,
+                  ).toJson(),
+                );
+              }
+            case RpcMethods.botTaskList:
+              taskListIncludedArchived = paramsMap['includeArchived'] == true;
+              t.respondSuccess(
+                req.id,
+                BotTaskListResult(
+                  tasks: <BotTaskSummary>[
+                    BotTaskSummary(
+                      threadId: 'th_side_active_1',
+                      botId: botShared.id,
+                      hostId: hostId,
+                      title: '活跃侧线程',
+                      state: BotTaskState.idle,
+                      unread: false,
+                      updatedAt: '2026-12-11T00:05:00.000Z',
+                    ),
+                    BotTaskSummary(
+                      threadId: 'th_old_home_topic',
+                      botId: botShared.id,
+                      hostId: hostId,
+                      title: '历史话题 · 上次排查',
+                      state: BotTaskState.archived,
+                      isArchivedTopic: true,
+                      unread: false,
+                      updatedAt: '2026-12-11T00:01:00.000Z',
+                    ),
+                    BotTaskSummary(
+                      threadId: 'th_old_side_archived',
+                      botId: botShared.id,
+                      hostId: hostId,
+                      title: '已归档侧任务',
+                      state: BotTaskState.archived,
+                      isArchivedTopic: false,
+                      unread: false,
+                      updatedAt: '2026-12-11T00:02:00.000Z',
+                    ),
+                  ],
+                ).toJson(),
+              );
+            case RpcMethods.botRoutineList:
+              t.respondSuccess(
+                req.id,
+                const BotRoutineListResult(
+                  routines: <BotRoutineSummary>[],
+                  recentRuns: <BotRoutineRunSummary>[],
+                ).toJson(),
+              );
+            case RpcMethods.botLearningList:
+              t.respondSuccess(
+                req.id,
+                const BotLearningListResult(
+                  proposals: <BotLearningProposal>[],
+                  forgottenCount: 0,
+                ).toJson(),
+              );
+            case RpcMethods.botTaskCreate:
+              submittedUseWorktree.add(paramsMap['useWorktree'] as bool?);
+              t.respondSuccess(
+                req.id,
+                BotTaskCreateResult(
+                  task: BotTaskSummary(
+                    threadId: 'th_created_${submittedUseWorktree.length}',
+                    botId: botShared.id,
+                    hostId: hostId,
+                    title: paramsMap['title'] as String? ?? '新任务',
+                    state: BotTaskState.running,
+                    projectId: gitProject.id,
+                    unread: false,
+                    updatedAt: '2026-12-11T00:10:00.000Z',
+                  ),
+                ).toJson(),
+              );
+            default:
+              t.respondFailure(
+                req.id,
+                code: ErrorCode.methodNotFound,
+                message: 'unused: ${req.method}',
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(transport: transport),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              secureStoreProvider.overrideWithValue(store),
+              connectionDriverFactoryProvider.overrideWithValue(factory),
+              clockProvider.overrideWithValue(() => fixedTestNow),
+            ],
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: BotDetailPage(botId: botShared.id, hostId: hostId),
+            ),
+          ),
+        );
+
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(BotDetailPage)),
+        );
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试 Mac',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-pr6',
+            );
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+        await container.read(sidebarProvider.notifier).refresh();
+        await container.read(botsProvider.notifier).loadBotDetails(botShared.id);
+        await tester.pumpAndSettle();
+
+        // P2-3: `bot.task.list` requested `includeArchived: true` and UI shows both sections.
+        expect(taskListIncludedArchived, isTrue);
+        expect(find.text('历史话题与已归档'), findsOneWidget);
+        expect(find.text('历史主话题（点按只读回访）'), findsOneWidget);
+        expect(find.text('历史主话题'), findsOneWidget);
+        expect(find.text('历史话题 · 上次排查'), findsOneWidget);
+        expect(find.text('已归档侧线程'), findsOneWidget);
+        expect(find.text('已归档侧任务'), findsOneWidget);
+
+        // P2-5: Disjoint reconnect gap (50 cached + 150 offline) & same-ms `seq` order!
+        final botsNotifier = container.read(botsProvider.notifier);
+        await botsNotifier.loadChannelMessages(chId);
+        expect(container.read(botsProvider).channelMessages(chId).length, 50);
+        expect(container.read(botsProvider).channelHasMore(chId), isFalse);
+
+        // Reconnect returns 101..=200 (disjoint from 1..=50) -> resets to 100 latest + cursor #101.
+        await botsNotifier.loadChannelMessages(chId);
+        expect(container.read(botsProvider).channelMessages(chId).length, 100);
+        expect(container.read(botsProvider).channelHasMore(chId), isTrue);
+        expect(
+          container.read(botsProvider).channelNextBeforeMessageId(chId),
+          equals(all200[100].id),
+        );
+
+        // Load older recovers ALL 200 contiguous in strict Host `seq` order despite reverse IDs!
+        await botsNotifier.loadOlderChannelMessages(chId);
+        final recovered = container.read(botsProvider).channelMessages(chId);
+        expect(recovered.length, 200);
+        for (var i = 0; i < 200; i++) {
+          expect(recovered[i].seq, equals(i + 1));
+        }
+
+        // P2-7 (Shared): Selecting a Git project on a `BotCodeWorktreeMode.shared` Bot defaults
+        // `_useWorktree` to `false` (respecting the Bot's Shared policy!).
+        await tester.tap(
+          find.byKey(ValueKey<String>('bot-detail-new-task-${botShared.id}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-title-input')),
+          '共享目录代码任务',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-prompt-input')),
+          '直接修改共享工作区',
+        );
+        await tester.tap(find.byType(DropdownButtonFormField<ProjectId?>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Git App').last);
+        await tester.pumpAndSettle();
+
+        final sharedSwitch = tester.widget<SwitchListTile>(
+          find.byType(SwitchListTile),
+        );
+        expect(
+          sharedSwitch.value,
+          isFalse,
+          reason:
+              'P2-7: Bot with codeTaskWorktreeMode=Shared must default Worktree toggle to false on Git project',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('create-side-task-submit-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(submittedUseWorktree, equals(<bool?>[false]));
+
+        // Pop pushed ThreadPage back to BotDetailPage, switch Bot policy to Auto, reload detail,
+        // and confirm selecting a Git project now defaults `_useWorktree` to `true`.
+        Navigator.of(tester.element(find.byType(Scaffold))).pop();
+        await tester.pumpAndSettle();
+        currentWorktreeMode = BotCodeWorktreeMode.auto;
+        await botsNotifier.loadBotDetails(botShared.id);
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(ValueKey<String>('bot-detail-new-task-${botShared.id}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-title-input')),
+          '自动隔离代码任务',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('create-side-task-prompt-input')),
+          '在独立 worktree 修改代码',
+        );
+        await tester.tap(find.byType(DropdownButtonFormField<ProjectId?>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Git App').last);
+        await tester.pumpAndSettle();
+
+        final autoSwitch = tester.widget<SwitchListTile>(
+          find.byType(SwitchListTile),
+        );
+        expect(
+          autoSwitch.value,
+          isTrue,
+          reason:
+              'P2-7: Bot with codeTaskWorktreeMode=Auto must default Worktree toggle to true on Git project',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('create-side-task-submit-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(submittedUseWorktree, equals(<bool?>[false, true]));
       },
     );
   });

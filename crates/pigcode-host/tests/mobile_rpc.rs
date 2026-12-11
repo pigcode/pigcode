@@ -2337,6 +2337,7 @@ async fn mobile_draft_options_hydrates_accent_color_and_preset_id_while_redactin
         profile_dir: temp.path().to_path_buf(),
         effective_path: None,
         instance_auth: None,
+        disable_ambient_cli_discovery: false,
     };
     let loaded_instances = load_mobile_agent_instances(&sync_cfg);
     assert!(loaded_instances.iter().any(|i| {

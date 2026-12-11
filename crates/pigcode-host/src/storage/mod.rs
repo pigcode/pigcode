@@ -42,7 +42,10 @@ pub use attachments::{
     DEFAULT_STAGING_ATTACHMENT_TTL, InspectedImage, ResolvedAttachment, inspect_image_bytes,
     sanitize_attachment_file_name, validate_storage_name,
 };
-pub use bot_channels::{NewBotChannelMessage, UpsertBotChannelDispatch};
+pub use bot_channels::{
+    BotChannelDispatchProvenance, BotChannelDispatchRecord, ClaimNewBotChannelDispatch,
+    NewBotChannelMessage, UpsertBotChannelDispatch,
+};
 pub use bot_connectors::{
     BindConnectorThreadOutcome, InboundClaimOutcome, NewBotConnectorEvent, PAIRING_CODE_ALPHABET,
     PairingRequestOutcome, ResolvedConnectorPairing, UpsertBotConnectorRecord,

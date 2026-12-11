@@ -90,6 +90,7 @@ pub struct DesktopRpcDeps {
     pub effective_path: Option<OsString>,
     pub runtime: String,
     pub event_bus_capacity: usize,
+    pub disable_ambient_cli_discovery: bool,
 }
 
 impl DesktopRpcDeps {
@@ -154,6 +155,7 @@ impl DesktopRpcDeps {
             effective_path,
             runtime: host_config.runtime.clone(),
             event_bus_capacity: DEFAULT_DESKTOP_EVENT_BUS_CAPACITY,
+            disable_ambient_cli_discovery: false,
         }
     }
 }

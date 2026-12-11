@@ -870,11 +870,19 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
 
   Future<void> _openCreateSideTaskSheet(BotSummary bot) async {
     final projects = ref.read(sidebarProvider).activeProjects;
+    final worktreeMode = ref
+        .read(botsProvider)
+        .detailForBot(bot.id)
+        ?.codeTaskWorktreeMode;
     final created = await showModalBottomSheet<BotTaskSummary>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => _CreateSideTaskSheet(bot: bot, projects: projects),
+      builder: (_) => _CreateSideTaskSheet(
+        bot: bot,
+        projects: projects,
+        worktreeMode: worktreeMode,
+      ),
     );
     if (created != null && mounted) {
       await _openThread(created.threadId);
@@ -887,7 +895,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
       builder: (ctx) => AlertDialog(
         title: const Text('开启新话题？'),
         content: const Text(
-          '当前主对话若有内容将归档到历史侧线程中（随时可回看），并为你开启一个干净的新主对话。Bot 的灵魂（SOUL）、长期记忆（MEMORY）与「待你处理」均保持不变。',
+          '当前主对话若有内容将归档到「历史话题与已归档」中（随时可只读回访或恢复为侧线程），并为你开启一个干净的新主对话。Bot 的灵魂（SOUL）、长期记忆（MEMORY）与「待你处理」均保持不变。',
         ),
         actions: <Widget>[
           TextButton(
@@ -965,6 +973,21 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
         .toList(growable: false);
     final botPendingLearnings = botsState.pendingLearningsForBot(bot.id);
     final tasks = botsState.tasksForBot(bot.id);
+    final activeTasks = tasks
+        .where((task) => task.state != BotTaskState.archived)
+        .toList(growable: false);
+    final archivedTopics = tasks
+        .where(
+          (task) => task.state == BotTaskState.archived && task.isArchivedTopic,
+        )
+        .toList(growable: false);
+    final archivedSideTasks = tasks
+        .where(
+          (task) =>
+              task.state == BotTaskState.archived && !task.isArchivedTopic,
+        )
+        .toList(growable: false);
+    final totalArchived = archivedTopics.length + archivedSideTasks.length;
     final routineData = botsState.routinesForBot(bot.id);
     final routines = routineData?.routines ?? const <BotRoutineSummary>[];
     final recentRuns =
@@ -1363,7 +1386,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                 label: const Text('新建侧线程', style: TextStyle(fontSize: 12.5)),
               ),
             ),
-            if (tasks.isEmpty && isLoadingDetails)
+            if (activeTasks.isEmpty && isLoadingDetails)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
                 child: Row(
@@ -1384,7 +1407,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                   ],
                 ),
               )
-            else if (tasks.isEmpty)
+            else if (activeTasks.isEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
                 child: Text(
@@ -1393,27 +1416,101 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                 ),
               )
             else
-              for (var i = 0; i < tasks.length; i++) ...<Widget>[
+              for (var i = 0; i < activeTasks.length; i++) ...<Widget>[
                 if (i > 0) const PigcodeHairline(indent: 16),
                 _BotTaskRow(
-                  task: tasks[i],
+                  task: activeTasks[i],
                   isArchiving:
-                      botsState.isArchivingThread(tasks[i].threadId) ||
+                      botsState.isArchivingThread(activeTasks[i].threadId) ||
                       !connection.isReady,
-                  onOpen: () => _openThread(tasks[i].threadId),
+                  onOpen: () => _openThread(activeTasks[i].threadId),
                   onToggleArchive: () {
                     unawaited(
                       ref
                           .read(botsProvider.notifier)
                           .archiveSideTask(
                             botId: bot.id,
-                            threadId: tasks[i].threadId,
-                            archived: tasks[i].state != BotTaskState.archived,
+                            threadId: activeTasks[i].threadId,
+                            archived: true,
                           ),
                     );
                   },
                 ),
               ],
+            if (totalArchived > 0) ...<Widget>[
+              PigcodeSectionHeader(
+                key: const ValueKey<String>('bot-detail-archived-section'),
+                title: '历史话题与已归档',
+                trailing: Text(
+                  '$totalArchived 项',
+                  style: TextStyle(fontSize: 12, color: c.textMuted),
+                ),
+              ),
+              if (archivedTopics.isNotEmpty) ...<Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
+                  child: Text(
+                    '历史主话题（点按只读回访）',
+                    style: TextStyle(fontSize: 11.5, color: c.textMuted),
+                  ),
+                ),
+                for (var i = 0; i < archivedTopics.length; i++) ...<Widget>[
+                  if (i > 0) const PigcodeHairline(indent: 16),
+                  _BotTaskRow(
+                    task: archivedTopics[i],
+                    isArchiving:
+                        botsState.isArchivingThread(
+                          archivedTopics[i].threadId,
+                        ) ||
+                        !connection.isReady,
+                    onOpen: () => _openThread(archivedTopics[i].threadId),
+                    onToggleArchive: () {
+                      unawaited(
+                        ref
+                            .read(botsProvider.notifier)
+                            .archiveSideTask(
+                              botId: bot.id,
+                              threadId: archivedTopics[i].threadId,
+                              archived: false,
+                            ),
+                      );
+                    },
+                  ),
+                ],
+              ],
+              if (archivedSideTasks.isNotEmpty) ...<Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
+                  child: Text(
+                    '已归档侧线程',
+                    style: TextStyle(fontSize: 11.5, color: c.textMuted),
+                  ),
+                ),
+                for (var i = 0; i < archivedSideTasks.length; i++) ...<Widget>[
+                  if (i > 0) const PigcodeHairline(indent: 16),
+                  _BotTaskRow(
+                    task: archivedSideTasks[i],
+                    isArchiving:
+                        botsState.isArchivingThread(
+                          archivedSideTasks[i].threadId,
+                        ) ||
+                        !connection.isReady,
+                    onOpen: () => _openThread(archivedSideTasks[i].threadId),
+                    onToggleArchive: () {
+                      unawaited(
+                        ref
+                            .read(botsProvider.notifier)
+                            .archiveSideTask(
+                              botId: bot.id,
+                              threadId: archivedSideTasks[i].threadId,
+                              archived: false,
+                            ),
+                      );
+                    },
+                  ),
+                ],
+              ],
+            ],
             PigcodeSectionHeader(
               title: '例程',
               trailing: Text(
@@ -2164,7 +2261,9 @@ class _BotTaskRow extends StatelessWidget {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: <Widget>[
                       _QuietTag(
-                        label: _botTaskStateLabel(task.state),
+                        label: isArchived && task.isArchivedTopic
+                            ? '历史主话题'
+                            : _botTaskStateLabel(task.state),
                         bg: task.state == BotTaskState.running
                             ? c.successTint
                             : c.field,
@@ -2188,7 +2287,9 @@ class _BotTaskRow extends StatelessWidget {
             ),
             IconButton(
               key: ValueKey<String>('bot-task-archive-${task.threadId}'),
-              tooltip: isArchived ? '取消归档' : '归档侧线程',
+              tooltip: isArchived
+                  ? (task.isArchivedTopic ? '恢复为侧线程' : '恢复侧线程')
+                  : '归档侧线程',
               visualDensity: VisualDensity.compact,
               onPressed: isArchiving ? null : onToggleArchive,
               icon: Icon(
@@ -2312,10 +2413,15 @@ class _BotRoutineRow extends StatelessWidget {
 }
 
 class _CreateSideTaskSheet extends ConsumerStatefulWidget {
-  const _CreateSideTaskSheet({required this.bot, required this.projects});
+  const _CreateSideTaskSheet({
+    required this.bot,
+    required this.projects,
+    this.worktreeMode,
+  });
 
   final BotSummary bot;
   final List<ProjectSummary> projects;
+  final BotCodeWorktreeMode? worktreeMode;
 
   @override
   ConsumerState<_CreateSideTaskSheet> createState() =>
@@ -2495,7 +2601,10 @@ class _CreateSideTaskSheetState extends ConsumerState<_CreateSideTaskSheet> {
                   : (value) {
                       setState(() {
                         _selectedProjectId = value;
-                        _useWorktree = _canUseWorktree;
+                        final defaultAuto =
+                            (widget.worktreeMode ?? BotCodeWorktreeMode.auto) ==
+                            BotCodeWorktreeMode.auto;
+                        _useWorktree = _canUseWorktree && defaultAuto;
                       });
                     },
             ),

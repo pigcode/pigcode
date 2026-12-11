@@ -1181,6 +1181,7 @@ mod tests {
             project_id: Some(ProjectId("proj_1".into())),
             worktree_id: Some(WorktreeId("wt_1".into())),
             routine_id: Some(BotRoutineId("rtn_01".into())),
+            is_archived_topic: false,
             unread: true,
             updated_at: "2026-12-05T11:31:00Z".into(),
         };
@@ -1307,6 +1308,7 @@ mod tests {
             handoff_depth: 0,
             run_id: None,
             dispatches: Vec::new(),
+            seq: Some(1),
             created_at: "2026-12-05T11:32:00Z".into(),
         };
 

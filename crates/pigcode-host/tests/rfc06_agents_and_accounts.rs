@@ -18,9 +18,12 @@ use std::time::Duration;
 
 use pigcode_host::agents::acp::AcpAdapter;
 use pigcode_host::agents::claude::ClaudeAdapter;
-use pigcode_host::agents::codex::CodexAdapter;
 use pigcode_host::agents::process_tree::ProcessTreeRegistry;
-use pigcode_host::agents::{AgentAdapter, AgentRegistry, RunScheduler, SchedulerConfig};
+use pigcode_host::agents::{
+    AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentFeatures,
+    AgentLaunchConfig, AgentRegistry, AgentSlashCommand, BoxFuture, CreateSessionRequest,
+    RunEventSink, RunScheduler, SchedulerConfig, SendTurnRequest, TurnOutcome,
+};
 use pigcode_host::capabilities::{
     ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_OAUTH_TOKEN_FILE, ANTIGRAVITY_SSH_CONNECTION_TRICK,
     CapabilitySecretStore, InstanceAuthManager, InstanceScanRoots,
@@ -56,6 +59,89 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 struct NoopReadySessionHandler;
+
+/// Hermetic test stub for built-in native slots (`claude` / `codex`) when no mock binary is
+/// supplied, ensuring tests never probe real developer CLIs installed under `$HOME`.
+struct UnavailableNativeStub {
+    id: &'static str,
+    display_name: &'static str,
+}
+
+impl AgentAdapter for UnavailableNativeStub {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn display_name(&self) -> &str {
+        self.display_name
+    }
+
+    fn features(&self) -> AgentFeatures {
+        AgentFeatures::default()
+    }
+
+    fn detect<'a>(
+        &'a self,
+        _config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
+        Box::pin(async {
+            Ok(AgentDetection {
+                available: false,
+                reason: Some("未检测到本机 CLI，请安装后重新探测".to_owned()),
+                ..AgentDetection::default()
+            })
+        })
+    }
+
+    fn list_models<'a>(
+        &'a self,
+        _config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<pigcode_protocol::AgentModelOption>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_commands<'a>(
+        &'a self,
+        _config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        _request: CreateSessionRequest,
+    ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+        Box::pin(async {
+            Err(AgentError::Unavailable {
+                message: "stub unavailable".to_owned(),
+            })
+        })
+    }
+
+    fn send<'a>(
+        &'a self,
+        _request: SendTurnRequest,
+        _sink: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+        Box::pin(async {
+            Err(AgentError::Unavailable {
+                message: "stub unavailable".to_owned(),
+            })
+        })
+    }
+
+    fn interrupt<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _run_id: &'a pigcode_protocol::RunId,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn dispose<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 impl ReadySessionHandler for NoopReadySessionHandler {
     fn handle_request(
@@ -98,8 +184,18 @@ impl Rfc06Fixture {
         let checkpoints = CheckpointEngine::new(GitCli::new());
 
         let registry = AgentRegistry::new();
-        registry.register(Arc::new(ClaudeAdapter::new()) as Arc<dyn AgentAdapter>);
-        registry.register(Arc::new(CodexAdapter::new()) as Arc<dyn AgentAdapter>);
+        if mock_claude_cli.is_some() {
+            registry.register(Arc::new(ClaudeAdapter::new()) as Arc<dyn AgentAdapter>);
+        } else {
+            registry.register(Arc::new(UnavailableNativeStub {
+                id: "claude",
+                display_name: "Claude Code",
+            }) as Arc<dyn AgentAdapter>);
+        }
+        registry.register(Arc::new(UnavailableNativeStub {
+            id: "codex",
+            display_name: "Codex",
+        }) as Arc<dyn AgentAdapter>);
         registry.register(Arc::new(AcpAdapter::new()) as Arc<dyn AgentAdapter>);
 
         let transport = Arc::new(
@@ -278,6 +374,14 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
 
     // Legacy persisted `"<Preset> (ACP)"` names in `settings.json` must normalize cleanly on read
     // for both Desktop `agent.list` and Mobile instance sync, while preserving custom names.
+    #[cfg(unix)]
+    {
+        write_executable(&fixture.bin_dir.join("agy"), "#!/bin/sh\necho agy 0.9.0\n");
+        write_executable(
+            &fixture.bin_dir.join("opencode"),
+            "#!/bin/sh\necho opencode 1.0.0\n",
+        );
+    }
     let _saved_legacy_names = fixture
         .settings_store
         .update(|doc| {
@@ -339,6 +443,7 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
         profile_dir: fixture.profile_path.clone(),
         effective_path: Some(OsString::from(fixture.bin_dir.as_os_str())),
         instance_auth: None,
+        disable_ambient_cli_discovery: false,
     });
     assert_eq!(
         mobile_synced
@@ -1802,6 +1907,7 @@ exit 0
         profile_dir: profile_path.clone(),
         effective_path: Some(isolated_path),
         instance_auth: Some(instance_auth),
+        disable_ambient_cli_discovery: false,
     };
     let mobile = MobileRpcDispatcher::new(
         storage.clone(),
@@ -2273,6 +2379,7 @@ exit 0
         profile_dir: fixture.profile_path.clone(),
         effective_path: Some(isolated_path),
         instance_auth: Some(instance_auth),
+        disable_ambient_cli_discovery: false,
     };
     let mobile = MobileRpcDispatcher::new(
         fixture.storage.clone(),
@@ -2977,6 +3084,7 @@ for raw in sys.stdin:
         profile_dir: fixture.profile_path.clone(),
         effective_path: Some(isolated_path),
         instance_auth: None,
+        disable_ambient_cli_discovery: false,
     };
     let mobile_instances = load_mobile_agent_instances(&sync_cfg);
     for expected_id in [

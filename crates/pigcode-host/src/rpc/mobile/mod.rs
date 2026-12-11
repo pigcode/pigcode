@@ -130,6 +130,8 @@ pub struct MobileRpcConfig {
     /// Optional shared [`RemoteTerminalManager`] (when omitted, a fresh manager with default PATH
     /// is created).
     pub terminals: Option<RemoteTerminalManager>,
+    /// Disables probing ambient external CLIs without an explicit `binary_path` (hermetic tests).
+    pub disable_ambient_cli_discovery: bool,
 }
 
 impl Default for MobileRpcConfig {
@@ -141,6 +143,7 @@ impl Default for MobileRpcConfig {
             instances: Vec::new(),
             default_instance_id: None,
             terminals: None,
+            disable_ambient_cli_discovery: false,
         }
     }
 }
@@ -252,6 +255,7 @@ pub(crate) struct DispatcherInner {
     pub(crate) scheduler: RunScheduler,
     pub(crate) device_store: Arc<DeviceStore>,
     pub(crate) runtime_name: String,
+    pub(crate) disable_ambient_cli_discovery: bool,
     pub(crate) catalog: RwLock<InstanceCatalog>,
     pub(crate) mcp_manager: RwLock<Option<McpManager>>,
     pub(crate) skills_manager: RwLock<Option<SkillsManager>>,
@@ -335,6 +339,7 @@ impl MobileRpcDispatcher {
             scheduler,
             device_store,
             runtime_name,
+            disable_ambient_cli_discovery: config.disable_ambient_cli_discovery,
             catalog: RwLock::new(InstanceCatalog {
                 instances: config.instances,
                 default_instance_id: config.default_instance_id,

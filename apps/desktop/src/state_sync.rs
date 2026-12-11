@@ -373,7 +373,13 @@ impl DesktopState {
                     self.bots
                         .bot_detail_last_applied_gen
                         .retain(|(hid, bid), _| hid != &host_id || retained_ids.contains(bid));
+                    let prev_draft_key = self
+                        .bots
+                        .active_draft_key
+                        .clone()
+                        .or_else(|| self.current_bot_draft_key());
                     self.store.bots_mut().set_host_bots(&host_id, bots);
+                    self.reconcile_bot_active_draft_binding(prev_draft_key);
                     self.reconcile_home_schedules_after_bot_list(&host_id);
                     for bot_id in hydrated_bot_ids {
                         self.send_bridge(BridgeCommand::BotLearningList {
@@ -561,7 +567,11 @@ impl DesktopState {
                 let mut bot_channel_purged: Option<(HostId, BotChannelId, bool, Vec<BotId>)> = None;
                 let mut bot_channel_updated_prev: Option<(HostId, BotChannelId, String, String)> =
                     None;
-                let mut bot_thread_accepted: Option<(HostId, ThreadId)> = None;
+                let prev_bot_draft_key = self
+                    .bots
+                    .active_draft_key
+                    .clone()
+                    .or_else(|| self.current_bot_draft_key());
                 let mut missing_worktree_ref: Option<(HostId, ProjectId, WorktreeId)> = None;
                 let mut refresh_subagents_parent: Option<(HostId, ThreadId)> = None;
                 match &event {
@@ -768,11 +778,6 @@ impl DesktopState {
                             | ThreadEventPayload::RunFailed { .. } => {
                                 terminal_run_thread = Some((tev.thread_id.0.clone(), false));
                             }
-                            ThreadEventPayload::MessageUser { .. }
-                            | ThreadEventPayload::RunStarted { .. } => {
-                                bot_thread_accepted =
-                                    Some((host_id.clone(), tev.thread_id.clone()));
-                            }
                             _ => {}
                         }
                         if matches!(
@@ -891,11 +896,6 @@ impl DesktopState {
                         self.bots.channel_topic_edit.replace_text(&committed.topic);
                     }
                 }
-                if let Some((hid, tid)) = bot_thread_accepted {
-                    self.bots
-                        .pending_bot_sends
-                        .retain(|_, snap| !(snap.host_id == hid && snap.thread_id == tid));
-                }
                 if let Some(ref removed_key) = bot_removed_key {
                     self.bots.identity_last_applied_gen.remove(removed_key);
                     self.bots.bot_update_last_applied_gen.remove(removed_key);
@@ -923,6 +923,7 @@ impl DesktopState {
                 if bot_removed_key.is_some() && self.bots.selected_bot == bot_removed_key {
                     self.handle_selected_bot_removed();
                 } else if bot_updated_key.is_some() && self.bots.selected_bot == bot_updated_key {
+                    self.reconcile_bot_active_draft_binding(prev_bot_draft_key);
                     self.sync_bot_identity_edits_from_store(false);
                 }
                 if let Some((hid, pid, wid)) = missing_worktree_ref
@@ -2523,6 +2524,9 @@ impl DesktopState {
                 if touched_project {
                     self.sync_from_store();
                 }
+            }
+            BridgeEvent::SendAccepted { local_id } => {
+                self.bots.pending_bot_sends.remove(&local_id);
             }
             BridgeEvent::SendFailed { local_id, error } => {
                 if let Some(mut snap) = self.bots.pending_bot_sends.remove(&local_id) {

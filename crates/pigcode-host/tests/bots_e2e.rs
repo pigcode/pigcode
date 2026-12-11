@@ -11281,3 +11281,824 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         .await
         .expect("shutdown HostRuntime");
 }
+
+#[tokio::test]
+async fn bots_pr6_p1_channel_dispatch_e2e() {
+    use pigcode_host::agents::{
+        AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentEvent, AgentFeatures,
+        AgentLaunchConfig, AgentSlashCommand, BoxFuture, CreateSessionRequest, RunEventSink,
+        SendTurnRequest, TurnOutcome,
+    };
+    use pigcode_host::storage::{NewBotChannelMessage, UpsertBotChannelDispatch};
+    use pigcode_protocol::methods::{desktop_only, shared};
+    use pigcode_protocol::{
+        AgentModelOption, BotAvatarConfig, BotChannelAuthorKind, BotChannelCreateParams,
+        BotChannelCreateResult, BotChannelDispatchStatus, BotChannelMessageId,
+        BotChannelMessagesParams, BotChannelMessagesResult, BotChannelRetryParams,
+        BotChannelRetryResult, BotChannelSendParams, BotChannelSendResult, BotCreateParams,
+        BotCreateResult, BotExternalActionPolicy, BotId, BotMemoryMode, BotPermissionLevel,
+        BotUnattendedPolicy, BotUpdateParams, BotUpdateResult, InitiatorKind, PermissionMode,
+        RunId, RunStatus,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    fn make_bot_update(bot_id: BotId) -> BotUpdateParams {
+        BotUpdateParams {
+            bot_id,
+            name: None,
+            title: None,
+            description: None,
+            avatar: None,
+            default_agent_id: None,
+            default_instance_id: None,
+            default_model_id: None,
+            default_effort: None,
+            backup_models: None,
+            linked_project_ids: None,
+            excluded_folders: None,
+            permission_level: None,
+            external_action_policy: None,
+            unattended_policy: None,
+            code_task_worktree_mode: None,
+            max_concurrent_tasks: None,
+            memory_mode: None,
+            tool_grants: None,
+            notify_policy: None,
+            paused: None,
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedReplyAdapter {
+        id: String,
+        started_first: Arc<Notify>,
+        release_first: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+        reply_prefix: String,
+    }
+
+    impl AgentAdapter for GatedReplyAdapter {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn display_name(&self) -> &str {
+            "Gated Channel Adapter"
+        }
+        fn features(&self) -> AgentFeatures {
+            AgentFeatures {
+                streaming_text: true,
+                session_resume: true,
+                mcp_http: true,
+                ..AgentFeatures::default()
+            }
+        }
+        fn detect<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
+            Box::pin(async {
+                Ok(AgentDetection {
+                    available: true,
+                    version: Some("1.0.0-gated".into()),
+                    binary_path: None,
+                    auth: None,
+                    reason: None,
+                })
+            })
+        }
+        fn list_models<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_commands<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn create_session<'a>(
+            &'a self,
+            request: CreateSessionRequest,
+        ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+            Box::pin(async move {
+                Ok(AdapterSessionHandle {
+                    session_id: format!("gated_{}", Uuid::new_v4().simple()),
+                    native_session_id: request
+                        .resume_native_session_id
+                        .or_else(|| Some(format!("native_gated_{}", Uuid::new_v4().simple()))),
+                    live_only: false,
+                })
+            })
+        }
+        fn send<'a>(
+            &'a self,
+            request: SendTurnRequest,
+            sink: Arc<dyn RunEventSink>,
+        ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+            let started_first = Arc::clone(&self.started_first);
+            let release_first = Arc::clone(&self.release_first);
+            let calls = Arc::clone(&self.calls);
+            let reply_prefix = self.reply_prefix.clone();
+            Box::pin(async move {
+                let idx = calls.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    started_first.notify_waiters();
+                    release_first.notified().await;
+                }
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: format!("{reply_prefix} #{idx}"),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                Ok(TurnOutcome {
+                    native_session_id: request.native_session_id,
+                    final_text: None,
+                    stop_reason: Some("end_turn".into()),
+                    dispose_after_turn: false,
+                    usage: None,
+                })
+            })
+        }
+        fn interrupt<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _run_id: &'a RunId,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn dispose<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixedReplyCountingAdapter {
+        id: String,
+        calls: Arc<AtomicUsize>,
+        reply_text: String,
+    }
+
+    impl AgentAdapter for FixedReplyCountingAdapter {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn display_name(&self) -> &str {
+            "Fixed Reply Adapter"
+        }
+        fn features(&self) -> AgentFeatures {
+            AgentFeatures {
+                streaming_text: true,
+                session_resume: true,
+                mcp_http: true,
+                ..AgentFeatures::default()
+            }
+        }
+        fn detect<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
+            Box::pin(async {
+                Ok(AgentDetection {
+                    available: true,
+                    version: Some("1.0.0-fixed".into()),
+                    binary_path: None,
+                    auth: None,
+                    reason: None,
+                })
+            })
+        }
+        fn list_models<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_commands<'a>(
+            &'a self,
+            _config: &'a AgentLaunchConfig,
+        ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn create_session<'a>(
+            &'a self,
+            request: CreateSessionRequest,
+        ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+            Box::pin(async move {
+                Ok(AdapterSessionHandle {
+                    session_id: format!("fixed_{}", Uuid::new_v4().simple()),
+                    native_session_id: request
+                        .resume_native_session_id
+                        .or_else(|| Some(format!("native_fixed_{}", Uuid::new_v4().simple()))),
+                    live_only: false,
+                })
+            })
+        }
+        fn send<'a>(
+            &'a self,
+            request: SendTurnRequest,
+            sink: Arc<dyn RunEventSink>,
+        ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+            let calls = Arc::clone(&self.calls);
+            let reply_text = self.reply_text.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::AcqRel);
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: reply_text,
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                Ok(TurnOutcome {
+                    native_session_id: request.native_session_id,
+                    final_text: None,
+                    stop_reason: Some("end_turn".into()),
+                    dispose_after_turn: false,
+                    usage: None,
+                })
+            })
+        }
+        fn interrupt<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _run_id: &'a RunId,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn dispose<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp_profile = TempDir::new().expect("profile dir");
+    let started_first = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let gated_calls = Arc::new(AtomicUsize::new(0));
+    let gated_adapter = Arc::new(GatedReplyAdapter {
+        id: "mock-gated".into(),
+        started_first: Arc::clone(&started_first),
+        release_first: Arc::clone(&release_first),
+        calls: Arc::clone(&gated_calls),
+        reply_prefix: "GatedReply".into(),
+    });
+
+    let ask_calls = Arc::new(AtomicUsize::new(0));
+    let ask_adapter = Arc::new(FixedReplyCountingAdapter {
+        id: "mock-ask-handoff".into(),
+        calls: Arc::clone(&ask_calls),
+        reply_text: "@full-mid 请接手检查".into(),
+    });
+
+    let mid_calls = Arc::new(AtomicUsize::new(0));
+    let mid_adapter = Arc::new(FixedReplyCountingAdapter {
+        id: "mock-mid-handoff".into(),
+        calls: Arc::clone(&mid_calls),
+        reply_text: "@full-leaf 请做最终复核".into(),
+    });
+
+    let leaf_calls = Arc::new(AtomicUsize::new(0));
+    let leaf_adapter = Arc::new(FixedReplyCountingAdapter {
+        id: "mock-leaf-handoff".into(),
+        calls: Arc::clone(&leaf_calls),
+        reply_text: "最终复核完成".into(),
+    });
+
+    let mut cfg = HostConfig::resolve(Some(tmp_profile.path())).unwrap();
+    cfg.db_path = None;
+    cfg.lan_port = None;
+    let mut opts = HostStartOptions::new(cfg);
+    opts.lan_config_override = Some(None);
+    opts.extra_adapters
+        .push(Arc::clone(&gated_adapter) as Arc<dyn AgentAdapter>);
+    opts.extra_adapters
+        .push(Arc::clone(&ask_adapter) as Arc<dyn AgentAdapter>);
+    opts.extra_adapters
+        .push(Arc::clone(&mid_adapter) as Arc<dyn AgentAdapter>);
+    opts.extra_adapters
+        .push(Arc::clone(&leaf_adapter) as Arc<dyn AgentAdapter>);
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start HostRuntime");
+
+    let svc = runtime.bot_service().expect("bot service");
+    let host_id = svc.host_id();
+    let scheduler = runtime.scheduler().expect("scheduler");
+
+    // -----------------------------------------------------------------------
+    // P1-1: Second queued message to same Bot stays Queued across channel reloads
+    // -----------------------------------------------------------------------
+    let bot_gated: BotCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CREATE,
+        Some(&BotCreateParams {
+            name: "排队助手".into(),
+            slug: Some("queue-bot".into()),
+            title: "Queue Test".into(),
+            description: String::new(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "mock-gated".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            permission_level: BotPermissionLevel::Workspace,
+            linked_project_ids: Vec::new(),
+        }),
+    )
+    .await;
+    let bot_gated_id = bot_gated.bot.summary.id.clone();
+
+    let ch_q: BotChannelCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CHANNEL_CREATE,
+        Some(&BotChannelCreateParams {
+            name: "P1排队回归".into(),
+            topic: "P1-1".into(),
+            member_bot_ids: vec![bot_gated_id.clone()],
+            default_bot_id: Some(bot_gated_id.clone()),
+        }),
+    )
+    .await;
+    let ch_q_id = ch_q.channel.id.clone();
+
+    let started_notified = started_first.notified();
+    let msg1: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_q_id.clone(),
+            text: "@queue-bot 第一条任务".into(),
+            explicit_mention_bot_ids: vec![bot_gated_id.clone()],
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(5), started_notified)
+        .await
+        .expect("first gated run entered adapter");
+
+    let msg2: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_q_id.clone(),
+            text: "@queue-bot 第二条排队任务".into(),
+            explicit_mention_bot_ids: vec![bot_gated_id.clone()],
+        }),
+    )
+    .await;
+    assert_eq!(msg2.dispatches.len(), 1);
+    assert_eq!(msg2.dispatches[0].status, BotChannelDispatchStatus::Queued);
+    let run1_id = msg1.dispatches[0].run_id.clone().expect("run1 id");
+    let run2_id = msg2.dispatches[0].run_id.clone().expect("run2 id");
+
+    // Repeatedly re-enter channel (`bot.channel.messages` triggers lazy reconcile) while run #1 is busy.
+    for _ in 0..3 {
+        let fetched: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_q_id.clone(),
+                limit: Some(50),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        let fetched_msg2 = fetched
+            .messages
+            .iter()
+            .find(|m| m.id == msg2.message.id)
+            .expect("msg2 present");
+        assert_eq!(fetched_msg2.dispatches.len(), 1);
+        assert_eq!(
+            fetched_msg2.dispatches[0].status,
+            BotChannelDispatchStatus::Queued,
+            "P1-1: queued second run must NOT be falsely marked Interrupted while first run is busy"
+        );
+    }
+    // Retrying an actively queued run must be rejected with Conflict.
+    let retry_queued_err = svc
+        .retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_q_id.clone(),
+            message_id: msg2.message.id.clone(),
+            bot_id: Some(bot_gated_id.clone()),
+        })
+        .await;
+    assert!(
+        retry_queued_err.is_err(),
+        "retrying a queued dispatch must be rejected"
+    );
+
+    // Release first run and verify BOTH runs settle and append their replies cleanly.
+    release_first.notify_waiters();
+    assert_eq!(
+        timeout(Duration::from_secs(10), scheduler.wait_for_run(&run1_id))
+            .await
+            .expect("run1 settles")
+            .expect("run1 report")
+            .status,
+        RunStatus::Completed
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(10), scheduler.wait_for_run(&run2_id))
+            .await
+            .expect("run2 settles")
+            .expect("run2 report")
+            .status,
+        RunStatus::Completed
+    );
+    let mut completed_both = false;
+    for _ in 0..40 {
+        let fetched: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_q_id.clone(),
+                limit: Some(50),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        let d1 = fetched
+            .messages
+            .iter()
+            .find(|m| m.id == msg1.message.id)
+            .and_then(|m| m.dispatches.first())
+            .map(|d| d.status);
+        let d2 = fetched
+            .messages
+            .iter()
+            .find(|m| m.id == msg2.message.id)
+            .and_then(|m| m.dispatches.first())
+            .map(|d| d.status);
+        if d1 == Some(BotChannelDispatchStatus::Completed)
+            && d2 == Some(BotChannelDispatchStatus::Completed)
+        {
+            completed_both = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        completed_both,
+        "both msg1 and msg2 dispatches must complete"
+    );
+    assert_eq!(gated_calls.load(Ordering::Acquire), 2);
+
+    // -----------------------------------------------------------------------
+    // P1-2 + P1-3: Concurrent retry atomicity + Handoff provenance/cap retention
+    // -----------------------------------------------------------------------
+    let bot_ask: BotCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CREATE,
+        Some(&BotCreateParams {
+            name: "提问助手".into(),
+            slug: Some("ask-origin".into()),
+            title: "Ask Origin".into(),
+            description: String::new(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "mock-ask-handoff".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            permission_level: BotPermissionLevel::Ask,
+            linked_project_ids: Vec::new(),
+        }),
+    )
+    .await;
+    let bot_ask_id = bot_ask.bot.summary.id.clone();
+
+    let bot_mid: BotCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CREATE,
+        Some(&BotCreateParams {
+            name: "中继全权".into(),
+            slug: Some("full-mid".into()),
+            title: "Mid Full".into(),
+            description: String::new(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "mock-mid-handoff".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            permission_level: BotPermissionLevel::Full,
+            linked_project_ids: Vec::new(),
+        }),
+    )
+    .await;
+    let bot_mid_id = bot_mid.bot.summary.id.clone();
+
+    let bot_leaf: BotCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CREATE,
+        Some(&BotCreateParams {
+            name: "终审全权".into(),
+            slug: Some("full-leaf".into()),
+            title: "Leaf Full".into(),
+            description: String::new(),
+            avatar: BotAvatarConfig::default(),
+            default_agent_id: "mock-leaf-handoff".into(),
+            default_instance_id: None,
+            default_model_id: None,
+            permission_level: BotPermissionLevel::Full,
+            linked_project_ids: Vec::new(),
+        }),
+    )
+    .await;
+    let bot_leaf_id = bot_leaf.bot.summary.id.clone();
+
+    // Configure strict policies on `bot_ask` and permissive policies + paused on `bot_mid`.
+    let mut ask_upd = make_bot_update(bot_ask_id.clone());
+    ask_upd.external_action_policy = Some(BotExternalActionPolicy::Ask);
+    ask_upd.unattended_policy = Some(BotUnattendedPolicy::FailClosed);
+    ask_upd.memory_mode = Some(BotMemoryMode::Off);
+    let _: BotUpdateResult =
+        call_desktop_ok(&runtime, desktop_only::BOT_UPDATE, Some(&ask_upd)).await;
+
+    let mut mid_upd = make_bot_update(bot_mid_id.clone());
+    mid_upd.external_action_policy = Some(BotExternalActionPolicy::Auto);
+    mid_upd.unattended_policy = Some(BotUnattendedPolicy::Auto);
+    mid_upd.memory_mode = Some(BotMemoryMode::Off);
+    mid_upd.paused = Some(true);
+    let _: BotUpdateResult =
+        call_desktop_ok(&runtime, desktop_only::BOT_UPDATE, Some(&mid_upd)).await;
+
+    let mut leaf_upd = make_bot_update(bot_leaf_id.clone());
+    leaf_upd.external_action_policy = Some(BotExternalActionPolicy::Auto);
+    leaf_upd.unattended_policy = Some(BotUnattendedPolicy::Auto);
+    leaf_upd.memory_mode = Some(BotMemoryMode::Off);
+    let _: BotUpdateResult =
+        call_desktop_ok(&runtime, desktop_only::BOT_UPDATE, Some(&leaf_upd)).await;
+
+    let ch_h: BotChannelCreateResult = call_desktop_ok(
+        &runtime,
+        desktop_only::BOT_CHANNEL_CREATE,
+        Some(&BotChannelCreateParams {
+            name: "P1接力权限回归".into(),
+            topic: "P1-2/P1-3".into(),
+            member_bot_ids: vec![bot_ask_id.clone(), bot_mid_id.clone(), bot_leaf_id.clone()],
+            default_bot_id: Some(bot_ask_id.clone()),
+        }),
+    )
+    .await;
+    let ch_h_id = ch_h.channel.id.clone();
+
+    let h_send: BotChannelSendResult = call_desktop_ok(
+        &runtime,
+        shared::BOT_CHANNEL_SEND,
+        Some(&BotChannelSendParams {
+            channel_id: ch_h_id.clone(),
+            text: "@ask-origin 启动接力".into(),
+            explicit_mention_bot_ids: vec![bot_ask_id.clone()],
+        }),
+    )
+    .await;
+    let root_run_id = h_send.dispatches[0]
+        .run_id
+        .clone()
+        .expect("ask-origin root run id");
+
+    // Wait for `ask-origin` reply message & Skipped handoff dispatch for `full-mid`.
+    let mut handoff_src_msg_id: Option<BotChannelMessageId> = None;
+    for _ in 0..50 {
+        let fetched: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_h_id.clone(),
+                limit: Some(50),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        if let Some(m) = fetched.messages.iter().find(|m| {
+            m.author_bot_id.as_ref() == Some(&bot_ask_id)
+                && m.dispatches.iter().any(|d| {
+                    d.bot_id == bot_mid_id && d.status == BotChannelDispatchStatus::Skipped
+                })
+        }) {
+            handoff_src_msg_id = Some(m.id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let handoff_src_msg_id = handoff_src_msg_id.expect("skipped depth-1 handoff dispatch recorded");
+
+    // Unpause `bot_mid` and fire TWO concurrent retries (simulating Desktop + Mobile simultaneous tap).
+    let mut mid_unpause = make_bot_update(bot_mid_id.clone());
+    mid_unpause.paused = Some(false);
+    let _: BotUpdateResult =
+        call_desktop_ok(&runtime, desktop_only::BOT_UPDATE, Some(&mid_unpause)).await;
+
+    let r_a = svc.retry_bot_channel_dispatch(BotChannelRetryParams {
+        channel_id: ch_h_id.clone(),
+        message_id: handoff_src_msg_id.clone(),
+        bot_id: Some(bot_mid_id.clone()),
+    });
+    let r_b = svc.retry_bot_channel_dispatch(BotChannelRetryParams {
+        channel_id: ch_h_id.clone(),
+        message_id: handoff_src_msg_id.clone(),
+        bot_id: Some(bot_mid_id.clone()),
+    });
+    let (res_a, res_b) = tokio::join!(r_a, r_b);
+    let ok_retries: Vec<BotChannelRetryResult> =
+        [res_a, res_b].into_iter().filter_map(Result::ok).collect();
+    assert_eq!(
+        ok_retries.len(),
+        1,
+        "P1-2: exactly ONE concurrent retry must win the atomic SQLite claim"
+    );
+
+    // Wait for `bot_mid` AND downstream depth-2 `bot_leaf` to complete.
+    let mut leaf_completed = false;
+    for _ in 0..60 {
+        let fetched: BotChannelMessagesResult = call_desktop_ok(
+            &runtime,
+            shared::BOT_CHANNEL_MESSAGES,
+            Some(&BotChannelMessagesParams {
+                channel_id: ch_h_id.clone(),
+                limit: Some(50),
+                before_message_id: None,
+            }),
+        )
+        .await;
+        if fetched
+            .messages
+            .iter()
+            .any(|m| m.author_bot_id.as_ref() == Some(&bot_leaf_id))
+        {
+            leaf_completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(leaf_completed, "retried mid bot must hand off to leaf bot");
+    assert_eq!(
+        mid_calls.load(Ordering::Acquire),
+        1,
+        "P1-2: concurrent retries must invoke mid bot exactly ONCE"
+    );
+    assert_eq!(leaf_calls.load(Ordering::Acquire), 1);
+
+    // Verify P1-3 provenance & permission clamping on BOTH retried depth-1 (`bot_mid`) AND
+    // downstream depth-2 (`bot_leaf`) dispatch records + `runs` rows!
+    let mid_records = svc
+        .storage()
+        .list_bot_channel_dispatch_records_for_message(&host_id, handoff_src_msg_id.clone())
+        .await
+        .expect("mid dispatch records");
+    let mid_rec = mid_records
+        .iter()
+        .find(|r| r.dispatch.bot_id == bot_mid_id)
+        .expect("mid dispatch record");
+    assert_eq!(
+        mid_rec.provenance.initiator_kind,
+        Some(InitiatorKind::Handoff)
+    );
+    assert_eq!(
+        mid_rec.provenance.root_run_id.as_ref(),
+        Some(&root_run_id),
+        "P1-3: retried handoff must retain original root_run_id"
+    );
+    assert_eq!(
+        mid_rec.provenance.permission_cap,
+        Some(PermissionMode::ApprovalRequired),
+        "P1-3: retried full_bot handoff must stay clamped to Ask (ApprovalRequired)"
+    );
+    let mid_run_id = mid_rec.dispatch.run_id.clone().expect("mid run id");
+    let mid_init = svc
+        .storage()
+        .get_run_initiator(&mid_run_id)
+        .await
+        .expect("get mid run initiator")
+        .expect("mid run initiator row");
+    assert_eq!(mid_init.initiator_kind, InitiatorKind::Handoff);
+    assert_eq!(mid_init.root_run_id.as_ref(), Some(&root_run_id));
+
+    // Check downstream depth-2 (`bot_leaf`) also preserved root_run_id and ApprovalRequired cap!
+    let mid_reply_msg_id = mid_rec
+        .dispatch
+        .reply_message_id
+        .clone()
+        .expect("mid reply msg id");
+    let leaf_records = svc
+        .storage()
+        .list_bot_channel_dispatch_records_for_message(&host_id, mid_reply_msg_id)
+        .await
+        .expect("leaf dispatch records");
+    let leaf_rec = leaf_records
+        .iter()
+        .find(|r| r.dispatch.bot_id == bot_leaf_id)
+        .expect("leaf dispatch record");
+    assert_eq!(
+        leaf_rec.provenance.initiator_kind,
+        Some(InitiatorKind::Handoff)
+    );
+    assert_eq!(
+        leaf_rec.provenance.root_run_id.as_ref(),
+        Some(&root_run_id),
+        "P1-3: downstream depth-2 handoff after retry must STILL carry original root_run_id"
+    );
+    assert_eq!(
+        leaf_rec.provenance.permission_cap,
+        Some(PermissionMode::ApprovalRequired),
+        "P1-3: downstream depth-2 handoff after retry must STILL be clamped to ApprovalRequired"
+    );
+
+    // Stale watcher transition with a bogus older run_id must be ignored (returns None).
+    let stale = svc
+        .storage()
+        .transition_bot_channel_dispatch_for_run(
+            &host_id,
+            handoff_src_msg_id.clone(),
+            bot_mid_id.clone(),
+            RunId("run_stale_previous_attempt".into()),
+            BotChannelDispatchStatus::Failed,
+            None,
+            Some("stale failure".into()),
+        )
+        .await
+        .expect("stale transition");
+    assert!(
+        stale.is_none(),
+        "P1-2: stale watcher event must not clobber newer retry dispatch"
+    );
+
+    // Legacy handoff row (`handoff_depth = 1` with NULL provenance columns) must be audited-denied
+    // without starting any run!
+    let legacy_msg_id = BotChannelMessageId("cmsg_legacy_handoff_no_prov".into());
+    svc.storage()
+        .append_bot_channel_message(
+            &host_id,
+            NewBotChannelMessage {
+                id: legacy_msg_id.clone(),
+                channel_id: ch_h_id.clone(),
+                author_kind: BotChannelAuthorKind::Bot,
+                author_bot_id: Some(bot_ask_id.clone()),
+                author_name: "提问助手".into(),
+                text: "@full-leaf 旧版接力消息".into(),
+                mentioned_bot_ids: vec![bot_leaf_id.clone()],
+                handoff_depth: 1,
+                run_id: Some(RunId("run_legacy_src".into())),
+            },
+        )
+        .await
+        .expect("insert legacy handoff message");
+    svc.storage()
+        .upsert_bot_channel_dispatch(
+            &host_id,
+            UpsertBotChannelDispatch {
+                id: "cdsp_legacy_no_prov".into(),
+                channel_id: ch_h_id.clone(),
+                source_message_id: legacy_msg_id.clone(),
+                bot_id: bot_leaf_id.clone(),
+                bot_name: "终审全权".into(),
+                thread_id: None,
+                run_id: Some(RunId("run_legacy_failed".into())),
+                reply_message_id: None,
+                status: BotChannelDispatchStatus::Failed,
+                reason: Some("旧版失败".into()),
+            },
+        )
+        .await
+        .expect("insert legacy dispatch row without provenance");
+
+    let leaf_calls_before_legacy = leaf_calls.load(Ordering::Acquire);
+    let legacy_retry: BotChannelRetryResult = svc
+        .retry_bot_channel_dispatch(BotChannelRetryParams {
+            channel_id: ch_h_id.clone(),
+            message_id: legacy_msg_id.clone(),
+            bot_id: Some(bot_leaf_id.clone()),
+        })
+        .await
+        .expect("legacy retry returns auditable denied dispatch");
+    assert_eq!(
+        leaf_calls.load(Ordering::Acquire),
+        leaf_calls_before_legacy,
+        "P1-3: legacy handoff row missing provenance must NOT auto-dispatch"
+    );
+    assert_eq!(legacy_retry.dispatches.len(), 1);
+    assert_eq!(
+        legacy_retry.dispatches[0].status,
+        BotChannelDispatchStatus::Failed
+    );
+    assert!(
+        legacy_retry.dispatches[0]
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("权限上下文"),
+        "P1-3: denied legacy handoff retry must include auditable reason"
+    );
+    let audit_events = svc
+        .storage()
+        .list_bot_audit_events(&bot_leaf_id, 20)
+        .await
+        .expect("list leaf audit events");
+    assert!(
+        audit_events
+            .iter()
+            .any(|ev| ev.tool_name == "bot.channel.retry" && ev.decision == "deny"),
+        "P1-3: denied legacy handoff retry must append a `deny` audit event"
+    );
+
+    timeout(Duration::from_secs(10), runtime.shutdown())
+        .await
+        .expect("shutdown HostRuntime");
+}

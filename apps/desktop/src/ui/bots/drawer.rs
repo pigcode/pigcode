@@ -4631,7 +4631,7 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
                                 .color(t.text_primary),
                         )
                         .child(
-                            text("归档当前主对话并以全新空白上下文开始新话题（原话题可随时回访）")
+                            text("归档当前主对话并以全新空白上下文开始新话题（原话题可在「历史与归档」中回访）")
                                 .font(t.ty_caption)
                                 .color(t.text_muted)
                                 .wrap(),
@@ -4649,79 +4649,82 @@ fn build_subpage_advanced(bot: &BotSummary, state: &DesktopState, t: &PigcodeThe
         .child(hairline(t.hairline).w_full());
 
     if state.bots.clear_history_confirm_open {
-        history_body = history_body.child(
-            col()
-                .key("bot-advanced-clear-confirm")
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .gap(8.0)
-                .child(
-                    text(format!(
-                        "确定为「{}」开启新话题？当前主对话将归档保存以供回访；SOUL、长期记忆 (MEMORY.md) 与工作项继续保留。",
-                        bot.name
-                    ))
-                    .font(t.ty_caption)
-                    .color(t.text_secondary)
-                    .wrap(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .justify_end()
-                        .gap(8.0)
-                        .child(quiet_text_btn(
-                            "bot-advanced-clear-cancel",
-                            "取消",
-                            t.text_muted,
-                            t,
-                            |s| s.bots.clear_history_confirm_open = false,
+        history_body = history_body
+            .child(
+                col()
+                    .key("bot-advanced-clear-confirm")
+                    .w_full()
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(8.0)
+                    .child(
+                        text(format!(
+                            "确定为「{}」开启新话题？当前主对话将归档保存至「历史与归档」供只读回访或恢复；SOUL、长期记忆 (MEMORY.md) 与工作项继续保留。",
+                            bot.name
                         ))
-                        .child(quiet_text_btn(
-                            "bot-advanced-clear-confirm-btn",
-                            "确认开启新话题",
-                            t.primary_bg,
-                            t,
-                            |s| s.start_new_bot_topic(),
-                        )),
-                ),
-        );
-    } else {
-        history_body = history_body.child(
-            row()
-                .w_full()
-                .min_h(54.0)
-                .px(14.0)
-                .py(11.0)
-                .gap(12.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("清空历史记录")
-                                .font(t.ty_ui_medium)
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            text("隐藏当前对话历史并重置上下文，保留 SOUL 与 MEMORY")
-                                .font(t.ty_caption)
-                                .color(t.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(quiet_text_btn(
-                    "bot-advanced-clear-btn",
-                    "清空",
-                    t.danger,
-                    t,
-                    |s| s.bots.clear_history_confirm_open = true,
-                )),
-        );
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .wrap(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .gap(8.0)
+                            .child(quiet_text_btn(
+                                "bot-advanced-clear-cancel",
+                                "取消",
+                                t.text_muted,
+                                t,
+                                |s| s.bots.clear_history_confirm_open = false,
+                            ))
+                            .child(quiet_text_btn(
+                                "bot-advanced-clear-confirm-btn",
+                                "确认开启新话题",
+                                t.primary_bg,
+                                t,
+                                |s| s.start_new_bot_topic(),
+                            )),
+                    ),
+            )
+            .child(hairline(t.hairline).w_full());
     }
+
+    history_body = history_body.child(
+        row()
+            .w_full()
+            .min_h(54.0)
+            .px(14.0)
+            .py(11.0)
+            .gap(16.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("压缩当前上下文")
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary),
+                    )
+                    .child(
+                        text("在当前会话内执行原生上下文摘要压缩，保留完整聊天历史并继续对话")
+                            .font(t.ty_caption)
+                            .color(t.text_muted)
+                            .wrap(),
+                    ),
+            )
+            .child(pill_secondary_btn(
+                "bot-advanced-compact-btn",
+                "压缩上下文",
+                Some(&icons::SPARK),
+                false,
+                t,
+                |s| s.compact_active_bot_thread(),
+            )),
+    );
     let history_group = settings_group_section("对话与历史", None, history_body, t);
 
     col()

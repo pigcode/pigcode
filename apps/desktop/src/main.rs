@@ -5292,6 +5292,31 @@ mod tests {
         false
     }
 
+    fn hydration_diagnostics(s: &DesktopState) -> String {
+        let agents: Vec<String> = s
+            .composer_agent_options()
+            .iter()
+            .map(|a| format!("{}(avail={})", a.id, a.available))
+            .collect();
+        let settings_agents: Vec<String> = s
+            .settings
+            .agents
+            .iter()
+            .map(|a| format!("{}(installed={})", a.id, a.installed))
+            .collect();
+        let hosts: Vec<String> = s
+            .hosts
+            .iter()
+            .map(|h| format!("{}(online={})", h.id, h.online))
+            .collect();
+        format!(
+            "local_host_id={:?}, local_host_error={:?}, hosts={hosts:?}, projects={}, composer_agents={agents:?}, settings_agents={settings_agents:?}",
+            s.local_host_id.as_ref().map(|h| h.0.as_str()),
+            s.local_host_error,
+            s.projects.len(),
+        )
+    }
+
     fn init_temp_git_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("temp git repo");
         std::fs::write(dir.path().join("README.md"), "# Pigcode E2E Repo\n").expect("write readme");
@@ -5334,6 +5359,7 @@ mod tests {
 
         let mut opts = HostStartOptions::new(cfg);
         opts.lan_config_override = Some(None);
+        opts.disable_ambient_cli_discovery = true;
         opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
         let bridge = HostBridge::start_with_options(opts, Arc::new(|| {}));
@@ -5350,7 +5376,8 @@ mod tests {
                         .iter()
                         .any(|a| a.id == "mock-e2e" && a.available)
             }),
-            "local host and mock adapter should hydrate"
+            "local host and mock adapter should hydrate: {}",
+            hydration_diagnostics(&rt.state)
         );
 
         // 2. Register real local git repo as project -> workbench switches to its root.
@@ -5475,6 +5502,7 @@ mod tests {
             let mut opts = HostStartOptions::new(cfg);
             opts.lan_config_override = Some(Some(LanServerConfig::loopback_ephemeral()));
             opts.relay_connect_options.allow_insecure_loopback = true;
+            opts.disable_ambient_cli_discovery = true;
 
             let host = HostRuntime::start_with_options(opts)
                 .await
@@ -5540,6 +5568,7 @@ mod tests {
         let mut local_opts = HostStartOptions::new(local_cfg);
         local_opts.lan_config_override = Some(None);
         local_opts.relay_connect_options.allow_insecure_loopback = true;
+        local_opts.disable_ambient_cli_discovery = true;
 
         let bridge = HostBridge::start_with_options(local_opts, Arc::new(|| {}));
         let env = Env::new(true, 2.0);
@@ -5550,7 +5579,8 @@ mod tests {
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
                 s.local_host_id.is_some()
             }),
-            "local desktop host should boot"
+            "local desktop host should boot: {}",
+            hydration_diagnostics(&rt.state)
         );
 
         // Open Orca-style Add Host modal, paste loopback pairing URI, verify loopback guard,
@@ -6038,6 +6068,7 @@ mod tests {
 
         let mut opts = HostStartOptions::new(cfg);
         opts.lan_config_override = Some(None);
+        opts.disable_ambient_cli_discovery = true;
         opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
         let bridge = HostBridge::start_with_options(opts, Arc::new(|| {}));
@@ -6053,7 +6084,8 @@ mod tests {
                         .iter()
                         .any(|a| a.id == "mock-e2e" && a.available)
             }),
-            "local host should hydrate"
+            "local host should hydrate: {}",
+            hydration_diagnostics(&rt.state)
         );
 
         let repo_path_str = repo_dir.path().to_string_lossy().into_owned();
@@ -11261,6 +11293,7 @@ new file mode 100644
         config.lan_port = None;
         let mut options = HostStartOptions::new(config);
         options.lan_config_override = Some(None);
+        options.disable_ambient_cli_discovery = true;
         options.extra_adapters = vec![Arc::new(MockDesktopAgent)];
         let bridge = HostBridge::start_with_options(options, Arc::new(|| {}));
         let mut state = DesktopState {
@@ -11356,6 +11389,7 @@ new file mode 100644
         config.lan_port = None;
         let mut options = HostStartOptions::new(config);
         options.lan_config_override = Some(None);
+        options.disable_ambient_cli_discovery = true;
         options.extra_adapters = vec![Arc::new(MockDesktopAgent)];
         let bridge = HostBridge::start_with_options(options, Arc::new(|| {}));
         let mut state = DesktopState::new_live();
@@ -12103,6 +12137,7 @@ new file mode 100644
 
         let mut opts = HostStartOptions::new(cfg);
         opts.lan_config_override = Some(None);
+        opts.disable_ambient_cli_discovery = true;
         opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
         let bridge = HostBridge::start_with_options(opts, Arc::new(|| {}));
@@ -12123,7 +12158,8 @@ new file mode 100644
                         .iter()
                         .any(|a| a.id == "mock-e2e" && a.available)
             }),
-            "local host and mock adapter must hydrate"
+            "local host and mock adapter must hydrate: {}",
+            hydration_diagnostics(&rt.state)
         );
         let repo_path_str = repo_dir.path().to_string_lossy().into_owned();
         rt.update(|s, _| s.add_project_path(repo_path_str, Some("img-e2e-repo".into())));
@@ -12307,6 +12343,7 @@ new file mode 100644
                 let mut opts = HostStartOptions::new(cfg);
                 opts.lan_config_override = Some(Some(LanServerConfig::loopback_ephemeral()));
                 opts.relay_connect_options.allow_insecure_loopback = true;
+                opts.disable_ambient_cli_discovery = true;
                 opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
                 let host = HostRuntime::start_with_options(opts)
@@ -12370,6 +12407,7 @@ new file mode 100644
 
         let mut local_opts = HostStartOptions::new(local_cfg);
         local_opts.lan_config_override = Some(None);
+        local_opts.disable_ambient_cli_discovery = true;
         local_opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
         let bridge = HostBridge::start_with_options(local_opts, Arc::new(|| {}));
@@ -12389,7 +12427,8 @@ new file mode 100644
                         .iter()
                         .any(|a| a.id == "mock-e2e" && a.available)
             }),
-            "local host and mock adapter must hydrate"
+            "local host and mock adapter must hydrate: {}",
+            hydration_diagnostics(&rt.state)
         );
         let local_repo_path = local_repo.path().to_string_lossy().into_owned();
         rt.update(|s, _| s.add_project_path(local_repo_path, Some("local-app".into())));
@@ -12617,7 +12656,8 @@ new file mode 100644
                 s.host_meta(&remote_host_id.0).is_some_and(|h| !h.online)
                     && s.host_meta(&local_host_id).is_some_and(|h| h.online)
             }),
-            "desktop must detect remote host disconnect while keeping local host online"
+            "desktop must detect remote host disconnect while keeping local host online: {}",
+            hydration_diagnostics(&rt.state)
         );
         rt.frame(0.5);
         assert!(
@@ -12647,6 +12687,7 @@ new file mode 100644
                 ..LanServerConfig::default()
             }));
             opts.relay_connect_options.allow_insecure_loopback = true;
+            opts.disable_ambient_cli_discovery = true;
             opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
             HostRuntime::start_with_options(opts)
@@ -12941,6 +12982,7 @@ new file mode 100644
         cfg.display_name = "M3 Test Host".into();
         let mut opts = HostStartOptions::new(cfg);
         opts.lan_config_override = Some(None);
+        opts.disable_ambient_cli_discovery = true;
         opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
         let mut rt = Runtime::new(
@@ -12956,7 +12998,8 @@ new file mode 100644
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
                 s.local_host_id.is_some() && !s.hosts.is_empty()
             }),
-            "local host must hydrate"
+            "local host must hydrate: {}",
+            hydration_diagnostics(&rt.state)
         );
 
         let local_hid = rt.state.local_host_id.clone().unwrap();
@@ -13094,6 +13137,7 @@ new file mode 100644
         cfg.display_name = "M3 Edit Host".into();
         let mut opts = HostStartOptions::new(cfg);
         opts.lan_config_override = Some(None);
+        opts.disable_ambient_cli_discovery = true;
         opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
         let mut rt = Runtime::new(
@@ -13109,7 +13153,8 @@ new file mode 100644
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
                 s.local_host_id.is_some() && !s.hosts.is_empty()
             }),
-            "local host must hydrate"
+            "local host must hydrate: {}",
+            hydration_diagnostics(&rt.state)
         );
         let local_hid = rt.state.local_host_id.clone().unwrap();
 
@@ -14071,6 +14116,7 @@ new file mode 100644
         cfg.display_name = "RFC06 Live Host".into();
         let mut opts = HostStartOptions::new(cfg);
         opts.lan_config_override = Some(None);
+        opts.disable_ambient_cli_discovery = true;
         let bridge = HostBridge::start_with_options(opts, Arc::new(|| {}));
 
         let mut rt = Runtime::new(
@@ -14085,7 +14131,8 @@ new file mode 100644
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
                 s.local_host_id.is_some() && !s.settings.agents.is_empty()
             }),
-            "live host must hydrate agents cleanly"
+            "live host must hydrate agents cleanly: {}",
+            hydration_diagnostics(&rt.state)
         );
         assert!(
             !rt.state
@@ -17162,6 +17209,7 @@ new file mode 100644
         cfg.lan_port = None;
         let mut opts = HostStartOptions::new(cfg);
         opts.lan_config_override = Some(None);
+        opts.disable_ambient_cli_discovery = true;
         opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
 
         let mut rt = Runtime::new(
@@ -17181,7 +17229,8 @@ new file mode 100644
                         .iter()
                         .any(|a| a.id == "mock-e2e" && a.available)
             }),
-            "local host must hydrate with mock-e2e agent"
+            "local host must hydrate with mock-e2e agent: {}",
+            hydration_diagnostics(&rt.state)
         );
         let local_hid = rt.state.local_host_id.clone().unwrap();
         rt.update(|s, _| {

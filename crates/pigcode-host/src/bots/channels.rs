@@ -29,14 +29,15 @@ use uuid::Uuid;
 
 use crate::agents::BoxFuture;
 use crate::storage::bot_channels::{
-    NewBotChannel, NewBotChannelMessage, PatchBotChannel, UpsertBotChannelDispatch,
+    BotChannelDispatchProvenance, ClaimNewBotChannelDispatch, NewBotChannel, NewBotChannelMessage,
+    PatchBotChannel,
 };
 use crate::storage::bots::permission_level_to_thread_mode;
 use crate::storage::{BotRecord, NewBotAuditEvent, NewBotSideThread};
 
 use super::BotError;
 use super::approvals::HandoffPolicyCap;
-use super::service::{BotRunRequest, BotService};
+use super::service::{BotRunRequest, BotService, InFlightChannelDispatchGuard};
 
 /// Hard cap on chained Bot-to-Bot `@mention` handoffs inside a group channel.
 pub const MAX_CHANNEL_HANDOFF_DEPTH: u8 = 3;
@@ -46,6 +47,14 @@ const MAX_CHANNEL_TOPIC_CHARS: usize = 240;
 const MAX_CHANNEL_MESSAGE_CHARS: usize = 16_384;
 const CONTEXT_WINDOW_MESSAGES: u32 = 16;
 const REPLY_WATCHER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+fn encode_policy_cap(cap: Option<HandoffPolicyCap>) -> Option<String> {
+    cap.and_then(|c| serde_json::to_string(&c).ok())
+}
+
+fn decode_policy_cap(raw: Option<&str>) -> Option<HandoffPolicyCap> {
+    raw.and_then(|json| serde_json::from_str::<HandoffPolicyCap>(json).ok())
+}
 
 fn is_mention_leading_boundary(ch: Option<char>) -> bool {
     match ch {
@@ -198,6 +207,62 @@ fn collect_at_token_spans(haystack: &str, token: &str) -> Vec<(usize, usize)> {
             out.push((idx, end));
         }
         start = idx + '@'.len_utf8();
+    }
+    out
+}
+
+/// Filters caller-supplied `explicit` Bot IDs (e.g. chosen from an `@` autocomplete picker) down
+/// to only those that still have an active, boundary-valid, unmasked `@slug` or `@name` mention
+/// span in `text` (matching the longest-span rules of [`resolve_channel_mentions`]).
+///
+/// This guarantees that editing `@QA Alpha` into `@QA Alpha-别名`, wrapping it in inline/fenced
+/// code or a blockquote, or expanding `@CI` into `@CI 构建助手` drops stale picker selections while
+/// preserving disambiguation among duplicate-named Bots.
+#[must_use]
+pub fn filter_valid_explicit_mentions(
+    text: &str,
+    members: &[(BotId, String, String)],
+    explicit: &[BotId],
+) -> Vec<BotId> {
+    if explicit.is_empty() {
+        return Vec::new();
+    }
+    let masked = mask_code_and_quotes_for_mentions(text);
+    let haystack = masked.to_lowercase();
+    let mut raw_matches: Vec<(usize, usize, usize)> = Vec::new();
+    for (member_idx, (_, slug, name)) in members.iter().enumerate() {
+        for (s, e) in collect_at_token_spans(&haystack, slug) {
+            raw_matches.push((s, e, member_idx));
+        }
+        for (s, e) in collect_at_token_spans(&haystack, name) {
+            raw_matches.push((s, e, member_idx));
+        }
+    }
+
+    let mut matched_ids = HashSet::new();
+    let mut start_offsets: Vec<usize> = raw_matches.iter().map(|&(s, _, _)| s).collect();
+    start_offsets.sort_unstable();
+    start_offsets.dedup();
+    for s in start_offsets {
+        let max_end_at_pos = raw_matches
+            .iter()
+            .filter(|&&(os, _, _)| os == s)
+            .map(|&(_, oe, _)| oe)
+            .max()
+            .unwrap_or(s);
+        for &(os, oe, idx) in &raw_matches {
+            if os == s && oe == max_end_at_pos {
+                matched_ids.insert(members[idx].0.clone());
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for bid in explicit {
+        if matched_ids.contains(bid) && seen.insert(bid.clone()) {
+            out.push(bid.clone());
+        }
     }
     out
 }
@@ -638,8 +703,9 @@ impl BotService {
     }
 
     /// Reconciles durable `queued` / `running` rows in `bot_channel_dispatches` against the
-    /// authoritative `runs` + `thread_events` tables (run on Host startup and lazily on message
-    /// fetch) so crashes, Host restarts, or lagged broadcast events never leave stale "处理中" UI.
+    /// authoritative scheduler state + `runs` + `thread_events` tables (run on Host startup and
+    /// lazily on message fetch) so crashes, Host restarts, or lagged broadcast events never leave
+    /// stale "处理中" UI — while never falsely marking queued or in-flight runs as Interrupted.
     pub async fn reconcile_channel_dispatches(
         &self,
         channel_id: Option<BotChannelId>,
@@ -655,30 +721,22 @@ impl BotService {
 
         for dispatch in active {
             if !is_host_startup
-                && let Some(ref tid) = dispatch.thread_id
                 && let Some(ref rid) = dispatch.run_id
-                && self.scheduler().busy_run_for_thread(tid).as_ref() == Some(rid)
+                && (self.is_channel_dispatch_in_flight(rid)
+                    || self.scheduler().is_run_active_or_queued(rid))
             {
                 continue;
             }
 
             let Some(ref rid) = dispatch.run_id else {
-                if let Ok(updated) = self
+                if let Ok(Some(updated)) = self
                     .storage()
-                    .upsert_bot_channel_dispatch(
+                    .transition_null_run_bot_channel_dispatch(
                         &self.host_id(),
-                        UpsertBotChannelDispatch {
-                            id: dispatch.id.clone(),
-                            channel_id: dispatch.channel_id.clone(),
-                            source_message_id: dispatch.source_message_id.clone(),
-                            bot_id: dispatch.bot_id.clone(),
-                            bot_name: dispatch.bot_name.clone(),
-                            thread_id: dispatch.thread_id.clone(),
-                            run_id: None,
-                            reply_message_id: dispatch.reply_message_id.clone(),
-                            status: BotChannelDispatchStatus::Interrupted,
-                            reason: Some("主机已重启，该次派发未启动".to_owned()),
-                        },
+                        dispatch.source_message_id.clone(),
+                        dispatch.bot_id.clone(),
+                        BotChannelDispatchStatus::Interrupted,
+                        Some("主机已重启，该次派发未启动".to_owned()),
                     )
                     .await
                 {
@@ -712,6 +770,17 @@ impl BotService {
                             String::new()
                         };
                         if !recovered_text.is_empty() {
+                            let reply_handoff_depth = self
+                                .storage()
+                                .get_bot_channel_message(
+                                    &self.host_id(),
+                                    dispatch.channel_id.clone(),
+                                    dispatch.source_message_id.clone(),
+                                )
+                                .await
+                                .ok()
+                                .flatten()
+                                .map_or(1, |m| m.handoff_depth.saturating_add(1));
                             if let Ok((msg, summary)) = self
                                 .storage()
                                 .append_bot_channel_message(
@@ -727,7 +796,7 @@ impl BotService {
                                         author_name: dispatch.bot_name.clone(),
                                         text: recovered_text,
                                         mentioned_bot_ids: Vec::new(),
-                                        handoff_depth: 1,
+                                        handoff_depth: reply_handoff_depth,
                                         run_id: Some(rid.clone()),
                                     },
                                 )
@@ -870,39 +939,39 @@ impl BotService {
         self.reconcile_channel_dispatches(Some(channel.id.clone()), false)
             .await;
 
-        let existing_dispatches = self
+        let existing_records = self
             .storage()
-            .list_bot_channel_dispatches_for_message(&self.host_id(), source_msg.id.clone())
+            .list_bot_channel_dispatch_records_for_message(&self.host_id(), source_msg.id.clone())
             .await?;
 
-        let target_ids: Vec<BotId> = if let Some(ref specific_bot) = params.bot_id {
-            let Some(existing) = existing_dispatches
+        let candidates: Vec<_> = if let Some(ref specific_bot) = params.bot_id {
+            let Some(existing) = existing_records
                 .iter()
-                .find(|d| &d.bot_id == specific_bot)
+                .find(|r| &r.dispatch.bot_id == specific_bot)
             else {
                 return Err(BotError::NotFound(format!(
                     "dispatch for bot `{}` on message `{}` not found",
                     specific_bot.0, source_msg.id.0
                 )));
             };
-            if !existing.status.can_retry() {
+            if !existing.dispatch.status.can_retry() {
                 return Err(BotError::Conflict(format!(
                     "bot `{}` 派发状态为 {:?}，无需重试",
-                    existing.bot_name, existing.status
+                    existing.dispatch.bot_name, existing.dispatch.status
                 )));
             }
-            vec![specific_bot.clone()]
+            vec![existing.clone()]
         } else {
-            existing_dispatches
+            existing_records
                 .iter()
-                .filter(|d| d.status.can_retry())
-                .map(|d| d.bot_id.clone())
+                .filter(|r| r.dispatch.status.can_retry())
+                .cloned()
                 .collect()
         };
 
-        if target_ids.is_empty() {
+        if candidates.is_empty() {
             return Ok(BotChannelRetryResult {
-                dispatches: existing_dispatches,
+                dispatches: existing_records.into_iter().map(|r| r.dispatch).collect(),
             });
         }
 
@@ -911,23 +980,148 @@ impl BotService {
             .iter()
             .map(|b| (b.id.clone(), b.slug.clone(), b.name.clone()))
             .collect();
+        let recent_messages = self
+            .storage()
+            .list_bot_channel_messages(&self.host_id(), channel.id.clone(), CONTEXT_WINDOW_MESSAGES)
+            .await
+            .unwrap_or_default();
 
-        let (_dispatched, _skipped, updated_dispatches) = self
-            .dispatch_channel_targets(
-                &channel,
-                &source_msg.id,
-                &member_records,
-                &roster,
-                &target_ids,
-                &source_msg.author_name,
-                &source_msg.text,
-                source_msg.handoff_depth,
-                InitiatorKind::Channel,
-                None,
-                None,
-                None,
-            )
-            .await;
+        let mut updated_dispatches = Vec::new();
+        for existing in candidates {
+            let bot_id = existing.dispatch.bot_id.clone();
+            let is_handoff = source_msg.handoff_depth > 0
+                || source_msg.author_kind == BotChannelAuthorKind::Bot
+                || existing.provenance.initiator_kind == Some(InitiatorKind::Handoff);
+
+            let (initiator_kind, root_run_id, stored_permission_cap, stored_policy_cap) =
+                if is_handoff {
+                    let valid_initiator =
+                        existing.provenance.initiator_kind == Some(InitiatorKind::Handoff);
+                    let parsed_policy_cap =
+                        decode_policy_cap(existing.provenance.policy_cap_json.as_deref());
+                    match (
+                        valid_initiator,
+                        existing.provenance.root_run_id.clone(),
+                        existing.provenance.permission_cap,
+                        parsed_policy_cap,
+                    ) {
+                        (true, Some(root_rid), Some(perm_cap), Some(pol_cap)) => (
+                            InitiatorKind::Handoff,
+                            Some(root_rid),
+                            Some(perm_cap),
+                            Some(pol_cap),
+                        ),
+                        _ => {
+                            let reason =
+                                "该接力派发缺少原始来源或权限上下文，已拒绝自动重试以防权限提升"
+                                    .to_owned();
+                            if let Ok(Some(updated)) = self
+                                .storage()
+                                .transition_retryable_bot_channel_dispatch(
+                                    &self.host_id(),
+                                    source_msg.id.clone(),
+                                    bot_id.clone(),
+                                    BotChannelDispatchStatus::Failed,
+                                    Some(reason.clone()),
+                                )
+                                .await
+                            {
+                                self.broadcast_event(HostEvent::BotChannelDispatchChanged {
+                                    dispatch: updated.clone(),
+                                });
+                                updated_dispatches.push(updated);
+                            }
+                            if let Err(err) = self
+                                .storage()
+                                .append_bot_audit_event(NewBotAuditEvent {
+                                    bot_id: bot_id.clone(),
+                                    run_id: existing.dispatch.run_id.clone(),
+                                    initiator_kind: InitiatorKind::Handoff,
+                                    initiator_ref: Some(format!("channel:{}", channel.id.0)),
+                                    tool_name: "bot.channel.retry".into(),
+                                    target_summary: Some(format!(
+                                        "channel={} message={} depth={}",
+                                        channel.name, source_msg.id.0, source_msg.handoff_depth
+                                    )),
+                                    decision: "deny".into(),
+                                    reason: Some(reason),
+                                    created_at: None,
+                                })
+                                .await
+                            {
+                                tracing::warn!(
+                                    %err,
+                                    "failed to append denied channel handoff retry audit event"
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    (
+                        existing
+                            .provenance
+                            .initiator_kind
+                            .unwrap_or(InitiatorKind::Channel),
+                        existing.provenance.root_run_id.clone(),
+                        existing.provenance.permission_cap,
+                        decode_policy_cap(existing.provenance.policy_cap_json.as_deref()),
+                    )
+                };
+
+            let planned_run_id = RunId(format!("run_{}", Uuid::new_v4().simple()));
+            let in_flight_guard = self.track_in_flight_channel_dispatch(planned_run_id.clone());
+            let live_bot_name = member_records
+                .iter()
+                .find(|b| b.id == bot_id)
+                .map(|b| b.name.clone());
+            let claimed = self
+                .storage()
+                .claim_bot_channel_dispatch_for_retry(
+                    &self.host_id(),
+                    source_msg.id.clone(),
+                    bot_id.clone(),
+                    live_bot_name,
+                    planned_run_id.clone(),
+                )
+                .await?;
+            let Some(claimed_record) = claimed else {
+                drop(in_flight_guard);
+                if params.bot_id.is_some() {
+                    return Err(BotError::Conflict(format!(
+                        "bot `{}` 重试已被并发受理或已不再处于可重试状态",
+                        existing.dispatch.bot_name
+                    )));
+                }
+                continue;
+            };
+            self.broadcast_event(HostEvent::BotChannelDispatchChanged {
+                dispatch: claimed_record.dispatch.clone(),
+            });
+
+            let (_did_dispatch, _skip_reason, final_dispatch) = self
+                .execute_claimed_channel_dispatch(
+                    &channel,
+                    &source_msg.id,
+                    &member_records,
+                    &roster,
+                    &recent_messages,
+                    &bot_id,
+                    planned_run_id,
+                    in_flight_guard,
+                    claimed_record.dispatch,
+                    &source_msg.author_name,
+                    &source_msg.text,
+                    source_msg.handoff_depth,
+                    initiator_kind,
+                    root_run_id,
+                    stored_permission_cap,
+                    stored_policy_cap,
+                    true,
+                )
+                .await;
+            updated_dispatches.push(final_dispatch);
+        }
 
         Ok(BotChannelRetryResult {
             dispatches: updated_dispatches,
@@ -1056,7 +1250,7 @@ impl BotService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn record_and_broadcast_dispatch(
+    async fn claim_and_broadcast_new_dispatch(
         &self,
         channel_id: &BotChannelId,
         source_message_id: &BotChannelMessageId,
@@ -1064,15 +1258,15 @@ impl BotService {
         bot_name: &str,
         thread_id: Option<ThreadId>,
         run_id: Option<RunId>,
-        reply_message_id: Option<BotChannelMessageId>,
         status: BotChannelDispatchStatus,
         reason: Option<String>,
+        provenance: BotChannelDispatchProvenance,
     ) -> Option<BotChannelDispatch> {
         match self
             .storage()
-            .upsert_bot_channel_dispatch(
+            .claim_new_bot_channel_dispatch(
                 &self.host_id(),
-                UpsertBotChannelDispatch {
+                ClaimNewBotChannelDispatch {
                     id: format!("cdsp_{}", Uuid::new_v4().simple()),
                     channel_id: channel_id.clone(),
                     source_message_id: source_message_id.clone(),
@@ -1080,22 +1274,291 @@ impl BotService {
                     bot_name: bot_name.to_owned(),
                     thread_id,
                     run_id,
-                    reply_message_id,
                     status,
                     reason,
+                    provenance,
                 },
             )
             .await
         {
-            Ok(dispatch) => {
+            Ok(Some(dispatch)) => {
                 self.broadcast_event(HostEvent::BotChannelDispatchChanged {
                     dispatch: dispatch.clone(),
                 });
                 Some(dispatch)
             }
+            Ok(None) => None,
             Err(err) => {
-                tracing::warn!(%err, "failed to persist bot channel dispatch status");
+                tracing::warn!(%err, "failed to claim bot channel dispatch status");
                 None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_claimed_channel_dispatch(
+        &self,
+        channel: &BotChannelSummary,
+        source_message_id: &BotChannelMessageId,
+        member_records: &[BotRecord],
+        roster: &[(BotId, String, String)],
+        recent_messages: &[BotChannelMessage],
+        target_id: &BotId,
+        planned_run_id: RunId,
+        in_flight_guard: InFlightChannelDispatchGuard,
+        claimed_dispatch: BotChannelDispatch,
+        trigger_author: &str,
+        trigger_text: &str,
+        handoff_depth: u8,
+        initiator_kind: InitiatorKind,
+        root_run_id: Option<RunId>,
+        permission_cap: Option<PermissionMode>,
+        policy_cap: Option<HandoffPolicyCap>,
+        is_retry: bool,
+    ) -> (bool, Option<String>, BotChannelDispatch) {
+        let transition_terminal = |status: BotChannelDispatchStatus, reason: String| {
+            let svc = self.clone();
+            let src = source_message_id.clone();
+            let bid = target_id.clone();
+            let rid = planned_run_id.clone();
+            let fallback = claimed_dispatch.clone();
+            async move {
+                match svc
+                    .storage()
+                    .transition_bot_channel_dispatch_for_run(
+                        &svc.host_id(),
+                        src,
+                        bid,
+                        rid,
+                        status,
+                        None,
+                        Some(reason.clone()),
+                    )
+                    .await
+                {
+                    Ok(Some(updated)) => {
+                        svc.broadcast_event(HostEvent::BotChannelDispatchChanged {
+                            dispatch: updated.clone(),
+                        });
+                        updated
+                    }
+                    _ => fallback,
+                }
+            }
+        };
+
+        if self.estop_status().engaged {
+            let reason = "全局急停 (ESTOP) 已激活，跳过频道派发".to_owned();
+            drop(in_flight_guard);
+            let updated =
+                transition_terminal(BotChannelDispatchStatus::Skipped, reason.clone()).await;
+            return (false, Some(reason), updated);
+        }
+
+        let Some(bot) = member_records.iter().find(|b| &b.id == target_id) else {
+            let reason = format!("Bot `{}` 不在频道成员中", target_id.0);
+            drop(in_flight_guard);
+            let updated =
+                transition_terminal(BotChannelDispatchStatus::Skipped, reason.clone()).await;
+            return (false, Some(reason), updated);
+        };
+        if bot.paused {
+            let reason = format!("Bot「{}」已暂停，跳过响应", bot.name);
+            drop(in_flight_guard);
+            let updated =
+                transition_terminal(BotChannelDispatchStatus::Skipped, reason.clone()).await;
+            return (false, Some(reason), updated);
+        }
+
+        // Prevent privilege escalation across Bot-to-Bot `@mention` handoffs and retries by
+        // clamping to the strictest intersection of original persisted ceilings and current Bot
+        // permissions/policies.
+        let bot_mode = permission_level_to_thread_mode(bot.permission_level);
+        let effective_mode = match permission_cap {
+            Some(cap) => min_permission_mode(cap, bot_mode),
+            None => bot_mode,
+        };
+        let effective_policy_cap = match policy_cap {
+            Some(cap) => HandoffPolicyCap::strictest(cap, HandoffPolicyCap::from_bot(bot)),
+            None => HandoffPolicyCap::from_bot(bot),
+        };
+
+        let channel_tid = match self.ensure_channel_member_thread(channel, bot).await {
+            Ok(tid) => tid,
+            Err(err) => {
+                let reason = format!("为「{}」创建群聊独立会话失败：{err}", bot.name);
+                drop(in_flight_guard);
+                let updated =
+                    transition_terminal(BotChannelDispatchStatus::Failed, reason.clone()).await;
+                return (false, Some(reason), updated);
+            }
+        };
+
+        let mut latest_dispatch = match self
+            .storage()
+            .update_bot_channel_dispatch_context_for_run(
+                &self.host_id(),
+                source_message_id.clone(),
+                bot.id.clone(),
+                planned_run_id.clone(),
+                Some(channel_tid.clone()),
+                Some(effective_mode),
+                encode_policy_cap(Some(effective_policy_cap)),
+            )
+            .await
+        {
+            Ok(Some(updated)) => updated,
+            _ => claimed_dispatch.clone(),
+        };
+
+        let prompt = build_channel_context_prompt(
+            channel,
+            roster,
+            recent_messages,
+            bot,
+            trigger_author,
+            trigger_text,
+            handoff_depth,
+        );
+        let channel_tid_for_watch = channel_tid.clone();
+        let mut req = BotRunRequest::new(bot.id.clone(), channel_tid, prompt);
+        req.initiator_kind = initiator_kind;
+        req.initiator_ref = Some(format!("channel:{}", channel.id.0));
+        req.handoff_depth = handoff_depth;
+        req.root_run_id = root_run_id.clone();
+        if permission_cap.is_some() || handoff_depth > 0 || initiator_kind == InitiatorKind::Handoff
+        {
+            req.permission_mode_override = Some(effective_mode);
+        }
+        if policy_cap.is_some() || handoff_depth > 0 || initiator_kind == InitiatorKind::Handoff {
+            req.handoff_policy_cap = Some(effective_policy_cap);
+        }
+
+        // Subscribe BEFORE starting the run so fast adapters never race past the watcher.
+        let events_rx = self.scheduler().subscribe_events();
+        match self
+            .start_bot_run_with_id(req, Some(planned_run_id.clone()))
+            .await
+        {
+            Ok(started) => {
+                drop(in_flight_guard);
+                let is_running_now = matches!(
+                    self.storage()
+                        .get_run(started.run_id.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.status),
+                    Some(RunStatus::Running)
+                );
+                if is_running_now
+                    && let Ok(Some(updated)) = self
+                        .storage()
+                        .transition_bot_channel_dispatch_if_status_matches(
+                            &self.host_id(),
+                            source_message_id.clone(),
+                            bot.id.clone(),
+                            started.run_id.clone(),
+                            BotChannelDispatchStatus::Queued,
+                            BotChannelDispatchStatus::Running,
+                            None,
+                        )
+                        .await
+                {
+                    self.broadcast_event(HostEvent::BotChannelDispatchChanged {
+                        dispatch: updated.clone(),
+                    });
+                    latest_dispatch = updated;
+                }
+
+                let audit_tool = if is_retry {
+                    "bot.channel.retry"
+                } else {
+                    "bot.channel.dispatch"
+                };
+                let audit_target = match root_run_id.as_ref() {
+                    Some(root_rid) => format!(
+                        "channel={} depth={handoff_depth} root_run={}",
+                        channel.name, root_rid.0
+                    ),
+                    None => format!("channel={} depth={handoff_depth}", channel.name),
+                };
+                if let Err(err) = self
+                    .storage()
+                    .append_bot_audit_event(NewBotAuditEvent {
+                        bot_id: bot.id.clone(),
+                        run_id: Some(started.run_id.clone()),
+                        initiator_kind,
+                        initiator_ref: Some(format!("channel:{}", channel.id.0)),
+                        tool_name: audit_tool.into(),
+                        target_summary: Some(audit_target),
+                        decision: "allow".into(),
+                        reason: Some(if is_retry {
+                            "atomic channel dispatch retry".into()
+                        } else {
+                            "deterministic channel @mention routing".into()
+                        }),
+                        created_at: None,
+                    })
+                    .await
+                {
+                    tracing::warn!(%err, "failed to append channel dispatch audit event");
+                }
+
+                let svc_clone = self.clone();
+                let ch_id = channel.id.clone();
+                let src_msg_id = source_message_id.clone();
+                let bot_id_clone = bot.id.clone();
+                let bot_name_clone = bot.name.clone();
+                let run_id_clone = started.run_id.clone();
+                let root_id_for_handoff = root_run_id.unwrap_or(started.run_id);
+                drop(tokio::spawn(async move {
+                    svc_clone
+                        .watch_channel_bot_reply(
+                            events_rx,
+                            ch_id,
+                            Some(src_msg_id),
+                            channel_tid_for_watch,
+                            bot_id_clone,
+                            bot_name_clone,
+                            run_id_clone,
+                            root_id_for_handoff,
+                            handoff_depth,
+                            effective_mode,
+                            effective_policy_cap,
+                        )
+                        .await;
+                }));
+                (true, None, latest_dispatch)
+            }
+            Err(err) => {
+                drop(in_flight_guard);
+                if matches!(
+                    self.storage().get_run(planned_run_id.clone()).await,
+                    Ok(Some(_))
+                ) {
+                    self.reconcile_channel_dispatches(Some(channel.id.clone()), false)
+                        .await;
+                    let refreshed = self
+                        .storage()
+                        .list_bot_channel_dispatches_for_message(
+                            &self.host_id(),
+                            source_message_id.clone(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|d| d.bot_id == bot.id))
+                        .unwrap_or(latest_dispatch);
+                    return (
+                        false,
+                        Some(format!("派发「{}」失败：{err}", bot.name)),
+                        refreshed,
+                    );
+                }
+                let reason = format!("派发「{}」失败：{err}", bot.name);
+                let updated =
+                    transition_terminal(BotChannelDispatchStatus::Failed, reason.clone()).await;
+                (false, Some(reason), updated)
             }
         }
     }
@@ -1121,25 +1584,52 @@ impl BotService {
             let mut skipped = Vec::new();
             let mut dispatches = Vec::new();
 
+            let build_provenance = |bot_opt: Option<&BotRecord>| -> BotChannelDispatchProvenance {
+                let effective_mode = match (permission_cap, bot_opt) {
+                    (Some(cap), Some(bot)) => Some(min_permission_mode(
+                        cap,
+                        permission_level_to_thread_mode(bot.permission_level),
+                    )),
+                    (Some(cap), None) => Some(cap),
+                    (None, Some(bot)) => {
+                        Some(permission_level_to_thread_mode(bot.permission_level))
+                    }
+                    (None, None) => None,
+                };
+                let effective_policy = match (policy_cap, bot_opt) {
+                    (Some(cap), Some(bot)) => Some(HandoffPolicyCap::strictest(
+                        cap,
+                        HandoffPolicyCap::from_bot(bot),
+                    )),
+                    (Some(cap), None) => Some(cap),
+                    (None, Some(bot)) => Some(HandoffPolicyCap::from_bot(bot)),
+                    (None, None) => None,
+                };
+                BotChannelDispatchProvenance {
+                    initiator_kind: Some(initiator_kind),
+                    root_run_id: root_run_id.clone(),
+                    permission_cap: effective_mode,
+                    policy_cap_json: encode_policy_cap(effective_policy),
+                }
+            };
+
             if self.estop_status().engaged {
                 let reason = "全局急停 (ESTOP) 已激活，跳过频道派发".to_owned();
                 skipped.push(reason.clone());
                 for target_id in target_ids {
-                    let bot_name = member_records
-                        .iter()
-                        .find(|b| &b.id == target_id)
-                        .map_or_else(|| target_id.0.clone(), |b| b.name.clone());
+                    let bot_opt = member_records.iter().find(|b| &b.id == target_id);
+                    let bot_name = bot_opt.map_or_else(|| target_id.0.clone(), |b| b.name.clone());
                     if let Some(d) = self
-                        .record_and_broadcast_dispatch(
+                        .claim_and_broadcast_new_dispatch(
                             &channel.id,
                             source_message_id,
                             target_id,
                             &bot_name,
                             None,
                             None,
-                            None,
                             BotChannelDispatchStatus::Skipped,
                             Some(reason.clone()),
+                            build_provenance(bot_opt),
                         )
                         .await
                     {
@@ -1164,16 +1654,16 @@ impl BotService {
                     let reason = format!("Bot `{}` 不在频道成员中", target_id.0);
                     skipped.push(reason.clone());
                     if let Some(d) = self
-                        .record_and_broadcast_dispatch(
+                        .claim_and_broadcast_new_dispatch(
                             &channel.id,
                             source_message_id,
                             target_id,
                             &target_id.0,
                             None,
                             None,
-                            None,
                             BotChannelDispatchStatus::Skipped,
                             Some(reason),
+                            build_provenance(None),
                         )
                         .await
                     {
@@ -1185,16 +1675,16 @@ impl BotService {
                     let reason = format!("Bot「{}」已暂停，跳过响应", bot.name);
                     skipped.push(reason.clone());
                     if let Some(d) = self
-                        .record_and_broadcast_dispatch(
+                        .claim_and_broadcast_new_dispatch(
                             &channel.id,
                             source_message_id,
                             &bot.id,
                             &bot.name,
                             None,
                             None,
-                            None,
                             BotChannelDispatchStatus::Skipped,
                             Some(reason),
+                            build_provenance(Some(bot)),
                         )
                         .await
                     {
@@ -1202,165 +1692,55 @@ impl BotService {
                     }
                     continue;
                 }
-                let channel_tid = match self.ensure_channel_member_thread(channel, bot).await {
-                    Ok(tid) => tid,
-                    Err(err) => {
-                        let reason = format!("为「{}」创建群聊独立会话失败：{err}", bot.name);
-                        skipped.push(reason.clone());
-                        if let Some(d) = self
-                            .record_and_broadcast_dispatch(
-                                &channel.id,
-                                source_message_id,
-                                &bot.id,
-                                &bot.name,
-                                None,
-                                None,
-                                None,
-                                BotChannelDispatchStatus::Failed,
-                                Some(reason),
-                            )
-                            .await
-                        {
-                            dispatches.push(d);
-                        }
-                        continue;
-                    }
+
+                let planned_run_id = RunId(format!("run_{}", Uuid::new_v4().simple()));
+                let in_flight_guard = self.track_in_flight_channel_dispatch(planned_run_id.clone());
+                let Some(claimed) = self
+                    .claim_and_broadcast_new_dispatch(
+                        &channel.id,
+                        source_message_id,
+                        &bot.id,
+                        &bot.name,
+                        None,
+                        Some(planned_run_id.clone()),
+                        BotChannelDispatchStatus::Queued,
+                        None,
+                        build_provenance(Some(bot)),
+                    )
+                    .await
+                else {
+                    drop(in_flight_guard);
+                    continue;
                 };
 
-                // Prevent privilege escalation across Bot-to-Bot `@mention` handoffs by clamping
-                // the target Bot's effective thread PermissionMode to at most the handoff cap.
-                let bot_mode = permission_level_to_thread_mode(bot.permission_level);
-                let effective_mode = match permission_cap {
-                    Some(cap) => min_permission_mode(cap, bot_mode),
-                    None => bot_mode,
-                };
-
-                let effective_policy_cap = match policy_cap {
-                    Some(cap) => HandoffPolicyCap::strictest(cap, HandoffPolicyCap::from_bot(bot)),
-                    None => HandoffPolicyCap::from_bot(bot),
-                };
-
-                let prompt = build_channel_context_prompt(
-                    channel,
-                    roster,
-                    &recent_messages,
-                    bot,
-                    trigger_author,
-                    trigger_text,
-                    handoff_depth,
-                );
-                let channel_tid_for_watch = channel_tid.clone();
-                let mut req = BotRunRequest::new(bot.id.clone(), channel_tid, prompt);
-                req.initiator_kind = initiator_kind;
-                req.initiator_ref = Some(format!("channel:{}", channel.id.0));
-                req.handoff_depth = handoff_depth;
-                req.root_run_id = root_run_id.clone();
-                if permission_cap.is_some() {
-                    req.permission_mode_override = Some(effective_mode);
+                let (did_dispatch, skip_reason, final_dispatch) = self
+                    .execute_claimed_channel_dispatch(
+                        channel,
+                        source_message_id,
+                        member_records,
+                        roster,
+                        &recent_messages,
+                        &bot.id,
+                        planned_run_id,
+                        in_flight_guard,
+                        claimed,
+                        trigger_author,
+                        trigger_text,
+                        handoff_depth,
+                        initiator_kind,
+                        root_run_id.clone(),
+                        permission_cap,
+                        policy_cap,
+                        false,
+                    )
+                    .await;
+                if did_dispatch {
+                    dispatched.push(bot.id.clone());
                 }
-                if policy_cap.is_some() {
-                    req.handoff_policy_cap = Some(effective_policy_cap);
+                if let Some(reason) = skip_reason {
+                    skipped.push(reason);
                 }
-
-                // Subscribe BEFORE starting the run so fast adapters never race past the watcher.
-                let events_rx = self.scheduler().subscribe_events();
-                match self.start_bot_run(req).await {
-                    Ok(started) => {
-                        dispatched.push(bot.id.clone());
-                        let initial_status = match self
-                            .storage()
-                            .get_run(started.run_id.clone())
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|r| r.status)
-                        {
-                            Some(RunStatus::Queued) => BotChannelDispatchStatus::Queued,
-                            _ => BotChannelDispatchStatus::Running,
-                        };
-                        if let Some(d) = self
-                            .record_and_broadcast_dispatch(
-                                &channel.id,
-                                source_message_id,
-                                &bot.id,
-                                &bot.name,
-                                Some(channel_tid_for_watch.clone()),
-                                Some(started.run_id.clone()),
-                                None,
-                                initial_status,
-                                None,
-                            )
-                            .await
-                        {
-                            dispatches.push(d);
-                        }
-                        if let Err(err) = self
-                            .storage()
-                            .append_bot_audit_event(NewBotAuditEvent {
-                                bot_id: bot.id.clone(),
-                                run_id: Some(started.run_id.clone()),
-                                initiator_kind,
-                                initiator_ref: Some(format!("channel:{}", channel.id.0)),
-                                tool_name: "bot.channel.dispatch".into(),
-                                target_summary: Some(format!(
-                                    "channel={} depth={handoff_depth}",
-                                    channel.name
-                                )),
-                                decision: "allow".into(),
-                                reason: Some("deterministic channel @mention routing".into()),
-                                created_at: None,
-                            })
-                            .await
-                        {
-                            tracing::warn!(%err, "failed to append channel dispatch audit event");
-                        }
-
-                        let svc_clone = self.clone();
-                        let ch_id = channel.id.clone();
-                        let src_msg_id = source_message_id.clone();
-                        let bot_id_clone = bot.id.clone();
-                        let bot_name_clone = bot.name.clone();
-                        let run_id_clone = started.run_id.clone();
-                        let root_id_for_handoff = root_run_id.clone().unwrap_or(started.run_id);
-                        drop(tokio::spawn(async move {
-                            svc_clone
-                                .watch_channel_bot_reply(
-                                    events_rx,
-                                    ch_id,
-                                    Some(src_msg_id),
-                                    channel_tid_for_watch,
-                                    bot_id_clone,
-                                    bot_name_clone,
-                                    run_id_clone,
-                                    root_id_for_handoff,
-                                    handoff_depth,
-                                    effective_mode,
-                                    effective_policy_cap,
-                                )
-                                .await;
-                        }));
-                    }
-                    Err(err) => {
-                        let reason = format!("派发「{}」失败：{err}", bot.name);
-                        skipped.push(reason.clone());
-                        if let Some(d) = self
-                            .record_and_broadcast_dispatch(
-                                &channel.id,
-                                source_message_id,
-                                &bot.id,
-                                &bot.name,
-                                Some(channel_tid_for_watch),
-                                None,
-                                None,
-                                BotChannelDispatchStatus::Failed,
-                                Some(reason),
-                            )
-                            .await
-                        {
-                            dispatches.push(d);
-                        }
-                    }
-                }
+                dispatches.push(final_dispatch);
             }
 
             (dispatched, skipped, dispatches)
@@ -1509,13 +1889,13 @@ impl BotService {
                                 if let Some(ref src_id) = source_message_id
                                     && let Ok(Some(updated)) = self
                                         .storage()
-                                        .transition_bot_channel_dispatch_for_run(
+                                        .transition_bot_channel_dispatch_if_status_matches(
                                             &self.host_id(),
                                             src_id.clone(),
                                             bot_id.clone(),
                                             run_id.clone(),
+                                            BotChannelDispatchStatus::Queued,
                                             BotChannelDispatchStatus::Running,
-                                            None,
                                             None,
                                         )
                                         .await

@@ -289,6 +289,7 @@ fn bot_rpc_payloads_and_host_events_roundtrip_in_camel_case() {
         project_id: Some(ProjectId("proj_1".into())),
         worktree_id: Some(WorktreeId("wt_1".into())),
         routine_id: Some(BotRoutineId("rtn_01".into())),
+        is_archived_topic: false,
         unread: true,
         updated_at: "2026-12-05T11:05:00Z".into(),
     };
@@ -1186,6 +1187,7 @@ fn bot_connector_pairing_and_mobile_redaction_roundtrip() {
         handoff_depth: 0,
         run_id: None,
         dispatches: vec![],
+        seq: Some(1),
         created_at: "2026-12-07T04:00:00Z".into(),
     };
     let mobile_msg = msg.for_role(DeviceRole::Mobile);

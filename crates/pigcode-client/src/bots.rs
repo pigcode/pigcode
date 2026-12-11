@@ -130,6 +130,16 @@ fn is_channel_strictly_newer(candidate: &BotChannelSummary, baseline: &BotChanne
     }
 }
 
+fn compare_channel_messages(a: &BotChannelMessage, b: &BotChannelMessage) -> std::cmp::Ordering {
+    match (a.seq, b.seq) {
+        (Some(sa), Some(sb)) => sa.cmp(&sb).then_with(|| a.id.cmp(&b.id)),
+        _ => a
+            .created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id)),
+    }
+}
+
 fn sort_tasks(tasks: &mut [BotTaskSummary]) {
     tasks.sort_by(|a, b| {
         b.updated_at
@@ -200,6 +210,9 @@ pub struct BotsState {
     channel_dispatches:
         BTreeMap<(HostId, BotChannelId, BotChannelMessageId, BotId), BotChannelDispatch>,
     channel_pagination: BTreeMap<(HostId, BotChannelId), (bool, Option<BotChannelMessageId>)>,
+    /// Tracks channels where the user explicitly loaded older pages so live appends and further
+    /// backward pagination NEVER truncate already-expanded history (even past 500 / 2,500 items).
+    channel_history_expanded: BTreeSet<(HostId, BotChannelId)>,
     hydrated_channel_hosts: BTreeSet<HostId>,
     live_channel_upserts: BTreeSet<(HostId, BotChannelId)>,
     deleted_channel_tombstones: BTreeSet<(HostId, BotChannelId)>,
@@ -1205,6 +1218,8 @@ impl BotsState {
         self.channel_dispatches
             .retain(|(hid, _, _, _), _| hid != host_id);
         self.channel_pagination.retain(|(hid, _), _| hid != host_id);
+        self.channel_history_expanded
+            .retain(|(hid, _)| hid != host_id);
         let _ = self.hydrated_channel_hosts.remove(host_id);
         self.live_channel_upserts.retain(|(hid, _)| hid != host_id);
         self.deleted_channel_tombstones
@@ -1260,6 +1275,7 @@ impl BotsState {
         self.channels.remove(&key);
         self.channel_messages.remove(&key);
         self.channel_pagination.remove(&key);
+        self.channel_history_expanded.remove(&key);
         self.channel_dispatches
             .retain(|(hid, cid, _, _), _| !(hid == host_id && cid == channel_id));
         self.live_channel_upserts.remove(&key);
@@ -1427,6 +1443,7 @@ impl BotsState {
                     self.channels.remove(&key);
                     self.channel_messages.remove(&key);
                     self.channel_pagination.remove(&key);
+                    self.channel_history_expanded.remove(&key);
                     self.channel_dispatches
                         .retain(|(hid, cid, _, _), _| !(hid == host_id && cid == &channel.id));
                     self.live_channel_upserts.remove(&key);
@@ -1473,14 +1490,16 @@ impl BotsState {
                         }
                     }
                     entry.push(hydrated);
+                    entry.sort_by(compare_channel_messages);
                     if entry.len() > MAX_CACHED_CHANNEL_MESSAGES
-                        && !self
-                            .channel_pagination
-                            .get(&key)
-                            .is_some_and(|(_, cursor)| cursor.is_some())
+                        && !self.channel_history_expanded.contains(&key)
                     {
                         let excess = entry.len() - MAX_CACHED_CHANNEL_MESSAGES;
                         entry.drain(0..excess);
+                        if let Some(oldest_remaining) = entry.first() {
+                            self.channel_pagination
+                                .insert(key.clone(), (true, Some(oldest_remaining.id.clone())));
+                        }
                     }
                 }
                 if pre_hydration {
@@ -1952,16 +1971,58 @@ impl BotsState {
             }
         }
         let existing = self.channel_messages.remove(&key).unwrap_or_default();
+        if is_older_page {
+            self.channel_history_expanded.insert(key.clone());
+        }
+
+        // Detect disjoint reconnect gap: when refreshing the latest page (`!is_older_page`) and
+        // more older pages exist on the Host (`has_more`), if NONE of the incoming messages overlap
+        // `existing`, retaining the older disconnected island in `existing` would create a silent
+        // permanent hole in the middle and freeze the old cursor. Reset the window to the
+        // authoritative latest page while keeping any strictly-newer in-flight live appends.
+        let incoming_ids: BTreeSet<&BotChannelMessageId> = messages.iter().map(|m| &m.id).collect();
+        let overlaps_existing = existing.iter().any(|m| incoming_ids.contains(&m.id));
+        let disjoint_reconnect_gap = !is_older_page
+            && !existing.is_empty()
+            && !messages.is_empty()
+            && !overlaps_existing
+            && has_more;
+        if disjoint_reconnect_gap {
+            self.channel_history_expanded.remove(&key);
+        }
+
+        let incoming_newest = messages
+            .iter()
+            .max_by(|a, b| compare_channel_messages(a, b));
+        let incoming_oldest = messages
+            .iter()
+            .min_by(|a, b| compare_channel_messages(a, b));
+        let kept_existing: Vec<BotChannelMessage> = if disjoint_reconnect_gap {
+            existing
+                .into_iter()
+                .filter(|old| {
+                    incoming_newest.is_some_and(|newest| {
+                        compare_channel_messages(old, newest) == std::cmp::Ordering::Greater
+                    })
+                })
+                .collect()
+        } else {
+            existing
+        };
+
         let existing_had_older = !is_older_page
-            && existing
-                .first()
-                .zip(messages.first())
+            && !disjoint_reconnect_gap
+            && overlaps_existing
+            && kept_existing
+                .iter()
+                .min_by(|a, b| compare_channel_messages(a, b))
+                .zip(incoming_oldest)
                 .is_some_and(|(old, inc)| {
-                    (old.created_at.as_str(), old.id.0.as_str())
-                        < (inc.created_at.as_str(), inc.id.0.as_str())
+                    compare_channel_messages(old, inc) == std::cmp::Ordering::Less
                 });
+
         let mut by_id: BTreeMap<String, BotChannelMessage> = BTreeMap::new();
-        for mut msg in existing {
+        for mut msg in kept_existing {
             for d in &msg.dispatches {
                 self.merge_channel_dispatch(host_id, d.clone());
             }
@@ -1976,22 +2037,22 @@ impl BotsState {
             by_id.insert(msg.id.0.clone(), msg);
         }
         let mut merged: Vec<BotChannelMessage> = by_id.into_values().collect();
-        merged.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let cap = if is_older_page || existing_had_older {
-            2_500
-        } else {
-            MAX_CACHED_CHANNEL_MESSAGES
-        };
-        if merged.len() > cap {
-            let excess = merged.len() - cap;
+        merged.sort_by(compare_channel_messages);
+
+        let mut trimmed_older = false;
+        let preserve_expanded =
+            is_older_page || existing_had_older || self.channel_history_expanded.contains(&key);
+        if !preserve_expanded && merged.len() > MAX_CACHED_CHANNEL_MESSAGES {
+            let excess = merged.len() - MAX_CACHED_CHANNEL_MESSAGES;
             merged.drain(0..excess);
+            trimmed_older = true;
         }
+        let oldest_merged_id = merged.first().map(|m| m.id.clone());
         self.channel_messages.insert(key.clone(), merged);
-        if is_older_page || !existing_had_older {
+        if trimmed_older {
+            self.channel_pagination
+                .insert(key, (true, oldest_merged_id));
+        } else if is_older_page || disjoint_reconnect_gap || !existing_had_older {
             self.channel_pagination
                 .insert(key, (has_more, next_before_message_id));
         }
@@ -2726,6 +2787,7 @@ mod tests {
             project_id: None,
             worktree_id: None,
             routine_id: None,
+            is_archived_topic: false,
             unread: false,
             updated_at: updated_at.to_owned(),
         }
@@ -3753,6 +3815,7 @@ mod tests {
                     handoff_depth: 0,
                     run_id: None,
                     dispatches: Vec::new(),
+                    seq: Some(1),
                     created_at: "2026-12-07T00:02:00.000Z".into(),
                 },
             },
@@ -4172,6 +4235,7 @@ mod tests {
             handoff_depth: 0,
             run_id: None,
             dispatches: Vec::new(),
+            seq: None,
             created_at: created_at.into(),
         };
 
@@ -5076,6 +5140,7 @@ mod tests {
             handoff_depth: 0,
             run_id: None,
             dispatches: Vec::new(),
+            seq: Some(idx as u64),
             created_at: format!(
                 "2026-12-10T{:02}:{:02}:{:02}.000Z",
                 idx / 3600,
@@ -5236,5 +5301,143 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].bot_id, bot_b);
         assert_eq!(active[0].status, BotChannelDispatchStatus::Queued);
+    }
+
+    #[test]
+    fn p2_5_channel_disjoint_reconnect_large_history_no_shrink_and_same_ms_seq_order() {
+        use pigcode_protocol::BotChannelAuthorKind;
+
+        let host = HostId("local".to_owned());
+        let ch_id = BotChannelId("chn_p2_5".to_owned());
+        let make_msg = |seq: u64, id: String, created_at: &str| BotChannelMessage {
+            id: BotChannelMessageId(id),
+            channel_id: ch_id.clone(),
+            host_id: host.clone(),
+            author_kind: BotChannelAuthorKind::User,
+            author_bot_id: None,
+            author_name: "你".into(),
+            text: format!("msg #{seq}"),
+            mentioned_bot_ids: Vec::new(),
+            handoff_depth: 0,
+            run_id: None,
+            dispatches: Vec::new(),
+            seq: Some(seq),
+            created_at: created_at.to_owned(),
+        };
+
+        // 1. Disjoint reconnect gap: 50 cached (1..=50), 150 added offline (51..=200), reconnect
+        //    fetches latest 100 (101..=200, has_more=true, next_before=101).
+        let mut state = BotsState::new();
+        let all_200: Vec<BotChannelMessage> = (1..=200u64)
+            .map(|i| make_msg(i, format!("cmsg_{i:04}"), "2026-12-11T00:00:00.000Z"))
+            .collect();
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all_200[0..50].to_vec(),
+            false,
+            None,
+            false,
+        );
+        assert_eq!(state.channel_messages(&host, &ch_id).len(), 50);
+        assert!(!state.channel_has_more(&host, &ch_id));
+
+        // Reconnect returns latest 100 (101..=200), disjoint from 1..=50.
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all_200[100..200].to_vec(),
+            true,
+            Some(BotChannelMessageId("cmsg_0101".into())),
+            false,
+        );
+        assert_eq!(
+            state.channel_messages(&host, &ch_id).len(),
+            100,
+            "disjoint older island 1..=50 must be dropped so no middle gap exists"
+        );
+        assert!(state.channel_has_more(&host, &ch_id));
+        assert_eq!(
+            state.channel_next_before_message_id(&host, &ch_id),
+            Some(&BotChannelMessageId("cmsg_0101".into()))
+        );
+        // Load older page (1..=100) recovers ALL 200 contiguous messages with zero gaps/dups!
+        state.merge_channel_messages_page(
+            &host,
+            &ch_id,
+            all_200[0..100].to_vec(),
+            false,
+            None,
+            true,
+        );
+        let recovered = state.channel_messages(&host, &ch_id);
+        assert_eq!(recovered.len(), 200);
+        for (idx, msg) in recovered.iter().enumerate() {
+            assert_eq!(msg.seq, Some((idx + 1) as u64));
+        }
+
+        // 2. Large history (> 500 AND > 2,500): loading older pages past 2,500 must NEVER crop
+        //    freshly loaded older messages, AND live append after cursor exhaustion must NEVER
+        //    shrink expanded history back down to 500!
+        let mut big = BotsState::new();
+        let total = 2_650u64;
+        let all_big: Vec<BotChannelMessage> = (1..=total)
+            .map(|i| {
+                // Reverse lexicographical IDs sharing the exact same millisecond timestamp to also
+                // prove `seq` (Host rowid) keeps strict chronological order over random UUIDs!
+                let rev_id = format!("cmsg_{:06}", 999_999 - i);
+                make_msg(i, rev_id, "2026-12-11T01:00:00.000Z")
+            })
+            .collect();
+        let mut end = total as usize;
+        let mut first_page = true;
+        while end > 0 {
+            let start = end.saturating_sub(100);
+            let page = all_big[start..end].to_vec();
+            let has_more = start > 0;
+            let next_cursor = has_more.then(|| page[0].id.clone());
+            big.merge_channel_messages_page(
+                &host,
+                &ch_id,
+                page,
+                has_more,
+                next_cursor,
+                !first_page,
+            );
+            first_page = false;
+            end = start;
+        }
+        assert_eq!(
+            big.channel_messages(&host, &ch_id).len(),
+            total as usize,
+            "all 2,650 paginated messages must be retained without cropping older pages"
+        );
+        assert!(!big.channel_has_more(&host, &ch_id));
+
+        // Now receive a live message after pagination cursor is exhausted (`has_more == false`):
+        // must NOT shrink expanded history back to 500!
+        big.apply_event(
+            &host,
+            &HostEvent::BotChannelMessageAppended {
+                message: make_msg(
+                    total + 1,
+                    "cmsg_000001_live".into(),
+                    "2026-12-11T01:00:00.000Z",
+                ),
+            },
+        );
+        let after_live = big.channel_messages(&host, &ch_id);
+        assert_eq!(
+            after_live.len(),
+            (total + 1) as usize,
+            "live append after cursor exhaustion must NOT shrink expanded history back to 500"
+        );
+        for (idx, msg) in after_live.iter().enumerate() {
+            assert_eq!(
+                msg.seq,
+                Some((idx + 1) as u64),
+                "same-ms messages must preserve exact Host rowid/seq order at index {idx}"
+            );
+        }
     }
 }

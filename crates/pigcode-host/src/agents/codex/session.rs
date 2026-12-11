@@ -1251,11 +1251,13 @@ fn format_codex_open_error(err: AgentError, resume_id: Option<&str>) -> AgentErr
         },
         AgentError::Protocol { code, message } => {
             let lower = message.to_ascii_lowercase();
-            let enriched = if lower.contains("url is not supported for stdio")
-                || lower.contains("failed to load configuration")
-            {
+            let enriched = if lower.contains("url is not supported for stdio") {
                 format!(
-                    "Codex 会话加载配置失败，请检查 ~/.codex/config.toml 或项目 .codex/config.toml 中的 MCP 配置是否有效（原始错误：{message}）"
+                    "Codex MCP 配置存在传输类型冲突（stdio 与 HTTP URL 混用）：请检查 ~/.codex/config.toml 或项目 .codex/config.toml 中的 [mcp_servers.*] 条目，移除冲突的 command/url 字段或改名后重试（原始错误：{message}）"
+                )
+            } else if lower.contains("failed to load configuration") {
+                format!(
+                    "Codex 会话加载配置失败，请检查 ~/.codex/config.toml 或项目 .codex/config.toml 中的语法与 [mcp_servers.*] 配置是否有效，修复后重试（原始错误：{message}）"
                 )
             } else if lower.contains("not logged in")
                 || lower.contains("unauthorized")

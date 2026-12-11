@@ -33,6 +33,7 @@ final class HostBotsSnapshot {
   const HostBotsSnapshot({
     required this.hostId,
     this.bots = const <BotSummary>[],
+    this.detailsByBot = const <BotId, BotDetail>{},
     this.items = const <BotItemSummary>[],
     this.tasksByBot = const <BotId, List<BotTaskSummary>>{},
     this.routinesByBot = const <BotId, BotRoutineListResult>{},
@@ -49,6 +50,7 @@ final class HostBotsSnapshot {
 
   final HostId hostId;
   final List<BotSummary> bots;
+  final Map<BotId, BotDetail> detailsByBot;
   final List<BotItemSummary> items;
   final Map<BotId, List<BotTaskSummary>> tasksByBot;
   final Map<BotId, BotRoutineListResult> routinesByBot;
@@ -70,6 +72,7 @@ final class BotsState {
   const BotsState({
     this.hostId,
     this.bots = const <BotSummary>[],
+    this.detailsByBot = const <BotId, BotDetail>{},
     this.items = const <BotItemSummary>[],
     this.tasksByBot = const <BotId, List<BotTaskSummary>>{},
     this.routinesByBot = const <BotId, BotRoutineListResult>{},
@@ -106,6 +109,7 @@ final class BotsState {
 
   final HostId? hostId;
   final List<BotSummary> bots;
+  final Map<BotId, BotDetail> detailsByBot;
   final List<BotItemSummary> items;
   final Map<BotId, List<BotTaskSummary>> tasksByBot;
   final Map<BotId, BotRoutineListResult> routinesByBot;
@@ -335,6 +339,8 @@ final class BotsState {
     return null;
   }
 
+  BotDetail? detailForBot(BotId botId) => detailsByBot[botId];
+
   List<BotTaskSummary> tasksForBot(BotId botId) =>
       tasksByBot[botId] ?? const <BotTaskSummary>[];
 
@@ -418,6 +424,7 @@ final class BotsState {
     HostId? hostId,
     bool clearHostId = false,
     List<BotSummary>? bots,
+    Map<BotId, BotDetail>? detailsByBot,
     List<BotItemSummary>? items,
     Map<BotId, List<BotTaskSummary>>? tasksByBot,
     Map<BotId, BotRoutineListResult>? routinesByBot,
@@ -456,6 +463,7 @@ final class BotsState {
     return BotsState(
       hostId: clearHostId ? null : (hostId ?? this.hostId),
       bots: bots ?? this.bots,
+      detailsByBot: detailsByBot ?? this.detailsByBot,
       items: items ?? this.items,
       tasksByBot: tasksByBot ?? this.tasksByBot,
       routinesByBot: routinesByBot ?? this.routinesByBot,
@@ -605,8 +613,17 @@ final class BotsNotifier extends Notifier<BotsState> {
     return a.id.compareTo(b.id);
   }
 
-  /// Canonical chronological sort for channel messages with deterministic `id` tiebreaker.
+  /// Canonical chronological sort for channel messages matching Host SQLite `rowid` order
+  /// via monotonic `seq` when present, falling back to `(createdAt, id)` for older Hosts.
   static int compareChannelMessages(BotChannelMessage a, BotChannelMessage b) {
+    final aSeq = a.seq;
+    final bSeq = b.seq;
+    if (aSeq != null && bSeq != null) {
+      final bySeq = aSeq.compareTo(bSeq);
+      if (bySeq != 0) {
+        return bySeq;
+      }
+    }
     final byTime = a.createdAt.compareTo(b.createdAt);
     if (byTime != 0) {
       return byTime;
@@ -697,6 +714,13 @@ final class BotsNotifier extends Notifier<BotsState> {
     final entry = HostBotsSnapshot(
       hostId: hostId,
       bots: snapshot.bots,
+      detailsByBot: Map<BotId, BotDetail>.unmodifiable(<BotId, BotDetail>{
+        if (existing != null)
+          for (final e in existing.detailsByBot.entries)
+            if (validBotIds.contains(e.key)) e.key: e.value,
+        for (final e in snapshot.detailsByBot.entries)
+          if (validBotIds.contains(e.key)) e.key: e.value,
+      }),
       items: snapshot.items,
       tasksByBot: Map<BotId, List<BotTaskSummary>>.unmodifiable(mergedTasks),
       routinesByBot: Map<BotId, BotRoutineListResult>.unmodifiable(
@@ -735,6 +759,7 @@ final class BotsNotifier extends Notifier<BotsState> {
         snapshot.hasLoadedItems) {
       state = state.copyWith(
         bots: entry.bots,
+        detailsByBot: entry.detailsByBot,
         items: entry.items,
         tasksByBot: entry.tasksByBot,
         routinesByBot: entry.routinesByBot,
@@ -846,6 +871,7 @@ final class BotsNotifier extends Notifier<BotsState> {
         state = BotsState(
           hostId: next.activeHostId,
           bots: restored?.bots ?? const <BotSummary>[],
+          detailsByBot: restored?.detailsByBot ?? const <BotId, BotDetail>{},
           items: restored?.items ?? const <BotItemSummary>[],
           tasksByBot:
               restored?.tasksByBot ?? const <BotId, List<BotTaskSummary>>{},
@@ -1088,6 +1114,7 @@ final class BotsNotifier extends Notifier<BotsState> {
       next[hostId] = HostBotsSnapshot(
         hostId: hostId,
         bots: current.bots,
+        detailsByBot: current.detailsByBot,
         items: current.items,
         tasksByBot: current.tasksByBot,
         routinesByBot: current.routinesByBot,
@@ -1913,6 +1940,7 @@ final class BotsNotifier extends Notifier<BotsState> {
       id: msg.id,
       mentionedBotIds: msg.mentionedBotIds,
       runId: msg.runId,
+      seq: msg.seq,
       text: msg.text,
     );
   }
@@ -1978,8 +2006,38 @@ final class BotsNotifier extends Notifier<BotsState> {
       }
       final existing =
           state.channelMessagesById[channelId] ?? const <BotChannelMessage>[];
+      final incomingIds = <BotChannelMessageId>{
+        for (final m in res.messages) m.id,
+      };
+      final overlapsExisting = existing.any((m) => incomingIds.contains(m.id));
+      final disjointReconnectGap =
+          beforeMessageId == null &&
+          existing.isNotEmpty &&
+          res.messages.isNotEmpty &&
+          !overlapsExisting &&
+          res.hasMore;
+      BotChannelMessage? incomingNewest;
+      BotChannelMessage? incomingOldest;
+      for (final m in res.messages) {
+        if (incomingNewest == null ||
+            compareChannelMessages(m, incomingNewest) > 0) {
+          incomingNewest = m;
+        }
+        if (incomingOldest == null ||
+            compareChannelMessages(m, incomingOldest) < 0) {
+          incomingOldest = m;
+        }
+      }
+      final keptExisting = disjointReconnectGap
+          ? <BotChannelMessage>[
+              for (final old in existing)
+                if (incomingNewest != null &&
+                    compareChannelMessages(old, incomingNewest) > 0)
+                  old,
+            ]
+          : existing;
       final byId = <BotChannelMessageId, BotChannelMessage>{
-        for (final msg in existing) msg.id: msg,
+        for (final msg in keptExisting) msg.id: msg,
       };
       for (final incoming in res.messages) {
         final cur = byId[incoming.id];
@@ -2006,10 +2064,14 @@ final class BotsNotifier extends Notifier<BotsState> {
       );
       final alreadyLoadedOlder =
           beforeMessageId == null &&
-          existing.isNotEmpty &&
-          res.messages.isNotEmpty &&
-          compareChannelMessages(existing.first, res.messages.first) < 0;
-      if (beforeMessageId != null || !alreadyLoadedOlder) {
+          !disjointReconnectGap &&
+          overlapsExisting &&
+          keptExisting.isNotEmpty &&
+          incomingOldest != null &&
+          compareChannelMessages(keptExisting.first, incomingOldest) < 0;
+      if (beforeMessageId != null ||
+          disjointReconnectGap ||
+          !alreadyLoadedOlder) {
         nextHasMore[channelId] = res.hasMore;
         final cursor = res.nextBeforeMessageId;
         if (res.hasMore && cursor != null && cursor.isNotEmpty) {
@@ -2325,7 +2387,7 @@ final class BotsNotifier extends Notifier<BotsState> {
           RpcMethods.botTaskList,
           params: BotTaskListParams(
             botId: botId,
-            includeArchived: false,
+            includeArchived: true,
           ).toJson(),
           fromJson: BotTaskListResult.fromJson,
         ),
@@ -2373,20 +2435,31 @@ final class BotsNotifier extends Notifier<BotsState> {
           clearErrorMessage: true,
         ),
       );
-      // Best-effort refresh of pending learnings for this Bot (non-blocking so
-      // older Hosts or partial mocks never stall Bot detail loading).
+      // Best-effort refresh of BotDetail (worktree mode, policies) and pending
+      // learnings for this Bot (non-blocking so older Hosts or partial mocks
+      // never stall Bot detail loading).
       final detailToken = RpcCancelToken();
       _cancelDetailTokens(botId);
       _detailLearningTokens[botId] = detailToken;
       unawaited(
-        _refreshBotLearningsBestEffort(
-          rpc,
-          botId,
-          detailGen: detailGen,
-          hostId: requestHostId,
-          sessionId: requestSessionId,
-          cancelToken: detailToken,
-        ).whenComplete(() {
+        Future.wait<void>(<Future<void>>[
+          _refreshBotDetailBestEffort(
+            rpc,
+            botId,
+            detailGen: detailGen,
+            hostId: requestHostId,
+            sessionId: requestSessionId,
+            cancelToken: detailToken,
+          ),
+          _refreshBotLearningsBestEffort(
+            rpc,
+            botId,
+            detailGen: detailGen,
+            hostId: requestHostId,
+            sessionId: requestSessionId,
+            cancelToken: detailToken,
+          ),
+        ]).whenComplete(() {
           if (identical(_detailLearningTokens[botId], detailToken)) {
             _detailLearningTokens.remove(botId);
           }
@@ -2403,6 +2476,42 @@ final class BotsNotifier extends Notifier<BotsState> {
           _botDetailGenerations[botId] == detailGen) {
         _setLoadingBot(botId, false);
       }
+    }
+  }
+
+  Future<void> _refreshBotDetailBestEffort(
+    PigcodeRpcClient rpc,
+    BotId botId, {
+    required int detailGen,
+    required HostId hostId,
+    required int sessionId,
+    required RpcCancelToken cancelToken,
+  }) async {
+    try {
+      final res = await rpc.callTyped<BotGetResult>(
+        RpcMethods.botGet,
+        params: BotGetParams(botId: botId).toJson(),
+        fromJson: BotGetResult.fromJson,
+        cancelToken: cancelToken,
+      );
+      if (!_isCurrentSession(hostId, sessionId) ||
+          _botDetailGenerations[botId] != detailGen ||
+          state.findBot(botId) == null) {
+        return;
+      }
+      final nextDetails = Map<BotId, BotDetail>.of(state.detailsByBot)
+        ..[botId] = res.bot;
+      _commitState(
+        state.copyWith(
+          detailsByBot: Map<BotId, BotDetail>.unmodifiable(nextDetails),
+        ),
+      );
+    } on RpcRemoteException catch (err) {
+      if (err.code == ErrorCode.deviceRevoked) {
+        await _handleRpcFailure(err, requestHostId: hostId);
+      }
+    } catch (_) {
+      // Partial mocks or older Hosts degrade gracefully to Auto worktree mode.
     }
   }
 

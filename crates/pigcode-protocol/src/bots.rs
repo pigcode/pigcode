@@ -381,6 +381,10 @@ pub struct BotTaskSummary {
     pub worktree_id: Option<WorktreeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine_id: Option<BotRoutineId>,
+    /// `true` when this archived entry originated as a rotated Bot main conversation topic
+    /// (`bot.topic.new`) rather than a parallel side task.
+    #[serde(default)]
+    pub is_archived_topic: bool,
     pub unread: bool,
     pub updated_at: String,
 }
@@ -1633,6 +1637,10 @@ pub struct BotChannelMessage {
     pub run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispatches: Vec<BotChannelDispatch>,
+    /// Monotonic Host-assigned storage sequence (`rowid`) preserving exact insertion order even
+    /// when multiple messages share the same millisecond timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     pub created_at: String,
 }
 

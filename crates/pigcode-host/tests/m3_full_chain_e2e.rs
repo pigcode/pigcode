@@ -911,6 +911,7 @@ async fn m3_full_chain_multi_instance_concurrency_usage_and_mobile_desktop_e2e()
 
     let mut start_opts = HostStartOptions::new(host_cfg);
     start_opts.lan_config_override = Some(Some(LanServerConfig::loopback_ephemeral()));
+    start_opts.disable_ambient_cli_discovery = true;
     start_opts.relay_connect_options = RelayConnectOptions {
         allow_insecure_loopback: true,
         ..RelayConnectOptions::default()

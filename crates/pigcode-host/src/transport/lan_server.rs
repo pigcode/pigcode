@@ -475,12 +475,19 @@ async fn handle_lan_connection(
 
     loop {
         if *local_shutdown.borrow() || *parent_shutdown.borrow() {
+            send_abort_close(&mut abort_close_tx, CloseCode::Away, "host shutting down");
             break;
         }
         let next = tokio::select! {
             biased;
-            () = wait_watch_true(&mut local_shutdown) => break,
-            () = wait_watch_true(&mut parent_shutdown) => break,
+            () = wait_watch_true(&mut local_shutdown) => {
+                send_abort_close(&mut abort_close_tx, CloseCode::Away, "host shutting down");
+                break;
+            }
+            () = wait_watch_true(&mut parent_shutdown) => {
+                send_abort_close(&mut abort_close_tx, CloseCode::Away, "host shutting down");
+                break;
+            }
             () = inbound_tx.closed() => break,
             item = ws_rx.next() => item,
         };

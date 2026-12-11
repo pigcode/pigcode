@@ -20,7 +20,7 @@ use rune::{
 use rune_kit::{Placement, TextArea, TextInput, popover, scrim};
 
 use crate::host_bridge::BridgeCommand;
-use crate::state::{DesktopState, RunningSendMode};
+use crate::state::{BotDrawerPage, DesktopState, RunningSendMode};
 use crate::ui::bots::build_bot_avatar;
 use crate::ui::bots::transcript::build_bot_im_transcript;
 use crate::ui::icons;
@@ -96,11 +96,11 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
                 .cloned()
         })
     });
-    let active_archived_tid = state.bots.active_side_thread_id.as_ref().and_then(|tid| {
+    let active_archived_task = state.bots.active_side_thread_id.as_ref().and_then(|tid| {
         archived_tasks
             .iter()
-            .any(|task| &task.thread_id == tid)
-            .then(|| tid.clone())
+            .find(|task| &task.thread_id == tid)
+            .copied()
     });
 
     let now_ms = crate::state::now_unix_ms();
@@ -155,68 +155,122 @@ pub fn build_bot_chat_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
     }
 
     if let Some(tid) = active_tid.as_ref()
-        && let Some(failed) =
+        && let Some(failed_list) =
             state
                 .bots
                 .failed_bot_sends
                 .get(&(bot.host_id.clone(), bot.id.clone(), tid.clone()))
+        && !failed_list.is_empty()
     {
-        let hid_r = bot.host_id.clone();
-        let bid_r = bot.id.clone();
-        let tid_r = tid.clone();
-        let hid_d = bot.host_id.clone();
-        let bid_d = bot.id.clone();
-        let tid_d = tid.clone();
-        let err_label = failed
-            .error
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|e| format!("上次消息发送失败（已保留未覆盖当前草稿）：{e}"))
-            .unwrap_or_else(|| "上次消息发送失败（已保留未覆盖当前草稿）".to_owned());
-        let mut failed_banner = row()
-            .key("bot-failed-send-recovery-banner")
-            .w_full()
-            .px(12.0)
-            .py(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(10.0)
-            .fill(t.danger.alpha(if t.dark { 0.16 } else { 0.08 }))
-            .border(0.5, t.danger.alpha(0.32))
-            .child(icon(&icons::SHIELD_ALERT, 13.5).color(t.danger))
-            .child(
-                text(err_label)
-                    .font(t.ty_caption)
-                    .color(t.danger)
-                    .wrap()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            )
-            .child(pill_secondary_btn(
-                "bot-failed-send-retry-btn",
-                "直接重试",
-                None,
-                false,
-                t,
-                move |s| s.retry_failed_bot_send(hid_r.clone(), bid_r.clone(), tid_r.clone()),
-            ))
-            .child(quiet_text_btn(
-                "bot-failed-send-dismiss-btn",
-                "忽略",
-                t.text_muted,
-                t,
-                move |s| s.dismiss_failed_bot_send(hid_d.clone(), bid_d.clone(), tid_d.clone()),
-            ));
-        if !state.appearance.full_width_page {
-            failed_banner = failed_banner.max_w(TRANSCRIPT_DOCK_W);
+        for (idx, failed) in failed_list.iter().enumerate() {
+            let hid_r = bot.host_id.clone();
+            let bid_r = bot.id.clone();
+            let tid_r = tid.clone();
+            let sid_r = failed.send_id;
+            let hid_d = bot.host_id.clone();
+            let bid_d = bot.id.clone();
+            let tid_d = tid.clone();
+            let sid_d = failed.send_id;
+            let mut summary_parts: Vec<String> = Vec::new();
+            let raw_preview: String = failed.raw_text.trim().chars().take(32).collect();
+            if !raw_preview.is_empty() {
+                let ellipsis = if failed.raw_text.trim().chars().count() > 32 {
+                    "…"
+                } else {
+                    ""
+                };
+                summary_parts.push(format!("「{raw_preview}{ellipsis}」"));
+            }
+            if !failed.images.is_empty() {
+                summary_parts.push(format!("{} 张图片", failed.images.len()));
+            }
+            if !failed.skills.is_empty() {
+                summary_parts.push(format!("{} 个技能", failed.skills.len()));
+            }
+            if failed.reply_quote.is_some() {
+                summary_parts.push("含引用".to_owned());
+            }
+            let payload_tag = if summary_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", summary_parts.join(" · "))
+            };
+            let err_label = failed
+                .error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|e| format!("消息发送失败{payload_tag}：{e}"))
+                .unwrap_or_else(|| format!("消息发送失败{payload_tag}（已保留未覆盖当前草稿）"));
+            let banner_key = if idx == 0 {
+                "bot-failed-send-recovery-banner".to_owned()
+            } else {
+                format!("bot-failed-send-recovery-banner-{}", failed.send_id)
+            };
+            let retry_key = if idx == 0 {
+                "bot-failed-send-retry-btn".to_owned()
+            } else {
+                format!("bot-failed-send-retry-btn-{}", failed.send_id)
+            };
+            let dismiss_key = if idx == 0 {
+                "bot-failed-send-dismiss-btn".to_owned()
+            } else {
+                format!("bot-failed-send-dismiss-btn-{}", failed.send_id)
+            };
+            let mut failed_banner = row()
+                .key(banner_key)
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(10.0)
+                .fill(t.danger.alpha(if t.dark { 0.16 } else { 0.08 }))
+                .border(0.5, t.danger.alpha(0.32))
+                .child(icon(&icons::SHIELD_ALERT, 13.5).color(t.danger))
+                .child(
+                    text(err_label)
+                        .font(t.ty_caption)
+                        .color(t.danger)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(pill_secondary_btn(
+                    retry_key,
+                    "直接重试",
+                    None,
+                    false,
+                    t,
+                    move |s| {
+                        s.retry_failed_bot_send(hid_r.clone(), bid_r.clone(), tid_r.clone(), sid_r)
+                    },
+                ))
+                .child(quiet_text_btn(
+                    dismiss_key,
+                    "忽略",
+                    t.text_muted,
+                    t,
+                    move |s| {
+                        s.dismiss_failed_bot_send(
+                            hid_d.clone(),
+                            bid_d.clone(),
+                            tid_d.clone(),
+                            sid_d,
+                        )
+                    },
+                ));
+            if !state.appearance.full_width_page {
+                failed_banner = failed_banner.max_w(TRANSCRIPT_DOCK_W);
+            }
+            dock_col = dock_col.child(failed_banner);
         }
-        dock_col = dock_col.child(failed_banner);
     }
 
-    if let Some(archived_tid) = active_archived_tid {
+    if let Some(archived_task) = active_archived_task {
         dock_col = dock_col.child(build_archived_thread_banner(
-            archived_tid,
+            archived_task.thread_id.clone(),
+            archived_task.is_archived_topic,
             state.appearance.full_width_page,
             t,
         ));
@@ -420,13 +474,13 @@ fn build_chat_top_bar(
     );
     tabs_bar = tabs_bar.child(new_side_btn);
 
-    // `已归档 ▾` popover button.
+    // `历史与归档 ▾` popover button (clearly covers both archived main topics & archived side tasks).
     if !archived_tasks.is_empty() {
         let arch_open = state.bots.archived_popover_open;
         let mut arch_btn = row()
             .key("bot-archived-popover-btn")
             .role("button")
-            .label("已归档侧线程")
+            .label("历史话题与归档侧线程")
             .cursor(t.interactive_cursor())
             .h(26.0)
             .px(8.0)
@@ -444,7 +498,7 @@ fn build_chat_top_bar(
                 s.bots.archived_popover_open = next;
             })
             .child(
-                text(format!("已归档 ({})", archived_tasks.len()))
+                text(format!("历史与归档 ({})", archived_tasks.len()))
                     .font(t.ty_small)
                     .color(if arch_open {
                         t.text_primary
@@ -547,6 +601,154 @@ fn build_chat_top_bar(
         }
     }
 
+    let compact_header =
+        state.show_workbench() || state.bots.drawer_open || state.workbench_full_avail() < 760.0;
+
+    // Active model chip (P2-8): shows the actual active turn/thread's model directly in chat header.
+    let active_thread_id = state.active_bot_thread_id().map(|(_, tid)| tid);
+    let active_thread_summary = active_thread_id
+        .as_ref()
+        .and_then(|tid| state.store.thread(tid));
+    let latest_run_model = active_thread_id.as_ref().and_then(|tid| {
+        state.store.timeline(tid).and_then(|tl| {
+            tl.events.iter().rev().find_map(|ev| match &ev.payload {
+                pigcode_protocol::ThreadEventPayload::RunStarted {
+                    model_id: Some(m), ..
+                } if !m.trim().is_empty() => Some(m.clone()),
+                _ => None,
+            })
+        })
+    });
+    let effective_agent_id = active_thread_summary
+        .map(|th| th.default_agent_id.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(bot.default_agent_id.as_str());
+    let effective_instance_id = active_thread_summary
+        .and_then(|th| th.default_instance_id.as_deref())
+        .or(bot.default_instance_id.as_deref());
+    let effective_model_id = latest_run_model.as_deref().or_else(|| {
+        bot.default_model_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let model_chip_label = state.resolve_bot_model_display_name(
+        &bot.host_id,
+        effective_agent_id,
+        effective_instance_id,
+        effective_model_id,
+    );
+    let model_chip_help = format!("当前执行模型：{model_chip_label}（点击打开 Bot 设置）");
+
+    // Working scope chip (P2-8): shows active thread working directory scope (`BotHome` vs bound project).
+    let active_side_task = state.bots.active_side_thread_id.as_ref().and_then(|tid| {
+        state
+            .store
+            .bots()
+            .tasks_for_bot(&bot.host_id, &bot.id)
+            .iter()
+            .find(|tk| &tk.thread_id == tid)
+    });
+    let linked_count = state
+        .store
+        .bots()
+        .bot_detail(&bot.host_id, &bot.id)
+        .map_or(0, |d| d.linked_project_ids.len());
+    let (scope_chip_label, scope_chip_help) = if let Some(task) = active_side_task {
+        if let Some(pid) = task.project_id.as_ref() {
+            let proj_name = state
+                .projects
+                .iter()
+                .find(|p| p.host_id == task.host_id.0 && p.id == pid.0)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| pid.0.clone());
+            if task.worktree_id.is_some() {
+                (
+                    format!("{proj_name} · WT"),
+                    format!("当前工作范围：项目「{proj_name}」（独立 Git Worktree 隔离）"),
+                )
+            } else {
+                (
+                    proj_name.clone(),
+                    format!("当前工作范围：项目「{proj_name}」（共享工作目录）"),
+                )
+            }
+        } else {
+            (
+                "BotHome".to_owned(),
+                "当前工作范围：Bot 专属主目录 (BotHome)".to_owned(),
+            )
+        }
+    } else if linked_count > 0 {
+        (
+            format!("BotHome · {linked_count}项目"),
+            format!("当前工作范围：Bot 专属主目录 (BotHome)，已关联 {linked_count} 个授权项目"),
+        )
+    } else {
+        (
+            "BotHome".to_owned(),
+            "当前工作范围：Bot 专属主目录 (BotHome)".to_owned(),
+        )
+    };
+
+    if !compact_header {
+        right_cluster = right_cluster.child(instant_interactive(
+            row()
+                .key("bot-chat-model-chip")
+                .role("button")
+                .label(model_chip_help.clone())
+                .help(model_chip_help)
+                .cursor(t.interactive_cursor())
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(12.0)
+                .fill(t.field_bg)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.bots.drawer_open = true;
+                    s.open_bot_drawer_page(BotDrawerPage::Root);
+                })
+                .child(icon(&icons::CPU, 11.0).color(t.text_muted))
+                .child(
+                    text(model_chip_label)
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .truncate()
+                        .max_w(138.0),
+                ),
+        ));
+        right_cluster = right_cluster.child(instant_interactive(
+            row()
+                .key("bot-chat-scope-chip")
+                .role("button")
+                .label(scope_chip_help.clone())
+                .help(scope_chip_help)
+                .cursor(t.interactive_cursor())
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(12.0)
+                .fill(t.field_bg)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.bots.drawer_open = true;
+                    s.open_bot_drawer_page(BotDrawerPage::Root);
+                })
+                .child(icon(&icons::FOLDER, 11.0).color(t.text_muted))
+                .child(
+                    text(scope_chip_label)
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .truncate()
+                        .max_w(122.0),
+                ),
+        ));
+    }
+
     if let Some(host) = state.host_meta(&bot.host_id.0) {
         let compact = state.show_workbench()
             && state.workbench_full_avail() - state.current_workbench().width < 440.0;
@@ -617,51 +819,82 @@ fn mount_archived_tasks_popover(
         s.bots.archived_popover_open = false;
     }));
 
-    let mut list_col = col().w(260.0).padding(6.0).gap(2.0);
-    for task in archived {
-        let tid_view = task.thread_id.clone();
-        let tid_restore = task.thread_id.clone();
-        let tid_key = task.thread_id.0.as_str();
-        list_col = list_col.child(
-            row()
-                .key(format!("bot-archived-item-{tid_key}"))
-                .w_full()
-                .h(32.0)
-                .px(8.0)
-                .gap(6.0)
-                .center_y()
-                .radius(7.0)
-                .child(instant_interactive(
+    let archived_topics: Vec<&BotTaskSummary> = archived
+        .iter()
+        .copied()
+        .filter(|task| task.is_archived_topic)
+        .collect();
+    let archived_sides: Vec<&BotTaskSummary> = archived
+        .iter()
+        .copied()
+        .filter(|task| !task.is_archived_topic)
+        .collect();
+
+    let mut list_col = col().w(292.0).padding(6.0).gap(2.0);
+    let append_group =
+        |col_el: El, heading: &str, items: &[&BotTaskSummary], restore_label: &str| {
+            if items.is_empty() {
+                return col_el;
+            }
+            let mut out = col_el.child(
+                el().w_full()
+                    .px(8.0)
+                    .pt(4.0)
+                    .pb(2.0)
+                    .child(text(heading).font(t.ty_small).color(t.text_muted)),
+            );
+            for task in items {
+                let tid_view = task.thread_id.clone();
+                let tid_restore = task.thread_id.clone();
+                let tid_key = task.thread_id.0.as_str();
+                out = out.child(
                     row()
-                        .role("button")
-                        .cursor(t.interactive_cursor())
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .h(26.0)
-                        .px(4.0)
-                        .radius(6.0)
+                        .key(format!("bot-archived-item-{tid_key}"))
+                        .w_full()
+                        .h(32.0)
+                        .px(8.0)
+                        .gap(6.0)
                         .center_y()
-                        .hover(t.hover)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.select_bot_thread(Some(tid_view.clone()));
-                        })
-                        .child(
-                            text(task.title.clone())
-                                .font(t.ty_caption)
-                                .color(t.text_primary)
-                                .truncate(),
-                        ),
-                ))
-                .child(quiet_text_btn(
-                    format!("bot-archived-restore-{tid_key}"),
-                    "恢复",
-                    t.text_secondary,
-                    t,
-                    move |s| s.archive_bot_side_task(tid_restore.clone(), false),
-                )),
-        );
+                        .radius(7.0)
+                        .child(instant_interactive(
+                            row()
+                                .role("button")
+                                .cursor(t.interactive_cursor())
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .h(26.0)
+                                .px(4.0)
+                                .radius(6.0)
+                                .center_y()
+                                .hover(t.hover)
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.select_bot_thread(Some(tid_view.clone()));
+                                })
+                                .child(
+                                    text(task.title.clone())
+                                        .font(t.ty_caption)
+                                        .color(t.text_primary)
+                                        .truncate(),
+                                ),
+                        ))
+                        .child(quiet_text_btn(
+                            format!("bot-archived-restore-{tid_key}"),
+                            restore_label,
+                            t.text_secondary,
+                            t,
+                            move |s| s.archive_bot_side_task(tid_restore.clone(), false),
+                        )),
+                );
+            }
+            out
+        };
+
+    list_col = append_group(list_col, "历史主话题", &archived_topics, "恢复为侧线程");
+    if !archived_topics.is_empty() && !archived_sides.is_empty() {
+        list_col = list_col.child(hairline(t.hairline).w_full().my(2.0));
     }
+    list_col = append_group(list_col, "已归档侧线程", &archived_sides, "恢复");
 
     let surface = popover::raised(&t.kit, list_col, 10.0)
         .key("bot-archived-popover")
@@ -1210,9 +1443,15 @@ fn build_bot_question_card(
 
 fn build_archived_thread_banner(
     thread_id: pigcode_protocol::ThreadId,
+    is_archived_topic: bool,
     full_width_page: bool,
     t: &PigcodeTheme,
 ) -> El {
+    let (banner_copy, restore_label) = if is_archived_topic {
+        ("此历史主话题已归档（只读回访）", "恢复为侧线程")
+    } else {
+        ("此侧线程已归档（只读）", "恢复侧线程")
+    };
     let mut bar = row()
         .key("bot-archived-thread-banner")
         .w_full()
@@ -1225,14 +1464,14 @@ fn build_archived_thread_banner(
         .fill(t.field_bg)
         .border(0.5, t.hairline)
         .child(
-            text("此侧线程已归档")
+            text(banner_copy)
                 .font(t.ty_caption)
                 .color(t.text_muted)
                 .grow(1.0),
         )
         .child(pill_secondary_btn(
             "bot-archived-banner-restore-btn",
-            "恢复侧线程",
+            restore_label,
             None,
             false,
             t,

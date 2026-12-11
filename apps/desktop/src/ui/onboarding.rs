@@ -256,22 +256,88 @@ fn build_step_welcome(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
     (body, footer)
 }
 
-fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
-    let ready_count = state
-        .settings
-        .agents
-        .iter()
-        .filter(|a| a.installed && a.enabled)
-        .count();
-    let total_count = state.settings.agents.len();
+pub(crate) fn classify_onboarding_agent_status(
+    agent: &crate::state::AgentConfigItem,
+    t: &PigcodeTheme,
+) -> (
+    Option<rune::Color>,
+    &'static str,
+    rune::Color,
+    bool,
+    bool,
+    bool,
+) {
+    if !agent.installed {
+        return (Some(t.warning), "未安装", t.text_muted, false, false, false);
+    }
+    if !agent.enabled {
+        return (None, "已停用", t.text_muted, false, false, false);
+    }
+    match agent.auth_state {
+        Some(
+            pigcode_protocol::AgentAuthState::Authenticated
+            | pigcode_protocol::AgentAuthState::Configured,
+        ) => (Some(t.success), "已就绪", t.success, true, false, false),
+        Some(
+            pigcode_protocol::AgentAuthState::Unauthenticated
+            | pigcode_protocol::AgentAuthState::NeedsReauth,
+        ) => (Some(t.warning), "待认证", t.warning, false, true, false),
+        Some(pigcode_protocol::AgentAuthState::Unknown) | None => (
+            Some(t.text_muted),
+            "暂无法验证",
+            t.text_muted,
+            false,
+            false,
+            true,
+        ),
+    }
+}
 
-    let summary_text = if ready_count > 0 {
-        format!("当前已就绪 {ready_count} / {total_count} 个 Agent 实例，随时可开启会话。")
+pub(crate) fn onboarding_agent_summary_text(
+    agents: &[crate::state::AgentConfigItem],
+    t: &PigcodeTheme,
+) -> String {
+    let mut ready_count = 0usize;
+    let mut needs_auth_count = 0usize;
+    let mut unverified_count = 0usize;
+    for agent in agents {
+        let (_, _, _, is_ready, is_needs_auth, is_unverified) =
+            classify_onboarding_agent_status(agent, t);
+        if is_ready {
+            ready_count += 1;
+        } else if is_needs_auth {
+            needs_auth_count += 1;
+        } else if is_unverified {
+            unverified_count += 1;
+        }
+    }
+    let total_count = agents.len();
+
+    if ready_count > 0 {
+        if needs_auth_count > 0 {
+            format!(
+                "当前已就绪 {ready_count} / {total_count} 个 Agent 实例（另有 {needs_auth_count} 个待认证），随时可开启会话。"
+            )
+        } else {
+            format!("当前已就绪 {ready_count} / {total_count} 个 Agent 实例，随时可开启会话。")
+        }
+    } else if needs_auth_count > 0 {
+        format!(
+            "已检测到 {needs_auth_count} 个已安装但待认证的 Agent CLI，请前往「Agent 设置」登录后再开启会话。"
+        )
+    } else if unverified_count > 0 {
+        format!(
+            "已检测到 {unverified_count} 个 Agent CLI（当前暂无法验证登录状态），可在 Agent 设置中确认配置或直接测试连接。"
+        )
     } else if total_count > 0 {
         "尚未检测到可直接启动的 Agent CLI，可在 Agent 设置页配置路径、登录或一键安装。".into()
     } else {
         "尚未发现 Agent 实例，可点击重新扫描或前往 Agent 设置页添加。".into()
-    };
+    }
+}
+
+fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
+    let summary_text = onboarding_agent_summary_text(&state.settings.agents, t);
 
     let top_bar = row()
         .w_full()
@@ -350,13 +416,8 @@ fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
                     }
                 });
 
-            let (dot_color, status_text, text_color) = if agent.installed && agent.enabled {
-                (Some(t.success), "已就绪", t.success)
-            } else if !agent.installed {
-                (Some(t.warning), "未安装", t.text_muted)
-            } else {
-                (None, "已停用", t.text_muted)
-            };
+            let (dot_color, status_text, text_color, _, _, _) =
+                classify_onboarding_agent_status(agent, t);
 
             let mut title_row = row().gap(8.0).center_y().child(
                 text(agent.name.clone())

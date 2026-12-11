@@ -433,7 +433,7 @@ class _EmptyHostsView extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            '在桌面端或远程主机上发起手机端配对，扫描二维码建立 Noise IK 端到端加密通道。',
+            '在桌面端或远程主机上发起手机端配对，可通过扫描二维码或粘贴配对 JSON 建立 Noise IK 端到端加密通道。',
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 13.5,
@@ -445,8 +445,8 @@ class _EmptyHostsView extends StatelessWidget {
           FilledButton.icon(
             key: const ValueKey<String>('empty-hosts-pair-button'),
             onPressed: onPair,
-            icon: const Icon(Icons.qr_code_scanner_rounded, size: 17),
-            label: const Text('扫码配对主机'),
+            icon: const Icon(Icons.phonelink_setup_rounded, size: 17),
+            label: const Text('配对主机（扫码 / JSON）'),
           ),
         ],
       ),

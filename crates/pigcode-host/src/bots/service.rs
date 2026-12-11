@@ -323,6 +323,7 @@ pub(super) struct BotServiceInner {
     memory_locks: Mutex<HashMap<BotId, Arc<tokio::sync::Mutex<()>>>>,
     learning_review_locks: Mutex<HashMap<BotId, Arc<tokio::sync::Mutex<()>>>>,
     in_flight_admissions: Mutex<HashMap<BotId, u32>>,
+    in_flight_channel_dispatch_runs: Mutex<HashSet<RunId>>,
     thread_state_locks: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
     active_leases: Mutex<HashMap<RunId, ActiveBotRunLease>>,
     quiet_runs: Mutex<HashMap<RunId, QuietRunEntry>>,
@@ -373,6 +374,24 @@ impl McpToolGate for BotMcpGate {
                 .await
                 .map_err(blocked_tool_response)
         })
+    }
+}
+
+/// RAII guard keeping an atomically claimed channel dispatch `RunId` visible to live
+/// reconciliation while `ensure_channel_member_thread` / `start_bot_run_with_id` are in flight.
+pub(super) struct InFlightChannelDispatchGuard {
+    inner: Arc<BotServiceInner>,
+    run_id: RunId,
+}
+
+impl Drop for InFlightChannelDispatchGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .in_flight_channel_dispatch_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.run_id);
     }
 }
 
@@ -436,6 +455,7 @@ impl BotService {
             memory_locks: Mutex::new(HashMap::new()),
             learning_review_locks: Mutex::new(HashMap::new()),
             in_flight_admissions: Mutex::new(HashMap::new()),
+            in_flight_channel_dispatch_runs: Mutex::new(HashSet::new()),
             thread_state_locks: Mutex::new(HashMap::new()),
             active_leases: Mutex::new(HashMap::new()),
             quiet_runs: Mutex::new(HashMap::new()),
@@ -452,6 +472,30 @@ impl BotService {
 
     pub(super) fn from_inner(inner: Arc<BotServiceInner>) -> Self {
         Self { inner }
+    }
+
+    pub(super) fn track_in_flight_channel_dispatch(
+        &self,
+        run_id: RunId,
+    ) -> InFlightChannelDispatchGuard {
+        let mut guard = self
+            .inner
+            .in_flight_channel_dispatch_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(run_id.clone());
+        InFlightChannelDispatchGuard {
+            inner: Arc::clone(&self.inner),
+            run_id,
+        }
+    }
+
+    pub(super) fn is_channel_dispatch_in_flight(&self, run_id: &RunId) -> bool {
+        self.inner
+            .in_flight_channel_dispatch_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(run_id)
     }
 
     /// Attaches or replaces the Host-side Agent instance resolver used when validating routine

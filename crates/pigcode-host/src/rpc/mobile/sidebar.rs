@@ -227,42 +227,65 @@ pub(crate) async fn handle_thread_draft_options(
         catalog.instances
     };
 
+    let disable_ambient = inner.disable_ambient_cli_discovery;
     let probe_futs = configs.into_iter().map(|cfg| async move {
         if let Some(adapter) = registry.get(&cfg.agent_id) {
-            let (det_res, models_res) = tokio::join!(
-                adapter.detect(&cfg.launch_config),
-                adapter.list_models(&cfg.launch_config)
-            );
-            let detection = match det_res {
-                Ok(det) => det,
-                Err(err) => {
-                    debug!(
-                        instance_id = %cfg.id,
-                        agent_id = %cfg.agent_id,
-                        error = %err,
-                        "agent detect failed while building thread.draftOptions"
-                    );
+            let skip_ambient_probe = disable_ambient
+                && cfg.launch_config.binary_path.is_none()
+                && matches!(
+                    cfg.agent_id.as_str(),
+                    crate::agents::claude::CLAUDE_ADAPTER_ID
+                        | crate::agents::codex::CODEX_ADAPTER_ID
+                        | crate::agents::acp::ACP_ADAPTER_ID
+                );
+            let (detection, models) = if skip_ambient_probe {
+                (
                     AgentDetection {
                         available: false,
                         version: None,
                         binary_path: None,
                         auth: None,
                         reason: None,
+                    },
+                    Vec::new(),
+                )
+            } else {
+                let (det_res, models_res) = tokio::join!(
+                    adapter.detect(&cfg.launch_config),
+                    adapter.list_models(&cfg.launch_config)
+                );
+                let detection = match det_res {
+                    Ok(det) => det,
+                    Err(err) => {
+                        debug!(
+                            instance_id = %cfg.id,
+                            agent_id = %cfg.agent_id,
+                            error = %err,
+                            "agent detect failed while building thread.draftOptions"
+                        );
+                        AgentDetection {
+                            available: false,
+                            version: None,
+                            binary_path: None,
+                            auth: None,
+                            reason: None,
+                        }
                     }
-                }
-            };
+                };
 
-            let models = match models_res {
-                Ok(list) => list,
-                Err(err) => {
-                    debug!(
-                        instance_id = %cfg.id,
-                        agent_id = %cfg.agent_id,
-                        error = %err,
-                        "agent list_models failed while building thread.draftOptions"
-                    );
-                    Vec::new()
-                }
+                let models = match models_res {
+                    Ok(list) => list,
+                    Err(err) => {
+                        debug!(
+                            instance_id = %cfg.id,
+                            agent_id = %cfg.agent_id,
+                            error = %err,
+                            "agent list_models failed while building thread.draftOptions"
+                        );
+                        Vec::new()
+                    }
+                };
+                (detection, models)
             };
 
             let default_model_id = cfg

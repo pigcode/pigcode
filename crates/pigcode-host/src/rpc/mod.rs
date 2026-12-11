@@ -71,6 +71,7 @@ pub struct InstanceSyncConfig {
     pub profile_dir: PathBuf,
     pub effective_path: Option<OsString>,
     pub instance_auth: Option<InstanceAuthManager>,
+    pub disable_ambient_cli_discovery: bool,
 }
 
 /// Loads configured Agent instances from `settings.json["agents.instances"]`, unsealing any
@@ -320,77 +321,79 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
     // Include auto-discovered local runnable ACP presets (respecting `agents.dismissedPresets` and
     // deduplicating against stored presets/registry entries) so Mobile `thread.draftOptions` and
     // `thread.create` receive their live discovered models too.
-    let search_path = sync
-        .effective_path
-        .clone()
-        .or_else(|| std::env::var_os("PATH"));
-    let empty_env = BTreeMap::new();
-    for preset in builtin_acp_presets() {
-        if dismissed_presets.contains(&preset.id)
-            || covered_preset_ids.contains(&preset.id)
-            || covered_registry_ids
+    if !sync.disable_ambient_cli_discovery {
+        let search_path = sync
+            .effective_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"));
+        let empty_env = BTreeMap::new();
+        for preset in builtin_acp_presets() {
+            if dismissed_presets.contains(&preset.id)
+                || covered_preset_ids.contains(&preset.id)
+                || covered_registry_ids
+                    .iter()
+                    .any(|reg_id| registry_matches_preset(reg_id, &preset.id))
+            {
+                continue;
+            }
+            let Some(found_path) = preset
+                .binary_candidates
                 .iter()
-                .any(|reg_id| registry_matches_preset(reg_id, &preset.id))
-        {
-            continue;
+                .find_map(|candidate| find_executable_in_path(candidate, search_path.as_deref()))
+            else {
+                continue;
+            };
+
+            let mut transient = stored_record_from_preset(&preset);
+            transient.binary_path = Some(found_path);
+            let resolved_auth = auth_mgr
+                .resolve_instance_launch(&InstanceLaunchAuthInput {
+                    agent_id: &transient.agent_id,
+                    instance_id: &transient.instance_id,
+                    binary_path: transient.binary_path.as_deref(),
+                    launch_args: &transient.launch_args,
+                    config_dir: None,
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
+                    plain_env: &empty_env,
+                    secret_env: &empty_env,
+                    legacy_api_key: None,
+                    extra: &transient.extra,
+                })
+                .ok();
+
+            instances.push(AgentInstanceConfig {
+                id: transient.instance_id.clone(),
+                agent_id: transient.agent_id,
+                display_name: transient.display_name,
+                default_model_id: None,
+                accent_color: transient.accent_color,
+                preset_id: Some(preset.id.clone()),
+                launch_config: AgentLaunchConfig {
+                    instance_id: Some(transient.instance_id),
+                    binary_path: transient.binary_path,
+                    launch_args: resolved_auth
+                        .as_ref()
+                        .map(|r| r.launch_args.clone())
+                        .unwrap_or(transient.launch_args),
+                    env: resolved_auth
+                        .as_ref()
+                        .map(|r| r.env.clone())
+                        .unwrap_or_default(),
+                    env_remove: resolved_auth
+                        .as_ref()
+                        .map(|r| r.env_remove.clone())
+                        .unwrap_or_default(),
+                    api_key: None,
+                    effective_path: sync.effective_path.clone(),
+                    profile_dir: Some(sync.profile_dir.clone()),
+                    account_fingerprint: resolved_auth.map(|r| r.auth_fingerprint),
+                    extra: transient.extra,
+                    ..AgentLaunchConfig::default()
+                },
+            });
         }
-        let Some(found_path) = preset
-            .binary_candidates
-            .iter()
-            .find_map(|candidate| find_executable_in_path(candidate, search_path.as_deref()))
-        else {
-            continue;
-        };
-
-        let mut transient = stored_record_from_preset(&preset);
-        transient.binary_path = Some(found_path);
-        let resolved_auth = auth_mgr
-            .resolve_instance_launch(&InstanceLaunchAuthInput {
-                agent_id: &transient.agent_id,
-                instance_id: &transient.instance_id,
-                binary_path: transient.binary_path.as_deref(),
-                launch_args: &transient.launch_args,
-                config_dir: None,
-                shadow_home: None,
-                gcp_project: None,
-                gcp_location: None,
-                plain_env: &empty_env,
-                secret_env: &empty_env,
-                legacy_api_key: None,
-                extra: &transient.extra,
-            })
-            .ok();
-
-        instances.push(AgentInstanceConfig {
-            id: transient.instance_id.clone(),
-            agent_id: transient.agent_id,
-            display_name: transient.display_name,
-            default_model_id: None,
-            accent_color: transient.accent_color,
-            preset_id: Some(preset.id.clone()),
-            launch_config: AgentLaunchConfig {
-                instance_id: Some(transient.instance_id),
-                binary_path: transient.binary_path,
-                launch_args: resolved_auth
-                    .as_ref()
-                    .map(|r| r.launch_args.clone())
-                    .unwrap_or(transient.launch_args),
-                env: resolved_auth
-                    .as_ref()
-                    .map(|r| r.env.clone())
-                    .unwrap_or_default(),
-                env_remove: resolved_auth
-                    .as_ref()
-                    .map(|r| r.env_remove.clone())
-                    .unwrap_or_default(),
-                api_key: None,
-                effective_path: sync.effective_path.clone(),
-                profile_dir: Some(sync.profile_dir.clone()),
-                account_fingerprint: resolved_auth.map(|r| r.auth_fingerprint),
-                extra: transient.extra,
-                ..AgentLaunchConfig::default()
-            },
-        });
     }
 
     instances

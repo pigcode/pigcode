@@ -3307,6 +3307,38 @@ pub(crate) async fn collect_agent_instances(
                 launch_cfg.env_remove = auth.env_remove.clone();
                 launch_cfg.account_fingerprint = Some(auth.auth_fingerprint.clone());
             }
+            if inner.deps.disable_ambient_cli_discovery {
+                let mut option = build_instance_option(
+                    adapter.as_ref(),
+                    native_id.to_owned(),
+                    None,
+                    &AgentDetection {
+                        available: false,
+                        reason: Some("未检测到本机 CLI，请安装后重新探测".to_owned()),
+                        ..AgentDetection::default()
+                    },
+                    Vec::new(),
+                    None,
+                );
+                option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
+                option.customized = false;
+                if let Some(auth) = resolved_auth {
+                    let refined = inner.deps.instance_auth.refine_inspection_with_probe(
+                        auth.provider,
+                        auth.inspection,
+                        false,
+                        None,
+                        false,
+                    );
+                    option.auth_state = Some(refined.auth_state);
+                    option.auth_summary = refined.auth_summary;
+                    option.can_sign_in = refined.can_sign_in;
+                    option.can_sign_out = refined.can_sign_out;
+                }
+                option.config_summary = Some(AgentConfigSummary::default());
+                results.push(option);
+                continue;
+            }
             pending_probes.push(Box::pin(async move {
                 let (mut option, detection) = probe_adapter_option_with_detection(
                     adapter.as_ref(),
@@ -3387,10 +3419,13 @@ pub(crate) async fn collect_agent_instances(
                 continue;
             }
 
-            let found_path = preset
-                .binary_candidates
-                .iter()
-                .find_map(|candidate| find_executable_in_path(candidate, search_path.as_deref()));
+            let found_path = if inner.deps.disable_ambient_cli_discovery {
+                None
+            } else {
+                preset.binary_candidates.iter().find_map(|candidate| {
+                    find_executable_in_path(candidate, search_path.as_deref())
+                })
+            };
 
             let Some(found_path) = found_path else {
                 if !is_builtin_slot {
@@ -3869,14 +3904,37 @@ async fn build_probed_stored_option_inner(
     launch_cfg: &AgentLaunchConfig,
     resolved_auth: Option<ResolvedInstanceLaunchAuth>,
 ) -> AgentInstanceOption {
-    let (mut option, detection) = probe_adapter_option_with_detection(
-        adapter,
-        stored.instance_id.clone(),
-        stored.display_name.clone(),
-        stored.default_model_id.clone(),
-        launch_cfg,
-    )
-    .await;
+    let skip_ambient_probe = inner.deps.disable_ambient_cli_discovery
+        && stored.binary_path.is_none()
+        && matches!(
+            stored.agent_id.as_str(),
+            CLAUDE_ADAPTER_ID | CODEX_ADAPTER_ID | ACP_ADAPTER_ID
+        );
+    let (mut option, detection) = if skip_ambient_probe {
+        let detection = AgentDetection {
+            available: false,
+            reason: Some("未检测到本机 CLI，请安装后重新探测".to_owned()),
+            ..AgentDetection::default()
+        };
+        let option = build_instance_option(
+            adapter,
+            stored.instance_id.clone(),
+            stored.display_name.clone(),
+            &detection,
+            Vec::new(),
+            stored.default_model_id.clone(),
+        );
+        (option, detection)
+    } else {
+        probe_adapter_option_with_detection(
+            adapter,
+            stored.instance_id.clone(),
+            stored.display_name.clone(),
+            stored.default_model_id.clone(),
+            launch_cfg,
+        )
+        .await
+    };
     let is_isolated = stored.config_dir.is_some() || stored.shadow_home.is_some();
     let refined_inspection = resolved_auth.map(|auth| {
         inner.deps.instance_auth.refine_inspection_with_probe(

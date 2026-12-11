@@ -82,6 +82,7 @@ impl BotThreadDraft {
 /// restore text + images + quote + skills without clobbering new user drafts or leaking across threads.
 #[derive(Debug, Clone)]
 pub struct BotPendingSendSnapshot {
+    pub send_id: u64,
     pub host_id: HostId,
     pub bot_id: BotId,
     pub thread_id: ThreadId,
@@ -451,8 +452,8 @@ impl BotCreateAgentStatus {
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Ready => "可用",
-            Self::AuthUnverified => "登录状态未知",
+            Self::Ready => "已就绪",
+            Self::AuthUnverified => "暂无法验证",
             Self::NeedsAuth => "待认证",
             Self::MissingCli => "未安装",
             Self::Unavailable => "不可用",
@@ -757,9 +758,9 @@ pub struct BotsUiState {
     /// Last persisted Bot chat draft `(key, text)` and debounce timestamp for auto-persisting unsent drafts.
     pub last_persisted_chat_draft: Option<((HostId, BotId, ThreadId), String)>,
     pub chat_draft_dirty_since: Option<Instant>,
-    /// Failed send payloads that could not be silently dropped into the composer because the user
-    /// already typed a new draft (surfaced as a dedicated retry bar on the original target thread).
-    pub failed_bot_sends: HashMap<(HostId, BotId, ThreadId), BotPendingSendSnapshot>,
+    /// Per-submission failed send payloads preserved on their original `(HostId, BotId, ThreadId)`
+    /// without ever being clobbered by subsequent messages or overwriting one another.
+    pub failed_bot_sends: HashMap<(HostId, BotId, ThreadId), Vec<BotPendingSendSnapshot>>,
     pub pending_question_selected: HashMap<String, Vec<String>>,
     pub pending_question_custom: HashMap<String, TextEdit>,
     pub excluded_folder_edit: TextEdit,

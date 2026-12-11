@@ -52,6 +52,7 @@ const THREADS_BOT_COLUMNS: &[(&str, &str)] = &[
     ("task_hold_reason", "TEXT"),
     ("routine_id", "TEXT"),
     ("silent_unread", "INTEGER NOT NULL DEFAULT 0"),
+    ("is_archived_topic", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 const RUNS_BOT_COLUMNS: &[(&str, &str)] = &[
@@ -315,6 +316,11 @@ pub fn ensure_bots_schema(conn: &mut Connection) -> Result<(), StorageError> {
         conn,
         "bot_channel_dispatches",
         super::bot_channels::BOT_CHANNEL_DISPATCHES_SQL,
+    )?;
+    let _ = ensure_columns_exist(
+        conn,
+        "bot_channel_dispatches",
+        super::bot_channels::BOT_CHANNEL_DISPATCHES_EXTRA_COLUMNS,
     )?;
     let _ = ensure_columns_exist(
         conn,
@@ -656,7 +662,7 @@ pub(crate) const fn initiator_kind_to_str(kind: InitiatorKind) -> &'static str {
     }
 }
 
-fn initiator_kind_from_str(raw: &str) -> Result<InitiatorKind, StorageError> {
+pub(crate) fn initiator_kind_from_str(raw: &str) -> Result<InitiatorKind, StorageError> {
     match raw {
         "person" => Ok(InitiatorKind::Person),
         "routine" => Ok(InitiatorKind::Routine),
@@ -854,6 +860,7 @@ pub struct BotTaskRecord {
     pub state: BotTaskState,
     pub hold_reason: Option<String>,
     pub routine_id: Option<BotRoutineId>,
+    pub is_archived_topic: bool,
     pub silent_unread: bool,
     pub read_seq: u64,
     pub latest_seq: u64,
@@ -884,6 +891,7 @@ impl BotTaskRecord {
             project_id,
             worktree_id: self.worktree_id,
             routine_id: self.routine_id,
+            is_archived_topic: self.is_archived_topic,
             unread,
             updated_at: self.updated_at,
         }
@@ -1340,7 +1348,9 @@ const BOT_TASK_SELECT_COLUMNS: &str = "
     COALESCE((SELECT MAX(e.seq) FROM thread_events e WHERE e.thread_id = t.id), 0) AS latest_seq,
     t.created_at,
     t.updated_at,
-    t.archived_at
+    t.archived_at,
+    COALESCE(t.is_archived_topic, 0) AS is_archived_topic,
+    t.parent_thread_id
 ";
 
 fn row_to_bot_task_record(row: &Row<'_>) -> Result<BotTaskRecord, StorageError> {
@@ -1349,30 +1359,42 @@ fn row_to_bot_task_record(row: &Row<'_>) -> Result<BotTaskRecord, StorageError> 
         .map(BotId)
         .ok_or_else(|| StorageError::DataCorruption("bot task thread missing bot_id".to_owned()))?;
     let is_bot_home_raw: i64 = row.get(3)?;
+    let title: String = row.get(5)?;
     let thread_kind_raw: String = row.get(6)?;
     let task_state_raw: Option<String> = row.get(7)?;
+    let routine_id = row.get::<_, Option<String>>(9)?.map(BotRoutineId);
     let silent_unread_raw: i64 = row.get(10)?;
     let read_seq_raw: i64 = row.get(11)?;
     let latest_seq_raw: i64 = row.get(12)?;
     let archived_at: Option<String> = row.get(15)?;
+    let is_archived_topic_raw: i64 = row.get(16)?;
+    let parent_thread_id: Option<String> = row.get(17)?;
+    let worktree_id = row.get::<_, Option<String>>(4)?.map(WorktreeId);
 
     let state = match task_state_raw.as_deref() {
         Some(raw) => bot_task_state_from_str(raw)?,
         None if archived_at.is_some() => BotTaskState::Archived,
         None => BotTaskState::Idle,
     };
+    let is_archived_topic = i64_to_bool(is_archived_topic_raw, "threads.is_archived_topic")?
+        || (state == BotTaskState::Archived
+            && parent_thread_id.is_none()
+            && routine_id.is_none()
+            && worktree_id.is_none()
+            && title.starts_with("历史话题 · "));
 
     Ok(BotTaskRecord {
         thread_id: ThreadId(row.get(0)?),
         bot_id,
         project_id: ProjectId(row.get(2)?),
         is_bot_home_project: i64_to_bool(is_bot_home_raw, "projects.is_bot_home")?,
-        worktree_id: row.get::<_, Option<String>>(4)?.map(WorktreeId),
-        title: row.get(5)?,
+        worktree_id,
+        title,
         thread_kind: bot_thread_kind_from_str(&thread_kind_raw)?,
         state,
         hold_reason: row.get(8)?,
-        routine_id: row.get::<_, Option<String>>(9)?.map(BotRoutineId),
+        routine_id,
+        is_archived_topic,
         silent_unread: i64_to_bool(silent_unread_raw, "threads.silent_unread")?,
         read_seq: i64_to_u64(read_seq_raw, "threads.read_seq")?,
         latest_seq: i64_to_u64(latest_seq_raw, "thread_events.latest_seq")?,
@@ -4159,6 +4181,7 @@ impl StorageHandle {
                     "UPDATE threads
                      SET thread_kind = 'bot-side-task',
                          task_state = 'archived',
+                         is_archived_topic = 1,
                          archived_at = COALESCE(archived_at, ?1),
                          title = ?2,
                          parent_thread_id = NULL,

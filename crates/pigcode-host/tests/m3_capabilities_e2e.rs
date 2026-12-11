@@ -521,14 +521,21 @@ impl MobileNoisePeer {
                 .await
                 .expect("send mobile frame");
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(15);
+        let mut frames_seen = 0usize;
+        let mut skipped_messages: Vec<String> = Vec::new();
         loop {
-            let ct = timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                recv_bin(&mut self.ws),
-            )
-            .await
-            .expect("wait mobile rpc response");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ct = timeout(remaining, recv_bin(&mut self.ws))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "wait mobile rpc response timed out after {}ms for method `{method}` (id={id}, frames_seen={frames_seen}, recent_other_msgs={skipped_messages:?})",
+                        started.elapsed().as_millis()
+                    )
+                });
+            frames_seen += 1;
             let plain = self.transport.decrypt(&ct).expect("decrypt");
             let Some(logical) = self.reassembler.push_frame(&plain).expect("reassemble") else {
                 continue;
@@ -537,7 +544,30 @@ impl MobileNoisePeer {
             match &msg {
                 RpcMessage::Success(ok) if ok.id == id => return msg,
                 RpcMessage::Failure(fail) if fail.id == id => return msg,
-                _ => continue,
+                RpcMessage::Notification(notif) => {
+                    if skipped_messages.len() < 8 {
+                        skipped_messages.push(format!("notif:{}", notif.method));
+                    }
+                    continue;
+                }
+                RpcMessage::Success(ok) => {
+                    if skipped_messages.len() < 8 {
+                        skipped_messages.push(format!("ok:{}", ok.id));
+                    }
+                    continue;
+                }
+                RpcMessage::Failure(fail) => {
+                    if skipped_messages.len() < 8 {
+                        skipped_messages.push(format!("err:{}", fail.id));
+                    }
+                    continue;
+                }
+                RpcMessage::Request(other_req) => {
+                    if skipped_messages.len() < 8 {
+                        skipped_messages.push(format!("req:{}", other_req.method));
+                    }
+                    continue;
+                }
             }
         }
     }
@@ -674,6 +704,7 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
     opts.mcp_scan_roots_override = Some(McpScanRoots::default());
     opts.skill_scan_roots_override = Some(SkillScanRoots::default());
     opts.acp_registry_url_override = Some(mock_registry_url);
+    opts.disable_ambient_cli_discovery = true;
     opts.extra_adapters
         .push(Arc::new(PromptCaptureAdapter::new(Arc::clone(
             &captured_prompts,

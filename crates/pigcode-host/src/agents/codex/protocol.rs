@@ -45,7 +45,36 @@ pub const BOT_CODEX_MCP_PROXY_PREFIX: &str = "pigcode_bot_";
 
 /// Prefix applied to Codex MCP wire keys on non-Bot runs when a Pigcode compiled MCP server
 /// collides with a native `config.toml` entry of a different transport (e.g., HTTP over stdio).
-const PIGCODE_CODEX_MCP_ALIAS_PREFIX: &str = "pigcode_mcp_";
+pub const PIGCODE_CODEX_MCP_ALIAS_PREFIX: &str = "pigcode_mcp_";
+
+/// Returns `true` if `server` is Pigcode's built-in MCP bridge server name (`MCP_SERVER_NAME`),
+/// legacy `"pigcode"`, or an isolated Codex alias minted by
+/// [`build_thread_mcp_config_with_native`] (`pigcode_bot_pigcode-mcp-bridge[_N]` or
+/// `pigcode_mcp_pigcode-mcp-bridge[_N]`).
+#[must_use]
+pub fn is_codex_builtin_mcp_bridge_server_name(server: &str) -> bool {
+    let lower = server.trim().to_ascii_lowercase();
+    let canonical = MCP_SERVER_NAME.to_ascii_lowercase();
+    if lower == canonical || lower == "pigcode" {
+        return true;
+    }
+    for prefix in [BOT_CODEX_MCP_PROXY_PREFIX, PIGCODE_CODEX_MCP_ALIAS_PREFIX] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest == canonical {
+                return true;
+            }
+            if let Some(suffix) = rest
+                .strip_prefix(&canonical)
+                .and_then(|s| s.strip_prefix('_'))
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Transport category discovered in a native Codex `config.toml` `[mcp_servers.<key>]` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,20 +466,46 @@ pub fn build_thread_mcp_config_with_native(
     let mut servers = Map::new();
     if isolate_native_mcp {
         for native_key in native_mcp_servers.keys() {
-            if native_key.eq_ignore_ascii_case(MCP_SERVER_NAME) {
-                continue;
-            }
             servers.insert(native_key.clone(), json!({ "enabled": false }));
         }
     }
 
     if let Some(ep) = mcp_endpoint {
-        servers.insert(
-            MCP_SERVER_NAME.to_owned(),
-            json!({
-                "url": ep.url,
-            }),
-        );
+        let colliding_native_keys: Vec<String> = native_mcp_servers
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(MCP_SERVER_NAME))
+            .cloned()
+            .collect();
+        if colliding_native_keys.is_empty() {
+            servers.insert(
+                MCP_SERVER_NAME.to_owned(),
+                json!({
+                    "url": ep.url,
+                }),
+            );
+        } else {
+            for native_key in colliding_native_keys {
+                servers.insert(native_key, json!({ "enabled": false }));
+            }
+            let bridge_prefix = if isolate_native_mcp {
+                BOT_CODEX_MCP_PROXY_PREFIX
+            } else {
+                PIGCODE_CODEX_MCP_ALIAS_PREFIX
+            };
+            let bridge_key = allocate_non_colliding_mcp_key(
+                MCP_SERVER_NAME,
+                bridge_prefix,
+                native_mcp_servers,
+                &servers,
+            );
+            servers.insert(
+                bridge_key,
+                json!({
+                    "enabled": true,
+                    "url": ep.url,
+                }),
+            );
+        }
     }
 
     for srv in compiled_mcp {
@@ -458,7 +513,11 @@ pub fn build_thread_mcp_config_with_native(
         if base_key.is_empty() || base_key.eq_ignore_ascii_case(MCP_SERVER_NAME) {
             continue;
         }
-        let native_kind = native_mcp_servers.get(&base_key).copied();
+        let native_match = native_mcp_servers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&base_key))
+            .map(|(k, kind)| (k.clone(), *kind));
+        let native_kind = native_match.as_ref().map(|(_, kind)| *kind);
         let is_compiled_http = matches!(
             &srv.transport,
             CompiledMcpTransport::Http { .. } | CompiledMcpTransport::Sse { .. }
@@ -467,8 +526,9 @@ pub fn build_thread_mcp_config_with_native(
             (native_kind, is_compiled_http),
             (Some(NativeCodexMcpKind::Stdio), true) | (Some(NativeCodexMcpKind::Http), false)
         );
+        let has_case_insensitive_server = servers.keys().any(|k| k.eq_ignore_ascii_case(&base_key));
         let wire_key = if isolate_native_mcp {
-            if native_kind.is_some() || servers.contains_key(&base_key) {
+            if native_kind.is_some() || has_case_insensitive_server {
                 allocate_non_colliding_mcp_key(
                     &base_key,
                     BOT_CODEX_MCP_PROXY_PREFIX,
@@ -479,7 +539,11 @@ pub fn build_thread_mcp_config_with_native(
                 base_key
             }
         } else if transport_mismatch {
-            servers.insert(base_key.clone(), json!({ "enabled": false }));
+            if let Some((native_key, _)) = native_match {
+                servers.insert(native_key, json!({ "enabled": false }));
+            } else {
+                servers.insert(base_key.clone(), json!({ "enabled": false }));
+            }
             allocate_non_colliding_mcp_key(
                 &base_key,
                 PIGCODE_CODEX_MCP_ALIAS_PREFIX,
@@ -561,14 +625,20 @@ fn allocate_non_colliding_mcp_key(
     native_mcp_servers: &BTreeMap<String, NativeCodexMcpKind>,
     servers: &Map<String, Value>,
 ) -> String {
+    let collides = |candidate: &str| {
+        native_mcp_servers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(candidate))
+            || servers.keys().any(|k| k.eq_ignore_ascii_case(candidate))
+    };
     let primary = format!("{prefix}{base_key}");
-    if !native_mcp_servers.contains_key(&primary) && !servers.contains_key(&primary) {
+    if !collides(&primary) {
         return primary;
     }
     let mut suffix = 2usize;
     loop {
         let candidate = format!("{prefix}{base_key}_{suffix}");
-        if !native_mcp_servers.contains_key(&candidate) && !servers.contains_key(&candidate) {
+        if !collides(&candidate) {
             return candidate;
         }
         suffix = suffix.saturating_add(1);
@@ -1258,6 +1328,7 @@ pub fn is_codex_session_not_found_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     (lower.contains("thread") || lower.contains("session") || lower.contains("rollout"))
         && (lower.contains("not found")
+            || lower.contains("no rollout found")
             || lower.contains("does not exist")
             || lower.contains("no such")
             || lower.contains("missing"))
@@ -1727,6 +1798,359 @@ command = "false"
         }
 
         // User's config.toml must remain untouched.
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("read config.toml"),
+            native_toml
+        );
+    }
+
+    #[test]
+    fn builtin_mcp_bridge_collision_is_isolated_and_recognized_for_both_bot_and_home_runs() {
+        let mut native = BTreeMap::new();
+        native.insert(MCP_SERVER_NAME.to_owned(), NativeCodexMcpKind::Stdio);
+        native.insert(
+            format!("{BOT_CODEX_MCP_PROXY_PREFIX}{MCP_SERVER_NAME}"),
+            NativeCodexMcpKind::Stdio,
+        );
+        let ep = McpBridgeEndpoint {
+            addr: "127.0.0.1:4100".parse().expect("addr"),
+            path: "/mcp/s/secret_tok".to_owned(),
+            url: "http://127.0.0.1:4100/mcp/s/secret_tok".to_owned(),
+        };
+
+        // Bot (isolated) run disables native colliding entries and allocates _2 alias.
+        let bot_cfg = build_thread_mcp_config_with_native(Some(&ep), &[], &native, true)
+            .expect("isolated bot mcp config");
+        let bot_servers = bot_cfg["mcp_servers"].as_object().expect("mcp_servers");
+        assert_eq!(bot_servers[MCP_SERVER_NAME], json!({ "enabled": false }));
+        assert_eq!(
+            bot_servers[&format!("{BOT_CODEX_MCP_PROXY_PREFIX}{MCP_SERVER_NAME}")],
+            json!({ "enabled": false })
+        );
+        let expected_bot_alias = format!("{BOT_CODEX_MCP_PROXY_PREFIX}{MCP_SERVER_NAME}_2");
+        assert_eq!(
+            bot_servers[&expected_bot_alias],
+            json!({ "enabled": true, "url": ep.url })
+        );
+        assert!(is_codex_builtin_mcp_bridge_server_name(&expected_bot_alias));
+
+        // Regular Home (non-isolated) run also disables colliding native `pigcode-mcp-bridge` and
+        // mounts under `pigcode_mcp_` alias.
+        let home_cfg = build_thread_mcp_config_with_native(Some(&ep), &[], &native, false)
+            .expect("home mcp config");
+        let home_servers = home_cfg["mcp_servers"].as_object().expect("mcp_servers");
+        assert_eq!(home_servers[MCP_SERVER_NAME], json!({ "enabled": false }));
+        let expected_home_alias = format!("{PIGCODE_CODEX_MCP_ALIAS_PREFIX}{MCP_SERVER_NAME}");
+        assert_eq!(
+            home_servers[&expected_home_alias],
+            json!({ "enabled": true, "url": ep.url })
+        );
+        assert!(is_codex_builtin_mcp_bridge_server_name(
+            &expected_home_alias
+        ));
+        assert!(!is_codex_builtin_mcp_bridge_server_name("evil_server"));
+        assert!(!is_codex_builtin_mcp_bridge_server_name(
+            "pigcode_bot_evil_server"
+        ));
+    }
+
+    #[tokio::test]
+    async fn codex_app_server_accepts_builtin_bridge_collision_start_and_resume() {
+        let Ok(resolved) =
+            crate::agents::codex::detect::resolve_codex_binary(&AgentLaunchConfig::default())
+        else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let codex_home = dir.path().join("codex_home");
+        std::fs::create_dir_all(&codex_home).expect("mkdir codex_home");
+        let native_toml = r#"
+[mcp_servers."pigcode-mcp-bridge"]
+command = "echo"
+args = ["native-builtin-collision"]
+
+[mcp_servers.my_stdio]
+command = "echo"
+args = ["hello"]
+
+[mcp_servers.my_http]
+url = "https://example.invalid/mcp"
+http_headers = { Authorization = "Bearer topsecret" }
+"#;
+        let cfg_path = codex_home.join("config.toml");
+        std::fs::write(&cfg_path, native_toml).expect("write config.toml");
+
+        let mut launch_config = AgentLaunchConfig::default();
+        launch_config.env.insert(
+            "CODEX_HOME".to_owned(),
+            codex_home.to_string_lossy().into_owned(),
+        );
+        let native = discover_native_codex_mcp_servers(&launch_config, dir.path());
+        assert_eq!(
+            native.get(MCP_SERVER_NAME).copied(),
+            Some(NativeCodexMcpKind::Stdio),
+            "native colliding pigcode-mcp-bridge stdio entry must be discovered"
+        );
+
+        let ep = McpBridgeEndpoint {
+            addr: "127.0.0.1:9".parse().expect("addr"),
+            path: "/mcp/s/test_tok".to_owned(),
+            url: "http://127.0.0.1:9/mcp/s/test_tok".to_owned(),
+        };
+
+        let scenarios: [(&str, bool, Vec<CompiledMcpServer>); 4] = [
+            (
+                "builtin-collision + same-name stdio proxy (bot)",
+                true,
+                vec![CompiledMcpServer {
+                    id: "ext:codex:my_stdio".to_owned(),
+                    name: "my_stdio".to_owned(),
+                    transport: CompiledMcpTransport::Http {
+                        url: "http://127.0.0.1:9/mcp/relay/tok/my-stdio".to_owned(),
+                        headers: BTreeMap::new(),
+                    },
+                }],
+            ),
+            ("builtin-collision (home non-isolated)", false, Vec::new()),
+            (
+                "builtin-collision + native http proxy (bot)",
+                true,
+                vec![CompiledMcpServer {
+                    id: "ext:codex:my_http".to_owned(),
+                    name: "my_http".to_owned(),
+                    transport: CompiledMcpTransport::Http {
+                        url: "http://127.0.0.1:9/mcp/relay/tok/my-http".to_owned(),
+                        headers: BTreeMap::new(),
+                    },
+                }],
+            ),
+            (
+                "builtin-collision + no third-party mcp (bot)",
+                true,
+                Vec::new(),
+            ),
+        ];
+
+        for (label, isolate_native, compiled) in scenarios {
+            let mcp_cfg =
+                build_thread_mcp_config_with_native(Some(&ep), &compiled, &native, isolate_native);
+            let policy = ExecutionPolicySnapshot {
+                enforce_host_approval_hooks: isolate_native,
+                ..ExecutionPolicySnapshot::default()
+            };
+            let start_params = build_thread_open_params(dir.path(), &policy, None, mcp_cfg.clone());
+
+            let args = build_codex_app_server_args(&launch_config.launch_args);
+            let mut cmd = crate::agents::codex::detect::build_codex_command(
+                &resolved.path,
+                &args,
+                &launch_config,
+            );
+            cmd.current_dir(dir.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let mut child = cmd.spawn().expect("spawn codex app-server");
+            let mut stdin = child.stdin.take().expect("stdin");
+            let stdout = child.stdout.take().expect("stdout");
+            let mut reader = tokio::io::BufReader::new(stdout);
+
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let init_line = serde_json::to_string(&build_initialize_request(1)).unwrap();
+            stdin
+                .write_all(format!("{init_line}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("init timeout")
+                .expect("read init");
+                assert!(n > 0, "{label}: unexpected EOF waiting for initialize");
+                if let Some(CodexWireMessage::Response { id, .. }) = parse_wire_message(&line)
+                    && id == json!(1)
+                {
+                    break;
+                }
+            }
+
+            let init_notif = serde_json::to_string(&build_initialized_notification()).unwrap();
+            stdin
+                .write_all(format!("{init_notif}\n").as_bytes())
+                .await
+                .unwrap();
+            let start_req =
+                serde_json::to_string(&build_rpc_request(2, "thread/start", start_params)).unwrap();
+            stdin
+                .write_all(format!("{start_req}\n").as_bytes())
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+
+            let thread_id = loop {
+                line.clear();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("thread/start timeout")
+                .expect("read thread/start");
+                assert!(n > 0, "{label}: unexpected EOF waiting for thread/start");
+                match parse_wire_message(&line) {
+                    Some(CodexWireMessage::Response { id, result }) if id == json!(2) => {
+                        break result
+                            .get("thread")
+                            .and_then(|t| t.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .expect("thread.id present");
+                    }
+                    Some(CodexWireMessage::ErrorResponse { id, message, .. }) if id == json!(2) => {
+                        panic!("{label}: codex rejected thread/start: {message}");
+                    }
+                    _ => {}
+                }
+            };
+
+            // Also verify `thread/resume` accepts the same isolated MCP config without any config
+            // merge error (note: without a live LLM turn, Codex has no persisted rollout yet and
+            // may return `no rollout found` *after* config validation passes).
+            let resume_params =
+                build_thread_open_params(dir.path(), &policy, Some(&thread_id), mcp_cfg);
+            let resume_req =
+                serde_json::to_string(&build_rpc_request(3, "thread/resume", resume_params))
+                    .unwrap();
+            stdin
+                .write_all(format!("{resume_req}\n").as_bytes())
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+            loop {
+                line.clear();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("thread/resume timeout")
+                .expect("read thread/resume");
+                assert!(n > 0, "{label}: unexpected EOF waiting for thread/resume");
+                match parse_wire_message(&line) {
+                    Some(CodexWireMessage::Response { id, .. }) if id == json!(3) => break,
+                    Some(CodexWireMessage::ErrorResponse { id, message, .. }) if id == json!(3) => {
+                        assert!(
+                            is_codex_session_not_found_error(&message)
+                                && !message
+                                    .to_ascii_lowercase()
+                                    .contains("url is not supported")
+                                && !message
+                                    .to_ascii_lowercase()
+                                    .contains("failed to load configuration"),
+                            "{label}: codex rejected thread/resume config: {message}"
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            drop(child.kill().await);
+        }
+
+        // Negative control: verify an un-isolated config mounting `MCP_SERVER_NAME` with `url`
+        // over the same native stdio `config.toml` STILL fails config validation in Codex CLI,
+        // proving the 4 passing scenarios above genuinely exercised the collision fix.
+        {
+            let unisolated_cfg = json!({
+                "mcp_servers": {
+                    MCP_SERVER_NAME: { "url": ep.url }
+                }
+            });
+            let policy = ExecutionPolicySnapshot::default();
+            let bad_params =
+                build_thread_open_params(dir.path(), &policy, None, Some(unisolated_cfg));
+            let args = build_codex_app_server_args(&launch_config.launch_args);
+            let mut cmd = crate::agents::codex::detect::build_codex_command(
+                &resolved.path,
+                &args,
+                &launch_config,
+            );
+            cmd.current_dir(dir.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let mut child = cmd.spawn().expect("spawn codex app-server control");
+            let mut stdin = child.stdin.take().expect("stdin");
+            let stdout = child.stdout.take().expect("stdout");
+            let mut reader = tokio::io::BufReader::new(stdout);
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let init_line = serde_json::to_string(&build_initialize_request(1)).unwrap();
+            stdin
+                .write_all(format!("{init_line}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("init timeout")
+                .expect("read init");
+                assert!(n > 0);
+                if let Some(CodexWireMessage::Response { id, .. }) = parse_wire_message(&line)
+                    && id == json!(1)
+                {
+                    break;
+                }
+            }
+            let init_notif = serde_json::to_string(&build_initialized_notification()).unwrap();
+            stdin
+                .write_all(format!("{init_notif}\n").as_bytes())
+                .await
+                .unwrap();
+            let start_req =
+                serde_json::to_string(&build_rpc_request(2, "thread/start", bad_params)).unwrap();
+            stdin
+                .write_all(format!("{start_req}\n").as_bytes())
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+            let saw_stdio_url_error = loop {
+                line.clear();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("control timeout")
+                .expect("read control");
+                assert!(n > 0);
+                if let Some(CodexWireMessage::ErrorResponse { id, message, .. }) =
+                    parse_wire_message(&line)
+                    && id == json!(2)
+                {
+                    break message
+                        .to_ascii_lowercase()
+                        .contains("url is not supported for stdio");
+                }
+            };
+            drop(child.kill().await);
+            assert!(
+                saw_stdio_url_error,
+                "negative control must confirm codex rejects un-isolated stdio/url collision on thread/start"
+            );
+        }
+
+        // Original native config.toml must remain untouched.
         assert_eq!(
             std::fs::read_to_string(&cfg_path).expect("read config.toml"),
             native_toml

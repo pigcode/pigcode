@@ -84,8 +84,10 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Starts in empty hosts view; tap CTA to open PairingPage.
+        // Starts in empty hosts view; surfaces both QR and JSON paths upfront before tapping CTA.
         expect(find.text('尚未配对任何主机'), findsOneWidget);
+        expect(find.textContaining('扫描二维码或粘贴配对 JSON'), findsOneWidget);
+        expect(find.text('配对主机（扫码 / JSON）'), findsOneWidget);
         await tester.tap(
           find.byKey(const ValueKey<String>('empty-hosts-pair-button')),
         );

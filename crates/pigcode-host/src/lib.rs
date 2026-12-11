@@ -177,6 +177,10 @@ pub struct HostStartOptions {
     /// Optional shared [`pigcode_computer_use::CuaVisualEventBus`] bridging CUA actions and
     /// run lifecycle transitions (`TurnEnded`, `SessionClosed`) to the local Desktop overlay UI.
     pub computer_use_visual_bus_override: Option<Arc<pigcode_computer_use::CuaVisualEventBus>>,
+    /// Disables auto-probing ambient external CLIs (`claude`, `codex`, and built-in ACP presets)
+    /// from the host machine's `$PATH`/`$HOME` when no explicit `binary_path` is configured.
+    /// Intended strictly for hermetic integration tests (`default: false`).
+    pub disable_ambient_cli_discovery: bool,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -219,6 +223,7 @@ impl HostStartOptions {
             computer_use_kill_switch_override: None,
             computer_use_excluded_windows_override: None,
             computer_use_visual_bus_override: None,
+            disable_ambient_cli_discovery: false,
         }
     }
 }
@@ -706,6 +711,7 @@ impl HostRuntime {
             master_key.clone(),
         );
         desktop_deps.acp_registry = acp_registry.clone();
+        desktop_deps.disable_ambient_cli_discovery = options.disable_ambient_cli_discovery;
         if let Some(instance_roots) = options.instance_scan_roots_override {
             desktop_deps.instance_auth = InstanceAuthManager::with_scan_roots(
                 &config.profile_dir,
@@ -763,6 +769,7 @@ impl HostRuntime {
             profile_dir: config.profile_dir.clone(),
             effective_path: Some(config.effective_path()),
             instance_auth: Some(instance_auth_for_sync),
+            disable_ambient_cli_discovery: options.disable_ambient_cli_discovery,
         };
         let initial_instances = load_mobile_agent_instances(&instance_sync);
         let mobile_cfg = MobileRpcConfig {
@@ -770,6 +777,7 @@ impl HostRuntime {
             delta_throttle_window: options.mobile_delta_throttle_window,
             instances: initial_instances,
             terminals: Some(shared_terminals),
+            disable_ambient_cli_discovery: options.disable_ambient_cli_discovery,
             ..MobileRpcConfig::default()
         };
         let mobile_rpc = MobileRpcDispatcher::new(
