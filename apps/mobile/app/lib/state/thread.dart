@@ -281,7 +281,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       _unsubscribeBestEffort(previousId);
     }
 
-    final generation = ++_openGeneration;
+    _openGeneration++;
     _catchUpAfter = null;
     _readSyncToken?.cancel();
     _verifyThreadState = verifyThreadState;
@@ -303,72 +303,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     if (connection.isReady && _boundSessionId != connection.rpcSessionId) {
       _attach(connection);
     }
-    final rpc = ref.read(connectionProvider.notifier).rpcClient;
-    final requestHostId = connection.activeHostId;
-    if (rpc == null) {
-      if (!_disposed && generation == _openGeneration) {
-        state = state.copyWith(
-          isLoadingInitial: false,
-          errorMessage: '主机尚未连接，无法加载会话记录。',
-        );
-      }
-      return;
-    }
-
-    try {
-      final summaryRevision = _summaryRevision;
-      final result = await rpc.threadSubscribe(
-        ThreadSubscribeParams(threadId: threadId, limit: limit),
-      );
-      if (_disposed ||
-          generation != _openGeneration ||
-          state.threadId != threadId) {
-        return;
-      }
-
-      final merged = _mergeSortedEvents(state.events, result.events);
-      final latestSeq = max(
-        result.latestSeq,
-        merged.isEmpty ? 0 : merged.last.seq,
-      );
-      final activeRun =
-          result.activeRun != null &&
-              !_hasTerminalEventForRun(merged, result.activeRun!.id)
-          ? result.activeRun
-          : null;
-
-      state = state.copyWith(
-        threadId: threadId,
-        summary: _summaryRevision == summaryRevision ? result.thread : null,
-        events: merged,
-        latestSeq: latestSeq,
-        hasMoreOlder: result.hasMore,
-        isLoadingInitial: false,
-        isSubscribed: true,
-        activeRun: activeRun,
-        clearActiveRun: activeRun == null,
-        clearStreaming: activeRun == null,
-        clearErrorMessage: true,
-      );
-
-      ref
-          .read(approvalProvider.notifier)
-          .hydrateFromThreadEvents(threadId, merged);
-
-      unawaited(
-        _syncReadSeq(threadId, latestSeq, fetchSummary: state.summary == null),
-      );
-    } catch (err) {
-      await _handleRpcFailure(err, requestHostId: requestHostId);
-      if (!_disposed &&
-          generation == _openGeneration &&
-          state.threadId == threadId) {
-        state = state.copyWith(
-          isLoadingInitial: false,
-          errorMessage: describeError(err),
-        );
-      }
-    }
+    await _catchUp(threadId, resubscribe: true, limit: limit);
   }
 
   /// Backward pure-`seq` pagination (`beforeSeq`) loading older history events.
@@ -440,7 +375,13 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
   }) async {
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final requestHostId = ref.read(connectionProvider).activeHostId;
-    if (rpc == null) return;
+    if (rpc == null) {
+      state = state.copyWith(
+        isLoadingInitial: false,
+        errorMessage: '主机尚未连接，无法加载会话记录。',
+      );
+      return;
+    }
 
     final generation = _openGeneration;
     final attempt = ++_catchUpGeneration;
@@ -460,6 +401,10 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       state = state.copyWith(
         isSubscribed: false,
         clearSummary: _verifyThreadState,
+        // Old partial text may already have been committed while disconnected.
+        // Reset before subscribing so deltas arriving during paging survive.
+        clearStreaming: true,
+        clearErrorMessage: true,
       );
     }
     try {
@@ -988,7 +933,9 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       clearStreaming: clearStreaming,
     );
 
-    if (_catchUpAfter == null && nextLatest > _lastSyncedReadSeq) {
+    if (state.isSubscribed &&
+        _catchUpAfter == null &&
+        nextLatest > _lastSyncedReadSeq) {
       unawaited(_syncReadSeq(event.threadId, nextLatest));
     }
   }

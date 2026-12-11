@@ -19,6 +19,7 @@ void main() {
         final hostId = await hostKey.fingerprintHex();
         final transport = FakeRpcTransport();
         var interruptRequested = false;
+        var subscriptions = 0;
         RunStartParams? startedRun;
 
         transport.onRequest = (req, t) {
@@ -48,6 +49,14 @@ void main() {
             case RpcMethods.threadDraftOptions:
               t.respondSuccess(req.id, buildTestDraftOptions().toJson());
             case RpcMethods.threadSubscribe:
+              if (++subscriptions == 1) {
+                t.respondFailure(
+                  req.id,
+                  code: ErrorCode.threadBusy,
+                  message: '请重新同步',
+                );
+                return;
+              }
               t.respondSuccess(
                 req.id,
                 const ThreadSubscribeResult(
@@ -173,6 +182,16 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+
+        // Subscription errors are recoverable without leaving the thread.
+        expect(
+          find.byKey(const ValueKey<String>('thread-composer-input')),
+          findsNothing,
+        );
+        await tester.tap(find.text('重新同步'));
+        await tester.pumpAndSettle();
+        expect(subscriptions, 2);
+        expect(find.text('重新同步'), findsNothing);
 
         // Backward seq pagination via "加载更早记录" button.
         expect(find.text('加载更早记录'), findsOneWidget);

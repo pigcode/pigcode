@@ -55,7 +55,28 @@ void main() {
                   ThreadSubscribeResult(
                     latestSeq: after == null ? 10 : 50,
                     hasMore: true,
-                    events: [_event(after == null ? 10 : 17)],
+                    activeRun: reconnect
+                        ? RunSummary(
+                            id: 'live',
+                            threadId: 'thread',
+                            status: RunStatus.running,
+                            startedAt: fixedTestNow.toIso8601String(),
+                          )
+                        : null,
+                    events: [
+                      if (after == null)
+                        _event(10)
+                      else
+                        ThreadEvent(
+                          seq: 17,
+                          threadId: 'thread',
+                          runId: 'live',
+                          createdAt: fixedTestNow.toIso8601String(),
+                          payload: const ThreadEventPayloadMessageAssistant(
+                            text: '已完成的回复',
+                          ),
+                        ),
+                    ],
                   ).toJson(),
                 );
               case RpcMethods.threadEvents:
@@ -77,6 +98,18 @@ void main() {
                 final next = {10: 17, 17: 39, 39: 50}[cursor];
                 if (cursor == 17) {
                   expect(page.beforeSeq, 51);
+                  if (reconnect) {
+                    t.deliverNotification(
+                      RpcNotifications.threadDelta,
+                      const ThreadDeltaParams(
+                        threadId: 'thread',
+                        runId: 'live',
+                        revision: 2,
+                        kind: DeltaKind.text,
+                        delta: '新消息',
+                      ).toJson(),
+                    );
+                  }
                   // The live subscription gets ahead of the outstanding history page.
                   t.deliverNotification(
                     RpcNotifications.threadEvent,
@@ -161,6 +194,18 @@ void main() {
       final notifier = container.read(threadProvider.notifier);
       await notifier.openThread('thread');
       if (reconnect) {
+        drivers.first.transport.deliverNotification(
+          RpcNotifications.threadDelta,
+          const ThreadDeltaParams(
+            threadId: 'thread',
+            runId: 'live',
+            revision: 1,
+            kind: DeltaKind.text,
+            delta: '旧片段',
+          ).toJson(),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(container.read(threadProvider).streaming?.text, '旧片段');
         drivers.first.simulateDisconnect();
       } else {
         await notifier.loadOlderEvents();
@@ -196,6 +241,7 @@ void main() {
         50,
         70,
       ]);
+      if (reconnect) expect(current.streaming?.text, '新消息');
       expect(current.latestSeq, 70);
       expect(current.hasMoreOlder, reconnect);
     });

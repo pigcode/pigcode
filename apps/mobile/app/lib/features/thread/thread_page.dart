@@ -452,6 +452,12 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
               _InlineAlertStrip(
                 message: threadState.errorMessage!,
                 isError: true,
+                onRetry:
+                    connection.isReady &&
+                        threadState.threadId == widget.threadId &&
+                        !threadState.isSubscribed
+                    ? () => unawaited(_threadNotifier.syncNewerEvents())
+                    : null,
               ),
             if (approvalState.errorMessage != null)
               _InlineAlertStrip(
@@ -972,11 +978,13 @@ class _InlineAlertStrip extends StatelessWidget {
   const _InlineAlertStrip({
     required this.message,
     required this.isError,
+    this.onRetry,
     this.onClose,
   });
 
   final String message;
   final bool isError;
+  final VoidCallback? onRetry;
   final VoidCallback? onClose;
 
   @override
@@ -1001,6 +1009,8 @@ class _InlineAlertStrip extends StatelessWidget {
           Expanded(
             child: Text(message, style: TextStyle(fontSize: 12.5, color: fg)),
           ),
+          if (onRetry != null)
+            TextButton(onPressed: onRetry, child: const Text('重新同步')),
           if (onClose != null)
             IconButton(
               visualDensity: VisualDensity.compact,
