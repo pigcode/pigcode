@@ -1820,7 +1820,7 @@ fn bots_openbot_im_bubbles_welcome_reactions_quote_pin_and_steps_work() {
         "skipping welcome card must reveal companion ready bubble"
     );
 
-    // 2. Switch to Bot with real multi-step turn: verify IM bubbles, inline step pill,
+    // 2. Switch to a Bot with a multi-step turn and verify the bubble, action row,
     //    reaction toggle, quote-reply banner, and pin bar.
     let (code_hid, code_bid, home_tid) = rt
         .state
@@ -1909,19 +1909,32 @@ fn bots_openbot_im_bubbles_welcome_reactions_quote_pin_and_steps_work() {
         })
         .expect("projected IM turn");
 
-    assert!(
-        rt.find(&format!("bot-msg-bubble-{turn_key}")).is_some(),
-        "Bot reply must render inside a rounded IM bubble"
-    );
     let step_pill_key = format!("bot-step-pill-{turn_key}");
-    assert!(
-        rt.find(&step_pill_key).is_some(),
-        "multi-step turn must render inline step-trail pill beside/below bubble"
-    );
+    for width in [760.0, 1360.0] {
+        rt.set_viewport((width, 860.0), 1.0);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.35);
+        let (bubble, _) = rt.presented(&format!("bot-msg-bubble-{turn_key}")).unwrap();
+        let (actions, _) = rt
+            .presented(&format!("bot-msg-actions-{turn_key}"))
+            .unwrap();
+        let (step, _) = rt.presented(&step_pill_key).unwrap();
+        let (column, _) = rt.presented("bot-im-transcript-column").unwrap();
+        assert!(
+            actions[1] >= bubble[1] + bubble[3] && (actions[0] - bubble[0]).abs() <= 6.0,
+            "short reply actions {actions:?} must sit below the left edge of {bubble:?}"
+        );
+        assert!(step[0] + step[2] <= column[0] + column[2] + 1.0);
+        assert!(
+            bubble[2] < column[2],
+            "short replies should keep their natural width"
+        );
+    }
     rt.click(&step_pill_key);
     assert!(
         rt.find(&format!("bot-step-list-{turn_key}")).is_some(),
-        "clicking inline step pill must expand OpenBot AgentStepList"
+        "clicking the step pill must expand OpenBot AgentStepList"
     );
 
     // Reaction picker popover -> adds reaction pill under bubble.

@@ -6,7 +6,7 @@
 //!   `$skill` badges, and quiet copy/quote actions.
 //! - Left-aligned rounded Bot bubbles with optional per-Bot `chat_color_hex` tint, shrink-wrap
 //!   sizing for crisp short replies, full `render_styled_markdown` for rich lists/code/tables,
-//!   bottom-edge emoji reaction pills, and inline `☺ / ↩ / ⋯ / N 个步骤 M 秒 ›` controls.
+//!   bottom-edge emoji reaction pills, and a separate row of `☺ / ↩ / ⋯ / N 个步骤 M 秒 ›` controls.
 //! - Compact expandable OpenBot-style `AgentStepList` right underneath the bubble (never a
 //!   full-width IDE top hairline separator).
 
@@ -668,47 +668,34 @@ fn build_bot_assistant_row(
         .highlighted_message_key
         .as_ref()
         .is_some_and(|(tid, mk)| tid == thread_id && mk == &msg_key);
-    let compact_plain = !answer_text.is_empty() && is_compact_plain_reply(answer_text);
-
-    // 1. Bot Bubble body (shrink-wraps tightly for short plain replies, rich Markdown otherwise).
+    // Short text keeps its natural width. Both renderers use the same body font and bubble.
     let bubble_el = if !answer_text.is_empty() {
-        let mut bubble = if compact_plain {
-            el().key(format!("bot-msg-bubble-{}", turn.key))
-                .max_w(bubble_max_w)
-                .min_w(0.0)
-                .shrink()
-                .px(15.0)
-                .py(10.0)
-                .radius(18.0)
-                .fill(bubble_fill)
-                .child(
-                    text(answer_text.to_owned())
-                        .font(t.ty_cv_ui)
-                        .color(t.text_primary)
-                        .wrap()
-                        .selectable(true),
-                )
+        let content = if is_compact_plain_reply(answer_text) {
+            text(answer_text.to_owned())
+                .font(t.ty_transcript)
+                .color(t.text_primary)
+                .wrap_anywhere()
+                .selectable(true)
         } else {
-            let inner_w = (bubble_max_w - 32.0).max(1.0);
-            let md = render_styled_markdown(
+            render_styled_markdown(
                 format!("bot-md-{}-{}", thread_id.0, turn.key),
                 answer_text,
-                inner_w,
+                (bubble_max_w - 32.0).max(1.0),
                 answer_streaming,
                 state,
                 t,
-            );
-            col()
-                .key(format!("bot-msg-bubble-{}", turn.key))
-                .max_w(bubble_max_w)
-                .min_w(0.0)
-                .shrink()
-                .px(16.0)
-                .py(12.0)
-                .radius(18.0)
-                .fill(bubble_fill)
-                .child(md)
+            )
         };
+        let mut bubble = col()
+            .key(format!("bot-msg-bubble-{}", turn.key))
+            .max_w(bubble_max_w)
+            .min_w(0.0)
+            .shrink()
+            .px(16.0)
+            .py(12.0)
+            .radius(18.0)
+            .fill(bubble_fill)
+            .child(content);
         if is_highlighted {
             bubble = bubble.border(1.5, t.primary_bg);
         } else if let Some(b) = bubble_border {
@@ -745,7 +732,7 @@ fn build_bot_assistant_row(
         None
     };
 
-    // 2. Inline action cluster: ☺ (reaction) · ↩ (reply) · ⋯ (more) · N 个步骤 M 秒 ›
+    // 2. Reply actions: ☺ (reaction) · ↩ (reply) · ⋯ (more) · N 个步骤 M 秒 ›
     let react_anchor = format!("bot-react-btn-{}", turn.key);
     let more_anchor = format!("bot-more-btn-{}", turn.key);
     let react_open = state.bots.reaction_picker_key.as_deref() == Some(msg_key.as_str());
@@ -863,6 +850,9 @@ fn build_bot_assistant_row(
 
     let mut action_cluster = row()
         .key(format!("bot-msg-actions-{}", turn.key))
+        .min_w(0.0)
+        .shrink()
+        .flex_wrap()
         .gap(3.0)
         .center_y()
         .child(instant_interactive(react_btn))
@@ -901,39 +891,22 @@ fn build_bot_assistant_row(
         .w_full()
         .gap(5.0);
 
-    // OpenBot's signature geometry:
-    // - Short compact bubble: actions & `N 个步骤 M 秒 ›` sit right BESIDE the bubble!
-    // - Multi-line/rich Markdown bubble: actions & `N 个步骤 M 秒 ›` sit cleanly right BELOW the bubble.
     if let Some(bubble) = bubble_el {
-        if compact_plain {
-            container = container.child(
+        container = container
+            .child(
                 row()
-                    .key(format!("bot-im-compact-wrap-{}", turn.key))
+                    .key(format!("bot-im-bubble-wrap-{}", turn.key))
                     .w_full()
                     .justify_start()
-                    .items_center()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .child(bubble)
+                    .child(bubble),
+            )
+            .child(
+                row()
+                    .key(format!("bot-im-actions-wrap-{}", turn.key))
+                    .w_full()
+                    .pl(4.0)
                     .child(action_cluster),
             );
-        } else {
-            container = container
-                .child(
-                    row()
-                        .key(format!("bot-im-bubble-wrap-{}", turn.key))
-                        .w_full()
-                        .justify_start()
-                        .child(bubble),
-                )
-                .child(
-                    row()
-                        .key(format!("bot-im-actions-wrap-{}", turn.key))
-                        .w_full()
-                        .pl(4.0)
-                        .child(action_cluster),
-                );
-        }
     } else if duplicate_error && step_count > 0 {
         let toggle_key = turn_step_key.clone();
         container = container.child(build_step_pill_button(
