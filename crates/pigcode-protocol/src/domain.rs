@@ -1396,6 +1396,9 @@ pub struct AgentConfigSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInstanceOption {
+    /// Public catalog type. The adapter (e.g. acp) can be shared by several drivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_kind: Option<String>,
     pub id: String,
     pub agent_id: String,
     pub display_name: String,
@@ -2458,6 +2461,8 @@ pub struct AcpRegistryEntry {
     pub repository: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homepage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
     pub distribution_kind: AcpDistributionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_instance_id: Option<String>,

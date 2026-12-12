@@ -157,6 +157,12 @@
             "null"
           ]
         },
+        "license": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "localCliDetected": {
           "description": "True when the underlying local CLI (e.g. `codex` for `codex-acp`) is detected on `PATH`.",
           "type": "boolean"
@@ -264,6 +270,44 @@
         "fetchedAtMs",
         "fromCache",
         "hostPlatform"
+      ],
+      "type": "object"
+    },
+    "AcpRegistryPrepareParams": {
+      "properties": {
+        "registryId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "registryId"
+      ],
+      "type": "object"
+    },
+    "AcpRegistryPrepareResult": {
+      "properties": {
+        "distributionKind": {
+          "$ref": "#/$defs/AcpDistributionKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "preparedId": {
+          "type": "string"
+        },
+        "registryId": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "distributionKind",
+        "name",
+        "preparedId",
+        "registryId",
+        "version"
       ],
       "type": "object"
     },
@@ -550,6 +594,33 @@
       ],
       "type": "object"
     },
+    "AgentCatalogResult": {
+      "properties": {
+        "drivers": {
+          "items": {
+            "$ref": "#/$defs/AgentDriverInfo"
+          },
+          "type": "array"
+        },
+        "reservedInstanceIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "drivers",
+        "reservedInstanceIds",
+        "version"
+      ],
+      "type": "object"
+    },
     "AgentConfigSummary": {
       "description": "Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]\n(never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).",
       "properties": {
@@ -662,6 +733,63 @@
       },
       "required": [
         "instance"
+      ],
+      "type": "object"
+    },
+    "AgentCreateParams": {
+      "properties": {
+        "accentColor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commandId": {
+          "$ref": "#/$defs/CommandId"
+        },
+        "config": {
+          "default": null,
+          "description": "Per-driver configuration. The existing apiKey and secretEnv fields are write-only."
+        },
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "driverKind": {
+          "type": "string"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/AgentCreateSource"
+        }
+      },
+      "required": [
+        "commandId",
+        "driverKind",
+        "instanceId",
+        "source"
+      ],
+      "type": "object"
+    },
+    "AgentCreateSource": {
+      "properties": {
+        "kind": {
+          "description": "builtin, local, or registry. Only a host-prepared installation may supply a prepared ID.",
+          "type": "string"
+        },
+        "preparedId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
       ],
       "type": "object"
     },
@@ -797,6 +925,53 @@
       ],
       "type": "object"
     },
+    "AgentDriverInfo": {
+      "properties": {
+        "authModes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "defaultInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "driverKind": {
+          "type": "string"
+        },
+        "earlyAccess": {
+          "type": "boolean"
+        },
+        "enabledByDefault": {
+          "type": "boolean"
+        },
+        "featured": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "registryAliases": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "authModes",
+        "driverKind",
+        "earlyAccess",
+        "enabledByDefault",
+        "featured",
+        "label",
+        "registryAliases"
+      ],
+      "type": "object"
+    },
     "AgentFallbackNotice": {
       "description": "Quiet notification metadata emitted on `thread.draftOptions` when quota exhaustion triggered\nautomatic fallback from the configured default instance to the fallback instance.",
       "properties": {
@@ -908,6 +1083,13 @@
         },
         "displayName": {
           "type": "string"
+        },
+        "driverKind": {
+          "description": "Public catalog type. The adapter (e.g. acp) can be shared by several drivers.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "enabled": {
           "type": "boolean"
@@ -1235,6 +1417,22 @@
       ],
       "type": "object"
     },
+    "AgentMutationResult": {
+      "description": "A durable acknowledgement. Availability is determined by agent.list after commit.",
+      "properties": {
+        "instanceId": {
+          "type": "string"
+        },
+        "visible": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "instanceId",
+        "visible"
+      ],
+      "type": "object"
+    },
     "AgentProbeParams": {
       "properties": {
         "agentId": {
@@ -1267,6 +1465,21 @@
       },
       "required": [
         "probe"
+      ],
+      "type": "object"
+    },
+    "AgentResetParams": {
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/CommandId"
+        },
+        "instanceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "commandId",
+        "instanceId"
       ],
       "type": "object"
     },
@@ -12695,6 +12908,12 @@
     "acpRegistryListResult": {
       "$ref": "#/$defs/AcpRegistryListResult"
     },
+    "acpRegistryPrepareParams": {
+      "$ref": "#/$defs/AcpRegistryPrepareParams"
+    },
+    "acpRegistryPrepareResult": {
+      "$ref": "#/$defs/AcpRegistryPrepareResult"
+    },
     "acpRegistryUninstallParams": {
       "$ref": "#/$defs/AcpRegistryUninstallParams"
     },
@@ -12743,6 +12962,9 @@
     "agentAuthStatusResult": {
       "$ref": "#/$defs/AgentAuthStatusResult"
     },
+    "agentCatalogResult": {
+      "$ref": "#/$defs/AgentCatalogResult"
+    },
     "agentConfigSummary": {
       "$ref": "#/$defs/AgentConfigSummary"
     },
@@ -12751,6 +12973,12 @@
     },
     "agentConfigureResult": {
       "$ref": "#/$defs/AgentConfigureResult"
+    },
+    "agentCreateParams": {
+      "$ref": "#/$defs/AgentCreateParams"
+    },
+    "agentCreateSource": {
+      "$ref": "#/$defs/AgentCreateSource"
     },
     "agentDefaultsConfig": {
       "$ref": "#/$defs/AgentDefaultsConfig"
@@ -12769,6 +12997,9 @@
     },
     "agentDeleteResult": {
       "$ref": "#/$defs/AgentDeleteResult"
+    },
+    "agentDriverInfo": {
+      "$ref": "#/$defs/AgentDriverInfo"
     },
     "agentFallbackNotice": {
       "$ref": "#/$defs/AgentFallbackNotice"
@@ -12800,11 +13031,17 @@
     "agentModelUsageSummary": {
       "$ref": "#/$defs/AgentModelUsageSummary"
     },
+    "agentMutationResult": {
+      "$ref": "#/$defs/AgentMutationResult"
+    },
     "agentProbeParams": {
       "$ref": "#/$defs/AgentProbeParams"
     },
     "agentProbeResult": {
       "$ref": "#/$defs/AgentProbeResult"
+    },
+    "agentResetParams": {
+      "$ref": "#/$defs/AgentResetParams"
     },
     "agentUsageCheckParams": {
       "$ref": "#/$defs/AgentUsageCheckParams"
@@ -13987,6 +14224,8 @@
     "acpRegistryInstallResult",
     "acpRegistryListParams",
     "acpRegistryListResult",
+    "acpRegistryPrepareParams",
+    "acpRegistryPrepareResult",
     "acpRegistryUninstallParams",
     "acpRegistryUninstallResult",
     "adminError",
@@ -14003,15 +14242,19 @@
     "agentAuthState",
     "agentAuthStatusParams",
     "agentAuthStatusResult",
+    "agentCatalogResult",
     "agentConfigSummary",
     "agentConfigureParams",
     "agentConfigureResult",
+    "agentCreateParams",
+    "agentCreateSource",
     "agentDefaultsConfig",
     "agentDefaultsGetResult",
     "agentDefaultsSetParams",
     "agentDefaultsSetResult",
     "agentDeleteParams",
     "agentDeleteResult",
+    "agentDriverInfo",
     "agentFallbackNotice",
     "agentInstallMethod",
     "agentInstanceOption",
@@ -14022,8 +14265,10 @@
     "agentModelOption",
     "agentModelSelection",
     "agentModelUsageSummary",
+    "agentMutationResult",
     "agentProbeParams",
     "agentProbeResult",
+    "agentResetParams",
     "agentUsageCheckParams",
     "agentUsageCheckResult",
     "agentUsageLimits",

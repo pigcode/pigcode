@@ -31,6 +31,7 @@ pigcode-protocol = { workspace = true }
 portable-pty = { workspace = true }
 qrcode = { workspace = true }
 rand = { workspace = true }
+ring = { workspace = true }
 rusqlite = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }

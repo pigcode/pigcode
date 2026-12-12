@@ -78,24 +78,30 @@ use crate::domain::{
     UsageTimeBucket, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
+use crate::methods::AcpRegistryPrepareParams;
+use crate::methods::AcpRegistryPrepareResult;
+use crate::methods::AgentCreateParams;
+use crate::methods::AgentCreateSource;
+use crate::methods::AgentMutationResult;
+use crate::methods::AgentResetParams;
 use crate::methods::{
     AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
-    AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
-    AgentConfigureResult, AgentDefaultsGetResult, AgentDefaultsSetParams, AgentDefaultsSetResult,
-    AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult,
-    AgentUsageCheckParams, AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
-    AgentVersionUpdateParams, AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult,
-    AttachmentUploadParams, AttachmentUploadResult, BotTerminalOpenParams,
-    CapabilitiesChangedParams, CheckpointCreateParams, CheckpointCreateResult,
-    CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams, CheckpointListResult,
-    CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams, CommandReceiptResult,
-    DESKTOP_ONLY_METHODS, DevicesListResult, DevicesRevokeParams, DevicesRevokeResult,
-    HostSetNameParams, HostSetNameResult, HostStatusResult, MOBILE_ALLOWED_METHODS,
-    McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult, McpListParams,
-    McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
-    McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
+    AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentCatalogResult,
+    AgentConfigureParams, AgentConfigureResult, AgentDefaultsGetResult, AgentDefaultsSetParams,
+    AgentDefaultsSetResult, AgentDeleteParams, AgentDeleteResult, AgentDriverInfo, AgentListResult,
+    AgentProbeParams, AgentProbeResult, AgentUsageCheckParams, AgentUsageCheckResult,
+    AgentVersionCheckParams, AgentVersionCheckResult, AgentVersionUpdateParams,
+    AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams,
+    AttachmentUploadResult, BotTerminalOpenParams, CapabilitiesChangedParams,
+    CheckpointCreateParams, CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult,
+    CheckpointListParams, CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult,
+    CommandReceiptParams, CommandReceiptResult, DESKTOP_ONLY_METHODS, DevicesListResult,
+    DevicesRevokeParams, DevicesRevokeResult, HostSetNameParams, HostSetNameResult,
+    HostStatusResult, MOBILE_ALLOWED_METHODS, McpDeleteParams, McpDeleteResult, McpImportParams,
+    McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams,
+    McpToggleResult, McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
     PairingConfirmParams, PairingConfirmResult, PairingStartParams, PairingStartResult,
     PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectChangedParams, ProjectListParams,
     ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, PushRegisterParams,
@@ -441,6 +447,14 @@ struct ProtocolV1Schema {
     devices_revoke_result: DevicesRevokeResult,
     host_set_name_params: HostSetNameParams,
     host_set_name_result: HostSetNameResult,
+    agent_catalog_result: AgentCatalogResult,
+    agent_driver_info: AgentDriverInfo,
+    agent_create_params: AgentCreateParams,
+    agent_create_source: AgentCreateSource,
+    agent_mutation_result: AgentMutationResult,
+    agent_reset_params: AgentResetParams,
+    acp_registry_prepare_params: AcpRegistryPrepareParams,
+    acp_registry_prepare_result: AcpRegistryPrepareResult,
     agent_list_result: AgentListResult,
     agent_configure_params: AgentConfigureParams,
     agent_configure_result: AgentConfigureResult,
@@ -1193,6 +1207,14 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "DevicesRevokeResult"
         | "HostSetNameParams"
         | "HostSetNameResult"
+        | "AgentDriverInfo"
+        | "AgentCatalogResult"
+        | "AgentCreateParams"
+        | "AgentCreateSource"
+        | "AgentMutationResult"
+        | "AgentResetParams"
+        | "AcpRegistryPrepareParams"
+        | "AcpRegistryPrepareResult"
         | "AgentListResult"
         | "AgentConfigureParams"
         | "AgentConfigureResult"

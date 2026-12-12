@@ -176,6 +176,92 @@ final class AcpRegistryListResult {
   String toString() => 'AcpRegistryListResult(entries: $entries, fetchedAtMs: $fetchedAtMs, fromCache: $fromCache, hostPlatform: $hostPlatform, warning: $warning)';
 }
 
+final class AcpRegistryPrepareParams {
+  const AcpRegistryPrepareParams({
+    required this.registryId,
+  });
+
+  factory AcpRegistryPrepareParams.fromJson(Map<String, Object?> json) {
+    return AcpRegistryPrepareParams(
+      registryId: readJsonString(json, 'registryId'),
+    );
+  }
+
+  final String registryId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'registryId': registryId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryPrepareParams &&
+          registryId == other.registryId);
+
+  @override
+  int get hashCode => registryId.hashCode;
+
+  @override
+  String toString() => 'AcpRegistryPrepareParams(registryId: $registryId)';
+}
+
+final class AcpRegistryPrepareResult {
+  const AcpRegistryPrepareResult({
+    required this.distributionKind,
+    required this.name,
+    required this.preparedId,
+    required this.registryId,
+    required this.version,
+  });
+
+  factory AcpRegistryPrepareResult.fromJson(Map<String, Object?> json) {
+    return AcpRegistryPrepareResult(
+      distributionKind: AcpDistributionKind.fromJson(readJsonString(json, 'distributionKind')),
+      name: readJsonString(json, 'name'),
+      preparedId: readJsonString(json, 'preparedId'),
+      registryId: readJsonString(json, 'registryId'),
+      version: readJsonString(json, 'version'),
+    );
+  }
+
+  final AcpDistributionKind distributionKind;
+  final String name;
+  final String preparedId;
+  final String registryId;
+  final String version;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'distributionKind': distributionKind.toJson(),
+        'name': name,
+        'preparedId': preparedId,
+        'registryId': registryId,
+        'version': version,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryPrepareResult &&
+          distributionKind == other.distributionKind &&
+          name == other.name &&
+          preparedId == other.preparedId &&
+          registryId == other.registryId &&
+          version == other.version);
+
+  @override
+  int get hashCode => Object.hash(
+        distributionKind.hashCode,
+        name.hashCode,
+        preparedId.hashCode,
+        registryId.hashCode,
+        version.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpRegistryPrepareResult(distributionKind: $distributionKind, name: $name, preparedId: $preparedId, registryId: $registryId, version: $version)';
+}
+
 final class AcpRegistryUninstallParams {
   const AcpRegistryUninstallParams({
     required this.instanceId,
@@ -498,6 +584,50 @@ final class AgentAuthStatusParams {
   String toString() => 'AgentAuthStatusParams(loginSessionId: $loginSessionId)';
 }
 
+final class AgentCatalogResult {
+  const AgentCatalogResult({
+    required this.drivers,
+    required this.reservedInstanceIds,
+    required this.version,
+  });
+
+  factory AgentCatalogResult.fromJson(Map<String, Object?> json) {
+    return AgentCatalogResult(
+      drivers: readJsonList<AgentDriverInfo>(json, 'drivers', (item) => AgentDriverInfo.fromJson(coerceJsonObject(item, 'drivers'))),
+      reservedInstanceIds: readJsonList<String>(json, 'reservedInstanceIds', (item) => coerceJsonString(item, 'reservedInstanceIds')),
+      version: readJsonInt(json, 'version'),
+    );
+  }
+
+  final List<AgentDriverInfo> drivers;
+  final List<String> reservedInstanceIds;
+  final int version;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'drivers': drivers.map((item) => item.toJson()).toList(),
+        'reservedInstanceIds': reservedInstanceIds,
+        'version': version,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentCatalogResult &&
+          jsonDeepEquals(drivers, other.drivers) &&
+          jsonDeepEquals(reservedInstanceIds, other.reservedInstanceIds) &&
+          version == other.version);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(drivers),
+        jsonDeepHash(reservedInstanceIds),
+        version.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentCatalogResult(drivers: $drivers, reservedInstanceIds: $reservedInstanceIds, version: $version)';
+}
+
 final class AgentConfigureParams {
   const AgentConfigureParams({
     required this.agentId,
@@ -576,6 +706,112 @@ final class AgentConfigureResult {
 
   @override
   String toString() => 'AgentConfigureResult(instance: $instance)';
+}
+
+final class AgentCreateParams {
+  const AgentCreateParams({
+    this.accentColor,
+    required this.commandId,
+    this.config = const <String, Object?>{},
+    this.displayName,
+    required this.driverKind,
+    required this.instanceId,
+    required this.source,
+  });
+
+  factory AgentCreateParams.fromJson(Map<String, Object?> json) {
+    return AgentCreateParams(
+      accentColor: readOptionalJsonString(json, 'accentColor'),
+      commandId: readJsonString(json, 'commandId'),
+      config: json.containsKey('config') ? json['config'] : const <String, Object?>{},
+      displayName: readOptionalJsonString(json, 'displayName'),
+      driverKind: readJsonString(json, 'driverKind'),
+      instanceId: readJsonString(json, 'instanceId'),
+      source: AgentCreateSource.fromJson(readJsonObject(json, 'source')),
+    );
+  }
+
+  final String? accentColor;
+  final CommandId commandId;
+  final Object? config;
+  final String? displayName;
+  final String driverKind;
+  final String instanceId;
+  final AgentCreateSource source;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (accentColor != null) 'accentColor': accentColor,
+        'commandId': commandId,
+        'config': config,
+        if (displayName != null) 'displayName': displayName,
+        'driverKind': driverKind,
+        'instanceId': instanceId,
+        'source': source.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentCreateParams &&
+          accentColor == other.accentColor &&
+          commandId == other.commandId &&
+          jsonDeepEquals(config, other.config) &&
+          displayName == other.displayName &&
+          driverKind == other.driverKind &&
+          instanceId == other.instanceId &&
+          source == other.source);
+
+  @override
+  int get hashCode => Object.hash(
+        accentColor.hashCode,
+        commandId.hashCode,
+        jsonDeepHash(config),
+        displayName.hashCode,
+        driverKind.hashCode,
+        instanceId.hashCode,
+        source.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentCreateParams(accentColor: $accentColor, commandId: $commandId, config: $config, displayName: $displayName, driverKind: $driverKind, instanceId: $instanceId, source: $source)';
+}
+
+final class AgentCreateSource {
+  const AgentCreateSource({
+    required this.kind,
+    this.preparedId,
+  });
+
+  factory AgentCreateSource.fromJson(Map<String, Object?> json) {
+    return AgentCreateSource(
+      kind: readJsonString(json, 'kind'),
+      preparedId: readOptionalJsonString(json, 'preparedId'),
+    );
+  }
+
+  final String kind;
+  final String? preparedId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': kind,
+        if (preparedId != null) 'preparedId': preparedId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentCreateSource &&
+          kind == other.kind &&
+          preparedId == other.preparedId);
+
+  @override
+  int get hashCode => Object.hash(
+        kind.hashCode,
+        preparedId.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentCreateSource(kind: $kind, preparedId: $preparedId)';
 }
 
 final class AgentDefaultsGetResult {
@@ -764,6 +1000,80 @@ final class AgentDeleteResult {
   String toString() => 'AgentDeleteResult(deleted: $deleted, removedRegistryFiles: $removedRegistryFiles)';
 }
 
+final class AgentDriverInfo {
+  const AgentDriverInfo({
+    required this.authModes,
+    this.defaultInstanceId,
+    required this.driverKind,
+    required this.earlyAccess,
+    required this.enabledByDefault,
+    required this.featured,
+    required this.label,
+    required this.registryAliases,
+  });
+
+  factory AgentDriverInfo.fromJson(Map<String, Object?> json) {
+    return AgentDriverInfo(
+      authModes: readJsonList<String>(json, 'authModes', (item) => coerceJsonString(item, 'authModes')),
+      defaultInstanceId: readOptionalJsonString(json, 'defaultInstanceId'),
+      driverKind: readJsonString(json, 'driverKind'),
+      earlyAccess: readJsonBool(json, 'earlyAccess'),
+      enabledByDefault: readJsonBool(json, 'enabledByDefault'),
+      featured: readJsonBool(json, 'featured'),
+      label: readJsonString(json, 'label'),
+      registryAliases: readJsonList<String>(json, 'registryAliases', (item) => coerceJsonString(item, 'registryAliases')),
+    );
+  }
+
+  final List<String> authModes;
+  final String? defaultInstanceId;
+  final String driverKind;
+  final bool earlyAccess;
+  final bool enabledByDefault;
+  final bool featured;
+  final String label;
+  final List<String> registryAliases;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'authModes': authModes,
+        if (defaultInstanceId != null) 'defaultInstanceId': defaultInstanceId,
+        'driverKind': driverKind,
+        'earlyAccess': earlyAccess,
+        'enabledByDefault': enabledByDefault,
+        'featured': featured,
+        'label': label,
+        'registryAliases': registryAliases,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentDriverInfo &&
+          jsonDeepEquals(authModes, other.authModes) &&
+          defaultInstanceId == other.defaultInstanceId &&
+          driverKind == other.driverKind &&
+          earlyAccess == other.earlyAccess &&
+          enabledByDefault == other.enabledByDefault &&
+          featured == other.featured &&
+          label == other.label &&
+          jsonDeepEquals(registryAliases, other.registryAliases));
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(authModes),
+        defaultInstanceId.hashCode,
+        driverKind.hashCode,
+        earlyAccess.hashCode,
+        enabledByDefault.hashCode,
+        featured.hashCode,
+        label.hashCode,
+        jsonDeepHash(registryAliases),
+      );
+
+  @override
+  String toString() => 'AgentDriverInfo(authModes: $authModes, defaultInstanceId: $defaultInstanceId, driverKind: $driverKind, earlyAccess: $earlyAccess, enabledByDefault: $enabledByDefault, featured: $featured, label: $label, registryAliases: $registryAliases)';
+}
+
 final class AgentListResult {
   const AgentListResult({
     required this.instances,
@@ -792,6 +1102,45 @@ final class AgentListResult {
 
   @override
   String toString() => 'AgentListResult(instances: $instances)';
+}
+
+/// A durable acknowledgement. Availability is determined by agent.list after commit.
+final class AgentMutationResult {
+  const AgentMutationResult({
+    required this.instanceId,
+    required this.visible,
+  });
+
+  factory AgentMutationResult.fromJson(Map<String, Object?> json) {
+    return AgentMutationResult(
+      instanceId: readJsonString(json, 'instanceId'),
+      visible: readJsonBool(json, 'visible'),
+    );
+  }
+
+  final String instanceId;
+  final bool visible;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instanceId': instanceId,
+        'visible': visible,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentMutationResult &&
+          instanceId == other.instanceId &&
+          visible == other.visible);
+
+  @override
+  int get hashCode => Object.hash(
+        instanceId.hashCode,
+        visible.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentMutationResult(instanceId: $instanceId, visible: $visible)';
 }
 
 final class AgentProbeParams {
@@ -874,6 +1223,44 @@ final class AgentProbeResult {
 
   @override
   String toString() => 'AgentProbeResult(instanceId: $instanceId, probe: $probe)';
+}
+
+final class AgentResetParams {
+  const AgentResetParams({
+    required this.commandId,
+    required this.instanceId,
+  });
+
+  factory AgentResetParams.fromJson(Map<String, Object?> json) {
+    return AgentResetParams(
+      commandId: readJsonString(json, 'commandId'),
+      instanceId: readJsonString(json, 'instanceId'),
+    );
+  }
+
+  final CommandId commandId;
+  final String instanceId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'commandId': commandId,
+        'instanceId': instanceId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentResetParams &&
+          commandId == other.commandId &&
+          instanceId == other.instanceId);
+
+  @override
+  int get hashCode => Object.hash(
+        commandId.hashCode,
+        instanceId.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentResetParams(commandId: $commandId, instanceId: $instanceId)';
 }
 
 final class AgentUsageCheckParams {

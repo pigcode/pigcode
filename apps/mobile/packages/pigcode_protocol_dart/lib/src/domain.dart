@@ -1622,6 +1622,7 @@ final class AcpRegistryEntry {
     required this.id,
     this.installedInstanceId,
     this.installedVersion,
+    this.license,
     this.localCliDetected = false,
     required this.name,
     this.repository,
@@ -1637,6 +1638,7 @@ final class AcpRegistryEntry {
       id: readJsonString(json, 'id'),
       installedInstanceId: readOptionalJsonString(json, 'installedInstanceId'),
       installedVersion: readOptionalJsonString(json, 'installedVersion'),
+      license: readOptionalJsonString(json, 'license'),
       localCliDetected: readOptionalJsonBool(json, 'localCliDetected') ?? false,
       name: readJsonString(json, 'name'),
       repository: readOptionalJsonString(json, 'repository'),
@@ -1651,6 +1653,7 @@ final class AcpRegistryEntry {
   final String id;
   final String? installedInstanceId;
   final String? installedVersion;
+  final String? license;
   final bool localCliDetected;
   final String name;
   final String? repository;
@@ -1664,6 +1667,7 @@ final class AcpRegistryEntry {
         'id': id,
         if (installedInstanceId != null) 'installedInstanceId': installedInstanceId,
         if (installedVersion != null) 'installedVersion': installedVersion,
+        if (license != null) 'license': license,
         if (localCliDetected != false) 'localCliDetected': localCliDetected,
         'name': name,
         if (repository != null) 'repository': repository,
@@ -1681,6 +1685,7 @@ final class AcpRegistryEntry {
           id == other.id &&
           installedInstanceId == other.installedInstanceId &&
           installedVersion == other.installedVersion &&
+          license == other.license &&
           localCliDetected == other.localCliDetected &&
           name == other.name &&
           repository == other.repository &&
@@ -1695,6 +1700,7 @@ final class AcpRegistryEntry {
         id.hashCode,
         installedInstanceId.hashCode,
         installedVersion.hashCode,
+        license.hashCode,
         localCliDetected.hashCode,
         name.hashCode,
         repository.hashCode,
@@ -1703,7 +1709,7 @@ final class AcpRegistryEntry {
       );
 
   @override
-  String toString() => 'AcpRegistryEntry(description: $description, distributionKind: $distributionKind, homepage: $homepage, id: $id, installedInstanceId: $installedInstanceId, installedVersion: $installedVersion, localCliDetected: $localCliDetected, name: $name, repository: $repository, updateAvailable: $updateAvailable, version: $version)';
+  String toString() => 'AcpRegistryEntry(description: $description, distributionKind: $distributionKind, homepage: $homepage, id: $id, installedInstanceId: $installedInstanceId, installedVersion: $installedVersion, license: $license, localCliDetected: $localCliDetected, name: $name, repository: $repository, updateAvailable: $updateAvailable, version: $version)';
 }
 
 /// Progress and completion payload for `agent.authStart`, `agent.authStatus`, and `agent.authRespond`.
@@ -1999,6 +2005,7 @@ final class AgentInstanceOption {
     this.customized = false,
     this.defaultModelId,
     required this.displayName,
+    this.driverKind,
     this.enabled = false,
     this.hiddenModels = const <String>[],
     required this.id,
@@ -2029,6 +2036,7 @@ final class AgentInstanceOption {
       customized: readOptionalJsonBool(json, 'customized') ?? false,
       defaultModelId: readOptionalJsonString(json, 'defaultModelId'),
       displayName: readJsonString(json, 'displayName'),
+      driverKind: readOptionalJsonString(json, 'driverKind'),
       enabled: readOptionalJsonBool(json, 'enabled') ?? false,
       hiddenModels: readOptionalJsonList<String>(json, 'hiddenModels', (item) => coerceJsonString(item, 'hiddenModels')) ?? const <String>[],
       id: readJsonString(json, 'id'),
@@ -2058,6 +2066,7 @@ final class AgentInstanceOption {
   final bool customized;
   final String? defaultModelId;
   final String displayName;
+  final String? driverKind;
   final bool enabled;
   final List<String> hiddenModels;
   final String id;
@@ -2086,6 +2095,7 @@ final class AgentInstanceOption {
         if (customized != false) 'customized': customized,
         if (defaultModelId != null) 'defaultModelId': defaultModelId,
         'displayName': displayName,
+        if (driverKind != null) 'driverKind': driverKind,
         if (enabled != false) 'enabled': enabled,
         if (hiddenModels.isNotEmpty) 'hiddenModels': hiddenModels,
         'id': id,
@@ -2118,6 +2128,7 @@ final class AgentInstanceOption {
           customized == other.customized &&
           defaultModelId == other.defaultModelId &&
           displayName == other.displayName &&
+          driverKind == other.driverKind &&
           enabled == other.enabled &&
           jsonDeepEquals(hiddenModels, other.hiddenModels) &&
           id == other.id &&
@@ -2147,6 +2158,7 @@ final class AgentInstanceOption {
         customized.hashCode,
         defaultModelId.hashCode,
         displayName.hashCode,
+        driverKind.hashCode,
         enabled.hashCode,
         jsonDeepHash(hiddenModels),
         id.hashCode,
@@ -2164,7 +2176,7 @@ final class AgentInstanceOption {
       ]);
 
   @override
-  String toString() => 'AgentInstanceOption(accentColor: $accentColor, agentId: $agentId, authState: $authState, authSummary: $authSummary, available: $available, canSignIn: $canSignIn, canSignOut: $canSignOut, configSummary: $configSummary, customModels: $customModels, customized: $customized, defaultModelId: $defaultModelId, displayName: $displayName, enabled: $enabled, hiddenModels: $hiddenModels, id: $id, models: $models, origin: $origin, presetId: $presetId, registryId: $registryId, registryVersion: $registryVersion, statusMessage: $statusMessage, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode, usageLimits: $usageLimits, version: $version, versionInfo: $versionInfo)';
+  String toString() => 'AgentInstanceOption(accentColor: $accentColor, agentId: $agentId, authState: $authState, authSummary: $authSummary, available: $available, canSignIn: $canSignIn, canSignOut: $canSignOut, configSummary: $configSummary, customModels: $customModels, customized: $customized, defaultModelId: $defaultModelId, displayName: $displayName, driverKind: $driverKind, enabled: $enabled, hiddenModels: $hiddenModels, id: $id, models: $models, origin: $origin, presetId: $presetId, registryId: $registryId, registryVersion: $registryVersion, statusMessage: $statusMessage, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode, usageLimits: $usageLimits, version: $version, versionInfo: $versionInfo)';
 }
 
 /// Combined remote quota limits and local token/cost telemetry for a single Agent instance.

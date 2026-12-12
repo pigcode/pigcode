@@ -1,0 +1,241 @@
+//! Catalog reads never install software, inspect credentials, or probe a CLI.
+use super::{DesktopRpcInner, RpcResult, encode_result, load_stored_instances};
+use pigcode_protocol::methods::{AgentCatalogResult, AgentDriver};
+use std::collections::BTreeSet;
+
+pub(super) fn supported_drivers(inner: &DesktopRpcInner) -> impl Iterator<Item = AgentDriver> + '_ {
+    AgentDriver::ALL
+        .into_iter()
+        .filter(|driver| inner.deps.scheduler.registry().contains(driver.adapter))
+}
+
+pub(crate) fn agent_catalog(inner: &DesktopRpcInner) -> RpcResult {
+    let drivers = supported_drivers(inner).map(AgentDriver::info).collect();
+    let mut reserved = BTreeSet::from(["codex".to_owned(), "claude".to_owned()]);
+    reserved.extend(
+        load_stored_instances(inner)?
+            .into_iter()
+            .map(|r| r.instance_id),
+    );
+    encode_result(&AgentCatalogResult {
+        version: 1,
+        drivers,
+        reserved_instance_ids: reserved.into_iter().collect(),
+    })
+}
+
+use super::{StoredAgentInstanceConfig, command, decode_required_params, write};
+use pigcode_protocol::domain::DefaultAgentSlot;
+use pigcode_protocol::{
+    methods::{AgentConfigureParams, AgentCreateParams, desktop_only, valid_new_instance_id},
+    rpc::{ErrorCode, RpcError},
+};
+use serde_json::{Map, Value, json};
+
+pub(super) fn invalid(message: impl Into<String>) -> RpcError {
+    RpcError::new(ErrorCode::InvalidParams, message)
+}
+
+pub(super) fn explicit_driver(record: &StoredAgentInstanceConfig) -> Option<AgentDriver> {
+    AgentDriver::find(record.extra.get("driverKind")?.as_str()?)
+        .filter(|driver| driver.adapter == record.agent_id)
+}
+
+pub(super) fn is_default(record: &StoredAgentInstanceConfig) -> bool {
+    if let Some(driver) = explicit_driver(record) {
+        driver.default_id == Some(&record.instance_id)
+    } else {
+        DefaultAgentSlot::find(&record.instance_id).is_some_and(|s| s.agent_id == record.agent_id)
+    }
+}
+
+pub(super) fn adapter_requires_instance(id: &str) -> bool {
+    AgentDriver::ALL.iter().any(|d| d.adapter == id)
+}
+
+pub(super) fn validate_config(
+    driver: AgentDriver,
+    values: &Map<String, Value>,
+) -> Result<(), RpcError> {
+    for key in values.keys() {
+        let accepted = match key.as_str() {
+            "binaryPath" | "env" | "secretEnv" | "defaultModelId" | "customModels"
+            | "hiddenModels" | "accentColor" | "displayName" | "enabled" => true,
+            "configDir" | "isolatedProfile" => matches!(
+                driver.kind,
+                "codex" | "claudeAgent" | "antigravity" | "opencode" | "pi"
+            ),
+            "launchArgs" | "args" => {
+                matches!(driver.kind, "codex" | "claudeAgent" | "pi" | "acpRegistry")
+            }
+            "command" | "liveOnly" => driver.kind == "acpRegistry",
+            "shadowHome" | "useShadowHome" => driver.kind == "codex",
+            "apiKey" => matches!(driver.kind, "codex" | "claudeAgent" | "antigravity"),
+            "authMethodId" => matches!(
+                driver.kind,
+                "antigravity" | "codex" | "claudeAgent" | "acpRegistry"
+            ),
+            "gcpProject" | "gcpLocation" => driver.kind == "antigravity",
+            _ => false,
+        };
+        if !accepted {
+            return Err(invalid(format!("{} 不支持配置项 {key}", driver.label)));
+        }
+    }
+    if let Some(Value::Object(env)) = values.get("env") {
+        for key in env.keys() {
+            if key.trim().is_empty() || key.contains(['=', '\0']) {
+                return Err(invalid("环境变量名称无效"));
+            }
+            if matches!(
+                key.as_str(),
+                "GEMINI_API_KEY"
+                    | "GOOGLE_API_KEY"
+                    | "OPENAI_API_KEY"
+                    | "ANTHROPIC_API_KEY"
+                    | "ANTHROPIC_AUTH_TOKEN"
+                    | "OPENCODE_SERVER_PASSWORD"
+                    | "CURSOR_API_KEY"
+                    | "META_API_KEY"
+                    | "KIRO_API_KEY"
+            ) {
+                return Err(invalid(format!("{key} 必须使用密钥变量")));
+            }
+        }
+    }
+    if driver.kind == "antigravity"
+        && let Some(mode) = values.get("authMethodId").and_then(Value::as_str)
+        && !driver.auth_modes.contains(&mode)
+    {
+        return Err(invalid("不支持的 Antigravity 登录方式"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn agent_create(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let payload = params.ok_or_else(|| invalid("缺少实例配置"))?;
+    let parsed: AgentCreateParams = decode_required_params(Some(payload.clone()))?;
+    if !valid_new_instance_id(&parsed.instance_id) {
+        return Err(invalid(
+            "实例 ID 需以英文字母开头，仅允许英文字母、数字、下划线和短横线，最长 64 个字符",
+        ));
+    }
+    let command_id = parsed.command_id.clone();
+    command::commit(
+        inner,
+        desktop_only::AGENT_CREATE,
+        command_id,
+        &payload,
+        parsed.instance_id.clone(),
+        |cmd| {
+            let driver = supported_drivers(inner)
+                .find(|d| d.kind == parsed.driver_kind)
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::AgentUnavailable, "当前主机不支持所选 Agent 类型")
+                })?;
+            let mut config = match parsed.config {
+                Value::Object(v) => v,
+                Value::Null => Map::new(),
+                _ => return Err(invalid("实例配置必须为对象")),
+            };
+            if parsed.source.kind != "registry" && parsed.source.prepared_id.is_some() {
+                return Err(invalid("此来源不支持安装标识"));
+            }
+            validate_config(driver, &config)?;
+            match (parsed.source.kind.as_str(), driver.kind) {
+                ("builtin", "acpRegistry") => return Err(invalid("请选择 ACP 来源")),
+                ("builtin", "antigravity") => {
+                    config.insert("presetId".into(), json!("antigravity-acp"));
+                    config.insert("isolatedProfile".into(), json!(true));
+                    config
+                        .entry("authMethodId")
+                        .or_insert(json!("oauth-personal"));
+                }
+                ("builtin", "kiro" | "fx") => {
+                    let (program, default_args) = if driver.kind == "kiro" {
+                        (
+                            "kiro-cli",
+                            json!(["acp", "--agent-engine=v3", "--auth-method=cli"]),
+                        )
+                    } else {
+                        ("fx", json!(["acp"]))
+                    };
+                    config.entry("binaryPath").or_insert(json!(program));
+                    config.insert("args".into(), default_args);
+                }
+                ("builtin", _) => {}
+                ("registry", "acpRegistry") => {
+                    if !config.is_empty() {
+                        return Err(invalid("请在添加目录实例后编辑其配置"));
+                    }
+                    let token = parsed
+                        .source
+                        .prepared_id
+                        .as_deref()
+                        .ok_or_else(|| invalid("请先准备目录运行时"))?;
+                    return inner.prepared_agents.commit(token, |install| {
+                        let mut values = install.to_extra_metadata();
+                        values.insert("driverKind".into(), json!(driver.kind));
+                        values.insert("sourceKind".into(), json!("registry"));
+                        values.insert("command".into(), json!(install.command));
+                        values.insert("args".into(), json!(install.args));
+                        values.insert("env".into(), json!(install.env));
+                        if let Some(color) = parsed.accent_color {
+                            values.insert("accentColor".into(), json!(color));
+                        }
+                        write::save(
+                            inner,
+                            AgentConfigureParams {
+                                instance_id: Some(parsed.instance_id),
+                                agent_id: driver.adapter.into(),
+                                display_name: Some(
+                                    parsed
+                                        .display_name
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| install.name.clone()),
+                                ),
+                                config: Value::Object(values),
+                            },
+                            Some(cmd),
+                        )?;
+                        Ok(())
+                    });
+                }
+                ("local", "acpRegistry") => {
+                    let binary = config
+                        .get("binaryPath")
+                        .or_else(|| config.get("command"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if binary.is_empty() {
+                        return Err(invalid("请输入本地 ACP 可执行文件"));
+                    }
+                }
+                _ => return Err(invalid("Agent 类型与来源不匹配")),
+            }
+            config.insert("driverKind".into(), json!(driver.kind));
+            config.insert("sourceKind".into(), json!(parsed.source.kind));
+            config.insert("enabled".into(), json!(true));
+            if let Some(color) = parsed.accent_color {
+                config.insert("accentColor".into(), json!(color));
+            }
+            let name = parsed
+                .display_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| driver.label.to_owned());
+            write::save(
+                inner,
+                AgentConfigureParams {
+                    instance_id: Some(parsed.instance_id),
+                    agent_id: driver.adapter.into(),
+                    display_name: Some(name),
+                    config: Value::Object(config),
+                },
+                Some(cmd),
+            )?;
+            Ok(())
+        },
+    )
+    .await
+}

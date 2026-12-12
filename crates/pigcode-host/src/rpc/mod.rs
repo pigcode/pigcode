@@ -116,7 +116,10 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         {
             continue;
         }
-        if DefaultAgentSlot::find(&entry.instance_id).is_some_and(|slot| slot.preset_id.is_some()) {
+        if entry.binary_path.is_none()
+            && DefaultAgentSlot::find(&entry.instance_id)
+                .is_some_and(|slot| slot.preset_id.is_some())
+        {
             let Some(binary) =
                 default_acp_binary(&entry.instance_id, sync.effective_path.as_deref())
             else {
@@ -461,6 +464,8 @@ impl RoleRpcDispatcher {
         }
         match method {
             desktop_only::AGENT_CONFIGURE
+            | desktop_only::AGENT_CREATE
+            | desktop_only::AGENT_RESET
             | desktop_only::AGENT_DELETE
             | desktop_only::ACP_REGISTRY_INSTALL
             | desktop_only::ACP_REGISTRY_UNINSTALL

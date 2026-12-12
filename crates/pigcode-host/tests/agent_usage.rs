@@ -1457,6 +1457,7 @@ async fn scheduler_persists_run_usage_and_ingests_live_rate_limit_and_mobile_str
 
     // 3. `AgentInstanceOption::for_role(DeviceRole::Mobile)` MUST strip `usage_limits`!
     let desktop_opt = AgentInstanceOption {
+        driver_kind: None,
         id: "usage-mock".to_owned(),
         agent_id: "usage-mock".to_owned(),
         display_name: "Usage Mock".to_owned(),

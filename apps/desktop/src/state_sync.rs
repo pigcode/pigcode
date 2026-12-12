@@ -15381,6 +15381,7 @@ fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
         PermissionMode::Auto,
     ];
     AgentInstanceOption {
+        driver_kind: None,
         id: item.id.clone(),
         agent_id: item.agent_id.clone(),
         display_name: item.name.clone(),

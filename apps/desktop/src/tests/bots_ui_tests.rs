@@ -5227,6 +5227,7 @@ fn home_schedules_round11_state_machine_and_picker_invariants() {
         },
     ];
     let make_agent = |id: &str, aid: &str, mid: &str, mname: &str| AgentInstanceOption {
+        driver_kind: None,
         id: id.into(),
         agent_id: aid.into(),
         display_name: id.into(),
@@ -5574,6 +5575,7 @@ fn post_merge_qa_fixes_model_picker_composer_preservation_channel_status_and_wor
         protocol_version: 1,
     });
     let claude_inst = AgentInstanceOption {
+        driver_kind: None,
         id: "claude".into(),
         agent_id: "claude".into(),
         display_name: "Claude Code".into(),

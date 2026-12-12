@@ -1250,6 +1250,78 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
     );
     assert!(reg_list_before.entries[0].installed_instance_id.is_none());
 
+    // The new flow must not silently install an instance before confirmation.
+    let prepared: Value = remote
+        .call_typed(
+            "acp.registry.prepare",
+            Some(&json!({
+                "registryId":"mock-registry-acp"
+            })),
+        )
+        .await
+        .expect("prepare without creating");
+    let prepared_id = prepared["preparedId"].as_str().unwrap();
+    assert_eq!(prepared["registryId"], "mock-registry-acp");
+    let pending: Value = remote
+        .call_typed::<Value, _>("agent.list", None)
+        .await
+        .unwrap();
+    assert!(
+        pending["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["registryId"] != "mock-registry-acp")
+    );
+    let create = json!({
+        "commandId":"cmd-registry-test", "instanceId":"acpRegistry_demo", "driverKind":"acpRegistry",
+        "displayName":"公司 ACP", "source":{"kind":"registry","preparedId":prepared_id}
+    });
+    let created: Value = remote
+        .call_typed("agent.create", Some(&create))
+        .await
+        .expect("commit prepared runtime");
+    let replay: Value = remote
+        .call_typed("agent.create", Some(&create))
+        .await
+        .expect("replay after consumption");
+    assert_eq!(created, replay);
+    let saved: Value = remote
+        .call_typed::<Value, _>("agent.list", None)
+        .await
+        .unwrap();
+    let item = saved["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "acpRegistry_demo")
+        .unwrap();
+    assert_eq!(item["displayName"], "公司 ACP");
+    assert_eq!(item["registryId"], "mock-registry-acp");
+    assert_eq!(item["origin"], "registry");
+    let duplicate = remote
+        .call_typed::<_, Value>(
+            "acp.registry.prepare",
+            Some(&json!({"registryId":"mock-registry-acp"})),
+        )
+        .await;
+    assert!(duplicate.is_err());
+    let _: Value = remote
+        .call_typed(
+            "agent.delete",
+            Some(&json!({"instanceId":"acpRegistry_demo","removeRegistryFiles":false})),
+        )
+        .await
+        .unwrap();
+    let mut stale = create;
+    stale["commandId"] = json!("new-creation");
+    assert!(
+        remote
+            .call_typed::<_, Value>("agent.create", Some(&stale))
+            .await
+            .is_err()
+    );
+
     let installed_reg = CapabilityRpcExt::acp_registry_install(
         &remote,
         &AcpRegistryInstallParams {
@@ -1493,6 +1565,10 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
         desktop_only::SKILL_TOGGLE,
         desktop_only::SKILL_DELETE,
         desktop_only::SKILL_IMPORT,
+        "agent.catalog",
+        "agent.create",
+        "agent.reset",
+        "acp.registry.prepare",
         desktop_only::AGENT_DELETE,
         desktop_only::AGENT_PROBE,
         desktop_only::ACP_REGISTRY_LIST,

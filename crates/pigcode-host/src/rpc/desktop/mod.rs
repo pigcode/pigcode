@@ -200,6 +200,7 @@ pub(crate) struct DesktopRpcInner {
     peers: RwLock<HashMap<Uuid, DesktopPeerEntry>>,
     command_locks: StdMutex<HashMap<CommandId, Weak<TokioMutex<()>>>>,
     pub(crate) agent_config_lock: StdMutex<()>,
+    pub(crate) prepared_agents: management::prepared::PreparedCatalog,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -446,6 +447,7 @@ impl DesktopRpcDispatcher {
             peers: RwLock::new(HashMap::new()),
             command_locks: StdMutex::new(HashMap::new()),
             agent_config_lock: StdMutex::new(()),
+            prepared_agents: management::prepared::PreparedCatalog::default(),
             shutdown_tx,
         });
 
@@ -746,6 +748,16 @@ impl DesktopRpcDispatcher {
             desktop_only::SUBAGENT_LIST => management::subagent_list(&self.inner),
             desktop_only::SUBAGENT_UPSERT => management::subagent_upsert(&self.inner, params),
             desktop_only::SUBAGENT_DELETE => management::subagent_delete(&self.inner, params),
+            desktop_only::AGENT_CREATE => {
+                management::catalog::agent_create(&self.inner, params).await
+            }
+            desktop_only::AGENT_RESET => {
+                management::lifecycle::agent_reset(&self.inner, params).await
+            }
+            desktop_only::ACP_REGISTRY_PREPARE => {
+                management::prepared::prepare(&self.inner, params).await
+            }
+            desktop_only::AGENT_CATALOG => management::catalog::agent_catalog(&self.inner),
 
             // --- Bots & Desktop Activity (shared + desktop-only methods) ---
             other => {

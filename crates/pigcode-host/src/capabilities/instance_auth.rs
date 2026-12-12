@@ -1256,6 +1256,27 @@ impl InstanceAuthManager {
         })
     }
 
+    pub(crate) fn has_pending_login(&self, instance_id: &str) -> bool {
+        self.inner
+            .active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|handle| {
+                let status = handle
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                status.instance_id == instance_id
+                    && !matches!(
+                        status.phase,
+                        AgentAuthPhase::Succeeded
+                            | AgentAuthPhase::Failed
+                            | AgentAuthPhase::Cancelled
+                    )
+            })
+    }
+
     /// Cancels all active login sessions targeting `instance_id` (e.g. before delete or logout).
     pub async fn cancel_all_for_instance(&self, instance_id: &str) {
         let matching_ids: Vec<String> = {
@@ -2512,6 +2533,17 @@ pub fn detect_instance_provider(
     binary_path: Option<&Path>,
     extra: &Value,
 ) -> InstanceProviderKind {
+    // Only legacy records infer an account family from the ID, binary, or preset.
+    // A local command named "opencode" must never inherit an OpenCode login.
+    if let Some(kind) = extra.get("driverKind").and_then(Value::as_str) {
+        return match kind {
+            "claudeAgent" => InstanceProviderKind::Claude,
+            "codex" => InstanceProviderKind::Codex,
+            "antigravity" => InstanceProviderKind::Antigravity,
+            "opencode" => InstanceProviderKind::OpenCode,
+            _ => InstanceProviderKind::Other,
+        };
+    }
     if agent_id == "claude" || matches!(instance_id, "claude" | "claude-default" | "claude-acp") {
         return InstanceProviderKind::Claude;
     }
@@ -2568,6 +2600,10 @@ pub fn detect_instance_provider(
 /// Sanitizes an `instanceId` into a filesystem-safe ASCII slug for `<profileDir>/instances/<provider>/<slug>`.
 #[must_use]
 pub fn sanitize_instance_dir_slug(instance_id: &str) -> String {
+    // Do not fold distinct portable IDs such as work-a and work--a onto the same home.
+    if pigcode_protocol::methods::valid_new_instance_id(instance_id) {
+        return instance_id.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(instance_id.len().min(64));
     let mut prev_dash = false;
     for ch in instance_id.trim().chars() {

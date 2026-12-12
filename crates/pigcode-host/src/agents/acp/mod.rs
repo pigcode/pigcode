@@ -371,6 +371,30 @@ impl AgentAdapter for AcpAdapter {
         })
     }
 
+    fn passive_models<'a>(
+        &'a self,
+        config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
+        if config.extra.get("driverKind").is_none() {
+            return self.list_models(config);
+        }
+        // Starting an arbitrary ACP session can execute workspace hooks or MCP
+        // servers. Only an explicit probe or a user turn may populate this cache.
+        Box::pin(async move {
+            let custom = AcpCustomConfig::from_extra(&config.extra)?;
+            let Ok(launch) = resolve_acp_launch(config) else {
+                return Ok(custom.models);
+            };
+            let fp =
+                compute_launch_model_fingerprint(&launch, config.account_fingerprint.as_deref());
+            Ok(self
+                .metadata_cache
+                .lookup_fresh_models(&self.continuation_key(config), &fp)
+                .filter(|models| !models.is_empty())
+                .unwrap_or(custom.models))
+        })
+    }
+
     fn invalidate_model_cache(&self, config: Option<&AgentLaunchConfig>) {
         match config {
             Some(cfg) => {

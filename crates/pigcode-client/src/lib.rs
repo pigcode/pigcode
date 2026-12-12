@@ -104,7 +104,9 @@ impl HostRpcCaller for RemoteRpcSession {
         Box::pin(async move {
             if matches!(
                 method,
-                desktop_only::ACP_REGISTRY_INSTALL | desktop_only::AGENT_VERSION_UPDATE
+                desktop_only::ACP_REGISTRY_INSTALL
+                    | desktop_only::ACP_REGISTRY_PREPARE
+                    | desktop_only::AGENT_VERSION_UPDATE
             ) {
                 self.call_raw_with_timeout(method, params, std::time::Duration::from_secs(200))
                     .await

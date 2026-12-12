@@ -183,6 +183,10 @@ pub mod desktop_only {
     pub const SUBAGENT_LIST: &str = "subagent.list";
     pub const SUBAGENT_UPSERT: &str = "subagent.upsert";
     pub const SUBAGENT_DELETE: &str = "subagent.delete";
+    pub const AGENT_CATALOG: &str = "agent.catalog";
+    pub const AGENT_CREATE: &str = "agent.create";
+    pub const AGENT_RESET: &str = "agent.reset";
+    pub const ACP_REGISTRY_PREPARE: &str = "acp.registry.prepare";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -320,6 +324,10 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::SUBAGENT_LIST,
     desktop_only::SUBAGENT_UPSERT,
     desktop_only::SUBAGENT_DELETE,
+    desktop_only::AGENT_CATALOG,
+    desktop_only::AGENT_CREATE,
+    desktop_only::AGENT_RESET,
+    desktop_only::ACP_REGISTRY_PREPARE,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
@@ -1791,3 +1799,6 @@ pub struct TerminalExitNotification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
 }
+
+mod agent_catalog;
+pub use agent_catalog::*;

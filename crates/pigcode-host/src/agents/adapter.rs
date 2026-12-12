@@ -970,6 +970,14 @@ pub trait AgentAdapter: Send + Sync {
         config: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>>;
 
+    /// Noninteractive model listing for background status and draft options.
+    fn passive_models<'a>(
+        &'a self,
+        config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
+        self.list_models(config)
+    }
+
     /// Invalidates any cached model catalog for `config` (or all cached entries when `None`).
     fn invalidate_model_cache(&self, _config: Option<&AgentLaunchConfig>) {}
 
@@ -1055,6 +1063,7 @@ pub fn build_instance_option(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
 
     AgentInstanceOption {
+        driver_kind: None,
         id: instance_id.into(),
         agent_id: adapter.id().to_owned(),
         display_name: display_name.unwrap_or_else(|| adapter.display_name().to_owned()),

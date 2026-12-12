@@ -444,6 +444,7 @@ mod tests {
         );
 
         let entry = AcpRegistryEntry {
+            license: None,
             id: "codex-acp".into(),
             name: "Codex ACP".into(),
             version: "0.5.0".into(),
@@ -1020,6 +1021,7 @@ mod tests {
     #[test]
     fn agent_config_summary_roundtrips_and_redacts_for_mobile() {
         let opt = AgentInstanceOption {
+            driver_kind:None,
             id: "acp-custom".to_owned(),
             agent_id: "acp".to_owned(),
             display_name: "Custom ACP".to_owned(),

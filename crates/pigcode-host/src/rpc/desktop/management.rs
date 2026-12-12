@@ -689,463 +689,27 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
         ));
     };
 
-    let instance_id = match parsed.instance_id {
-        Some(raw) => {
-            let trimmed = raw.trim().to_owned();
-            if !is_valid_instance_id(&trimmed) {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidParams,
-                    "instanceId must be 1..=128 ASCII alphanumeric, '-', or '_' characters",
-                ));
-            }
-            trimmed
-        }
-        None => format!("{agent_id}-{}", Uuid::new_v4().simple()),
-    };
-
-    let top_display_name = parsed
-        .display_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let slot = DefaultAgentSlot::find(&instance_id);
     if config_map.contains_key("resetToDefault") {
-        let Some(slot) = slot.filter(|slot| {
-            slot.agent_id == agent_id
-                && config_map.len() == 1
-                && config_map.get("resetToDefault") == Some(&Value::Bool(true))
-                && top_display_name.is_none()
-        }) else {
-            return Err(RpcError::new(
-                ErrorCode::InvalidParams,
-                "resetToDefault requires a matching built-in Agent slot",
-            ));
-        };
+        let slot = parsed
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .and_then(DefaultAgentSlot::find)
+            .filter(|slot| {
+                slot.agent_id == agent_id
+                    && config_map.len() == 1
+                    && config_map.get("resetToDefault") == Some(&Value::Bool(true))
+                    && parsed
+                        .display_name
+                        .as_deref()
+                        .is_none_or(|name| name.trim().is_empty())
+            })
+            .ok_or_else(|| {
+                catalog::invalid("resetToDefault requires a matching built-in Agent slot")
+            })?;
         return reset_default_agent(inner, slot, adapter.as_ref()).await;
     }
-    if let Some(slot) = slot
-        && (slot.agent_id != agent_id
-            || config_map.keys().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    "enabled"
-                        | "displayName"
-                        | "accentColor"
-                        | "defaultModelId"
-                        | "customModels"
-                        | "hiddenModels"
-                )
-            }))
-    {
-        return Err(RpcError::new(
-            ErrorCode::InvalidParams,
-            "默认实例跟随主机 CLI，请使用多开配置独立账号或启动参数",
-        ));
-    }
-    let parsed_patch = parse_agent_config_patch(config_map)?;
-
-    let stored = {
-        let _lock = inner
-            .agent_config_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut instances = load_stored_instances(inner)?;
-        if let Some(slot) = slot
-            && !slot.enabled_by_default
-            && !instances.iter().any(|entry| entry.instance_id == slot.id)
-            && config_map.get("enabled") != Some(&Value::Bool(true))
-        {
-            return Err(RpcError::new(
-                ErrorCode::InvalidParams,
-                "请先启用此 Agent 的默认实例",
-            ));
-        }
-        let requested_preset = if agent_id == ACP_ADAPTER_ID {
-            extract_preset_id(&Value::Object(parsed_patch.extra_patch.clone()))
-                .and_then(|pid| find_acp_preset(&pid))
-                .or_else(|| find_acp_preset(&instance_id).filter(|p| p.id == instance_id))
-        } else {
-            None
-        };
-        let existing_record = instances
-            .iter()
-            .find(|item| item.instance_id == instance_id)
-            .cloned()
-            .map(effective_agent_record)
-            .or_else(|| slot.map(default_agent_record))
-            .or_else(|| {
-                // Seed newly configured preset slots AND new multi-instances referencing a
-                // built-in `presetId` (e.g. `opencode-work` with `presetId: "opencode-acp"`)
-                // so callers get the preset's binary & `default_args` automatically unless they
-                // explicitly supply `command`/`args`.
-                requested_preset.as_ref().map(|preset| {
-                    let mut seeded = stored_record_from_preset(preset);
-                    seeded.instance_id = instance_id.clone();
-                    seeded
-                })
-            });
-
-        let existing_secret_slot = existing_record
-            .as_ref()
-            .and_then(|item| item.secret_slot_id.clone());
-        let existing_secret_env_slot = existing_record
-            .as_ref()
-            .and_then(|item| item.secret_env_slot_id.clone());
-        let existing_secret_env_keys = existing_record
-            .as_ref()
-            .map(|item| item.secret_env_keys.clone())
-            .unwrap_or_default();
-
-        let secret_slot_id = match parsed_patch.api_key_update {
-            ApiKeyUpdate::Preserve => existing_secret_slot,
-            ApiKeyUpdate::Clear => {
-                if let Some(slot_id) = existing_secret_slot {
-                    let _deleted =
-                        inner
-                            .deps
-                            .secret_store
-                            .delete_slot(&slot_id)
-                            .map_err(|err| {
-                                RpcError::new(
-                                    ErrorCode::InternalError,
-                                    format!("failed to clear agent secret slot `{slot_id}`: {err}"),
-                                )
-                            })?;
-                }
-                None
-            }
-            ApiKeyUpdate::Set(api_key) => {
-                let slot_id = existing_secret_slot.unwrap_or_else(|| Uuid::new_v4().to_string());
-                let _path = inner
-                    .deps
-                    .secret_store
-                    .seal_slot_str(&slot_id, &api_key)
-                    .map_err(|err| {
-                        RpcError::new(
-                            ErrorCode::InternalError,
-                            format!("failed to seal agent apiKey: {err}"),
-                        )
-                    })?;
-                Some(slot_id)
-            }
-        };
-
-        let (secret_env_slot_id, secret_env_keys) = match parsed_patch.secret_env_update {
-            SecretEnvUpdate::Preserve => (existing_secret_env_slot, existing_secret_env_keys),
-            SecretEnvUpdate::Clear => {
-                if let Some(slot_id) = existing_secret_env_slot {
-                    let _deleted = inner
-                        .deps
-                        .capability_secret_store
-                        .delete_slot(&slot_id)
-                        .map_err(|err| {
-                            RpcError::new(
-                                ErrorCode::InternalError,
-                                format!("failed to clear agent secretEnv slot `{slot_id}`: {err}"),
-                            )
-                        })?;
-                }
-                (None, Vec::new())
-            }
-            SecretEnvUpdate::Patch(patch) => {
-                let mut merged = match existing_secret_env_slot.as_deref() {
-                    Some(slot_id) => inner
-                        .deps
-                        .capability_secret_store
-                        .unseal_map(slot_id)
-                        .map_err(|err| {
-                            RpcError::new(
-                                ErrorCode::InternalError,
-                                format!(
-                                    "failed to unseal existing agent secretEnv slot `{slot_id}`: {err}"
-                                ),
-                            )
-                        })?,
-                    None => BTreeMap::new(),
-                };
-                for (key, maybe_val) in patch {
-                    match maybe_val {
-                        Some(val) => {
-                            merged.insert(key, val);
-                        }
-                        None => {
-                            merged.remove(&key);
-                        }
-                    }
-                }
-                if merged.is_empty() {
-                    if let Some(slot_id) = existing_secret_env_slot {
-                        let _deleted = inner
-                            .deps
-                            .capability_secret_store
-                            .delete_slot(&slot_id)
-                            .map_err(|err| {
-                                RpcError::new(
-                                    ErrorCode::InternalError,
-                                    format!(
-                                        "failed to delete empty agent secretEnv slot `{slot_id}`: {err}"
-                                    ),
-                                )
-                            })?;
-                    }
-                    (None, Vec::new())
-                } else {
-                    let slot_id = existing_secret_env_slot
-                        .unwrap_or_else(|| format!("agent-env-{}", Uuid::new_v4().simple()));
-                    inner
-                        .deps
-                        .capability_secret_store
-                        .seal_map(&slot_id, &merged)
-                        .map_err(|err| {
-                            RpcError::new(
-                                ErrorCode::InternalError,
-                                format!("failed to seal agent secretEnv: {err}"),
-                            )
-                        })?;
-                    let keys: Vec<String> = merged.keys().cloned().collect();
-                    (Some(slot_id), keys)
-                }
-            }
-        };
-
-        // Start from existing `extra` map so untouched metadata (registryId, installedVersion,
-        // presetId, authMethodId, liveOnly, etc.) is strictly preserved on partial patches.
-        let mut merged_extra = existing_record
-            .as_ref()
-            .and_then(|rec| rec.extra.as_object())
-            .cloned()
-            .unwrap_or_default();
-        for (k, v) in parsed_patch.extra_patch {
-            if v.is_null() {
-                merged_extra.remove(&k);
-            } else {
-                merged_extra.insert(k, v);
-            }
-        }
-        // Normalize `presetId` to the canonical built-in preset ID when referenced by alias.
-        if let Some(ref preset) = requested_preset {
-            merged_extra.insert("presetId".to_owned(), Value::String(preset.id.clone()));
-            merged_extra.remove("preset");
-        }
-
-        let display_name = match (top_display_name, parsed_patch.display_name) {
-            (Some(name), _) => Some(name),
-            (None, FieldPatch::Set(name)) => Some(name),
-            (None, FieldPatch::Clear) => None,
-            (None, FieldPatch::Keep) => existing_record
-                .as_ref()
-                .and_then(|r| r.display_name.clone()),
-        };
-
-        let enabled = parsed_patch
-            .enabled
-            .unwrap_or_else(|| existing_record.as_ref().is_none_or(|r| r.enabled));
-
-        let accent_color = parsed_patch.accent_color.apply(
-            existing_record
-                .as_ref()
-                .and_then(|r| r.accent_color.clone()),
-        );
-
-        let binary_path = parsed_patch
-            .binary_path
-            .apply(existing_record.as_ref().and_then(|r| r.binary_path.clone()));
-        // Keep `extra["command"]` synchronized when `binary_path` was explicitly updated or cleared.
-        if parsed_patch.command_updated {
-            match &binary_path {
-                Some(p) => {
-                    merged_extra.insert(
-                        "command".to_owned(),
-                        Value::String(p.to_string_lossy().into_owned()),
-                    );
-                }
-                None => {
-                    merged_extra.remove("command");
-                }
-            }
-        }
-
-        let mut config_dir = parsed_patch
-            .config_dir
-            .apply(existing_record.as_ref().and_then(|r| r.config_dir.clone()));
-
-        let mut shadow_home = parsed_patch
-            .shadow_home
-            .apply(existing_record.as_ref().and_then(|r| r.shadow_home.clone()));
-
-        let gcp_project = parsed_patch
-            .gcp_project
-            .apply(existing_record.as_ref().and_then(|r| r.gcp_project.clone()));
-
-        let gcp_location = parsed_patch.gcp_location.apply(
-            existing_record
-                .as_ref()
-                .and_then(|r| r.gcp_location.clone()),
-        );
-
-        let launch_args = match parsed_patch.launch_args {
-            FieldPatch::Keep => existing_record
-                .as_ref()
-                .map(|r| r.launch_args.clone())
-                .unwrap_or_default(),
-            FieldPatch::Clear => Vec::new(),
-            FieldPatch::Set(args) => args,
-        };
-        // Store launch arguments exclusively in `stored.launch_args` (never duplicating them into
-        // `extra["args"]`, which would concatenate duplicate subcommands such as `acp acp`).
-        if parsed_patch.args_updated || !launch_args.is_empty() {
-            merged_extra.remove("args");
-        }
-
-        let env = match parsed_patch.env {
-            FieldPatch::Keep => existing_record
-                .as_ref()
-                .map(|r| r.env.clone())
-                .unwrap_or_default(),
-            FieldPatch::Clear => BTreeMap::new(),
-            FieldPatch::Set(map) => map,
-        };
-
-        let extra_value = Value::Object(merged_extra);
-        let provider = detect_instance_provider(
-            &agent_id,
-            &instance_id,
-            extract_preset_id(&extra_value).as_deref(),
-            binary_path.as_deref(),
-            &extra_value,
-        );
-
-        // Auto-allocate Host-managed isolated directories under `<profileDir>/instances/<provider>/<slug>`
-        // when requested via `isolatedProfile: true`, Codex `useShadowHome: true`, or when switching
-        // Antigravity to non-personal auth modes / API keys without an explicit `configDir`.
-        if parsed_patch.isolated_profile == Some(true) && config_dir.is_none() {
-            config_dir = Some(
-                inner
-                    .deps
-                    .instance_auth
-                    .allocate_instance_dir(provider, &instance_id),
-            );
-        }
-        if parsed_patch.use_shadow_home == Some(true)
-            && provider == InstanceProviderKind::Codex
-            && shadow_home.is_none()
-        {
-            shadow_home = Some(
-                inner
-                    .deps
-                    .instance_auth
-                    .allocate_instance_dir(InstanceProviderKind::Codex, &instance_id),
-            );
-        }
-        if provider == InstanceProviderKind::Antigravity && config_dir.is_none() {
-            let auth_method = extra_value
-                .as_object()
-                .and_then(|o| o.get("authMethodId"))
-                .and_then(Value::as_str)
-                .map(str::trim);
-            let non_personal_mode = matches!(
-                auth_method,
-                Some("gemini-api-key" | "agent-platform" | "oauth-business")
-            );
-            let has_google_secret_key = secret_env_keys
-                .iter()
-                .any(|k| k == "GEMINI_API_KEY" || k == "GOOGLE_API_KEY")
-                || env
-                    .get("GEMINI_API_KEY")
-                    .is_some_and(|v| !v.trim().is_empty())
-                || env
-                    .get("GOOGLE_API_KEY")
-                    .is_some_and(|v| !v.trim().is_empty())
-                || secret_slot_id.is_some();
-            if non_personal_mode || has_google_secret_key {
-                config_dir = Some(
-                    inner
-                        .deps
-                        .instance_auth
-                        .allocate_instance_dir(InstanceProviderKind::Antigravity, &instance_id),
-                );
-            }
-        }
-
-        let default_model_id = parsed_patch.default_model_id.apply(
-            existing_record
-                .as_ref()
-                .and_then(|r| r.default_model_id.clone()),
-        );
-
-        let custom_models = match parsed_patch.custom_models {
-            FieldPatch::Keep => existing_record
-                .as_ref()
-                .map(|r| r.custom_models.clone())
-                .unwrap_or_default(),
-            FieldPatch::Clear => Vec::new(),
-            FieldPatch::Set(list) => list,
-        };
-
-        let hidden_models = match parsed_patch.hidden_models {
-            FieldPatch::Keep => existing_record
-                .as_ref()
-                .map(|r| r.hidden_models.clone())
-                .unwrap_or_default(),
-            FieldPatch::Clear => Vec::new(),
-            FieldPatch::Set(list) => list,
-        };
-
-        let record = StoredAgentInstanceConfig {
-            instance_id: instance_id.clone(),
-            agent_id: agent_id.clone(),
-            display_name,
-            enabled,
-            accent_color,
-            binary_path,
-            config_dir,
-            shadow_home,
-            gcp_project,
-            gcp_location,
-            launch_args,
-            env,
-            default_model_id,
-            custom_models,
-            hidden_models,
-            secret_slot_id,
-            secret_env_slot_id,
-            secret_env_keys,
-            extra: extra_value,
-        };
-
-        if let Some(slot) = instances.iter_mut().find(|i| i.instance_id == instance_id) {
-            *slot = record.clone();
-        } else {
-            instances.push(record.clone());
-        }
-        instances.sort_by(|a, b| {
-            a.agent_id
-                .cmp(&b.agent_id)
-                .then_with(|| a.instance_id.cmp(&b.instance_id))
-        });
-
-        let (save_res, _) = inner
-            .deps
-            .settings_store
-            .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &instances))
-            .map_err(|err| {
-                RpcError::new(
-                    ErrorCode::InternalError,
-                    format!("failed to persist agent configuration: {err}"),
-                )
-            })?;
-        save_res.map_err(|err| {
-            RpcError::new(
-                ErrorCode::InternalError,
-                format!("failed to serialize agent configuration: {err}"),
-            )
-        })?;
-
-        record
-    };
-
+    let stored = write::save(inner, parsed, None)?;
     let (launch_cfg, resolved_auth) = build_launch_config_with_auth(inner, &stored)?;
     adapter.invalidate_model_cache(Some(&launch_cfg));
     inner
@@ -1186,44 +750,14 @@ async fn reset_default_agent(
     slot: DefaultAgentSlot,
     adapter: &dyn AgentAdapter,
 ) -> RpcResult {
-    if inner.deps.scheduler.has_active_run_for_instance(slot.id) {
-        return Err(RpcError::new(
-            ErrorCode::Conflict,
-            format!("agent instance `{}` has active or queued runs", slot.id),
-        ));
-    }
-    let mut record = default_agent_record(slot);
-    {
-        let _lock = inner
-            .agent_config_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut records = load_stored_instances(inner)?;
-        if slot.enabled_by_default {
-            records.retain(|entry| entry.instance_id != slot.id);
-        } else {
-            // For optional slots this record also remembers that the slot was added.
-            let saved = records
-                .iter_mut()
-                .find(|entry| entry.instance_id == slot.id)
-                .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "默认实例尚未启用"))?;
-            record.enabled = saved.enabled;
-            *saved = record.clone();
-        }
-        let (saved, _) = inner
-            .deps
-            .settings_store
-            .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &records))
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
-        saved.map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
-    }
-
+    let record =
+        lifecycle::reset(inner, slot.id, None)?.unwrap_or_else(|| default_agent_record(slot));
     let (launch, auth) = build_launch_config_with_auth(inner, &record)?;
     adapter.invalidate_model_cache(Some(&launch));
     inner.deps.agent_usage.invalidate_instance(slot.id);
     let mut instance =
         build_probed_stored_option_inner(inner, adapter, &record, &launch, Some(auth)).await;
-    instance.customized = !slot.enabled_by_default;
+    instance.customized = slot.id.ends_with("-acp");
     attach_cached_version_info(inner, &mut instance);
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
@@ -1251,25 +785,6 @@ pub(crate) async fn delete_agent_instance_inner(
             format!("cannot delete built-in default agent instance `{instance_id}`"),
         ));
     }
-    if inner
-        .deps
-        .scheduler
-        .has_active_run_for_instance(instance_id)
-    {
-        return Err(RpcError::new(
-            ErrorCode::Conflict,
-            format!("agent instance `{instance_id}` has active or queued runs"),
-        ));
-    }
-
-    // Cancel any in-flight per-instance auth login before removing files/config.
-    inner
-        .deps
-        .instance_auth
-        .cancel_all_for_instance(instance_id)
-        .await;
-    inner.deps.agent_usage.invalidate_instance(instance_id);
-
     let removed = {
         let _lock = inner
             .agent_config_lock
@@ -1282,6 +797,10 @@ pub(crate) async fn delete_agent_instance_inner(
         else {
             return Ok((false, false));
         };
+        if catalog::is_default(&instances[pos]) {
+            return Err(catalog::invalid("默认实例只能重置，不能删除"));
+        }
+        lifecycle::ensure_idle(inner, instance_id)?;
         if remove_registry_files
             && let Some(installed) =
                 extract_installed_registry_info(&instances[pos].instance_id, &instances[pos].extra)
@@ -1314,48 +833,11 @@ pub(crate) async fn delete_agent_instance_inner(
             )
         })?;
 
+        lifecycle::retire(inner, &removed, &instances);
         removed
     };
-
+    inner.deps.agent_usage.invalidate_instance(instance_id);
     let mut removed_registry_files = false;
-    if let Some(slot_id) = removed.secret_slot_id.as_deref()
-        && let Err(err) = inner.deps.secret_store.delete_slot(slot_id)
-    {
-        warn!(
-            instance_id,
-            slot_id,
-            error = %err,
-            "failed to delete legacy apiKey secret slot for removed agent instance"
-        );
-    }
-    if let Some(slot_id) = removed.secret_env_slot_id.as_deref()
-        && let Err(err) = inner.deps.capability_secret_store.delete_slot(slot_id)
-    {
-        warn!(
-            instance_id,
-            slot_id,
-            error = %err,
-            "failed to delete secretEnv slot for removed agent instance"
-        );
-    }
-
-    for managed_dir in [
-        removed.config_dir.as_deref(),
-        removed.shadow_home.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Err(err) = remove_managed_instance_dir_safely(&inner.deps.profile_dir, managed_dir) {
-            warn!(
-                instance_id,
-                dir = %managed_dir.display(),
-                error = %err,
-                "failed to remove Host-managed isolated directory for deleted agent instance"
-            );
-        }
-    }
-
     if remove_registry_files
         && let Some(info) = extract_installed_registry_info(&removed.instance_id, &removed.extra)
     {
@@ -1404,19 +886,13 @@ pub(crate) async fn agent_auth_start(
         ));
     }
 
-    if DefaultAgentSlot::find(&instance_id).is_some() {
-        return Err(RpcError::new(
-            ErrorCode::InvalidParams,
-            "默认实例跟随主机 CLI，请在该主机管理 CLI 登录",
-        ));
-    }
-
     let (target, persisted_allocation) = {
         let _lock = inner
             .agent_config_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut instances = load_stored_instances(inner)?;
+        lifecycle::check_account(&instances, &instance_id)?;
         let existing_pos = instances
             .iter()
             .position(|item| item.instance_id == instance_id);
@@ -1581,19 +1057,13 @@ pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Va
         ));
     }
 
-    if DefaultAgentSlot::find(&instance_id).is_some() {
-        return Err(RpcError::new(
-            ErrorCode::InvalidParams,
-            "默认实例跟随主机 CLI，请在该主机管理 CLI 登录",
-        ));
-    }
-
     let target = {
         let _lock = inner
             .agent_config_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let instances = load_stored_instances(inner)?;
+        lifecycle::check_account(&instances, &instance_id)?;
         let record = instances
             .into_iter()
             .find(|item| item.instance_id == instance_id)
@@ -3184,6 +2654,16 @@ pub(crate) fn upsert_registry_installed_instance(
             .find(|item| item.instance_id == instance_id)
             .cloned();
 
+        if existing.as_ref().is_some_and(|record| {
+            extract_installed_registry_info(&record.instance_id, &record.extra)
+                .is_none_or(|info| info.registry_id != installed.registry_id)
+        }) {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "目录安装不能覆盖其他实例",
+            ));
+        }
+
         let display_name = requested_display_name
             .as_deref()
             .map(str::trim)
@@ -3337,7 +2817,9 @@ pub(crate) async fn collect_agent_instances(
 
     // Other registered adapters can provide an instance directly.
     for adapter in registry.list() {
-        if adapter.id() == ACP_ADAPTER_ID || configured_agents.contains(adapter.id()) {
+        if catalog::adapter_requires_instance(adapter.id())
+            || configured_agents.contains(adapter.id())
+        {
             continue;
         }
         let launch = default_launch_config(inner, adapter.id());
@@ -3499,7 +2981,7 @@ pub(crate) fn resolve_agent_instance(
         });
     }
 
-    if trimmed != ACP_ADAPTER_ID
+    if !catalog::adapter_requires_instance(trimmed)
         && DefaultAgentSlot::find(trimmed).is_none()
         && registry.contains(trimmed)
     {
@@ -3667,10 +3149,17 @@ async fn build_probed_stored_option_inner(
             stored.agent_id.as_str(),
             CLAUDE_ADAPTER_ID | CODEX_ADAPTER_ID | ACP_ADAPTER_ID
         );
-    let (mut option, detection) = if missing_default_cli || skip_ambient_probe {
+    let (mut option, detection) = if !stored.enabled || missing_default_cli || skip_ambient_probe {
         let detection = AgentDetection {
             available: false,
-            reason: Some("未检测到本机 CLI，请安装后重新探测".to_owned()),
+            reason: Some(
+                if stored.enabled {
+                    "未检测到本机 CLI，请安装后重新探测"
+                } else {
+                    "已停用"
+                }
+                .to_owned(),
+            ),
             ..AgentDetection::default()
         };
         let option = build_instance_option(
@@ -3721,6 +3210,7 @@ fn enrich_option_from_stored(
     resolved_binary_path: Option<String>,
     inspection: Option<&crate::capabilities::InstanceAuthInspection>,
 ) {
+    option.driver_kind = catalog::explicit_driver(stored).map(|d| d.kind.to_owned());
     option.enabled = stored.enabled;
     option.accent_color = stored.accent_color.clone();
     option.custom_models = stored.custom_models.clone();
@@ -3733,7 +3223,7 @@ fn enrich_option_from_stored(
             .map(|p| p.id)
     });
 
-    let is_builtin = DefaultAgentSlot::find(&stored.instance_id).is_some();
+    let is_builtin = catalog::is_default(stored);
     option.customized = true;
     if let Some(info) = registry_info {
         option.origin = Some(AgentInstanceOrigin::Registry);
@@ -3777,7 +3267,7 @@ fn enrich_option_from_stored(
         option.can_sign_out = auth.can_sign_out;
     }
 
-    if is_builtin {
+    if is_builtin && stored.config_dir.is_none() && stored.shadow_home.is_none() {
         option.can_sign_in = false;
         option.can_sign_out = false;
     }
@@ -3791,8 +3281,10 @@ async fn probe_adapter_option_with_detection(
     default_model_id: Option<String>,
     launch_cfg: &AgentLaunchConfig,
 ) -> (AgentInstanceOption, AgentDetection) {
-    let (det_res, models_res) =
-        tokio::join!(adapter.detect(launch_cfg), adapter.list_models(launch_cfg));
+    let (det_res, models_res) = tokio::join!(
+        adapter.detect(launch_cfg),
+        adapter.passive_models(launch_cfg)
+    );
     let detection = match det_res {
         Ok(det) => det,
         Err(err) => AgentDetection {
@@ -4025,6 +3517,9 @@ fn default_agent_record(slot: DefaultAgentSlot) -> StoredAgentInstanceConfig {
 }
 
 fn effective_agent_record(stored: StoredAgentInstanceConfig) -> StoredAgentInstanceConfig {
+    if catalog::explicit_driver(&stored).is_some() {
+        return stored;
+    }
     let Some(slot) = DefaultAgentSlot::find(&stored.instance_id) else {
         return stored;
     };
@@ -4704,6 +4199,7 @@ mod tests {
         windows: Vec<AgentUsageWindow>,
     ) -> AgentInstanceOption {
         AgentInstanceOption {
+            driver_kind: None,
             id: id.to_owned(),
             agent_id: if id == "claude" {
                 "claude".to_owned()
@@ -4878,3 +4374,11 @@ mod tests {
         );
     }
 }
+
+pub(crate) mod catalog;
+mod command;
+mod write;
+
+pub(crate) mod lifecycle;
+
+pub(crate) mod prepared;

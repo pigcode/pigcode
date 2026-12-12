@@ -369,6 +369,10 @@ abstract final class DesktopOnlyRpcMethods {
     'subagent.list',
     'subagent.upsert',
     'subagent.delete',
+    'agent.catalog',
+    'agent.create',
+    'agent.reset',
+    'acp.registry.prepare',
   ];
 }
 

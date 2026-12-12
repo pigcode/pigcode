@@ -723,7 +723,7 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
     );
 
     let invalid = call_err(&fixture.dispatcher, desktop_only::AGENT_CONFIGURE,
-        Some(json!({"instanceId":"claude","agentId":"claude","config":{"env":{"FOO_FLAG":"enabled"}}}))).await;
+        Some(json!({"instanceId":"claude","agentId":"claude","config":{"serverPassword":"not-a-claude-setting"}}))).await;
     assert_eq!(invalid, ErrorCode::InvalidParams);
 
     // Partial patch setting ONLY `enabled: false` must preserve all other fields losslessly!
@@ -3287,4 +3287,290 @@ async fn upgrade_preserves_implicit_antigravity_without_resurrecting_reset_or_di
     assert_eq!(saved.display_name, "留作备用");
     assert!(old.next().is_none());
     host.shutdown().await;
+}
+
+#[tokio::test]
+async fn catalog_offers_supported_types_without_creating_instances() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let reply: Value = call_ok(&fixture.dispatcher, "agent.catalog", None).await;
+    let drivers = reply["drivers"].as_array().expect("host driver catalog");
+    assert_eq!(drivers[0]["driverKind"], "codex");
+    assert_eq!(drivers[1]["driverKind"], "claudeAgent");
+    assert_eq!(drivers[1]["defaultInstanceId"], "claude");
+    let agy = drivers
+        .iter()
+        .find(|d| d["driverKind"] == "antigravity")
+        .unwrap();
+    assert_eq!(agy["enabledByDefault"], false);
+    assert!(
+        agy["authModes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "oauth-business")
+    );
+    assert!(drivers.iter().all(|d| d["driverKind"] != "goose"));
+    assert_eq!(reply["reservedInstanceIds"], json!(["claude", "codex"]));
+    let list: AgentListResult = call_ok(&fixture.dispatcher, "agent.list", None).await;
+    assert_eq!(list.instances.len(), 2);
+    assert_eq!(
+        pigcode_protocol::methods::authorize_method(DeviceRole::Mobile, "agent.catalog"),
+        Err(ErrorCode::Forbidden)
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn create_is_atomic_idempotent_and_keeps_disabled_identifiers_reserved() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let command = |key: &str, id: &str| {
+        json!({
+            "commandId":key, "driverKind":"codex","instanceId":id,
+            "displayName":"研发","accentColor":"#2468ce","source":{"kind":"builtin"},
+            "config":{"launchArgs":["--example","value with space"],"secretEnv":{"TEST_CREDENTIAL":"private-test-value"}}
+        })
+    };
+    let create = |params| {
+        fixture.dispatcher.dispatch_local(RpcRequest::new(
+            Uuid::new_v4().to_string(),
+            "agent.create",
+            Some(params),
+        ))
+    };
+    let first = command("create-a", "codex_2");
+    let second = command("create-b", "codex_2");
+    let (a, b) = tokio::join!(create(first.clone()), create(second.clone()));
+    let (winner, reply, conflict) = match (a, b) {
+        (RpcMessage::Success(ok), RpcMessage::Failure(err)) => (first, ok.result, err.error.code),
+        (RpcMessage::Failure(err), RpcMessage::Success(ok)) => (second, ok.result, err.error.code),
+        pair => panic!("expected one winner, got {pair:?}"),
+    };
+    assert_eq!(conflict, ErrorCode::Conflict);
+    assert_eq!(reply["instanceId"], "codex_2");
+    let again: Value = call_ok(&fixture.dispatcher, "agent.create", Some(winner.clone())).await;
+    assert_eq!(again, reply);
+    let mut changed = winner.clone();
+    changed["config"]["secretEnv"]["TEST_CREDENTIAL"] = json!("new-value");
+    assert_eq!(
+        call_err(&fixture.dispatcher, "agent.create", Some(changed)).await,
+        ErrorCode::CommandIdConflict
+    );
+    let _: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        "agent.configure",
+        Some(json!({
+            "instanceId":"codex_2","agentId":"codex","config":{"enabled":false}
+        })),
+    )
+    .await;
+    for id in ["codex", "codex_2", "Codex_2"] {
+        assert_eq!(
+            call_err(
+                &fixture.dispatcher,
+                "agent.create",
+                Some(command("duplicate", id))
+            )
+            .await,
+            ErrorCode::Conflict
+        );
+    }
+    for id in ["", "7bad", "_bad", "bad.id", &"a".repeat(65)] {
+        assert_eq!(
+            call_err(
+                &fixture.dispatcher,
+                "agent.create",
+                Some(command("invalid", id))
+            )
+            .await,
+            ErrorCode::InvalidParams
+        );
+    }
+    let list: AgentListResult = call_ok(&fixture.dispatcher, "agent.list", None).await;
+    let extra = list.instances.iter().find(|a| a.id == "codex_2").unwrap();
+    assert_eq!(extra.display_name, "研发");
+    assert_eq!(extra.accent_color.as_deref(), Some("#2468CE"));
+    assert!(!extra.enabled);
+    assert_eq!(
+        extra.config_summary.as_ref().unwrap().args,
+        ["--example", "value with space"]
+    );
+    assert_eq!(
+        extra.config_summary.as_ref().unwrap().secret_env_keys,
+        ["TEST_CREDENTIAL"]
+    );
+    let settings = fs::read_to_string(fixture.settings_store.path()).unwrap();
+    assert!(!settings.contains("private-test-value"));
+    assert!(
+        !serde_json::to_string(&list)
+            .unwrap()
+            .contains("private-test-value")
+    );
+    assert_eq!(
+        pigcode_protocol::methods::authorize_method(DeviceRole::Mobile, "agent.create"),
+        Err(ErrorCode::Forbidden)
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn optional_identity_is_not_forced_and_reset_only_hides_its_default() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let create = |id: &str| {
+        json!({"commandId":format!("add-{id}"),"driverKind":"antigravity","source":{"kind":"builtin"},
+        "instanceId":id,"config":{"authMethodId":"oauth-business","gcpProject":"test","gcpLocation":"us-central1",
+        "binaryPath":fixture.bin_dir.join("missing-agy")}})
+    };
+    let _: Value = call_ok(
+        &fixture.dispatcher,
+        "agent.create",
+        Some(create("antigravity_work")),
+    )
+    .await;
+    let first: AgentListResult = call_ok(&fixture.dispatcher, "agent.list", None).await;
+    assert!(!first.instances.iter().any(|row| row.id == "antigravity"));
+    let _: Value = call_ok(
+        &fixture.dispatcher,
+        "agent.create",
+        Some(create("antigravity")),
+    )
+    .await;
+    let both: AgentListResult = call_ok(&fixture.dispatcher, "agent.list", None).await;
+    let default = both
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity")
+        .unwrap();
+    assert_eq!(default.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+    let summary = default.config_summary.as_ref().unwrap();
+    assert_eq!(summary.auth_method_id.as_deref(), Some("oauth-business"));
+    assert_eq!(summary.gcp_project.as_deref(), Some("test"));
+    assert_eq!(summary.args, ["acp"]);
+    assert!(summary.config_dir.is_some());
+    assert!(default.can_sign_in);
+    let work = both
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity_work")
+        .unwrap();
+    assert_eq!(work.origin, Some(AgentInstanceOrigin::Custom));
+    assert_ne!(
+        summary.config_dir,
+        work.config_summary.as_ref().unwrap().config_dir
+    );
+    let reset = |id: &str| json!({"commandId":format!("reset-{id}"),"instanceId":id});
+    assert_eq!(
+        call_err(
+            &fixture.dispatcher,
+            "agent.reset",
+            Some(reset("antigravity_work"))
+        )
+        .await,
+        ErrorCode::InvalidParams
+    );
+    let ack: Value = call_ok(
+        &fixture.dispatcher,
+        "agent.reset",
+        Some(reset("antigravity")),
+    )
+    .await;
+    assert_eq!(ack["visible"], false);
+    let replay: Value = call_ok(
+        &fixture.dispatcher,
+        "agent.reset",
+        Some(reset("antigravity")),
+    )
+    .await;
+    assert_eq!(ack, replay);
+    let after: AgentListResult = call_ok(&fixture.dispatcher, "agent.list", None).await;
+    assert!(!after.instances.iter().any(|row| row.id == "antigravity"));
+    assert_eq!(
+        after
+            .instances
+            .iter()
+            .find(|i| i.id == "antigravity_work")
+            .unwrap()
+            .config_summary,
+        work.config_summary
+    );
+    assert_eq!(
+        pigcode_protocol::methods::authorize_method(DeviceRole::Mobile, "agent.reset"),
+        Err(ErrorCode::Forbidden)
+    );
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_party_acp_flavors_and_local_arguments_survive_without_implicit_sessions() {
+    let f = Rfc06Fixture::new(None).await;
+    let binary = f.bin_dir.join("record-arguments");
+    let calls = f.bin_dir.join("calls");
+    write_executable(
+        &binary,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "kiro-cli 3.0.0"; exit 0; fi
+echo "$@" >> '{}'
+exit 1
+"#,
+            calls.display()
+        ),
+    );
+    for (kind, args) in [
+        (
+            "kiro",
+            vec!["acp", "--agent-engine=v3", "--auth-method=cli"],
+        ),
+        ("fx", vec!["acp"]),
+        ("acpRegistry", vec!["--name", "A B", "", "'one'"]),
+    ] {
+        let local = kind == "acpRegistry";
+        let id = if local { "opencode" } else { kind };
+        let mut config = json!({"binaryPath":binary});
+        if local {
+            config["args"] = json!(args);
+        }
+        let _: Value = call_ok(
+            &f.dispatcher,
+            "agent.create",
+            Some(json!({
+                "commandId":format!("add-{id}"),"driverKind":kind,"instanceId":id,
+                "source":{"kind":if local{"local"}else{"builtin"}},"config":config
+            })),
+        )
+        .await;
+        let listed: Value = call_ok(&f.dispatcher, "agent.list", None).await;
+        let row = listed["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        assert_eq!(
+            row["origin"],
+            if local { "custom" } else { "builtin-default" }
+        );
+        assert_eq!(row["configSummary"]["args"], json!(args));
+        assert_eq!(row["driverKind"], kind);
+        assert!(!calls.exists(), "passive list must not start a session");
+        if local {
+            let _: Value = call_ok(
+                &f.dispatcher,
+                "agent.delete",
+                Some(json!({"instanceId":id,"removeRegistryFiles":false})),
+            )
+            .await;
+        } else {
+            assert_eq!(
+                call_err(
+                    &f.dispatcher,
+                    "agent.delete",
+                    Some(json!({"instanceId":id,"removeRegistryFiles":false}))
+                )
+                .await,
+                ErrorCode::InvalidParams
+            );
+        }
+    }
+    f.shutdown().await;
 }

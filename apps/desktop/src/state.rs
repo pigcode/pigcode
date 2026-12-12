@@ -3447,6 +3447,7 @@ impl SettingsState {
         );
         let sample_registry = vec![
             AcpRegistryEntry {
+                license: None,
                 id: "codex-acp".into(),
                 name: "Codex".into(),
                 version: "0.9.4".into(),
@@ -3460,6 +3461,7 @@ impl SettingsState {
                 local_cli_detected: true,
             },
             AcpRegistryEntry {
+                license: None,
                 id: "claude-agent-acp".into(),
                 name: "Claude Code".into(),
                 version: "0.14.2".into(),
@@ -3474,6 +3476,7 @@ impl SettingsState {
                 local_cli_detected: false,
             },
             AcpRegistryEntry {
+                license: None,
                 id: "kiro-cli".into(),
                 name: "Kiro".into(),
                 version: "0.8.0".into(),
@@ -3487,6 +3490,7 @@ impl SettingsState {
                 local_cli_detected: false,
             },
             AcpRegistryEntry {
+                license: None,
                 id: "goose-acp".into(),
                 name: "Goose".into(),
                 version: "1.3.0".into(),
@@ -8849,6 +8853,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
     ];
     vec![
         AgentInstanceOption {
+            driver_kind: None,
             id: "claude".into(),
             agent_id: "claude".into(),
             display_name: "Claude Code".into(),
@@ -8899,6 +8904,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             usage_limits: Some(sample_agent_usage_limits("claude")),
         },
         AgentInstanceOption {
+            driver_kind: None,
             id: "claude-glm".into(),
             agent_id: "claude".into(),
             display_name: "Claude · GLM".into(),
@@ -8949,6 +8955,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             usage_limits: Some(sample_agent_usage_limits("claude-glm")),
         },
         AgentInstanceOption {
+            driver_kind: None,
             id: "codex".into(),
             agent_id: "acp".into(),
             display_name: "Codex".into(),
@@ -8992,6 +8999,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             usage_limits: Some(sample_agent_usage_limits("codex")),
         },
         AgentInstanceOption {
+            driver_kind: None,
             id: "antigravity".into(),
             agent_id: "acp".into(),
             display_name: "Antigravity".into(),
@@ -9077,6 +9085,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             usage_limits: Some(sample_agent_usage_limits("antigravity")),
         },
         AgentInstanceOption {
+            driver_kind: None,
             id: "opencode".into(),
             agent_id: "acp".into(),
             display_name: "OpenCode".into(),
@@ -9176,6 +9185,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             usage_limits: Some(sample_agent_usage_limits("opencode")),
         },
         AgentInstanceOption {
+            driver_kind: None,
             id: "opencode-company".into(),
             agent_id: "acp".into(),
             display_name: "OpenCode · 公司".into(),

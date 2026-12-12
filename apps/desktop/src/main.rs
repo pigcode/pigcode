@@ -14600,6 +14600,7 @@ new file mode 100644
         use std::collections::HashMap;
 
         let make_claude = |id: &str, auth_summary: &str| AgentInstanceOption {
+            driver_kind: None,
             id: id.into(),
             agent_id: "claude".into(),
             display_name: "Claude Code".into(),
@@ -15706,6 +15707,7 @@ new file mode 100644
         live.open_add_agent_wizard();
         live.settings.acp_registry_entries = vec![
             AcpRegistryEntry {
+                license: None,
                 id: "unsupported-agent".into(),
                 name: "Unsupported Agent".into(),
                 version: String::new(),
@@ -15719,6 +15721,7 @@ new file mode 100644
                 local_cli_detected: false,
             },
             AcpRegistryEntry {
+                license: None,
                 id: "goose".into(),
                 name: "Goose".into(),
                 version: "1.0.0".into(),

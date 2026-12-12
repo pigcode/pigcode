@@ -393,6 +393,7 @@ pub(crate) async fn acp_registry_install(
         ));
     };
 
+    let _permit = inner.prepared_agents.installing.lock().await;
     let installed = inner
         .deps
         .acp_registry

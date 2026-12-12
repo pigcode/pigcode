@@ -248,6 +248,8 @@ struct RawRegistryAgent {
     #[serde(default)]
     homepage: Option<String>,
     #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
     distribution: RawDistribution,
 }
 
@@ -474,6 +476,7 @@ impl AcpRegistryManager {
                     description: agent.description,
                     repository: clean_opt(agent.repository),
                     homepage: clean_opt(agent.homepage),
+                    license: clean_opt(agent.license),
                     distribution_kind,
                     installed_instance_id,
                     installed_version,

@@ -259,7 +259,7 @@ pub(crate) async fn handle_thread_draft_options(
             } else {
                 let (det_res, models_res) = tokio::join!(
                     adapter.detect(&cfg.launch_config),
-                    adapter.list_models(&cfg.launch_config)
+                    adapter.passive_models(&cfg.launch_config)
                 );
                 let detection = match det_res {
                     Ok(det) => det,
@@ -316,6 +316,12 @@ pub(crate) async fn handle_thread_draft_options(
                 default_model_id,
             );
             option.accent_color = cfg.accent_color;
+            option.driver_kind = cfg
+                .launch_config
+                .extra
+                .get("driverKind")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             option.preset_id = cfg.preset_id;
             option.auth_state = crate::capabilities::instance_auth::cli_account_state(
                 cfg.auth_state,
@@ -324,6 +330,7 @@ pub(crate) async fn handle_thread_draft_options(
             option.for_role(DeviceRole::Mobile)
         } else {
             AgentInstanceOption {
+                driver_kind: None,
                 id: cfg.id.clone(),
                 agent_id: cfg.agent_id.clone(),
                 display_name: cfg.display_name.unwrap_or(cfg.agent_id),

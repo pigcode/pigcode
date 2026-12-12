@@ -443,7 +443,12 @@ pub async fn detect_acp_agent(
         }
     };
 
-    let version = probe_binary_version(&resolved, version_timeout).await;
+    let version = if config.extra.get("driverKind").and_then(Value::as_str) == Some("acpRegistry") {
+        // A local command can be arbitrary software, even when called with --version.
+        None
+    } else {
+        probe_binary_version(&resolved, version_timeout).await
+    };
     AgentDetection {
         available: true,
         version,

@@ -362,6 +362,19 @@ impl AgentSecretStore {
         }
     }
 
+    /// Command payloads can contain user credentials. Do not put an unkeyed
+    /// digest of them in command receipts or settings.
+    pub(crate) fn command_fingerprint(&self, method: &str, payload: &[u8]) -> String {
+        use ring::hmac;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.master_key.as_bytes());
+        let mut context = hmac::Context::with_key(&key);
+        context.update(b"pigcode.agent-command.v1");
+        context.update(method.as_bytes());
+        context.update(&[0]);
+        context.update(payload);
+        hex::encode(context.sign().as_ref())
+    }
+
     /// Returns `<profileDir>/agents/.secrets`.
     #[must_use]
     pub fn secrets_dir(&self) -> &Path {
