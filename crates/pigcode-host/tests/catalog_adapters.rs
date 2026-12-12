@@ -322,40 +322,10 @@ async fn real_opencode_v1_uses_the_legacy_service_protocol_in_a_private_home() {
 }
 
 async fn exercise_cli(var: &str, v2: bool) {
-    use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
-    use hyper::{Request, Response, body::Incoming, service::service_fn};
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("workspace");
     std::fs::create_dir(&cwd).unwrap();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        while let Ok((io, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let handler = service_fn(|req: Request<Incoming>| async move {
-                    let _result = req.into_body().collect().await.unwrap();
-                    let mut data = String::new();
-                    for piece in ["Pigcode ", "QA reply", ""] {
-                        let response = json!({"id":"qa","object":"chat.completion.chunk","created":100,"model":"demo","choices":[{"index":0,"delta":{"role":"assistant","content":piece},"finish_reason":if piece.is_empty(){Some("stop")}else{None}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
-                        data.push_str(&format!("data: {response}\n\n"));
-                    }
-                    data.push_str("data: [DONE]\n\n");
-                    Ok::<_, std::convert::Infallible>(
-                        Response::builder()
-                            .header("content-type", "text/event-stream")
-                            .body(Full::new(Bytes::from(data)))
-                            .unwrap(),
-                    )
-                });
-                let _result = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(io), handler)
-                    .await;
-            });
-        }
-    });
+    let (port, server) = test_model_endpoint().await;
     let settings = json!({"providers":{"qa":{"name":"QA","package":"@ai-sdk/openai-compatible",
         "settings":{"apiKey":"placeholder","baseURL":format!("http://127.0.0.1:{port}/v1")},
         "models":{"demo":{"name":"Mock Model","limit":{"context":16000,"output":2400}}}}}});
@@ -396,32 +366,7 @@ async fn exercise_cli(var: &str, v2: bool) {
         .filter(|s| !matches!(s.as_str(), "PATH" | "TMPDIR" | "SystemRoot" | "SYSTEMROOT"))
         .collect();
     let adapter = OpenCodeAdapter::default();
-    let models = adapter.list_models(&launch).await.unwrap();
-    assert!(
-        models.iter().any(|m| m.id == "qa/demo"),
-        "mock model missing among {} entries",
-        models.len()
-    );
-    let mut req = session(launch, &cwd);
-    for _ in 0..2 {
-        let handle = adapter.create_session(req.clone()).await.unwrap();
-        if req.resume_native_session_id.is_some() {
-            assert_eq!(req.resume_native_session_id, handle.native_session_id)
-        }
-        let (_controller, cancel) = CancelSignal::channel();
-        let sink = Arc::new(Recorder::default());
-        let result = tokio::time::timeout(
-            Duration::from_secs(35),
-            adapter.send(turn(&req, handle.session_id.clone(), cancel), sink),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(result.final_text.as_deref(), Some("Pigcode QA reply"));
-        assert_eq!(result.usage.unwrap().output_tokens, 2);
-        req.resume_native_session_id = handle.native_session_id;
-        adapter.dispose(&handle.session_id).await.unwrap();
-    }
+    verify_two_turns(&adapter, launch, &cwd).await;
     server.abort();
 }
 
@@ -489,4 +434,188 @@ async fn cancelling_an_opencode_turn_interrupts_only_the_matching_run() {
     );
     adapter.dispose(&id).await.unwrap();
     task.abort();
+}
+
+async fn test_model_endpoint() -> (u16, tokio::task::JoinHandle<()>) {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, body::Incoming, service::service_fn};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((io, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let handler = service_fn(|req: Request<Incoming>| async move {
+                    let raw = req.into_body().collect().await.unwrap().to_bytes();
+                    let prompt: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                    let messages = prompt["messages"].as_array().cloned().unwrap_or_default();
+                    let ask_write = messages.iter().any(|m| {
+                        m["role"] == "user" && m["content"].to_string().contains("qa-deny-write")
+                    }) && !messages.iter().any(|m| m["role"] == "tool");
+                    let mut data = String::new();
+                    for piece in if ask_write {
+                        vec!["call", ""]
+                    } else {
+                        vec!["Pigcode ", "QA reply", ""]
+                    } {
+                        let delta = if ask_write {
+                            if piece.is_empty() {
+                                json!({})
+                            } else {
+                                let args=json!({"path":"must-not-be-created.txt","content":"test denied"}).to_string();
+                                json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_QA","type":"function","function":{"name":"write","arguments":args}}]})
+                            }
+                        } else {
+                            json!({"role":"assistant","content":piece})
+                        };
+                        let finish = if piece.is_empty() {
+                            Some(if ask_write { "tool_calls" } else { "stop" })
+                        } else {
+                            None
+                        };
+                        let response = json!({"id":"qa","object":"chat.completion.chunk","created":100,"model":"demo","choices":[{"index":0,"delta":delta,"finish_reason":finish}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
+                        data.push_str(&format!("data: {response}\n\n"));
+                    }
+                    data.push_str("data: [DONE]\n\n");
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(data)))
+                            .unwrap(),
+                    )
+                });
+                let _result = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(io), handler)
+                    .await;
+            });
+        }
+    });
+    (port, server)
+}
+async fn verify_two_turns(adapter: &dyn AgentAdapter, launch: AgentLaunchConfig, cwd: &Path) {
+    let models = adapter.list_models(&launch).await.unwrap();
+    assert!(
+        models.iter().any(|m| m.id == "qa/demo"),
+        "mock model missing among {} entries",
+        models.len()
+    );
+    let mut req = session(launch, cwd);
+    for _ in 0..2 {
+        let handle = adapter.create_session(req.clone()).await.unwrap();
+        if req.resume_native_session_id.is_some() {
+            assert_eq!(req.resume_native_session_id, handle.native_session_id)
+        }
+        let (_controller, cancel) = CancelSignal::channel();
+        let sink = Arc::new(Recorder::default());
+        let result = tokio::time::timeout(
+            Duration::from_secs(35),
+            adapter.send(turn(&req, handle.session_id.clone(), cancel), sink),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.final_text.as_deref(), Some("Pigcode QA reply"));
+        assert_eq!(result.usage.unwrap().output_tokens, 2);
+        req.resume_native_session_id = handle.native_session_id;
+        adapter.dispose(&handle.session_id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "set PIGCODE_TEST_PI_BIN to a Pi 0.84.3+ executable"]
+async fn real_pi_rpc_loads_available_models_streams_and_reopens_the_same_session() {
+    use pigcode_host::agents::pi::PiAdapter;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let home = root.path().join("home");
+    let pi = home.join("pi");
+    std::fs::create_dir_all(&pi).unwrap();
+    let (port, server) = test_model_endpoint().await;
+    let config = json!({"providers":{"qa":{"baseUrl":format!("http://127.0.0.1:{port}/v1"),"api":"openai-completions",
+        "apiKey":"placeholder","models":[{"id":"demo","name":"Mock Model","contextWindow":16000,"maxTokens":2400}]}}});
+    std::fs::write(pi.join("models.json"), config.to_string()).unwrap();
+    let mut launch = AgentLaunchConfig {
+        instance_id: Some("pi_work".into()),
+        profile_dir: Some(root.path().to_owned()),
+        binary_path: Some(std::env::var_os("PIGCODE_TEST_PI_BIN").unwrap().into()),
+        ..Default::default()
+    };
+    launch
+        .env
+        .insert("HOME".into(), home.to_string_lossy().into());
+    launch
+        .env
+        .insert("PI_CODING_AGENT_DIR".into(), pi.to_string_lossy().into());
+    launch
+        .env
+        .insert("PI_SKIP_VERSION_CHECK".into(), "1".into());
+    launch.env.insert("PI_OFFLINE".into(), "1".into());
+    launch.env_remove = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|s| !matches!(s.as_str(), "PATH" | "TMPDIR" | "SystemRoot" | "SYSTEMROOT"))
+        .collect();
+    let adapter = PiAdapter::default();
+    assert!(adapter.detect(&launch).await.unwrap().available);
+    verify_two_turns(&adapter, launch.clone(), &cwd).await;
+    let request = session(launch, &cwd);
+    let handle = adapter.create_session(request.clone()).await.unwrap();
+    let (_c, signal) = CancelSignal::channel();
+    let mut req = turn(&request, handle.session_id.clone(), signal);
+    req.prompt = "qa-deny-write".into();
+    let counter = Arc::new(DenyTool::default());
+    req.interactions = counter.clone();
+    let sink = Arc::new(Recorder::default());
+    let result = tokio::time::timeout(Duration::from_secs(15), adapter.send(req, sink))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.final_text.as_deref(), Some("Pigcode QA reply"));
+    assert_eq!(counter.0.lock().unwrap().as_slice(), ["write"]);
+    assert!(!cwd.join("must-not-be-created.txt").exists());
+    adapter.dispose(&handle.session_id).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn pi_rejects_launch_parameters_that_take_over_session_or_transport() {
+    use pigcode_host::agents::pi::PiAdapter;
+    let adapter = PiAdapter::default();
+    let cwd = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["--session", "a.jsonl"],
+        vec!["--mode=text"],
+        vec!["--provider", "example"],
+        vec!["-c"],
+        vec!["--tools", "bash"],
+    ] {
+        let cfg = AgentLaunchConfig {
+            launch_args: args.into_iter().map(str::to_owned).collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            adapter.create_session(session(cfg, cwd.path())).await,
+            Err(AgentError::InvalidConfig { .. })
+        ));
+    }
+}
+
+#[derive(Default)]
+struct DenyTool(Mutex<Vec<String>>);
+impl AgentInteractionHandler for DenyTool {
+    fn request_approval<'a>(
+        &'a self,
+        request: ApprovalRequest,
+    ) -> BoxFuture<'a, Result<ApprovalResolution, AgentError>> {
+        self.0.lock().unwrap().push(request.payload.tool_name);
+        Box::pin(async { Ok(ApprovalResolution::denied("declined")) })
+    }
+    fn request_question<'a>(
+        &'a self,
+        _: QuestionRequest,
+    ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>> {
+        Box::pin(async { Ok(QuestionResolution::cancelled("declined")) })
+    }
 }

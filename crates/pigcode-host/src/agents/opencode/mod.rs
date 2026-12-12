@@ -12,9 +12,9 @@ pub(crate) use api::validate_url;
 use api::{Service, external, problem};
 use hyper::Method;
 use pigcode_protocol::{AgentModelOption, ModelEffortOption, PermissionMode, RunId};
+use runtime::{Fingerprint, fingerprint};
 use runtime::{ManagedChild, Sessions};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::sync::Weak;
 use std::{
     collections::HashMap,
@@ -25,7 +25,6 @@ use std::{
 
 type ServerEntry = Arc<tokio::sync::Mutex<Weak<Service>>>;
 
-type Fingerprint = [u8; 32];
 type ModelCache = HashMap<Fingerprint, (Instant, Vec<AgentModelOption>)>;
 
 #[derive(Default)]
@@ -41,19 +40,6 @@ struct OpenSession {
     id: String,
     cwd: PathBuf,
     policy: Mutex<ExecutionPolicySnapshot>,
-}
-
-fn fingerprint(config: &AgentLaunchConfig) -> Fingerprint {
-    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(config).unwrap_or_default());
-    let mut hash = Sha256::new();
-    hash.update(&*bytes);
-    if let Some(fp) = &config.account_fingerprint {
-        hash.update(fp.as_bytes());
-    }
-    if let Some(path) = &config.effective_path {
-        hash.update(path.as_encoded_bytes());
-    }
-    hash.finalize().into()
 }
 
 fn valid_segment(s: &str) -> bool {

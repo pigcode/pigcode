@@ -221,3 +221,105 @@ impl Drop for TurnGuard<'_> {
             .take();
     }
 }
+
+/// Bounded, cancellation-safe JSON-lines transport shared by RPC subprocesses.
+/// The child is owned by the connection. Closing the connection reaps it.
+pub(super) struct JsonLines {
+    _process: ManagedChild,
+    writer: tokio::process::ChildStdin,
+    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
+    partial: Vec<u8>,
+}
+
+pub(super) fn protocol(message: impl Into<String>) -> AgentError {
+    AgentError::Protocol {
+        code: None,
+        message: message.into(),
+    }
+}
+
+impl JsonLines {
+    pub fn open(
+        mut command: Command,
+        tree: Option<&ProcessTreeRegistry>,
+        driver: &str,
+        instance: Option<&str>,
+    ) -> Result<Self, AgentError> {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut process = ManagedChild::spawn(command, tree, driver, instance)?;
+        let writer = process
+            .child
+            .stdin
+            .take()
+            .ok_or_else(|| protocol("无法写入 Agent 输入流"))?;
+        let reader = process
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| protocol("无法读取 Agent 输出流"))?;
+        Ok(Self {
+            _process: process,
+            writer,
+            reader: tokio::io::BufReader::new(reader),
+            partial: Vec::new(),
+        })
+    }
+
+    pub async fn send(&mut self, value: &serde_json::Value) -> Result<(), AgentError> {
+        use tokio::io::AsyncWriteExt;
+        let mut data = serde_json::to_vec(value).map_err(|_| protocol("无法编码 Agent 请求"))?;
+        data.push(b'\n');
+        timeout(Duration::from_secs(15), self.writer.write_all(&data))
+            .await
+            .map_err(|_| AgentError::Timeout {
+                message: "Agent 未读取请求".into(),
+            })?
+            .map_err(|_| protocol("Agent 输入流已关闭"))
+    }
+
+    pub async fn read(&mut self) -> Result<serde_json::Value, AgentError> {
+        use tokio::io::AsyncBufReadExt;
+        loop {
+            let bytes = self
+                .reader
+                .fill_buf()
+                .await
+                .map_err(|_| protocol("读取 Agent 响应失败"))?;
+            if bytes.is_empty() {
+                return Err(protocol("Agent 进程提前退出"));
+            }
+            let size = memchr::memchr(b'\n', bytes).map_or(bytes.len(), |n| n + 1);
+            if self.partial.len() + size > 16 * 1024 * 1024 {
+                return Err(protocol("Agent 响应超出单帧限制"));
+            }
+            self.partial.extend_from_slice(&bytes[..size]);
+            self.reader.consume(size);
+            if self.partial.last() != Some(&b'\n') {
+                continue;
+            }
+            if self.partial.iter().all(u8::is_ascii_whitespace) {
+                self.partial.clear();
+                continue;
+            }
+            let result = serde_json::from_slice(&self.partial)
+                .map_err(|_| protocol("Agent 响应不是有效的 JSON 行"));
+            self.partial.clear();
+            return result;
+        }
+    }
+}
+
+use sha2::{Digest, Sha256};
+pub(super) type Fingerprint = [u8; 32];
+pub(super) fn fingerprint(config: &AgentLaunchConfig) -> Fingerprint {
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(config).unwrap_or_default());
+    let mut hash = Sha256::new();
+    hash.update(&*bytes);
+    if let Some(fp) = &config.account_fingerprint {
+        hash.update(fp.as_bytes());
+    }
+    if let Some(path) = &config.effective_path {
+        hash.update(path.as_encoded_bytes());
+    }
+    hash.finalize().into()
+}

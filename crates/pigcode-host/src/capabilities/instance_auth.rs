@@ -899,6 +899,15 @@ impl InstanceAuthManager {
             }
             InstanceProviderKind::Other => {
                 env.extend(user_env);
+                if input.agent_id == "pi"
+                    && let Some(dir) = input.config_dir
+                {
+                    ensure_private_dir(dir)?;
+                    env.insert(
+                        "PI_CODING_AGENT_DIR".into(),
+                        dir.to_string_lossy().into_owned(),
+                    );
+                }
                 let has_secrets = !input.secret_env.is_empty()
                     || input.legacy_api_key.is_some_and(|v| !v.trim().is_empty());
                 InstanceAuthInspection {

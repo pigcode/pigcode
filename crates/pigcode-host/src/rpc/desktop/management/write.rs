@@ -240,6 +240,10 @@ pub(super) fn save(
         FieldPatch::Clear => Vec::new(),
         FieldPatch::Set(args) => args,
     };
+    if agent_id == "pi" {
+        crate::agents::pi::validate_args(&launch_args)
+            .map_err(|e| catalog::invalid(e.to_string()))?;
+    }
     // Store launch arguments exclusively in `stored.launch_args` (never duplicating them into
     // `extra["args"]`, which would concatenate duplicate subcommands such as `acp acp`).
     if parsed_patch.args_updated || !launch_args.is_empty() {
