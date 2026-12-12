@@ -159,6 +159,11 @@ pub(crate) fn append_event_in_tx(
 
     let projected_item = project_event_in_tx(tx, &event, &payload_value, &input.attribution)?;
 
+    // Queue admission and the event append are separate transactions. Recheck
+    // the owner before replacing the running instance and model metadata.
+    let queued_behind = matches!(input.payload, ThreadEventPayload::RunQueued { .. })
+        && super::runs::get_active_run_for_thread_conn(tx, &input.thread_id)?
+            .is_some_and(|run| input.run_id.as_ref() != Some(&run.id));
     match &input.payload {
         ThreadEventPayload::RunQueued {
             agent_id,
@@ -169,7 +174,7 @@ pub(crate) fn append_event_in_tx(
             agent_id,
             instance_id,
             model_id,
-        } => {
+        } if !queued_behind => {
             tx.execute(
                 "UPDATE threads
                  SET last_run_id = COALESCE(?1, last_run_id),

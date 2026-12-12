@@ -452,6 +452,27 @@ struct QueuedRunEntry {
     job: PreparedRunJob,
 }
 
+/// Keep the target selected under the pool lock. Looking it up again after
+/// awaiting cleanup could find a different run at the head of the queue.
+enum InterruptedRun {
+    Executing(RunId),
+    Queued(RunId),
+    NotFound,
+}
+
+impl From<InterruptedRun> for RunInterruptResult {
+    fn from(value: InterruptedRun) -> Self {
+        let run_id = match value {
+            InterruptedRun::Executing(id) | InterruptedRun::Queued(id) => Some(id),
+            InterruptedRun::NotFound => None,
+        };
+        Self {
+            interrupted: run_id.is_some(),
+            run_id,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PoolState {
     shutting_down: bool,
@@ -1355,22 +1376,21 @@ impl RunScheduler {
         }
     }
 
-    /// Interrupts a queued or actively running turn on `thread_id` (optionally matching `run_id`),
-    /// cascading cancellation to any active delegated subagents owned by `thread_id`.
+    /// Only a thread-wide stop or a matched executing turn stops delegated work.
     pub async fn interrupt_run(
         &self,
         thread_id: &ThreadId,
         target_run_id: Option<&RunId>,
     ) -> Result<RunInterruptResult, SchedulerError> {
-        let result = self
-            .interrupt_run_without_cascade(thread_id, target_run_id)
-            .await?;
-        if let Some(delegation) = self.delegation_service() {
+        let stopped = self.interrupt_matching_runs(thread_id, target_run_id).await;
+        if (target_run_id.is_none() || matches!(stopped, InterruptedRun::Executing(_)))
+            && let Some(delegation) = self.delegation_service()
+        {
             delegation
                 .cascade_cancel_for_parent(thread_id, "父会话已停止运行")
                 .await;
         }
-        Ok(result)
+        Ok(stopped.into())
     }
 
     /// Cancels a queued run ONLY (does not interrupt an already-running turn).
@@ -1407,6 +1427,17 @@ impl RunScheduler {
         thread_id: &ThreadId,
         target_run_id: Option<&RunId>,
     ) -> Result<RunInterruptResult, SchedulerError> {
+        Ok(self
+            .interrupt_matching_runs(thread_id, target_run_id)
+            .await
+            .into())
+    }
+
+    async fn interrupt_matching_runs(
+        &self,
+        thread_id: &ThreadId,
+        target_run_id: Option<&RunId>,
+    ) -> InterruptedRun {
         // 1. Check whether matching run(s) are waiting in the queue.
         //    When `target_run_id` is `Some(rid)`, cancel that exact queued run and return;
         //    when `target_run_id` is `None` (thread-wide stop/archive/delete), drain EVERY queued
@@ -1453,10 +1484,7 @@ impl RunScheduler {
         if target_run_id.is_some()
             && let Some(run_id) = first_queued_run_id
         {
-            return Ok(RunInterruptResult {
-                interrupted: true,
-                run_id: Some(run_id),
-            });
+            return InterruptedRun::Queued(run_id);
         }
 
         // 2. Check actively running runs on `thread_id`.
@@ -1487,10 +1515,7 @@ impl RunScheduler {
         };
 
         let Some((run_id, adapter, cancel_controller, adapter_session_id)) = active_target else {
-            return Ok(RunInterruptResult {
-                interrupted: first_queued_run_id.is_some(),
-                run_id: first_queued_run_id,
-            });
+            return first_queued_run_id.map_or(InterruptedRun::NotFound, InterruptedRun::Queued);
         };
 
         cancel_controller.cancel();
@@ -1511,10 +1536,7 @@ impl RunScheduler {
             );
         }
 
-        Ok(RunInterruptResult {
-            interrupted: true,
-            run_id: Some(run_id),
-        })
+        InterruptedRun::Executing(run_id)
     }
 
     /// Attempts to inject a live mid-turn steering message into an actively running turn on

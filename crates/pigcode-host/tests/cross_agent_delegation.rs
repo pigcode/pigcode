@@ -1494,3 +1494,73 @@ async fn direct_retry_on_failed_subagent_reactivates_task_and_settles_to_complet
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn targeted_queue_cancellation_does_not_stop_the_executing_parents_children() {
+    let h = TestHarness::setup(4, PermissionMode::FullAccess, false).await;
+    h.codex.set_behavior(MockBehavior::WaitUntilCancelled);
+    h.claude.set_behavior(MockBehavior::WaitUntilCancelled);
+    let parent = &h.parent_thread_id;
+    let active = h
+        .scheduler
+        .start_run(StartRunRequest::new(parent.clone(), "keep running"))
+        .await
+        .unwrap();
+    let mut ctx = h.make_ctx(0, PermissionMode::FullAccess, false);
+    ctx.run_id = active.run_id.clone();
+    let child = h
+        .subsystem
+        .service()
+        .delegate_task(
+            &ctx,
+            serde_json::from_value(json!({
+                "title": "Child", "prompt": "Wait", "target_agent_id": "claude", "mode": "async"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let task_id = child["task_id"].as_str().unwrap();
+    let queued = h
+        .scheduler
+        .start_run(StartRunRequest::new(parent.clone(), "later"))
+        .await
+        .unwrap();
+    assert_eq!(queued.initial_status, RunStatus::Queued);
+
+    // The first call cancels the queue entry. Repeating the now stale target is a no-op.
+    for expected in [true, false] {
+        let result = h
+            .scheduler
+            .interrupt_run(parent, Some(&queued.run_id))
+            .await
+            .unwrap();
+        assert_eq!(result.interrupted, expected);
+        let task = h
+            .storage
+            .get_delegated_task(task_id.to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !task.status.is_terminal(),
+            "child ended on queue cancellation: {:?}",
+            task.status
+        );
+    }
+
+    let result = h
+        .scheduler
+        .interrupt_run(parent, Some(&active.run_id))
+        .await
+        .unwrap();
+    assert!(result.interrupted);
+    let task = h
+        .storage
+        .get_delegated_task(task_id.to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, DelegatedTaskStatus::Cancelled);
+    h.shutdown().await;
+}

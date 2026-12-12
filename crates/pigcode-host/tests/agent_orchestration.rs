@@ -2364,6 +2364,19 @@ async fn queued_run_interrupt_mode_switch_guard_mcp_wiring_and_16k_budget_trimmi
         .expect("start r2");
     assert_eq!(r2.initial_status, RunStatus::Queued);
 
+    let subscribed = harness
+        .storage
+        .get_active_run_for_thread(tid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let queued_summary = harness
+        .storage
+        .get_thread(tid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+
     let intr = scheduler
         .interrupt_run(&tid, Some(&r2.run_id))
         .await
@@ -2373,6 +2386,23 @@ async fn queued_run_interrupt_mode_switch_guard_mcp_wiring_and_16k_budget_trimmi
 
     let rep2 = scheduler.wait_for_run(&r2.run_id).await.expect("rep2");
     assert_eq!(rep2.status, RunStatus::Interrupted);
+
+    let after_cancel = harness
+        .storage
+        .get_thread(tid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        subscribed.id, r1.run_id,
+        "a reconnect must target the run that is executing"
+    );
+    assert_eq!(
+        queued_summary.status,
+        pigcode_protocol::ThreadStatus::Running
+    );
+    assert_eq!(after_cancel.status, pigcode_protocol::ThreadStatus::Running);
+    assert_eq!(after_cancel.last_run_id.as_ref(), Some(&r1.run_id));
 
     // Release r1 to hit the `is_mode_switch = true` approval prompt and approve it explicitly.
     gate.notify_one();
@@ -3526,5 +3556,61 @@ async fn stream_handoff_keeps_run_revisions_and_separates_subagent_output() {
         &event.payload, ThreadEventPayload::MessageAssistant {text, parent_tool_use_id: Some(id)}
         if text == "child reply" && id == "child"
     )));
+    harness.storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn thread_reports_waiting_run_before_fifo_queue_even_with_identical_timestamps() {
+    use pigcode_host::storage::{NewRun, RunStatusUpdate};
+
+    let harness = TestHarness::new(false).await;
+    let thread = harness
+        .create_thread("queued", "mock", PermissionMode::ApprovalRequired, false)
+        .await;
+    let db = &harness.storage;
+    for (name, status) in [
+        ("running", RunStatus::WaitingApproval),
+        ("q1", RunStatus::Queued),
+        ("q2", RunStatus::Queued),
+    ] {
+        db.create_run(NewRun {
+            id: Some(RunId(name.into())),
+            thread_id: thread.clone(),
+            agent_session_id: "mock".into(),
+            status,
+            started_at: Some("2026-12-01T12:00:00Z".into()),
+        })
+        .await
+        .unwrap();
+    }
+    for name in ["running", "q1", "q2"] {
+        let active = db
+            .get_active_run_for_thread(thread.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.id.0, name);
+        let summary = db.get_thread(thread.clone()).await.unwrap().unwrap();
+        assert_eq!(summary.last_run_id.as_ref(), Some(&active.id));
+        assert_eq!(summary.status, active.status.to_thread_status());
+        db.update_run_status(
+            active.id,
+            RunStatusUpdate {
+                status: RunStatus::Interrupted,
+                completed_at: None,
+                error_code: None,
+                error_message: None,
+                checkpoint_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        db.get_active_run_for_thread(thread)
+            .await
+            .unwrap()
+            .is_none()
+    );
     harness.storage.shutdown().await.unwrap();
 }

@@ -120,9 +120,19 @@ pub(crate) fn create_run_in_tx(
     )
     .map_err(|err| map_sqlite_err(err, "run"))?;
 
+    // A later queued request must not steal the running turn's stop and approval target.
+    let owner = if input.status == RunStatus::Queued {
+        get_active_run_for_thread_conn(tx, &input.thread_id)?.map(|run| run.id)
+    } else {
+        None
+    };
     tx.execute(
         "UPDATE threads SET last_run_id = ?1, updated_at = ?2 WHERE id = ?3",
-        params![id.0, started_at, input.thread_id.0],
+        params![
+            owner.as_ref().unwrap_or(&id).0,
+            started_at,
+            input.thread_id.0
+        ],
     )
     .map_err(|err| map_sqlite_err(err, "thread"))?;
 
@@ -179,13 +189,15 @@ pub(crate) fn get_active_run_for_thread_conn(
     conn: &Connection,
     thread_id: &ThreadId,
 ) -> Result<Option<RunRecord>, StorageError> {
-    let mut stmt = conn.prepare(
+    // Active and queued runs are bounded by scheduler capacity. Use the v1
+    // status index rather than scanning every completed turn of a long thread.
+    let mut stmt = conn.prepare_cached(
         "SELECT id, thread_id, agent_session_id, status, started_at,
                 completed_at, error_code, error_message, checkpoint_id
-         FROM runs
+         FROM runs INDEXED BY idx_runs_status
          WHERE thread_id = ?1
            AND status IN ('queued', 'running', 'waiting-approval', 'waiting-input')
-         ORDER BY started_at DESC, rowid DESC
+         ORDER BY status = 'queued', started_at ASC, rowid ASC
          LIMIT 1",
     )?;
     let mut rows = stmt.query(params![thread_id.0])?;
@@ -268,9 +280,16 @@ pub(crate) fn update_run_status_in_tx(
     )
     .map_err(|err| map_sqlite_err(err, "run"))?;
 
+    // A cancelled queue head may leave another request waiting. When the
+    // queue is empty, retain the last run for the completed thread summary.
+    let next = if is_terminal_run_status(update.status) {
+        get_active_run_for_thread_conn(tx, &existing.thread_id)?.map(|run| run.id.0)
+    } else {
+        None
+    };
     tx.execute(
-        "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
-        params![now, existing.thread_id.0],
+        "UPDATE threads SET updated_at = ?1, last_run_id = COALESCE(?3, last_run_id) WHERE id = ?2",
+        params![now, existing.thread_id.0, next],
     )
     .map_err(|err| map_sqlite_err(err, "thread"))?;
 
@@ -329,7 +348,7 @@ impl StorageHandle {
             .await
     }
 
-    /// Returns the active (non-terminal) run for a thread, if any.
+    /// Returns the executing or waiting-for-input run, falling back to the queue head.
     pub async fn get_active_run_for_thread(
         &self,
         thread_id: ThreadId,
