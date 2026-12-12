@@ -77,6 +77,8 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
   int _livePendingEventGen = 0;
   bool _disposed = false;
   final Set<RequestId> _resolvedRequestIds = <RequestId>{};
+  // A terminal event can arrive before a history page reveals the request id.
+  final Set<(ThreadId, RunId)> _finishedRuns = {};
   final Set<ThreadId> _queuedHydrateThreads = <ThreadId>{};
   final Set<ThreadId> _inFlightHydrateThreads = <ThreadId>{};
   Future<void>? _activeHydrateFuture;
@@ -136,6 +138,7 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     final hostId = connection.activeHostId;
     _boundSessionId = sessionId;
     _resolvedRequestIds.clear();
+    _finishedRuns.clear();
     _cancelHydration();
     // P1 #39: Clear stale approvals even on same-host reconnect; SidebarNotifier
     // and BotsNotifier immediately rehydrate unresolved approvals via
@@ -312,6 +315,7 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
   Future<void> _detachEvents() async {
     _boundSessionId = 0;
     _resolvedRequestIds.clear();
+    _finishedRuns.clear();
     _cancelHydration();
     final sub = _eventsSub;
     _eventsSub = null;
@@ -325,6 +329,12 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
   void hydrateFromThreadEvents(ThreadId threadId, List<ThreadEvent> events) {
     if (_disposed || events.isEmpty) {
       return;
+    }
+    // On a direct thread open the provider may have just been created. Bind
+    // now so its deferred first attach cannot erase this page's requests.
+    final connection = ref.read(connectionProvider);
+    if (connection.isReady && connection.rpcSessionId != _boundSessionId) {
+      _attach(connection);
     }
     final ordered = List<ThreadEvent>.of(events)
       ..sort((a, b) => a.seq.compareTo(b.seq));
@@ -374,6 +384,16 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
             ThreadEventPayloadRunInterrupted():
           // Terminal run events implicitly expire any pending approval/question for that run
           // (Host intentionally omits ApprovalResolved/QuestionAnswered on crash/interrupt/timeout).
+          final runId = event.runId;
+          if (runId != null && runId.isNotEmpty) {
+            _remember(_finishedRuns, (threadId, runId));
+            // In a forward page the request may exist only in an earlier page.
+            for (final request in state.pendingById.values) {
+              if (request.threadId == threadId && request.runId == runId) {
+                resolvedIds.add(request.id);
+              }
+            }
+          }
           final evicted = <RequestId>[];
           for (final entry in unresolved.entries) {
             if (entry.value.threadId == event.threadId &&
@@ -399,13 +419,13 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       if (!_resolvedRequestIds.contains(resolvedId)) {
         mutated = true;
       }
-      _recordResolvedRequestId(resolvedId);
+      _remember(_resolvedRequestIds, resolvedId);
       if (next.remove(resolvedId) != null) {
         mutated = true;
       }
     }
     for (final entry in unresolved.entries) {
-      if (_resolvedRequestIds.contains(entry.key)) {
+      if (_expired(entry.key, threadId, entry.value.runId)) {
         continue;
       }
       if (!next.containsKey(entry.key)) {
@@ -445,14 +465,14 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       }
       final next = Map<RequestId, PendingRequestView>.of(state.pendingById);
       final req = result.request;
-      if (req != null && !_resolvedRequestIds.contains(req.id)) {
+      if (req != null && !_expired(req.id, req.threadId, req.runId)) {
         _livePendingEventGen += 1;
         next[req.id] = req;
       } else {
         next.remove(requestId);
         if (req == null) {
           _livePendingEventGen += 1;
-          _recordResolvedRequestId(requestId);
+          _remember(_resolvedRequestIds, requestId);
         }
       }
       state = state.copyWith(
@@ -588,7 +608,8 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     }
     switch (notification) {
       case RequestPendingNotification(:final params):
-        if (_resolvedRequestIds.contains(params.request.id)) {
+        final request = params.request;
+        if (_expired(request.id, request.threadId, request.runId)) {
           return;
         }
         _livePendingEventGen += 1;
@@ -606,7 +627,7 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
             :final requestId,
             :final approval,
           ):
-            if (_resolvedRequestIds.contains(requestId)) {
+            if (_expired(requestId, event.threadId, event.runId)) {
               return;
             }
             _livePendingEventGen += 1;
@@ -631,7 +652,7 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
             :final requestId,
             :final questions,
           ):
-            if (_resolvedRequestIds.contains(requestId)) {
+            if (_expired(requestId, event.threadId, event.runId)) {
               return;
             }
             _livePendingEventGen += 1;
@@ -686,17 +707,19 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     );
   }
 
-  void _recordResolvedRequestId(RequestId requestId) {
-    _resolvedRequestIds.remove(requestId);
-    while (_resolvedRequestIds.length >= 512) {
-      _resolvedRequestIds.remove(_resolvedRequestIds.first);
-    }
-    _resolvedRequestIds.add(requestId);
+  bool _expired(RequestId requestId, ThreadId threadId, RunId? runId) =>
+      _resolvedRequestIds.contains(requestId) ||
+      (runId != null && _finishedRuns.contains((threadId, runId)));
+
+  void _remember<T>(Set<T> cache, T key) {
+    cache.remove(key);
+    if (cache.length >= 512) cache.remove(cache.first);
+    cache.add(key);
   }
 
   void _removePending(RequestId requestId, {String? feedback}) {
     _livePendingEventGen += 1;
-    _recordResolvedRequestId(requestId);
+    _remember(_resolvedRequestIds, requestId);
     final next = Map<RequestId, PendingRequestView>.of(state.pendingById)
       ..remove(requestId);
     state = state.copyWith(
@@ -707,6 +730,9 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
   }
 
   void _removePendingForRun(ThreadId threadId, RunId? runId) {
+    if (runId != null && runId.isNotEmpty) {
+      _remember(_finishedRuns, (threadId, runId));
+    }
     final evicted = <RequestId>[];
     for (final entry in state.pendingById.entries) {
       if (entry.value.threadId == threadId &&
@@ -723,7 +749,7 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
     _livePendingEventGen += 1;
     final next = Map<RequestId, PendingRequestView>.of(state.pendingById);
     for (final id in evicted) {
-      _recordResolvedRequestId(id);
+      _remember(_resolvedRequestIds, id);
       next.remove(id);
     }
     state = state.copyWith(

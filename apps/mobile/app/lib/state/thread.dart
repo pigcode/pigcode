@@ -460,10 +460,21 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
         state.latestSeq,
         max(target, merged.isEmpty ? 0 : merged.last.seq),
       );
-      // Live run changes take precedence over a snapshot captured before paging.
-      final run = subscription != null && identical(initialRun, state.activeRun)
-          ? subscription.activeRun
-          : state.activeRun;
+      // A queued follow-up may be the first notification we see, before
+      // the snapshot tells us which turn actually owns the thread.
+      var run = subscription != null ? subscription.activeRun : initialRun;
+      final boundary = subscription?.latestSeq ?? after ?? 0;
+      var first = merged.length;
+      while (first > 0 && merged[first - 1].seq > boundary) {
+        first--;
+      }
+      for (var i = first; i < merged.length; i++) {
+        run = _advanceRun(run, merged[i]);
+      }
+      // An early delta or command receipt may have arrived without an event.
+      if (run == null && !identical(initialRun, state.activeRun)) {
+        run = state.activeRun;
+      }
       final finished = run == null || _hasTerminalEventForRun(merged, run.id);
       _catchUpAfter = null;
       state = state.copyWith(
@@ -670,7 +681,10 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
         return result;
       }
 
-      if (_hasTerminalEventForRun(state.events, result.runId)) {
+      // An acknowledged follow-up can be queued behind the turn being
+      // displayed. It takes over only when its own run-started event arrives.
+      if ((result.status == RunStatus.queued && state.activeRun != null) ||
+          _hasTerminalEventForRun(state.events, result.runId)) {
         state = state.copyWith(isSending: false);
         return result;
       }
@@ -725,18 +739,25 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     }
 
     final generation = _openGeneration;
+    final target = state.activeRun?.id ?? state.summary?.lastRunId;
+    // An omitted id means "stop the entire thread", including queued work.
+    if (target == null) {
+      state = state.copyWith(errorMessage: '当前任务信息尚未同步，请稍后重试。');
+      return null;
+    }
     state = state.copyWith(isInterrupting: true, clearErrorMessage: true);
     try {
       final result = await rpc.runInterrupt(
-        RunInterruptParams(threadId: threadId, runId: state.activeRun?.id),
+        RunInterruptParams(threadId: threadId, runId: target),
       );
       if (!_disposed &&
           generation == _openGeneration &&
           state.threadId == threadId) {
         state = state.copyWith(
           isInterrupting: false,
-          clearActiveRun: !result.interrupted,
-          clearStreaming: !result.interrupted,
+          clearActiveRun: !result.interrupted && state.activeRun?.id == target,
+          clearStreaming:
+              !result.interrupted && state.streaming?.runId == target,
         );
       }
       return result;
@@ -825,34 +846,17 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
         : _mergeSortedEvents(events, [event]);
     final nextLatest = max(state.latestSeq, event.seq);
 
-    RunSummary? nextActiveRun = state.activeRun;
-    var clearActiveRun = false;
+    final nextActiveRun = _advanceRun(state.activeRun, event);
     StreamingRunBuffer? nextStreaming = state.streaming;
     var clearStreaming = false;
 
     final payload = event.payload;
     switch (payload) {
-      case ThreadEventPayloadRunQueued():
-        if (event.runId != null) {
-          nextActiveRun = RunSummary(
-            id: event.runId!,
-            threadId: event.threadId,
-            status: RunStatus.queued,
-            startedAt: event.createdAt,
-          );
+      case ThreadEventPayloadRunQueued() || ThreadEventPayloadRunStarted():
+        if (event.runId != null &&
+            nextActiveRun?.id == event.runId &&
+            nextStreaming?.runId != event.runId) {
           nextStreaming = StreamingRunBuffer(runId: event.runId!);
-        }
-      case ThreadEventPayloadRunStarted():
-        if (event.runId != null) {
-          nextActiveRun = RunSummary(
-            id: event.runId!,
-            threadId: event.threadId,
-            status: RunStatus.running,
-            startedAt: event.createdAt,
-          );
-          if (nextStreaming == null || nextStreaming.runId != event.runId) {
-            nextStreaming = StreamingRunBuffer(runId: event.runId!);
-          }
         }
       case ThreadEventPayloadMessageAssistant(:final parentToolUseId):
         if (nextStreaming != null &&
@@ -868,6 +872,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
         }
       case ThreadEventPayloadToolCompleted(:final toolId):
         if (nextStreaming != null &&
+            (event.runId == null || nextStreaming.runId == event.runId) &&
             nextStreaming.toolOutputs.containsKey(toolId)) {
           final updatedTools = Map<String, String>.of(nextStreaming.toolOutputs)
             ..remove(toolId);
@@ -875,45 +880,16 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
             toolOutputs: Map<String, String>.unmodifiable(updatedTools),
           );
         }
-      case ThreadEventPayloadApprovalRequested():
-        if (nextActiveRun != null) {
-          nextActiveRun = RunSummary(
-            id: nextActiveRun.id,
-            threadId: nextActiveRun.threadId,
-            status: RunStatus.waitingApproval,
-            startedAt: nextActiveRun.startedAt,
-            checkpointId: nextActiveRun.checkpointId,
-          );
-        }
-      case ThreadEventPayloadQuestionRequested():
-        if (nextActiveRun != null) {
-          nextActiveRun = RunSummary(
-            id: nextActiveRun.id,
-            threadId: nextActiveRun.threadId,
-            status: RunStatus.waitingInput,
-            startedAt: nextActiveRun.startedAt,
-            checkpointId: nextActiveRun.checkpointId,
-          );
-        }
-      case ThreadEventPayloadApprovalResolved() ||
-          ThreadEventPayloadQuestionAnswered():
-        if (nextActiveRun != null &&
-            (nextActiveRun.status == RunStatus.waitingApproval ||
-                nextActiveRun.status == RunStatus.waitingInput)) {
-          nextActiveRun = RunSummary(
-            id: nextActiveRun.id,
-            threadId: nextActiveRun.threadId,
-            status: RunStatus.running,
-            startedAt: nextActiveRun.startedAt,
-            checkpointId: nextActiveRun.checkpointId,
-          );
-        }
       case ThreadEventPayloadRunCompleted() ||
           ThreadEventPayloadRunFailed() ||
           ThreadEventPayloadRunInterrupted():
-        clearActiveRun = true;
-        clearStreaming = true;
-      case ThreadEventPayloadMessageUser() ||
+        clearStreaming =
+            event.runId == null || nextStreaming?.runId == event.runId;
+      case ThreadEventPayloadApprovalRequested() ||
+          ThreadEventPayloadQuestionRequested() ||
+          ThreadEventPayloadApprovalResolved() ||
+          ThreadEventPayloadQuestionAnswered() ||
+          ThreadEventPayloadMessageUser() ||
           ThreadEventPayloadToolStarted() ||
           ThreadEventPayloadSubagentStarted() ||
           ThreadEventPayloadSubagentCompleted() ||
@@ -927,8 +903,8 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     state = state.copyWith(
       events: merged,
       latestSeq: nextLatest,
-      activeRun: clearActiveRun ? null : nextActiveRun,
-      clearActiveRun: clearActiveRun,
+      activeRun: nextActiveRun,
+      clearActiveRun: nextActiveRun == null,
       streaming: clearStreaming ? null : nextStreaming,
       clearStreaming: clearStreaming,
     );
@@ -1073,6 +1049,47 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       }
     }
   }
+}
+
+/// Shared by live delivery and subscription replay. Never touch the stream
+/// buffer here: it may already contain text newer than the snapshot.
+RunSummary? _advanceRun(RunSummary? active, ThreadEvent event) {
+  final id = event.runId;
+  final payload = event.payload;
+  if (id != null &&
+      (payload is ThreadEventPayloadRunStarted ||
+          (payload is ThreadEventPayloadRunQueued && active == null))) {
+    return RunSummary(
+      id: id,
+      threadId: event.threadId,
+      status: payload is ThreadEventPayloadRunStarted
+          ? RunStatus.running
+          : RunStatus.queued,
+      startedAt: event.createdAt,
+    );
+  }
+  if (active == null || (id != null && active.id != id)) return active;
+  final status = switch (payload) {
+    ThreadEventPayloadRunCompleted() ||
+    ThreadEventPayloadRunFailed() ||
+    ThreadEventPayloadRunInterrupted() => null,
+    ThreadEventPayloadApprovalRequested() => RunStatus.waitingApproval,
+    ThreadEventPayloadQuestionRequested() => RunStatus.waitingInput,
+    ThreadEventPayloadApprovalResolved() || ThreadEventPayloadQuestionAnswered()
+        when active.status == RunStatus.waitingApproval ||
+            active.status == RunStatus.waitingInput =>
+      RunStatus.running,
+    _ => active.status,
+  };
+  if (status == null) return null;
+  if (status == active.status) return active;
+  return RunSummary(
+    id: active.id,
+    threadId: active.threadId,
+    status: status,
+    startedAt: active.startedAt,
+    checkpointId: active.checkpointId,
+  );
 }
 
 bool _hasTerminalEventForRun(List<ThreadEvent> events, RunId runId) {

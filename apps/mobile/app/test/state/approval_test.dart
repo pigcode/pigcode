@@ -8,6 +8,49 @@ import '../helpers/test_fixtures.dart';
 
 void main() {
   group('ApprovalNotifier', () {
+    test('补页只有终止事件时撤销对应的旧请求，保留其他任务并阻止迟到的旧页恢复请求', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final notifier = container.read(approvalProvider.notifier);
+      ThreadEvent event(int seq, String run, ThreadEventPayload payload) =>
+          ThreadEvent(
+            seq: seq,
+            threadId: 'thread',
+            runId: run,
+            createdAt: fixedTestNow.toIso8601String(),
+            payload: payload,
+          );
+      final ask = event(
+        1,
+        'active',
+        const ThreadEventPayloadQuestionRequested(
+          requestId: 'question',
+          questions: [],
+        ),
+      );
+      notifier.hydrateFromThreadEvents('thread', [ask]);
+      notifier.hydrateFromThreadEvents('thread', [
+        event(3, 'other', const ThreadEventPayloadRunInterrupted()),
+      ]);
+      expect(container.read(approvalProvider).pendingCount, 1);
+      notifier.hydrateFromThreadEvents('thread', [
+        event(5, 'active', const ThreadEventPayloadRunInterrupted()),
+      ]);
+      expect(container.read(approvalProvider).pendingCount, 0);
+      notifier.hydrateFromThreadEvents('thread', [
+        ask,
+        event(
+          2,
+          'other',
+          const ThreadEventPayloadQuestionRequested(
+            requestId: 'late-question',
+            questions: [],
+          ),
+        ),
+      ]);
+      expect(container.read(approvalProvider).pendingCount, 0);
+    });
+
     test(
       'tracks request.pending, hydrates request.details, submits approval decisions & question answers',
       () async {

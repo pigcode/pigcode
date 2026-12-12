@@ -129,6 +129,8 @@ void main() {
               final params = RunStartParams.fromJson(
                 req.params! as Map<String, Object?>,
               );
+              final queued = capturedRunCommandId != null;
+              final runId = queued ? 'other-queued' : 'run-99';
               capturedRunCommandId = params.commandId;
               t.respondSuccess(
                 req.id,
@@ -136,13 +138,19 @@ void main() {
                   receipt: CommandReceipt(
                     commandId: params.commandId,
                     createdAt: fixedTestNow.toIso8601String(),
-                    result: const <String, Object?>{'runId': 'run-99'},
+                    result: <String, Object?>{'runId': runId},
                   ),
-                  runId: 'run-99',
-                  status: RunStatus.running,
+                  runId: runId,
+                  status: queued ? RunStatus.queued : RunStatus.running,
                 ).toJson(),
               );
             case RpcMethods.runInterrupt:
+              expect(
+                RunInterruptParams.fromJson(
+                  req.params! as Map<String, Object?>,
+                ).runId,
+                'run-99',
+              );
               interruptCalled = true;
               t.respondSuccess(
                 req.id,
@@ -167,7 +175,10 @@ void main() {
           overrides: <Override>[
             secureStoreProvider.overrideWithValue(store),
             connectionDriverFactoryProvider.overrideWithValue(factory),
-            uuidGeneratorProvider.overrideWithValue(() => 'uuid-run-99'),
+            uuidGeneratorProvider.overrideWithValue(
+              () =>
+                  capturedRunCommandId == null ? 'uuid-run-99' : 'uuid-queued',
+            ),
             clockProvider.overrideWithValue(() => fixedTestNow),
           ],
         );
@@ -302,6 +313,35 @@ void main() {
         expect(nested.streaming?.text, streaming?.text);
         expect(nested.streaming?.reasoning, streaming?.reasoning);
 
+        // Neither the RPC receipt nor the notifications for a queued follow-up
+        // can replace the executing turn or discard its partial answer.
+        final queued = await notifier.sendMessage('排在当前回复之后');
+        expect(queued?.status, RunStatus.queued);
+        expect(container.read(threadProvider).activeRun?.id, 'run-99');
+        expect(container.read(threadProvider).streaming?.text, streaming?.text);
+        for (final (seq, payload) in const <(int, ThreadEventPayload)>[
+          (9, ThreadEventPayloadRunQueued()),
+          (10, ThreadEventPayloadRunInterrupted(reason: '取消排队')),
+        ]) {
+          transport.deliverNotification(
+            RpcNotifications.threadEvent,
+            ThreadEventParams(
+              event: ThreadEvent(
+                seq: seq,
+                threadId: 'th-1',
+                runId: 'other-queued',
+                createdAt: '2026-11-30T11:06:45Z',
+                payload: payload,
+              ),
+            ).toJson(),
+          );
+          await Future<void>.delayed(Duration.zero);
+          final current = container.read(threadProvider);
+          expect(current.events.last.seq, seq);
+          expect(current.activeRun?.id, 'run-99');
+          expect(current.streaming?.text, streaming?.text);
+        }
+
         // Interrupt active run.
         final interruptRes = await notifier.interruptRun();
         expect(interruptCalled, isTrue);
@@ -312,7 +352,7 @@ void main() {
           RpcNotifications.threadEvent,
           const ThreadEventParams(
             event: ThreadEvent(
-              seq: 9,
+              seq: 11,
               threadId: 'th-1',
               runId: 'run-99',
               createdAt: '2026-11-30T11:07:00Z',
@@ -325,7 +365,7 @@ void main() {
         final finalState = container.read(threadProvider);
         expect(finalState.isRunActive, isFalse);
         expect(finalState.streaming, isNull);
-        expect(finalState.latestSeq, equals(9));
+        expect(finalState.latestSeq, equals(11));
       },
     );
 

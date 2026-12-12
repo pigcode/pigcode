@@ -15,7 +15,178 @@ ThreadEvent _event(int seq) => ThreadEvent(
   payload: ThreadEventPayloadMessageUser(text: '消息 $seq'),
 );
 
+Future<ProviderContainer> _connect(
+  NoiseStaticKeyPair key,
+  FakeHostConnectionDriverFactory factory,
+) async {
+  final host = await key.fingerprintHex();
+  final container = ProviderContainer(
+    overrides: [
+      secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+      connectionDriverFactoryProvider.overrideWithValue(factory),
+      reconnectBaseDelayProvider.overrideWithValue(
+        const Duration(milliseconds: 5),
+      ),
+    ],
+  );
+  addTearDown(container.dispose);
+  await container
+      .read(hostProfilesProvider.notifier)
+      .savePairedHost(
+        hostId: host,
+        hostName: '测试主机',
+        hostPublicKey: key.publicKeyBase64Url,
+        relayUrl: 'wss://relay.example.com/ws/v1/connect',
+        relayToken: 'test',
+      );
+  await container.read(connectionProvider.notifier).connectToHost(host);
+  return container;
+}
+
 void main() {
+  for (final (action, expectedId, expectedStatus) in const [
+    ('排队', 'active', RunStatus.running),
+    ('取消排队', 'active', RunStatus.running),
+    ('等待输入', 'active', RunStatus.waitingInput),
+    ('下一轮已开始', 'next', RunStatus.running),
+    ('当前轮已结束', null, null),
+    ('停止回执迟到', 'next', RunStatus.running),
+  ]) {
+    test('订阅和实时事件交错时保留正确的当前任务（$action）', () async {
+      final key = await testHostKeyPair();
+      final host = await key.fingerprintHex();
+      final wire = FakeRpcTransport();
+      final now = fixedTestNow.toIso8601String();
+      void send(int seq, String id, ThreadEventPayload payload) {
+        wire.deliverNotification(
+          RpcNotifications.threadEvent,
+          ThreadEventParams(
+            event: ThreadEvent(
+              seq: seq,
+              threadId: 'thread',
+              runId: id,
+              createdAt: now,
+              payload: payload,
+            ),
+          ).toJson(),
+        );
+      }
+
+      wire.onRequest = (request, t) {
+        switch (request.method) {
+          case RpcMethods.hostStatus:
+            t.respondSuccess(
+              request.id,
+              HostStatusResult(
+                hostId: host,
+                hostName: '测试主机',
+                protocolVersion: 1,
+                runtime: 'pigcode-host',
+                activeRuns: 1,
+                pendingRequests: 0,
+              ).toJson(),
+            );
+          case RpcMethods.threadSubscribe:
+            if (action != '当前轮已结束' && action != '停止回执迟到') {
+              send(43, 'next', const ThreadEventPayloadRunQueued());
+            }
+            switch (action) {
+              case '取消排队':
+                send(47, 'next', const ThreadEventPayloadRunInterrupted());
+              case '等待输入':
+                send(
+                  50,
+                  'active',
+                  const ThreadEventPayloadQuestionRequested(
+                    questions: [],
+                    requestId: 'q',
+                  ),
+                );
+              case '下一轮已开始':
+                send(51, 'active', const ThreadEventPayloadRunCompleted());
+                send(52, 'next', const ThreadEventPayloadRunStarted());
+              case '当前轮已结束':
+                send(51, 'active', const ThreadEventPayloadRunCompleted());
+            }
+            t.respondSuccess(
+              request.id,
+              ThreadSubscribeResult(
+                latestSeq: 40,
+                hasMore: false,
+                events: [_event(40)],
+                activeRun: RunSummary(
+                  id: 'active',
+                  threadId: 'thread',
+                  status: RunStatus.running,
+                  startedAt: now,
+                ),
+              ).toJson(),
+            );
+          case RpcMethods.runInterrupt:
+            expect(
+              RunInterruptParams.fromJson(
+                request.params! as Map<String, Object?>,
+              ).runId,
+              'active',
+            );
+            send(51, 'active', const ThreadEventPayloadRunCompleted());
+            send(52, 'next', const ThreadEventPayloadRunStarted());
+            t.deliverNotification(
+              RpcNotifications.threadDelta,
+              const ThreadDeltaParams(
+                threadId: 'thread',
+                runId: 'next',
+                revision: 1,
+                kind: DeltaKind.text,
+                delta: '下一轮回复',
+              ).toJson(),
+            );
+            t.respondSuccess(
+              request.id,
+              const RunInterruptResult(interrupted: false).toJson(),
+            );
+          case RpcMethods.threadUpdate:
+            t.respondSuccess(
+              request.id,
+              ThreadUpdateResult(
+                thread: buildTestThread(
+                  id: 'thread',
+                  hostId: host,
+                  projectId: 'p',
+                  title: '订阅',
+                ),
+              ).toJson(),
+            );
+        }
+      };
+      final container = await _connect(
+        key,
+        FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(transport: wire),
+        ),
+      );
+      final notifier = container.read(threadProvider.notifier);
+      await notifier.openThread('thread');
+      if (action == '停止回执迟到') {
+        final result = await notifier.interruptRun();
+        expect(result?.interrupted, isFalse);
+        expect(container.read(threadProvider).streaming?.text, '下一轮回复');
+      }
+      final view = container.read(threadProvider);
+      expect(view.errorMessage, isNull);
+      expect(view.events.first.seq, 40);
+      expect(view.events.last.seq, greaterThan(40));
+      expect(view.activeRun?.id, expectedId);
+      expect(view.activeRun?.status, expectedStatus);
+      if (action == '等待输入') {
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          container.read(approvalProvider).pendingById['q']?.runId,
+          'active',
+        );
+      }
+    });
+  }
   for (final mode in ['手动同步', '断线重连', '失败后重试', '已读回执失败']) {
     test('$mode时补齐非连续的多页事件，再同步已读进度', () async {
       final reconnect = mode == '断线重连';
@@ -171,26 +342,7 @@ void main() {
           return driver;
         },
       );
-      final container = ProviderContainer(
-        overrides: [
-          secureStoreProvider.overrideWithValue(InMemorySecureStore()),
-          connectionDriverFactoryProvider.overrideWithValue(factory),
-          reconnectBaseDelayProvider.overrideWithValue(
-            const Duration(milliseconds: 5),
-          ),
-        ],
-      );
-      addTearDown(container.dispose);
-      await container
-          .read(hostProfilesProvider.notifier)
-          .savePairedHost(
-            hostId: host,
-            hostName: '测试主机',
-            hostPublicKey: key.publicKeyBase64Url,
-            relayUrl: 'wss://relay.example.com/ws/v1/connect',
-            relayToken: 'test',
-          );
-      await container.read(connectionProvider.notifier).connectToHost(host);
+      final container = await _connect(key, factory);
       final notifier = container.read(threadProvider.notifier);
       await notifier.openThread('thread');
       if (reconnect) {
