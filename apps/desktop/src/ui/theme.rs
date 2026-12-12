@@ -1707,9 +1707,12 @@ impl PigcodeTheme {
     /// - Table (`table_card` without drop shadow): `field_bg` 2pt inset frame + `content_bg` body,
     ///   muted `530`-weight header, `13/20` tabular cell font, `(12, 8)`/`(12, 10)` padding,
     ///   `12/16px` margin, `table_full_width(true)`, `table_column_align(false)`,
-    ///   `TableShrink::WidestFirst`, `table_min_column(80.0)`, `table_fade(0.0)`, `table_row_hover(None)`.
+    ///   `TableShrink::WidestFirst`, `table_min_column(80.0)`, `table_row_hover(None)`.
+    ///   Compact transcripts reserve more of each cell for text, with a scroll cue on overflow.
     #[must_use]
     pub fn transcript_markdown_style(&self, text_width: f32) -> MarkdownStyle {
+        let compact_table = text_width < 420.0;
+        let table_pad_x = if compact_table { 4.0 } else { 12.0 };
         let base_sz = self.ty_transcript.size;
         let h_style = |delta: f32, weight: f32| {
             let sz = (base_sz + delta).max(12.0);
@@ -1780,8 +1783,8 @@ impl PigcodeTheme {
             .table_rules(self.hairline)
             .table_header_text(self.cv_subtle)
             .table_header_weight(530.0)
-            .table_header_pad(12.0, 8.0)
-            .table_cell_padding(12.0, 10.0)
+            .table_header_pad(table_pad_x, 8.0)
+            .table_cell_padding(table_pad_x, if compact_table { 8.0 } else { 10.0 })
             .table_font(table_font)
             .table_tabular_figures(true)
             .table_full_width(true)
@@ -1792,7 +1795,7 @@ impl PigcodeTheme {
             .table_margin(12.0, 16.0)
             .text_width(text_width.max(1.0))
             .wide_fade(0.0)
-            .table_fade(0.0)
+            .table_fade(if compact_table { 14.0 } else { 0.0 })
             .table_scroll_bar(self.hairline, self.control_border)
             .diff(self.diff_add_bg, self.diff_del_bg)
             .diff_text(self.text_primary, self.text_primary)

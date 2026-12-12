@@ -1131,7 +1131,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
 
     let transcript = build_transcript_stage(state, t, layer);
 
-    let dock_inner = if let Some(host) = &offline_host {
+    let (dock_inner, pending) = if let Some(host) = &offline_host {
         let hid = host.id.clone();
         let readonly_capsule = row()
             .key("composer_offline_readonly")
@@ -1173,7 +1173,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         if !state.appearance.full_width_page {
             inner = inner.max_w(TRANSCRIPT_DOCK_W);
         }
-        inner
+        (inner, false)
     } else {
         // Anchored approval or question card above the composer (matches `approval-card.tsx`:
         // shown only while pending so completed turns finish cleanly right above the composer).
@@ -1347,6 +1347,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         let follow_up_queue = build_composer_follow_up_queue_strip(state, t);
         let quota_banner = build_composer_quota_banner(state, t);
         let capability_enable_bar = build_capability_enable_bar(state, t);
+        let pending = pending_card.is_some();
         let mut inner = col()
             .w_full()
             .min_w(0.0)
@@ -1362,7 +1363,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         if !state.appearance.full_width_page {
             inner = inner.max_w(TRANSCRIPT_DOCK_W);
         }
-        inner
+        (inner, pending)
     };
 
     let bottom_dock = col()
@@ -1378,6 +1379,15 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             }
         })
         .child(dock_inner);
+    // Both the terminal and a long approval can be open. Let the user read
+    // the entire request and still reach the composer at the bottom.
+    let bottom_dock = if pending {
+        bottom_dock
+            .max_h(state.conversation_col_size[1])
+            .scroll(ScrollSpec { stick_bottom: true })
+    } else {
+        bottom_dock
+    };
 
     let conversation_col = col()
         .key("thread-conversation-col")
@@ -2662,8 +2672,11 @@ fn build_live_pending_request_card(
             let diff_preview =
                 extract_approval_diff_preview(tool_name, approval.and_then(|a| a.input.as_ref()));
 
+            // Reserve room for the title, optional feedback, wrapped actions, quota
+            // banner and composer. The preview itself stays independently scrollable.
+            let preview_height = (state.conversation_col_size[1] - 420.0).clamp(108.0, 220.0);
             let preview_block = if let Some(diff) = diff_preview {
-                build_approval_diff_preview_box(diff, copy_cmd, copy_key, copied, t)
+                build_approval_diff_preview_box(diff, copy_cmd, copy_key, copied, preview_height, t)
             } else {
                 row()
                     .w_full()
@@ -2680,7 +2693,7 @@ fn build_live_pending_request_card(
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
-                            .max_h(220.0)
+                            .max_h(preview_height)
                             .scroll(ScrollSpec {
                                 stick_bottom: false,
                             })
@@ -2688,7 +2701,7 @@ fn build_live_pending_request_card(
                                 text(command_text)
                                     .font(t.ty_cv_mono)
                                     .color(t.text_primary)
-                                    .wrap()
+                                    .wrap_anywhere()
                                     .selectable(true)
                                     .selection_color(t.selection_bg),
                             ),
@@ -2714,20 +2727,28 @@ fn build_live_pending_request_card(
                     )
             };
 
-            let mut buttons = row().gap(6.0).center_y().child(
-                el().key("approval-once-btn")
-                    .role("button")
-                    .h(24.0)
-                    .px(12.0)
-                    .radius(12.0)
-                    .center()
-                    .cursor(t.interactive_cursor())
-                    .fill(t.primary_bg)
-                    .on_press(|s: &mut DesktopState| {
-                        s.respond_pending_approval(ProtoApprovalDecision::AllowOnce);
-                    })
-                    .child(text("允许一次").font(t.ty_caption).color(t.primary_fg)),
-            );
+            let mut buttons = row()
+                .key("approval-action-buttons")
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .justify_end()
+                .child(
+                    el().key("approval-once-btn")
+                        .role("button")
+                        .help("允许一次（⌘↩）")
+                        .h(24.0)
+                        .px(12.0)
+                        .radius(12.0)
+                        .center()
+                        .cursor(t.interactive_cursor())
+                        .fill(t.primary_bg)
+                        .on_press(|s: &mut DesktopState| {
+                            s.respond_pending_approval(ProtoApprovalDecision::AllowOnce);
+                        })
+                        .child(text("允许一次").font(t.ty_caption).color(t.primary_fg)),
+                );
 
             if allows_session {
                 buttons = buttons.child(
@@ -2804,12 +2825,15 @@ fn build_live_pending_request_card(
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(
+                .justify_end()
+                .children((state.main_col_width >= 520.0).then(|| {
                     text("⌘↩ 允许一次")
                         .font(t.ty_small)
                         .color(t.text_muted)
-                        .grow(1.0),
-                )
+                        .grow(1.0)
+                        .shrink()
+                        .truncate()
+                }))
                 .child(buttons);
 
             let mut card = col()
@@ -2830,8 +2854,9 @@ fn build_live_pending_request_card(
                             text(title)
                                 .font(t.ty_cv_ui_medium)
                                 .color(t.text_primary)
-                                .wrap()
-                                .grow(1.0),
+                                .wrap_anywhere()
+                                .grow(1.0)
+                                .shrink(),
                         ),
                 )
                 .child(preview_block)
@@ -3137,6 +3162,7 @@ fn build_approval_diff_preview_box(
     copy_cmd: String,
     copy_key: String,
     copied: bool,
+    preview_height: f32,
     t: &PigcodeTheme,
 ) -> El {
     let header = row()
@@ -3151,7 +3177,8 @@ fn build_approval_diff_preview_box(
                 .font(t.ty_small)
                 .color(t.text_secondary)
                 .truncate()
-                .grow(1.0),
+                .grow(1.0)
+                .shrink(),
         )
         .child(
             el().key("approval-copy-btn")
@@ -3174,7 +3201,7 @@ fn build_approval_diff_preview_box(
         );
 
     let mut diff_lines = col().w_full().py(4.0).gap(1.0);
-    for (kind, line) in diff.lines {
+    for (index, (kind, line)) in diff.lines.into_iter().enumerate() {
         let (bg, fg) = match kind {
             ApprovalDiffLineKind::Added => (t.diff_add_bg, t.cv_added),
             ApprovalDiffLineKind::Removed => (t.diff_del_bg, t.cv_removed),
@@ -3184,9 +3211,12 @@ fn build_approval_diff_preview_box(
         diff_lines = diff_lines.child(
             el().w_full().px(10.0).py(1.5).fill(bg).child(
                 text(line)
+                    .key(format!("approval-diff-line-{index}"))
                     .font(t.ty_cv_mono)
                     .color(fg)
-                    .wrap()
+                    .w_full()
+                    .shrink()
+                    .wrap_anywhere()
                     .selectable(true)
                     .selection_color(t.selection_bg),
             ),
@@ -3212,8 +3242,10 @@ fn build_approval_diff_preview_box(
         .child(header)
         .child(hairline(t.hairline).w_full())
         .child(
-            el().w_full()
-                .max_h(220.0)
+            col()
+                .key("approval-diff-scroll")
+                .w_full()
+                .max_h(preview_height)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -3238,7 +3270,9 @@ fn build_live_plan_approval_card(
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| "Agent 已拟定实施计划，请审阅并决定是否开始执行。".to_owned());
-    let text_w = (state.transcript_stage_width.max(520.0) - 96.0).clamp(260.0, 680.0);
+    // The plan shares the conversation column with the transcript. Account for
+    // the dock, card and inner preview padding before laying out code and tables.
+    let text_w = (state.conversation_col_size[0] - 2.0 * (24.0 + 16.0 + 12.0)).clamp(160.0, 680.0);
     let plan_body = render_styled_markdown(
         format!("plan-approval-md-{}", req.id.0),
         &plan_md,
@@ -3272,19 +3306,27 @@ fn build_live_plan_approval_card(
         .w_full()
         .center_y()
         .gap(8.0)
-        .child(
+        .justify_end()
+        .children((state.main_col_width >= 520.0).then(|| {
             text("⌘↩ 批准执行")
                 .font(t.ty_small)
                 .color(t.text_muted)
-                .grow(1.0),
-        )
+                .grow(1.0)
+                .shrink()
+                .truncate()
+        }))
         .child(
             row()
+                .key("plan-approval-action-buttons")
                 .gap(6.0)
                 .center_y()
+                .flex_wrap()
+                .shrink()
+                .justify_end()
                 .child(
                     el().key("approval-once-btn")
                         .role("button")
+                        .help("批准执行（⌘↩）")
                         .h(26.0)
                         .px(12.0)
                         .radius(13.0)
@@ -3362,8 +3404,10 @@ fn build_live_plan_approval_card(
                 ),
         )
         .child(
-            el().w_full()
-                .max_h(320.0)
+            col()
+                .key("approval-plan-scroll")
+                .w_full()
+                .max_h((state.conversation_col_size[1] - 372.0).clamp(120.0, 320.0))
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -3984,7 +4028,9 @@ fn build_approval_card(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .color(t.text_primary)
                         .selectable(true)
                         .selection_color(t.selection_bg)
-                        .grow(1.0),
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .shrink(),
                 )
                 .child(
                     el().key("approval-copy-btn")
@@ -4009,6 +4055,7 @@ fn build_approval_card(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     let actions = row()
         .w_full()
+        .flex_wrap()
         .justify_end()
         .gap(6.0)
         .center_y()
@@ -7648,4 +7695,140 @@ fn quick_capsule(
         })
         .child(icon(glyph, 13.0).color(t.text_secondary))
         .child(text(label).font(t.ty_caption).color(t.text_body))
+}
+
+#[cfg(test)]
+mod approval_layout_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn assert_actions_fit(scene: fn(&mut DesktopState), card_key: &str, buttons: &[&str]) {
+        for (width, height) in [(1006.0, 620.0), (1360.0, 860.0)] {
+            let mut state = DesktopState::default();
+            scene(&mut state);
+            state.sidebar_open = true;
+            state.workbench.open = true;
+            state.workbench.width = 350.0;
+            let mut rt = Runtime::new(state, crate::view, (width, height), Env::new(false, 1.0));
+            for _ in 0..3 {
+                rt.frame(0.1);
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            let (card, _) = rt.presented(card_key).unwrap();
+            let (area, _) = rt.presented("thread-conversation-col").unwrap();
+            assert!(
+                card[1] >= area[1] - 0.5 && card[1] + card[3] <= area[1] + area[3] + 0.5,
+                "{card_key} {card:?} outside conversation {area:?}"
+            );
+            if let Some((preview, _)) = rt.presented("approval-diff-preview") {
+                let (line, _) = rt.presented("approval-diff-line-0").unwrap();
+                assert!(
+                    line[0] + line[2] <= preview[0] + preview[2] - 8.0,
+                    "code line {line:?} overflowed {preview:?}"
+                );
+                rt.wheel(line[0] + 8.0, line[1] + 8.0, -240.0);
+                rt.frame(0.1);
+                rt.settle_all();
+                rt.frame(0.0);
+                let (last, _) = rt.presented("approval-diff-line-2").unwrap();
+                assert!(
+                    last[1] + last[3] <= preview[1] + preview[3] + 0.5,
+                    "last line {last:?} unreachable inside {preview:?}"
+                );
+            }
+            for key in buttons {
+                let (btn, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
+                assert!(
+                    btn[0] >= card[0] + 8.0
+                        && btn[0] + btn[2] <= card[0] + card[2] - 8.0
+                        && btn[1] >= 0.0
+                        && btn[1] + btn[3] <= height,
+                    "{key} {btn:?} overflows {card_key} {card:?} on {width}x{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_approval_can_reach_both_ends_with_terminal_and_workbench_open() {
+        let mut state = DesktopState::default();
+        crate::scene_p0_1_diff_approval_light(&mut state);
+        state.sidebar_open = true;
+        state.workbench.open = true;
+        state.workbench.width = 350.0;
+        state.terminal_drawer_open = true;
+        let mut rt = Runtime::new(state, crate::view, (1006.0, 620.0), Env::new(false, 1.0));
+        for _ in 0..5 {
+            rt.frame(0.1);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+        let (area, _) = rt.presented("thread-conversation-col").unwrap();
+        let (dock, _) = rt.presented("thread-composer-dock").unwrap();
+        assert!(
+            dock[1] >= area[1] - 0.5 && dock[1] + dock[3] <= area[1] + area[3] + 0.5,
+            "dock {dock:?} outside conversation {area:?}"
+        );
+        rt.update(|_, tx| tx.scroll_to_instant("thread-composer-dock", 0.0, 0.0));
+        rt.frame(0.0);
+        let (card, _) = rt.presented("thread-approval-card").unwrap();
+        assert!(card[1] >= area[1] - 0.5 && card[1] < area[1] + area[3]);
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("thread-composer-dock"));
+        rt.frame(0.0);
+        for key in [
+            "approval-deny-btn",
+            "approval-deny-feedback-submit-btn",
+            "composer_box",
+        ] {
+            let (control, _) = rt.presented(key).unwrap();
+            assert!(
+                control[1] >= area[1] - 0.5 && control[1] + control[3] <= area[1] + area[3] + 0.5,
+                "{key} {control:?} outside {area:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_approval_keeps_all_decisions_visible_beside_the_workbench() {
+        assert_actions_fit(
+            crate::scene_p0_1_diff_approval_light,
+            "thread-approval-card",
+            &[
+                "approval-copy-btn",
+                "approval-once-btn",
+                "approval-session-btn",
+                "approval-deny-feedback-toggle-btn",
+                "approval-deny-btn",
+                "approval-deny-feedback-submit-btn",
+            ],
+        );
+    }
+
+    #[test]
+    fn compact_approval_keeps_plan_feedback_visible_beside_the_workbench() {
+        assert_actions_fit(
+            crate::scene_p0_1_plan_approval_light,
+            "thread-plan-approval-card",
+            &[
+                "approval-once-btn",
+                "approval-session-btn",
+                "approval-deny-btn",
+            ],
+        );
+    }
+
+    #[test]
+    fn compact_approval_keeps_copy_inside_the_command_preview() {
+        assert_actions_fit(
+            crate::scene_active_thread_dark,
+            "thread-approval-card",
+            &[
+                "approval-copy-btn",
+                "approval-once-btn",
+                "approval-session-btn",
+                "approval-deny-btn",
+            ],
+        );
+    }
 }
