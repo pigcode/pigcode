@@ -1,0 +1,348 @@
+use crate::state::{AddAgentWizardStep, DesktopState, MultiInstanceProvider};
+
+#[test]
+fn first_selection_and_back_never_create_an_instance_and_ids_remain_visible() {
+    let mut state = DesktopState::default();
+    state
+        .settings
+        .agents
+        .retain(|a| matches!(a.id.as_str(), "codex" | "claude"));
+    state.open_add_agent_wizard();
+    assert_eq!(
+        state.settings.new_instance_draft.provider,
+        MultiInstanceProvider::Codex
+    );
+    state.wizard_confirm_agent_type();
+    assert_eq!(
+        state.settings.new_instance_draft.instance_id_edit.text,
+        "codex_2"
+    );
+    state.wizard_go_to_step(AddAgentWizardStep::SelectType);
+    state.select_new_instance_provider(MultiInstanceProvider::OpenCode);
+    state.wizard_confirm_agent_type();
+    assert!(state.settings.add_agent_wizard.open);
+    assert_eq!(
+        state.settings.add_agent_wizard.step,
+        AddAgentWizardStep::Identity
+    );
+    assert_eq!(
+        state.settings.new_instance_draft.instance_id_edit.text,
+        "opencode"
+    );
+    state.close_add_agent_wizard();
+    assert_eq!(state.settings.agents.len(), 2);
+}
+
+#[test]
+fn host_catalog_preserves_edited_id_and_create_waits_for_its_own_receipt() {
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+    use pigcode_protocol::{
+        HostId,
+        methods::{AgentCatalogResult, AgentDriver, AgentMutationResult},
+    };
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut s = DesktopState::new_live();
+    s.settings.active_host_id = "lab".into();
+    s.attach_host_bridge(bridge);
+    s.open_add_agent_wizard();
+    let BridgeCommand::AgentCatalog {
+        host_id,
+        request_id,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected catalog")
+    };
+    assert_eq!(host_id.0, "lab");
+    s.apply_bridge_event(BridgeEvent::AgentCatalogLoaded {
+        host_id: host_id.clone(),
+        request_id,
+        result: Ok(Some(AgentCatalogResult {
+            version: 1,
+            drivers: AgentDriver::ALL
+                .into_iter()
+                .map(AgentDriver::info)
+                .collect(),
+            reserved_instance_ids: vec!["codex".into(), "claude".into(), "opencode".into()],
+        })),
+    });
+    s.select_new_instance_provider(MultiInstanceProvider::OpenCode);
+    s.wizard_confirm_agent_type();
+    assert_eq!(
+        s.settings.new_instance_draft.instance_id_edit.text,
+        "opencode_2"
+    );
+    s.settings
+        .new_instance_draft
+        .display_name_edit
+        .replace_text("Work");
+    s.sync_agent_identity();
+    assert_eq!(
+        s.settings.new_instance_draft.instance_id_edit.text,
+        "opencode_work"
+    );
+    s.settings.new_instance_draft.custom_id_edited = true;
+    s.settings
+        .new_instance_draft
+        .instance_id_edit
+        .replace_text("My_WORK");
+    s.settings
+        .new_instance_draft
+        .display_name_edit
+        .replace_text("研发");
+    s.sync_agent_identity();
+    assert_eq!(
+        s.settings.new_instance_draft.instance_id_edit.text,
+        "My_WORK"
+    );
+    s.wizard_go_to_step(AddAgentWizardStep::SelectType);
+    s.select_new_instance_provider(MultiInstanceProvider::Codex);
+    s.wizard_confirm_agent_type();
+    assert_eq!(
+        s.settings.new_instance_draft.instance_id_edit.text,
+        "codex_2"
+    );
+    s.wizard_go_to_step(AddAgentWizardStep::SelectType);
+    s.select_new_instance_provider(MultiInstanceProvider::OpenCode);
+    s.wizard_confirm_agent_type();
+    s.wizard_advance_from_identity();
+    s.save_new_agent_instance_with_auth(false);
+    s.save_new_agent_instance_with_auth(false);
+    let BridgeCommand::AgentCreate {
+        host_id: target,
+        params,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected create")
+    };
+    assert!(rx.try_recv().is_err());
+    assert_eq!(target, host_id);
+    assert_eq!(params.instance_id, "My_WORK");
+    assert_eq!(params.driver_kind, "opencode");
+    assert_eq!(params.display_name.as_deref(), Some("研发"));
+    assert!(params.config.get("presetId").is_none());
+    assert!(s.settings.add_agent_wizard.open);
+    s.apply_bridge_event(BridgeEvent::AgentCreated {
+        host_id: HostId("elsewhere".into()),
+        command_id: params.command_id.clone(),
+        result: Ok(AgentMutationResult {
+            instance_id: "My_WORK".into(),
+            visible: true,
+        }),
+    });
+    assert!(s.settings.add_agent_wizard.awaiting_creation);
+    s.apply_bridge_event(BridgeEvent::AgentCreated {
+        host_id: target.clone(),
+        command_id: params.command_id.clone(),
+        result: Err("连接中断".into()),
+    });
+    assert_eq!(s.settings.new_instance_draft.display_name_edit.text, "研发");
+    assert!(s.settings.add_agent_wizard.open);
+    assert!(!s.settings.add_agent_wizard.awaiting_creation);
+    s.save_new_agent_instance_with_auth(false);
+    let BridgeCommand::AgentCreate { params: retry, .. } = rx.try_recv().unwrap() else {
+        panic!("expected retry")
+    };
+    assert_eq!(retry.command_id, params.command_id);
+    s.apply_bridge_event(BridgeEvent::AgentCreated {
+        host_id: target,
+        command_id: params.command_id,
+        result: Ok(AgentMutationResult {
+            instance_id: "My_WORK".into(),
+            visible: true,
+        }),
+    });
+    assert!(!s.settings.add_agent_wizard.open);
+    assert_eq!(
+        s.settings.pending_select_agent_id.as_deref(),
+        Some("My_WORK")
+    );
+}
+
+#[test]
+fn add_dialog_shows_featured_before_extensions_and_keeps_the_identity_step() {
+    use rune::{Env, Runtime};
+    let mut state = DesktopState::default();
+    state.open_settings(crate::state::SettingsSection::Agents);
+    state.open_add_agent_wizard();
+    let mut ui = Runtime::new(state, crate::view, (960., 620.), Env::new(false, 1.));
+    ui.frame(0.);
+    ui.settle_all();
+    let tap = |r: &mut Runtime<DesktopState>, key: &str| {
+        let (x, y) = r.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        r.pointer_down(x, y);
+        r.pointer_up(x, y);
+        r.frame(0.1);
+        r.settle_all();
+        r.frame(0.);
+    };
+    for id in [
+        "codex",
+        "claude",
+        "cursor",
+        "opencode",
+        "antigravity",
+        "muse",
+        "pi",
+    ] {
+        assert!(
+            ui.find(&format!("new-instance-provider-{id}")).is_some(),
+            "{id}"
+        );
+    }
+    assert!(ui.find("new-instance-provider-kiro").is_none());
+    assert!(ui.find("wizard-login-codex").is_some());
+    assert!(ui.find("wizard-breadcrumb").is_some());
+    tap(&mut ui, "wizard-more-sources-toggle");
+    assert!(ui.find("new-instance-provider-kiro").is_some());
+    assert!(ui.find("new-instance-provider-fx").is_some());
+    assert!(ui.find("new-instance-provider-opencode").is_some());
+    tap(&mut ui, "new-instance-provider-opencode");
+    tap(&mut ui, "wizard-next-btn");
+    assert!(ui.find("wizard-custom-id-input").is_some());
+    tap(&mut ui, "wizard-next-btn");
+    assert_eq!(
+        ui.state.settings.add_agent_wizard.step,
+        AddAgentWizardStep::AuthConfig
+    );
+}
+
+#[test]
+fn enterprise_setup_requires_project_and_local_acp_does_not_interpret_arguments() {
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+    use pigcode_protocol::methods::{AgentCatalogResult, AgentDriver};
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut s = DesktopState::new_live();
+    s.settings.active_host_id = "lab".into();
+    s.attach_host_bridge(bridge);
+    let open = |state: &mut DesktopState,
+                rx: &mut tokio::sync::mpsc::UnboundedReceiver<BridgeCommand>| {
+        state.open_add_agent_wizard();
+        let BridgeCommand::AgentCatalog {
+            host_id,
+            request_id,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected catalog")
+        };
+        state.apply_bridge_event(BridgeEvent::AgentCatalogLoaded {
+            host_id,
+            request_id,
+            result: Ok(Some(AgentCatalogResult {
+                version: 1,
+                drivers: AgentDriver::ALL
+                    .into_iter()
+                    .map(AgentDriver::info)
+                    .collect(),
+                reserved_instance_ids: vec!["codex".into(), "claude".into()],
+            })),
+        });
+    };
+    open(&mut s, &mut rx);
+    s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
+    s.wizard_confirm_agent_type();
+    s.wizard_advance_from_identity();
+    s.settings.new_instance_draft.antigravity_auth_mode =
+        crate::state::AntigravityAuthMode::from_method_id(Some("oauth-business"));
+    s.save_new_agent_instance_with_auth(true);
+    assert!(rx.try_recv().is_err(), "project must be supplied");
+    s.settings
+        .new_instance_draft
+        .gcp_project_edit
+        .replace_text("my-project");
+    s.settings
+        .new_instance_draft
+        .gcp_location_edit
+        .replace_text("us-central1");
+    s.save_new_agent_instance_with_auth(true);
+    let BridgeCommand::AgentCreate { params, .. } = rx.try_recv().unwrap() else {
+        panic!("expected create")
+    };
+    assert_eq!(params.config["authMethodId"], "oauth-business");
+    assert_eq!(params.config["gcpProject"], "my-project");
+    assert_eq!(params.config["gcpLocation"], "us-central1");
+    s.close_add_agent_wizard();
+    open(&mut s, &mut rx);
+    s.settings.custom_acp.command_edit.replace_text("mycli");
+    s.settings.agent_setup.local_args = ["arg one", "", "'two'", "a\\b"]
+        .into_iter()
+        .map(rune::TextEdit::new)
+        .collect();
+    s.wizard_confirm_local_acp();
+    s.wizard_advance_from_identity();
+    let BridgeCommand::AgentCreate { params, .. } = rx.try_recv().unwrap() else {
+        panic!("expected local create")
+    };
+    assert_eq!(params.source.kind, "local");
+    assert_eq!(
+        params.config["launchArgs"],
+        serde_json::json!(["arg one", "", "'two'", "a\\b"])
+    );
+}
+
+#[test]
+fn welcome_recommends_antigravity_without_activating_it() {
+    use rune::{Env, Runtime};
+    let mut state = DesktopState::default();
+    state
+        .settings
+        .agents
+        .retain(|row| matches!(row.id.as_str(), "claude" | "codex"));
+    state.open_onboarding_modal();
+    state.onboarding_next();
+    let mut ui = Runtime::new(state, crate::view, (960., 620.), Env::new(false, 1.));
+    ui.frame(0.);
+    ui.settle_all();
+    assert!(ui.find("onboarding-setup-antigravity").is_some());
+    assert_eq!(ui.state.settings.agents.len(), 2);
+    let (x, y) = ui.find("onboarding-setup-antigravity").unwrap();
+    ui.pointer_down(x, y);
+    ui.pointer_up(x, y);
+    ui.frame(0.2);
+    ui.settle_all();
+    assert!(ui.state.settings.add_agent_wizard.open);
+    assert_eq!(
+        ui.state.settings.new_instance_draft.provider,
+        MultiInstanceProvider::Antigravity
+    );
+    assert_eq!(
+        ui.state.settings.add_agent_wizard.step,
+        AddAgentWizardStep::Identity
+    );
+}
+
+#[test]
+fn editing_an_acp_display_name_keeps_every_literal_argument() {
+    use crate::host_bridge::{BridgeCommand, HostBridge};
+    use crate::state::AgentConfigItem;
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut state = DesktopState::new_live();
+    state.attach_host_bridge(bridge);
+    let args: Vec<String> = ["--name", "a b", "", "'quotes'", "\\server path\\sh", "a\"b"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    state.settings.agents.push(AgentConfigItem {
+        id: "team".into(),
+        agent_id: "acp".into(),
+        driver_kind: Some("acpRegistry".into()),
+        name: "Team".into(),
+        config_summary: Some(pigcode_protocol::AgentConfigSummary {
+            command: Some("my-cli".into()),
+            args: args.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    state.sync_agent_detail_from_item("team", true);
+    state
+        .settings
+        .agent_detail
+        .display_name_edit
+        .replace_text("研发");
+    state.save_agent_launch_config();
+    let BridgeCommand::AgentConfigure { config, .. } = rx.try_recv().unwrap() else {
+        panic!("expected configuration")
+    };
+    assert_eq!(config["launchArgs"], serde_json::json!(args));
+    assert!(config.get("configDir").is_none());
+}

@@ -2304,7 +2304,6 @@ fn scene_wizard_step1_select_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
     s.open_add_agent_wizard();
-    s.select_new_instance_provider(crate::state::MultiInstanceProvider::Antigravity);
     s.toast_message = None;
     s.toast_expires_at = None;
 }
@@ -14386,6 +14385,14 @@ new file mode 100644
         //    and verify Host persists has_api_key, auth_state == Configured, configDir, accentColor.
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
+            s.open_add_agent_wizard();
+        });
+        assert!(poll_until(
+            &mut rt,
+            std::time::Duration::from_secs(5),
+            |s| s.settings.agent_setup.catalog.is_some()
+        ));
+        rt.update(|s, _| {
             s.select_new_instance_provider(MultiInstanceProvider::Claude);
             s.settings
                 .new_instance_draft
@@ -14420,6 +14427,14 @@ new file mode 100644
 
         // 2. Create a Codex shared-session isolated multi-instance (`useShadowHome: true`) and
         //    verify Host allocates and hydrates `shadow_home`.
+        rt.update(|s, _| {
+            s.open_add_agent_wizard();
+        });
+        assert!(poll_until(
+            &mut rt,
+            std::time::Duration::from_secs(5),
+            |s| s.settings.agent_setup.loading.is_none()
+        ));
         rt.update(|s, _| {
             s.select_new_instance_provider(MultiInstanceProvider::Codex);
             s.settings
@@ -15058,6 +15073,8 @@ new file mode 100644
         s.settings.active_host_id = "host_local".into();
         s.attach_host_bridge(bridge);
 
+        // Legacy agent.configure still uses the pending_auto_auth marker.
+        s.settings.agent_setup.legacy = true;
         // 1. `创建并立即登录` sets pending_auto_auth_instance_id; `BridgeEvent::Error` clears it;
         //    a subsequent `仅创建实例` explicitly overwrites it to None.
         s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
@@ -15094,6 +15111,7 @@ new file mode 100644
         // 2. `AgentAuthPhase::Succeeded` must NOT set `can_sign_out = true` on un-isolated native
         //    instances (`config_dir` empty && `shadow_home` None), while isolated instances DO get it.
         let base_item = |id: &str, config_dir: &str| AgentConfigItem {
+            driver_kind: None,
             id: id.into(),
             agent_id: "claude".into(),
             name: id.into(),
@@ -15377,38 +15395,15 @@ new file mode 100644
         assert!(rt.find("agent-delete-opencode-company").is_some());
         assert!(rt.find("agent-detail-duplicate-opencode-company").is_none());
 
-        // The first Add activates the reserved OpenCode slot.
-        tap(&mut rt, "settings-add-agent-btn");
+        // The existing sample contains opencode. Disabled records still reserve their ID.
+        rt.update(|s, _| s.toggle_agent_enabled("opencode"));
         rt.frame(0.11);
-        tap(&mut rt, "new-instance-provider-opencode");
-        rt.frame(0.12);
-        tap(&mut rt, "wizard-next-btn");
-        rt.frame(0.13);
-        assert!(!rt.state.settings.add_agent_wizard.open);
-        assert!(rt.state.settings.agents.iter().any(|agent| {
-            agent.id == "opencode-acp"
-                && agent.enabled
-                && agent.origin == Some(pigcode_protocol::AgentInstanceOrigin::BuiltinDefault)
-        }));
-
-        // Add starts a new independent instance even while the existing default is disabled.
-        rt.update(|s, _| s.toggle_agent_enabled("opencode-acp"));
-        rt.frame(0.14);
         tap(&mut rt, "settings-add-agent-btn");
-        rt.frame(0.15);
+        rt.frame(0.12);
         tap(&mut rt, "new-instance-provider-opencode");
-        rt.frame(0.16);
-        assert!(rt.find("wizard-new-independent-btn").is_none());
+        rt.frame(0.13);
         tap(&mut rt, "wizard-next-btn");
-        rt.frame(0.17);
-        assert!(rt.state.settings.add_agent_wizard.open);
-        assert!(
-            rt.state
-                .settings
-                .agents
-                .iter()
-                .any(|agent| { agent.id == "opencode-acp" && !agent.enabled })
-        );
+        rt.frame(0.14);
         assert_eq!(
             rt.state.settings.add_agent_wizard.step,
             AddAgentWizardStep::Identity
@@ -15417,38 +15412,35 @@ new file mode 100644
             rt.state.settings.new_instance_draft.provider,
             MultiInstanceProvider::OpenCode
         );
+        assert!(
+            rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.id == "opencode" && !a.enabled)
+        );
+        assert!(
+            !rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.id == "opencode-acp")
+        );
         assert_eq!(
             rt.state.settings.new_instance_draft.display_name_edit.text,
-            "OpenCode · 2"
+            "OpenCode"
         );
         assert_eq!(
             rt.state.settings.new_instance_draft.instance_id_edit.text,
-            "opencode-2"
+            "opencode_2"
         );
-        let picked_accent = rt
-            .state
-            .settings
-            .new_instance_draft
-            .accent_color
-            .clone()
-            .expect("multi-instance duplicate must pre-pick an unused accent color");
-        assert!(
-            !rt.state.settings.agents.iter().any(|a| {
-                a.accent_color
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(&picked_accent))
-            }),
-            "pre-picked accent color `{picked_accent}` must not collide with existing instances"
-        );
+        assert!(rt.state.settings.new_instance_draft.accent_color.is_none());
         assert!(rt.find("add-agent-wizard-modal").is_some());
         assert!(rt.find("wizard-step-identity").is_some());
         assert!(rt.find("new-instance-identity-preview").is_some());
-        assert!(
-            rt.find("wizard-custom-id-input").is_none(),
-            "custom instance ID must stay tucked inside collapsed disclosure by default"
-        );
+        assert!(rt.find("wizard-custom-id-input").is_some());
 
-        // Breadcrumb click jumps back to Step 1 showing the clean 2x2 ProviderOptionGrid.
+        // Breadcrumb click jumps back to Step 1 showing the host catalog.
         tap(&mut rt, "wizard-crumb-0");
         rt.frame(0.17);
         assert_eq!(
@@ -15464,12 +15456,18 @@ new file mode 100644
             "More sources drawer must be collapsed by default on Step 1"
         );
 
-        // Return to Step 2 and save the independent `opencode-2` instance.
+        // Return to Step 2 and save the independent `opencode_2` instance.
         tap(&mut rt, "wizard-next-btn");
         rt.frame(0.18);
         assert_eq!(
             rt.state.settings.add_agent_wizard.step,
             AddAgentWizardStep::Identity
+        );
+        tap(&mut rt, "wizard-next-btn");
+        rt.frame(0.19);
+        assert_eq!(
+            rt.state.settings.add_agent_wizard.step,
+            AddAgentWizardStep::AuthConfig
         );
         tap(&mut rt, "new-instance-save");
         rt.frame(0.2);
@@ -15482,12 +15480,13 @@ new file mode 100644
                 .settings
                 .agents
                 .iter()
-                .any(|a| a.id == "opencode-2" && a.name == "OpenCode · 2"),
-            "saving new multi-instance must add `opencode-2` alongside existing OpenCode instances"
+                .any(|a| a.id == "opencode_2" && a.name == "OpenCode"),
+            "saving new multi-instance must add `opencode_2` alongside existing OpenCode instances"
         );
 
         // 5. Model Picker left rail renders corner-badged multi-instances and clean singletons.
         rt.update(|s, _| {
+            s.toggle_agent_enabled("opencode");
             s.nav = crate::state::PrimaryNav::Home;
             s.agent_picker_open = true;
             s.model_picker_tab = "opencode".into();
@@ -15499,7 +15498,7 @@ new file mode 100644
             "model-rail-accent-claude-glm",
             "model-rail-accent-opencode",
             "model-rail-accent-opencode-company",
-            "model-rail-accent-opencode-2",
+            "model-rail-accent-opencode_2",
         ] {
             assert!(
                 rt.find(k).is_some(),
@@ -15549,6 +15548,19 @@ new file mode 100644
         // 1. Live Step 3 -> Step 4 (`添加并登录 Google`): if `agent.configure` returns an error,
         //    reverts cleanly to Step 3 (`AuthConfig`) preserving user draft and surfacing error.
         s.open_add_agent_wizard();
+        // An older Host explicitly reports MethodNotFound for agent.catalog.
+        let crate::host_bridge::BridgeCommand::AgentCatalog {
+            host_id,
+            request_id,
+        } = cmd_rx.try_recv().unwrap()
+        else {
+            panic!("expected catalog")
+        };
+        s.apply_bridge_event(BridgeEvent::AgentCatalogLoaded {
+            host_id,
+            request_id,
+            result: Ok(None),
+        });
         s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
         s.wizard_advance_from_select_type();
         s.settings
@@ -15705,6 +15717,19 @@ new file mode 100644
         live.settings.active_host_id = "host_local".into();
         live.attach_host_bridge(bridge);
         live.open_add_agent_wizard();
+        // An older Host explicitly reports MethodNotFound for agent.catalog.
+        let crate::host_bridge::BridgeCommand::AgentCatalog {
+            host_id,
+            request_id,
+        } = cmd_rx.try_recv().unwrap()
+        else {
+            panic!("expected catalog")
+        };
+        live.apply_bridge_event(BridgeEvent::AgentCatalogLoaded {
+            host_id,
+            request_id,
+            result: Ok(None),
+        });
         live.settings.acp_registry_entries = vec![
             AcpRegistryEntry {
                 license: None,
@@ -21795,3 +21820,7 @@ new file mode 100644
         assert!(rt.find("thread-row-th_p_10").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/agent_setup.rs"]
+mod agent_setup_tests;

@@ -331,7 +331,14 @@ fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
             ),
         );
     } else {
-        for (idx, agent) in state.settings.agents.iter().enumerate() {
+        let mut ordered = state.settings.agents.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|agent| match agent.id.as_str() {
+            "claude" => 0,
+            "codex" => 1,
+            "antigravity" => 2,
+            _ => 3,
+        });
+        for (idx, agent) in ordered.into_iter().enumerate() {
             if idx > 0 {
                 list_col = list_col.child(hairline(t.hairline).w_full());
             }
@@ -391,6 +398,55 @@ fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
                 .child(status_dot_label(dot_color, status_text, text_color, t));
             list_col = list_col.child(row_el);
         }
+    }
+
+    if state
+        .settings
+        .agent_setup
+        .catalog
+        .as_ref()
+        .is_some_and(|c| c.drivers.iter().any(|d| d.driver_kind == "antigravity"))
+        && !state
+            .settings
+            .agents
+            .iter()
+            .any(|a| a.id == "antigravity" || a.driver_kind.as_deref() == Some("antigravity"))
+    {
+        list_col = list_col.child(hairline(t.hairline).w_full()).child(
+            row()
+                .w_full()
+                .min_h(48.)
+                .center_y()
+                .gap(10.)
+                .child(icons::agent_brand_icon(
+                    "antigravity",
+                    None,
+                    "Antigravity",
+                    18.,
+                    t,
+                ))
+                .child(
+                    text("Antigravity")
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary)
+                        .grow(1.),
+                )
+                .child(pill_secondary_btn(
+                    "onboarding-setup-antigravity",
+                    "设置",
+                    None,
+                    false,
+                    t,
+                    |s| {
+                        s.onboarding_open_agent_settings();
+                        s.open_add_agent_wizard();
+                        s.select_new_instance_provider(
+                            crate::state::MultiInstanceProvider::Antigravity,
+                        );
+                        s.wizard_confirm_agent_type();
+                    },
+                )),
+        );
     }
 
     let scroll_list = col()

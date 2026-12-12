@@ -362,6 +362,23 @@ pub enum BridgeCommand {
         thread_id: ThreadId,
         checkpoint_id: CheckpointId,
     },
+    AgentCatalog {
+        host_id: HostId,
+        request_id: Uuid,
+    },
+    AgentCreate {
+        host_id: HostId,
+        params: Box<pigcode_protocol::methods::AgentCreateParams>,
+    },
+    AgentReset {
+        host_id: HostId,
+        params: pigcode_protocol::methods::AgentResetParams,
+    },
+    AcpRegistryPrepare {
+        host_id: HostId,
+        request_id: Uuid,
+        registry_id: String,
+    },
     AgentRefresh {
         host_id: HostId,
     },
@@ -909,6 +926,25 @@ pub enum BridgeEvent {
         host_id: HostId,
         thread_id: ThreadId,
         checkpoint_id: CheckpointId,
+    },
+    AgentCatalogLoaded {
+        host_id: HostId,
+        request_id: Uuid,
+        result: Result<Option<pigcode_protocol::methods::AgentCatalogResult>, String>,
+    },
+    AgentCreated {
+        host_id: HostId,
+        command_id: pigcode_protocol::CommandId,
+        result: Result<pigcode_protocol::methods::AgentMutationResult, String>,
+    },
+    AgentReset {
+        host_id: HostId,
+        result: Result<pigcode_protocol::methods::AgentMutationResult, String>,
+    },
+    AcpRegistryPrepared {
+        host_id: HostId,
+        request_id: Uuid,
+        result: Result<pigcode_protocol::methods::AcpRegistryPrepareResult, String>,
     },
     AgentsUpdated {
         host_id: HostId,
@@ -1509,7 +1545,7 @@ pub(crate) struct BridgeContext {
     pub(crate) remote_sessions: HashMap<HostId, RemoteRpcSession>,
     oauth_poll_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     pub(crate) bot_update_tails: HashMap<(HostId, BotId), tokio::sync::oneshot::Receiver<()>>,
-    agent_list_gen: Arc<AtomicU64>,
+    agent_list_gen: agent_setup::AgentRefreshGenerations,
     allow_insecure_loopback: bool,
     pub(crate) emitter: UiEmitter,
     cmd_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
@@ -1643,7 +1679,7 @@ async fn run_bridge_actor(
         remote_sessions: HashMap::new(),
         oauth_poll_tasks: HashMap::new(),
         bot_update_tails: HashMap::new(),
-        agent_list_gen: Arc::new(AtomicU64::new(0)),
+        agent_list_gen: agent_setup::AgentRefreshGenerations::default(),
         allow_insecure_loopback,
         emitter: emitter.clone(),
         cmd_tx: internal_tx.clone(),
@@ -2655,6 +2691,40 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("压缩上下文失败: {err}"))),
             }
         }
+        BridgeCommand::AgentCatalog {
+            host_id,
+            request_id,
+        } => agent_setup::fetch(ctx, host_id, request_id),
+        BridgeCommand::AcpRegistryPrepare {
+            host_id,
+            request_id,
+            registry_id,
+        } => agent_setup::prepare(ctx, host_id, request_id, registry_id),
+        BridgeCommand::AgentCreate { host_id, params } => {
+            let result =
+                dispatch_typed(ctx, &host_id, desktop_only::AGENT_CREATE, Some(&*params)).await;
+            let refresh = result.is_ok();
+            ctx.emitter.send(BridgeEvent::AgentCreated {
+                host_id: host_id.clone(),
+                command_id: params.command_id,
+                result,
+            });
+            if refresh {
+                spawn_agent_list_refresh(ctx, &host_id, false);
+            }
+        }
+        BridgeCommand::AgentReset { host_id, params } => {
+            let result =
+                dispatch_typed(ctx, &host_id, desktop_only::AGENT_RESET, Some(&params)).await;
+            let refresh = result.is_ok();
+            ctx.emitter.send(BridgeEvent::AgentReset {
+                host_id: host_id.clone(),
+                result,
+            });
+            if refresh {
+                spawn_agent_list_refresh(ctx, &host_id, false);
+            }
+        }
         BridgeCommand::AgentRefresh { host_id } => {
             spawn_agent_list_refresh(ctx, &host_id, false);
         }
@@ -2667,7 +2737,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             silent,
             select_after_save,
         } => {
-            ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
+            ctx.agent_list_gen
+                .for_host(&host_id)
+                .fetch_add(1, Ordering::SeqCst);
             let resetting_default =
                 config.get("resetToDefault").and_then(Value::as_bool) == Some(true);
             let res: Result<AgentConfigureResult, String> = dispatch_typed(
@@ -2682,7 +2754,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 }),
             )
             .await;
-            ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
+            ctx.agent_list_gen
+                .for_host(&host_id)
+                .fetch_add(1, Ordering::SeqCst);
             match res {
                 Ok(cfg) if resetting_default => {
                     if !cfg.instance.enabled {
@@ -2718,7 +2792,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             instance_id,
             remove_registry_files,
         } => {
-            ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
+            ctx.agent_list_gen
+                .for_host(&host_id)
+                .fetch_add(1, Ordering::SeqCst);
             let res: Result<AgentDeleteResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
@@ -2729,7 +2805,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 }),
             )
             .await;
-            ctx.agent_list_gen.fetch_add(1, Ordering::SeqCst);
+            ctx.agent_list_gen
+                .for_host(&host_id)
+                .fetch_add(1, Ordering::SeqCst);
             match res {
                 Ok(result) => {
                     if result.deleted {
@@ -4777,7 +4855,7 @@ fn spawn_agent_list_refresh(ctx: &BridgeContext, host_id: &HostId, notify_toast:
     if let Ok(target) = resolve_rpc_target(ctx, host_id) {
         let emitter = ctx.emitter.clone();
         let hid = host_id.clone();
-        let gen_counter = Arc::clone(&ctx.agent_list_gen);
+        let gen_counter = ctx.agent_list_gen.for_host(host_id);
         let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
         drop(tokio::spawn(async move {
             match target
@@ -4823,7 +4901,7 @@ fn spawn_agent_auth_poll(ctx: &mut BridgeContext, host_id: &HostId, session_id: 
     let emitter = ctx.emitter.clone();
     let hid = host_id.clone();
     let sid = session_id.clone();
-    let gen_counter = Arc::clone(&ctx.agent_list_gen);
+    let gen_counter = ctx.agent_list_gen.for_host(host_id);
     let handle = tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -5254,3 +5332,5 @@ fn switch_or_create_git_branch(dir: &Path, raw_branch: &str, create: bool) -> Re
         })
     }
 }
+
+mod agent_setup;

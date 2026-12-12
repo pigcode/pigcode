@@ -668,6 +668,12 @@ pub static AGENT_KIRO: Icon = Icon::svg(
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="220 170 760 880"><path fill="#9046FF" fill-rule="evenodd" d="M398.554 818.914C316.315 1001.03 491.477 1046.74 620.672 940.156C658.687 1059.66 801.052 970.473 852.234 877.795C964.787 673.567 919.318 465.357 907.64 422.374C827.637 129.443 427.623 128.946 358.8 423.865C342.651 475.544 342.402 534.18 333.458 595.051C328.986 625.86 325.507 645.488 313.83 677.785C306.873 696.424 297.68 712.819 282.773 740.645C259.915 783.881 269.604 867.113 387.87 823.883L399.051 818.914H398.554ZM636.123 549.353C603.328 549.353 598.359 510.097 598.359 486.742C598.359 465.623 602.086 448.977 609.293 438.293C615.504 428.852 624.697 424.131 636.123 424.131C647.555 424.131 657.492 428.852 664.447 438.541C672.398 449.474 676.623 466.12 676.623 486.742C676.623 525.998 661.471 549.353 636.375 549.353H636.123ZM771.24 549.353C738.445 549.353 733.477 510.097 733.477 486.742C733.477 465.623 737.203 448.977 744.41 438.293C750.621 428.852 759.814 424.131 771.24 424.131C782.672 424.131 792.609 428.852 799.564 438.541C807.516 449.474 811.74 466.12 811.74 486.742C811.74 525.998 796.588 549.353 771.492 549.353H771.24Z"/></svg>"##,
 );
 
+/// An infinity mark for Muse Code.
+pub static AGENT_MUSE: Icon = Icon::svg(
+    "agent-brand-muse",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 12C9 7.3 7.4 5.4 5.5 5.4 2.7 5.4 1 10.9 1 14.4c0 2.6 1.2 4.2 3.1 4.2 3 0 4.4-4.1 7.9-9 1.8-2.6 3.7-4.2 5.5-4.2 3 0 5.5 5.4 5.5 9 0 2.8-1.3 4.2-3.2 4.2-2.9 0-4.4-2.4-7.8-6.6Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/></svg>"#,
+);
+
 /// Recognized official Agent brands matching `pigcode/pigcode-electron/packages/ui-primitives/src/components/agent-icon.tsx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentBrand {
@@ -681,6 +687,7 @@ pub enum AgentBrand {
     Pi,
     Fx,
     Kiro,
+    Muse,
 }
 
 /// Resolves an Agent's official brand from its driver `agent_id`, `instance_id`, or display `name`.
@@ -690,6 +697,9 @@ pub fn detect_agent_brand(
     instance_id: Option<&str>,
     name: &str,
 ) -> Option<AgentBrand> {
+    if name == "Grok Build" && agent_id == "cursor" {
+        return Some(AgentBrand::Grok);
+    }
     for raw in [Some(agent_id), instance_id, Some(name)]
         .into_iter()
         .flatten()
@@ -727,10 +737,13 @@ pub fn detect_agent_brand(
         if s == "kiro" || s.contains("kiro") {
             return Some(AgentBrand::Kiro);
         }
-        if s == "pi" || s.starts_with("pi-") || s.contains("pi coding") {
+        if s == "muse" || s.starts_with("muse_") || s == "muse code" {
+            return Some(AgentBrand::Muse);
+        }
+        if s == "pi" || s.starts_with("pi_") || s.starts_with("pi-") || s.contains("pi coding") {
             return Some(AgentBrand::Pi);
         }
-        if s == "fx" || s.starts_with("fx-") {
+        if s == "fx" || s.starts_with("fx_") || s.starts_with("fx-") {
             return Some(AgentBrand::Fx);
         }
     }
@@ -757,6 +770,7 @@ pub fn brand_icon_and_color(brand: AgentBrand, t: &PigcodeTheme) -> (&'static Ic
         AgentBrand::Grok => (&AGENT_GROK, t.text_primary),
         AgentBrand::Pi => (&AGENT_PI, t.text_primary),
         AgentBrand::Fx => (&AGENT_FX, t.text_primary),
+        AgentBrand::Muse => (&AGENT_MUSE, hex_rgb(0x2C, 0x83, 0xEB)),
         AgentBrand::Kiro => (&AGENT_KIRO, hex_rgb(0x90, 0x46, 0xFF)),
     }
 }
@@ -799,7 +813,8 @@ pub const fn brand_base_name(brand: Option<AgentBrand>) -> &'static str {
         Some(AgentBrand::Cursor) => "Cursor",
         Some(AgentBrand::Grok) => "Grok",
         Some(AgentBrand::Pi) => "Pi",
-        Some(AgentBrand::Fx) => "Fx",
+        Some(AgentBrand::Fx) => "fx",
+        Some(AgentBrand::Muse) => "Muse Code",
         Some(AgentBrand::Kiro) => "Kiro",
         None => "",
     }

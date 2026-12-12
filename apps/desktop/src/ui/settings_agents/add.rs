@@ -1,0 +1,716 @@
+//! Host-driven, two-column driver picker. Selection is a draft operation.
+use super::*;
+use pigcode_protocol::methods::AgentDriverInfo;
+
+type Provider = MultiInstanceProvider;
+type SourceTab = AddAgentMoreSourceTab;
+
+fn choice(driver: &AgentDriverInfo, p: Provider, selected: bool, t: &PigcodeTheme) -> El {
+    let mut item = row()
+        .key(format!("new-instance-provider-{}", p.slug_prefix()))
+        .role("button")
+        .label(format!("选择 {}", driver.label))
+        .cursor(t.interactive_cursor())
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(46.0)
+        .px(13.0)
+        .gap(10.0)
+        .center_y()
+        .radius(12.0)
+        .fill(if selected {
+            t.selected
+        } else {
+            t.settings_card_bg
+        })
+        .border(
+            1.0,
+            if selected {
+                t.primary_bg
+            } else {
+                t.settings_card_border
+            },
+        )
+        .on_press(move |s: &mut DesktopState| {
+            s.select_new_instance_provider(p);
+            s.settings.add_agent_wizard.more_sources_tab = SourceTab::OfficialRegistry;
+            s.settings.custom_acp.open = false;
+        })
+        .child(icons::agent_brand_icon(
+            p.brand_id(),
+            Some(p.brand_id()),
+            &driver.label,
+            20.,
+            t,
+        ))
+        .child(
+            text(driver.label.clone())
+                .font(t.ty_ui)
+                .color(t.text_primary)
+                .grow(1.0)
+                .min_w(0.)
+                .truncate(),
+        )
+        .children(
+            driver
+                .early_access
+                .then(|| quiet_badge("抢先体验", t.warning, t)),
+        )
+        .children(selected.then(|| {
+            el().size(18., 18.)
+                .radius(9.)
+                .center()
+                .fill(t.primary_bg)
+                .child(icon(&icons::CHECK, 11.).color(t.primary_fg))
+        }));
+    if !selected {
+        item = item.hover(t.hover).press(t.selected)
+    }
+    instant_interactive(item)
+}
+
+fn grid(state: &DesktopState, t: &PigcodeTheme, all: &[AgentDriverInfo], featured: bool) -> El {
+    let selected = state.settings.new_instance_draft.provider;
+    let wizard = &state.settings.add_agent_wizard;
+    let has_source =
+        wizard.more_sources_open && wizard.more_sources_tab != SourceTab::OfficialRegistry;
+    let drivers: Vec<_> = all
+        .iter()
+        .filter(|d| d.featured == featured && d.driver_kind != "acpRegistry")
+        .filter_map(|d| Some((d, Provider::from_driver(&d.driver_kind)?)))
+        .collect();
+    let columns = if state.window_size[0] < 540. { 1 } else { 2 };
+    let mut grid = col()
+        .key(if featured {
+            "new-instance-provider-bar"
+        } else {
+            "wizard-extra-providers"
+        })
+        .w_full()
+        .gap(9.);
+    for pair in drivers.chunks(columns) {
+        let mut line = row().w_full().gap(10.);
+        for &(d, p) in pair {
+            line = line.child(choice(d, p, !has_source && selected == p, t));
+        }
+        if pair.len() < columns {
+            line = line.child(el().w(0.).grow(1.).a11y_hidden())
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+pub(super) fn select(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
+    let setup = &state.settings.agent_setup;
+    let wizard = &state.settings.add_agent_wizard;
+    let mut footer = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(quiet_text_btn(
+            "wizard-cancel-btn",
+            "取消",
+            t.text_secondary,
+            t,
+            DesktopState::close_add_agent_wizard,
+        ))
+        .child(el().grow(1.));
+    let mut body = col().key("wizard-step-select-type").w_full().gap(11.);
+    if let Some(message) = &setup.error {
+        return (
+            body.child(
+                text(message.clone())
+                    .font(t.ty_caption)
+                    .color(t.danger)
+                    .wrap(),
+            ),
+            footer.child(pill_primary_btn(
+                "wizard-reload",
+                "重试",
+                t,
+                DesktopState::request_agent_catalog,
+            )),
+        );
+    }
+    let Some(catalog) = &setup.catalog else {
+        return (
+            body.child(
+                text("正在读取主机支持的 Agent…")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+            ),
+            footer,
+        );
+    };
+    let selected = state.settings.new_instance_draft.provider;
+    let registry = catalog
+        .drivers
+        .iter()
+        .any(|driver| driver.driver_kind == "acpRegistry");
+    let extra = catalog
+        .drivers
+        .iter()
+        .any(|driver| !driver.featured && driver.driver_kind != "acpRegistry");
+    let can_configure = catalog
+        .drivers
+        .iter()
+        .any(|d| d.driver_kind == selected.driver_kind())
+        && selected != Provider::Acp;
+    let open = wizard.more_sources_open;
+    let local = state.agent_setup_is_local();
+    let manual = open && wizard.more_sources_tab == SourceTab::ManualId;
+    if catalog.drivers.iter().any(|d| d.featured) {
+        body = body
+            .child(
+                text("选择 Agent 类型")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+            )
+            .child(grid(state, t, &catalog.drivers, true));
+    } else if !extra && !registry {
+        body = body.child(
+            text("当前主机未提供可添加的 Agent")
+                .font(t.ty_caption)
+                .color(t.text_secondary),
+        );
+    }
+    if extra || registry {
+        let disclosure = instant_interactive(
+            row()
+                .key("wizard-more-sources-toggle")
+                .role("button")
+                .label(if open {
+                    "收起更多"
+                } else {
+                    "更多类型与 ACP 扩展"
+                })
+                .cursor(t.interactive_cursor())
+                .h(30.)
+                .px(6.)
+                .gap(6.)
+                .center_y()
+                .radius(7.)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| s.wizard_toggle_more_sources())
+                .child(
+                    icon(
+                        if open {
+                            &icons::CHEVRON_UP
+                        } else {
+                            &icons::CHEVRON_DOWN
+                        },
+                        12.,
+                    )
+                    .color(t.text_muted),
+                )
+                .child(
+                    text(if open {
+                        "收起更多"
+                    } else {
+                        "更多类型与 ACP 扩展"
+                    })
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+                ),
+        );
+        body = body.child(row().w_full().child(disclosure));
+        if open {
+            if extra {
+                body = body.child(grid(state, t, &catalog.drivers, false));
+            }
+            if registry {
+                body = body.child(hairline(t.hairline).w_full()).child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .flex_wrap()
+                        .gap(8.)
+                        .child(
+                            text("ACP 扩展")
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .grow(1.),
+                        )
+                        .child(build_inline_choice_pill(
+                            "wizard-more-sources-tabs",
+                            &[
+                                ("搜索目录", SourceTab::OfficialRegistry),
+                                ("手动输入 ID", SourceTab::ManualId),
+                                ("本地命令", SourceTab::CustomCommand),
+                            ],
+                            wizard.more_sources_tab,
+                            t,
+                            DesktopState::wizard_select_more_sources_tab,
+                        )),
+                );
+                body = body.child(match wizard.more_sources_tab {
+                    SourceTab::OfficialRegistry => build_acp_registry_group(state, t),
+                    SourceTab::ManualId => settings_group_card(
+                        settings_flat_row(
+                            "目录 ID",
+                            "在所选主机上准备运行时",
+                            settings_field_input(
+                                Some(230.),
+                                10.,
+                                &setup.manual_id,
+                                "目录 ID",
+                                "例如 goose",
+                                t,
+                                |s| &mut s.settings.agent_setup.manual_id,
+                            ),
+                            t,
+                        ),
+                        t,
+                    ),
+                    SourceTab::CustomCommand => local_form(state, t),
+                });
+            }
+        }
+    }
+    if let Some(err) = &state.settings.new_instance_draft.error {
+        body = body.child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
+    }
+    if setup.preparing.is_some() || setup.loading.is_some() || wizard.awaiting_creation {
+        let status = if setup.preparing.is_some() {
+            "正在准备运行时…"
+        } else if wizard.awaiting_creation {
+            "正在添加…"
+        } else {
+            "正在读取目录…"
+        };
+        footer = footer.child(text(status).font(t.ty_caption).color(t.text_secondary));
+    } else if manual {
+        footer = footer.child(pill_primary_btn(
+            "wizard-prepare-manual",
+            "准备安装",
+            t,
+            |s| {
+                let id = s.settings.agent_setup.manual_id.text.clone();
+                s.prepare_registry_agent(&id)
+            },
+        ));
+    } else if local {
+        footer = footer.child(pill_primary_btn(
+            "custom-acp-save",
+            "下一步",
+            t,
+            DesktopState::wizard_confirm_local_acp,
+        ));
+    } else if can_configure && selected == Provider::Codex {
+        footer = footer
+            .child(pill_secondary_btn(
+                "wizard-next-btn",
+                "手动配置",
+                None,
+                false,
+                t,
+                DesktopState::wizard_confirm_agent_type,
+            ))
+            .child(pill_primary_btn(
+                "wizard-login-codex",
+                "登录 Codex",
+                t,
+                DesktopState::quick_codex_login,
+            ));
+    } else if can_configure {
+        footer = footer.child(pill_primary_btn(
+            "wizard-next-btn",
+            "下一步",
+            t,
+            DesktopState::wizard_confirm_agent_type,
+        ));
+    }
+    (body, footer)
+}
+
+fn local_form(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let setup = &state.settings.agent_setup;
+    let draft = &state.settings.custom_acp;
+    let mut fields = col()
+        .w_full()
+        .child(settings_flat_row(
+            "可执行文件",
+            "所选主机上的程序名或路径",
+            settings_field_input(
+                Some(246.),
+                10.,
+                &draft.command_edit,
+                "可执行文件",
+                "例如 goose",
+                t,
+                |s| &mut s.settings.custom_acp.command_edit,
+            ),
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "启动参数",
+            "每行一个参数，按原样传递",
+            pill_secondary_btn(
+                "wizard-add-argument",
+                "添加参数",
+                Some(&icons::PLUS),
+                false,
+                t,
+                |s| {
+                    s.settings
+                        .agent_setup
+                        .local_args
+                        .push(rune::TextEdit::default())
+                },
+            ),
+            t,
+        ));
+    for (idx, arg) in setup.local_args.iter().enumerate() {
+        fields = fields.child(hairline(t.hairline).w_full()).child(
+            row()
+                .w_full()
+                .px(16.)
+                .py(9.)
+                .center_y()
+                .gap(10.)
+                .child(
+                    text(format!("参数 {}", idx + 1))
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    settings_field_input(
+                        None,
+                        10.,
+                        arg,
+                        "参数",
+                        "保留空格和引号",
+                        t,
+                        move |s| &mut s.settings.agent_setup.local_args[idx],
+                    )
+                    .grow(1.)
+                    .shrink(),
+                )
+                .child(quiet_text_btn(
+                    format!("wizard-remove-argument-{idx}"),
+                    "移除",
+                    t.text_secondary,
+                    t,
+                    move |s| {
+                        if idx < s.settings.agent_setup.local_args.len() {
+                            s.settings.agent_setup.local_args.remove(idx);
+                        }
+                    },
+                )),
+        );
+    }
+    fields = fields
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "环境变量",
+            "将敏感值标为密钥",
+            pill_secondary_btn(
+                "wizard-add-local-env",
+                "添加变量",
+                Some(&icons::PLUS),
+                false,
+                t,
+                DesktopState::add_custom_acp_env_row,
+            ),
+            t,
+        ));
+    for (idx, kv) in draft.env_rows.iter().enumerate() {
+        fields = fields.child(hairline(t.hairline).w_full()).child(
+            build_env_kv_row(
+                "custom-acp-env",
+                idx,
+                kv,
+                t,
+                |s, i| &mut s.settings.custom_acp.env_rows[i].key_edit,
+                |s, i| &mut s.settings.custom_acp.env_rows[i].value_edit,
+                |s, id| s.toggle_custom_acp_env_secret(id),
+                |s, id| s.toggle_custom_acp_env_clear_secret(id),
+                |s, id| s.remove_custom_acp_env_row(id),
+            )
+            .px(16.)
+            .py(9.),
+        );
+    }
+    settings_group_card(fields, t)
+}
+
+pub(super) fn enterprise_fields(state: &DesktopState, t: &PigcodeTheme, edit: bool) -> El {
+    let d = &state.settings.new_instance_draft;
+    let e = &state.settings.agent_detail;
+    col()
+        .w_full()
+        .child(settings_flat_row(
+            "GCP 项目",
+            "Gemini Enterprise 所属项目",
+            settings_field_input(
+                Some(232.),
+                10.,
+                if edit {
+                    &e.gcp_project_edit
+                } else {
+                    &d.gcp_project_edit
+                },
+                "GCP 项目",
+                "项目 ID",
+                t,
+                move |s| {
+                    if edit {
+                        &mut s.settings.agent_detail.gcp_project_edit
+                    } else {
+                        &mut s.settings.new_instance_draft.gcp_project_edit
+                    }
+                },
+            )
+            .key(if edit {
+                "detail-enterprise-project"
+            } else {
+                "new-instance-gcp-project-input"
+            }),
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "地区",
+            "与项目使用的地区保持一致",
+            settings_field_input(
+                Some(232.),
+                10.,
+                if edit {
+                    &e.gcp_location_edit
+                } else {
+                    &d.gcp_location_edit
+                },
+                "地区",
+                "例如 us-central1",
+                t,
+                move |s| {
+                    if edit {
+                        &mut s.settings.agent_detail.gcp_location_edit
+                    } else {
+                        &mut s.settings.new_instance_draft.gcp_location_edit
+                    }
+                },
+            )
+            .key(if edit {
+                "detail-enterprise-location"
+            } else {
+                "new-instance-gcp-location-input"
+            }),
+            t,
+        ))
+}
+
+pub(super) fn config_fields(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let d = &state.settings.new_instance_draft;
+    let provider = d.provider;
+    let description = match provider {
+        Provider::Kiro => "需使用支持 V3 的 Kiro CLI",
+        Provider::Fx => "此主机上的所有 fx 实例共用登录",
+        Provider::Muse => "默认沿用此主机上的 Muse 登录",
+        Provider::Pi => "主机以 RPC 模式启动 Pi",
+        Provider::GrokBuild => "使用主机上的 Grok Build",
+        _ => "留空时由所选主机查找",
+    };
+    let mut rows = col().w_full().child(settings_flat_row(
+        "程序路径",
+        description,
+        settings_field_input(
+            Some(240.),
+            10.,
+            &d.binary_path_edit,
+            "程序路径",
+            provider.binary_placeholder(),
+            t,
+            |s| &mut s.settings.new_instance_draft.binary_path_edit,
+        )
+        .key("new-instance-binary"),
+        t,
+    ));
+    if provider == Provider::Codex {
+        rows = rows
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "Shadow Home",
+                "共享会话与配置，单独保存登录信息",
+                settings_field_input(
+                    Some(240.),
+                    10.,
+                    &d.shadow_home_edit,
+                    "Shadow Home",
+                    "按登录方式自动选择",
+                    t,
+                    |s| &mut s.settings.new_instance_draft.shadow_home_edit,
+                ),
+                t,
+            ));
+    }
+    if provider == Provider::OpenCode {
+        rows = rows
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "服务 URL",
+                "留空时由主机按需启动本地服务",
+                settings_field_input(
+                    Some(240.),
+                    10.,
+                    &d.server_url_edit,
+                    "服务 URL",
+                    "http://127.0.0.1:4096",
+                    t,
+                    |s| &mut s.settings.new_instance_draft.server_url_edit,
+                )
+                .key("wizard-server-url"),
+                t,
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "服务密码",
+                "单独加密保存在所选主机",
+                settings_secure_field_input(
+                    Some(240.),
+                    10.,
+                    &d.server_password_edit,
+                    "服务密码",
+                    "未设置",
+                    t,
+                    |s| &mut s.settings.new_instance_draft.server_password_edit,
+                )
+                .key("wizard-server-password"),
+                t,
+            ));
+    }
+    if provider == Provider::Pi {
+        rows = rows
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "PI_CODING_AGENT_DIR",
+                "使用指定目录的模型、登录和扩展",
+                settings_field_input(
+                    Some(240.),
+                    10.,
+                    &d.config_dir_edit,
+                    "Pi 配置目录",
+                    "可选",
+                    t,
+                    |s| &mut s.settings.new_instance_draft.config_dir_edit,
+                ),
+                t,
+            ));
+    }
+    if matches!(
+        provider,
+        Provider::Kiro | Provider::Muse | Provider::GrokBuild
+    ) {
+        let name = match provider {
+            Provider::Kiro => "KIRO_API_KEY",
+            Provider::Muse => "META_API_KEY",
+            _ => "CURSOR_API_KEY",
+        };
+        rows = rows
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                name,
+                "可选，仅作用于此实例",
+                settings_secure_field_input(
+                    Some(240.),
+                    10.,
+                    &d.auth_api_key_edit,
+                    name,
+                    "未设置",
+                    t,
+                    |s| &mut s.settings.new_instance_draft.auth_api_key_edit,
+                ),
+                t,
+            ));
+    }
+    if matches!(provider, Provider::Claude | Provider::Codex | Provider::Pi) {
+        rows = rows
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "启动参数",
+                "可选，含空格的参数用双引号包裹",
+                settings_field_input(
+                    Some(240.),
+                    10.,
+                    &d.args_edit,
+                    "启动参数",
+                    "例如 --verbose",
+                    t,
+                    |s| &mut s.settings.new_instance_draft.args_edit,
+                ),
+                t,
+            ));
+    }
+    settings_group_section("启动配置", None, rows, t)
+}
+
+pub(super) fn literal_args(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let mut rows = col().w_full().child(settings_flat_row(
+        "启动参数",
+        "每行按原样传递一个参数",
+        pill_secondary_btn(
+            "agent-add-argument",
+            "添加参数",
+            Some(&icons::PLUS),
+            false,
+            t,
+            |s| {
+                s.settings
+                    .agent_detail
+                    .literal_args
+                    .push(rune::TextEdit::default())
+            },
+        ),
+        t,
+    ));
+    for (idx, entry) in state.settings.agent_detail.literal_args.iter().enumerate() {
+        rows = rows.child(hairline(t.hairline).w_full()).child(
+            row()
+                .w_full()
+                .px(16.)
+                .py(9.)
+                .gap(10.)
+                .center_y()
+                .child(
+                    text(format!("参数 {}", idx + 1))
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    settings_field_input(
+                        None,
+                        10.,
+                        entry,
+                        "参数",
+                        "保留空格和引号",
+                        t,
+                        move |s| {
+                            s.settings
+                                .agent_detail
+                                .literal_args
+                                .get_mut(idx)
+                                .unwrap_or(&mut s.settings.agent_auth_scratch_edit)
+                        },
+                    )
+                    .grow(1.)
+                    .shrink(),
+                )
+                .child(quiet_text_btn(
+                    format!("agent-remove-argument-{idx}"),
+                    "移除",
+                    t.text_secondary,
+                    t,
+                    move |s| {
+                        if idx < s.settings.agent_detail.literal_args.len() {
+                            s.settings.agent_detail.literal_args.remove(idx);
+                        }
+                    },
+                )),
+        );
+    }
+    rows
+}

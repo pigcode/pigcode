@@ -2344,6 +2344,7 @@ pub(crate) fn sample_effort_options(levels: &[&str]) -> Vec<ModelEffortOption> {
 /// Concrete Agent instance item inside Settings -> Agent (T3 Code per-instance model).
 #[derive(Debug, Clone, Default)]
 pub struct AgentConfigItem {
+    pub driver_kind: Option<String>,
     pub id: String,
     pub agent_id: String,
     pub name: String,
@@ -2394,6 +2395,7 @@ pub enum AddAgentWizardStep {
 pub enum AddAgentMoreSourceTab {
     #[default]
     OfficialRegistry,
+    ManualId,
     CustomCommand,
 }
 
@@ -2405,8 +2407,6 @@ pub struct AddAgentWizardState {
     /// Collapsible `更多来源（官方 ACP 目录 / 自定义命令）` disclosure on Step 1.
     pub more_sources_open: bool,
     pub more_sources_tab: AddAgentMoreSourceTab,
-    /// Collapsed `> 高级：自定义实例 ID` disclosure on Step 2.
-    pub custom_id_open: bool,
     /// Collapsed `> 自定义配置目录（可选）` disclosure on Step 3 (OAuth modes).
     pub custom_dir_open: bool,
     /// Newly created instance ID when advancing from Step 3 -> Step 4 (`登录认证`).
@@ -2416,13 +2416,19 @@ pub struct AddAgentWizardState {
 }
 
 /// First-class Agent provider types supported by the T3 multi-instance wizard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MultiInstanceProvider {
     #[default]
-    Claude,
-    Antigravity,
-    OpenCode,
     Codex,
+    Claude,
+    GrokBuild,
+    OpenCode,
+    Antigravity,
+    Muse,
+    Pi,
+    Fx,
+    Kiro,
+    Acp,
 }
 
 impl MultiInstanceProvider {
@@ -2435,45 +2441,38 @@ impl MultiInstanceProvider {
             Self::Claude => "Anthropic",
             Self::Antigravity => "Google",
             Self::Codex => "OpenAI",
-            Self::OpenCode => "开源多模型",
-        }
-    }
-
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
-            Self::Codex => "Codex",
+            Self::GrokBuild => "Grok Build",
+            Self::Kiro => "抢先体验",
+            Self::Fx => "fx",
+            Self::Pi => "Pi",
+            Self::Muse => "Muse Code",
+            Self::Acp => "ACP",
         }
     }
-
     #[must_use]
-    pub const fn short_name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude",
-            Self::Antigravity => "Antigravity",
-            Self::OpenCode => "OpenCode",
-            Self::Codex => "Codex",
-        }
+    pub fn display_name(self) -> &'static str {
+        self.definition().label
     }
-
     #[must_use]
-    pub const fn agent_id(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Antigravity | Self::OpenCode => "acp",
+    pub fn short_name(self) -> &'static str {
+        self.display_name()
+    }
+    /// The legacy host uses OpenCode through the ACP adapter.
+    #[must_use]
+    pub fn agent_id(self) -> &'static str {
+        if self == Self::OpenCode {
+            "acp"
+        } else {
+            self.definition().adapter
         }
     }
-
     #[must_use]
     pub const fn preset_id(self) -> Option<&'static str> {
         match self {
-            Self::Claude | Self::Codex => None,
             Self::Antigravity => Some("antigravity-acp"),
             Self::OpenCode => Some("opencode-acp"),
+            _ => None,
         }
     }
 
@@ -2485,23 +2484,12 @@ impl MultiInstanceProvider {
     }
 
     #[must_use]
-    pub const fn slug_prefix(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Antigravity => "antigravity",
-            Self::OpenCode => "opencode",
-            Self::Codex => "codex",
-        }
+    pub fn slug_prefix(self) -> &'static str {
+        self.definition().default_id.unwrap_or("acpRegistry")
     }
-
     #[must_use]
-    pub const fn brand_id(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Antigravity => "antigravity",
-            Self::OpenCode => "opencode",
-            Self::Codex => "codex",
-        }
+    pub fn brand_id(self) -> &'static str {
+        self.slug_prefix()
     }
 
     #[must_use]
@@ -2523,6 +2511,8 @@ impl MultiInstanceProvider {
                 "--gemini-dir",
                 "可选：独立 --gemini-dir 目录（隔离登录态与会话配置）",
             ),
+            Self::Pi => ("PI_CODING_AGENT_DIR", "可选，使用独立的 Pi 配置目录"),
+            _ => ("配置目录", "跟随所选主机"),
         }
     }
 
@@ -2532,12 +2522,22 @@ impl MultiInstanceProvider {
             Self::Claude => "留空使用默认 claude",
             Self::Antigravity => "留空使用默认 agy",
             Self::OpenCode => "留空使用默认 opencode",
+            Self::Pi => "pi",
+            Self::Muse => "muse",
+            Self::Kiro => "kiro-cli",
+            Self::Fx => "fx",
+            Self::GrokBuild => "agent",
+            Self::Acp => "可执行文件",
+
             Self::Codex => "留空使用默认 codex",
         }
     }
 
     #[must_use]
     pub fn from_agent(agent: &AgentConfigItem) -> Option<Self> {
+        if let Some(kind) = agent.driver_kind.as_deref() {
+            return Self::from_driver(kind).filter(|p| *p != Self::Acp);
+        }
         Self::from_fields(
             &agent.agent_id,
             &agent.id,
@@ -2548,6 +2548,9 @@ impl MultiInstanceProvider {
 
     #[must_use]
     pub fn from_agent_option(agent: &AgentInstanceOption) -> Option<Self> {
+        if let Some(kind) = agent.driver_kind.as_deref() {
+            return Self::from_driver(kind).filter(|p| *p != Self::Acp);
+        }
         Self::from_fields(
             &agent.agent_id,
             &agent.id,
@@ -2590,6 +2593,7 @@ impl MultiInstanceProvider {
 pub enum AntigravityAuthMode {
     #[default]
     OAuthPersonal,
+    OAuthBusiness,
     GeminiApiKey,
     AgentPlatform,
 }
@@ -2599,6 +2603,7 @@ impl AntigravityAuthMode {
     pub const fn auth_method_id(self) -> &'static str {
         match self {
             Self::OAuthPersonal => "oauth-personal",
+            Self::OAuthBusiness => "oauth-business",
             Self::GeminiApiKey => "gemini-api-key",
             Self::AgentPlatform => "agent-platform",
         }
@@ -2607,6 +2612,7 @@ impl AntigravityAuthMode {
     #[must_use]
     pub fn from_method_id(raw: Option<&str>) -> Self {
         match raw.map(str::trim).unwrap_or_default() {
+            "oauth-business" => Self::OAuthBusiness,
             "gemini-api-key" => Self::GeminiApiKey,
             "agent-platform" => Self::AgentPlatform,
             _ => Self::OAuthPersonal,
@@ -2762,6 +2768,7 @@ impl AgentAuthFlowUiState {
 
 /// Inline editable detail draft for the currently selected Agent instance (auth, launch, env & naming).
 pub struct AgentDetailDraft {
+    pub literal_args: Vec<TextEdit>,
     pub instance_id: String,
     pub display_name_edit: TextEdit,
     pub command_edit: TextEdit,
@@ -2791,6 +2798,7 @@ pub struct AgentDetailDraft {
 impl Default for AgentDetailDraft {
     fn default() -> Self {
         Self {
+            literal_args: Vec::new(),
             instance_id: String::new(),
             display_name_edit: TextEdit::new(""),
             command_edit: TextEdit::new(""),
@@ -2824,7 +2832,7 @@ pub struct NewInstanceDraft {
     pub provider: MultiInstanceProvider,
     pub display_name_edit: TextEdit,
     pub instance_id_edit: TextEdit,
-    /// True once the user explicitly edits `instance_id_edit` under `> 高级：自定义实例 ID`.
+    /// A manual ID must not change when the label changes.
     pub custom_id_edited: bool,
     pub antigravity_auth_mode: AntigravityAuthMode,
     pub claude_auth_mode: ClaudeAuthMode,
@@ -2837,6 +2845,9 @@ pub struct NewInstanceDraft {
     pub accent_color: Option<String>,
     pub binary_path_edit: TextEdit,
     pub config_dir_edit: TextEdit,
+    pub shadow_home_edit: TextEdit,
+    pub server_url_edit: TextEdit,
+    pub server_password_edit: TextEdit,
     pub args_edit: TextEdit,
     pub env_rows: Vec<SecretKvRow>,
     pub next_env_id: u64,
@@ -2860,14 +2871,14 @@ impl NewInstanceDraft {
             MultiInstanceProvider::Antigravity => {
                 matches!(
                     self.antigravity_auth_mode,
-                    AntigravityAuthMode::OAuthPersonal
+                    AntigravityAuthMode::OAuthPersonal | AntigravityAuthMode::OAuthBusiness
                 )
             }
             MultiInstanceProvider::Codex => matches!(
                 self.codex_auth_mode,
                 CodexCreateAuthMode::ChatGptShared | CodexCreateAuthMode::ChatGptIsolated
             ),
-            MultiInstanceProvider::OpenCode => false,
+            _ => false,
         }
     }
 }
@@ -2890,6 +2901,9 @@ impl Default for NewInstanceDraft {
             accent_color: None,
             binary_path_edit: TextEdit::new(""),
             config_dir_edit: TextEdit::new(""),
+            shadow_home_edit: TextEdit::default(),
+            server_url_edit: TextEdit::default(),
+            server_password_edit: TextEdit::default(),
             args_edit: TextEdit::new(""),
             env_rows: vec![SecretKvRow::new(1, "", "", false, false)],
             next_env_id: 2,
@@ -3308,6 +3322,7 @@ pub struct SettingsState {
     pub pending_auto_auth_instance_id: Option<String>,
     pub agent_detail: AgentDetailDraft,
     pub add_agent_wizard: AddAgentWizardState,
+    pub agent_setup: agent_setup::AgentSetup,
     pub new_instance_draft: NewInstanceDraft,
     pub pending_select_agent_id: Option<String>,
     pub pending_probe_agent_id: Option<String>,
@@ -3938,6 +3953,7 @@ impl SettingsState {
 
         let sample_agents = vec![
             AgentConfigItem {
+                driver_kind: None,
                 id: "claude".into(),
                 agent_id: "claude".into(),
                 name: "Claude Code".into(),
@@ -4017,6 +4033,7 @@ impl SettingsState {
                 local_usage: Some(sample_agent_local_usage("claude")),
             },
             AgentConfigItem {
+                driver_kind: None,
                 id: "claude-glm".into(),
                 agent_id: "claude".into(),
                 name: "Claude · GLM".into(),
@@ -4099,29 +4116,30 @@ impl SettingsState {
                 local_usage: Some(sample_agent_local_usage("claude-glm")),
             },
             AgentConfigItem {
+                driver_kind: None,
                 id: "codex".into(),
-                agent_id: "acp".into(),
+                agent_id: "codex".into(),
                 name: "Codex".into(),
                 installed: true,
                 enabled: true,
-                origin: Some(AgentInstanceOrigin::Registry),
+                origin: Some(AgentInstanceOrigin::BuiltinDefault),
                 version: Some("0.9.4".into()),
                 status_message: Some("握手就绪".into()),
                 auth_state: Some(AgentAuthState::Authenticated),
                 auth_summary: Some("已登录 · ChatGPT (Plus)".into()),
                 can_sign_in: true,
-                can_sign_out: true,
+                can_sign_out: false,
                 accent_color: None,
-                preset_id: Some("codex-acp".into()),
-                registry_id: Some("codex-acp".into()),
-                registry_version: Some("0.9.3".into()),
+                preset_id: None,
+                registry_id: None,
+                registry_version: None,
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
                 customized: true,
-                resolved_binary_path: Some("~/.pigcode/acp-registry/codex-acp/codex-acp".into()),
+                resolved_binary_path: Some("/opt/homebrew/bin/codex".into()),
                 has_api_key: false,
                 install_hint: None,
-                binary_path: "codex-acp".into(),
+                binary_path: "codex".into(),
                 config_dir: String::new(),
                 shadow_home: Some("~/.pigcode/instances/codex/codex".into()),
                 gcp_project: None,
@@ -4150,7 +4168,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
-                    command: Some("codex-acp".into()),
+                    command: Some("codex".into()),
                     args: Vec::new(),
                     config_dir: None,
                     shadow_home: Some("~/.pigcode/instances/codex/codex".into()),
@@ -4161,15 +4179,14 @@ impl SettingsState {
                     has_api_key: false,
                     auth_method_id: None,
                     live_only: false,
-                    resolved_binary_path: Some(
-                        "~/.pigcode/acp-registry/codex-acp/codex-acp".into(),
-                    ),
+                    resolved_binary_path: Some("/opt/homebrew/bin/codex".into()),
                 }),
                 version_info: Some(codex_sample_version),
                 usage_limits: Some(sample_agent_usage_limits("codex")),
                 local_usage: Some(sample_agent_local_usage("codex")),
             },
             AgentConfigItem {
+                driver_kind: None,
                 id: "antigravity".into(),
                 agent_id: "acp".into(),
                 name: "Antigravity".into(),
@@ -4299,6 +4316,7 @@ impl SettingsState {
                 local_usage: Some(sample_agent_local_usage("antigravity")),
             },
             AgentConfigItem {
+                driver_kind: None,
                 id: "opencode".into(),
                 agent_id: "acp".into(),
                 name: "OpenCode".into(),
@@ -4448,6 +4466,7 @@ impl SettingsState {
                 local_usage: Some(sample_agent_local_usage("opencode")),
             },
             AgentConfigItem {
+                driver_kind: None,
                 id: "opencode-company".into(),
                 agent_id: "acp".into(),
                 name: "OpenCode · 公司".into(),
@@ -4553,6 +4572,7 @@ impl SettingsState {
             pending_auto_auth_instance_id: None,
             agent_detail: detail_draft,
             add_agent_wizard: AddAgentWizardState::default(),
+            agent_setup: agent_setup::AgentSetup::default(),
             new_instance_draft: NewInstanceDraft::default(),
             pending_select_agent_id: None,
             pending_probe_agent_id: None,
@@ -8957,21 +8977,21 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
         AgentInstanceOption {
             driver_kind: None,
             id: "codex".into(),
-            agent_id: "acp".into(),
+            agent_id: "codex".into(),
             display_name: "Codex".into(),
             available: true,
             enabled: true,
-            origin: Some(AgentInstanceOrigin::Registry),
+            origin: Some(AgentInstanceOrigin::BuiltinDefault),
             version: Some("0.9.4".into()),
             status_message: Some("握手就绪".into()),
             auth_state: Some(AgentAuthState::Authenticated),
             auth_summary: Some("已登录 · ChatGPT (Plus)".into()),
             can_sign_in: true,
-            can_sign_out: true,
+            can_sign_out: false,
             accent_color: None,
-            preset_id: Some("codex-acp".into()),
-            registry_id: Some("codex-acp".into()),
-            registry_version: Some("0.9.3".into()),
+            preset_id: None,
+            registry_id: None,
+            registry_version: None,
             models: vec![
                 AgentModelOption {
                     id: "gpt-5.3-codex".into(),
@@ -9941,3 +9961,5 @@ index 3a90f12..c409e2a 100644
 +
 +# M2 desktop UI preview configuration
 ";
+
+mod agent_setup;

@@ -1539,6 +1539,37 @@ impl DesktopState {
                     self.refresh_bot_workbench_diff();
                 }
             }
+            BridgeEvent::AgentCatalogLoaded {
+                host_id,
+                request_id,
+                result,
+            } => self.receive_agent_catalog(&host_id, request_id, result),
+            BridgeEvent::AcpRegistryPrepared {
+                host_id,
+                request_id,
+                result,
+            } => self.receive_registry_prepared(host_id, request_id, result),
+            BridgeEvent::AgentCreated {
+                host_id,
+                command_id,
+                result,
+            } => self.receive_agent_created(host_id, command_id, result),
+            BridgeEvent::AgentReset { host_id, result } => {
+                if self.settings_target_host_id() == host_id {
+                    match result {
+                        Ok(r) => {
+                            if !r.visible {
+                                self.apply_bridge_event(BridgeEvent::AgentDeleted {
+                                    host_id,
+                                    instance_id: r.instance_id,
+                                });
+                            }
+                            self.show_toast("已恢复默认设置");
+                        }
+                        Err(e) => self.show_toast(format!("重置失败 · {e}")),
+                    }
+                }
+            }
             BridgeEvent::AgentsUpdated { host_id, instances } => {
                 self.store.set_host_agents(&host_id, instances, None);
                 self.sync_from_store();
@@ -2824,7 +2855,8 @@ impl DesktopState {
             BridgeEvent::Toast(msg) => self.show_toast(msg),
             BridgeEvent::Error(err) => {
                 self.settings.pending_auto_auth_instance_id = None;
-                if self.settings.add_agent_wizard.open
+                if self.settings.agent_setup.legacy
+                    && self.settings.add_agent_wizard.open
                     && self.settings.add_agent_wizard.awaiting_creation
                 {
                     self.settings.add_agent_wizard.awaiting_creation = false;
@@ -7398,6 +7430,9 @@ impl DesktopState {
     /// Switches the active Settings host, resetting host-scoped capability state and reloading
     /// MCP, Skills, Agents, and ACP Registry data for the newly selected host.
     pub fn select_settings_host(&mut self, host_id: String, host_name: String) {
+        self.settings.agent_setup = Default::default();
+        self.settings.new_instance_draft = Default::default();
+        self.settings.custom_acp = Default::default();
         self.settings.active_host_id = host_id;
         self.settings.host_name_edit.replace_text(&host_name);
         self.settings.active_pairing = None;
@@ -7436,11 +7471,14 @@ impl DesktopState {
             self.settings.agent_auth_busy_id = None;
             self.settings.pending_cancel_auth_instances.clear();
             self.settings.pending_auto_auth_instance_id = None;
-            self.settings.pending_auto_auth_instance_id = None;
+            self.settings.pending_select_agent_id = None;
+            self.settings.pending_probe_agent_id = None;
+            self.settings.acp_registry_loading = false;
             self.settings.agent_detail = AgentDetailDraft::default();
             self.settings.pending_confirm_delete_agent_id = None;
             self.refresh_settings_mcp();
             self.refresh_settings_skills();
+            self.request_agent_catalog();
             self.refresh_acp_registry(false);
             let target_host = self.settings_target_host_id();
             self.send_bridge(BridgeCommand::AgentRefresh {
@@ -7490,6 +7528,7 @@ impl DesktopState {
                 self.workbench.computer_use_pane.refresh_environment();
             }
             SettingsSection::Agents => {
+                self.request_agent_catalog();
                 if self.settings.acp_registry_entries.is_empty()
                     && !self.settings.acp_registry_loading
                 {
@@ -10524,6 +10563,8 @@ impl DesktopState {
     // ---- Slice 3: Custom ACP Lifecycle, Probe & Official ACP Registry actions ----
 
     pub fn open_custom_acp_create(&mut self) {
+        // Direct command editor retained only for legacy CLI slots and older hosts.
+        self.settings.agent_setup.legacy = true;
         let mut draft = CustomAcpDraft {
             open: true,
             ..CustomAcpDraft::default()
@@ -10538,7 +10579,6 @@ impl DesktopState {
             step: AddAgentWizardStep::SelectType,
             more_sources_open: true,
             more_sources_tab: AddAgentMoreSourceTab::CustomCommand,
-            custom_id_open: false,
             custom_dir_open: false,
             created_instance_id: None,
             awaiting_creation: false,
@@ -10652,7 +10692,7 @@ impl DesktopState {
         }
     }
 
-    fn build_custom_acp_config_json(&self) -> Result<serde_json::Value, String> {
+    pub(crate) fn build_custom_acp_config_json(&self) -> Result<serde_json::Value, String> {
         let command = self.settings.custom_acp.command_edit.text.trim();
         if command.is_empty() {
             return Err("请填写 ACP 启动命令（如 npx 或可执行文件绝对路径）".into());
@@ -10832,6 +10872,7 @@ impl DesktopState {
                 .or_else(|| existing.and_then(|e| e.default_model_id.clone()));
             let models = existing.map(|e| e.models.clone()).unwrap_or_default();
             let item = AgentConfigItem {
+                driver_kind: None,
                 id: id.clone(),
                 agent_id: "acp".into(),
                 name: display_name.clone(),
@@ -12454,10 +12495,10 @@ impl DesktopState {
     pub fn open_add_agent_wizard(&mut self) {
         self.settings.pending_confirm_delete_agent_id = None;
         self.settings.agent_version_picker_open = false;
-        self.settings.new_instance_draft = NewInstanceDraft {
-            accent_color: self.pick_unused_accent_color(),
-            ..NewInstanceDraft::default()
-        };
+        self.settings.agent_setup.clear_drafts();
+        self.settings.new_instance_draft =
+            NewInstanceDraft::for_provider(MultiInstanceProvider::Codex);
+        self.request_agent_catalog();
         let mut custom = CustomAcpDraft::default();
         custom
             .env_rows
@@ -12469,7 +12510,6 @@ impl DesktopState {
             step: AddAgentWizardStep::SelectType,
             more_sources_open: false,
             more_sources_tab: AddAgentMoreSourceTab::OfficialRegistry,
-            custom_id_open: false,
             custom_dir_open: false,
             created_instance_id: None,
             awaiting_creation: false,
@@ -12483,9 +12523,10 @@ impl DesktopState {
     /// Selects the creation path for the chosen Agent on the active Host.
     pub fn wizard_confirm_agent_type(&mut self) {
         let provider = self.settings.new_instance_draft.provider;
-        if let Some(slot) = provider
-            .default_agent_slot()
-            .filter(|slot| self.adds_default_agent_slot(*slot))
+        if self.settings.agent_setup.legacy
+            && let Some(slot) = provider
+                .default_agent_slot()
+                .filter(|slot| self.adds_default_agent_slot(*slot))
         {
             self.activate_default_agent(slot);
         } else {
@@ -12533,6 +12574,7 @@ impl DesktopState {
                 agent.customized = true;
             } else {
                 self.settings.agents.push(AgentConfigItem {
+                    driver_kind: None,
                     id: slot.id.into(),
                     agent_id: slot.agent_id.into(),
                     name: slot.display_name.into(),
@@ -12577,6 +12619,9 @@ impl DesktopState {
             self.settings.agent_auth_flow = None;
             self.settings.pending_auto_auth_instance_id = None;
         }
+        self.settings.agent_setup.clear_drafts();
+        self.settings.new_instance_draft = NewInstanceDraft::default();
+        self.settings.custom_acp = CustomAcpDraft::default();
         self.settings.add_agent_wizard.open = false;
         self.settings.add_agent_wizard.awaiting_creation = false;
         self.settings.custom_acp.open = false;
@@ -12586,6 +12631,24 @@ impl DesktopState {
     pub fn wizard_toggle_more_sources(&mut self) {
         let next = !self.settings.add_agent_wizard.more_sources_open;
         self.settings.add_agent_wizard.more_sources_open = next;
+        if !next && !self.settings.agent_setup.legacy {
+            self.settings.agent_setup.preparing = None;
+            if matches!(
+                self.settings.new_instance_draft.provider,
+                MultiInstanceProvider::Kiro
+                    | MultiInstanceProvider::Fx
+                    | MultiInstanceProvider::Acp
+            ) && let Some(first) = self
+                .settings
+                .agent_setup
+                .catalog
+                .as_ref()
+                .and_then(|c| c.drivers.iter().find(|d| d.featured))
+                .and_then(|d| MultiInstanceProvider::from_driver(&d.driver_kind))
+            {
+                self.select_new_instance_provider(first);
+            }
+        }
         if next
             && self.settings.add_agent_wizard.more_sources_tab
                 == AddAgentMoreSourceTab::OfficialRegistry
@@ -12599,6 +12662,8 @@ impl DesktopState {
 
     /// Switches the active tab inside Step 1's `更多来源` drawer.
     pub fn wizard_select_more_sources_tab(&mut self, tab: AddAgentMoreSourceTab) {
+        self.settings.agent_setup.preparing = None;
+        self.settings.new_instance_draft.error = None;
         self.settings.add_agent_wizard.more_sources_tab = tab;
         self.settings.custom_acp.open = tab == AddAgentMoreSourceTab::CustomCommand;
         if tab == AddAgentMoreSourceTab::OfficialRegistry
@@ -12646,6 +12711,15 @@ impl DesktopState {
             {
                 return;
             }
+            if !self.settings.agent_setup.legacy {
+                if let Some(inst) = entry.installed_instance_id {
+                    self.close_add_agent_wizard();
+                    self.select_agent_instance(&inst);
+                } else {
+                    self.prepare_registry_agent(&entry.id);
+                }
+                return;
+            }
             if entry.installed_instance_id.is_none() {
                 self.install_acp_registry_entry(&entry.id, Some(entry.name.clone()), None);
                 if !self.live_mode {
@@ -12662,7 +12736,6 @@ impl DesktopState {
                 draft.accent_color = accent;
                 self.settings.new_instance_draft = draft;
                 self.settings.add_agent_wizard.more_sources_open = false;
-                self.settings.add_agent_wizard.custom_id_open = false;
                 self.settings.add_agent_wizard.step = AddAgentWizardStep::Identity;
                 return;
             }
@@ -12703,8 +12776,8 @@ impl DesktopState {
                 .instance_id_edit
                 .replace_text(&suggested_id);
         }
-        if self.settings.new_instance_draft.accent_color.is_none() {
-            self.settings.new_instance_draft.accent_color = self.pick_unused_accent_color();
+        if !self.settings.agent_setup.legacy {
+            self.sync_agent_identity();
         }
         self.settings.new_instance_draft.error = None;
         self.settings.add_agent_wizard.more_sources_open = false;
@@ -12713,6 +12786,23 @@ impl DesktopState {
 
     /// Validates Step 2 (`命名与标识`) and advances the modal wizard to Step 3 (`认证与配置`).
     pub fn wizard_advance_from_identity(&mut self) {
+        if self.settings.add_agent_wizard.awaiting_creation {
+            return;
+        }
+        if !self.settings.agent_setup.legacy {
+            if let Some(message) = self.agent_identity_error() {
+                self.settings.new_instance_draft.error = Some(message);
+                return;
+            }
+            self.settings.new_instance_draft.error = None;
+            if self.settings.new_instance_draft.provider == MultiInstanceProvider::Acp {
+                self.submit_acp_identity();
+                return;
+            }
+            self.settings.add_agent_wizard.step = AddAgentWizardStep::AuthConfig;
+            return;
+        }
+
         let provider = self.settings.new_instance_draft.provider;
         let display_name = self
             .settings
@@ -12766,7 +12856,9 @@ impl DesktopState {
 
     /// Jumps back to an earlier completed wizard step via the breadcrumb bar.
     pub fn wizard_go_to_step(&mut self, target: AddAgentWizardStep) {
-        if self.settings.add_agent_wizard.step == AddAgentWizardStep::Authenticate {
+        if self.settings.add_agent_wizard.awaiting_creation
+            || self.settings.add_agent_wizard.step == AddAgentWizardStep::Authenticate
+        {
             return;
         }
         let rank = |s: AddAgentWizardStep| match s {
@@ -12776,6 +12868,16 @@ impl DesktopState {
             AddAgentWizardStep::Authenticate => 3,
         };
         if rank(target) < rank(self.settings.add_agent_wizard.step) {
+            if target == AddAgentWizardStep::SelectType
+                && matches!(
+                    self.settings.new_instance_draft.provider,
+                    MultiInstanceProvider::Acp
+                        | MultiInstanceProvider::Kiro
+                        | MultiInstanceProvider::Fx
+                )
+            {
+                self.settings.add_agent_wizard.more_sources_open = true;
+            }
             self.settings.new_instance_draft.error = None;
             self.settings.add_agent_wizard.step = target;
         }
@@ -12914,6 +13016,10 @@ impl DesktopState {
             String::new()
         };
         let mut draft = AgentDetailDraft {
+            literal_args: summary
+                .iter()
+                .flat_map(|cfg| cfg.args.iter().map(rune::TextEdit::new))
+                .collect(),
             instance_id: agent.id.clone(),
             display_name_edit: rune::TextEdit::new(&agent.name),
             command_edit: rune::TextEdit::new(&command),
@@ -12992,6 +13098,12 @@ impl DesktopState {
         if draft.display_name_edit.text.trim() != agent.name.trim()
             || draft.command_edit.text.trim() != orig_cmd.trim()
             || draft.args_edit.text.trim() != orig_args.trim()
+            || (agent.literal_argv()
+                && draft
+                    .literal_args
+                    .iter()
+                    .map(|e| &e.text)
+                    .ne(summary.into_iter().flat_map(|cfg| cfg.args.iter())))
             || draft.config_dir_edit.text.trim() != orig_cfg_dir.trim()
             || draft.shadow_home_edit.text.trim() != orig_shadow.trim()
             || draft.auth_method_edit.text.trim() != orig_auth.trim()
@@ -13099,7 +13211,7 @@ impl DesktopState {
             self.settings.agent_detail.error = Some("显示名称不能为空".into());
             return;
         }
-        if DefaultAgentSlot::find(&instance_id).is_some() {
+        if agent.uses_legacy_slot(self.settings.agent_setup.legacy) {
             if !self.live_mode {
                 if let Some(agent) = self
                     .settings
@@ -13132,11 +13244,20 @@ impl DesktopState {
             .text
             .trim()
             .to_owned();
-        if agent.agent_id == "acp" && command.is_empty() {
+        if agent.custom_acp_settings() && command.is_empty() {
             self.settings.agent_detail.error = Some("ACP Agent 启动命令不能为空".into());
             return;
         }
-        let args = split_cli_args(&self.settings.agent_detail.args_edit.text);
+        let args = if agent.literal_argv() {
+            self.settings
+                .agent_detail
+                .literal_args
+                .iter()
+                .map(|item| item.text.clone())
+                .collect()
+        } else {
+            split_cli_args(&self.settings.agent_detail.args_edit.text)
+        };
         let config_dir = self
             .settings
             .agent_detail
@@ -13241,15 +13362,19 @@ impl DesktopState {
                 serde_json::json!(command)
             },
         );
-        cfg.insert("launchArgs".into(), serde_json::json!(args));
-        cfg.insert(
-            "configDir".into(),
-            if config_dir.is_empty() {
-                serde_json::Value::Null
-            } else {
-                serde_json::json!(config_dir)
-            },
-        );
+        if agent.editable_args() {
+            cfg.insert("launchArgs".into(), serde_json::json!(args));
+        }
+        if agent.editable_dir() {
+            cfg.insert(
+                "configDir".into(),
+                if config_dir.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(config_dir)
+                },
+            );
+        }
         if is_codex {
             cfg.insert(
                 "shadowHome".into(),
@@ -13267,7 +13392,7 @@ impl DesktopState {
                 serde_json::Value::Object(secret_env_patch),
             );
         }
-        if agent.agent_id == "acp" {
+        if agent.custom_acp_settings() {
             cfg.insert(
                 "authMethodId".into(),
                 if auth_method.is_empty() {
@@ -13550,6 +13675,22 @@ impl DesktopState {
         let slot = DefaultAgentSlot::find(instance_id);
         if self.live_mode {
             let host_id = self.settings_target_host_id();
+            let is_default = self.settings.agents.iter().any(|item| {
+                item.id == instance_id && item.origin == Some(AgentInstanceOrigin::BuiltinDefault)
+            });
+            if !self.settings.agent_setup.legacy
+                && self.settings.agent_setup.catalog.is_some()
+                && is_default
+            {
+                self.send_bridge(BridgeCommand::AgentReset {
+                    host_id,
+                    params: pigcode_protocol::methods::AgentResetParams {
+                        instance_id: instance_id.into(),
+                        command_id: pigcode_protocol::CommandId(uuid::Uuid::new_v4().to_string()),
+                    },
+                });
+                return;
+            }
             if let Some(slot) = slot {
                 self.send_bridge(BridgeCommand::AgentConfigure {
                     host_id,
@@ -13570,7 +13711,9 @@ impl DesktopState {
             return;
         }
 
-        if let Some(slot) = slot {
+        if let Some(slot) = slot.filter(|slot| {
+            slot.enabled_by_default || slot.id.ends_with("-acp") || self.settings.agent_setup.legacy
+        }) {
             if let Some(agent) = self
                 .settings
                 .agents
@@ -13617,6 +13760,31 @@ impl DesktopState {
     /// Starts an interactive CLI authentication session (`agent.authStart`) for `instance_id`.
     pub fn start_agent_auth(&mut self, instance_id: &str) {
         self.settings.agent_detail.auth_error = None;
+        // Explicit sign-in on a previously unmanaged CLI must not overwrite
+        // the host's terminal login. Await the isolated home before starting.
+        if self.live_mode
+            && self.settings.agent_setup.catalog.is_some()
+            && let Some(agent) = self.settings.agents.iter().find(|a| a.id == instance_id)
+            && agent.is_default()
+            && agent.config_dir.trim().is_empty()
+            && agent.shadow_home.as_deref().is_none_or(str::is_empty)
+            && matches!(instance_id, "claude" | "codex" | "antigravity")
+        {
+            if self.settings.pending_auto_auth_instance_id.as_deref() == Some(instance_id) {
+                return;
+            }
+            self.settings.pending_auto_auth_instance_id = Some(instance_id.to_owned());
+            self.send_bridge(BridgeCommand::AgentConfigure {
+                host_id: self.settings_target_host_id(),
+                instance_id: Some(instance_id.to_owned()),
+                agent_id: agent.agent_id.clone(),
+                display_name: None,
+                config: serde_json::json!({"isolatedProfile":true}),
+                silent: true,
+                select_after_save: true,
+            });
+            return;
+        }
         let provider = self
             .settings
             .agents
@@ -13875,7 +14043,7 @@ impl DesktopState {
                     summary.config_dir = Some(slot.config_dir.clone());
                 }
                 match mode {
-                    AntigravityAuthMode::OAuthPersonal => {
+                    AntigravityAuthMode::OAuthPersonal | AntigravityAuthMode::OAuthBusiness => {
                         slot.can_sign_in = true;
                         if slot.config_dir.is_empty() {
                             slot.auth_state = Some(AgentAuthState::Authenticated);
@@ -14011,6 +14179,15 @@ impl DesktopState {
                     secret_patch.insert("GOOGLE_API_KEY".into(), serde_json::Value::String(key));
                 }
             }
+            AntigravityAuthMode::OAuthBusiness => {
+                if gcp_project.is_empty() {
+                    self.settings.agent_detail.auth_error = Some("请填写 GCP 项目 ID".into());
+                    return;
+                }
+                for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+                    secret_patch.insert(name.into(), serde_json::Value::Null);
+                }
+            }
             AntigravityAuthMode::OAuthPersonal => return,
         }
         self.settings.agent_detail.auth_error = None;
@@ -14033,7 +14210,10 @@ impl DesktopState {
                 slot.auth_state = Some(AgentAuthState::Configured);
                 slot.can_sign_in = false;
                 slot.can_sign_out = false;
-                if mode == AntigravityAuthMode::AgentPlatform {
+                if matches!(
+                    mode,
+                    AntigravityAuthMode::AgentPlatform | AntigravityAuthMode::OAuthBusiness
+                ) {
                     slot.gcp_project = (!gcp_project.is_empty()).then_some(gcp_project.clone());
                     slot.gcp_location = (!gcp_location.is_empty()).then_some(gcp_location.clone());
                     slot.auth_summary = Some(if !gcp_project.is_empty() {
@@ -14069,7 +14249,10 @@ impl DesktopState {
             serde_json::json!(mode.auth_method_id()),
         );
         cfg.insert("isolatedProfile".into(), serde_json::json!(true));
-        if mode == AntigravityAuthMode::AgentPlatform {
+        if matches!(
+            mode,
+            AntigravityAuthMode::AgentPlatform | AntigravityAuthMode::OAuthBusiness
+        ) {
             cfg.insert(
                 "gcpProject".into(),
                 if gcp_project.is_empty() {
@@ -14556,7 +14739,14 @@ impl DesktopState {
         &self,
         provider: MultiInstanceProvider,
     ) -> (String, String) {
-        self.suggest_agent_identity(provider.slug_prefix(), provider.short_name())
+        if self.settings.agent_setup.legacy {
+            self.suggest_agent_identity(provider.slug_prefix(), provider.short_name())
+        } else {
+            (
+                self.suggested_agent_id(provider, provider.short_name()),
+                provider.short_name().to_owned(),
+            )
+        }
     }
 
     fn suggest_agent_identity(&self, prefix: &str, short: &str) -> (String, String) {
@@ -14577,62 +14767,14 @@ impl DesktopState {
     /// Switches the selected provider in `添加 Agent`, refreshing the suggested ID
     /// (and display name when empty or still holding an auto-generated suggestion).
     pub fn select_new_instance_provider(&mut self, provider: MultiInstanceProvider) {
-        let prev = self.settings.new_instance_draft.provider;
-        let (prev_id, prev_name) = self.suggest_next_instance_identity(prev);
-        let (next_id, next_name) = self.suggest_next_instance_identity(provider);
-
-        let cur_name = self
-            .settings
-            .new_instance_draft
-            .display_name_edit
-            .text
-            .trim()
-            .to_owned();
-        let cur_id = self
-            .settings
-            .new_instance_draft
-            .instance_id_edit
-            .text
-            .trim()
-            .to_owned();
-
-        self.settings.new_instance_draft.provider = provider;
-        self.settings
-            .new_instance_draft
-            .auth_base_url_edit
-            .replace_text("");
-        self.settings
-            .new_instance_draft
-            .auth_api_key_edit
-            .replace_text("");
-        self.settings
-            .new_instance_draft
-            .gcp_project_edit
-            .replace_text("");
-        self.settings
-            .new_instance_draft
-            .gcp_location_edit
-            .replace_text("");
-        self.settings.new_instance_draft.error = None;
-
-        if cur_name == prev_name {
-            self.settings
-                .new_instance_draft
-                .display_name_edit
-                .replace_text(&next_name);
+        if self.settings.add_agent_wizard.awaiting_creation {
+            return;
         }
-        if cur_id.is_empty()
-            || cur_id == prev_id
-            || cur_id.starts_with(&format!("{}-", prev.slug_prefix()))
-        {
-            self.settings
-                .new_instance_draft
-                .instance_id_edit
-                .replace_text(&next_id);
-        }
-        if self.settings.new_instance_draft.accent_color.is_none() {
-            self.settings.new_instance_draft.accent_color = self.pick_unused_accent_color();
-        }
+        self.settings.agent_setup.source = None;
+        self.settings.agent_setup.preparing = None;
+        self.settings
+            .agent_setup
+            .change_provider(&mut self.settings.new_instance_draft, provider);
     }
 
     pub fn add_new_instance_env_row(&mut self) {
@@ -14679,53 +14821,69 @@ impl DesktopState {
             ));
             return;
         }
-        let raw_id = self
-            .settings
-            .new_instance_draft
-            .instance_id_edit
-            .text
-            .trim()
-            .to_ascii_lowercase();
-        let instance_id = if raw_id.is_empty() {
-            let derived = derive_skill_slug(&display_name);
-            let candidate = if derived.is_empty() {
-                self.suggest_next_instance_identity(provider).0
-            } else if derived.starts_with(provider.slug_prefix()) {
-                derived
-            } else {
-                format!("{}-{derived}", provider.slug_prefix())
-            };
-            if self
-                .settings
-                .agents
-                .iter()
-                .any(|a| a.id.eq_ignore_ascii_case(&candidate))
-            {
-                self.suggest_next_instance_identity(provider).0
-            } else {
-                candidate
+        if self.settings.add_agent_wizard.awaiting_creation {
+            return;
+        }
+        let instance_id = if !self.settings.agent_setup.legacy {
+            if let Some(message) = self.agent_identity_error() {
+                self.settings.new_instance_draft.error = Some(message);
+                self.settings.add_agent_wizard.step = AddAgentWizardStep::Identity;
+                return;
             }
+            self.settings
+                .new_instance_draft
+                .instance_id_edit
+                .text
+                .trim()
+                .to_owned()
         } else {
-            if !is_valid_instance_slug(&raw_id) {
-                self.settings.new_instance_draft.error = Some(
+            let raw_id = self
+                .settings
+                .new_instance_draft
+                .instance_id_edit
+                .text
+                .trim()
+                .to_ascii_lowercase();
+            if raw_id.is_empty() {
+                let derived = derive_skill_slug(&display_name);
+                let candidate = if derived.is_empty() {
+                    self.suggest_next_instance_identity(provider).0
+                } else if derived.starts_with(provider.slug_prefix()) {
+                    derived
+                } else {
+                    format!("{}-{derived}", provider.slug_prefix())
+                };
+                if self
+                    .settings
+                    .agents
+                    .iter()
+                    .any(|a| a.id.eq_ignore_ascii_case(&candidate))
+                {
+                    self.suggest_next_instance_identity(provider).0
+                } else {
+                    candidate
+                }
+            } else {
+                if !is_valid_instance_slug(&raw_id) {
+                    self.settings.new_instance_draft.error = Some(
                     "实例 ID 仅支持小写英文字母、数字、连字符（-）与下划线（_），且需以字母或数字开头"
                         .into(),
                 );
-                return;
+                    return;
+                }
+                if self
+                    .settings
+                    .agents
+                    .iter()
+                    .any(|a| a.id.eq_ignore_ascii_case(&raw_id))
+                {
+                    self.settings.new_instance_draft.error =
+                        Some(format!("实例 ID「{raw_id}」已存在，请更换其他 ID"));
+                    return;
+                }
+                raw_id
             }
-            if self
-                .settings
-                .agents
-                .iter()
-                .any(|a| a.id.eq_ignore_ascii_case(&raw_id))
-            {
-                self.settings.new_instance_draft.error =
-                    Some(format!("实例 ID「{raw_id}」已存在，请更换其他 ID"));
-                return;
-            }
-            raw_id
         };
-
         let binary_path = self
             .settings
             .new_instance_draft
@@ -14810,7 +14968,13 @@ impl DesktopState {
                 auth_method_id = Some(agy_mode.auth_method_id().to_owned());
                 use_isolated_profile = config_dir.is_empty();
                 match agy_mode {
-                    AntigravityAuthMode::OAuthPersonal => {
+                    AntigravityAuthMode::OAuthPersonal | AntigravityAuthMode::OAuthBusiness => {
+                        if agy_mode == AntigravityAuthMode::OAuthBusiness && gcp_project.is_empty()
+                        {
+                            self.settings.new_instance_draft.error =
+                                Some("请填写 Gemini Enterprise 的 GCP 项目 ID".into());
+                            return;
+                        }
                         demo_auth_state = AgentAuthState::Unauthenticated;
                         demo_auth_summary = Some("未登录".into());
                         demo_can_sign_in = true;
@@ -14933,13 +15097,37 @@ impl DesktopState {
                 }
             },
             MultiInstanceProvider::OpenCode => {
-                use_isolated_profile = config_dir.is_empty();
+                use_isolated_profile = self.settings.agent_setup.legacy && config_dir.is_empty();
+                let password = &self.settings.new_instance_draft.server_password_edit.text;
+                if !password.is_empty() {
+                    secret_env_map.insert(
+                        "OPENCODE_SERVER_PASSWORD".into(),
+                        serde_json::json!(password),
+                    );
+                    secret_keys.push("OPENCODE_SERVER_PASSWORD".into());
+                }
                 demo_auth_state = AgentAuthState::Configured;
                 demo_auth_summary = if config_dir.is_empty() {
                     Some("独立配置目录".into())
                 } else {
                     Some(format!("独立目录 · {config_dir}"))
                 };
+            }
+            _ => {
+                let key = match provider {
+                    MultiInstanceProvider::Kiro => Some("KIRO_API_KEY"),
+                    MultiInstanceProvider::Muse => Some("META_API_KEY"),
+                    MultiInstanceProvider::GrokBuild => Some("CURSOR_API_KEY"),
+                    _ => None,
+                };
+                if let Some(name) = key
+                    && !auth_api_key.is_empty()
+                {
+                    secret_env_map.insert(name.into(), serde_json::json!(auth_api_key));
+                    secret_keys.push(name.into());
+                }
+                demo_auth_state = AgentAuthState::Unknown;
+                demo_auth_summary = None;
             }
         }
         self.settings.new_instance_draft.error = None;
@@ -14995,21 +15183,32 @@ impl DesktopState {
             let effective_shadow_home =
                 use_shadow_home.then(|| format!("~/.pigcode/instances/codex/{instance_id}"));
             let eff_gcp_project = (provider == MultiInstanceProvider::Antigravity
-                && agy_mode == AntigravityAuthMode::AgentPlatform
+                && matches!(
+                    agy_mode,
+                    AntigravityAuthMode::AgentPlatform | AntigravityAuthMode::OAuthBusiness
+                )
                 && !gcp_project.is_empty())
             .then_some(gcp_project.clone());
             let eff_gcp_location = (provider == MultiInstanceProvider::Antigravity
-                && agy_mode == AntigravityAuthMode::AgentPlatform
+                && matches!(
+                    agy_mode,
+                    AntigravityAuthMode::AgentPlatform | AntigravityAuthMode::OAuthBusiness
+                )
                 && !gcp_location.is_empty())
             .then_some(gcp_location.clone());
 
             let item = AgentConfigItem {
+                driver_kind: Some(provider.driver_kind().into()),
                 id: instance_id.clone(),
-                agent_id: provider.agent_id().into(),
+                agent_id: provider.definition().adapter.into(),
                 name: display_name.clone(),
                 installed: true,
                 enabled: true,
-                origin: Some(AgentInstanceOrigin::Custom),
+                origin: Some(if provider.definition().default_id == Some(&instance_id) {
+                    AgentInstanceOrigin::BuiltinDefault
+                } else {
+                    AgentInstanceOrigin::Custom
+                }),
                 version,
                 status_message: Some("就绪".into()),
                 auth_state: Some(demo_auth_state),
@@ -15017,7 +15216,11 @@ impl DesktopState {
                 can_sign_in: demo_can_sign_in,
                 can_sign_out: false,
                 accent_color,
-                preset_id: provider.preset_id().map(str::to_owned),
+                preset_id: if provider == MultiInstanceProvider::OpenCode {
+                    None
+                } else {
+                    provider.preset_id().map(str::to_owned)
+                },
                 registry_id: None,
                 registry_version: None,
                 custom_models: Vec::new(),
@@ -15092,7 +15295,10 @@ impl DesktopState {
             cfg.insert("useShadowHome".into(), serde_json::json!(true));
         }
         if provider == MultiInstanceProvider::Antigravity
-            && agy_mode == AntigravityAuthMode::AgentPlatform
+            && matches!(
+                agy_mode,
+                AntigravityAuthMode::AgentPlatform | AntigravityAuthMode::OAuthBusiness
+            )
         {
             if !gcp_project.is_empty() {
                 cfg.insert("gcpProject".into(), serde_json::json!(gcp_project));
@@ -15121,6 +15327,25 @@ impl DesktopState {
                 "secretEnv".into(),
                 serde_json::Value::Object(secret_env_map),
             );
+        }
+        if !self.settings.agent_setup.legacy {
+            let shadow = self
+                .settings
+                .new_instance_draft
+                .shadow_home_edit
+                .text
+                .trim();
+            if provider == MultiInstanceProvider::Codex && !shadow.is_empty() {
+                cfg.insert("shadowHome".into(), serde_json::json!(shadow));
+            }
+            if provider == MultiInstanceProvider::OpenCode {
+                let url = self.settings.new_instance_draft.server_url_edit.text.trim();
+                if !url.is_empty() {
+                    cfg.insert("serverUrl".into(), serde_json::json!(url));
+                }
+            }
+            self.create_agent_on_host(cfg, start_auth_immediately);
+            return;
         }
         self.settings.pending_auto_auth_instance_id =
             start_auth_immediately.then(|| instance_id.clone());
@@ -15210,7 +15435,7 @@ impl DesktopState {
     /// Advances the Onboarding Modal to the next step (or finishes on the last step).
     pub fn onboarding_next(&mut self) {
         match self.onboarding.step {
-            OnboardingStep::Welcome => self.onboarding.step = OnboardingStep::SetupAgent,
+            OnboardingStep::Welcome => self.onboarding_go_to_step(OnboardingStep::SetupAgent),
             OnboardingStep::SetupAgent => self.onboarding.step = OnboardingStep::AddProject,
             OnboardingStep::AddProject => self.complete_onboarding(),
         }
@@ -15227,6 +15452,9 @@ impl DesktopState {
 
     /// Jumps directly to an earlier/target Onboarding step.
     pub fn onboarding_go_to_step(&mut self, step: OnboardingStep) {
+        if step == OnboardingStep::SetupAgent {
+            self.request_agent_catalog();
+        }
         self.onboarding.step = step;
     }
 
@@ -15381,7 +15609,7 @@ fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
         PermissionMode::Auto,
     ];
     AgentInstanceOption {
-        driver_kind: None,
+        driver_kind: item.driver_kind.clone(),
         id: item.id.clone(),
         agent_id: item.agent_id.clone(),
         display_name: item.name.clone(),
@@ -15561,6 +15789,7 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
             })
     });
     AgentConfigItem {
+        driver_kind: opt.driver_kind.clone(),
         id: opt.id.clone(),
         agent_id: opt.agent_id.clone(),
         name: opt.display_name.clone(),
@@ -16114,6 +16343,7 @@ fn sample_fallback_models_for_provider(provider: MultiInstanceProvider) -> Vec<A
                 default_effort: Some("medium".into()),
             },
         ],
+        _ => Vec::new(),
     }
 }
 
