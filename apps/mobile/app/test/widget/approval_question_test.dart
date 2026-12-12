@@ -338,6 +338,29 @@ void main() {
           findsOneWidget,
         );
 
+        // Simulate a small portrait phone with the software keyboard open.
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(375, 667);
+        tester.view.viewInsets = const FakeViewPadding(bottom: 301);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetViewInsets);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        final dock = find.byKey(const ValueKey<String>('thread-pending-dock'));
+        final composer = find.byKey(
+          const ValueKey<String>('thread-composer-input'),
+        );
+        expect(
+          tester.getBottomLeft(dock).dy,
+          lessThanOrEqualTo(tester.getTopLeft(composer).dy),
+        );
+        expect(tester.getBottomLeft(composer).dy, lessThanOrEqualTo(366));
+        tester.view.resetViewInsets();
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        await tester.pumpAndSettle();
+
         // Select single-choice option.
         await tester.tap(find.text('LAN 优先'));
         await tester.pumpAndSettle();
@@ -359,6 +382,36 @@ void main() {
           '补齐边界用例',
         );
         await tester.pumpAndSettle();
+
+        // Another device syncs an older pending request ahead of the
+        // in-progress form, then resolves it. The draft must follow its id.
+        transport.deliverNotification(
+          RpcNotifications.requestPending,
+          const RequestPendingParams(
+            request: PendingRequestView(
+              id: 'other-question',
+              threadId: 'th-q',
+              runId: 'run-q',
+              kind: PendingRequestKind.question,
+              createdAt: '2026-11-30T11:04:00Z',
+              questions: [QuestionItem(id: 'other', question: '另一个问题')],
+            ),
+          ).toJson(),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('另一个问题'), findsOneWidget);
+        transport.deliverNotification(
+          RpcNotifications.requestResolved,
+          const RequestResolvedParams(
+            requestId: 'other-question',
+            threadId: 'th-q',
+            runId: 'run-q',
+            state: RequestActionState.applied,
+          ).toJson(),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('另一个问题'), findsNothing);
+        expect(find.text('补齐边界用例'), findsOneWidget);
 
         await tester.drag(
           find.byKey(const ValueKey<String>('thread-pending-dock')),

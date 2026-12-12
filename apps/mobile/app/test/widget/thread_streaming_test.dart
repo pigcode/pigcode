@@ -183,6 +183,10 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        // A failed first load is not an empty conversation with a composer.
+        expect(find.text('会话尚未同步'), findsOneWidget);
+        expect(find.text('主机正忙，请稍后重试。'), findsOneWidget);
+        expect(find.textContaining('暂无会话记录'), findsNothing);
         // Subscription errors are recoverable without leaving the thread.
         expect(
           find.byKey(const ValueKey<String>('thread-composer-input')),

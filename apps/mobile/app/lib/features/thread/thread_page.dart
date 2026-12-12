@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
+import '../../app/empty_state.dart';
 import '../../app/theme.dart';
 import '../../core/agent_accent_badge.dart';
 import '../../core/formatters.dart';
@@ -312,6 +313,15 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
       statusDotHollow = true;
     }
 
+    final syncFailed =
+        threadState.threadId == widget.threadId &&
+        !threadState.isSubscribed &&
+        threadState.errorMessage != null;
+    final showSyncError = syncFailed && threadState.events.isEmpty;
+    final onRetry = connection.isReady && syncFailed
+        ? () => unawaited(_threadNotifier.syncNewerEvents())
+        : null;
+
     return PopScope(
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) {
@@ -448,16 +458,11 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
         ),
         body: Column(
           children: <Widget>[
-            if (threadState.errorMessage != null)
+            if (threadState.errorMessage != null && !showSyncError)
               _InlineAlertStrip(
                 message: threadState.errorMessage!,
                 isError: true,
-                onRetry:
-                    connection.isReady &&
-                        threadState.threadId == widget.threadId &&
-                        !threadState.isSubscribed
-                    ? () => unawaited(_threadNotifier.syncNewerEvents())
-                    : null,
+                onRetry: onRetry,
               ),
             if (approvalState.errorMessage != null)
               _InlineAlertStrip(
@@ -474,29 +479,27 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
                     ref.read(approvalProvider.notifier).clearFeedback(),
               ),
             Expanded(
-              child: threadState.isLoadingInitial && threadState.events.isEmpty
-                  ? Center(
-                      child: SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: c.textPrimary,
-                        ),
-                      ),
+              child: showSyncError
+                  ? PigcodeEmptyState(
+                      icon: Icons.sync_problem_rounded,
+                      title: '会话尚未同步',
+                      message: threadState.errorMessage!,
+                      action: onRetry == null
+                          ? null
+                          : FilledButton.icon(
+                              onPressed: onRetry,
+                              icon: const Icon(Icons.refresh_rounded, size: 17),
+                              label: const Text('重新同步'),
+                            ),
                     )
-                  : _buildTimeline(
+                  : _buildConversation(
                       context,
                       threadState: threadState,
+                      approvalState: approvalState,
                       pendingRequests: pendingRequests,
+                      canCompose: canCompose && !isArchived,
                     ),
             ),
-            if (pendingRequests.isNotEmpty)
-              _buildAnchoredPendingDock(
-                context,
-                approvalState: approvalState,
-                pendingRequests: pendingRequests,
-              ),
             if (isArchived)
               _buildArchivedReadOnlyBar(
                 context,
@@ -607,9 +610,58 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     );
   }
 
+  Widget _buildConversation(
+    BuildContext context, {
+    required ThreadViewState threadState,
+    required ApprovalState approvalState,
+    required List<PendingRequestView> pendingRequests,
+    required bool canCompose,
+  }) {
+    if (threadState.isLoadingInitial && threadState.events.isEmpty) {
+      return Center(
+        child: SizedBox(
+          width: 22,
+          height: 22,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: PigcodeColors.of(context).textPrimary,
+          ),
+        ),
+      );
+    }
+    final timeline = _buildTimeline(
+      context,
+      threadState: threadState,
+      pendingRequests: pendingRequests,
+      canCompose: canCompose,
+    );
+    return LayoutBuilder(
+      builder: (context, space) {
+        // The keyboard, banners and composer already consumed their space.
+        // Keep the dock scrollable inside what remains, even with a tall draft.
+        final dockHeight = (MediaQuery.sizeOf(context).height * 0.52)
+            .clamp(0.0, space.maxHeight * 0.8)
+            .toDouble();
+        return Column(
+          children: [
+            Expanded(child: timeline),
+            if (pendingRequests.isNotEmpty)
+              _buildAnchoredPendingDock(
+                context,
+                maxDockHeight: dockHeight,
+                approvalState: approvalState,
+                pendingRequests: pendingRequests,
+              ),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _buildTimeline(
     BuildContext context, {
     required ThreadViewState threadState,
+    required bool canCompose,
     required List<PendingRequestView> pendingRequests,
   }) {
     final c = PigcodeColors.of(context);
@@ -626,7 +678,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 28),
           child: Text(
-            '暂无会话记录，输入内容开始新运行',
+            canCompose ? '发送第一条消息，开始会话' : '暂无会话记录',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 13.5, color: c.textMuted),
           ),
@@ -705,11 +757,11 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
 
   Widget _buildAnchoredPendingDock(
     BuildContext context, {
+    required double maxDockHeight,
     required ApprovalState approvalState,
     required List<PendingRequestView> pendingRequests,
   }) {
     final c = PigcodeColors.of(context);
-    final maxDockHeight = MediaQuery.sizeOf(context).height * 0.52;
 
     return Container(
       decoration: BoxDecoration(
@@ -728,6 +780,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
                 if (i > 0) const SizedBox(height: 8),
                 if (pendingRequests[i].kind == PendingRequestKind.approval)
                   InlineApprovalCard(
+                    key: ValueKey(pendingRequests[i].id),
                     request: pendingRequests[i],
                     isSubmitting: approvalState.isSubmitting(
                       pendingRequests[i].id,
@@ -745,6 +798,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
                   )
                 else if (pendingRequests[i].kind == PendingRequestKind.question)
                   InlineQuestionCard(
+                    key: ValueKey(pendingRequests[i].id),
                     request: pendingRequests[i],
                     isSubmitting: approvalState.isSubmitting(
                       pendingRequests[i].id,

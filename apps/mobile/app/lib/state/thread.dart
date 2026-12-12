@@ -400,6 +400,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     if (resubscribe) {
       state = state.copyWith(
         isSubscribed: false,
+        isLoadingInitial: state.events.isEmpty,
         clearSummary: _verifyThreadState,
         // Old partial text may already have been committed while disconnected.
         // Reset before subscribing so deltas arriving during paging survive.
@@ -507,7 +508,10 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       if (current()) {
         state = state.copyWith(
           isLoadingInitial: false,
-          errorMessage: describeError(err),
+          errorMessage:
+              err is RpcRemoteException && err.code == ErrorCode.threadBusy
+              ? '主机正忙，请稍后重试。'
+              : describeError(err),
         );
       }
     }

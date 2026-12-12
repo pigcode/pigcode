@@ -249,35 +249,38 @@ class _InlineQuestionCardState extends State<InlineQuestionCard> {
           ],
         ],
         const SizedBox(height: 8),
-        TextField(
-          key: ValueKey<String>('question-input-${item.id}'),
-          controller: controller,
-          enabled: !widget.isSubmitting,
-          minLines: 1,
-          maxLines: 3,
-          onChanged: (_) => setState(() {}),
-          style: TextStyle(fontSize: 13.5, color: c.textPrimary),
-          decoration: InputDecoration(
-            isDense: true,
-            filled: true,
-            fillColor: c.field,
-            hintText: item.options.isEmpty ? '请输入回答内容…' : '补充说明（可选）',
-            hintStyle: TextStyle(fontSize: 13, color: c.textMuted),
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 9,
-            ),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(10),
-              borderSide: BorderSide(color: c.hairline, width: 0.5),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(10),
-              borderSide: BorderSide(color: c.hairline, width: 0.5),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(10),
-              borderSide: BorderSide(color: c.focusBorder, width: 0.9),
+        Semantics(
+          label: item.question,
+          child: TextField(
+            key: ValueKey<String>('question-input-${item.id}'),
+            controller: controller,
+            enabled: !widget.isSubmitting,
+            minLines: 1,
+            maxLines: 3,
+            onChanged: (_) => setState(() {}),
+            style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+            decoration: InputDecoration(
+              isDense: true,
+              filled: true,
+              fillColor: c.field,
+              hintText: item.options.isEmpty ? '请输入回答内容…' : '补充说明（可选）',
+              hintStyle: TextStyle(fontSize: 13, color: c.textMuted),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 9,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: BorderSide(color: c.hairline, width: 0.5),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: BorderSide(color: c.hairline, width: 0.5),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: BorderSide(color: c.focusBorder, width: 0.9),
+              ),
             ),
           ),
         ),
