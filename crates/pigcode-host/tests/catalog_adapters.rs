@@ -787,3 +787,72 @@ exports.Cursor={auth:{status:async()=>({status:"logged-out"})},models:{list:asyn
         Err(AgentError::InvalidConfig { .. })
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "set PIGCODE_TEST_KIRO_BIN and PIGCODE_TEST_FX_BIN to test the signed-out CLI state"]
+async fn real_kiro_and_fx_do_not_report_ready_without_a_login() {
+    let root = tempfile::tempdir().unwrap();
+    let acp = pigcode_host::agents::acp::AcpAdapter::new();
+    for (var, kind, args) in [
+        (
+            "PIGCODE_TEST_KIRO_BIN",
+            "kiro",
+            vec!["acp", "--agent-engine=v3", "--auth-method=cli"],
+        ),
+        ("PIGCODE_TEST_FX_BIN", "fx", vec!["acp"]),
+    ] {
+        let dir = root.path().join(kind);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = AgentLaunchConfig {
+            instance_id: Some(kind.into()),
+            profile_dir: Some(dir.clone()),
+            binary_path: Some(std::env::var_os(var).unwrap().into()),
+            launch_args: args.into_iter().map(str::to_owned).collect(),
+            extra: json!({"driverKind":kind}),
+            ..Default::default()
+        };
+        config.env_remove = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|s| !matches!(s.as_str(), "PATH" | "TMPDIR"))
+            .collect();
+        for key in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
+            let path = dir.join(key);
+            std::fs::create_dir_all(&path).unwrap();
+            config
+                .env
+                .insert(key.into(), path.to_string_lossy().into_owned());
+        }
+        config.env.insert("DO_NOT_TRACK".into(), "1".into());
+        config
+            .env
+            .insert("KIRO_CLI_DISABLE_TELEMETRY".into(), "1".into());
+        config.env.insert("BROWSER".into(), "/usr/bin/false".into());
+        let status = acp.detect(&config).await.unwrap();
+        assert!(status.available, "{kind} program should be available");
+        assert_eq!(
+            status.auth.as_ref().map(|a| a.logged_in),
+            Some(false),
+            "{kind} must report signed-out"
+        );
+        let models = acp.list_models(&config).await.unwrap();
+        let init = pigcode_host::agents::acp::probe_acp_launch(
+            &config,
+            Some(dir),
+            Some(Duration::from_secs(18)),
+        )
+        .await;
+        if kind == "kiro" {
+            assert!(models.is_empty());
+            assert!(init.ok && init.agent_name.as_deref() == Some("Kiro CLI Agent"));
+        } else {
+            assert!(models.iter().any(|m| m.id.contains('/')));
+            assert!(
+                !init.ok
+                    && init
+                        .error
+                        .is_some_and(|e| e.to_ascii_lowercase().contains("login"))
+            );
+        }
+    }
+}

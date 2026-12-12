@@ -15,6 +15,7 @@
 //!
 //! See RFC 02 §5.3.
 
+mod builtin;
 pub mod catalog;
 pub mod connection;
 pub mod extensions;
@@ -328,7 +329,9 @@ impl AgentAdapter for AcpAdapter {
         config: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
         let timeout = self.config.timeouts.version_probe;
-        Box::pin(async move { Ok(detect_acp_agent(config, timeout).await) })
+        Box::pin(async move {
+            Ok(builtin::status(config, detect_acp_agent(config, timeout).await).await)
+        })
     }
 
     fn list_models<'a>(
@@ -359,7 +362,11 @@ impl AgentAdapter for AcpAdapter {
             }
 
             // 3. Live discovery (CLI fast-path for `opencode` / `agy`, or ephemeral ACP session).
-            let discovered = discover_acp_models(&launch, config.profile_dir.as_deref()).await;
+            let discovered = if builtin::kind(config).is_some() {
+                builtin::models(config).await
+            } else {
+                discover_acp_models(&launch, config.profile_dir.as_deref()).await
+            };
             let ttl = if discovered.is_empty() {
                 MODEL_CACHE_NEGATIVE_TTL
             } else {
@@ -375,7 +382,7 @@ impl AgentAdapter for AcpAdapter {
         &'a self,
         config: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        if config.extra.get("driverKind").is_none() {
+        if config.extra.get("driverKind").is_none() || builtin::kind(config).is_some() {
             return self.list_models(config);
         }
         // Starting an arbitrary ACP session can execute workspace hooks or MCP

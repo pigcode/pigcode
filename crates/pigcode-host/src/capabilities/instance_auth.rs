@@ -1095,6 +1095,22 @@ impl InstanceAuthManager {
                 }
                 base
             }
+            InstanceProviderKind::Other if claude_auth.is_some() => {
+                let auth_state = cli_account_state(Some(base.auth_state), claude_auth)
+                    .unwrap_or(base.auth_state);
+                InstanceAuthInspection {
+                    auth_state,
+                    auth_summary: Some(
+                        match auth_state {
+                            AgentAuthState::Authenticated => "已登录主机 CLI",
+                            AgentAuthState::Configured => "已配置凭据",
+                            _ => "尚未登录主机 CLI",
+                        }
+                        .to_owned(),
+                    ),
+                    ..base
+                }
+            }
             _ => base,
         }
     }

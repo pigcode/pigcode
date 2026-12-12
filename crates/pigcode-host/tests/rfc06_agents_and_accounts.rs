@@ -3510,6 +3510,7 @@ async fn first_party_acp_flavors_and_local_arguments_survive_without_implicit_se
         &format!(
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "kiro-cli 3.0.0"; exit 0; fi
+case "$1" in status|models|whoami|chat) exit 1 ;; esac
 echo "$@" >> '{}'
 exit 1
 "#,
