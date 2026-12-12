@@ -803,7 +803,13 @@ impl DefaultAgentSlot {
     pub const ALL: [Self; 6] = [
         Self::native("codex", "Codex"),
         Self::native("claude", "Claude Code"),
-        Self::acp("antigravity", "antigravity-acp", "Antigravity", "agy", true),
+        Self::acp(
+            "antigravity",
+            "antigravity-acp",
+            "Antigravity",
+            "agy",
+            false,
+        ),
         Self::acp(
             "opencode-acp",
             "opencode-acp",

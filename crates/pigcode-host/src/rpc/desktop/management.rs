@@ -66,11 +66,7 @@ use crate::rpc::desktop::{
 };
 use crate::storage::UsageInstanceMeta;
 
-/// Top-level `settings.json` key persisting configured Agent instances (without plaintext secrets).
-pub const KEY_AGENT_INSTANCES: &str = "agents.instances";
-
-/// Top-level `settings.json` key persisting global/project default Agent selection & quota fallback (RFC 07 §4.2).
-pub const KEY_AGENT_DEFAULTS: &str = "agents.defaults";
+pub use crate::agents::instances::{KEY_AGENT_DEFAULTS, KEY_AGENT_INSTANCES};
 
 const MAX_CUSTOM_MODELS: usize = 64;
 const MAX_MODEL_ID_LEN: usize = 128;

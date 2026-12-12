@@ -322,14 +322,25 @@ fn write_executable(path: &std::path::Path, contents: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
 }
 
+// The legacy desktop still activates the host CLI in one step. Exercise this
+// path explicitly in tests which also configure a second, isolated account.
+async fn activate_legacy_antigravity(fixture: &Rfc06Fixture) -> AgentConfigureResult {
+    call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(json!({"instanceId": "antigravity", "agentId": "acp", "config": {"enabled": true}})),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() {
     let fixture = Rfc06Fixture::new(None).await;
 
     let initial: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    assert_eq!(initial.instances.len(), 3);
-    for slot_id in ["codex", "claude", "antigravity"] {
+    assert_eq!(initial.instances.len(), 2);
+    for slot_id in ["codex", "claude"] {
         let slot = initial
             .instances
             .iter()
@@ -362,7 +373,7 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
 
     let after_legacy: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    assert_eq!(after_legacy.instances.len(), 3);
+    assert_eq!(after_legacy.instances.len(), 2);
     assert!(!after_legacy.instances.iter().any(|i| i.id == "acp"));
 
     // Legacy persisted `"<Preset> (ACP)"` names in `settings.json` must normalize cleanly on read
@@ -499,16 +510,12 @@ async fn default_cli_slots_require_explicit_activation_and_keep_their_identity()
         .map(|instance| instance.id.as_str())
         .collect::<Vec<_>>();
     ids.sort_unstable();
-    assert_eq!(ids, ["antigravity", "claude", "codex"]);
+    assert_eq!(ids, ["claude", "codex"]);
     assert!(
         fresh.instances.iter().all(|instance| instance.enabled
             && instance.origin == Some(AgentInstanceOrigin::BuiltinDefault))
     );
-    let antigravity = fresh
-        .instances
-        .iter()
-        .find(|instance| instance.id == "antigravity")
-        .unwrap();
+    let antigravity = activate_legacy_antigravity(&fixture).await.instance;
     let launch = antigravity.config_summary.as_ref().unwrap();
     assert_eq!(launch.args, ["acp"]);
     assert!(launch.config_dir.is_none());
@@ -1051,6 +1058,7 @@ for raw in sys.stdin:
         created.instance.models
     );
 
+    activate_legacy_antigravity(&fixture).await;
     let before_login: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     let default_agy = before_login
@@ -1404,6 +1412,7 @@ for raw in sys.stdin:
         "expected ACP spawn with GEMINI_API_KEY and no SSH_CONNECTION, got {log_entries:?}"
     );
 
+    activate_legacy_antigravity(&fixture).await;
     let error = call_err(
         &fixture.dispatcher,
         desktop_only::AGENT_AUTH_START,
@@ -2322,6 +2331,7 @@ exit 0
     )
     .await;
     // 1. Desktop `agent.list` concurrently discovers models & default_model_id for both presets.
+    activate_legacy_antigravity(&fixture).await;
     let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     let oc = listed
@@ -2933,6 +2943,7 @@ for raw in sys.stdin:
     )
     .await;
     // The active defaults and independent instances coexist.
+    activate_legacy_antigravity(&fixture).await;
     let listed: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     let oc_default = listed
@@ -3212,4 +3223,68 @@ for raw in sys.stdin:
     );
 
     fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn upgrade_preserves_implicit_antigravity_without_resurrecting_reset_or_disabled_accounts() {
+    use pigcode_host::transport::DeviceStore;
+    use pigcode_host::{HostRuntime, HostStartOptions};
+
+    let temp = TempDir::new().unwrap();
+    let mut config = HostConfig::local_default();
+    config.profile_dir = temp.path().join("profile");
+    let store = SettingsStore::in_profile_dir(&config.profile_dir);
+    let mut opts = HostStartOptions::new(config);
+    let master = MasterKey::from_bytes([7; 32]);
+    opts.master_key_override = Some(master.clone());
+    opts.disable_ambient_cli_discovery = true;
+    opts.lan_config_override = Some(None);
+    // Simulate a pre-catalog Host. No agents.instances entry was needed for Antigravity.
+    let host_id = DeviceStore::load_or_init(store.clone(), master, "Old")
+        .unwrap()
+        .host_id();
+    let mut host = HostRuntime::start_with_options(opts.clone()).await.unwrap();
+    assert_eq!(host.host_id(), host_id);
+    let list: AgentListResult =
+        call_ok(host.desktop_rpc().unwrap(), desktop_only::AGENT_LIST, None).await;
+    let legacy = list
+        .instances
+        .iter()
+        .find(|a| a.id == "antigravity")
+        .expect("upgraded instance");
+    assert!(legacy.enabled);
+    assert_eq!(legacy.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+    assert!(legacy.config_summary.as_ref().unwrap().config_dir.is_none());
+    host.shutdown().await;
+    drop(host);
+    // Removing the explicit override after migration must survive the next restart.
+    store
+        .update(|doc| {
+            doc.remove("agents.instances");
+        })
+        .unwrap();
+    let mut host = HostRuntime::start_with_options(opts.clone()).await.unwrap();
+    let list: AgentListResult =
+        call_ok(host.desktop_rpc().unwrap(), desktop_only::AGENT_LIST, None).await;
+    assert!(!list.instances.iter().any(|a| a.id == "antigravity"));
+    host.shutdown().await;
+    drop(host);
+
+    store
+        .update(|doc| {
+            doc.remove("agents.catalogVersion");
+            doc.set_raw("agents.instances", json!([{
+            "instanceId":"antigravity","agentId":"acp","displayName":"留作备用","enabled":false
+        }]));
+        })
+        .unwrap();
+    let mut host = HostRuntime::start_with_options(opts).await.unwrap();
+    let list: AgentListResult =
+        call_ok(host.desktop_rpc().unwrap(), desktop_only::AGENT_LIST, None).await;
+    let mut old = list.instances.iter().filter(|a| a.id == "antigravity");
+    let saved = old.next().unwrap();
+    assert!(!saved.enabled);
+    assert_eq!(saved.display_name, "留作备用");
+    assert!(old.next().is_none());
+    host.shutdown().await;
 }

@@ -9,6 +9,7 @@ pub mod claude;
 pub mod codex;
 pub mod delegation;
 pub mod handoff;
+pub mod instances;
 pub mod mcp_bridge;
 pub mod process_tree;
 pub mod scheduler;

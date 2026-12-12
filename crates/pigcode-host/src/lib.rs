@@ -423,6 +423,8 @@ impl HostRuntime {
             None => MasterKey::load_or_create(&config.profile_dir)?,
         };
 
+        agents::instances::initialize_catalog(&settings_store, settings_outcome.document)?;
+
         // Ensure persistent Host Noise identity exists so `McpBridge`, `RunScheduler`,
         // `TransportService`, and both RPC dispatchers all share the exact 64-hex `HostId`.
         let bootstrap_identity = DeviceStore::load_or_init(
