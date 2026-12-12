@@ -827,6 +827,21 @@ impl InstanceAuthManager {
                     }
                 }
             }
+            InstanceProviderKind::OpenCode
+                if input
+                    .extra
+                    .get("serverUrl")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| !url.trim().is_empty()) =>
+            {
+                env.extend(user_env);
+                InstanceAuthInspection {
+                    auth_state: AgentAuthState::Unknown,
+                    auth_summary: Some("外部 OpenCode 服务".into()),
+                    can_sign_in: false,
+                    can_sign_out: false,
+                }
+            }
             InstanceProviderKind::OpenCode => {
                 if let Some(dir) = input.config_dir {
                     ensure_private_dir(dir)?;

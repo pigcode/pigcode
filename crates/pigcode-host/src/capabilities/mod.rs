@@ -751,6 +751,44 @@ pub(crate) async fn send_http_once(
     body: Option<Bytes>,
     max_body_bytes: usize,
 ) -> Result<SimpleHttpResponse, CapabilityInfraError> {
+    let response = open_http_response(method, url, headers, body).await?;
+    let status = response.status();
+    let mut resp_headers = BTreeMap::new();
+    for (k, v) in response.headers() {
+        if let Ok(val) = v.to_str() {
+            resp_headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
+        }
+    }
+
+    let mut body_stream = response.into_body();
+    let mut buf = Vec::new();
+    while let Some(frame_res) = body_stream.frame().await {
+        let frame = frame_res
+            .map_err(|err| CapabilityInfraError::Http(format!("read HTTP body: {err}")))?;
+        if let Some(chunk) = frame.data_ref() {
+            if buf.len().saturating_add(chunk.len()) > max_body_bytes {
+                return Err(CapabilityInfraError::Http(format!(
+                    "HTTP response exceeded maximum size of {max_body_bytes} bytes"
+                )));
+            }
+            buf.extend_from_slice(chunk);
+        }
+    }
+
+    Ok(SimpleHttpResponse {
+        status,
+        headers: resp_headers,
+        body: Bytes::from(buf),
+    })
+}
+
+/// Single request, no redirects. SSE users own the stream's lifetime and framing limits.
+pub(crate) async fn open_http_response(
+    method: Method,
+    url: &Url,
+    headers: &BTreeMap<String, String>,
+    body: Option<Bytes>,
+) -> Result<hyper::Response<Incoming>, CapabilityInfraError> {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(CapabilityInfraError::Http(format!(
@@ -834,34 +872,7 @@ pub(crate) async fn send_http_once(
         execute_hyper_h1(TokioIo::new(tcp), req).await?
     };
 
-    let status = response.status();
-    let mut resp_headers = BTreeMap::new();
-    for (k, v) in response.headers() {
-        if let Ok(val) = v.to_str() {
-            resp_headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
-        }
-    }
-
-    let mut body_stream = response.into_body();
-    let mut buf = Vec::new();
-    while let Some(frame_res) = body_stream.frame().await {
-        let frame = frame_res
-            .map_err(|err| CapabilityInfraError::Http(format!("read HTTP body: {err}")))?;
-        if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > max_body_bytes {
-                return Err(CapabilityInfraError::Http(format!(
-                    "HTTP response exceeded maximum size of {max_body_bytes} bytes"
-                )));
-            }
-            buf.extend_from_slice(chunk);
-        }
-    }
-
-    Ok(SimpleHttpResponse {
-        status,
-        headers: resp_headers,
-        body: Bytes::from(buf),
-    })
+    Ok(response)
 }
 
 async fn execute_hyper_h1<IO>(

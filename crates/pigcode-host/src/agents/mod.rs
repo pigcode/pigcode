@@ -59,3 +59,6 @@ pub use scheduler::{
     RunScheduler, SESSION_HANDOFF_NOTICE_KEY, SameThreadPolicy, SchedulerConfig, SchedulerError,
     SchedulerMetrics, StartRunRequest, StartedRun, SteerRunRequest,
 };
+
+pub mod opencode;
+mod runtime;

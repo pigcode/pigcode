@@ -2934,6 +2934,24 @@ fn build_agent_launch_section(
         ),
         t,
     ));
+    if agent.agent_id == "opencode" {
+        group = group
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "服务 URL",
+                "留空使用本地服务，密码可在下方密钥变量 OPENCODE_SERVER_PASSWORD 中修改",
+                settings_field_input(
+                    Some(235.),
+                    10.,
+                    &draft.server_url_edit,
+                    "服务 URL",
+                    "使用本地服务",
+                    t,
+                    |s| &mut s.settings.agent_detail.server_url_edit,
+                ),
+                t,
+            ));
+    }
     if agent.literal_argv() {
         group = group
             .child(hairline(t.hairline).w_full())

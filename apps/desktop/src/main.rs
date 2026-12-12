@@ -2785,6 +2785,38 @@ fn scene_t3mi_add_instance_light(s: &mut DesktopState) {
     s.toast_expires_at = None;
 }
 
+fn scene_opencode_server_light(s: &mut DesktopState) {
+    scene_t3mi_add_instance_light(s);
+    s.wizard_advance_from_identity();
+}
+
+fn scene_opencode_server_dark(s: &mut DesktopState) {
+    scene_opencode_server_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_enterprise_setup_dark(s: &mut DesktopState) {
+    scene_wizard_step3_auth_dark(s);
+    s.settings.new_instance_draft.antigravity_auth_mode =
+        crate::state::AntigravityAuthMode::OAuthBusiness;
+}
+
+fn scene_agent_full_width_light(s: &mut DesktopState) {
+    scene_m3_settings_agents_light(s);
+    s.appearance.full_width_page = true;
+}
+
+fn scene_local_command_dark(s: &mut DesktopState) {
+    scene_wizard_step1_select_dark(s);
+    s.wizard_toggle_more_sources();
+    s.wizard_select_more_sources_tab(crate::state::AddAgentMoreSourceTab::CustomCommand);
+    s.settings.custom_acp.command_edit.replace_text("goose");
+    s.settings
+        .agent_setup
+        .local_args
+        .push(rune::TextEdit::new("acp"));
+}
+
 fn scene_t3mi_add_instance_dark(s: &mut DesktopState) {
     scene_t3mi_add_instance_light(s);
     s.theme_mode = ThemeMode::Dark;
@@ -3813,6 +3845,11 @@ fn main() {
         ("t3mi-agents-list-light", scene_t3mi_agents_list_light),
         ("t3mi-agents-list-dark", scene_t3mi_agents_list_dark),
         ("t3mi-add-instance-light", scene_t3mi_add_instance_light),
+        ("opencode-server-light", scene_opencode_server_light),
+        ("opencode-server-dark", scene_opencode_server_dark),
+        ("agent-full-width-light", scene_agent_full_width_light),
+        ("agent-enterprise-dark", scene_enterprise_setup_dark),
+        ("agent-local-command-dark", scene_local_command_dark),
         ("t3mi-add-instance-dark", scene_t3mi_add_instance_dark),
         (
             "t3mi-model-picker-opencode-light",

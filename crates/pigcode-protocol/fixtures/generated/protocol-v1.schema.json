@@ -690,6 +690,13 @@
           },
           "type": "array"
         },
+        "serverUrl": {
+          "description": "External OpenCode server address, never including credentials.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "shadowHome": {
           "description": "Codex Shadow Home path (shares sessions/config from `configDir` or `~/.codex` while\nkeeping `auth.json` and `models_cache.json` isolated per instance).",
           "type": [

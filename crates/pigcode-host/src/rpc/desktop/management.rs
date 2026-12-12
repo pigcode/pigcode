@@ -2163,18 +2163,12 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             })
             .unwrap_or_else(|| ACP_ADAPTER_ID.to_owned());
 
-        if target_agent != ACP_ADAPTER_ID
-            && target_agent != CLAUDE_ADAPTER_ID
-            && target_agent != CODEX_ADAPTER_ID
-        {
+        if !inner.deps.scheduler.registry().contains(&target_agent) {
             return Err(RpcError::new(
-                ErrorCode::InvalidParams,
-                format!(
-                    "agent.probe supports Claude, Codex, and ACP agents only (got `{target_agent}`)"
-                ),
+                ErrorCode::AgentUnavailable,
+                "当前主机不支持此执行器",
             ));
         }
-
         let parsed_patch = parse_agent_config_patch(draft_map)?;
         let requested_preset = if target_agent == ACP_ADAPTER_ID {
             extract_preset_id(&Value::Object(parsed_patch.extra_patch.clone()))
@@ -2351,18 +2345,6 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
         (target_agent, cfg)
     } else if let Some(ref inst_id) = requested_instance_id {
         let resolved = resolve_agent_instance(inner, inst_id)?;
-        if resolved.agent_id != ACP_ADAPTER_ID
-            && resolved.agent_id != CLAUDE_ADAPTER_ID
-            && resolved.agent_id != CODEX_ADAPTER_ID
-        {
-            return Err(RpcError::new(
-                ErrorCode::InvalidParams,
-                format!(
-                    "agent.probe supports Claude, Codex, and ACP instances only (`{inst_id}` uses adapter `{}`)",
-                    resolved.agent_id
-                ),
-            ));
-        }
         (resolved.agent_id, resolved.launch_config)
     } else {
         return Err(RpcError::new(
@@ -2395,6 +2377,57 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             });
         }
         res
+    } else if target_agent_id != ACP_ADAPTER_ID {
+        let adapter = inner
+            .deps
+            .scheduler
+            .registry()
+            .get(&target_agent_id)
+            .ok_or_else(|| RpcError::new(ErrorCode::AgentUnavailable, "当前主机不支持此执行器"))?;
+        let started = Instant::now();
+        if !is_draft_probe {
+            adapter.invalidate_model_cache(Some(&launch_cfg));
+        }
+        let detection = adapter
+            .detect(&launch_cfg)
+            .await
+            .unwrap_or_else(|err| AgentDetection {
+                available: false,
+                reason: Some(err.to_string()),
+                ..Default::default()
+            });
+        let error = if detection.available {
+            adapter
+                .list_models(&launch_cfg)
+                .await
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            detection.reason.or_else(|| Some("此实例当前不可用".into()))
+        };
+        if !is_draft_probe && error.is_none() {
+            inner.emit_host_event(HostEvent::CapabilitiesChanged {
+                kind: CapabilityChangeKind::Agents,
+                project_id: None,
+            });
+        }
+        AcpProbeResult {
+            ok: error.is_none(),
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            protocol_version: None,
+            agent_name: Some(adapter.display_name().to_owned()),
+            agent_version: detection.version,
+            capabilities: AcpProbeCapabilities {
+                resume_session: adapter.features().session_resume,
+                mcp_http: adapter.features().mcp_http,
+                image_prompt: adapter.handles_images(),
+                ..Default::default()
+            },
+            auth_methods: Vec::new(),
+            error,
+            stderr_tail: None,
+            probed_at_ms: Utc::now().timestamp_millis(),
+        }
     } else {
         let acp_adapter = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID);
         if !is_draft_probe && let Some(ref adapter) = acp_adapter {
@@ -3107,6 +3140,15 @@ pub(crate) fn build_agent_config_summary(
         .is_some_and(|s| !s.trim().is_empty());
 
     AgentConfigSummary {
+        server_url: stored
+            .extra
+            .get("serverUrl")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                stored.agent_id == "opencode"
+                    && crate::agents::opencode::validate_url(value).is_ok()
+            })
+            .map(str::to_owned),
         command,
         args,
         env,

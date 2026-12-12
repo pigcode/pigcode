@@ -10907,6 +10907,7 @@ impl DesktopState {
                 default_model_id,
                 models,
                 config_summary: Some(AgentConfigSummary {
+                    server_url: None,
                     command: Some(cmd),
                     args,
                     config_dir: None,
@@ -13016,6 +13017,12 @@ impl DesktopState {
             String::new()
         };
         let mut draft = AgentDetailDraft {
+            server_url_edit: rune::TextEdit::new(
+                summary
+                    .as_ref()
+                    .and_then(|s| s.server_url.as_deref())
+                    .unwrap_or_default(),
+            ),
             literal_args: summary
                 .iter()
                 .flat_map(|cfg| cfg.args.iter().map(rune::TextEdit::new))
@@ -13095,7 +13102,11 @@ impl DesktopState {
             .unwrap_or("");
         let orig_live_only = summary.is_some_and(|s| s.live_only);
 
-        if draft.display_name_edit.text.trim() != agent.name.trim()
+        if draft.server_url_edit.text.trim()
+            != summary
+                .and_then(|s| s.server_url.as_deref())
+                .unwrap_or_default()
+            || draft.display_name_edit.text.trim() != agent.name.trim()
             || draft.command_edit.text.trim() != orig_cmd.trim()
             || draft.args_edit.text.trim() != orig_args.trim()
             || (agent.literal_argv()
@@ -13332,6 +13343,7 @@ impl DesktopState {
                 let prev_gcp_project = slot.gcp_project.clone();
                 let prev_gcp_location = slot.gcp_location.clone();
                 slot.config_summary = Some(AgentConfigSummary {
+                    server_url: None,
                     command: (!command.is_empty()).then_some(command),
                     args,
                     config_dir: (!config_dir.is_empty()).then_some(config_dir),
@@ -13362,6 +13374,17 @@ impl DesktopState {
                 serde_json::json!(command)
             },
         );
+        if agent.agent_id == "opencode" {
+            let url = self.settings.agent_detail.server_url_edit.text.trim();
+            cfg.insert(
+                "serverUrl".into(),
+                if url.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(url)
+                },
+            );
+        }
         if agent.editable_args() {
             cfg.insert("launchArgs".into(), serde_json::json!(args));
         }
@@ -15243,6 +15266,7 @@ impl DesktopState {
                 default_model_id,
                 models,
                 config_summary: Some(AgentConfigSummary {
+                    server_url: None,
                     command: (!binary_path.is_empty()).then_some(binary_path),
                     args,
                     config_dir: (!effective_config_dir.is_empty()).then_some(effective_config_dir),

@@ -1802,6 +1802,7 @@ final class AgentConfigSummary {
     this.liveOnly = false,
     this.resolvedBinaryPath,
     this.secretEnvKeys = const <String>[],
+    this.serverUrl,
     this.shadowHome,
   });
 
@@ -1818,6 +1819,7 @@ final class AgentConfigSummary {
       liveOnly: readOptionalJsonBool(json, 'liveOnly') ?? false,
       resolvedBinaryPath: readOptionalJsonString(json, 'resolvedBinaryPath'),
       secretEnvKeys: readOptionalJsonList<String>(json, 'secretEnvKeys', (item) => coerceJsonString(item, 'secretEnvKeys')) ?? const <String>[],
+      serverUrl: readOptionalJsonString(json, 'serverUrl'),
       shadowHome: readOptionalJsonString(json, 'shadowHome'),
     );
   }
@@ -1833,6 +1835,7 @@ final class AgentConfigSummary {
   final bool liveOnly;
   final String? resolvedBinaryPath;
   final List<String> secretEnvKeys;
+  final String? serverUrl;
   final String? shadowHome;
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -1847,6 +1850,7 @@ final class AgentConfigSummary {
         'liveOnly': liveOnly,
         if (resolvedBinaryPath != null) 'resolvedBinaryPath': resolvedBinaryPath,
         if (secretEnvKeys.isNotEmpty) 'secretEnvKeys': secretEnvKeys,
+        if (serverUrl != null) 'serverUrl': serverUrl,
         if (shadowHome != null) 'shadowHome': shadowHome,
       };
 
@@ -1865,6 +1869,7 @@ final class AgentConfigSummary {
           liveOnly == other.liveOnly &&
           resolvedBinaryPath == other.resolvedBinaryPath &&
           jsonDeepEquals(secretEnvKeys, other.secretEnvKeys) &&
+          serverUrl == other.serverUrl &&
           shadowHome == other.shadowHome);
 
   @override
@@ -1880,11 +1885,12 @@ final class AgentConfigSummary {
         liveOnly.hashCode,
         resolvedBinaryPath.hashCode,
         jsonDeepHash(secretEnvKeys),
+        serverUrl.hashCode,
         shadowHome.hashCode,
       );
 
   @override
-  String toString() => 'AgentConfigSummary(args: $args, authMethodId: $authMethodId, command: $command, configDir: $configDir, env: $env, gcpLocation: $gcpLocation, gcpProject: $gcpProject, hasApiKey: $hasApiKey, liveOnly: $liveOnly, resolvedBinaryPath: $resolvedBinaryPath, secretEnvKeys: $secretEnvKeys, shadowHome: $shadowHome)';
+  String toString() => 'AgentConfigSummary(args: $args, authMethodId: $authMethodId, command: $command, configDir: $configDir, env: $env, gcpLocation: $gcpLocation, gcpProject: $gcpProject, hasApiKey: $hasApiKey, liveOnly: $liveOnly, resolvedBinaryPath: $resolvedBinaryPath, secretEnvKeys: $secretEnvKeys, serverUrl: $serverUrl, shadowHome: $shadowHome)';
 }
 
 /// Host-persisted global default Agent selection, quota-exhaustion fallback, and per-project overrides.

@@ -439,7 +439,10 @@ pub(crate) fn resolve_instance(
         });
     }
 
-    if catalog.host_defaults.is_none() && registry.contains(trimmed) {
+    if catalog.host_defaults.is_none()
+        && registry.contains(trimmed)
+        && !crate::rpc::desktop::management::catalog::adapter_requires_instance(trimmed)
+    {
         let launch_config = AgentLaunchConfig {
             instance_id: Some(trimmed.to_owned()),
             ..AgentLaunchConfig::default()

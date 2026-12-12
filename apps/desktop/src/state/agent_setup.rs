@@ -315,6 +315,12 @@ impl DesktopState {
             Ok(reply) => {
                 let id = reply.instance_id;
                 self.settings.pending_select_agent_id = Some(id.clone());
+                if matches!(
+                    self.settings.new_instance_draft.provider,
+                    Provider::OpenCode | Provider::Pi | Provider::GrokBuild | Provider::Muse
+                ) {
+                    self.settings.pending_probe_agent_id = Some(id.clone());
+                }
                 self.settings.agent_setup.clear_drafts();
                 if login {
                     self.settings.add_agent_wizard.step = AddAgentWizardStep::Authenticate;

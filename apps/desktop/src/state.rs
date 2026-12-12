@@ -2768,6 +2768,7 @@ impl AgentAuthFlowUiState {
 
 /// Inline editable detail draft for the currently selected Agent instance (auth, launch, env & naming).
 pub struct AgentDetailDraft {
+    pub server_url_edit: TextEdit,
     pub literal_args: Vec<TextEdit>,
     pub instance_id: String,
     pub display_name_edit: TextEdit,
@@ -2798,6 +2799,7 @@ pub struct AgentDetailDraft {
 impl Default for AgentDetailDraft {
     fn default() -> Self {
         Self {
+            server_url_edit: TextEdit::default(),
             literal_args: Vec::new(),
             instance_id: String::new(),
             display_name_edit: TextEdit::new(""),
@@ -4015,6 +4017,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    server_url: None,
                     command: None,
                     args: Vec::new(),
                     config_dir: None,
@@ -4095,6 +4098,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    server_url: None,
                     command: None,
                     args: Vec::new(),
                     config_dir: Some("~/.pigcode/instances/claude/claude-glm".into()),
@@ -4168,6 +4172,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    server_url: None,
                     command: Some("codex".into()),
                     args: Vec::new(),
                     config_dir: None,
@@ -4298,6 +4303,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    server_url: None,
                     command: Some("agy".into()),
                     args: vec!["acp".into()],
                     config_dir: None,
@@ -4448,6 +4454,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    server_url: None,
                     command: Some("opencode".into()),
                     args: vec!["acp".into()],
                     config_dir: None,
@@ -4528,6 +4535,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    server_url: None,
                     command: Some("opencode".into()),
                     args: vec!["acp".into()],
                     config_dir: Some("~/.config/opencode-company".into()),

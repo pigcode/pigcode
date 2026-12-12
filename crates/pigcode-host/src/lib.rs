@@ -580,6 +580,9 @@ impl HostRuntime {
         registry.register(claude_adapter);
         registry.register(codex_adapter);
         registry.register(Arc::clone(&acp_adapter) as Arc<dyn AgentAdapter>);
+        registry.register(Arc::new(
+            agents::opencode::OpenCodeAdapter::with_process_tree(process_tree.clone()),
+        ));
         for extra in options.extra_adapters {
             registry.register(extra);
         }

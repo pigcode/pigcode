@@ -1,0 +1,492 @@
+//! End-to-end contract tests at the adapter boundary, without vendor accounts.
+use pigcode_host::agents::{
+    AgentAdapter, AgentError, AgentEvent, AgentInteractionHandler, AgentLaunchConfig,
+    ApprovalRequest, ApprovalResolution, BoxFuture, CancelSignal, CreateSessionRequest,
+    ExecutionPolicySnapshot, QuestionRequest, QuestionResolution, RunEventSink, SendTurnRequest,
+    opencode::OpenCodeAdapter,
+};
+use pigcode_protocol::{DeltaKind, PermissionMode, RunId, ThreadId};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<AgentEvent>>);
+impl RunEventSink for Recorder {
+    fn emit<'a>(&'a self, event: AgentEvent) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        })
+    }
+}
+struct Deny;
+impl AgentInteractionHandler for Deny {
+    fn request_approval<'a>(
+        &'a self,
+        _: ApprovalRequest,
+    ) -> BoxFuture<'a, Result<ApprovalResolution, AgentError>> {
+        Box::pin(async { Ok(ApprovalResolution::denied("test declined")) })
+    }
+    fn request_question<'a>(
+        &'a self,
+        _: QuestionRequest,
+    ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>> {
+        Box::pin(async { Ok(QuestionResolution::cancelled("unexpected question")) })
+    }
+}
+fn session(config: AgentLaunchConfig, cwd: &Path) -> CreateSessionRequest {
+    CreateSessionRequest {
+        host_session_id: "test_host_session".into(),
+        thread_id: ThreadId("thread_test".into()),
+        cwd: cwd.to_owned(),
+        resume_native_session_id: None,
+        fork_session: false,
+        policy: ExecutionPolicySnapshot::new(PermissionMode::ApprovalRequired, false)
+            .with_model(Some("qa/demo".into())),
+        launch_config: config,
+        mcp_endpoint: None,
+        compiled_mcp: Vec::new(),
+        claude_settings_json: None,
+        capabilities_fingerprint: String::new(),
+    }
+}
+fn turn(input: &CreateSessionRequest, id: String, cancel: CancelSignal) -> SendTurnRequest {
+    SendTurnRequest {
+        session_id: id,
+        host_session_id: input.host_session_id.clone(),
+        native_session_id: None,
+        thread_id: input.thread_id.clone(),
+        run_id: RunId("run_test".into()),
+        cwd: input.cwd.clone(),
+        prompt: "ping".into(),
+        attachments: Vec::new(),
+        skill_refs: Vec::new(),
+        policy: input.policy.clone(),
+        mcp_endpoint: None,
+        compiled_mcp: Vec::new(),
+        claude_settings_json: None,
+        capabilities_fingerprint: String::new(),
+        cancel,
+        interactions: Arc::new(Deny),
+    }
+}
+
+async fn open_code_mock(
+    v2: bool,
+) -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    Arc<Mutex<Vec<(String, Value)>>>,
+) {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, body::Incoming, service::service_fn};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/prefix", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let history = calls.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((io, _)) = listener.accept().await {
+            let log = history.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let log = log.clone();
+                    async move {
+                        let mut status = 200;
+                        let mut mime = "application/json";
+                        let path = req.uri().path().to_owned();
+                        let method = req.method().clone();
+                        let authorized = req
+                            .headers()
+                            .get("authorization")
+                            .is_some_and(|v| v == "Basic b3BlbmNvZGU6dGVzdA==");
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let data: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let blocked = data["text"] == "hold";
+                        log.lock().unwrap().push((format!("{method} {path}"), data));
+                        if blocked {
+                            tokio::time::sleep(Duration::from_secs(15)).await;
+                        }
+                        let reply = if !authorized {
+                            status = 401;
+                            "do not expose the server response".to_owned()
+                        } else {
+                            match path.strip_prefix("/prefix").unwrap_or("") {
+                                "/api/info" if v2=>json!({"version":"2.5.1"}).to_string(),
+                                "/api/model" if v2=>json!({"data":[{"id":"demo","name":"Demo","providerID":"qa","limit":{"context":8192},"enabled":true},{"id":"hidden","providerID":"qa","enabled":false}]}).to_string(),
+                                "/api/session" if v2=>json!({"data":{"id":"ses_demo"}}).to_string(),
+                                "/api/session/ses_demo/prompt"=>json!({"data":{"id":"msg_q"}}).to_string(),
+                                "/api/event" if v2=>{
+                                    mime="text/event-stream";
+                                    let mut events=String::new();
+                                    for (kind,mut details) in [
+                                        ("session.text.delta",json!({"sessionID":"ses_other","delta":"wrong"})),
+                                        ("session.execution.started",json!({})),
+                                        ("session.text.delta",json!({"delta":"Po"})),
+                                        ("session.text.delta",json!({"delta":"ng"})),
+                                        ("session.text.ended",json!({"text":"Pong"})),
+                                        ("permission.asked",json!({"id":"per_check","action":"edit","resources":["demo.txt"]})),
+                                        ("session.step.ended",json!({"tokens":{"input":2,"output":1}})),
+                                        ("session.step.ended",json!({"tokens":{"input":3,"output":2}})),
+                                        ("session.usage.updated",json!({"tokens":{"input":24,"output":35}})),
+                                        ("session.execution.succeeded",json!({})),
+                                    ]{
+                                        if details.get("sessionID").is_none(){details["sessionID"]=json!("ses_demo");}
+                                        events.push_str(&format!("data: {}\r\n\r\n",json!({"type":kind,"data":details})));
+                                    }
+                                    events
+                                }
+                                "/api/session/ses_demo/interrupt"|"/api/session/ses_demo/permission/per_check/reply"|"/api/session/ses_demo" =>"{}".to_owned(),
+                                _=>{status=404;"{}".to_owned()}
+                            }
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .header("content-type", mime)
+                                .body(Full::new(Bytes::from(reply)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _result = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+                    .await;
+            });
+        }
+    });
+    (url, server, calls)
+}
+
+#[tokio::test]
+async fn opencode_2_external_server_scopes_events_models_credentials_and_permissions() {
+    let (url, task, calls) = open_code_mock(true).await;
+    let adapter = OpenCodeAdapter::default();
+    let mut config = AgentLaunchConfig {
+        instance_id: Some("opencode_work".into()),
+        extra: json!({"serverUrl":url}),
+        ..Default::default()
+    };
+    let unauthorized = adapter.detect(&config).await.unwrap();
+    assert!(!unauthorized.available);
+    assert!(!format!("{unauthorized:?}").contains("do not expose"));
+    config
+        .env
+        .insert("OPENCODE_SERVER_PASSWORD".into(), "test".into());
+    assert_eq!(
+        adapter.detect(&config).await.unwrap().version.as_deref(),
+        Some("2.5.1")
+    );
+    let models = adapter.list_models(&config).await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "qa/demo");
+    assert_eq!(models[0].context_window, Some(8192));
+    let dir = tempfile::tempdir().unwrap();
+    let req = session(config, dir.path());
+    let handle = adapter.create_session(req.clone()).await.unwrap();
+    assert_eq!(handle.native_session_id.as_deref(), Some("ses_demo"));
+    let (_ctl, signal) = CancelSignal::channel();
+    let sink = Arc::new(Recorder::default());
+    let result = tokio::time::timeout(
+        Duration::from_secs(6),
+        adapter.send(turn(&req, handle.session_id.clone(), signal), sink.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.final_text.as_deref(), Some("Pong"));
+    assert_eq!(result.usage.unwrap().output_tokens, 3);
+    let text: String = sink
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Delta {
+                kind: DeltaKind::Text,
+                delta,
+                ..
+            } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Pong");
+    adapter.dispose(&handle.session_id).await.unwrap();
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|(p, b)| p.ends_with("permission/per_check/reply") && b["decision"] == "reject")
+    );
+    assert!(!calls.iter().any(|(p, _)| p.contains("shutdown")));
+    task.abort();
+}
+
+#[tokio::test]
+async fn host_keeps_opencode_service_separate_from_legacy_and_projects_password_out() {
+    use pigcode_host::{HostRuntime, HostStartOptions, config::HostConfig};
+    use pigcode_protocol::rpc::{ErrorCode, RpcMessage, RpcRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = HostConfig::local_default();
+    cfg.profile_dir = tmp.path().to_owned();
+    let mut options = HostStartOptions::new(cfg);
+    options.lan_config_override = Some(None);
+    options.disable_ambient_cli_discovery = true;
+    let mut host = HostRuntime::start_with_options(options).await.unwrap();
+    let rpc = host.desktop_rpc().unwrap();
+    let dispatch = |method: &str, p: Value| {
+        rpc.dispatch_local(RpcRequest::new(
+            uuid::Uuid::new_v4().to_string(),
+            method.to_owned(),
+            Some(p),
+        ))
+    };
+    let success = |r: RpcMessage| match r {
+        RpcMessage::Success(r) => r.result,
+        _ => panic!("unexpected response: {r:?}"),
+    };
+    let initial = success(dispatch("agent.list", json!({})).await);
+    assert_eq!(initial["instances"].as_array().unwrap().len(), 2);
+    let catalog = success(dispatch("agent.catalog", json!({})).await);
+    assert!(
+        catalog["drivers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["driverKind"] == "opencode")
+    );
+    let (url, task, _) = open_code_mock(true).await;
+    let mut create = json!({
+        "driverKind":"opencode","instanceId":"opencode","source":{"kind":"builtin"},"commandId":"opencode-test",
+        "config":{"serverUrl":"https://user:private@invalid.example","secretEnv":{"OPENCODE_SERVER_PASSWORD":"test"}}
+    });
+    assert!(
+        matches!(dispatch("agent.create",create.clone()).await,RpcMessage::Failure(fail)if fail.error.code==ErrorCode::InvalidParams)
+    );
+    create["config"]["serverUrl"] = json!(url);
+    success(dispatch("agent.create", create).await);
+    let status = success(dispatch("agent.probe", json!({"instanceId":"opencode"})).await);
+    assert_eq!(status["probe"]["ok"], true, "{status}");
+    let list = success(dispatch("agent.list", json!({})).await);
+    let item = list["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "opencode")
+        .unwrap();
+    assert_eq!(item["agentId"], "opencode");
+    assert_eq!(item["origin"], "builtin-default");
+    assert_eq!(item["configSummary"]["serverUrl"], url);
+    assert_eq!(item["models"][0]["id"], "qa/demo");
+    assert!(
+        item["configSummary"]["env"]
+            .get("OPENCODE_SERVER_PASSWORD")
+            .is_none()
+    );
+    assert!(
+        matches!(dispatch("agent.delete",json!({"instanceId":"opencode","removeRegistryFiles":false})).await,RpcMessage::Failure(fail) if fail.error.code==ErrorCode::InvalidParams)
+    );
+    let ack = success(
+        dispatch(
+            "agent.reset",
+            json!({"instanceId":"opencode","commandId":"reset-open"}),
+        )
+        .await,
+    );
+    assert_eq!(ack["visible"], false);
+    assert_eq!(
+        success(dispatch("agent.list", json!({})).await)["instances"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    host.shutdown().await;
+    task.abort();
+}
+
+// This opt-in integration uses a private HOME and a local fake OpenAI-compatible
+// endpoint only. It never requires credentials or the developer's OpenCode DB.
+#[tokio::test]
+#[ignore = "set PIGCODE_TEST_OPENCODE_BIN to an OpenCode 2 executable"]
+async fn real_opencode_v2_runs_a_streamed_turn_and_resumes_in_a_private_home() {
+    exercise_cli("PIGCODE_TEST_OPENCODE_BIN", true).await;
+}
+
+#[tokio::test]
+#[ignore = "set PIGCODE_TEST_OPENCODE_V1_BIN to an OpenCode 1 executable"]
+async fn real_opencode_v1_uses_the_legacy_service_protocol_in_a_private_home() {
+    exercise_cli("PIGCODE_TEST_OPENCODE_V1_BIN", false).await;
+}
+
+async fn exercise_cli(var: &str, v2: bool) {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, body::Incoming, service::service_fn};
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((io, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let handler = service_fn(|req: Request<Incoming>| async move {
+                    let _result = req.into_body().collect().await.unwrap();
+                    let mut data = String::new();
+                    for piece in ["Pigcode ", "QA reply", ""] {
+                        let response = json!({"id":"qa","object":"chat.completion.chunk","created":100,"model":"demo","choices":[{"index":0,"delta":{"role":"assistant","content":piece},"finish_reason":if piece.is_empty(){Some("stop")}else{None}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
+                        data.push_str(&format!("data: {response}\n\n"));
+                    }
+                    data.push_str("data: [DONE]\n\n");
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(data)))
+                            .unwrap(),
+                    )
+                });
+                let _result = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(io), handler)
+                    .await;
+            });
+        }
+    });
+    let settings = json!({"providers":{"qa":{"name":"QA","package":"@ai-sdk/openai-compatible",
+        "settings":{"apiKey":"placeholder","baseURL":format!("http://127.0.0.1:{port}/v1")},
+        "models":{"demo":{"name":"Mock Model","limit":{"context":16000,"output":2400}}}}}});
+    let settings = if v2 {
+        settings
+    } else {
+        json!({"enabled_providers":["qa"],"share":"disabled","provider":{"qa":{"name":"QA","npm":"@ai-sdk/openai-compatible","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"placeholder"},"models":{"demo":{"name":"Mock Model","limit":{"context":16000,"output":2400}}}}}})
+    };
+    std::fs::write(cwd.join("opencode.json"), settings.to_string()).unwrap();
+    let mut launch = AgentLaunchConfig {
+        instance_id: Some("opencode_qa".into()),
+        profile_dir: Some(cwd.clone()),
+        binary_path: Some(std::env::var_os(var).unwrap().into()),
+        ..Default::default()
+    };
+    for key in [
+        "HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        let dir = root.path().join(key);
+        std::fs::create_dir_all(&dir).unwrap();
+        launch
+            .env
+            .insert(key.into(), dir.to_string_lossy().into_owned());
+    }
+    launch
+        .env
+        .insert("OPENCODE_DISABLE_MODELS_FETCH".into(), "true".into());
+    launch
+        .env
+        .insert("OPENCODE_DISABLE_DEFAULT_PLUGINS".into(), "true".into());
+    launch.env.insert("DO_NOT_TRACK".into(), "1".into());
+    launch.env_remove = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|s| !matches!(s.as_str(), "PATH" | "TMPDIR" | "SystemRoot" | "SYSTEMROOT"))
+        .collect();
+    let adapter = OpenCodeAdapter::default();
+    let models = adapter.list_models(&launch).await.unwrap();
+    assert!(
+        models.iter().any(|m| m.id == "qa/demo"),
+        "mock model missing among {} entries",
+        models.len()
+    );
+    let mut req = session(launch, &cwd);
+    for _ in 0..2 {
+        let handle = adapter.create_session(req.clone()).await.unwrap();
+        if req.resume_native_session_id.is_some() {
+            assert_eq!(req.resume_native_session_id, handle.native_session_id)
+        }
+        let (_controller, cancel) = CancelSignal::channel();
+        let sink = Arc::new(Recorder::default());
+        let result = tokio::time::timeout(
+            Duration::from_secs(35),
+            adapter.send(turn(&req, handle.session_id.clone(), cancel), sink),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.final_text.as_deref(), Some("Pigcode QA reply"));
+        assert_eq!(result.usage.unwrap().output_tokens, 2);
+        req.resume_native_session_id = handle.native_session_id;
+        adapter.dispose(&handle.session_id).await.unwrap();
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelling_an_opencode_turn_interrupts_only_the_matching_run() {
+    let (url, task, calls) = open_code_mock(true).await;
+    let adapter = OpenCodeAdapter::default();
+    let mut cfg = AgentLaunchConfig {
+        extra: json!({"serverUrl":url}),
+        ..Default::default()
+    };
+    cfg.env
+        .insert("OPENCODE_SERVER_PASSWORD".into(), "test".into());
+    let dir = tempfile::tempdir().unwrap();
+    let req = session(cfg, dir.path());
+    let id = adapter
+        .create_session(req.clone())
+        .await
+        .unwrap()
+        .session_id;
+    let (_c, signal) = CancelSignal::channel();
+    let mut blocked = turn(&req, id.clone(), signal);
+    blocked.prompt = "hold".into();
+    let sender = adapter.send(blocked, Arc::new(Recorder::default()));
+    let interrupt = async {
+        while !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p)| p["text"] == "hold")
+        {
+            tokio::task::yield_now().await;
+        }
+        adapter
+            .interrupt(&id, &RunId("another_run".into()))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| path.ends_with("/interrupt"))
+        );
+        adapter
+            .interrupt(&id, &RunId("run_test".into()))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(sender, interrupt)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(AgentError::Interrupted { .. })));
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.ends_with("/interrupt"))
+            .count(),
+        1
+    );
+    adapter.dispose(&id).await.unwrap();
+    task.abort();
+}

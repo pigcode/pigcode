@@ -49,7 +49,7 @@ pub(super) fn is_default(record: &StoredAgentInstanceConfig) -> bool {
     }
 }
 
-pub(super) fn adapter_requires_instance(id: &str) -> bool {
+pub(crate) fn adapter_requires_instance(id: &str) -> bool {
     AgentDriver::ALL.iter().any(|d| d.adapter == id)
 }
 
@@ -68,6 +68,7 @@ pub(super) fn validate_config(
             "launchArgs" | "args" => {
                 matches!(driver.kind, "codex" | "claudeAgent" | "pi" | "acpRegistry")
             }
+            "serverUrl" => driver.kind == "opencode",
             "command" | "liveOnly" => driver.kind == "acpRegistry",
             "shadowHome" | "useShadowHome" => driver.kind == "codex",
             "apiKey" => matches!(driver.kind, "codex" | "claudeAgent" | "antigravity"),
@@ -80,6 +81,17 @@ pub(super) fn validate_config(
         };
         if !accepted {
             return Err(invalid(format!("{} 不支持配置项 {key}", driver.label)));
+        }
+    }
+    if let Some(value) = values.get("serverUrl")
+        && !value.is_null()
+    {
+        let url = value
+            .as_str()
+            .ok_or_else(|| invalid("服务 URL 必须是字符串"))?;
+        if !url.trim().is_empty() {
+            crate::agents::opencode::validate_url(url)
+                .map_err(|_| invalid("服务 URL 仅支持 HTTP 或 HTTPS，账号密码需单独配置"))?;
         }
     }
     if let Some(Value::Object(env)) = values.get("env") {
