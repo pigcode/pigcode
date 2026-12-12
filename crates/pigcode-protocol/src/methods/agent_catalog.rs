@@ -59,7 +59,7 @@ impl AgentDriver {
             "codex",
             "Codex",
             "codex",
-            &["cli", "oauth", "api-key"],
+            &["cli", "oauth", "api-key", "managed"],
             &["codex-acp"],
         ),
         Self {

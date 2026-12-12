@@ -766,7 +766,9 @@ fn build_agent_detail_pane(
     page = page.child(build_agent_identity_section(state, agent, t, cursor));
 
     // Section 3: Version Control, Updates & Targeted Pinning/Rollback (`版本与更新`)
-    page = page.child(build_agent_version_section(state, agent, t, cursor, layer));
+    if !agent.managed_codex() {
+        page = page.child(build_agent_version_section(state, agent, t, cursor, layer));
+    }
 
     // Section 4: T3-style Model Management (default, ★ favorite, 👁 hide, custom ×, inline add)
     page = page.child(build_agent_models_section(state, agent, t, cursor));
@@ -1300,26 +1302,27 @@ fn build_agent_auth_section(
             }
         }
         MultiInstanceProvider::Codex => {
-            let iid_mode = iid.clone();
-            let mode_bar = build_inline_choice_pill(
-                "agent-auth-mode-codex",
-                &[
-                    ("ChatGPT 登录", CodexAuthMode::ChatGpt),
-                    ("API Key / 网关", CodexAuthMode::ApiKeyGateway),
-                ],
-                draft.codex_auth_mode,
-                t,
-                move |s, mode| s.select_detail_codex_auth_mode(&iid_mode, mode),
-            );
-            section = section
-                .child(settings_flat_row(
-                    "认证方式",
-                    "选择此 Codex 实例使用 ChatGPT 登录或独立 API Key",
-                    mode_bar,
+            if !agent.managed_codex() {
+                let iid_mode = iid.clone();
+                let mode_bar = build_inline_choice_pill(
+                    "agent-auth-mode-codex",
+                    &[
+                        ("ChatGPT 登录", CodexAuthMode::ChatGpt),
+                        ("API Key / 网关", CodexAuthMode::ApiKeyGateway),
+                    ],
+                    draft.codex_auth_mode,
                     t,
-                ))
-                .child(hairline(t.hairline).w_full());
-
+                    move |s, mode| s.select_detail_codex_auth_mode(&iid_mode, mode),
+                );
+                section = section
+                    .child(settings_flat_row(
+                        "认证方式",
+                        "选择此 Codex 实例使用 ChatGPT 登录或独立 API Key",
+                        mode_bar,
+                        t,
+                    ))
+                    .child(hairline(t.hairline).w_full());
+            }
             match draft.codex_auth_mode {
                 CodexAuthMode::ChatGpt => {
                     let is_authed = matches!(agent.auth_state, Some(AgentAuthState::Authenticated));
@@ -1516,7 +1519,7 @@ fn build_active_auth_flow_strip(
                     .gap(12.0)
                     .child(el().grow(1.0).child(status_dot_label(
                         Some(t.warning),
-                        label,
+                        flow.message.as_deref().unwrap_or(label),
                         t.text_secondary,
                         t,
                     )))
@@ -2886,6 +2889,28 @@ fn build_agent_launch_section(
         )
         .key("settings-agent-launch-section");
     }
+    if agent.managed_codex() {
+        let version = agent.version.as_deref().unwrap_or("登录时准备");
+        return settings_group_section(
+            "托管 Codex",
+            Some(pill_secondary_btn(
+                "settings-save-agent-btn",
+                "保存名称",
+                None,
+                false,
+                t,
+                DesktopState::save_agent_launch_config,
+            )),
+            settings_flat_row(
+                "官方程序",
+                "此账号使用独立的登录和会话目录，多个账号共用主机托管的程序。",
+                text(version).font(t.ty_caption).color(t.text_secondary),
+                t,
+            ),
+            t,
+        )
+        .key("settings-agent-launch-section");
+    }
     let draft = &state.settings.agent_detail;
     let is_acp = agent.agent_id == "acp";
     let dirty = state.is_agent_detail_dirty();
@@ -3310,6 +3335,9 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
 
     let (step_body, footer) = match wizard.step {
         AddAgentWizardStep::SelectType => build_wizard_step_select_type(state, t, cursor),
+        AddAgentWizardStep::Identity if state.settings.agent_setup.managed.is_some() => {
+            add::managed_account(state, t)
+        }
         AddAgentWizardStep::Identity => build_wizard_step_identity(state, draft, t, cursor),
         AddAgentWizardStep::AuthConfig => build_wizard_step_auth_config(state, draft, t, cursor),
         AddAgentWizardStep::Authenticate => build_wizard_step_authenticate(state, t, cursor),
@@ -3396,6 +3424,9 @@ fn build_wizard_breadcrumb(state: &DesktopState, t: &PigcodeTheme) -> El {
     } else {
         display_name
     };
+    let managed = state.settings.agent_setup.managed.is_some()
+        || created_agent.is_some_and(AgentConfigItem::managed_codex)
+        || (authenticating && state.settings.agent_setup.managed_login);
     let mut steps = vec![
         (
             AddAgentWizardStep::SelectType,
@@ -3409,12 +3440,14 @@ fn build_wizard_breadcrumb(state: &DesktopState, t: &PigcodeTheme) -> El {
             AddAgentWizardStep::Identity,
             if wizard.step == AddAgentWizardStep::SelectType {
                 "名称与标识"
+            } else if managed && !authenticating {
+                "账号名称"
             } else {
                 name
             },
         ),
     ];
-    if provider != MultiInstanceProvider::Acp && !state.agent_setup_is_local() {
+    if !managed && provider != MultiInstanceProvider::Acp && !state.agent_setup_is_local() {
         steps.push((AddAgentWizardStep::AuthConfig, "配置"));
     }
     let back: Option<fn(&mut DesktopState, AddAgentWizardStep)> = if authenticating {
@@ -4650,7 +4683,7 @@ fn build_wizard_step_authenticate(
             AgentAuthPhase::Starting => {
                 body = body.child(status_dot_label(
                     Some(t.warning),
-                    "正在启动登录流程…",
+                    flow.message.as_deref().unwrap_or("正在启动登录流程…"),
                     t.text_secondary,
                     t,
                 ));

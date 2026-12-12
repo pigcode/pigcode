@@ -697,6 +697,13 @@
             "null"
           ]
         },
+        "setupMode": {
+          "description": "Desktop only. \"managed\" uses the host's pinned Codex runtime and a private home.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "shadowHome": {
           "description": "Codex Shadow Home path (shares sessions/config from `configDir` or `~/.codex` while\nkeeping `auth.json` and `models_cache.json` isolated per instance).",
           "type": [

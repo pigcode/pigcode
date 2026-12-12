@@ -951,6 +951,7 @@ pub(crate) async fn agent_auth_start(
             .map(ToOwned::to_owned);
 
         let target = InstanceAuthStartTarget {
+            managed_codex: catalog::managed_codex(&record),
             instance_id: record.instance_id,
             agent_id: record.agent_id,
             provider,
@@ -1179,6 +1180,12 @@ pub(crate) async fn agent_version_check(
     let inputs: Vec<AgentInstallDetectInput<'_>> = target_options
         .iter()
         .zip(binary_bufs.iter_mut())
+        .filter(|(item, _)| {
+            item.config_summary
+                .as_ref()
+                .and_then(|s| s.setup_mode.as_deref())
+                != Some("managed")
+        })
         .map(|(opt, buf)| detect_input_from_option(opt, buf))
         .collect();
 
@@ -1207,6 +1214,14 @@ pub(crate) async fn agent_version_update(
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
             "instanceId must not be empty",
+        ));
+    }
+    if load_stored_instances(inner)?
+        .iter()
+        .any(|r| r.instance_id == instance_id && catalog::managed_codex(r))
+    {
+        return Err(catalog::invalid(
+            "托管 Codex 由主机单独管理，不会更新系统 CLI",
         ));
     }
     let validated_target = parsed
@@ -2151,6 +2166,9 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             None
         };
 
+        if existing_record.as_ref().is_some_and(catalog::managed_codex) {
+            return Err(catalog::invalid("请直接探测托管 Codex，不能覆盖其启动参数"));
+        }
         let target_agent = parsed
             .agent_id
             .as_deref()
@@ -3143,6 +3161,11 @@ pub(crate) fn build_agent_config_summary(
         .is_some_and(|s| !s.trim().is_empty());
 
     AgentConfigSummary {
+        setup_mode: stored
+            .extra
+            .get("setupMode")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         server_url: stored
             .extra
             .get("serverUrl")
@@ -3194,38 +3217,43 @@ async fn build_probed_stored_option_inner(
             stored.agent_id.as_str(),
             CLAUDE_ADAPTER_ID | CODEX_ADAPTER_ID | ACP_ADAPTER_ID
         );
-    let (mut option, detection) = if !stored.enabled || missing_default_cli || skip_ambient_probe {
-        let detection = AgentDetection {
-            available: false,
-            reason: Some(
-                if stored.enabled {
-                    "未检测到本机 CLI，请安装后重新探测"
-                } else {
-                    "已停用"
-                }
-                .to_owned(),
-            ),
-            ..AgentDetection::default()
+    let needs_install = catalog::managed_codex(stored)
+        && launch_cfg.binary_path.as_ref().is_none_or(|p| !p.is_file());
+    let (mut option, detection) =
+        if !stored.enabled || needs_install || missing_default_cli || skip_ambient_probe {
+            let detection = AgentDetection {
+                available: false,
+                reason: Some(
+                    if needs_install && stored.enabled {
+                        "登录时由主机准备 Codex"
+                    } else if stored.enabled {
+                        "未检测到本机 CLI，请安装后重新探测"
+                    } else {
+                        "已停用"
+                    }
+                    .to_owned(),
+                ),
+                ..AgentDetection::default()
+            };
+            let option = build_instance_option(
+                adapter,
+                stored.instance_id.clone(),
+                stored.display_name.clone(),
+                &detection,
+                Vec::new(),
+                stored.default_model_id.clone(),
+            );
+            (option, detection)
+        } else {
+            probe_adapter_option_with_detection(
+                adapter,
+                stored.instance_id.clone(),
+                stored.display_name.clone(),
+                stored.default_model_id.clone(),
+                launch_cfg,
+            )
+            .await
         };
-        let option = build_instance_option(
-            adapter,
-            stored.instance_id.clone(),
-            stored.display_name.clone(),
-            &detection,
-            Vec::new(),
-            stored.default_model_id.clone(),
-        );
-        (option, detection)
-    } else {
-        probe_adapter_option_with_detection(
-            adapter,
-            stored.instance_id.clone(),
-            stored.display_name.clone(),
-            stored.default_model_id.clone(),
-            launch_cfg,
-        )
-        .await
-    };
     let is_isolated = stored.config_dir.is_some() || stored.shadow_home.is_some();
     let refined_inspection = resolved_auth.map(|auth| {
         inner.deps.instance_auth.refine_inspection_with_probe(
@@ -3416,6 +3444,9 @@ fn load_stored_instances(
         .unwrap_or_default();
     for record in &mut records {
         normalize_legacy_preset_display_name(record);
+        if catalog::managed_codex(record) {
+            record.binary_path = crate::agents::codex::managed::binary(&inner.deps.profile_dir);
+        }
     }
     Ok(records)
 }

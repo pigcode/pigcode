@@ -35,6 +35,12 @@
 | Grok Build | Node.js 22.13+ 与主机独立安装的 Cursor SDK 1.x。程序路径填写 Node.js 可执行文件，登录凭据独立于现有 Cursor 应用 |
 | 更多 | fx、Kiro CLI V3、官方 ACP 目录及本地 ACP 命令。目录准备可能下载第三方程序，请先核对来源和许可证 |
 
+### 添加独立 ChatGPT 账号
+
+在添加页选择 Codex。「登录 Codex」使用所选主机现有的 CLI 并新建独立登录目录。「手动配置」可指定程序、目录、Shadow Home 或网关。
+
+需要单独安装官方程序时，选择「改用 ChatGPT 账号」，填写名称并点击「添加并登录」。主机会在自己的配置目录下载 [Codex 0.166.0 官方发行包](https://github.com/openai/codex/releases/tag/rust-v0.166.0)，校验大小和 SHA-256，再调用 Codex 登录。支持 macOS、Linux、Windows 的 x64 和 ARM64 主机。下载或登录失败后，可在同一实例中重试。托管账号共用程序，各自使用独立的 `CODEX_HOME`。删除账号会清理它独占的托管目录，保留程序和系统 CLI。
+
 ### Grok Build 的可选依赖
 
 只有使用 Grok Build 的主机才需要安装 [Cursor SDK](https://www.npmjs.com/package/@cursor/sdk)。Pigcode 不分发 SDK，端侧编译不依赖 Node.js。将下方路径替换为目标主机的实际配置目录，也可以通过主机环境变量 `PIGCODE_GROK_SDK_DIR` 指定单独的 npm 安装前缀。

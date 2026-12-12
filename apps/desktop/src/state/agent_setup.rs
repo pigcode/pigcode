@@ -16,8 +16,15 @@ use rune::TextEdit;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub struct ManagedCodexDraft {
+    pub name: TextEdit,
+    id: String,
+}
+
 #[derive(Default)]
 pub struct AgentSetup {
+    pub managed: Option<ManagedCodexDraft>,
+    pub managed_login: bool,
     pub catalog: Option<AgentCatalogResult>,
     pub legacy: bool,
     pub loading: Option<Uuid>,
@@ -34,8 +41,19 @@ pub struct AgentSetup {
 }
 
 impl AgentSetup {
+    pub fn supports_managed_codex(&self) -> bool {
+        !self.legacy
+            && self.catalog.as_ref().is_some_and(|c| {
+                c.drivers.iter().any(|d| {
+                    d.driver_kind == "codex" && d.auth_modes.iter().any(|m| m == "managed")
+                })
+            })
+    }
+
     pub fn clear_drafts(&mut self) {
         self.drafts.clear();
+        self.managed = None;
+        self.managed_login = false;
         self.pending = None;
         self.retry = None;
         self.prepared = None;
@@ -257,6 +275,20 @@ impl DesktopState {
             }),
             config: serde_json::Value::Object(config),
         };
+        if let Some(account) = setup.managed.as_ref() {
+            if kind != "codex"
+                || params
+                    .config
+                    .get("setupMode")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("managed")
+            {
+                return;
+            }
+            params.display_name = Some(format!("ChatGPT - {}", account.name.text.trim()));
+            params.instance_id = account.id.clone();
+            params.accent_color = None;
+        }
         // Keep only a transient equality key, not a second copy of credentials.
         let mut hasher = DefaultHasher::new();
         params.instance_id.hash(&mut hasher);
@@ -321,8 +353,17 @@ impl DesktopState {
                 ) {
                     self.settings.pending_probe_agent_id = Some(id.clone());
                 }
+                let managed_login = self.settings.agent_setup.managed.is_some();
+                if let Some(account) = &self.settings.agent_setup.managed {
+                    let mut fresh = NewInstanceDraft::for_provider(Provider::Codex);
+                    fresh
+                        .display_name_edit
+                        .replace_text(format!("ChatGPT - {}", account.name.text.trim()));
+                    self.settings.new_instance_draft = fresh;
+                }
                 self.settings.agent_setup.clear_drafts();
                 if login {
+                    self.settings.agent_setup.managed_login = managed_login;
                     self.settings.add_agent_wizard.step = AddAgentWizardStep::Authenticate;
                     self.settings.add_agent_wizard.created_instance_id = Some(id.clone());
                     self.settings
@@ -419,6 +460,42 @@ impl DesktopState {
 }
 
 impl DesktopState {
+    pub fn open_managed_codex(&mut self) {
+        if self.settings.add_agent_wizard.awaiting_creation
+            || self.settings.agent_setup.loading.is_some()
+            || !self.settings.agent_setup.supports_managed_codex()
+        {
+            return;
+        }
+        self.select_new_instance_provider(Provider::Codex);
+        self.settings.agent_setup.managed = Some(ManagedCodexDraft {
+            name: TextEdit::new("个人"),
+            id: format!("codex_{}", Uuid::new_v4()),
+        });
+        self.settings.new_instance_draft.error = None;
+        self.settings.add_agent_wizard.step = AddAgentWizardStep::Identity;
+    }
+
+    pub fn create_managed_codex(&mut self) {
+        let Some(account) = self.settings.agent_setup.managed.as_ref() else {
+            return;
+        };
+        if account.name.is_composing() || self.settings.add_agent_wizard.awaiting_creation {
+            return;
+        }
+        let name = account.name.text.trim();
+        if name.is_empty() || name.contains(['\r', '\n']) || name.chars().count() > 64 {
+            self.settings.new_instance_draft.error = Some("请输入 1 至 64 个字符的账号名称".into());
+            return;
+        }
+        self.create_agent_on_host(
+            [("setupMode".to_string(), serde_json::json!("managed"))]
+                .into_iter()
+                .collect(),
+            true,
+        );
+    }
+
     pub fn quick_codex_login(&mut self) {
         if self.settings.add_agent_wizard.awaiting_creation
             || self.settings.agent_setup.loading.is_some()
@@ -426,6 +503,8 @@ impl DesktopState {
             return;
         }
         self.select_new_instance_provider(Provider::Codex);
+        // A shortcut cannot silently submit an earlier manual path, gateway or key.
+        self.settings.new_instance_draft = NewInstanceDraft::for_provider(Provider::Codex);
         self.settings.new_instance_draft.codex_auth_mode =
             super::CodexCreateAuthMode::ChatGptIsolated;
         self.wizard_advance_from_select_type();
@@ -489,6 +568,14 @@ impl DesktopState {
 }
 
 impl super::AgentConfigItem {
+    pub fn managed_codex(&self) -> bool {
+        self.driver_kind.as_deref() == Some("codex")
+            && self
+                .config_summary
+                .as_ref()
+                .and_then(|cfg| cfg.setup_mode.as_deref())
+                == Some("managed")
+    }
     pub fn is_default(&self) -> bool {
         self.origin == Some(pigcode_protocol::AgentInstanceOrigin::BuiltinDefault)
             || (self.driver_kind.is_none()

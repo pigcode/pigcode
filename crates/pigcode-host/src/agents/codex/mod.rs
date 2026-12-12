@@ -2,6 +2,7 @@
 //! (aligned with T3 Code and Orca — zero external `codex-acp` bridge required).
 
 pub mod detect;
+pub(crate) mod managed;
 pub mod normalize;
 pub mod protocol;
 pub mod session;

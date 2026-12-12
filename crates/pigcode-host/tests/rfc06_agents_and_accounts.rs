@@ -3575,3 +3575,104 @@ exit 1
     }
     f.shutdown().await;
 }
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn managed_codex_has_a_private_home_and_defers_install_until_sign_in() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let rpc = &fixture.dispatcher;
+    let catalog: Value = call_ok(rpc, "agent.catalog", None).await;
+    assert!(
+        catalog["drivers"][0]["authModes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mode| mode == "managed")
+    );
+    let id = format!("codex_{}", Uuid::new_v4());
+    let create = json!({
+        "commandId":"managed", "driverKind":"codex","instanceId":id,
+        "displayName":"ChatGPT - 工作","source":{"kind":"builtin"},
+        "config":{"setupMode":"managed"}
+    });
+    for bad in [
+        json!({"binaryPath":"local"}),
+        json!({"apiKey":"secret"}),
+        json!({"env":{"CODEX_HOME":"/elsewhere"}}),
+    ] {
+        let mut request = create.clone();
+        request["config"]
+            .as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        assert_eq!(
+            call_err(rpc, "agent.create", Some(request)).await,
+            ErrorCode::InvalidParams
+        );
+    }
+    let saved: Value = call_ok(rpc, "agent.create", Some(create.clone())).await;
+    assert_eq!(saved["instanceId"], id);
+    assert_eq!(
+        call_ok::<Value>(rpc, "agent.create", Some(create)).await,
+        saved
+    );
+    let list: Value = call_ok(rpc, "agent.list", None).await;
+    let item = list["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == id)
+        .unwrap();
+    let summary = &item["configSummary"];
+    assert_eq!(summary["setupMode"], "managed");
+    assert_eq!(item["canSignIn"], true);
+    let home = PathBuf::from(summary["configDir"].as_str().unwrap());
+    assert!(home.starts_with(fixture.profile_path.join("instances/codex")));
+    assert!(!fixture.profile_path.join("tools/codex").exists());
+    let bin = PathBuf::from(summary["command"].as_str().unwrap());
+    assert!(bin.starts_with(fixture.profile_path.join("tools/codex")));
+    for patch in [
+        json!({"setupMode":"existing"}),
+        json!({"binaryPath":"codex"}),
+        json!({"configDir":null}),
+        json!({"env":{"OPENAI_BASE_URL":"local"}}),
+    ] {
+        assert_eq!(
+            call_err(
+                rpc,
+                "agent.configure",
+                Some(json!({"agentId":"codex","instanceId":id,"config":patch}))
+            )
+            .await,
+            ErrorCode::InvalidParams
+        );
+    }
+    // An interrupted installation must fail without invoking a CLI from PATH or starting a login.
+    let incomplete = bin.parent().unwrap().parent().unwrap();
+    fs::create_dir_all(incomplete).unwrap();
+    for _ in 0..2 {
+        let login: AgentAuthStatusResult =
+            call_ok(rpc, "agent.authStart", Some(json!({"instanceId":id}))).await;
+        assert_eq!(login.phase, AgentAuthPhase::Failed);
+        assert_eq!(login.instance_id, id);
+        assert!(login.auth_url.is_none() && login.message.unwrap().contains("准备 Codex 失败"));
+    }
+    let _: Value = call_ok(
+        rpc,
+        "agent.configure",
+        Some(json!({
+            "agentId":"codex","instanceId":id,"config":{"displayName":"工作","enabled":false}
+        })),
+    )
+    .await;
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("auth.json"), "{}").unwrap();
+    let _: Value = call_ok(rpc, "agent.authLogout", Some(json!({"instanceId":id}))).await;
+    assert!(!home.join("auth.json").exists());
+    let _: Value = call_ok(rpc, "agent.delete", Some(json!({"instanceId":id}))).await;
+    assert!(!home.exists());
+    fixture.shutdown().await;
+}

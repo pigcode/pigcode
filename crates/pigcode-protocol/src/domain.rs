@@ -1358,6 +1358,9 @@ pub struct AgentFallbackNotice {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigSummary {
+    /// Desktop only. "managed" uses the host's pinned Codex runtime and a private home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_mode: Option<String>,
     /// External OpenCode server address, never including credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,

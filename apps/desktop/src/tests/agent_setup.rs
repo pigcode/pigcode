@@ -191,6 +191,10 @@ fn add_dialog_shows_featured_before_extensions_and_keeps_the_identity_step() {
     }
     assert!(ui.find("new-instance-provider-kiro").is_none());
     assert!(ui.find("wizard-login-codex").is_some());
+    tap(&mut ui, "wizard-managed-codex");
+    assert!(ui.find("wizard-account-name").is_some() && ui.find("wizard-account-create").is_some());
+    tap(&mut ui, "wizard-back-btn");
+    assert!(ui.find("wizard-account-name").is_none());
     assert!(ui.find("wizard-breadcrumb").is_some());
     tap(&mut ui, "wizard-more-sources-toggle");
     assert!(ui.find("new-instance-provider-kiro").is_some());
@@ -345,4 +349,95 @@ fn editing_an_acp_display_name_keeps_every_literal_argument() {
     };
     assert_eq!(config["launchArgs"], serde_json::json!(args));
     assert!(config.get("configDir").is_none());
+}
+
+#[test]
+fn managed_chatgpt_is_an_explicit_independent_account_and_retries_the_same_create() {
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+    use pigcode_protocol::methods::{AgentCatalogResult, AgentDriver, AgentMutationResult};
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut s = DesktopState::new_live();
+    s.settings.active_host_id = "lab".into();
+    s.attach_host_bridge(bridge);
+    s.open_add_agent_wizard();
+    let BridgeCommand::AgentCatalog {
+        host_id,
+        request_id,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    s.apply_bridge_event(BridgeEvent::AgentCatalogLoaded {
+        host_id: host_id.clone(),
+        request_id,
+        result: Ok(Some(AgentCatalogResult {
+            version: 1,
+            drivers: AgentDriver::ALL
+                .into_iter()
+                .map(AgentDriver::info)
+                .collect(),
+            reserved_instance_ids: vec!["codex".into()],
+        })),
+    });
+    s.settings
+        .new_instance_draft
+        .auth_api_key_edit
+        .replace_text("never-forward");
+    s.open_managed_codex();
+    assert!(rx.try_recv().is_err());
+    s.wizard_go_to_step(AddAgentWizardStep::SelectType);
+    assert!(s.settings.agent_setup.managed.is_none());
+    assert!(rx.try_recv().is_err());
+    s.open_managed_codex();
+    s.settings
+        .agent_setup
+        .managed
+        .as_mut()
+        .unwrap()
+        .name
+        .replace_text("  ");
+    s.create_managed_codex();
+    assert!(rx.try_recv().is_err());
+    s.settings
+        .agent_setup
+        .managed
+        .as_mut()
+        .unwrap()
+        .name
+        .replace_text(" 工作 ");
+    s.create_managed_codex();
+    let BridgeCommand::AgentCreate { params, .. } = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(params.display_name.as_deref(), Some("ChatGPT - 工作"));
+    assert!(uuid::Uuid::parse_str(params.instance_id.strip_prefix("codex_").unwrap()).is_ok());
+    assert_eq!(params.config, serde_json::json!({"setupMode":"managed"}));
+    s.apply_bridge_event(BridgeEvent::AgentCreated {
+        host_id: host_id.clone(),
+        command_id: params.command_id.clone(),
+        result: Err("网络中断".to_string()),
+    });
+    s.create_managed_codex();
+    let BridgeCommand::AgentCreate { params: retry, .. } = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(params.command_id, retry.command_id);
+    assert_eq!(params.instance_id, retry.instance_id);
+    s.apply_bridge_event(BridgeEvent::AgentCreated {
+        host_id,
+        command_id: params.command_id,
+        result: Ok(AgentMutationResult {
+            instance_id: params.instance_id.clone(),
+            visible: true,
+        }),
+    });
+    assert_eq!(
+        s.settings.add_agent_wizard.step,
+        AddAgentWizardStep::Authenticate
+    );
+    let BridgeCommand::AgentAuthStart { instance_id, .. } = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(instance_id, params.instance_id);
+    assert!(rx.try_recv().is_err());
 }

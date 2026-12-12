@@ -707,7 +707,10 @@ pub async fn send_http_request(
     })?
 }
 
-fn resolve_redirect_target(current_url: &Url, location: &str) -> Result<Url, CapabilityInfraError> {
+pub(crate) fn resolve_redirect_target(
+    current_url: &Url,
+    location: &str,
+) -> Result<Url, CapabilityInfraError> {
     let next_url = current_url.join(location).map_err(|err| {
         CapabilityInfraError::Http(format!("invalid redirect location `{location}`: {err}"))
     })?;

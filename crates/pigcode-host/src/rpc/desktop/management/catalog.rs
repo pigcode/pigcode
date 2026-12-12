@@ -1,5 +1,6 @@
 //! Catalog reads never install software, inspect credentials, or probe a CLI.
 use super::{DesktopRpcInner, RpcResult, encode_result, load_stored_instances};
+use crate::agents::codex::managed;
 use pigcode_protocol::methods::{AgentCatalogResult, AgentDriver};
 use std::collections::BTreeSet;
 
@@ -10,7 +11,15 @@ pub(super) fn supported_drivers(inner: &DesktopRpcInner) -> impl Iterator<Item =
 }
 
 pub(crate) fn agent_catalog(inner: &DesktopRpcInner) -> RpcResult {
-    let drivers = supported_drivers(inner).map(AgentDriver::info).collect();
+    let drivers = supported_drivers(inner)
+        .map(|driver| {
+            let mut info = driver.info();
+            if driver.kind == "codex" && !managed::supported() {
+                info.auth_modes.retain(|mode| mode != "managed");
+            }
+            info
+        })
+        .collect();
     let mut reserved = BTreeSet::from(["codex".to_owned(), "claude".to_owned()]);
     reserved.extend(
         load_stored_instances(inner)?
@@ -39,6 +48,11 @@ pub(super) fn invalid(message: impl Into<String>) -> RpcError {
 pub(super) fn explicit_driver(record: &StoredAgentInstanceConfig) -> Option<AgentDriver> {
     AgentDriver::find(record.extra.get("driverKind")?.as_str()?)
         .filter(|driver| driver.adapter == record.agent_id)
+}
+
+pub(super) fn managed_codex(record: &StoredAgentInstanceConfig) -> bool {
+    explicit_driver(record).is_some_and(|driver| driver.kind == "codex")
+        && record.extra.get("setupMode").and_then(Value::as_str) == Some("managed")
 }
 
 pub(super) fn is_default(record: &StoredAgentInstanceConfig) -> bool {
@@ -70,7 +84,7 @@ pub(super) fn validate_config(
             }
             "serverUrl" => driver.kind == "opencode",
             "command" | "liveOnly" => driver.kind == "acpRegistry",
-            "shadowHome" | "useShadowHome" => driver.kind == "codex",
+            "shadowHome" | "useShadowHome" | "setupMode" => driver.kind == "codex",
             "apiKey" => matches!(driver.kind, "codex" | "claudeAgent" | "antigravity"),
             "authMethodId" => matches!(
                 driver.kind,
@@ -156,7 +170,32 @@ pub(crate) async fn agent_create(inner: &DesktopRpcInner, params: Option<Value>)
             validate_config(driver, &config)?;
             match (parsed.source.kind.as_str(), driver.kind) {
                 ("builtin", "acpRegistry") => return Err(invalid("请选择 ACP 来源")),
+                ("builtin", "codex") => match config.get("setupMode").map(Value::as_str) {
+                    Some(Some("managed")) => {
+                        if config.len() != 1 {
+                            return Err(invalid("托管账号只使用主机准备的 Codex 和独立登录目录"));
+                        }
+                        let binary = managed::binary(&inner.deps.profile_dir)
+                            .ok_or_else(|| invalid("此主机暂不支持托管 Codex"))?;
+                        config.insert("binaryPath".into(), json!(binary));
+                        config.insert("isolatedProfile".into(), json!(true));
+                    }
+                    None | Some(Some("existing")) => {
+                        config.insert("setupMode".into(), json!("existing"));
+                    }
+                    _ => return Err(invalid("不支持的 Codex 安装方式")),
+                },
                 ("builtin", "antigravity") => {
+                    if matches!(
+                        config.get("authMethodId").and_then(Value::as_str),
+                        Some("oauth-business" | "agent-platform")
+                    ) && config
+                        .get("gcpProject")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        return Err(invalid("请填写 Google Cloud 项目 ID"));
+                    }
                     config.insert("presetId".into(), json!("antigravity-acp"));
                     config.insert("isolatedProfile".into(), json!(true));
                     config

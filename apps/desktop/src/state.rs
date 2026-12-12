@@ -4017,6 +4017,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: None,
                     args: Vec::new(),
@@ -4098,6 +4099,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: None,
                     args: Vec::new(),
@@ -4172,6 +4174,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: Some("codex".into()),
                     args: Vec::new(),
@@ -4303,6 +4306,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: Some("agy".into()),
                     args: vec!["acp".into()],
@@ -4454,6 +4458,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: Some("opencode".into()),
                     args: vec!["acp".into()],
@@ -4535,6 +4540,7 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: Some("opencode".into()),
                     args: vec!["acp".into()],

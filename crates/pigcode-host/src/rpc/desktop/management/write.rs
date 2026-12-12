@@ -73,12 +73,30 @@ pub(super) fn save(
             ));
         }
     } else {
-        if config_map.contains_key("driverKind") || config_map.contains_key("sourceKind") {
+        if ["driverKind", "sourceKind", "setupMode"]
+            .iter()
+            .any(|field| config_map.contains_key(*field))
+        {
             return Err(catalog::invalid("不能修改实例的类型或来源"));
         }
         if let Some(record) = existing {
             if record.agent_id != agent_id {
                 return Err(catalog::invalid("不能修改实例的执行器"));
+            }
+            if catalog::managed_codex(record)
+                && config_map.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "enabled"
+                            | "displayName"
+                            | "accentColor"
+                            | "defaultModelId"
+                            | "customModels"
+                            | "hiddenModels"
+                    )
+                })
+            {
+                return Err(catalog::invalid("托管账号不能更换启动程序、登录方式或目录"));
             }
             if let Some(driver) = catalog::explicit_driver(record) {
                 catalog::validate_config(driver, config_map)?;

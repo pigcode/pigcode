@@ -289,6 +289,7 @@ pub struct ResolvedInstanceLaunchAuth {
 /// Target metadata passed to [`InstanceAuthManager::start_auth`].
 #[derive(Debug, Clone)]
 pub struct InstanceAuthStartTarget {
+    pub managed_codex: bool,
     pub instance_id: String,
     pub agent_id: String,
     pub provider: InstanceProviderKind,
@@ -753,6 +754,11 @@ impl InstanceAuthManager {
             }
             InstanceProviderKind::Codex => {
                 let is_isolated = input.shadow_home.is_some() || input.config_dir.is_some();
+                if is_isolated {
+                    env_remove.extend(
+                        ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"].map(str::to_owned),
+                    );
+                }
                 let effective_codex_home = if let Some(shadow) = input.shadow_home {
                     let source =
                         input
@@ -1846,7 +1852,23 @@ impl InstanceAuthManager {
         target: InstanceAuthStartTarget,
         on_changed: Option<InstanceAuthChangedCallback>,
     ) -> Result<AgentAuthStatusResult, InstanceAuthError> {
-        let cli_binary = self.resolve_codex_cli(target.binary_path.as_deref())?;
+        let cli_binary = if target.managed_codex {
+            let expected =
+                self.allocate_instance_dir(InstanceProviderKind::Codex, &target.instance_id);
+            if target.config_dir.as_ref() != Some(&expected)
+                || target.shadow_home.is_some()
+                || expected.is_symlink()
+            {
+                return Err(InstanceAuthError::InvalidParams(
+                    "托管 Codex 的账号目录无效".into(),
+                ));
+            }
+            crate::agents::codex::managed::binary(self.profile_dir()).ok_or_else(|| {
+                InstanceAuthError::CliUnavailable("此主机暂不支持托管 Codex".into())
+            })?
+        } else {
+            self.resolve_codex_cli(target.binary_path.as_deref())?
+        };
         if let Some(ref shadow) = target.shadow_home {
             let source = target.config_dir.as_deref().or(self
                 .inner
@@ -1883,7 +1905,14 @@ impl InstanceAuthManager {
             phase: AgentAuthPhase::Starting,
             auth_url: None,
             user_code: None,
-            message: Some("正在启动登录流程…".to_owned()),
+            message: Some(
+                if target.managed_codex {
+                    "正在准备并校验官方 Codex，首次下载可能需要几分钟…"
+                } else {
+                    "正在启动登录流程…"
+                }
+                .to_owned(),
+            ),
             auth_state: Some(AgentAuthState::Unauthenticated),
             auth_summary: None,
         };
@@ -1911,7 +1940,35 @@ impl InstanceAuthManager {
             let mut last_failure = String::new();
             let mut succeeded = false;
 
+            if target.managed_codex {
+                let preparation = tokio::select! {
+                    biased;
+                    _=cancel_rx.changed()=>Ok(()),
+                    result=crate::agents::codex::managed::ensure_installed(manager.profile_dir())=>result,
+                };
+                if let Err(e) = preparation {
+                    last_failure = format!("准备 Codex 失败 · {e}");
+                } else if !*cancel_rx.borrow() {
+                    {
+                        let mut status = task_handle
+                            .status
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        status.message = Some("正在启动 ChatGPT 登录…".into());
+                    }
+                    task_handle
+                        .update_tx
+                        .send_modify(|n| *n = n.wrapping_add(1));
+                    if let Some(cb) = on_changed.as_ref() {
+                        cb(&target.instance_id);
+                    }
+                }
+            }
+            let installation_failed = !last_failure.is_empty();
             for (idx, args) in attempts.iter().enumerate() {
+                if installation_failed {
+                    break;
+                }
                 if *cancel_rx.borrow() {
                     break;
                 }
@@ -2110,6 +2167,7 @@ impl InstanceAuthManager {
                     cmd.env("CODEX_HOME", home);
                 }
                 cmd.env_remove("OPENAI_API_KEY");
+                cmd.env_remove("CODEX_API_KEY");
                 cmd.env_remove("OPENAI_BASE_URL");
             }
             InstanceProviderKind::GrokBuild => {
@@ -2368,6 +2426,7 @@ impl InstanceAuthManager {
                     cmd.env("CODEX_HOME", home);
                 }
                 cmd.env_remove("OPENAI_API_KEY");
+                cmd.env_remove("CODEX_API_KEY");
                 cmd.env_remove("OPENAI_BASE_URL");
                 if let Some(path) = self.inner.effective_path.as_ref().filter(|p| !p.is_empty()) {
                     cmd.env("PATH", path);

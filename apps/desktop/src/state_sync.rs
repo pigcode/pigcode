@@ -10907,6 +10907,7 @@ impl DesktopState {
                 default_model_id,
                 models,
                 config_summary: Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: Some(cmd),
                     args,
@@ -11107,7 +11108,8 @@ impl DesktopState {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for agent in &self.settings.agents {
-            let can_update = agent.installed
+            let can_update = !agent.managed_codex()
+                && agent.installed
                 && agent.version_info.as_ref().is_some_and(|vi| {
                     vi.status == AgentVersionStatus::UpdateAvailable && vi.can_update
                 });
@@ -12869,6 +12871,9 @@ impl DesktopState {
             AddAgentWizardStep::Authenticate => 3,
         };
         if rank(target) < rank(self.settings.add_agent_wizard.step) {
+            if target == AddAgentWizardStep::SelectType {
+                self.settings.agent_setup.managed = None;
+            }
             if target == AddAgentWizardStep::SelectType
                 && matches!(
                     self.settings.new_instance_draft.provider,
@@ -13222,7 +13227,7 @@ impl DesktopState {
             self.settings.agent_detail.error = Some("显示名称不能为空".into());
             return;
         }
-        if agent.uses_legacy_slot(self.settings.agent_setup.legacy) {
+        if agent.managed_codex() || agent.uses_legacy_slot(self.settings.agent_setup.legacy) {
             if !self.live_mode {
                 if let Some(agent) = self
                     .settings
@@ -13343,6 +13348,7 @@ impl DesktopState {
                 let prev_gcp_project = slot.gcp_project.clone();
                 let prev_gcp_location = slot.gcp_location.clone();
                 slot.config_summary = Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: (!command.is_empty()).then_some(command),
                     args,
@@ -15266,6 +15272,7 @@ impl DesktopState {
                 default_model_id,
                 models,
                 config_summary: Some(AgentConfigSummary {
+                    setup_mode: None,
                     server_url: None,
                     command: (!binary_path.is_empty()).then_some(binary_path),
                     args,
@@ -15359,6 +15366,9 @@ impl DesktopState {
                 .shadow_home_edit
                 .text
                 .trim();
+            if provider == MultiInstanceProvider::Codex {
+                cfg.insert("setupMode".into(), serde_json::json!("existing"));
+            }
             if provider == MultiInstanceProvider::Codex && !shadow.is_empty() {
                 cfg.insert("shadowHome".into(), serde_json::json!(shadow));
             }
@@ -15766,7 +15776,7 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
             }
         })
         .collect();
-    let install_hint = (!opt.available).then(|| {
+    let install_hint = (opt.enabled && !opt.available).then(|| {
         opt.status_message
             .clone()
             .unwrap_or_else(|| match opt.agent_id.as_str() {

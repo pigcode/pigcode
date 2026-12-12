@@ -2795,6 +2795,15 @@ fn scene_opencode_server_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_managed_codex_light(s: &mut DesktopState) {
+    scene_wizard_step1_select_light(s);
+    s.open_managed_codex();
+}
+fn scene_managed_codex_dark(s: &mut DesktopState) {
+    scene_managed_codex_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
 fn scene_enterprise_setup_dark(s: &mut DesktopState) {
     scene_wizard_step3_auth_dark(s);
     s.settings.new_instance_draft.antigravity_auth_mode =
@@ -3848,6 +3857,8 @@ fn main() {
         ("opencode-server-light", scene_opencode_server_light),
         ("opencode-server-dark", scene_opencode_server_dark),
         ("agent-full-width-light", scene_agent_full_width_light),
+        ("agent-managed-codex-light", scene_managed_codex_light),
+        ("agent-managed-codex-dark", scene_managed_codex_dark),
         ("agent-enterprise-dark", scene_enterprise_setup_dark),
         ("agent-local-command-dark", scene_local_command_dark),
         ("t3mi-add-instance-dark", scene_t3mi_add_instance_dark),

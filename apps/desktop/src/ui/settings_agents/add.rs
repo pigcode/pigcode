@@ -300,6 +300,15 @@ pub(super) fn select(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
             DesktopState::wizard_confirm_local_acp,
         ));
     } else if can_configure && selected == Provider::Codex {
+        if setup.supports_managed_codex() {
+            footer = footer.flex_wrap().child(quiet_text_btn(
+                "wizard-managed-codex",
+                "改用 ChatGPT 账号",
+                t.text_secondary,
+                t,
+                DesktopState::open_managed_codex,
+            ));
+        }
         footer = footer
             .child(pill_secondary_btn(
                 "wizard-next-btn",
@@ -323,6 +332,130 @@ pub(super) fn select(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
             DesktopState::wizard_confirm_agent_type,
         ));
     }
+    (body, footer)
+}
+
+pub(super) fn managed_account(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
+    let draft = state
+        .settings
+        .agent_setup
+        .managed
+        .as_ref()
+        .expect("managed account route");
+    let field = el()
+        .w(216.)
+        .h(32.)
+        .px(10.)
+        .radius(8.)
+        .center_y()
+        .fill(t.content_bg)
+        .border(0.5, t.control_border)
+        .child(
+            TextInput::new(&draft.name)
+                .plain()
+                .label("账号名称")
+                .placeholder("个人或工作")
+                .text_style(t.ty_caption)
+                .height(26.)
+                .width(None)
+                .on_edit(|s: &mut DesktopState| {
+                    &mut s
+                        .settings
+                        .agent_setup
+                        .managed
+                        .as_mut()
+                        .expect("active account")
+                        .name
+                })
+                .on_change(|s: &mut DesktopState, _: &mut Tx| {
+                    s.settings.new_instance_draft.error = None
+                })
+                .on_key(|s: &mut DesktopState, ev: &KeyEvent, _: &mut Tx| {
+                    if ev.key == Key::Enter
+                        && !ev.mods.shift
+                        && s.settings
+                            .agent_setup
+                            .managed
+                            .as_ref()
+                            .is_some_and(|a| !a.name.is_composing())
+                    {
+                        s.create_managed_codex();
+                        return true;
+                    }
+                    false
+                })
+                .build(&t.kit)
+                .key("wizard-account-name"),
+        );
+    let mut body = col()
+        .key("wizard-account")
+        .w_full()
+        .gap(12.)
+        .child(
+            text("添加 ChatGPT 账号")
+                .font(t.ty_ui_medium)
+                .color(t.text_primary),
+        )
+        .child(settings_group_card(
+            col()
+                .w_full()
+                .child(settings_flat_row(
+                    "账号名称",
+                    "用于区分多个 ChatGPT 账号",
+                    field,
+                    t,
+                ))
+                .child(hairline(t.hairline).w_full())
+                .child(settings_flat_row(
+                    "显示名称",
+                    "添加后仍可修改",
+                    text(format!("ChatGPT - {}", draft.name.text.trim()))
+                        .max_w(240.)
+                        .truncate()
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                    t,
+                )),
+            t,
+        ))
+        .child(
+            text("首次登录需下载并校验约 200 MB 的官方 Codex。账号独立保存，不影响终端中的登录。")
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    if let Some(error) = &state.settings.new_instance_draft.error {
+        body = body.child(
+            text(error.clone())
+                .font(t.ty_caption)
+                .color(t.danger)
+                .wrap(),
+        );
+    }
+    let mut footer = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(quiet_text_btn(
+            "wizard-back-btn",
+            "上一步",
+            t.text_secondary,
+            t,
+            |s| s.wizard_go_to_step(AddAgentWizardStep::SelectType),
+        ))
+        .child(el().grow(1.));
+    footer = footer.child(if state.settings.add_agent_wizard.awaiting_creation {
+        text("正在添加账号…")
+            .font(t.ty_caption)
+            .color(t.text_secondary)
+    } else {
+        pill_primary_btn(
+            "wizard-account-create",
+            "添加并登录",
+            t,
+            DesktopState::create_managed_codex,
+        )
+    });
     (body, footer)
 }
 

@@ -53,6 +53,16 @@ pub struct ResolvedCodexBinary {
 /// 2. `PIGCODE_CODEX_PATH` environment variable
 /// 3. `codex` searched across `effective_path` / `PATH`
 pub fn resolve_codex_binary(config: &AgentLaunchConfig) -> Result<ResolvedCodexBinary, AgentError> {
+    if config.extra.get("setupMode").and_then(Value::as_str) == Some("managed") {
+        let path = config
+            .profile_dir
+            .as_deref()
+            .and_then(|dir| super::managed::installed_binary(dir).ok())
+            .ok_or_else(|| AgentError::Unavailable {
+                message: "托管 Codex 尚未就绪，请在当前实例中登录".to_owned(),
+            })?;
+        return Ok(ResolvedCodexBinary { path });
+    }
     if let Some(explicit) = config
         .binary_path
         .as_deref()
