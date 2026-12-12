@@ -1190,9 +1190,9 @@ void main() {
       },
     );
 
-    test(
+    testWidgets(
       'auto-resurfaces snoozed NeedsYou items on snooze expiry via cancellable timer',
-      () async {
+      (tester) async {
         final store = InMemorySecureStore();
         final hostKey = await testHostKeyPair(seedByte: 99);
         final hostId = await hostKey.fingerprintHex();
@@ -1202,7 +1202,7 @@ void main() {
           hostId: hostId,
           name: 'Timer Bot',
         );
-        late DateTime startWall;
+        DateTime now() => tester.binding.clock.now().toUtc();
         late BotItemSummary snoozedItem;
 
         transport.onRequest = (req, t) {
@@ -1234,6 +1234,24 @@ void main() {
                   items: <BotItemSummary>[snoozedItem],
                 ).toJson(),
               );
+            case RpcMethods.botConnectorPairingList:
+              t.respondSuccess(
+                req.id,
+                const BotConnectorPairingListResult(requests: []).toJson(),
+              );
+            case RpcMethods.botChannelList:
+              t.respondSuccess(
+                req.id,
+                const BotChannelListResult(channels: []).toJson(),
+              );
+            case RpcMethods.botLearningList:
+              t.respondSuccess(
+                req.id,
+                const BotLearningListResult(
+                  forgottenCount: 0,
+                  proposals: [],
+                ).toJson(),
+              );
           }
         };
 
@@ -1244,7 +1262,7 @@ void main() {
           overrides: <Override>[
             secureStoreProvider.overrideWithValue(store),
             connectionDriverFactoryProvider.overrideWithValue(factory),
-            clockProvider.overrideWithValue(() => DateTime.now().toUtc()),
+            clockProvider.overrideWithValue(now),
           ],
         );
         addTearDown(container.dispose);
@@ -1259,8 +1277,7 @@ void main() {
               relayToken: 'tok-timer',
             );
 
-        startWall = DateTime.now().toUtc();
-        final snoozeDeadline = startWall.add(const Duration(milliseconds: 120));
+        final snoozeDeadline = now().add(const Duration(milliseconds: 120));
         snoozedItem = _buildItem(
           id: 'item_timer_1',
           botId: bot.id,
@@ -1276,22 +1293,23 @@ void main() {
           (prev, next) => ticks.add(next),
         );
 
-        await container.read(connectionProvider.notifier).connectToHost(hostId);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        final connecting = container
+            .read(connectionProvider.notifier)
+            .connectToHost(hostId);
+        await tester.pump();
+        await connecting;
+        await tester.pump();
+        expect(container.read(botsProvider).items.single.id, 'item_timer_1');
 
-        expect(
-          container.read(botsProvider).needsYouCount(startWall),
-          equals(0),
-        );
-
-        // Wait past snoozeDeadline -> _snoozeTimer fires and increments snoozeTick.
-        await Future<void>.delayed(const Duration(milliseconds: 220));
-        final afterNow = DateTime.now().toUtc();
-        expect(ticks, isNotEmpty);
-        expect(
-          container.read(botsProvider).snoozeTick,
-          greaterThanOrEqualTo(1),
-        );
+        // The deadline starts before connecting. Advance the scheduler and
+        // the injected clock together so a loaded runner cannot skip the timer.
+        await tester.pump(const Duration(milliseconds: 119));
+        expect(ticks, isEmpty);
+        expect(container.read(botsProvider).needsYouCount(now()), 0);
+        await tester.pump(const Duration(milliseconds: 1));
+        final afterNow = now();
+        expect(ticks, [1]);
+        expect(container.read(botsProvider).snoozeTick, 1);
         expect(container.read(botsProvider).needsYouCount(afterNow), equals(1));
         expect(
           container.read(botsProvider).activeNeedsYouItems(afterNow).single.id,
