@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
+import '../../app/empty_state.dart';
 import '../../app/theme.dart';
 import '../../core/agent_accent_badge.dart';
 import '../../core/formatters.dart';
@@ -209,7 +210,17 @@ class SidebarPage extends ConsumerWidget {
         ],
       ),
       body: activeHost == null
-          ? _NoHostSelectedView(onGoHosts: onNavigateToHosts)
+          ? PigcodeEmptyState(
+              icon: Icons.devices_rounded,
+              title: profiles.hosts.isEmpty ? '连接你的第一台主机' : '选择要连接的主机',
+              message: '连接后就能在手机上查看会话和处理审批。',
+              action: onNavigateToHosts == null
+                  ? null
+                  : FilledButton(
+                      onPressed: onNavigateToHosts,
+                      child: const Text('前往主机'),
+                    ),
+            )
           : _buildContent(
               context,
               ref,
@@ -1246,51 +1257,6 @@ class _HostSwitcherSheet extends StatelessWidget {
             if (isActive) ...<Widget>[
               const SizedBox(width: 8),
               Icon(Icons.check_rounded, size: 17, color: c.textPrimary),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _NoHostSelectedView extends StatelessWidget {
-  const _NoHostSelectedView({required this.onGoHosts});
-
-  final VoidCallback? onGoHosts;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = PigcodeColors.of(context);
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(Icons.link_off_rounded, size: 36, color: c.textMuted),
-            const SizedBox(height: 14),
-            Text(
-              '尚未选择已配对主机',
-              style: TextStyle(
-                fontSize: 15.5,
-                fontWeight: FontWeight.w500,
-                color: c.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '请先在「主机」页面配对并连接一台 Pigcode 主机。',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 13.5,
-                height: 1.45,
-                color: c.textSecondary,
-              ),
-            ),
-            if (onGoHosts != null) ...<Widget>[
-              const SizedBox(height: 18),
-              FilledButton(onPressed: onGoHosts, child: const Text('前往主机页面')),
             ],
           ],
         ),

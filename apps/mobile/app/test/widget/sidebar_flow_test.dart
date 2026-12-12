@@ -10,6 +10,36 @@ import '../helpers/test_fixtures.dart';
 
 void main() {
   group('Sidebar & New Thread widget flows', () {
+    testWidgets('手机横屏大字号时可以滚动到主机入口', (tester) async {
+      var opened = false;
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(568, 320);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+          ],
+          child: MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: const TextScaler.linear(1.6)),
+              child: child!,
+            ),
+            home: SidebarPage(onNavigateToHosts: () => opened = true),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('连接你的第一台主机'), findsOneWidget);
+      await tester.ensureVisible(find.text('前往主机'));
+      await tester.tap(find.text('前往主机'));
+      await tester.pumpAndSettle();
+      expect(opened, isTrue);
+    });
+
     testWidgets(
       'groups threads by project without leaking rootPath, toggles pin/archive, and creates a new thread',
       (tester) async {

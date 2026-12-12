@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
+import '../../app/empty_state.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/providers.dart';
@@ -112,7 +113,23 @@ class HostListPage extends ConsumerWidget {
                     ),
                   ),
                 if (profiles.hosts.isEmpty)
-                  _EmptyHostsView(onPair: () => _openPairing(context))
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 50),
+                    child: PigcodeEmptyState(
+                      icon: Icons.dns_outlined,
+                      title: '尚未配对任何主机',
+                      message: '在电脑端打开「设置 → 手机端」，\n用手机扫描二维码或粘贴配对 JSON。',
+                      action: FilledButton.icon(
+                        key: const ValueKey<String>('empty-hosts-pair-button'),
+                        onPressed: () => _openPairing(context),
+                        icon: const Icon(
+                          Icons.phonelink_setup_rounded,
+                          size: 17,
+                        ),
+                        label: const Text('配对主机（扫码 / JSON）'),
+                      ),
+                    ),
+                  )
                 else ...<Widget>[
                   PigcodeSectionHeader(
                     title: '已配对主机（${profiles.hosts.length}）',
@@ -402,51 +419,6 @@ class _RevokedAlertBanner extends StatelessWidget {
                 child: const Text('重新扫码配对', style: TextStyle(fontSize: 12.5)),
               ),
             ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _EmptyHostsView extends StatelessWidget {
-  const _EmptyHostsView({required this.onPair});
-
-  final VoidCallback onPair;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = PigcodeColors.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 72, horizontal: 32),
-      child: Column(
-        children: <Widget>[
-          Icon(Icons.dns_outlined, size: 38, color: c.textMuted),
-          const SizedBox(height: 14),
-          Text(
-            '尚未配对任何主机',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w500,
-              color: c.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            '在桌面端或远程主机上发起手机端配对，可通过扫描二维码或粘贴配对 JSON 建立 Noise IK 端到端加密通道。',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 13.5,
-              height: 1.5,
-              color: c.textSecondary,
-            ),
-          ),
-          const SizedBox(height: 22),
-          FilledButton.icon(
-            key: const ValueKey<String>('empty-hosts-pair-button'),
-            onPressed: onPair,
-            icon: const Icon(Icons.phonelink_setup_rounded, size: 17),
-            label: const Text('配对主机（扫码 / JSON）'),
           ),
         ],
       ),

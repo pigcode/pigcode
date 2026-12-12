@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
+import '../../app/empty_state.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/providers.dart';
@@ -221,7 +222,18 @@ class BotsPage extends ConsumerWidget {
         ],
       ),
       body: activeHost == null && inbox.isEmpty
-          ? _NoHostBotsView(onGoHosts: onNavigateToHosts)
+          ? PigcodeEmptyState(
+              icon: Icons.smart_toy_outlined,
+              title: '尚未连接任何主机',
+              message: '连接主机后就能查看 Bot 的待办和例程。',
+              action: onNavigateToHosts == null
+                  ? null
+                  : FilledButton(
+                      key: const ValueKey<String>('bots-go-hosts-button'),
+                      onPressed: onNavigateToHosts,
+                      child: const Text('前往主机'),
+                    ),
+            )
           : _buildBody(
               context,
               ref,
@@ -3613,55 +3625,6 @@ class _InlineErrorBanner extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _NoHostBotsView extends StatelessWidget {
-  const _NoHostBotsView({this.onGoHosts});
-
-  final VoidCallback? onGoHosts;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = PigcodeColors.of(context);
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(Icons.smart_toy_outlined, size: 38, color: c.textMuted),
-            const SizedBox(height: 14),
-            Text(
-              '尚未连接任何主机',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w500,
-                color: c.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '配对并连接主机后，即可在此处理 Bot 待办决策与例程。',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 13,
-                height: 1.45,
-                color: c.textSecondary,
-              ),
-            ),
-            if (onGoHosts != null) ...<Widget>[
-              const SizedBox(height: 18),
-              FilledButton(
-                key: const ValueKey<String>('bots-go-hosts-button'),
-                onPressed: onGoHosts,
-                child: const Text('前往主机'),
-              ),
-            ],
-          ],
-        ),
       ),
     );
   }

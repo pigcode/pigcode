@@ -160,6 +160,29 @@ List<ThreadEvent> _buildMultiWaveEvents({
 
 void main() {
   group('Pigcode Mobile Design System & Two-Layer Timeline', () {
+    test('浅深色主题的状态说明和输入提示在常用背景上保持清晰', () {
+      double contrast(Color ink, Color background) {
+        final a = ink.computeLuminance() + 0.05;
+        final b = background.computeLuminance() + 0.05;
+        return a > b ? a / b : b / a;
+      }
+
+      for (final colors in [PigcodeColors.light, PigcodeColors.dark]) {
+        for (final surface in [
+          colors.canvas,
+          colors.field,
+          colors.elevated,
+          Color.alphaBlend(colors.selected, colors.field),
+        ]) {
+          final muted = contrast(colors.textMuted, surface);
+          final secondary = contrast(colors.textSecondary, surface);
+          expect(muted, greaterThanOrEqualTo(4.5), reason: '$surface');
+          expect(secondary, greaterThan(muted));
+          expect(contrast(colors.textBody, surface), greaterThan(secondary));
+        }
+      }
+    });
+
     test('light and dark themes enforce exact Graphite Monochrome tokens', () {
       final light = PigcodeTheme.light();
       final dark = PigcodeTheme.dark();
