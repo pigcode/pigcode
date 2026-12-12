@@ -356,9 +356,42 @@ void main() {
           lessThanOrEqualTo(tester.getTopLeft(composer).dy),
         );
         expect(tester.getBottomLeft(composer).dy, lessThanOrEqualTo(366));
+        final notes = find.byKey(
+          const ValueKey<String>('question-input-q-single'),
+        );
+        await tester.enterText(notes, '保留选项说明');
+        // Rotate with the keyboard open. A five-line draft must scroll inside
+        // the field without pushing the send control underneath the keyboard.
+        const draft = '一\n二\n三\n四\n五';
+        await tester.enterText(composer, draft);
+        tester.view.physicalSize = const Size(667, 375);
+        tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        final send = find.byKey(const ValueKey<String>('thread-send-button'));
+        expect(tester.getBottomLeft(send).dy, lessThanOrEqualTo(175));
+        expect(tester.getTopLeft(send).dy, greaterThanOrEqualTo(56));
+        final reveal = find.byKey(
+          const ValueKey<String>('thread-show-pending'),
+        );
+        expect(reveal, findsOneWidget);
+        expect(
+          tester.getBottomLeft(reveal).dy,
+          lessThanOrEqualTo(tester.getTopLeft(composer).dy),
+        );
+        expect(tester.widget<TextField>(composer).controller?.text, draft);
+        await tester.tap(reveal);
         tester.view.resetViewInsets();
+        await tester.pumpAndSettle();
+        expect(reveal, findsNothing);
+        expect(tester.getSize(dock).height, greaterThan(0));
+        expect(tester.widget<TextField>(notes).controller?.text, '保留选项说明');
         tester.view.resetPhysicalSize();
         tester.view.resetDevicePixelRatio();
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(composer).controller?.text, draft);
+        await tester.enterText(composer, '');
+        await tester.enterText(notes, '');
         await tester.pumpAndSettle();
 
         // Select single-choice option.

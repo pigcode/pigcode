@@ -456,65 +456,98 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
             ),
           ],
         ),
-        body: Column(
-          children: <Widget>[
-            if (threadState.errorMessage != null && !showSyncError)
-              _InlineAlertStrip(
-                message: threadState.errorMessage!,
-                isError: true,
-                onRetry: onRetry,
-              ),
-            if (approvalState.errorMessage != null)
-              _InlineAlertStrip(
-                message: approvalState.errorMessage!,
-                isError: true,
-                onClose: () =>
-                    ref.read(approvalProvider.notifier).clearFeedback(),
-              )
-            else if (approvalState.lastFeedback != null)
-              _InlineAlertStrip(
-                message: approvalState.lastFeedback!,
-                isError: false,
-                onClose: () =>
-                    ref.read(approvalProvider.notifier).clearFeedback(),
-              ),
-            Expanded(
-              child: showSyncError
-                  ? PigcodeEmptyState(
-                      icon: Icons.sync_problem_rounded,
-                      title: '会话尚未同步',
-                      message: threadState.errorMessage!,
-                      action: onRetry == null
-                          ? null
-                          : FilledButton.icon(
-                              onPressed: onRetry,
-                              icon: const Icon(Icons.refresh_rounded, size: 17),
-                              label: const Text('重新同步'),
-                            ),
-                    )
-                  : _buildConversation(
-                      context,
-                      threadState: threadState,
-                      approvalState: approvalState,
-                      pendingRequests: pendingRequests,
-                      canCompose: canCompose && !isArchived,
+        body: LayoutBuilder(
+          builder: (context, space) {
+            final notices = <Widget>[
+              if (threadState.errorMessage != null && !showSyncError)
+                _InlineAlertStrip(
+                  message: threadState.errorMessage!,
+                  isError: true,
+                  onRetry: onRetry,
+                ),
+              if (approvalState.errorMessage != null)
+                _InlineAlertStrip(
+                  message: approvalState.errorMessage!,
+                  isError: true,
+                  onClose: () =>
+                      ref.read(approvalProvider.notifier).clearFeedback(),
+                )
+              else if (approvalState.lastFeedback != null)
+                _InlineAlertStrip(
+                  message: approvalState.lastFeedback!,
+                  isError: false,
+                  onClose: () =>
+                      ref.read(approvalProvider.notifier).clearFeedback(),
+                ),
+            ];
+            // The scaffold has already subtracted the app bar and keyboard.
+            // Reserve space for the conversation even on a short landscape
+            // screen with a multi-line draft, attachments and feedback.
+            final footerLimits = BoxConstraints(
+              maxHeight: space.maxHeight * 0.65,
+            );
+            return Column(
+              children: [
+                if (notices.isNotEmpty)
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: space.maxHeight * 0.25,
                     ),
-            ),
-            if (isArchived)
-              _buildArchivedReadOnlyBar(
-                context,
-                botTask: botTask,
-                isArchivedTopic: isArchivedTopic,
-                isConnected: connection.isReady,
-                isRestoring: isRestoring,
-              )
-            else if (canCompose)
-              _buildComposer(
-                context,
-                threadState: threadState,
-                isConnected: connection.isReady,
-              ),
-          ],
+                    child: SingleChildScrollView(
+                      primary: false,
+                      child: Column(children: notices),
+                    ),
+                  ),
+                Expanded(
+                  child: showSyncError
+                      ? PigcodeEmptyState(
+                          icon: Icons.sync_problem_rounded,
+                          title: '会话尚未同步',
+                          message: threadState.errorMessage!,
+                          action: onRetry == null
+                              ? null
+                              : FilledButton.icon(
+                                  onPressed: onRetry,
+                                  icon: const Icon(
+                                    Icons.refresh_rounded,
+                                    size: 17,
+                                  ),
+                                  label: const Text('重新同步'),
+                                ),
+                        )
+                      : _buildConversation(
+                          context,
+                          threadState: threadState,
+                          approvalState: approvalState,
+                          pendingRequests: pendingRequests,
+                          canCompose: canCompose && !isArchived,
+                        ),
+                ),
+                if (isArchived || canCompose)
+                  ConstrainedBox(
+                    constraints: footerLimits,
+                    child: SingleChildScrollView(
+                      primary: false,
+                      reverse: true,
+                      child: isArchived
+                          ? _buildArchivedReadOnlyBar(
+                              context,
+                              botTask: botTask,
+                              isArchivedTopic: isArchivedTopic,
+                              isConnected: connection.isReady,
+                              isRestoring: isRestoring,
+                            )
+                          : _buildComposer(
+                              context,
+                              inputLimits: footerLimits,
+                              threadState: threadState,
+                              isConnected: connection.isReady,
+                            ),
+                    ),
+                  ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -642,7 +675,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
         final dockHeight = (MediaQuery.sizeOf(context).height * 0.52)
             .clamp(0.0, space.maxHeight * 0.8)
             .toDouble();
-        return Column(
+        final conversation = Column(
           children: [
             Expanded(child: timeline),
             if (pendingRequests.isNotEmpty)
@@ -651,6 +684,29 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
                 maxDockHeight: dockHeight,
                 approvalState: approvalState,
                 pendingRequests: pendingRequests,
+              ),
+          ],
+        );
+        // In landscape there may only be room for a single action above
+        // the keyboard. Keep the forms mounted so unfinished answers survive.
+        final compact =
+            _composerFocused &&
+            pendingRequests.isNotEmpty &&
+            space.maxHeight < 96;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Offstage(offstage: compact, child: conversation),
+            if (compact)
+              TextButton.icon(
+                key: const ValueKey<String>('thread-show-pending'),
+                onPressed: _composerFocusNode.unfocus,
+                icon: const Icon(Icons.keyboard_hide_outlined, size: 17),
+                label: Text(
+                  pendingRequests.first.kind == PendingRequestKind.question
+                      ? '收起键盘，查看提问'
+                      : '收起键盘，查看审批',
+                ),
               ),
           ],
         );
@@ -824,6 +880,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
 
   Widget _buildComposer(
     BuildContext context, {
+    required BoxConstraints inputLimits,
     required ThreadViewState threadState,
     required bool isConnected,
   }) {
@@ -862,7 +919,8 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
               attachments: _stagedAttachments,
               onRemove: _removeStagedAttachment,
             ),
-          Padding(
+          Container(
+            constraints: inputLimits,
             padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 140),
