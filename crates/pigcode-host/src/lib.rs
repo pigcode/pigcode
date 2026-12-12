@@ -586,6 +586,9 @@ impl HostRuntime {
         registry.register(Arc::new(agents::pi::PiAdapter::with_process_tree(
             process_tree.clone(),
         )));
+        registry.register(Arc::new(agents::muse::MuseAdapter::with_process_tree(
+            process_tree.clone(),
+        )));
         for extra in options.extra_adapters {
             registry.register(extra);
         }

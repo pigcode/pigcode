@@ -115,6 +115,9 @@ async fn open_code_mock(
                         } else {
                             match path.strip_prefix("/prefix").unwrap_or("") {
                                 "/api/info" if v2=>json!({"version":"2.5.1"}).to_string(),
+                                "/api/model" if log.lock().unwrap().iter().filter(|(request,_)|request.ends_with("/api/model")).count()==1 => {
+                                    status=503;String::new()
+                                }
                                 "/api/model" if v2=>json!({"data":[{"id":"demo","name":"Demo","providerID":"qa","limit":{"context":8192},"enabled":true},{"id":"hidden","providerID":"qa","enabled":false}]}).to_string(),
                                 "/api/session" if v2=>json!({"data":{"id":"ses_demo"}}).to_string(),
                                 "/api/session/ses_demo/prompt"=>json!({"data":{"id":"msg_q"}}).to_string(),
@@ -617,5 +620,75 @@ impl AgentInteractionHandler for DenyTool {
         _: QuestionRequest,
     ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>> {
         Box::pin(async { Ok(QuestionResolution::cancelled("declined")) })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "set PIGCODE_TEST_MUSE_BIN to an official Muse Code CLI with the echo provider"]
+async fn real_muse_msp_streams_and_resumes_offline_with_echo_provider() {
+    use pigcode_host::agents::muse::MuseAdapter;
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let script = root.path().join("muse-offline");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exec "$MUSE_TEST_BINARY" "$@"; fi
+exec "$MUSE_TEST_BINARY" "$@" --provider echo
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = AgentLaunchConfig {
+        instance_id: Some("muse_work".into()),
+        binary_path: Some(script),
+        profile_dir: Some(root.path().into()),
+        ..Default::default()
+    };
+    config.env_remove = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|s| !matches!(s.as_str(), "PATH" | "TMPDIR" | "SystemRoot" | "SYSTEMROOT"))
+        .collect();
+    config.env.insert(
+        "MUSE_TEST_BINARY".into(),
+        std::env::var("PIGCODE_TEST_MUSE_BIN").unwrap(),
+    );
+    config
+        .env
+        .insert("HOME".into(), home.to_string_lossy().into_owned());
+    config.env.insert(
+        "MUSE_HOME".into(),
+        home.join("muse").to_string_lossy().into_owned(),
+    );
+    config.env.insert("DO_NOT_TRACK".into(), "1".into());
+    let adapter = MuseAdapter::default();
+    let status = adapter.detect(&config).await.unwrap();
+    assert!(status.available);
+    let _models = adapter.list_models(&config).await.unwrap();
+    let mut req = session(config, &cwd);
+    req.policy.model_id = None;
+    for index in 0..2 {
+        let handle = adapter.create_session(req.clone()).await.unwrap();
+        if index == 1 {
+            assert_eq!(handle.native_session_id, req.resume_native_session_id);
+        }
+        assert!(handle.native_session_id.is_some());
+        let (_cancel, signal) = CancelSignal::channel();
+        let mut call = turn(&req, handle.session_id.clone(), signal);
+        call.prompt = format!("hello{index}");
+        let sink = Arc::new(Recorder::default());
+        let reply = tokio::time::timeout(Duration::from_secs(12), adapter.send(call, sink.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.final_text, Some(format!("echo: hello{index}")));
+        assert!(sink.0.lock().unwrap().iter().any(|event|matches!(event,AgentEvent::Delta{kind:DeltaKind::Text,delta,..}if delta.contains("hello"))));
+        req.resume_native_session_id = handle.native_session_id;
+        adapter.dispose(&handle.session_id).await.unwrap();
     }
 }

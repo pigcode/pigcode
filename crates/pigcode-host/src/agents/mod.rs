@@ -64,3 +64,5 @@ pub mod opencode;
 mod runtime;
 
 pub mod pi;
+
+pub mod muse;
