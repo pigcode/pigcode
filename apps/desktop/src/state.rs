@@ -2526,7 +2526,7 @@ impl MultiInstanceProvider {
             Self::Muse => "muse",
             Self::Kiro => "kiro-cli",
             Self::Fx => "fx",
-            Self::GrokBuild => "agent",
+            Self::GrokBuild => "node",
             Self::Acp => "可执行文件",
 
             Self::Codex => "留空使用默认 codex",

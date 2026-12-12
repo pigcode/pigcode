@@ -170,6 +170,7 @@ pub enum InstanceProviderKind {
     Claude,
     Codex,
     OpenCode,
+    GrokBuild,
     Antigravity,
     Other,
 }
@@ -183,6 +184,7 @@ impl InstanceProviderKind {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Antigravity => "antigravity",
+            Self::GrokBuild => "cursor",
             Self::Other => "custom",
         }
     }
@@ -897,6 +899,39 @@ impl InstanceAuthManager {
                     can_sign_out: false,
                 }
             }
+            InstanceProviderKind::GrokBuild => {
+                let dir = self.allocate_instance_dir(provider, input.instance_id);
+                ensure_private_dir(&dir)?;
+                let file = dir.join(".cursor/sdk/auth.json");
+                auth_files_for_fp.push(file.clone());
+                env_remove.push("CURSOR_API_KEY".into());
+                env.extend(user_env);
+                let api_key = env
+                    .get("CURSOR_API_KEY")
+                    .is_some_and(|v| !v.trim().is_empty());
+                let signed = is_non_empty_file(&file);
+                InstanceAuthInspection {
+                    auth_state: if api_key {
+                        AgentAuthState::Configured
+                    } else if signed {
+                        AgentAuthState::Authenticated
+                    } else {
+                        AgentAuthState::Unauthenticated
+                    },
+                    auth_summary: Some(
+                        if api_key {
+                            "Grok Build · 实例密钥"
+                        } else if signed {
+                            "Grok Build · 独立登录"
+                        } else {
+                            "尚未登录 Grok Build"
+                        }
+                        .into(),
+                    ),
+                    can_sign_in: !api_key,
+                    can_sign_out: !api_key && signed,
+                }
+            }
             InstanceProviderKind::Other => {
                 env.extend(user_env);
                 if input.agent_id == "pi"
@@ -1047,6 +1082,19 @@ impl InstanceAuthManager {
                 }
                 base
             }
+            InstanceProviderKind::GrokBuild if base.auth_state != AgentAuthState::Configured => {
+                if let Some(status) = claude_auth
+                    && !status.logged_in
+                {
+                    return InstanceAuthInspection {
+                        auth_state: AgentAuthState::Unauthenticated,
+                        auth_summary: Some("请登录 Grok Build".into()),
+                        can_sign_in: true,
+                        can_sign_out: false,
+                    };
+                }
+                base
+            }
             _ => base,
         }
     }
@@ -1066,6 +1114,19 @@ impl InstanceAuthManager {
             }
             InstanceProviderKind::Claude => self.start_claude_auth(target, on_changed).await,
             InstanceProviderKind::Codex => self.start_codex_auth(target, on_changed).await,
+            InstanceProviderKind::GrokBuild => {
+                let cfg = AgentLaunchConfig {
+                    instance_id: Some(target.instance_id.clone()),
+                    profile_dir: Some(self.inner.profile_dir.clone()),
+                    effective_path: self.inner.effective_path.clone(),
+                    binary_path: target.binary_path.clone(),
+                    ..Default::default()
+                };
+                let (node, args) = crate::agents::grok::login(&cfg)
+                    .map_err(|e| InstanceAuthError::CliUnavailable(e.to_string()))?;
+                self.start_browser_oauth_flow(target, node, vec![args], on_changed)
+                    .await
+            }
             InstanceProviderKind::OpenCode | InstanceProviderKind::Other => {
                 Err(InstanceAuthError::InvalidParams(format!(
                     "instance `{}` does not support interactive in-app sign-in",
@@ -1409,6 +1470,16 @@ impl InstanceAuthManager {
                     logged_out: removed_any,
                     auth_state: AgentAuthState::Unauthenticated,
                     auth_summary: Some("未登录 · 请点击登录 Codex".to_owned()),
+                })
+            }
+            InstanceProviderKind::GrokBuild => {
+                let dir = self.allocate_instance_dir(target.provider, &target.instance_id);
+                let removed = remove_non_symlink_file(&dir.join(".cursor/sdk/auth.json"))?;
+                Ok(AgentAuthLogoutResult {
+                    instance_id: target.instance_id.clone(),
+                    logged_out: removed,
+                    auth_state: AgentAuthState::Unauthenticated,
+                    auth_summary: Some("已退出此实例的 Grok Build 账号".into()),
                 })
             }
             InstanceProviderKind::OpenCode | InstanceProviderKind::Other => {
@@ -2025,6 +2096,12 @@ impl InstanceAuthManager {
                 cmd.env_remove("OPENAI_API_KEY");
                 cmd.env_remove("OPENAI_BASE_URL");
             }
+            InstanceProviderKind::GrokBuild => {
+                cmd.env_remove("CURSOR_API_KEY")
+                    .env_remove("NODE_OPTIONS")
+                    .env_remove("NODE_PATH");
+                cmd.current_dir(self.allocate_instance_dir(target.provider, &target.instance_id));
+            }
             _ => {}
         }
         configure_isolated_command(&mut cmd);
@@ -2299,6 +2376,21 @@ impl InstanceAuthManager {
                     summary: Some("Codex 目录中未检测到有效 auth.json".to_owned()),
                 }
             }
+            InstanceProviderKind::GrokBuild => {
+                let dir = self.allocate_instance_dir(target.provider, &target.instance_id);
+                let signed = is_non_empty_file(&dir.join(".cursor/sdk/auth.json"));
+                VerifiedLoginOutcome {
+                    verified: signed,
+                    summary: Some(
+                        if signed {
+                            "Grok Build 已登录"
+                        } else {
+                            "没有找到此实例的登录状态"
+                        }
+                        .into(),
+                    ),
+                }
+            }
             _ => VerifiedLoginOutcome {
                 verified: false,
                 summary: None,
@@ -2565,6 +2657,7 @@ pub fn detect_instance_provider(
             "codex" => InstanceProviderKind::Codex,
             "antigravity" => InstanceProviderKind::Antigravity,
             "opencode" => InstanceProviderKind::OpenCode,
+            "cursor" => InstanceProviderKind::GrokBuild,
             _ => InstanceProviderKind::Other,
         };
     }

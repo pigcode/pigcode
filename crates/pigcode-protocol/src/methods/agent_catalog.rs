@@ -76,7 +76,7 @@ impl AgentDriver {
             "cursor",
             "Grok Build",
             "cursor",
-            &["cli"],
+            &["oauth", "api-key"],
             &["cursor", "grok-build"],
         ),
         Self::new(

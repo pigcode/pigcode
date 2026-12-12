@@ -692,3 +692,98 @@ exec "$MUSE_TEST_BINARY" "$@" --provider echo
         adapter.dispose(&handle.session_id).await.unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "set PIGCODE_TEST_GROK_ROOT to a private npm prefix with @cursor/sdk installed"]
+async fn grok_loads_vendor_sdk_in_an_isolated_signed_out_home_without_sending_prompts() {
+    use pigcode_host::agents::grok::GrokBuildAdapter;
+    let root = tempfile::tempdir().unwrap();
+    let mut config = AgentLaunchConfig {
+        instance_id: Some("cursor".into()),
+        profile_dir: Some(root.path().to_owned()),
+        ..Default::default()
+    };
+    config.env.insert(
+        "PIGCODE_GROK_SDK_DIR".into(),
+        std::env::var("PIGCODE_TEST_GROK_ROOT").unwrap(),
+    );
+    let adapter = GrokBuildAdapter::default();
+    let info = adapter.detect(&config).await.unwrap();
+    assert!(info.available, "{info:?}");
+    assert_eq!(info.auth.as_ref().map(|a| a.logged_in), Some(false));
+    assert!(matches!(
+        adapter.list_models(&config).await,
+        Err(AgentError::AuthRequired { .. })
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js 22.13 or newer, SDK boundary is a local test fixture"]
+async fn grok_worker_delivers_streamed_messages_and_preserves_the_native_id() {
+    use pigcode_host::agents::grok::GrokBuildAdapter;
+    let root = tempfile::tempdir().unwrap();
+    let sdk = root
+        .path()
+        .join("tools/grok-build/node_modules/@cursor/sdk");
+    std::fs::create_dir_all(&sdk).unwrap();
+    std::fs::write(
+        sdk.join("package.json"),
+        r#"{"name":"@cursor/sdk","version":"1.5.5","main":"index.js","exports":"./index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(sdk.join("index.js"),r#"
+function local(id, options){
+  if (!options.local.cwd || !options.local.sandboxOptions.enabled || !options.local.autoReview || options.apiKey !== 'fixture' || process.env.CURSOR_API_KEY) throw Error('wrong settings');
+  return {agentId:id,close(){}, async send(prompt) {
+    return {
+       async *stream(){
+         yield {type:"thinking",text:"thinking"};
+         yield {type:"tool_call",name:"read",call_id:"t1",status:"running",args:{}};
+         yield {type:"tool_call",name:"read",call_id:"t1",status:"completed",result:{}};
+         yield {type:"assistant",message:{content:[{type:"text",text:"echo: "+prompt}]}};
+       },
+       async wait(){return {status:"finished",result:"echo: "+prompt,usage:{inputTokens:2,outputTokens:3}};}
+    }
+  }};
+}
+exports.Agent={create:async opts=>local("native-fixture",opts), resume:async(id,opts)=>local(id,opts)};
+exports.Cursor={auth:{status:async()=>({status:"logged-out"})},models:{list:async()=>[{id:"demo",displayName:"Demo"}]}};
+"#).unwrap();
+    let mut cfg = AgentLaunchConfig {
+        instance_id: Some("cursor_a".into()),
+        profile_dir: Some(root.path().to_owned()),
+        ..Default::default()
+    };
+    cfg.env.insert("CURSOR_API_KEY".into(), "fixture".into());
+    let adapter = GrokBuildAdapter::default();
+    assert_eq!(adapter.list_models(&cfg).await.unwrap()[0].id, "demo");
+    let mut req = session(cfg, root.path());
+    req.policy =
+        ExecutionPolicySnapshot::new(PermissionMode::Auto, false).with_model(Some("demo".into()));
+    for _ in 0..2 {
+        let handle = adapter.create_session(req.clone()).await.unwrap();
+        assert_eq!(handle.native_session_id.as_deref(), Some("native-fixture"));
+        let (_cancel, signal) = CancelSignal::channel();
+        let sink = Arc::new(Recorder::default());
+        let result = adapter
+            .send(turn(&req, handle.session_id.clone(), signal), sink.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.final_text.as_deref(), Some("echo: ping"));
+        assert_eq!(result.usage.unwrap().output_tokens, 3);
+        assert!(
+            sink.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e,AgentEvent::ToolCompleted{tool_id,..}if tool_id=="t1"))
+        );
+        req.resume_native_session_id = handle.native_session_id;
+        adapter.dispose(&handle.session_id).await.unwrap();
+    }
+    req.policy = ExecutionPolicySnapshot::new(PermissionMode::ApprovalRequired, false);
+    assert!(matches!(
+        adapter.create_session(req).await,
+        Err(AgentError::InvalidConfig { .. })
+    ));
+}

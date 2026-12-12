@@ -1453,7 +1453,9 @@ fn build_usage_probe_target(
                                 Some("gemini-api-key" | "agent-platform")
                             )
                         }
-                        InstanceProviderKind::OpenCode | InstanceProviderKind::Other => false,
+                        InstanceProviderKind::OpenCode
+                        | InstanceProviderKind::GrokBuild
+                        | InstanceProviderKind::Other => false,
                     };
                 return AgentUsageProbeTarget {
                     instance_id: opt.id.clone(),
@@ -1582,6 +1584,7 @@ fn provider_kind_wire_slug(kind: InstanceProviderKind) -> &'static str {
         InstanceProviderKind::Codex => "codex",
         InstanceProviderKind::OpenCode => "opencode",
         InstanceProviderKind::Antigravity => "antigravity",
+        InstanceProviderKind::GrokBuild => "cursor",
         InstanceProviderKind::Other => "other",
     }
 }

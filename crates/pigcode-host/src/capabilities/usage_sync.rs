@@ -422,7 +422,9 @@ fn scan_all_targets_blocking(
                     has_more_backfill = true;
                 }
             }
-            InstanceProviderKind::Antigravity | InstanceProviderKind::Other => {}
+            InstanceProviderKind::Antigravity
+            | InstanceProviderKind::GrokBuild
+            | InstanceProviderKind::Other => {}
         }
     }
 
@@ -486,7 +488,9 @@ fn resolve_target_data_dir(target: &UsageSyncTarget, roots: &UsageSyncRoots) -> 
             }
             roots.opencode_native_data_dir.clone()
         }
-        InstanceProviderKind::Antigravity | InstanceProviderKind::Other => None,
+        InstanceProviderKind::Antigravity
+        | InstanceProviderKind::GrokBuild
+        | InstanceProviderKind::Other => None,
     }
 }
 

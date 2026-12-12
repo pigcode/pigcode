@@ -512,7 +512,7 @@ pub(super) fn config_fields(state: &DesktopState, t: &PigcodeTheme) -> El {
         Provider::Fx => "此主机上的所有 fx 实例共用登录",
         Provider::Muse => "默认沿用此主机上的 Muse 登录",
         Provider::Pi => "主机以 RPC 模式启动 Pi",
-        Provider::GrokBuild => "使用主机上的 Grok Build",
+        Provider::GrokBuild => "选择 Node.js 22.13+，由独立进程加载主机上的 @cursor/sdk",
         _ => "留空时由所选主机查找",
     };
     let mut rows = col().w_full().child(settings_flat_row(

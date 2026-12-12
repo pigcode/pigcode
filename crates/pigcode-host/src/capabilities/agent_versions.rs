@@ -776,7 +776,9 @@ pub fn detect_agent_install_method(input: &AgentInstallDetectInput<'_>) -> Detec
                 upstream_source: npm_or_provider_upstream(provider, package_name.as_deref()),
             };
         }
-        InstanceProviderKind::Codex | InstanceProviderKind::Other => {}
+        InstanceProviderKind::Codex
+        | InstanceProviderKind::GrokBuild
+        | InstanceProviderKind::Other => {}
     }
 
     // 12. Manual fallback.
@@ -836,7 +838,7 @@ fn recommended_manual_command(
         InstanceProviderKind::Codex => {
             package_name.map(|pkg| format!("npm install -g {pkg}@latest"))
         }
-        InstanceProviderKind::Other => {
+        InstanceProviderKind::GrokBuild | InstanceProviderKind::Other => {
             package_name.map(|pkg| format!("npm install -g {pkg}@latest"))
         }
     }
@@ -887,8 +889,10 @@ fn resolve_package_name(
             Some("@opencode/cli".to_owned())
         }
         InstanceProviderKind::Antigravity => None,
-        InstanceProviderKind::Other => extract_npm_package_from_path(canon_orig)
-            .or_else(|| extract_npm_package_from_path(raw_orig)),
+        InstanceProviderKind::GrokBuild | InstanceProviderKind::Other => {
+            extract_npm_package_from_path(canon_orig)
+                .or_else(|| extract_npm_package_from_path(raw_orig))
+        }
     }
 }
 

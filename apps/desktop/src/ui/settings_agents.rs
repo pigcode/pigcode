@@ -821,6 +821,7 @@ fn build_agent_auth_section(
         provider,
         MultiInstanceProvider::Antigravity
             | MultiInstanceProvider::Claude
+            | MultiInstanceProvider::GrokBuild
             | MultiInstanceProvider::Codex
     ) {
         return None;
@@ -1440,6 +1441,34 @@ fn build_agent_auth_section(
                             }),
                         ));
                 }
+            }
+        }
+        MultiInstanceProvider::GrokBuild => {
+            let target = iid.clone();
+            let actions = if busy || flow_in_progress {
+                text("登录进行中…")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+            } else if agent.can_sign_out {
+                quiet_text_btn(
+                    "agent-auth-logout-btn",
+                    "退出登录",
+                    t.danger,
+                    t,
+                    move |s| s.logout_agent_auth(&target),
+                )
+            } else if agent.can_sign_in && agent.installed {
+                pill_primary_btn("agent-auth-start-btn", "登录 Grok Build", t, move |s| {
+                    s.start_agent_auth(&target)
+                })
+            } else {
+                el()
+            };
+            section = section.child(settings_flat_row("账号", auth_desc, actions, t));
+            if !wizard_owns_auth && let Some(flow) = active_flow {
+                section = section
+                    .child(hairline(t.hairline).w_full())
+                    .child(build_active_auth_flow_strip(provider, flow, t));
             }
         }
         _ => return None,

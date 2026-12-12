@@ -395,7 +395,7 @@ impl AgentUsageManager {
             InstanceProviderKind::Claude => self.probe_claude_limits(target, now_ms).await,
             InstanceProviderKind::Codex => self.probe_codex_limits(target, now_ms).await,
             InstanceProviderKind::OpenCode => self.probe_opencode_limits(target, now_ms).await,
-            InstanceProviderKind::Other => unavailable_limits(
+            InstanceProviderKind::GrokBuild | InstanceProviderKind::Other => unavailable_limits(
                 now_ms,
                 AgentUsageUnavailableReason::Unsupported,
                 "此 Agent 暂不提供远程订阅配额窗口",

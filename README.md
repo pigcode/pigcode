@@ -21,6 +21,30 @@
     └── check-rune-pins.py     # 校验 Rune 依赖与全部 [patch.crates-io] 使用相同 URL 与 rev
 ```
 
+## 添加 Agent
+
+在「设置 → Agent」中先核对目标主机，再选择「添加 Agent」。新主机常驻 Codex 和 Claude。未安装 CLI 时仍可配置实例。停用会保留实例 ID 和设置。新建同类实例可指定独立目录，同一台主机上的 fx 登录默认共享。
+
+| 类型 | 所选主机上的依赖 |
+| --- | --- |
+| Codex、Claude | 各自的 CLI。Codex 可通过 Shadow Home 共享会话并隔离登录 |
+| Antigravity | 支持 ACP 的 `agy`。Google 账号、Gemini Enterprise、Gemini API Key 与 Agent Platform 按实例配置 |
+| OpenCode | 使用 1.14.19 以上的 1.x、2.0.18 以上的 2.x 或外部服务。留空服务地址会在主机本地启动服务。旧 ACP 实例保持原通道 |
+| Pi | 支持 RPC 的 Pi 0.84.3+。需要审批时，由 Pi 自身的扩展机制转交工具请求 |
+| Muse Code | 支持 MSP v1 的 `muse serve`。在主机执行 `muse login` 或为实例填写 `META_API_KEY` |
+| Grok Build | Node.js 22.13+ 与主机独立安装的 Cursor SDK 1.x。程序路径填写 Node.js 可执行文件，登录凭据独立于现有 Cursor 应用 |
+| 更多 | fx、Kiro CLI V3、官方 ACP 目录及本地 ACP 命令。目录准备可能下载第三方程序，请先核对来源和许可证 |
+
+### Grok Build 的可选依赖
+
+只有使用 Grok Build 的主机才需要安装 [Cursor SDK](https://www.npmjs.com/package/@cursor/sdk)。Pigcode 不分发 SDK，端侧编译不依赖 Node.js。将下方路径替换为目标主机的实际配置目录，也可以通过主机环境变量 `PIGCODE_GROK_SDK_DIR` 指定单独的 npm 安装前缀。
+
+```sh
+npm install --prefix "<主机配置目录>/tools/grok-build" @cursor/sdk@1.5.5 zod@4
+```
+
+在实例详情登录 Grok Build，或将 `CURSOR_API_KEY` 作为密钥变量保存。SDK 提供自动审核和完整访问，无法逐条将工具审批交给主机。需要逐条审批或限定工具列表的任务请选择支持相应权限的类型。SDK 运行在独立进程中，按实例隔离登录目录。
+
 ## 快速开始
 
 ```bash

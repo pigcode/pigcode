@@ -175,6 +175,9 @@ pub(crate) async fn agent_create(inner: &DesktopRpcInner, params: Option<Value>)
                     config.entry("binaryPath").or_insert(json!(program));
                     config.insert("args".into(), default_args);
                 }
+                ("builtin", "cursor") => {
+                    config.insert("isolatedProfile".into(), json!(true));
+                }
                 ("builtin", _) => {}
                 ("registry", "acpRegistry") => {
                     if !config.is_empty() {
