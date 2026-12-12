@@ -581,32 +581,22 @@ impl ThreadTimeline {
                 }
             }
         }
-        let newer_live_run = self
-            .events
-            .iter()
-            .rev()
-            .take_while(|ev| ev.seq > res.latest_seq)
-            .any(|ev| {
-                matches!(
-                    ev.payload,
-                    ThreadEventPayload::RunQueued { .. }
-                        | ThreadEventPayload::RunStarted { .. }
-                        | ThreadEventPayload::RunCompleted { .. }
-                        | ThreadEventPayload::RunFailed { .. }
-                        | ThreadEventPayload::RunInterrupted { .. }
-                )
-            });
         self.merge_events(res.events);
         self.latest_seq = self.latest_seq.max(res.latest_seq);
         self.has_more = has_more;
-        if !newer_live_run {
-            self.active_run = res.active_run;
+        // The live feed may arrive before the subscription response. Replay just
+        // its lifecycle changes against the host's owner, without replaying text
+        // or resetting deltas that arrived after those events.
+        self.active_run = res.active_run;
+        let start = self.events.partition_point(|ev| ev.seq <= res.latest_seq);
+        for ev in &self.events[start..] {
+            advance_run(&mut self.active_run, ev);
         }
         if res.context_usage.is_some() {
             self.context_usage = res.context_usage;
         }
         self.rebuild_derived_state();
-        if self.active_run.is_none() {
+        if self.active_run.as_ref().map(|run| &run.id) != self.streaming_run_id.as_ref() {
             self.clear_streaming();
         }
     }
@@ -656,51 +646,24 @@ impl ThreadTimeline {
             return;
         }
         self.latest_seq = self.latest_seq.max(event.seq);
+        let owns_stream = event.run_id.is_none() || event.run_id == self.streaming_run_id;
         match &event.payload {
-            ThreadEventPayload::RunQueued { .. } => {
-                if let Some(run_id) = event.run_id.clone() {
-                    self.active_run = Some(RunSummary {
-                        id: run_id,
-                        thread_id: event.thread_id.clone(),
-                        status: RunStatus::Queued,
-                        started_at: event.created_at.clone(),
-                        completed_at: None,
-                        error_code: None,
-                        error_message: None,
-                        checkpoint_id: None,
-                    });
-                }
-            }
-            ThreadEventPayload::RunStarted { .. } => {
+            ThreadEventPayload::RunStarted { .. } if self.streaming_run_id != event.run_id => {
                 self.clear_streaming();
-                if let Some(run_id) = event.run_id.clone() {
-                    self.active_run = Some(RunSummary {
-                        id: run_id,
-                        thread_id: event.thread_id.clone(),
-                        status: RunStatus::Running,
-                        started_at: event.created_at.clone(),
-                        completed_at: None,
-                        error_code: None,
-                        error_message: None,
-                        checkpoint_id: None,
-                    });
-                }
             }
             ThreadEventPayload::MessageAssistant {
-                parent_tool_use_id, ..
-            } => {
-                if parent_tool_use_id.is_none() {
-                    self.streaming_text.clear();
-                }
+                parent_tool_use_id: None,
+                ..
+            } if owns_stream => {
+                self.streaming_text.clear();
             }
             ThreadEventPayload::Reasoning {
-                parent_tool_use_id, ..
-            } => {
-                if parent_tool_use_id.is_none() {
-                    self.streaming_reasoning.clear();
-                }
+                parent_tool_use_id: None,
+                ..
+            } if owns_stream => {
+                self.streaming_reasoning.clear();
             }
-            ThreadEventPayload::ToolCompleted { tool_id, .. } => {
+            ThreadEventPayload::ToolCompleted { tool_id, .. } if owns_stream => {
                 let _ = self.streaming_tool_outputs.remove(tool_id);
             }
             ThreadEventPayload::PlanUpdated { steps } => {
@@ -723,21 +686,6 @@ impl ThreadTimeline {
                         questions: None,
                     });
                 }
-                if let Some(run) = &mut self.active_run {
-                    run.status = RunStatus::WaitingApproval;
-                }
-            }
-            ThreadEventPayload::ApprovalResolved { request_id, .. } => {
-                self.pending_requests.retain(|r| &r.id != request_id);
-                if self.pending_requests.is_empty()
-                    && let Some(run) = &mut self.active_run
-                    && matches!(
-                        run.status,
-                        RunStatus::WaitingApproval | RunStatus::WaitingInput
-                    )
-                {
-                    run.status = RunStatus::Running;
-                }
             }
             ThreadEventPayload::QuestionRequested {
                 request_id,
@@ -756,30 +704,31 @@ impl ThreadTimeline {
                         questions: Some(questions.clone()),
                     });
                 }
-                if let Some(run) = &mut self.active_run {
-                    run.status = RunStatus::WaitingInput;
-                }
             }
-            ThreadEventPayload::QuestionAnswered { request_id, .. } => {
+            ThreadEventPayload::ApprovalResolved { request_id, .. }
+            | ThreadEventPayload::QuestionAnswered { request_id, .. } => {
                 self.pending_requests.retain(|r| &r.id != request_id);
-                if self.pending_requests.is_empty()
-                    && let Some(run) = &mut self.active_run
-                    && matches!(
-                        run.status,
-                        RunStatus::WaitingApproval | RunStatus::WaitingInput
-                    )
-                {
-                    run.status = RunStatus::Running;
-                }
             }
             ThreadEventPayload::RunCompleted { .. }
             | ThreadEventPayload::RunFailed { .. }
             | ThreadEventPayload::RunInterrupted { .. } => {
-                self.active_run = None;
-                self.pending_requests.clear();
-                self.clear_streaming();
+                // Cancelling a follow-up is not a completion of the executing turn.
+                let ended = event.run_id.as_ref();
+                self.pending_requests
+                    .retain(|request| ended.is_some_and(|id| *id != request.run_id));
+                if owns_stream {
+                    self.clear_streaming();
+                }
             }
             _ => {}
+        }
+        advance_run(&mut self.active_run, &event);
+        if matches!(
+            event.payload,
+            ThreadEventPayload::ApprovalResolved { .. }
+                | ThreadEventPayload::QuestionAnswered { .. }
+        ) {
+            self.restore_waiting_status();
         }
         // Live events normally arrive in sequence. Keep the existing allocation and avoid
         // indexing the whole history again for every new event.
@@ -1816,7 +1765,9 @@ impl ThreadTimeline {
                 ThreadEventPayload::RunCompleted { .. }
                 | ThreadEventPayload::RunFailed { .. }
                 | ThreadEventPayload::RunInterrupted { .. } => {
-                    pending.clear();
+                    pending.retain(|request| {
+                        ev.run_id.as_ref().is_some_and(|id| *id != request.run_id)
+                    });
                 }
                 _ => {}
             }
@@ -1824,11 +1775,69 @@ impl ThreadTimeline {
 
         self.plan_steps = plan;
         // Only retain unresolved requests if there is an active run on the thread.
-        if self.active_run.is_some() {
+        if let Some(run) = &self.active_run {
+            pending.retain(|request| request.run_id == run.id);
             self.pending_requests = pending;
+            self.restore_waiting_status();
         } else {
             self.pending_requests.clear();
         }
+    }
+
+    fn restore_waiting_status(&mut self) {
+        if let Some(run) = &mut self.active_run
+            && let Some(request) = self.pending_requests.iter().find(|r| r.run_id == run.id)
+        {
+            run.status = match request.kind {
+                PendingRequestKind::Approval => RunStatus::WaitingApproval,
+                PendingRequestKind::Question => RunStatus::WaitingInput,
+            };
+        }
+    }
+}
+
+/// Apply only run ownership and status, independently of ephemeral stream buffers.
+fn advance_run(active: &mut Option<RunSummary>, event: &ThreadEvent) {
+    let start = match event.payload {
+        ThreadEventPayload::RunQueued { .. } if active.is_none() => Some(RunStatus::Queued),
+        ThreadEventPayload::RunStarted { .. } => Some(RunStatus::Running),
+        _ => None,
+    };
+    if let Some(status) = start
+        && let Some(id) = &event.run_id
+    {
+        *active = Some(RunSummary {
+            id: id.clone(),
+            thread_id: event.thread_id.clone(),
+            status,
+            started_at: event.created_at.clone(),
+            completed_at: None,
+            error_code: None,
+            error_message: None,
+            checkpoint_id: None,
+        });
+        return;
+    }
+    let Some(run) = active else { return };
+    if event.run_id.as_ref().is_some_and(|id| run.id != *id) {
+        return;
+    }
+    match event.payload {
+        ThreadEventPayload::RunCompleted { .. }
+        | ThreadEventPayload::RunFailed { .. }
+        | ThreadEventPayload::RunInterrupted { .. } => *active = None,
+        ThreadEventPayload::ApprovalRequested { .. } => run.status = RunStatus::WaitingApproval,
+        ThreadEventPayload::QuestionRequested { .. } => run.status = RunStatus::WaitingInput,
+        ThreadEventPayload::ApprovalResolved { .. }
+        | ThreadEventPayload::QuestionAnswered { .. }
+            if matches!(
+                run.status,
+                RunStatus::WaitingApproval | RunStatus::WaitingInput
+            ) =>
+        {
+            run.status = RunStatus::Running;
+        }
+        _ => {}
     }
 }
 
@@ -3067,6 +3076,16 @@ mod tests {
         tl.apply_delta(old, 3, DeltaKind::Text, "过期", None);
         assert_eq!(tl.streaming_run_id, Some(live));
         assert_eq!(tl.streaming_text, "最新");
+        tl.apply_event(mk_event(
+            2,
+            Some("old"),
+            "2026-12-01T10:00:01Z",
+            ThreadEventPayload::MessageAssistant {
+                text: "其他任务的最终回复".into(),
+                parent_tool_use_id: None,
+            },
+        ));
+        assert_eq!(tl.streaming_text, "最新");
     }
 
     #[test]
@@ -3117,6 +3136,141 @@ mod tests {
             [2, 10, 31, 41, 60, 70]
         );
         assert!(!tl.has_more);
+    }
+
+    #[test]
+    fn subscription_replays_only_the_run_transitions_after_its_snapshot() {
+        let time = "2026-12-01T10:00:00Z";
+        let snapshot = || ThreadSubscribeResult {
+            events: vec![],
+            latest_seq: 40,
+            has_more: false,
+            active_run: Some(RunSummary {
+                id: RunId("active".into()),
+                thread_id: ThreadId("th_1".into()),
+                status: RunStatus::Running,
+                started_at: time.into(),
+                completed_at: None,
+                error_code: None,
+                error_message: None,
+                checkpoint_id: None,
+            }),
+            context_usage: None,
+            thread: None,
+        };
+        let send = |seq, id, payload| mk_event(seq, Some(id), time, payload);
+        let mut tl = ThreadTimeline::default();
+        tl.apply_event(send(
+            43,
+            "queued",
+            ThreadEventPayload::RunQueued {
+                agent_id: None,
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        tl.apply_delta(RunId("active".into()), 1, DeltaKind::Text, "继续", None);
+        tl.apply_subscribe_snapshot(snapshot());
+        assert_eq!(tl.active_run.as_ref().unwrap().id.0, "active");
+        assert_eq!(tl.streaming_text, "继续");
+        tl.apply_event(send(
+            47,
+            "queued",
+            ThreadEventPayload::RunInterrupted { reason: None },
+        ));
+        tl.apply_event(send(
+            50,
+            "active",
+            ThreadEventPayload::QuestionRequested {
+                request_id: RequestId("question".into()),
+                questions: vec![],
+            },
+        ));
+        tl.apply_subscribe_snapshot(snapshot());
+        assert_eq!(
+            tl.active_run.as_ref().unwrap().status,
+            RunStatus::WaitingInput
+        );
+        tl.apply_event(send(
+            51,
+            "active",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+        tl.apply_subscribe_snapshot(snapshot());
+        assert!(tl.active_run.is_none());
+        assert!(tl.streaming_text.is_empty());
+        tl.apply_event(send(
+            52,
+            "next",
+            ThreadEventPayload::RunStarted {
+                agent_id: None,
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        tl.apply_subscribe_snapshot(snapshot());
+        assert_eq!(tl.active_run.as_ref().unwrap().id.0, "next");
+    }
+
+    #[test]
+    fn cancelling_a_queued_run_preserves_the_active_stream_and_pending_approval() {
+        let mut tl = ThreadTimeline::default();
+        let send = |seq, run, payload| mk_event(seq, Some(run), "2026-12-01T10:00:00Z", payload);
+        tl.apply_event(send(
+            1,
+            "active",
+            ThreadEventPayload::RunStarted {
+                agent_id: None,
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        tl.apply_delta(RunId("active".into()), 1, DeltaKind::Text, "尚未完成", None);
+        tl.apply_event(send(
+            2,
+            "active",
+            ThreadEventPayload::ApprovalRequested {
+                request_id: RequestId("decision".into()),
+                approval: ApprovalPayload {
+                    tool_name: "test".into(),
+                    summary: None,
+                    command: None,
+                    input: None,
+                    risk_level: None,
+                    allows_session_grant: false,
+                },
+            },
+        ));
+        tl.apply_event(send(
+            3,
+            "queued",
+            ThreadEventPayload::RunQueued {
+                agent_id: None,
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        assert_eq!(tl.active_run.as_ref().unwrap().id.0, "active");
+        tl.apply_event(send(
+            4,
+            "queued",
+            ThreadEventPayload::RunInterrupted { reason: None },
+        ));
+        assert_eq!(tl.streaming_text, "尚未完成");
+        assert_eq!(
+            tl.active_run.as_ref().unwrap().status,
+            RunStatus::WaitingApproval
+        );
+        assert_eq!(tl.first_pending_request().unwrap().id.0, "decision");
+        tl.apply_events_page(ThreadEventsResult {
+            events: vec![],
+            latest_seq: 4,
+            has_more: false,
+        });
+        assert_eq!(tl.first_pending_request().unwrap().id.0, "decision");
+        assert_eq!(tl.events.len(), 4);
     }
 
     #[test]

@@ -606,15 +606,29 @@ impl DesktopState {
                 self.send_bridge(BridgeCommand::SaveOfflineSnapshot(snap));
             }
             BridgeEvent::HostEvent { host_id, event } => {
-                // Skip a replay before it can update the sidebar, finish a newer run,
-                // trigger notifications, or advance the read cursor a second time.
                 if let HostEvent::ThreadEvent { event } = &event
-                    && self
-                        .store
-                        .timeline(&event.thread_id)
-                        .is_some_and(|tl| tl.contains_event(event))
+                    && let Some(timeline) = self.store.timeline(&event.thread_id)
                 {
-                    return;
+                    // Subscriptions can deliver both a snapshot and the same live event.
+                    if timeline.contains_event(event) {
+                        return;
+                    }
+                    // Record a follow-up without ending the executing run or dispatching
+                    // local follow-ups. The host sends the authoritative summary next.
+                    if matches!(
+                        event.payload,
+                        ThreadEventPayload::RunQueued { .. }
+                            | ThreadEventPayload::RunInterrupted { .. }
+                            | ThreadEventPayload::RunFailed { .. }
+                            | ThreadEventPayload::RunCompleted { .. }
+                    ) && let (Some(active), Some(id)) = (&timeline.active_run, &event.run_id)
+                        && active.id != *id
+                    {
+                        self.store
+                            .timeline_mut(&event.thread_id)
+                            .apply_event(event.clone());
+                        return;
+                    }
                 }
                 let mut should_refresh_thread_artifacts = None;
                 let mut should_mark_read = None;
@@ -17221,7 +17235,7 @@ mod replay_tests {
                 thread_id: thread.id.clone(),
                 seq,
                 run_id: Some(RunId(run.into())),
-                created_at: format!("2026-12-01T12:00:0{seq}Z"),
+                created_at: format!("2026-12-01T12:00:{seq:02}Z"),
                 payload,
             },
         };
@@ -17262,6 +17276,36 @@ mod replay_tests {
         assert_eq!(summary.status, ThreadStatus::Running);
         assert_eq!(summary.updated_at, "2026-12-01T12:00:08Z");
         let timeline = state.store.timeline(&thread.id).unwrap();
+        assert_eq!(timeline.active_run.as_ref().unwrap().id.0, "new");
+        assert_eq!(timeline.streaming_text, "new reply");
+
+        for queued in [
+            event(
+                9,
+                "follow-up",
+                ThreadEventPayload::RunQueued {
+                    agent_id: None,
+                    instance_id: None,
+                    model_id: None,
+                },
+            ),
+            event(
+                10,
+                "follow-up",
+                ThreadEventPayload::RunInterrupted { reason: None },
+            ),
+        ] {
+            state.apply_bridge_event(BridgeEvent::HostEvent {
+                host_id: host_id.clone(),
+                event: queued,
+            });
+            assert_eq!(
+                state.store.thread(&thread.id).unwrap().status,
+                ThreadStatus::Running
+            );
+        }
+        let timeline = state.store.timeline(&thread.id).unwrap();
+        assert_eq!(timeline.latest_seq, 10);
         assert_eq!(timeline.active_run.as_ref().unwrap().id.0, "new");
         assert_eq!(timeline.streaming_text, "new reply");
     }
