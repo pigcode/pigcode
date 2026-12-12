@@ -119,16 +119,26 @@ impl Client {
         body: Option<Value>,
     ) -> Result<Value, AgentError> {
         let bytes = body.map(|v| Bytes::from(v.to_string()));
-        let res = timeout(
-            REQUEST_TIMEOUT,
-            send_http_once(
-                method,
-                &self.url(path)?,
-                &self.headers(),
-                bytes,
-                MAX_RESPONSE,
-            ),
-        )
+        let url = self.url(path)?;
+        let headers = self.headers();
+        let res = timeout(REQUEST_TIMEOUT, async {
+            let mut delays = [100, 220, 450, 900].into_iter();
+            loop {
+                let response =
+                    send_http_once(method.clone(), &url, &headers, bytes.clone(), MAX_RESPONSE)
+                        .await?;
+                // A newly started server may return 503 until its location is ready.
+                // Never replay a session mutation or a submitted prompt.
+                if method == Method::GET
+                    && response.status == StatusCode::SERVICE_UNAVAILABLE
+                    && let Some(wait) = delays.next()
+                {
+                    sleep(Duration::from_millis(wait)).await;
+                    continue;
+                }
+                return Ok::<_, crate::capabilities::CapabilityInfraError>(response);
+            }
+        })
         .await
         .map_err(|_| AgentError::Timeout {
             message: "OpenCode 服务请求超时".into(),
@@ -141,11 +151,21 @@ impl Client {
         serde_json::from_slice(&res.body)
             .map_err(|_| problem("OpenCode 服务返回的内容不是有效的 JSON"))
     }
-    async fn handshake(&self) -> Result<(String, bool), AgentError> {
-        let info = match self.json(Method::GET, "/api/info", None).await {
-            Ok(value) if value["version"].is_string() => value,
-            Err(err @ AgentError::AuthRequired { .. }) => return Err(err),
-            _ => self.json(Method::GET, "/global/health", None).await?,
+    async fn handshake(&self, expected: Option<bool>) -> Result<(String, bool), AgentError> {
+        // A refused socket during cold start says nothing about the protocol
+        // version. Never race a booting v2 server with a v1 health request.
+        let info = match expected {
+            Some(true) => self.json(Method::GET, "/api/info", None).await?,
+            Some(false) => self.json(Method::GET, "/global/health", None).await?,
+            None => match self.json(Method::GET, "/api/info", None).await {
+                Ok(value) if value["version"].is_string() => value,
+                Err(
+                    err @ (AgentError::AuthRequired { .. }
+                    | AgentError::Unavailable { .. }
+                    | AgentError::Timeout { .. }),
+                ) => return Err(err),
+                _ => self.json(Method::GET, "/global/health", None).await?,
+            },
         };
         let version = info["version"]
             .as_str()
@@ -171,7 +191,7 @@ impl Service {
                 base: validate_url(raw)?,
                 password: Zeroizing::new(configured.unwrap_or_default()),
             };
-            let (version, v2) = client.handshake().await?;
+            let (version, v2) = client.handshake(None).await?;
             return Ok(Self {
                 client,
                 version,
@@ -214,7 +234,7 @@ impl Service {
                 if !matches!(process.child.try_wait(), Ok(None)) {
                     return Err(unavailable("OpenCode 服务启动后退出，请检查主机配置"));
                 }
-                match client.handshake().await {
+                match client.handshake(Some(expected)).await {
                     Ok(status) => return Ok(status),
                     Err(AgentError::Unavailable { .. }) => sleep(Duration::from_millis(80)).await,
                     Err(e) => return Err(e),
