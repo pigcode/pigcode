@@ -11,7 +11,7 @@ use crate::state::{DesktopState, OnboardingStep};
 use crate::ui::icons;
 use crate::ui::settings::{
     instant_interactive, mount_settings_modal, pill_primary_btn, pill_secondary_btn, quiet_badge,
-    quiet_text_btn, status_dot_label,
+    quiet_text_btn, status_dot_label, wizard_progress,
 };
 use crate::ui::theme::PigcodeTheme;
 
@@ -56,7 +56,17 @@ pub fn mount_onboarding_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .child(icon(&icons::CLOSE, 14.0).color(t.text_secondary)),
         ));
 
-    let breadcrumb = build_onboarding_breadcrumb(state.onboarding.step, t, cursor);
+    let breadcrumb = wizard_progress(
+        "onboarding",
+        &[
+            (OnboardingStep::Welcome, "欢迎"),
+            (OnboardingStep::SetupAgent, "确认 Agent"),
+            (OnboardingStep::AddProject, "添加项目"),
+        ],
+        state.onboarding.step,
+        Some(DesktopState::onboarding_go_to_step),
+        t,
+    );
 
     let (step_body, footer) = match state.onboarding.step {
         OnboardingStep::Welcome => build_step_welcome(state, t),
@@ -92,79 +102,6 @@ pub fn mount_onboarding_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         t,
         layer,
     );
-}
-
-fn build_onboarding_breadcrumb(current: OnboardingStep, t: &PigcodeTheme, cursor: Cursor) -> El {
-    let steps = [
-        (OnboardingStep::Welcome, "欢迎"),
-        (OnboardingStep::SetupAgent, "确认 Agent"),
-        (OnboardingStep::AddProject, "添加项目"),
-    ];
-    let mut bar = row()
-        .key("onboarding-breadcrumb")
-        .w_full()
-        .px(18.0)
-        .pb(12.0)
-        .gap(5.0)
-        .center_y()
-        .flex_wrap();
-
-    let mut completed = true;
-    for (idx, (step, label)) in steps.into_iter().enumerate() {
-        if idx > 0 {
-            bar = bar.child(el().size(18.0, 1.0).fill(t.hairline).a11y_hidden());
-        }
-        let active = current == step;
-        if active {
-            completed = false;
-        }
-        let ink = if active {
-            t.text_primary
-        } else {
-            t.text_secondary
-        };
-        let marker = el()
-            .size(18.0, 18.0)
-            .radius(9.0)
-            .center()
-            .fill(if active { t.primary_bg } else { t.selected })
-            .a11y_hidden();
-        let marker = if completed {
-            marker.child(icon(&icons::CHECK, 11.0).color(t.success))
-        } else {
-            marker.child(
-                text((idx + 1).to_string())
-                    .font(t.ty_small)
-                    .color(if active {
-                        t.primary_fg
-                    } else {
-                        t.text_secondary
-                    }),
-            )
-        };
-        let mut crumb = row()
-            .key(format!("onboarding-crumb-{idx}"))
-            .center_y()
-            .gap(6.0)
-            .px(4.0)
-            .h(28.0)
-            .child(marker)
-            .child(text(label).font(t.ty_caption).color(ink));
-        if completed {
-            crumb = instant_interactive(
-                crumb
-                    .role("button")
-                    .label(format!("返回{label}"))
-                    .cursor(cursor)
-                    .radius(6.0)
-                    .hover(t.hover)
-                    .press(t.selected)
-                    .on_press(move |s: &mut DesktopState| s.onboarding_go_to_step(step)),
-            );
-        }
-        bar = bar.child(crumb);
-    }
-    bar
 }
 
 fn build_step_welcome(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {

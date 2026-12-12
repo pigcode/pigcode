@@ -2276,6 +2276,88 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .child(hosts_group)
 }
 
+/// Progress indicator for setup dialogs. Only completed steps can be revisited.
+/// An external sign-in flow can lock the whole strip by omitting the callback.
+pub(crate) fn wizard_progress<S: Copy + PartialEq + 'static>(
+    prefix: &'static str,
+    steps: &[(S, &str)],
+    current: S,
+    on_back: Option<fn(&mut DesktopState, S)>,
+    t: &PigcodeTheme,
+) -> El {
+    let mut bar = row()
+        .key(format!("{prefix}-breadcrumb"))
+        .w_full()
+        .px(18.0)
+        .pb(12.0)
+        .gap(5.0)
+        .center_y()
+        .flex_wrap();
+
+    let mut completed = true;
+    for (idx, &(step, label)) in steps.iter().enumerate() {
+        if idx > 0 {
+            bar = bar.child(el().size(18.0, 1.0).fill(t.hairline).a11y_hidden());
+        }
+        let active = current == step;
+        if active {
+            completed = false;
+        }
+        let ink = if active {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+        let marker = el()
+            .size(18.0, 18.0)
+            .radius(9.0)
+            .center()
+            .fill(if active { t.primary_bg } else { t.selected })
+            .a11y_hidden();
+        let marker = if completed {
+            marker.child(icon(&icons::CHECK, 11.0).color(t.success))
+        } else {
+            marker.child(
+                text((idx + 1).to_string())
+                    .font(t.ty_small)
+                    .color(if active {
+                        t.primary_fg
+                    } else {
+                        t.text_secondary
+                    }),
+            )
+        };
+        let mut crumb = row()
+            .key(format!("{prefix}-crumb-{idx}"))
+            .center_y()
+            .gap(6.0)
+            .px(4.0)
+            .h(28.0)
+            .child(marker)
+            .child(
+                text(label.to_owned())
+                    .font(t.ty_caption)
+                    .color(ink)
+                    .truncate()
+                    .max_w(if steps.len() > 3 { 104.0 } else { 165.0 }),
+            );
+        if completed && let Some(back) = on_back {
+            crumb = instant_interactive(
+                crumb
+                    .role("button")
+                    .label(format!("返回第 {} 步，{label}", idx + 1))
+                    .cursor(t.interactive_cursor())
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| back(s, step)),
+            );
+        }
+        bar = bar.child(crumb);
+    }
+    bar
+}
+
 /// Shared modal backdrop + elevated dialog shell using Rune's native `El::modal(click_outside, dismiss)`
 /// so clicks anywhere inside the modal panel (including blank padding/labels) never fall through to
 /// the scrim, background controls stay inert, Escape dismisses cleanly, and dirty forms ignore

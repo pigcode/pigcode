@@ -27,7 +27,8 @@ use crate::ui::icons;
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, mount_settings_modal, pill_primary_btn,
     pill_secondary_btn, quiet_badge, quiet_text_btn, settings_field_input, settings_flat_row,
-    settings_group_section, settings_secure_field_input, status_dot_label,
+    settings_group_card, settings_group_section, settings_secure_field_input, status_dot_label,
+    wizard_progress,
 };
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
@@ -3161,8 +3162,8 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
                 .child(icon(&icons::CLOSE, 14.0).color(t.text_secondary)),
         ));
 
-    let breadcrumb = (wizard.step != AddAgentWizardStep::SelectType)
-        .then(|| build_wizard_breadcrumb(state, t, cursor));
+    let breadcrumb =
+        (wizard.step != AddAgentWizardStep::SelectType).then(|| build_wizard_breadcrumb(state, t));
 
     let (step_body, footer) = match wizard.step {
         AddAgentWizardStep::SelectType => build_wizard_step_select_type(state, t, cursor),
@@ -3223,17 +3224,12 @@ fn mount_add_agent_wizard_modal(state: &DesktopState, t: &PigcodeTheme, layer: &
     );
 }
 
-fn build_wizard_breadcrumb(state: &DesktopState, t: &PigcodeTheme, cursor: rune::Cursor) -> El {
+fn build_wizard_breadcrumb(state: &DesktopState, t: &PigcodeTheme) -> El {
     let wizard = &state.settings.add_agent_wizard;
     let draft = &state.settings.new_instance_draft;
-    let cur_rank = match wizard.step {
-        AddAgentWizardStep::SelectType => 0u8,
-        AddAgentWizardStep::Identity => 1,
-        AddAgentWizardStep::AuthConfig => 2,
-        AddAgentWizardStep::Authenticate => 3,
-    };
-
-    let (resolved_provider, resolved_name) = if wizard.step == AddAgentWizardStep::Authenticate {
+    // Login can outlive the draft. Show the actual instance created in step 3.
+    let authenticating = wizard.step == AddAgentWizardStep::Authenticate;
+    let created_agent = if authenticating {
         let created_id = wizard.created_instance_id.as_deref().or_else(|| {
             state
                 .settings
@@ -3241,96 +3237,34 @@ fn build_wizard_breadcrumb(state: &DesktopState, t: &PigcodeTheme, cursor: rune:
                 .as_ref()
                 .map(|f| f.instance_id.as_str())
         });
-        let created_agent =
-            created_id.and_then(|id| state.settings.agents.iter().find(|a| a.id == id));
-        let provider = created_agent
-            .and_then(MultiInstanceProvider::from_agent)
-            .unwrap_or(draft.provider);
-        let name = created_agent
-            .map(|a| a.name.trim().to_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| draft.display_name_edit.text.trim().to_owned());
-        (provider, name)
+        created_id.and_then(|id| state.settings.agents.iter().find(|a| a.id == id))
     } else {
-        (
-            draft.provider,
-            draft.display_name_edit.text.trim().to_owned(),
-        )
+        None
     };
-
-    let step1_summary = if cur_rank > 0 {
-        format!("1 {}", resolved_provider.short_name())
+    let provider = created_agent
+        .and_then(MultiInstanceProvider::from_agent)
+        .unwrap_or(draft.provider);
+    let display_name = created_agent
+        .map(|a| a.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| draft.display_name_edit.text.trim());
+    let name = if wizard.step == AddAgentWizardStep::Identity || display_name.is_empty() {
+        "命名与标识"
     } else {
-        "1 选择类型".to_owned()
+        display_name
     };
-    let step2_summary = if cur_rank > 1 {
-        if resolved_name.is_empty() {
-            "2 命名与标识".to_owned()
-        } else {
-            format!("2 {resolved_name}")
-        }
-    } else {
-        "2 命名与标识".to_owned()
-    };
-
-    let mut steps: Vec<(AddAgentWizardStep, u8, String)> = vec![
-        (AddAgentWizardStep::SelectType, 0, step1_summary),
-        (AddAgentWizardStep::Identity, 1, step2_summary),
-        (AddAgentWizardStep::AuthConfig, 2, "3 认证与配置".to_owned()),
+    let mut steps = vec![
+        (AddAgentWizardStep::SelectType, provider.short_name()),
+        (AddAgentWizardStep::Identity, name),
+        (AddAgentWizardStep::AuthConfig, "认证与配置"),
     ];
-    if wizard.step == AddAgentWizardStep::Authenticate {
-        steps.push((AddAgentWizardStep::Authenticate, 3, "4 登录认证".to_owned()));
-    }
-
-    let mut bar = row()
-        .key("wizard-breadcrumb")
-        .w_full()
-        .px(22.0)
-        .pb(12.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap();
-
-    for (idx, (step_kind, rank, label_str)) in steps.into_iter().enumerate() {
-        if idx > 0 {
-            bar = bar.child(text("›").font(t.ty_caption).color(t.text_muted));
-        }
-        let is_active = rank == cur_rank;
-        let is_done = rank < cur_rank && wizard.step != AddAgentWizardStep::Authenticate;
-        let color = if is_active {
-            t.text_primary
-        } else if is_done {
-            t.text_secondary
-        } else {
-            t.text_muted
-        };
-        let label_el = text(label_str)
-            .font(t.ty_caption)
-            .color(color)
-            .truncate()
-            .max_w(165.0);
-        if is_done {
-            bar = bar.child(instant_interactive(
-                el().key(format!("wizard-crumb-{idx}"))
-                    .role("button")
-                    .cursor(cursor)
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(6.0)
-                    .hover(t.hover)
-                    .on_press(move |s: &mut DesktopState| s.wizard_go_to_step(step_kind))
-                    .child(label_el),
-            ));
-        } else {
-            bar = bar.child(
-                el().key(format!("wizard-crumb-{idx}"))
-                    .px(4.0)
-                    .py(2.0)
-                    .child(label_el),
-            );
-        }
-    }
-    bar
+    let back: Option<fn(&mut DesktopState, AddAgentWizardStep)> = if authenticating {
+        steps.push((AddAgentWizardStep::Authenticate, "登录认证"));
+        None
+    } else {
+        Some(DesktopState::wizard_go_to_step)
+    };
+    wizard_progress("wizard", &steps, wizard.step, back, t)
 }
 
 // ---- Step 1: `选择类型` and its `更多来源` subpage ----
@@ -3627,12 +3561,10 @@ fn build_wizard_step_identity(
     let preview_strip = row()
         .key("new-instance-identity-preview")
         .w_full()
-        .px(14.0)
+        .px(16.0)
         .py(12.0)
         .gap(12.0)
         .center_y()
-        .radius(10.0)
-        .fill(t.field_bg)
         .child(icons::agent_instance_icon(
             provider.agent_id(),
             Some(provider.brand_id()),
@@ -3640,7 +3572,7 @@ fn build_wizard_step_identity(
             draft.accent_color.as_deref(),
             true,
             28.0,
-            t.field_bg,
+            t.settings_card_bg,
             t,
         ))
         .child(
@@ -3656,7 +3588,7 @@ fn build_wizard_step_identity(
                         .truncate(),
                 )
                 .child(
-                    text("实时预览 · 将在侧栏、消息栏与模型选择器中展示此标识")
+                    text("预览侧栏、消息栏和模型列表中的标识")
                         .font(t.ty_small)
                         .color(t.text_muted)
                         .truncate(),
@@ -3766,41 +3698,37 @@ fn build_wizard_step_identity(
                 )
                 .color(t.text_muted),
             )
-            .child(
-                text("高级：自定义实例 ID")
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            ),
+            .child(text("自定义实例 ID").font(t.ty_caption).color(t.text_muted)),
     );
 
-    let mut body = col()
-        .key("wizard-step-identity")
+    let identity = col()
         .w_full()
         .child(preview_strip)
-        .child(el().h(8.0))
+        .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "显示名称",
-            format!(
-                "例如：{} · 工作（首字将作为图标角标）",
-                provider.short_name()
-            ),
+            "为工作和个人账号设置不同名称",
             name_input,
             t,
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "标识色",
-            "作为图标右下角徽章配色，多开并行时一目了然",
+            "用角标颜色区分不同实例",
             dots,
             t,
-        ))
-        .child(hairline(t.hairline).w_full())
+        ));
+    let mut body = col()
+        .key("wizard-step-identity")
+        .w_full()
+        .child(settings_group_card(identity, t))
+        .child(el().h(8.0))
         .child(custom_id_toggle);
 
     if custom_id_open {
-        body = body.child(settings_flat_row(
-            "实例 ID（可选）",
-            "默认自动生成全局唯一标识，仅需自定义时填写",
+        let id_row = settings_flat_row(
+            "实例 ID",
+            "留空时自动生成",
             el().w(240.0)
                 .h(32.0)
                 .px(10.0)
@@ -3824,7 +3752,8 @@ fn build_wizard_step_identity(
                         .key("wizard-custom-id-input"),
                 ),
             t,
-        ));
+        );
+        body = body.child(settings_group_card(id_row, t));
     }
 
     if let Some(err) = &draft.error {
@@ -3975,10 +3904,12 @@ fn build_wizard_step_auth_config(
                         .child(hairline(t.hairline).w_full())
                         .child(
                             el().w_full().py(10.0).child(
-                                text("自动创建应用内独立目录，与本机 agy 账号完全隔离，不弹系统钥匙串")
-                                    .font(t.ty_caption)
-                                    .color(t.text_secondary)
-                                    .wrap(),
+                                text(
+                                    "登录信息单独存放，不影响本机 agy 账号，也不会弹出钥匙串提示。",
+                                )
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .wrap(),
                             ),
                         )
                         .child(hairline(t.hairline).w_full())
@@ -5365,6 +5296,61 @@ fn probe_capability_badges(probe: &AcpProbeResult) -> Vec<&'static str> {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn wizard_progress_keeps_long_names_on_one_line_and_locks_during_login() {
+        let mut state = DesktopState::default();
+        crate::scene_wizard_step2_identity_dark(&mut state);
+        let name = "Antigravity · 设计团队的工作实例，包含很长的名称和标点".repeat(3);
+        state
+            .settings
+            .new_instance_draft
+            .display_name_edit
+            .replace_text(&name);
+        let mut rt = Runtime::new(state, crate::view, (960.0, 620.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+            rt.settle_all();
+            rt.frame(0.0);
+        };
+        tap(&mut rt, "wizard-custom-id-toggle");
+        assert!(rt.find("wizard-custom-id-input").is_some());
+        tap(&mut rt, "wizard-next-btn");
+        assert_eq!(
+            rt.state.settings.add_agent_wizard.step,
+            AddAgentWizardStep::AuthConfig
+        );
+        let (bar, _) = rt.presented("wizard-breadcrumb").unwrap();
+        assert!(bar[3] <= 41.0, "{bar:?}");
+        tap(&mut rt, "wizard-crumb-1");
+        assert_eq!(
+            rt.state.settings.add_agent_wizard.step,
+            AddAgentWizardStep::Identity
+        );
+        assert_eq!(
+            rt.state.settings.new_instance_draft.display_name_edit.text,
+            name
+        );
+
+        rt.update(|s, _| s.settings.add_agent_wizard.step = AddAgentWizardStep::Authenticate);
+        rt.frame(0.1);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (bar, _) = rt.presented("wizard-breadcrumb").unwrap();
+        assert!(bar[3] <= 41.0, "{bar:?}");
+        let (last, _) = rt.presented("wizard-crumb-3").unwrap();
+        assert!(last[0] + last[2] <= bar[0] + bar[2] - 16.0, "{last:?}");
+        tap(&mut rt, "wizard-crumb-1");
+        assert_eq!(
+            rt.state.settings.add_agent_wizard.step,
+            AddAgentWizardStep::Authenticate
+        );
+    }
 
     #[test]
     fn compact_settings_version_menu_stays_with_its_trigger_when_resized() {
