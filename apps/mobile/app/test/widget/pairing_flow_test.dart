@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pigcode_mobile/app/app_shell.dart';
+import 'package:pigcode_mobile/core/apns_bridge.dart';
+import 'package:pigcode_mobile/core/secure_store.dart';
 import 'package:pigcode_mobile/features/pairing/host_detail_page.dart';
 import 'package:pigcode_mobile/features/pairing/host_list_page.dart';
 import 'package:pigcode_mobile/main.dart';
@@ -13,8 +15,67 @@ import 'package:pigcode_transport/pigcode_transport.dart';
 import '../helpers/fake_rpc_transport.dart';
 import '../helpers/test_fixtures.dart';
 
+final class _TemporarilyLockedStore implements KeyValueSecureStore {
+  final store = InMemorySecureStore();
+  bool locked = true;
+
+  @override
+  Future<String?> read(String key) async {
+    if (locked) throw StateError('native storage details');
+    return store.read(key);
+  }
+
+  @override
+  Future<void> write(String key, String value) => store.write(key, value);
+
+  @override
+  Future<void> delete(String key) => store.delete(key);
+}
+
 void main() {
   group('Pairing & Host List widget flows', () {
+    testWidgets('启动时安全存储不可用，可以原地重试且不会误报为尚未配对', (tester) async {
+      final store = _TemporarilyLockedStore();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            secureStoreProvider.overrideWithValue(store),
+            apnsBridgeProvider.overrideWithValue(
+              FakeApnsPlatformBridge(
+                initialTap: const ApnsNotificationTap(
+                  hostId: 'offline',
+                  threadId: 'queued-tap',
+                ),
+              ),
+            ),
+          ],
+          child: const PigcodeMobileApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('无法读取主机配置'), findsOneWidget);
+      expect(find.textContaining('native storage details'), findsNothing);
+      expect(find.text('尚未配对任何主机'), findsNothing);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(AppShell)),
+        listen: false,
+      );
+      expect(
+        container.read(pushProvider).pendingDeepLink?.threadId,
+        'queued-tap',
+      );
+      expect(store.store.data, isEmpty);
+      store.locked = false;
+      await tester.tap(find.text('重新读取'));
+      await tester.pumpAndSettle();
+      expect(find.text('无法读取主机配置'), findsNothing);
+      expect(find.text('尚未配对任何主机'), findsOneWidget);
+      expect(container.read(pushProvider).pendingDeepLink, isNull);
+      expect(find.textContaining('目标主机未配对'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets(
       'paste pairing JSON -> shows 6-digit verification code -> enters paired host list',
       (tester) async {

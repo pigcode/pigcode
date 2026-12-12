@@ -4,12 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
-import '../core/apns_bridge.dart';
 import '../features/bots/bots_page.dart';
 import '../features/pairing/host_list_page.dart';
 import '../features/sidebar/sidebar_page.dart';
 import '../features/thread/thread_page.dart';
 import '../state/providers.dart';
+import 'empty_state.dart';
 import 'theme.dart';
 
 /// Top-level three-tab shell coordinating Threads, Bots, and paired Hosts.
@@ -49,7 +49,16 @@ class _AppShellState extends ConsumerState<AppShell> {
     if (!mounted) {
       return;
     }
-    await ref.read(connectionProvider.notifier).bootstrap();
+    try {
+      await ref.read(connectionProvider.notifier).bootstrap();
+    } catch (_) {
+      // HostProfilesNotifier already records the storage failure. Let the
+      // user retry without exposing native diagnostics or losing a push tap.
+      if (mounted && ref.read(hostProfilesProvider).errorMessage == null) {
+        rethrow;
+      }
+      return;
+    }
     if (!mounted) {
       return;
     }
@@ -69,18 +78,20 @@ class _AppShellState extends ConsumerState<AppShell> {
     }
   }
 
-  Future<void> _handlePushDeepLink(ApnsNotificationTap tap) async {
-    final seq = ++_deepLinkSeq;
-    if (!mounted || seq != _deepLinkSeq) {
-      return;
-    }
+  Future<void> _openPendingDeepLink() async {
     final bootstrap = _bootstrapFuture;
     if (bootstrap != null) {
       await bootstrap;
     }
-    if (!mounted || seq != _deepLinkSeq) {
+    if (!mounted ||
+        (widget.autoBootstrap && !ref.read(hostProfilesProvider).initialized)) {
       return;
     }
+    // Read only after initialization. Notifications remain pending across
+    // storage failure, and stale callbacks cannot consume a tap twice.
+    final tap = ref.read(pushProvider.notifier).consumePendingDeepLink();
+    if (tap == null) return;
+    final seq = ++_deepLinkSeq;
     await ref.read(hostProfilesProvider.notifier).initialize();
     if (!mounted || seq != _deepLinkSeq) {
       return;
@@ -429,14 +440,9 @@ class _AppShellState extends ConsumerState<AppShell> {
   @override
   Widget build(BuildContext context) {
     ref.listen<PushState>(pushProvider, (previous, next) {
-      final tap = next.pendingDeepLink;
-      if (tap != null && tap != previous?.pendingDeepLink) {
-        final consumed = ref
-            .read(pushProvider.notifier)
-            .consumePendingDeepLink();
-        if (consumed != null) {
-          unawaited(_handlePushDeepLink(consumed));
-        }
+      if (next.pendingDeepLink != null &&
+          next.pendingDeepLink != previous?.pendingDeepLink) {
+        unawaited(_openPendingDeepLink());
       }
     });
 
@@ -447,23 +453,39 @@ class _AppShellState extends ConsumerState<AppShell> {
     final connection = ref.watch(connectionProvider);
     final profiles = ref.watch(hostProfilesProvider);
     final now = ref.watch(clockProvider)();
-    // Ensure PushNotifier initializes immediately so cold-start taps & reconnect
-    // sync work even before the user visits HostDetailPage.
     final pushState = ref.watch(pushProvider);
+    final c = PigcodeColors.of(context);
+    // A locked or unavailable store says nothing about whether a device is
+    // paired. Keep cold-start notification taps pending until profiles load.
+    if (widget.autoBootstrap && !profiles.initialized) {
+      return Scaffold(
+        backgroundColor: c.canvas,
+        body: SafeArea(
+          child: profiles.errorMessage == null
+              ? Center(
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: c.textPrimary,
+                  ),
+                )
+              : PigcodeEmptyState(
+                  icon: Icons.lock_outline_rounded,
+                  title: '无法读取主机配置',
+                  message: '安全存储暂不可用，请解锁设备后重试。',
+                  action: FilledButton(
+                    onPressed: () => _bootstrapFuture = _runBootstrap(),
+                    child: const Text('重新读取'),
+                  ),
+                ),
+        ),
+      );
+    }
+
     if (pushState.pendingDeepLink != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) {
-          return;
-        }
-        final consumed = ref
-            .read(pushProvider.notifier)
-            .consumePendingDeepLink();
-        if (consumed != null) {
-          unawaited(_handlePushDeepLink(consumed));
-        }
+        if (mounted) unawaited(_openPendingDeepLink());
       });
     }
-    final c = PigcodeColors.of(context);
 
     final botPendingApprovals = approval.allPending
         .where((request) => bots.isBotThread(request.threadId))
