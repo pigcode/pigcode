@@ -7559,6 +7559,9 @@ impl DesktopState {
         self.nav = PrimaryNav::Home;
         self.bots.clear_confirmations();
         self.home_view = HomeView::NewThread;
+        if !self.composer.has_content() && !self.composer.is_composing() {
+            self.project_agents.needs_choice = false;
+        }
         self.active_thread_tab = "main".into();
         self.thread_details_popover_open = false;
         self.user_message_menu = None;

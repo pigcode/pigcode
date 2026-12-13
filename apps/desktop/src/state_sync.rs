@@ -81,6 +81,7 @@ impl DesktopState {
         self.composer.inline_mcp_meta.clear();
         self.composer.available_skills.clear();
         self.pending_capability_enable = None;
+        self.project_agents = Default::default();
         self.selected_project_id = None;
         self.selected_project_name = "未选择项目".into();
         self.selected_host_name = "本机".into();
@@ -3214,8 +3215,25 @@ impl DesktopState {
             .selected_instance_id
             .as_deref()
             .and_then(|id| agents.iter().find(|agent| agent.id == id));
+        let bound = self.keep_draft_account();
+        if bound
+            && scoped.is_none()
+            && self.live_mode
+            && self.selected_project_id.is_some()
+            && let Some(id) = self.selected_instance_id.as_deref()
+            && self
+                .agent_defaults_by_host
+                .get(&host_id.0)
+                .is_some_and(|d| d.instance_enabled(self.selected_project_id.as_deref(), id, false))
+        {
+            // The host list can temporarily omit project-only accounts.
+            // Only the project reply can invalidate this selection.
+            return;
+        }
         let chosen = if matches!(self.home_view, HomeView::Thread(_)) {
             selected
+        } else if bound {
+            selected.filter(|a| a.is_selectable())
         } else {
             selected
                 .filter(|agent| agent.is_selectable())
@@ -3293,7 +3311,12 @@ impl DesktopState {
             self.selected_instance_id = None;
             self.selected_model_id = None;
             self.selected_effort = None;
-            self.selected_agent_label = "暂无可用 Agent".into();
+            self.project_agents.needs_choice = bound;
+            self.selected_agent_label = if bound {
+                "请重新选择 Agent".into()
+            } else {
+                "暂无可用 Agent".into()
+            };
         }
     }
 
@@ -3760,6 +3783,7 @@ impl DesktopState {
             self.model_effort_prefs.insert(old_key, old_eff);
         }
 
+        self.project_agents.needs_choice = false;
         self.draft_model_explicitly_chosen = true;
         self.selected_instance_id = Some(instance_id.to_owned());
         self.selected_model_id = model_id.clone();
@@ -3810,6 +3834,8 @@ impl DesktopState {
             .and_then(|id| options.iter().find(|agent| agent.id == id));
         if matches!(self.home_view, HomeView::Thread(_)) {
             selected
+        } else if self.keep_draft_account() {
+            selected.filter(|a| a.is_selectable())
         } else {
             selected
                 .filter(|agent| agent.is_selectable())
@@ -4357,7 +4383,9 @@ impl DesktopState {
             let override_mode = self
                 .live_mode
                 .then(|| self.effective_running_send_mode(is_mod_enter));
-            if self.intercept_disabled_capability_for_composer_submit(override_mode) {
+            if (self.composer.has_content() && self.block_unavailable_draft())
+                || self.intercept_disabled_capability_for_composer_submit(override_mode)
+            {
                 return true;
             }
             self.pending_capability_enable = None;
@@ -4427,6 +4455,9 @@ impl DesktopState {
     pub(crate) fn submit_plain_prompt_tx(&mut self, prompt: String, tx: &mut Tx) {
         let was_new_thread = matches!(self.home_view, HomeView::NewThread);
         self.composer.edit.replace_text(&prompt);
+        if self.block_unavailable_draft() {
+            return;
+        }
         if self.composer.submit() {
             let skill_refs = self
                 .composer
@@ -4488,7 +4519,9 @@ impl DesktopState {
             }
             return;
         }
-        if self.intercept_disabled_capability_for_composer_submit(override_mode) {
+        if self.block_unavailable_draft()
+            || self.intercept_disabled_capability_for_composer_submit(override_mode)
+        {
             return;
         }
         self.pending_capability_enable = None;
@@ -4630,6 +4663,9 @@ impl DesktopState {
     ///   stripping disabled capability `skill_refs`, disabled `[MCP: ...]` instructions, and
     ///   `/computer` / `/browser` / `/chrome` rewrites while preserving any other enabled skills.
     pub fn confirm_pending_capability_enable(&mut self, enable_mcp: bool, tx: &mut Tx) {
+        if self.pending_capability_enable.is_some() && self.block_unavailable_draft() {
+            return;
+        }
         let Some(pending) = self.pending_capability_enable.take() else {
             return;
         };

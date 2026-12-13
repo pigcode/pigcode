@@ -86,15 +86,20 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
       _draftHostId = connection.activeHostId;
       _draftSession = connection.rpcSessionId;
       _appliedRevision = revision;
-      if (loaded != null &&
-          _pickedInstance &&
-          _currentInstance(loaded) == null) {
-        _needsNewSelection = true;
-      }
-      if (!_pickedInstance || _currentInstance(loaded) == null) {
+      // A failed refresh must not lose the draft's account. The sheet stays
+      // unavailable until a later, successful response for this project.
+      if (loaded == null) return;
+      final hasContent =
+          _promptController.text.trim().isNotEmpty ||
+          _stagedAttachments.isNotEmpty;
+      final keepAccount =
+          _selectedInstanceId != null && (_pickedInstance || hasContent);
+      final unavailable = _currentInstance(loaded) == null;
+      if (keepAccount && unavailable) _needsNewSelection = true;
+      if (!keepAccount || unavailable) {
         _pickedInstance = false;
         _selectedInstanceId = null;
-        _selectedModelId = loaded?.defaultModelId;
+        _selectedModelId = _needsNewSelection ? null : loaded.defaultModelId;
         _selectedEffort = null;
       }
       if (!_needsNewSelection) _applyDraftOptionsDefaults(loaded);
@@ -623,6 +628,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                         _SheetDropdownRow<String>(
                           label: 'Agent 实例',
                           subtitle: _needsNewSelection ? '原实例已不可用，请重新选择' : null,
+                          hint: '选择实例',
                           fieldKey: const ValueKey<String>(
                             'new-thread-instance-dropdown',
                           ),
@@ -661,9 +667,13 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                             if (value == null) {
                               return;
                             }
-                            final matched = instances.firstWhere(
-                              (i) => i.id == value,
+                            final current = _draftOptionsFor(
+                              ref.read(sidebarProvider),
                             );
+                            final matched = current?.instances
+                                .where((i) => i.id == value && _isSelectable(i))
+                                .firstOrNull;
+                            if (matched == null) return;
                             setState(() {
                               _saveEffortPref(currentInstance);
                               _pickedInstance = true;
@@ -927,10 +937,12 @@ class _SheetDropdownRow<T> extends StatelessWidget {
     required this.items,
     required this.onChanged,
     this.subtitle,
+    this.hint,
   });
 
   final String label;
   final String? subtitle;
+  final String? hint;
   final Key fieldKey;
   final T? value;
   final List<DropdownMenuItem<T>> items;
@@ -988,6 +1000,9 @@ class _SheetDropdownRow<T> extends StatelessWidget {
                   borderRadius: BorderRadius.circular(14),
                   focusColor: c.selected,
                   value: value,
+                  hint: hint == null
+                      ? null
+                      : Text(hint!, overflow: TextOverflow.ellipsis),
                   isDense: true,
                   isExpanded: true,
                   dropdownColor: c.elevated,

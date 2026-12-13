@@ -365,6 +365,47 @@ void main() {
         );
         expect(modelPicker.items!.map((i) => i.value), ['selected']);
         expect(modelPicker.value, 'selected');
+
+        // A prompt binds the default instance even without touching the picker.
+        // An update must never redirect unsent text to a different account.
+        final prompt = find.byKey(
+          const ValueKey<String>('new-thread-prompt-input'),
+        );
+        final picker = find.byKey(
+          const ValueKey<String>('new-thread-instance-dropdown'),
+        );
+        await tester.enterText(prompt, '仅发送给当前工作账号');
+        await tester.pumpAndSettle();
+        final beforeSwitch = liveDraft;
+        await changeAgents(
+          ThreadDraftOptionsResult(
+            defaultInstanceId: 'opencode',
+            instances: beforeSwitch.instances,
+          ),
+        );
+        expect(
+          tester.widget<DropdownButton<String>>(picker).value,
+          'opencode_2',
+        );
+        await changeAgents(
+          ThreadDraftOptionsResult(
+            defaultInstanceId: 'opencode',
+            instances: [beforeSwitch.instances.first],
+          ),
+        );
+        expect(tester.widget<DropdownButton<String>>(picker).value, isNull);
+        expect(find.text('原实例已不可用，请重新选择'), findsOneWidget);
+        expect(find.text('仅发送给当前工作账号'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.byKey(const ValueKey<String>('new-thread-submit-button')),
+              )
+              .onPressed,
+          isNull,
+        );
+        await changeAgents(beforeSwitch);
+        expect(tester.widget<DropdownButton<String>>(picker).value, isNull);
         await tester.tap(
           find.byKey(const ValueKey<String>('new-thread-instance-dropdown')),
         );

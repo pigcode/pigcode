@@ -667,3 +667,80 @@ fn local_command_env_rows_must_be_unambiguous() {
         assert!(state.build_custom_acp_config_json().is_err(), "{key}");
     }
 }
+
+#[test]
+fn unsent_draft_keeps_its_account_and_input_through_host_changes() {
+    use crate::state::HomeView;
+    use pigcode_protocol::{HostId, ProjectId, methods::ThreadDraftOptionsResult};
+    use rune::{Key, KeyEvent, Mods, Tx};
+    for attachment_only in [false, true] {
+        let mut state = DesktopState::default();
+        state.home_view = HomeView::NewThread;
+        state.selected_project_id = Some("project".into());
+        let host = HostId(state.selected_host_id.clone());
+        let choices: Vec<_> = state
+            .enabled_composer_agent_options()
+            .into_iter()
+            .take(2)
+            .collect();
+        assert_eq!(choices.len(), 2);
+        let load = |s: &mut DesktopState, n: usize, remove: bool| {
+            s.receive_agent_draft(
+                host.clone(),
+                Some(ProjectId("project".into())),
+                ThreadDraftOptionsResult {
+                    instances: choices[usize::from(remove)..].to_vec(),
+                    default_instance_id: Some(choices[n].id.clone()),
+                    default_model_id: None,
+                    fallback_notice: None,
+                },
+            );
+        };
+        state.composer.clear_draft();
+        state.draft_model_explicitly_chosen = false;
+        load(&mut state, 0, false);
+        if attachment_only {
+            state
+                .composer
+                .pending_images
+                .push(crate::composer::ComposerImageDraft {
+                    local_id: 1,
+                    file_name: "image.png".into(),
+                    mime_type: "image/png".into(),
+                    bytes: vec![0u8; 8].into(),
+                    size_bytes: 8,
+                    width: None,
+                    height: None,
+                });
+        } else {
+            state.composer.edit.replace_text("发给之前的账号");
+        }
+        load(&mut state, 1, false);
+        assert_eq!(state.selected_instance_id.as_ref(), Some(&choices[0].id));
+        load(&mut state, 1, true);
+        assert!(state.selected_composer_agent().is_none());
+        state.ensure_selected_agent_valid();
+        load(&mut state, 1, false);
+        assert!(state.selected_composer_agent().is_none());
+        state.live_mode = true;
+        let mut tx = Tx::default();
+        let count = state.composer.submit_count;
+        state.handle_composer_key_tx(
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+            &mut tx,
+        );
+        state.submit_composer_live_tx(&mut tx);
+        assert_eq!(state.composer.submit_count, count);
+        assert!(state.composer.has_content());
+        if attachment_only {
+            assert_eq!(state.composer.pending_images.len(), 1);
+        } else {
+            assert_eq!(state.composer.edit.text, "发给之前的账号");
+        }
+        state.select_composer_agent(&choices[1].id, None);
+        assert_eq!(state.selected_composer_agent().unwrap().id, choices[1].id);
+    }
+}
