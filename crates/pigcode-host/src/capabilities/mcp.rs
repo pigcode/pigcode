@@ -47,6 +47,8 @@ use crate::capabilities::{
 use crate::crypto::MasterKey;
 use crate::settings::{SettingsError, SettingsStore};
 
+mod managed;
+
 /// Top-level `settings.json` key holding managed MCP entries and discovery toggle overrides.
 pub const KEY_CAPABILITIES_MCP: &str = "capabilities.mcp";
 
@@ -358,7 +360,7 @@ impl McpManager {
             {
                 continue;
             }
-            let mut transport = stored.transport.clone();
+            let mut transport = stored.visible_transport();
             if redact_paths {
                 redact_transport_paths(&mut transport);
             }
@@ -472,86 +474,13 @@ impl McpManager {
             })
             .unwrap_or_else(|| format!("mcp_{}", Uuid::new_v4().simple()));
 
-        let slot_id = existing_idx
-            .and_then(|idx| state.servers[idx].secret_slot_id.clone())
-            .unwrap_or_else(|| format!("mcp-{}", sanitize_slot_suffix(&id)));
-
-        // Merge incoming secret maps against existing sealed secrets on disk:
-        // - omitted key => keep existing sealed value
-        // - empty string => clear key
-        // - non-empty string => update key
-        let mut sealed_secrets = self.inner.secret_store.unseal_map(&slot_id)?;
-        let incoming_secrets = match &transport {
-            McpTransport::Stdio { .. } => &params.secret_env,
-            McpTransport::Http { .. } | McpTransport::Sse { .. } => &params.secret_headers,
+        let prior = existing_idx.map(|idx| &state.servers[idx]);
+        let stored_slot_id = prior.and_then(|s| s.secret_slot_id.clone());
+        let incoming = match transport {
+            McpTransport::Stdio { .. } => params.secret_env,
+            McpTransport::Http { .. } | McpTransport::Sse { .. } => params.secret_headers,
         };
-        for (k, v) in incoming_secrets {
-            let key = k.trim();
-            if key.is_empty() {
-                continue;
-            }
-            if v.is_empty() {
-                sealed_secrets.remove(key);
-            } else {
-                sealed_secrets.insert(key.to_owned(), v.clone());
-            }
-        }
-        // Also remove any key explicitly promoted into plain env/headers so the key is not duplicated.
-        match &transport {
-            McpTransport::Stdio { env, .. } => {
-                for plain_k in env.keys() {
-                    if !incoming_secrets.contains_key(plain_k) {
-                        sealed_secrets.remove(plain_k);
-                    }
-                }
-            }
-            McpTransport::Http { headers, .. } | McpTransport::Sse { headers, .. } => {
-                for plain_k in headers.keys() {
-                    if !incoming_secrets.contains_key(plain_k) {
-                        sealed_secrets.remove(plain_k);
-                    }
-                }
-            }
-        }
-
-        self.inner
-            .secret_store
-            .seal_map(&slot_id, &sealed_secrets)?;
-        let secret_keys: Vec<String> = sealed_secrets.keys().cloned().collect();
-        let stored_slot_id = if secret_keys.is_empty() {
-            None
-        } else {
-            Some(slot_id)
-        };
-
-        // Ensure transport's plain maps never accidentally echo keys owned by secret slot.
-        match &mut transport {
-            McpTransport::Stdio {
-                env,
-                secret_env_keys,
-                ..
-            } => {
-                for k in &secret_keys {
-                    env.remove(k);
-                }
-                *secret_env_keys = secret_keys;
-            }
-            McpTransport::Http {
-                headers,
-                secret_header_keys,
-                ..
-            }
-            | McpTransport::Sse {
-                headers,
-                secret_header_keys,
-                ..
-            } => {
-                for k in &secret_keys {
-                    headers.remove(k);
-                }
-                *secret_header_keys = secret_keys;
-            }
-        }
+        let merged = self.merge_credentials(prior, &mut transport, incoming)?;
 
         let enabled = params.enabled.unwrap_or_else(|| {
             existing_idx
@@ -569,12 +498,15 @@ impl McpManager {
             secret_slot_id: stored_slot_id,
         };
 
-        if let Some(idx) = existing_idx {
-            state.servers[idx] = stored.clone();
+        let idx = if let Some(idx) = existing_idx {
+            state.servers[idx] = stored;
+            idx
         } else {
-            state.servers.push(stored.clone());
-        }
-        self.save_state(&state)?;
+            state.servers.push(stored);
+            state.servers.len() - 1
+        };
+        self.persist_managed(&mut state, Some((idx, merged)))?;
+        let stored = state.servers.swap_remove(idx);
 
         // Invalidate stale cached probe after configuration changes.
         self.inner
@@ -626,7 +558,7 @@ impl McpManager {
                 scope: stored.scope.clone(),
                 source: McpServerSource::Managed {},
                 pack: None,
-                transport: stored.transport.clone(),
+                transport: stored.visible_transport(),
                 enabled: stored.enabled,
                 agent_allowlist: stored.agent_allowlist.clone(),
                 shadowed_by: None,
@@ -638,7 +570,7 @@ impl McpManager {
                     .get(&stored.id)
                     .cloned(),
             };
-            self.save_state(&state)?;
+            self.persist_managed(&mut state, None)?;
             return Ok(entry);
         }
 
@@ -649,7 +581,7 @@ impl McpManager {
             .find(|b| b.id == id)
         {
             state.overrides.insert(builtin.id.clone(), params.enabled);
-            self.save_state(&state)?;
+            self.persist_managed(&mut state, None)?;
             let cached = self
                 .inner
                 .probe_cache
@@ -672,7 +604,7 @@ impl McpManager {
         };
 
         state.overrides.insert(id.to_owned(), params.enabled);
-        self.save_state(&state)?;
+        self.persist_managed(&mut state, None)?;
 
         Ok(McpServerEntry {
             id: rec.id.clone(),
@@ -719,10 +651,10 @@ impl McpManager {
             return Ok(false);
         };
         let removed = state.servers.remove(idx);
+        self.persist_managed(&mut state, None)?;
         if let Some(slot_id) = removed.secret_slot_id.as_deref() {
-            let _ = self.inner.secret_store.delete_slot(slot_id)?;
+            self.retire_slot(&state, slot_id);
         }
-        self.save_state(&state)?;
         self.inner
             .probe_cache
             .lock()
@@ -902,8 +834,15 @@ impl McpManager {
         project_root: Option<&Path>,
         agent_instance_id: Option<&str>,
     ) -> Result<(Vec<CompiledMcpServer>, String), McpError> {
-        let state = self.load_state()?;
         let (discovered, _) = self.scan_external_configs(project_id, project_root);
+        // Keep a writer from retiring a slot between reading its reference
+        // and unsealing it. No external scan runs under this lock.
+        let guard = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let state = self.load_state()?;
 
         // Collect candidates annotated with precedence rank (lower number = higher precedence).
         // 0 = Enabled Toggleable Builtin, 1 = Project Managed, 2 = ProjectFile, 3 = Global Managed, 4 = ExternalCli.
@@ -951,6 +890,7 @@ impl McpManager {
             ranked.push((rank, compiled));
         }
 
+        drop(guard);
         for rec in discovered {
             let enabled = state
                 .overrides
@@ -1052,9 +992,16 @@ impl McpManager {
                 },
             });
         }
-        let state = self.load_state()?;
-        if let Some(stored) = state.servers.iter().find(|s| s.id == id) {
-            return self.unseal_managed(stored);
+        {
+            let _guard = self
+                .inner
+                .write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let state = self.load_state()?;
+            if let Some(stored) = state.servers.iter().find(|s| s.id == id) {
+                return self.unseal_managed(stored);
+            }
         }
         let (discovered, _) = self.scan_external_configs(project_id, project_root);
         let Some(rec) = discovered.into_iter().find(|r| r.id == id) else {
@@ -1120,28 +1067,15 @@ impl McpManager {
     }
 
     fn load_state(&self) -> Result<StoredMcpState, McpError> {
-        let outcome = self.inner.settings_store.load()?;
-        match outcome
-            .document
-            .get_typed::<StoredMcpState>(KEY_CAPABILITIES_MCP)
-        {
-            Ok(Some(state)) => Ok(state),
-            Ok(None) => Ok(StoredMcpState::default()),
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to decode settings.json[capabilities.mcp]; falling back to empty state"
-                );
-                Ok(StoredMcpState::default())
-            }
-        }
-    }
-
-    fn save_state(&self, state: &StoredMcpState) -> Result<(), McpError> {
-        self.inner
+        // A malformed section must not be treated as an empty configuration
+        // and overwritten by a later toggle or edit.
+        Ok(self
+            .inner
             .settings_store
-            .try_update(|doc| doc.set_typed(KEY_CAPABILITIES_MCP, state))?;
-        Ok(())
+            .load()?
+            .document
+            .get_typed::<StoredMcpState>(KEY_CAPABILITIES_MCP)?
+            .unwrap_or_default())
     }
 
     fn snapshot_toggleable_builtins(&self) -> Vec<ToggleableBuiltinMcp> {
@@ -1410,22 +1344,10 @@ fn allowlist_permits(allowlist: &[String], agent_instance_id: Option<&str>) -> b
     }
 }
 
-fn sanitize_slot_suffix(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(96)
-        .collect()
-}
-
 fn looks_like_secret_key(key: &str) -> bool {
     let upper = key.trim().to_ascii_uppercase();
-    upper == "AUTHORIZATION"
+    pigcode_protocol::credentials::is_agent_secret_env_key(key)
+        || upper == "AUTHORIZATION"
         || upper == "X-API-KEY"
         || upper == "API-KEY"
         || upper.contains("TOKEN")
@@ -4771,3 +4693,6 @@ args = ["--stdio"]
         );
     }
 }
+
+#[cfg(test)]
+mod managed_tests;
