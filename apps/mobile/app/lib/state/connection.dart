@@ -1081,14 +1081,13 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
           linkStatus: SecureLinkStatus.incompatible,
           clearActiveChannel: true,
           reconnecting: false,
-          errorMessage: linkState.disconnectReason ?? '协议版本不兼容。',
+          errorMessage: '协议版本不兼容，请升级主机或手机端。',
         );
         unawaited(_teardownActiveConnection(clearHost: false));
       } else if (linkState.status == SecureLinkStatus.disconnected) {
         _handleUnexpectedDisconnect(
           hostId: profile.hostId,
           generation: generation,
-          reason: linkState.disconnectReason,
         );
       }
     });
@@ -1153,7 +1152,6 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
   void _handleUnexpectedDisconnect({
     required HostId hostId,
     required int generation,
-    String? reason,
   }) {
     if (_disposed || generation != _connectGeneration || _manualDisconnect) {
       return;
@@ -1162,9 +1160,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
       linkStatus: SecureLinkStatus.disconnected,
       clearActiveChannel: true,
       clearHostStatus: true,
-      errorMessage: reason != null && reason.isNotEmpty
-          ? '连接已断开（$reason），正在尝试重连…'
-          : '连接已断开，正在尝试重连…',
+      errorMessage: '连接已断开，正在尝试重连…',
     );
     unawaited(_teardownActiveConnection(clearHost: false));
     _scheduleReconnect(hostId);

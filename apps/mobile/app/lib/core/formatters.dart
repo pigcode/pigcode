@@ -300,6 +300,13 @@ String formatRelativeTimestamp(String isoString, {DateTime? now}) {
 /// Extracts a concise Chinese error message from transport, RPC, or generic errors.
 String describeError(Object error) {
   if (error is SecureLinkException) {
+    // A failed LAN/relay race wraps the original relay error. Display the
+    // actionable reason without echoing the transport's diagnostic string.
+    final cause = error.cause;
+    if (error.code == SecureLinkErrorCode.connectionFailed &&
+        cause is RelayException) {
+      return describeError(cause);
+    }
     return switch (error.code) {
       SecureLinkErrorCode.invalidPairingPayload =>
         '配对信息无效，请重新扫码或粘贴主机生成的完整配对 JSON。',
@@ -310,17 +317,28 @@ String describeError(Object error) {
       SecureLinkErrorCode.timeout => '连接或握手超时，请检查网络与中继可达性。',
       SecureLinkErrorCode.selfConnectionForbidden => '无法与自身静态公钥配对。',
       SecureLinkErrorCode.noEndpoint => '缺少可用的局域网地址或中继配置。',
-      _ => error.message,
+      SecureLinkErrorCode.connectionFailed => '暂时无法连接主机，请检查网络和中继配置。',
+      SecureLinkErrorCode.closed => '连接已断开，请重新连接。',
+      SecureLinkErrorCode.handshakeFailed ||
+      SecureLinkErrorCode.protocolError => '无法建立加密连接，请检查主机版本和配对信息。',
+      SecureLinkErrorCode.rolePlatformMismatch ||
+      SecureLinkErrorCode.mobileLanPairingForbidden => '请使用主机生成的手机端配对码。',
+      SecureLinkErrorCode.invalidState => '连接状态已变化，请稍后重试。',
     };
   }
   if (error is RelayException) {
     return switch (error.code) {
-      RelayErrorCode.hostOffline => '目标主机当前不在线。',
+      RelayErrorCode.hostOffline => '请在电脑上启动主机并检查中继连接。',
       RelayErrorCode.tokenRejected => '中继令牌校验失败，请更新中继配置。',
       RelayErrorCode.relayBusy => '中继当前连接数已满，请稍后重试。',
       RelayErrorCode.incompatible => '中继协议版本不兼容。',
       RelayErrorCode.timeout => '连接中继超时，请检查网络。',
-      _ => error.message,
+      RelayErrorCode.connectionFailed ||
+      RelayErrorCode.closed => '暂时无法连接中继，请检查网络后重试。',
+      RelayErrorCode.redirectForbidden ||
+      RelayErrorCode.invalidRequest => '中继地址或配置无效，请在主机详情中更新中继。',
+      RelayErrorCode.protocolError ||
+      RelayErrorCode.controlFrameTooLarge => '中继响应异常，请检查中继服务和版本。',
     };
   }
   if (error is RpcRemoteException) {

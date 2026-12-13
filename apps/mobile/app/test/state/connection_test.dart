@@ -235,6 +235,11 @@ void main() {
 
         // Unexpected disconnect triggers automatic reconnect on driver #2.
         drivers.first.simulateDisconnect('network lost');
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          container.read(connectionProvider).errorMessage,
+          '连接已断开，正在尝试重连…',
+        );
         await Future<void>.delayed(const Duration(milliseconds: 80));
         expect(drivers.length, greaterThanOrEqualTo(2));
         expect(container.read(connectionProvider).isReady, isTrue);
@@ -304,9 +309,13 @@ void main() {
               transport: transport,
               relayRevision: 'rev-updated-2',
               connectError: driverAttempt == 1
-                  ? const RelayException(
-                      RelayErrorCode.hostOffline,
-                      'Host offline',
+                  ? const SecureLinkException(
+                      SecureLinkErrorCode.connectionFailed,
+                      'All LAN and Relay connection attempts failed',
+                      cause: RelayException(
+                        RelayErrorCode.hostOffline,
+                        'Host offline',
+                      ),
                     )
                   : null,
             );
@@ -347,6 +356,10 @@ void main() {
         expect(container.read(connectionProvider).isReady, isFalse);
 
         // Relay watch notifies host came online -> triggers immediate reconnect!
+        expect(
+          container.read(connectionProvider).errorMessage,
+          contains('启动主机'),
+        );
         watcherHandle.emitStatus(RelayHostStatusState.online);
         await Future<void>.delayed(const Duration(milliseconds: 40));
         expect(
