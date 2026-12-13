@@ -95,7 +95,25 @@ class _PairingPageState extends ConsumerState<PairingPage> {
     }
   }
 
+  void _clearInputError() {
+    if (ref.read(connectionProvider).pairing.stage ==
+        PairingStageStatus.failed) {
+      _connectionNotifier.resetPairingState();
+    }
+  }
+
+  void _changeMode(_PairingInputMode mode) {
+    if (_mode == mode) return;
+    FocusScope.of(context).unfocus();
+    _clearInputError();
+    setState(() {
+      _mode = mode;
+      _cameraArmed = false;
+    });
+  }
+
   Future<void> _pasteFromClipboard() async {
+    final previousInput = _jsonController.text;
     String? text;
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
@@ -107,13 +125,19 @@ class _PairingPageState extends ConsumerState<PairingPage> {
       ).showSnackBar(const SnackBar(content: Text('无法读取剪贴板，请在输入框中手动粘贴。')));
       return;
     }
-    if (!mounted || _mode != _PairingInputMode.paste) return;
+    if (!mounted ||
+        _mode != _PairingInputMode.paste ||
+        _jsonController.text != previousInput ||
+        ref.read(connectionProvider).pairing.isBusy) {
+      return;
+    }
     if (text == null || text.isEmpty) {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('剪贴板中没有可粘贴的文本。')));
       return;
     }
+    _clearInputError();
     _jsonController.text = text;
   }
 
@@ -171,8 +195,8 @@ class _PairingPageState extends ConsumerState<PairingPage> {
       children: <Widget>[
         Text(
           widget.isRelayUpdate
-              ? '扫描主机生成的新二维码，或粘贴最新的配对 JSON。'
-              : '先在主机上配置中继，再打开「设置 → 手机端」生成配对码。',
+              ? '请使用主机新生成的二维码或配对 JSON。'
+              : '在电脑的「设置 → 手机端」生成配对码。',
           style: TextStyle(fontSize: 13.5, height: 1.5, color: c.textSecondary),
         ),
         const SizedBox(height: 16),
@@ -192,14 +216,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
                   icon: Icons.content_paste_outlined,
                 ),
               ],
-          onChanged: (value) {
-            setState(() {
-              _mode = value;
-              if (_mode != _PairingInputMode.scan) {
-                _cameraArmed = false;
-              }
-            });
-          },
+          onChanged: _changeMode,
         ),
         const SizedBox(height: 18),
         Text(
@@ -214,9 +231,10 @@ class _PairingPageState extends ConsumerState<PairingPage> {
         TextField(
           key: const ValueKey<String>('pairing-device-name-field'),
           controller: _deviceNameController,
+          onChanged: (_) => _clearInputError(),
           style: TextStyle(fontSize: 14, color: c.textPrimary),
           decoration: InputDecoration(
-            hintText: '将显示在目标主机的已配对设备列表中',
+            hintText: '在电脑上显示的名称',
             hintStyle: TextStyle(fontSize: 13.5, color: c.textMuted),
             prefixIcon: Icon(
               Icons.smartphone_outlined,
@@ -277,7 +295,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            '点按「开启相机扫码」后才会请求相机权限。',
+                            '仅在扫码时申请相机权限。',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 12.5,
@@ -307,12 +325,8 @@ class _PairingPageState extends ConsumerState<PairingPage> {
                             key: const ValueKey<String>(
                               'pairing-switch-to-paste-button',
                             ),
-                            onPressed: () {
-                              setState(() {
-                                _mode = _PairingInputMode.paste;
-                                _cameraArmed = false;
-                              });
-                            },
+                            onPressed: () =>
+                                _changeMode(_PairingInputMode.paste),
                             child: Text(
                               '改用粘贴配对 JSON',
                               style: TextStyle(
@@ -329,7 +343,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
           if (_cameraArmed) ...[
             const SizedBox(height: 12),
             Text(
-              '将配对二维码放入取景框，识别后核对 6 位确认码。',
+              '对准二维码后，请核对两端的 6 位确认码。',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, height: 1.5, color: c.textMuted),
             ),
@@ -363,6 +377,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
           TextField(
             key: const ValueKey<String>('pairing-json-input'),
             controller: _jsonController,
+            onChanged: (_) => _clearInputError(),
             autocorrect: false,
             enableSuggestions: false,
             smartDashesType: SmartDashesType.disabled,

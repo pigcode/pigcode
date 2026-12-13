@@ -223,7 +223,11 @@ void main() {
         // Starts in empty hosts view; surfaces both QR and JSON paths upfront before tapping CTA.
         expect(find.text('尚未配对任何主机'), findsOneWidget);
         expect(find.textContaining('扫描二维码或粘贴配对 JSON'), findsOneWidget);
-        expect(find.text('配对主机（扫码 / JSON）'), findsOneWidget);
+        expect(find.text('开始配对'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('host-list-pair-button')),
+          findsNothing,
+        );
         await tester.tap(
           find.byKey(const ValueKey<String>('empty-hosts-pair-button')),
         );
@@ -281,6 +285,10 @@ void main() {
         // Returned to paired hosts list with the newly paired host visible.
         expect(find.text('工作室 Mac'), findsOneWidget);
         expect(find.text('已配对主机（1）'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('host-list-pair-button')),
+          findsOneWidget,
+        );
         expect(
           container.read(connectionProvider).pairing.stage,
           PairingStageStatus.succeeded,
@@ -359,7 +367,7 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(
-          find.byKey(const ValueKey<String>('host-list-pair-button')),
+          find.byKey(const ValueKey<String>('empty-hosts-pair-button')),
         );
         await tester.pumpAndSettle();
         // BOT-09: Camera scanner must NOT auto-mount before explicit user opt-in.

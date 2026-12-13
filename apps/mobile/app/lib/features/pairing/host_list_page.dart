@@ -24,7 +24,7 @@ class HostListPage extends ConsumerWidget {
     final paired = await Navigator.of(context).push<HostProfile>(
       MaterialPageRoute<HostProfile>(builder: (_) => const PairingPage()),
     );
-    if (paired != null) {
+    if (paired != null && context.mounted) {
       onHostActivated?.call();
     }
   }
@@ -51,29 +51,30 @@ class HostListPage extends ConsumerWidget {
           ),
         ),
         actions: <Widget>[
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: OutlinedButton.icon(
-              key: const ValueKey<String>('host-list-pair-button'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: c.textPrimary,
-                side: BorderSide(color: c.controlBorder, width: 0.5),
-                shape: const StadiumBorder(),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 11,
-                  vertical: 5,
+          if (profiles.hosts.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: OutlinedButton.icon(
+                key: const ValueKey<String>('host-list-pair-button'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: c.textPrimary,
+                  side: BorderSide(color: c.controlBorder, width: 0.5),
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 5,
+                  ),
+                  minimumSize: const Size(0, 30),
+                  tapTargetSize: MaterialTapTargetSize.padded,
                 ),
-                minimumSize: const Size(0, 30),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              onPressed: () => _openPairing(context),
-              icon: const Icon(Icons.qr_code_scanner_rounded, size: 15),
-              label: const Text(
-                '配对主机',
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                onPressed: () => _openPairing(context),
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 15),
+                label: const Text(
+                  '配对主机',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                ),
               ),
             ),
-          ),
         ],
       ),
       body: profiles.isLoading && !profiles.initialized
@@ -87,6 +88,8 @@ class HostListPage extends ConsumerWidget {
                 ),
               ),
             )
+          : profiles.hosts.isEmpty && connection.revokedNotice == null
+          ? _firstHost(context)
           : ListView(
               padding: const EdgeInsets.only(bottom: 32),
               children: <Widget>[
@@ -113,28 +116,7 @@ class HostListPage extends ConsumerWidget {
                     ),
                   ),
                 if (profiles.hosts.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 50),
-                    child: PigcodeEmptyState(
-                      icon: Icons.dns_outlined,
-                      title: '尚未配对任何主机',
-                      message: '在桌面端打开「设置 → 手机端」，\n扫描二维码或粘贴配对 JSON。',
-                      action: FilledButton.icon(
-                        key: const ValueKey<String>('empty-hosts-pair-button'),
-                        onPressed: () => _openPairing(context),
-                        icon: const Icon(
-                          Icons.phonelink_setup_rounded,
-                          size: 17,
-                        ),
-                        label: Text(
-                          MediaQuery.textScalerOf(context).scale(14) > 20
-                              ? '开始配对'
-                              : '配对主机（扫码 / JSON）',
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
-                    ),
-                  )
+                  _firstHost(context)
                 else ...<Widget>[
                   PigcodeSectionHeader(
                     title: '已配对主机（${profiles.hosts.length}）',
@@ -205,6 +187,21 @@ class HostListPage extends ConsumerWidget {
                 ],
               ],
             ),
+    );
+  }
+
+  Widget _firstHost(BuildContext context) {
+    return PigcodeEmptyState(
+      icon: Icons.devices_rounded,
+      title: '尚未配对任何主机',
+      message: '在电脑上打开「设置 → 手机端」\n扫描二维码或粘贴配对 JSON',
+      action: FilledButton.icon(
+        key: const ValueKey<String>('empty-hosts-pair-button'),
+        style: FilledButton.styleFrom(minimumSize: const Size(144, 46)),
+        onPressed: () => _openPairing(context),
+        icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+        label: const Text('开始配对', textAlign: TextAlign.center),
+      ),
     );
   }
 }
@@ -285,9 +282,7 @@ class _HostFlatRow extends StatelessWidget {
                           style: TextStyle(
                             fontSize: 15,
                             height: 1.35,
-                            fontWeight: isActive
-                                ? FontWeight.w600
-                                : FontWeight.w500,
+                            fontWeight: FontWeight.w500,
                             color: isOfflineStyle
                                 ? c.textSecondary
                                 : c.textPrimary,

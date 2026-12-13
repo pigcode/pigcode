@@ -155,7 +155,7 @@ class BotsPage extends ConsumerWidget {
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             Text(
-              'Bots',
+              '助手',
               style: TextStyle(
                 fontSize: 17,
                 fontWeight: FontWeight.w600,
@@ -177,7 +177,7 @@ class BotsPage extends ConsumerWidget {
           if (connection.isReady || inbox.any((host) => host.canReply))
             IconButton(
               key: const ValueKey<String>('bots-refresh-button'),
-              tooltip: '刷新 Bots',
+              tooltip: '刷新助手',
               visualDensity: VisualDensity.compact,
               onPressed: botsState.isLoading
                   ? null
@@ -225,7 +225,7 @@ class BotsPage extends ConsumerWidget {
           ? PigcodeEmptyState(
               icon: Icons.smart_toy_outlined,
               title: '尚未连接任何主机',
-              message: '连接主机后就能查看 Bot 的待办和例程。',
+              message: '连接主机后就能查看助手的待办和例程。',
               action: onNavigateToHosts == null
                   ? null
                   : FilledButton(
@@ -346,7 +346,7 @@ class BotsPage extends ConsumerWidget {
               ),
               const SizedBox(height: 6),
               Text(
-                '连接主机后即可查看待你处理的决策卡片与 Bot 状态。',
+                '连接主机后即可查看待你处理的事项和助手状态。',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13,
@@ -807,8 +807,8 @@ class BotsPage extends ConsumerWidget {
           leading: Icon(Icons.dns_outlined, size: 14, color: c.textSecondary),
           trailing: Text(
             showStatus
-                ? '${bots.length} 个 Bot · ${host.badge.label}'
-                : '${bots.length} 个 Bot',
+                ? '${bots.length} 个助手 · ${host.badge.label}'
+                : '${bots.length} 个助手',
             style: TextStyle(fontSize: 12, color: c.textMuted),
           ),
         ),
@@ -825,7 +825,7 @@ class BotsPage extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
             child: Text(
               host.canReply && host.bots.hasLoadedItems
-                  ? '当前主机暂无 Bot'
+                  ? '当前主机暂无助手'
                   : host.badge.label,
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 13, color: c.textMuted),
@@ -941,10 +941,10 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
     if (bot == null) {
       return Scaffold(
         backgroundColor: c.canvas,
-        appBar: AppBar(title: const Text('Bot 详情')),
+        appBar: AppBar(title: const Text('助手详情')),
         body: Center(
           child: Text(
-            sameHost ? '该 Bot 不存在或已被移除' : '主机已切换，请返回收件箱',
+            sameHost ? '该助手不存在或已被移除' : '主机已切换，请返回收件箱',
             style: TextStyle(fontSize: 14, color: c.textSecondary),
           ),
         ),
@@ -3397,9 +3397,7 @@ class _BotChannelRow extends StatelessWidget {
     final topic = channel.topic.trim();
     final subtitle = (preview != null && preview.isNotEmpty)
         ? preview
-        : (topic.isNotEmpty
-              ? topic
-              : '${channel.memberBotIds.length} 个 Bot 成员');
+        : (topic.isNotEmpty ? topic : '${channel.memberBotIds.length} 位成员');
 
     return InkWell(
       key: ValueKey<String>('bot-channel-row-${channel.id}'),

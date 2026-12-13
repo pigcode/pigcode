@@ -588,7 +588,7 @@ class _HairlineBottomBar extends StatelessWidget {
               Expanded(
                 child: _BottomBarDestination(
                   key: const ValueKey<String>('nav-bots-tab'),
-                  label: 'Bots',
+                  label: '助手',
                   icon: Icons.smart_toy_outlined,
                   selectedIcon: Icons.smart_toy_rounded,
                   selected: selectedIndex == AppShell.botsTab,
@@ -706,7 +706,7 @@ class _BottomBarDestination extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 11,
                   height: 1.2,
-                  fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+                  fontWeight: FontWeight.w500,
                   color: fg,
                 ),
               ),

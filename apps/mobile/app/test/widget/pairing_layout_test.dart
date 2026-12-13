@@ -13,6 +13,45 @@ import '../helpers/fake_rpc_transport.dart';
 import '../helpers/test_fixtures.dart';
 
 void main() {
+  testWidgets('切换配对方式或修正输入会清除旧错误，保留设备名和原输入', (tester) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+          clockProvider.overrideWithValue(() => fixedTestNow),
+        ],
+        child: MaterialApp(
+          theme: PigcodeTheme.light(),
+          home: const PairingPage(initialPasteMode: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final name = find.byKey(const ValueKey('pairing-device-name-field'));
+    final field = find.byKey(const ValueKey('pairing-json-input'));
+    final submit = find.byKey(const ValueKey('pairing-submit-json-button'));
+    final error = find.textContaining('配对信息无效');
+    await tester.enterText(name, 'QA 手机');
+    await tester.enterText(field, 'bad');
+    await tester.pump();
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(error, findsOneWidget);
+    await tester.tap(find.text('扫码配对'));
+    await tester.pumpAndSettle();
+    expect(error, findsNothing);
+    expect(find.text('QA 手机'), findsOneWidget);
+    await tester.tap(find.text('粘贴配对 JSON'));
+    await tester.pumpAndSettle();
+    expect(find.text('bad'), findsOneWidget);
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(error, findsOneWidget);
+    await tester.enterText(field, 'new');
+    await tester.pumpAndSettle();
+    expect(error, findsNothing);
+  });
+
   testWidgets('小屏大字能读到完整主机名、指纹、地址和复制操作', (tester) async {
     tester.view.physicalSize = const Size(320, 568);
     tester.view.devicePixelRatio = 1;
