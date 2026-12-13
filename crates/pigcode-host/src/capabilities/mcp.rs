@@ -433,7 +433,6 @@ impl McpManager {
     pub fn upsert(&self, params: McpUpsertParams) -> Result<McpServerEntry, McpError> {
         let name = validate_server_name(&params.name)?;
         let mut transport = normalize_and_validate_transport(params.transport)?;
-        let agent_allowlist = normalize_allowlist(params.agent_allowlist);
 
         let _lock = self
             .inner
@@ -475,6 +474,11 @@ impl McpManager {
             .unwrap_or_else(|| format!("mcp_{}", Uuid::new_v4().simple()));
 
         let prior = existing_idx.map(|idx| &state.servers[idx]);
+        let agent_allowlist = params
+            .agent_allowlist
+            .map(normalize_allowlist)
+            .or_else(|| prior.map(|server| server.agent_allowlist.clone()))
+            .unwrap_or_default();
         let stored_slot_id = prior.and_then(|s| s.secret_slot_id.clone());
         let incoming = match transport {
             McpTransport::Stdio { .. } => params.secret_env,
@@ -694,11 +698,15 @@ impl McpManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let stripped = strip_jsonc(raw_json).map_err(|reason| {
-                McpError::InvalidParams(format!("invalid JSON/JSONC payload: {reason}"))
+            let stripped = strip_jsonc(raw_json).map_err(|_| {
+                McpError::InvalidParams("JSON 注释格式有误，请检查注释是否完整。".into())
             })?;
             let value: Value = serde_json::from_str(&stripped).map_err(|err| {
-                McpError::InvalidParams(format!("failed to parse MCP import JSON: {err}"))
+                McpError::InvalidParams(format!(
+                    "JSON 格式有误，请检查第 {} 行第 {} 列附近的内容。",
+                    err.line(),
+                    err.column()
+                ))
             })?;
             candidates = parse_import_json_value(&value)?;
         } else {
@@ -709,7 +717,7 @@ impl McpManager {
 
         if candidates.is_empty() {
             return Err(McpError::InvalidParams(
-                "no MCP servers found in import payload".to_owned(),
+                "未找到可导入的服务器，请检查 mcpServers 或 mcp 字段。".to_owned(),
             ));
         }
 
@@ -1028,9 +1036,7 @@ impl McpManager {
                 ..
             } => {
                 let mut merged_env = env.clone();
-                for (k, v) in secrets {
-                    merged_env.insert(k, v);
-                }
+                managed::overlay_values(&mut merged_env, secrets, false);
                 CompiledMcpTransport::Stdio {
                     command: command.clone(),
                     args: args.clone(),
@@ -1040,9 +1046,7 @@ impl McpManager {
             }
             McpTransport::Http { url, headers, .. } => {
                 let mut merged_headers = headers.clone();
-                for (k, v) in secrets {
-                    merged_headers.insert(k, v);
-                }
+                managed::overlay_values(&mut merged_headers, secrets, true);
                 CompiledMcpTransport::Http {
                     url: url.clone(),
                     headers: merged_headers,
@@ -1050,9 +1054,7 @@ impl McpManager {
             }
             McpTransport::Sse { url, headers, .. } => {
                 let mut merged_headers = headers.clone();
-                for (k, v) in secrets {
-                    merged_headers.insert(k, v);
-                }
+                managed::overlay_values(&mut merged_headers, secrets, true);
                 CompiledMcpTransport::Sse {
                     url: url.clone(),
                     headers: merged_headers,
@@ -1299,13 +1301,12 @@ fn normalize_and_validate_transport(transport: McpTransport) -> Result<McpTransp
 
 fn validate_http_url(raw: &str) -> Result<String, McpError> {
     let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed).map_err(|err| {
-        McpError::InvalidParams(format!("invalid MCP endpoint URL `{trimmed}`: {err}"))
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        McpError::InvalidParams("服务器地址无效，请输入完整的 HTTP 或 HTTPS 地址。".into())
     })?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(McpError::InvalidParams(
-            "MCP HTTP/SSE endpoint URL must use `http://` or `https://` with a valid host"
-                .to_owned(),
+            "服务器地址必须包含主机名，并以 http:// 或 https:// 开头。".to_owned(),
         ));
     }
     Ok(trimmed.to_owned())
@@ -1321,14 +1322,12 @@ fn clean_header_map(headers: BTreeMap<String, String>) -> BTreeMap<String, Strin
         .collect()
 }
 
-fn normalize_allowlist(raw: Option<Vec<String>>) -> Vec<String> {
+fn normalize_allowlist(list: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(list) = raw {
-        for item in list {
-            let trimmed = item.trim();
-            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
-                out.push(trimmed.to_owned());
-            }
+    for item in list {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_owned());
         }
     }
     out
@@ -1338,10 +1337,7 @@ fn allowlist_permits(allowlist: &[String], agent_instance_id: Option<&str>) -> b
     if allowlist.is_empty() {
         return true;
     }
-    match agent_instance_id {
-        Some(id) => allowlist.iter().any(|allowed| allowed == id),
-        None => true,
-    }
+    agent_instance_id.is_some_and(|id| allowlist.iter().any(|allowed| allowed == id))
 }
 
 fn looks_like_secret_key(key: &str) -> bool {
@@ -2595,7 +2591,7 @@ fn parse_import_json_value(
 ) -> Result<Vec<(String, CompiledMcpTransport, bool)>, McpError> {
     let Some(obj) = value.as_object() else {
         return Err(McpError::InvalidParams(
-            "MCP import JSON must be a JSON object".to_owned(),
+            "请提供包含服务器配置的 JSON 对象。".to_owned(),
         ));
     };
 

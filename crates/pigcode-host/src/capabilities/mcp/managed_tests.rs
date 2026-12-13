@@ -205,3 +205,109 @@ fn failed_settings_commit_preserves_the_secret_on_edit_and_delete() {
         1
     );
 }
+
+#[test]
+fn allowlist_survives_edits_and_requires_a_matching_agent_until_explicitly_cleared() {
+    let dir = TempDir::new().unwrap();
+    let m = manager(&dir);
+    let mut add = request("restricted");
+    add.agent_allowlist = Some(vec!["owner".to_owned()]);
+    let id = m.upsert(add).unwrap().id;
+    let mut edit = request("renamed");
+    edit.id = Some(id.clone());
+    let server = m.upsert(edit.clone()).unwrap();
+    assert_eq!(server.agent_allowlist, ["owner"]);
+    let enabled = |agent: Option<&str>| {
+        m.compile_for_session(None, None, agent)
+            .unwrap()
+            .0
+            .iter()
+            .any(|s| s.id == id)
+    };
+    assert!(enabled(Some("owner")));
+    assert!(!enabled(Some("other")));
+    assert!(!enabled(None));
+    edit.agent_allowlist = Some(Vec::new());
+    m.upsert(edit).unwrap();
+    assert!(enabled(Some("other")));
+}
+
+#[test]
+fn case_variants_of_a_protected_http_header_resolve_to_one_sealed_value() {
+    let dir = TempDir::new().unwrap();
+    let m = manager(&dir);
+    let mut add = request("headers");
+    let McpTransport::Http {
+        headers,
+        secret_header_keys,
+        ..
+    } = &mut add.transport
+    else {
+        unreachable!()
+    };
+    headers.insert("x-session".into(), "plain-fixture".into());
+    secret_header_keys.push("X-Session".into());
+    let saved = m.upsert(add).unwrap();
+    assert!(
+        !serde_json::to_string(&saved)
+            .unwrap()
+            .contains("plain-fixture")
+    );
+    let mut edit = request("headers");
+    edit.id = Some(saved.id.clone());
+    edit.secret_headers
+        .insert("X-Session".into(), "sealed-fixture".into());
+    m.upsert(edit).unwrap();
+
+    // Older files can contain both spellings; prefer the sealed value.
+    let mut state = m.load_state().unwrap();
+    let McpTransport::Http { headers, .. } = &mut state.servers[0].transport else {
+        unreachable!()
+    };
+    headers.insert("x-session".into(), "old-fixture".into());
+    m.inner
+        .settings_store
+        .try_update(|d| d.set_typed(KEY_CAPABILITIES_MCP, &state))
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&m.list(None, None, false).unwrap())
+            .unwrap()
+            .contains("old-fixture")
+    );
+    let expected = BTreeMap::from([("X-Session".to_string(), "sealed-fixture".to_string())]);
+    assert_eq!(compiled_values(&m, &saved.id), expected);
+    m.toggle(
+        McpToggleParams {
+            id: saved.id.clone(),
+            project_id: None,
+            enabled: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(compiled_values(&m, &saved.id), expected);
+}
+
+#[test]
+fn missing_credential_file_requires_replacement_or_explicit_clear() {
+    let dir = TempDir::new().unwrap();
+    let m = manager(&dir);
+    let mut add = request("keep");
+    add.secret_headers
+        .insert("Authorization".into(), "demo".into());
+    let saved = m.upsert(add).unwrap();
+    let old = m.load_state().unwrap();
+    let slot = old.servers[0].secret_slot_id.as_ref().unwrap();
+    m.inner.secret_store.delete_slot(slot).unwrap();
+    let mut edit = request("rename");
+    edit.id = Some(saved.id.clone());
+    assert!(m.upsert(edit.clone()).is_err());
+    assert_eq!(m.load_state().unwrap(), old);
+    edit.secret_headers
+        .insert("authorization".into(), "replacement".into());
+    m.upsert(edit).unwrap();
+    assert_eq!(
+        compiled_values(&m, &saved.id)["authorization"],
+        "replacement"
+    );
+}

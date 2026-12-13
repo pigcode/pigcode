@@ -32,19 +32,38 @@ fn remove_key(values: &mut Values, key: &str, header: bool) {
     }
 }
 
+fn same_key(a: &str, b: &str, header: bool) -> bool {
+    if header {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+pub(super) fn overlay_values(dest: &mut Values, source: Values, header: bool) {
+    for (key, value) in source {
+        remove_key(dest, &key, header);
+        dest.insert(key, value);
+    }
+}
+
 /// Older editors could put a token into the ordinary env/header map. Never
 /// return it to a client, even before the next successful settings write.
 fn take_credentials(transport: &mut McpTransport) -> Values {
+    let header = !matches!(transport, McpTransport::Stdio { .. });
     let (plain, keys) = fields(transport);
     let mut hidden = Values::new();
     plain.retain(|key, value| {
-        if !pigcode_protocol::credentials::is_agent_secret_env_key(key) && !keys.contains(key) {
-            return true;
-        }
-        if !keys.contains(key) {
+        let protected = keys.iter().find(|name| same_key(name, key, header));
+        let canonical = if let Some(name) = protected {
+            name.clone()
+        } else if pigcode_protocol::credentials::is_agent_secret_env_key(key) {
             keys.push(key.clone());
-        }
-        hidden.insert(key.clone(), std::mem::take(value));
+            key.clone()
+        } else {
+            return true;
+        };
+        hidden.insert(canonical, std::mem::take(value));
         false
     });
     hidden
@@ -74,16 +93,31 @@ impl McpManager {
     ) -> Result<Values, McpError> {
         let header = !matches!(transport, McpTransport::Stdio { .. });
         let mut merged = Values::new();
+        let auto = take_credentials(transport);
         if let Some(old) = old {
             // An environment variable must not turn into an HTTP header (or
             // vice versa) merely because the editor changed transport.
             let old_is_header = !matches!(old.transport, McpTransport::Stdio { .. });
             if header == old_is_header {
-                merged = take_credentials(&mut old.transport.clone());
-                merged.extend(self.read_slot(old)?);
+                let mut previous = old.transport.clone();
+                merged = take_credentials(&mut previous);
+                overlay_values(&mut merged, self.read_slot(old)?, header);
+                let (_, required) = fields(&mut previous);
+                for name in required {
+                    // A missing file is not the same as an intentional clear.
+                    if !merged.keys().any(|k| same_key(k, name, header))
+                        && !explicit.keys().any(|k| same_key(k.trim(), name, header))
+                        && !auto
+                            .iter()
+                            .any(|(k, v)| same_key(k, name, header) && !v.is_empty())
+                    {
+                        return Err(McpError::InvalidParams(format!(
+                            "找不到已保存的密钥「{name}」，请重新输入或明确清空。"
+                        )));
+                    }
+                }
             }
         }
-        let auto = take_credentials(transport);
         let (plain, _) = fields(transport);
         for key in plain.keys() {
             remove_key(&mut merged, key, header);
@@ -126,7 +160,8 @@ impl McpManager {
                     if legacy.is_empty() {
                         continue;
                     }
-                    legacy.extend(self.read_slot(server)?);
+                    let header = !matches!(server.transport, McpTransport::Stdio { .. });
+                    overlay_values(&mut legacy, self.read_slot(server)?, header);
                     legacy
                 };
                 if let Some(old) = server.secret_slot_id.take() {

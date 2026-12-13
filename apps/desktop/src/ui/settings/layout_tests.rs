@@ -204,3 +204,54 @@ fn mcp_http_header_check_is_case_insensitive() {
             .contains("重复")
     );
 }
+
+#[test]
+fn mcp_blank_rename_never_clears_a_stored_secret_but_header_case_only_is_safe() {
+    use crate::state::{McpTransportChoice, SecretKvRow};
+    let mut s = DesktopState::default();
+    s.open_mcp_create_modal();
+    let draft = &mut s.settings.mcp_editor;
+    draft.select_transport(McpTransportChoice::Http);
+    draft.name_edit.replace_text("fixture");
+    draft.url_edit.replace_text("https://example.invalid");
+    let mut field = SecretKvRow::new(1, "X-Session", "", true, true);
+    field.key_edit.replace_text("X-Changed");
+    draft.kv_rows.push(field);
+    draft.original_secret_keys.push("X-Session".into());
+    s.save_mcp_editor(false);
+    assert!(
+        s.settings
+            .mcp_editor
+            .error
+            .as_deref()
+            .is_some_and(|s| s.contains("重新填写"))
+    );
+    assert!(s.settings.mcp_modal.is_some());
+    s.settings.mcp_editor.kv_rows[0]
+        .key_edit
+        .replace_text("x-session");
+    s.save_mcp_editor(false);
+    assert!(s.settings.mcp_editor.error.is_none());
+    assert!(s.settings.mcp_modal.is_none());
+}
+
+#[test]
+fn mcp_probe_uses_the_saved_project_not_an_unrelated_list_filter() {
+    use crate::host_bridge::mcp_probe_project;
+    use pigcode_protocol::{McpServerScope, ProjectId};
+    let selected = Some(ProjectId("list".into()));
+    let owned = ProjectId("server".into());
+    assert_eq!(
+        mcp_probe_project(
+            &McpServerScope::Project {
+                project_id: owned.clone()
+            },
+            selected.clone()
+        ),
+        Some(owned)
+    );
+    assert_eq!(
+        mcp_probe_project(&McpServerScope::Global {}, selected.clone()),
+        selected
+    );
+}

@@ -1839,6 +1839,51 @@ async fn run_bridge_actor(
     host.shutdown().await;
 }
 
+pub(crate) fn mcp_probe_project(
+    scope: &pigcode_protocol::McpServerScope,
+    selected: Option<ProjectId>,
+) -> Option<ProjectId> {
+    match scope {
+        pigcode_protocol::McpServerScope::Project { project_id } => Some(project_id.clone()),
+        pigcode_protocol::McpServerScope::Global {} => selected,
+    }
+}
+
+fn spawn_mcp_probe(
+    ctx: &BridgeContext,
+    host_id: HostId,
+    id: String,
+    project_id: Option<ProjectId>,
+) {
+    match resolve_rpc_target(ctx, &host_id) {
+        Ok(target) => {
+            let emitter = ctx.emitter.clone();
+            drop(tokio::spawn(async move {
+                let result = target
+                    .call_typed::<_, McpProbeResult>(
+                        desktop_only::MCP_PROBE,
+                        Some(&McpProbeParams {
+                            id: id.clone(),
+                            project_id,
+                        }),
+                    )
+                    .await
+                    .map(|r| r.probe);
+                emitter.send(BridgeEvent::McpProbed {
+                    host_id,
+                    id,
+                    result,
+                });
+            }));
+        }
+        Err(err) => ctx.emitter.send(BridgeEvent::McpProbed {
+            host_id,
+            id,
+            result: Err(err),
+        }),
+    }
+}
+
 async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
     match cmd {
         BridgeCommand::PickProjectFolder { host_id } => {
@@ -3470,6 +3515,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             match res {
                 Ok(saved) => {
                     let saved_id = saved.server.id.clone();
+                    let probe_project =
+                        mcp_probe_project(&saved.server.scope, list_project_id.clone());
                     ctx.emitter.send(BridgeEvent::McpUpserted {
                         host_id: host_id.clone(),
                         request_id,
@@ -3490,26 +3537,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         for_composer: false,
                         result: list,
                     });
-                    if probe_after_save && let Ok(target) = resolve_rpc_target(ctx, &host_id) {
-                        let emitter = ctx.emitter.clone();
-                        let pid = list_project_id;
-                        drop(tokio::spawn(async move {
-                            let probe = target
-                                .call_typed::<_, McpProbeResult>(
-                                    desktop_only::MCP_PROBE,
-                                    Some(&McpProbeParams {
-                                        id: saved_id.clone(),
-                                        project_id: pid,
-                                    }),
-                                )
-                                .await
-                                .map(|r| r.probe);
-                            emitter.send(BridgeEvent::McpProbed {
-                                host_id,
-                                id: saved_id,
-                                result: probe,
-                            });
-                        }));
+                    if probe_after_save {
+                        spawn_mcp_probe(ctx, host_id, saved_id, probe_project);
                     }
                 }
                 Err(err) => ctx.emitter.send(BridgeEvent::McpSaveFailed {
@@ -3591,33 +3620,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             host_id,
             id,
             project_id,
-        } => match resolve_rpc_target(ctx, &host_id) {
-            Ok(target) => {
-                let emitter = ctx.emitter.clone();
-                drop(tokio::spawn(async move {
-                    let result = target
-                        .call_typed::<_, McpProbeResult>(
-                            desktop_only::MCP_PROBE,
-                            Some(&McpProbeParams {
-                                id: id.clone(),
-                                project_id,
-                            }),
-                        )
-                        .await
-                        .map(|r| r.probe);
-                    emitter.send(BridgeEvent::McpProbed {
-                        host_id,
-                        id,
-                        result,
-                    });
-                }));
-            }
-            Err(err) => ctx.emitter.send(BridgeEvent::McpProbed {
-                host_id,
-                id,
-                result: Err(err),
-            }),
-        },
+        } => spawn_mcp_probe(ctx, host_id, id, project_id),
         BridgeCommand::McpImport {
             host_id,
             request_id,

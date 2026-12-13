@@ -51,13 +51,19 @@ async fn resolve_optional_project_root(
 }
 
 pub(crate) fn map_mcp_error(err: McpError) -> RpcError {
-    let code = match &err {
-        McpError::InvalidParams(_) => ErrorCode::InvalidParams,
-        McpError::NotFound(_) => ErrorCode::NotFound,
-        McpError::Conflict(_) => ErrorCode::Conflict,
-        McpError::Settings(_) | McpError::Infra(_) => ErrorCode::InternalError,
-    };
-    RpcError::new(code, err.to_string())
+    match err {
+        McpError::InvalidParams(reason) => RpcError::new(ErrorCode::InvalidParams, reason),
+        McpError::NotFound(id) => {
+            RpcError::new(ErrorCode::NotFound, format!("找不到 MCP 服务器「{id}」"))
+        }
+        McpError::Conflict(name) => RpcError::new(
+            ErrorCode::Conflict,
+            format!("当前作用域中已有名为「{name}」的 MCP 服务器"),
+        ),
+        McpError::Settings(_) | McpError::Infra(_) => {
+            RpcError::new(ErrorCode::InternalError, err.to_string())
+        }
+    }
 }
 
 pub(crate) async fn mcp_list(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {

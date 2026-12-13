@@ -3027,6 +3027,7 @@ pub struct SecretKvRow {
     pub is_secret: bool,
     pub has_existing_secret: bool,
     pub clear_existing_secret: bool,
+    pub original_secret_key: Option<String>,
 }
 
 impl SecretKvRow {
@@ -3045,7 +3046,19 @@ impl SecretKvRow {
             is_secret,
             has_existing_secret,
             clear_existing_secret: false,
+            original_secret_key: has_existing_secret.then(|| key.to_owned()),
         }
+    }
+
+    pub fn renamed_secret(&self, is_header: bool) -> bool {
+        self.original_secret_key.as_ref().is_some_and(|original| {
+            let key = self.key_edit.text.trim();
+            if is_header {
+                !key.eq_ignore_ascii_case(original)
+            } else {
+                key != original
+            }
+        })
     }
 }
 

@@ -1096,6 +1096,8 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
     let clearing = kv.clear_existing_secret && kv.value_edit.text.trim().is_empty();
     let placeholder = if clearing {
         "保存后清除"
+    } else if kv.renamed_secret(!is_stdio) || (kv.has_existing_secret && !secret) {
+        "请重新填写值"
     } else if kv.has_existing_secret {
         "已加密，留空保留"
     } else if secret {
@@ -1108,7 +1110,7 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
     let value = if secret {
         settings_secure_field_input(
             None,
-            8.0,
+            10.0,
             &kv.value_edit,
             "密钥值",
             placeholder,
@@ -1119,7 +1121,7 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
     } else {
         settings_field_input(
             None,
-            8.0,
+            10.0,
             &kv.value_edit,
             "键值",
             placeholder,
@@ -1148,7 +1150,7 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
         .center_y()
         .child(settings_field_input(
             Some((t.ty_caption.size * 9.0 + 24.0).max(148.0)),
-            8.0,
+            10.0,
             &kv.key_edit,
             "键名",
             if is_stdio { "API_KEY" } else { "Authorization" },

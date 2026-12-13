@@ -7926,6 +7926,17 @@ impl DesktopState {
                 return;
             }
             let val = row.value_edit.text.trim();
+            if row.has_existing_secret
+                && val.is_empty()
+                && !row.clear_existing_secret
+                && (row.renamed_secret(headers) || !row.agent_secret())
+            {
+                self.settings.mcp_editor.error = Some(
+                    "更改已保存密钥的键名或类型后，请重新填写值。留空保留时请使用原键名和类型。"
+                        .into(),
+                );
+                return;
+            }
             if row.agent_secret() {
                 if !val.is_empty() {
                     // Typing a new non-empty value always overrides a previous "clear" toggle.
@@ -10229,7 +10240,16 @@ impl DesktopState {
         }
         self.settings.mcp_probing_ids.insert(id.to_owned());
         let host_id = self.settings_target_host_id();
-        let project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        let selected = self.settings.mcp_project_id.clone().map(ProjectId);
+        let project_id = match self
+            .settings
+            .mcp_servers
+            .iter()
+            .find(|entry| entry.id == id)
+        {
+            Some(entry) => crate::host_bridge::mcp_probe_project(&entry.scope, selected),
+            None => selected,
+        };
         self.send_bridge(BridgeCommand::McpProbe {
             host_id,
             id: id.to_owned(),
