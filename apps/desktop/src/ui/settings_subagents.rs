@@ -232,7 +232,7 @@ pub fn build_subagents_section(state: &DesktopState, t: &PigcodeTheme, layer: &m
 
     let header = section_header(
         "子代理",
-        "配置常用子代理角色；对话中直接描述任务即可自动调度，也可输入 @ 或 / 指定。",
+        "Agent 可自动分配任务。也可以输入 @ 或 / 指定子代理。",
         Some(pill_primary_btn(
             "settings-subagents-new-btn",
             "+ 新建",
@@ -272,7 +272,7 @@ pub fn build_subagents_section(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 text(if !query.is_empty() {
                     "无匹配的自定义子代理"
                 } else {
-                    "暂无自定义子代理，点击右上角「+ 新建」添加。"
+                    "还没有自定义子代理。点击「+ 新建」即可添加。"
                 })
                 .font(t.ty_caption)
                 .color(t.text_muted),
@@ -346,6 +346,10 @@ fn build_profile_row(
         .child(leading_icon)
         .child(
             text(profile.name.clone())
+                .help(profile.name.clone())
+                .min_w(0.0)
+                .shrink()
+                .truncate()
                 .font(t.ty_ui_medium)
                 .color(t.text_primary),
         );
@@ -412,6 +416,7 @@ fn build_profile_row(
                     } else {
                         profile.description.clone()
                     })
+                    .help(profile.description.clone())
                     .font(t.ty_caption)
                     .color(t.text_muted)
                     .truncate(),

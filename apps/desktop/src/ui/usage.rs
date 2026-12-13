@@ -753,7 +753,8 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
                 },
             ))
             .child(
-                el().h(28.0)
+                el().key("usage-cal-live-label")
+                    .h(28.0)
                     .px(10.0)
                     .radius(8.0)
                     .grow(1.0)
@@ -827,11 +828,21 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(grid)
         .child(hairline(t.hairline))
         .child(start_row)
-        .child(end_row)
+        .child(end_row.key(if state.usage.custom_live_end {
+            "usage-cal-end-live"
+        } else {
+            "usage-cal-end-fixed"
+        }))
         .child(live_toggle_row);
 
     if let Some(ref err) = state.usage.date_error {
-        right_col = right_col.child(text(err.clone()).font(t.ty_small).color(t.danger).wrap());
+        right_col = right_col.child(
+            text(err.clone())
+                .key("usage-cal-error")
+                .font(t.ty_small)
+                .color(t.danger)
+                .wrap(),
+        );
     }
 
     let footer = row()
@@ -869,7 +880,7 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
             )
             .child(text("应用范围").font(t.ty_caption).color(t.primary_fg)),
         );
-    right_col = right_col.child(footer);
+    right_col = right_col.child(footer.key("usage-cal-footer"));
 
     row()
         .key("usage-date-picker-popover")

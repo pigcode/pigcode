@@ -118,21 +118,35 @@ pub(crate) fn section_header(
     trailing: Option<El>,
     t: &PigcodeTheme,
 ) -> El {
-    let mut heading = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(text(title).font(t.ty_page_title).color(t.text_primary));
-    if !subtitle.is_empty() {
-        heading = heading.child(text(subtitle).font(t.ty_caption).color(t.text_secondary));
-    }
-    row()
+    let heading = row()
         .w_full()
         .center_y()
-        .gap(12.0)
-        .child(heading)
-        .children(trailing)
+        .gaps(8.0, 12.0)
+        .flex_wrap()
+        .child(
+            text(title)
+                .font(t.ty_page_title)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .children(trailing);
+    let mut header = col()
+        .key("settings-section-header")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(heading);
+    if !subtitle.is_empty() {
+        header = header.child(
+            text(subtitle)
+                .key("settings-section-subtitle")
+                .w_full()
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    header
 }
 
 /// Shared macOS System Settings group header positioned quietly above a grouped bordered card.
@@ -150,7 +164,10 @@ pub(crate) fn settings_group_header(
             text(title.into())
                 .font(t.ty_caption)
                 .color(t.text_secondary)
-                .grow(1.0),
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
         )
         .children(trailing)
 }
@@ -2358,6 +2375,96 @@ pub(crate) fn wizard_progress<S: Copy + PartialEq + 'static>(
     bar
 }
 
+/// Long forms scroll independently of their title, validation and actions.
+/// Existing single-body dialogs keep the original all-content scroll view.
+pub(crate) struct SettingsModalBody {
+    header: Option<El>,
+    content: El,
+    footer: Option<El>,
+}
+
+impl From<El> for SettingsModalBody {
+    fn from(content: El) -> Self {
+        Self {
+            header: None,
+            content,
+            footer: None,
+        }
+    }
+}
+
+impl SettingsModalBody {
+    pub(crate) fn form(
+        title: &'static str,
+        close: El,
+        content: El,
+        error: Option<&str>,
+        actions: El,
+        t: &PigcodeTheme,
+    ) -> Self {
+        let header = col()
+            .key("settings-form-header")
+            .w_full()
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .px(22.0)
+                    .py(14.0)
+                    .child(
+                        text(title)
+                            .font(t.ty_heading)
+                            .color(t.text_primary)
+                            .grow(1.0),
+                    )
+                    .child(close),
+            )
+            .child(hairline(t.hairline));
+        let mut footer = col()
+            .key("settings-form-footer")
+            .w_full()
+            .child(hairline(t.hairline));
+        if let Some(message) = error {
+            let notice = row()
+                .key("settings-form-error")
+                .w_full()
+                .px(22.0)
+                .pt(10.0)
+                .gap(6.0)
+                .child(icon(&icons::ALERT_CIRCLE, 13.5).color(t.danger))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .max_h(76.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            text(message.to_owned())
+                                .font(t.ty_caption)
+                                .color(t.danger)
+                                .wrap(),
+                        ),
+                );
+            footer = footer.child(notice);
+        }
+        footer = footer.child(
+            actions
+                .key("settings-form-actions")
+                .px(22.0)
+                .py(12.0)
+                .center_y(),
+        );
+        Self {
+            header: Some(header),
+            content,
+            footer: Some(footer),
+        }
+    }
+}
+
 /// Shared modal backdrop + elevated dialog shell using Rune's native `El::modal(click_outside, dismiss)`
 /// so clicks anywhere inside the modal panel (including blank padding/labels) never fall through to
 /// the scrim, background controls stay inert, Escape dismisses cleanly, and dirty forms ignore
@@ -2367,10 +2474,11 @@ pub(crate) fn mount_settings_modal(
     width: f32,
     allow_outside_click: bool,
     on_dismiss: impl Fn(&mut DesktopState) + 'static,
-    body: El,
+    body: impl Into<SettingsModalBody>,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
+    let body = body.into();
     let backdrop = el()
         .key(format!("{dialog_key}-scrim"))
         .absolute(0.0, 0.0)
@@ -2400,8 +2508,10 @@ pub(crate) fn mount_settings_modal(
         .box_shadow(t.overlay_shadow_ambient)
         .clip_rounded(14.0)
         .modal(allow_outside_click, on_dismiss)
+        .children(body.header)
         .child(
             col()
+                .key("settings-modal-scroll")
                 .w_full()
                 .max_h(760.0)
                 .min_h(0.0)
@@ -2409,8 +2519,9 @@ pub(crate) fn mount_settings_modal(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(body),
-        );
+                .child(body.content),
+        )
+        .children(body.footer);
 
     let centered = col()
         .key(format!("{dialog_key}-center"))
@@ -4741,3 +4852,6 @@ fn format_six_digit_code(code: &str) -> String {
         code.to_owned()
     }
 }
+
+#[cfg(test)]
+mod layout_tests;

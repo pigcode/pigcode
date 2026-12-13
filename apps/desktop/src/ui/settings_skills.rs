@@ -1,5 +1,5 @@
 //! `Settings → Skills` view strictly following `agents/desktop-settings-style.md` (RFC 04 U10):
-//! - Zero outer bordered cards; flat hairline layout directly on `content_bg`.
+//! - Grouped settings cards and a shared form shell.
 //! - Header (`Skills` + subtitle + `导入目录` / `+ 新建 Skill` capsule buttons).
 //! - Quiet inline filter pills (`全部` / `全局托管` / `项目技能` / `外部发现`), project picker, and search input.
 //! - Flat hairline rows with source badges, shadow/diagnostic indicators, view/edit, import, delete, and `Switch::flat()`.
@@ -20,9 +20,9 @@ use crate::composer::{
 use crate::state::{DesktopState, ProjectUiItem, SkillsFilter};
 use crate::ui::icons;
 use crate::ui::settings::{
-    build_inline_choice_pill, instant_interactive, mount_settings_modal, pill_primary_btn,
-    pill_secondary_btn, quiet_badge, quiet_text_btn, section_header, settings_back_btn,
-    settings_field_input, settings_flat_row, settings_group_section,
+    SettingsModalBody, build_inline_choice_pill, instant_interactive, mount_settings_modal,
+    pill_primary_btn, pill_secondary_btn, quiet_badge, quiet_text_btn, section_header,
+    settings_back_btn, settings_field_input, settings_flat_row, settings_group_section,
 };
 use crate::ui::settings_mcp::mount_project_picker_popover;
 use crate::ui::theme::PigcodeTheme;
@@ -216,21 +216,23 @@ pub fn build_skills_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .collect();
     let deduped = deduplicate_skill_entries(filtered);
 
-    let mut list_group = col().key("settings-skills-list").w_full().gap(16.0);
+    let mut list_group = col().key("settings-skills-list").w_full().gap(20.0);
 
     if deduped.is_empty() {
         let empty_msg = if state.settings.skills.is_empty() {
-            "当前主机尚未发现 SKILL.md，点击右上角「+ 新建 Skill」或「导入目录」开始"
+            "还没有技能。可以新建技能或导入包含 SKILL.md 的目录。"
         } else {
             "没有匹配当前筛选或搜索条件的 Skill"
         };
         list_group = list_group.child(settings_group_section(
             "已发现与托管的 Skills",
             Some(text("0 项").font(t.ty_small).color(t.text_muted)),
-            el().w_full()
-                .px(16.0)
-                .py(18.0)
-                .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
+            el().w_full().px(16.0).py(18.0).child(
+                text(empty_msg)
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
+            ),
             t,
         ));
     } else {
@@ -314,10 +316,10 @@ pub fn build_skills_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     let mut page = col()
         .key("settings-skills-page")
         .w_full()
-        .gap(18.0)
+        .gap(20.0)
         .child(section_header(
             "Skills",
-            "开放 SKILL.md 标准，对话中输入 /、$ 或 ¥ 快速调用；支持多目录扫描、自动去重与系列分组",
+            "从 SKILL.md 加载技能。在对话中输入 /、$ 或 ¥ 即可调用。",
             Some(header_actions),
             t,
         ))
@@ -397,6 +399,7 @@ fn build_skill_row(skill: &SkillSummary, duplicates: &[&SkillSummary], t: &Pigco
             })
             .font(t.ty_caption)
             .color(t.text_muted)
+            .help(skill.description.clone())
             .truncate(),
         );
 
@@ -830,38 +833,18 @@ fn mount_skill_import_modal(
     let mut form = col()
         .w_full()
         .px(22.0)
-        .py(20.0)
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .pb(6.0)
-                .child(
-                    text("导入 Skill 目录")
-                        .font(t.ty_heading)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .child(quiet_text_btn(
-                    "skill-import-close",
-                    "关闭",
-                    t.text_muted,
-                    t,
-                    |s| s.close_skill_import_modal(),
-                )),
-        )
-        .child(hairline(t.hairline).w_full())
+        .py(6.0)
+        .gap(4.0)
         .child(settings_flat_row(
             "源目录路径",
-            "需包含 SKILL.md，单包上限 8 MiB / 256 个文件（自动拦截软链逃逸）",
+            "目录须包含 SKILL.md，最多 256 个文件，共 8 MiB。",
             path_ctrl,
             t,
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "目标作用域",
-            "安全复制到全局托管目录或项目 .agents/skills/ 目录",
+            "导入到全局目录或项目的 .agents/skills/",
             scope_pill,
             t,
         ));
@@ -913,45 +896,39 @@ fn mount_skill_import_modal(
             t,
         ));
 
-    if let Some(err) = &draft.error {
-        form = form.child(
-            row()
-                .w_full()
-                .pt(6.0)
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::ALERT_CIRCLE, 13.5).color(t.danger))
-                .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
-        );
-    }
-
-    form = form.child(hairline(t.hairline).w_full().mt(6.0)).child(
-        row()
-            .w_full()
-            .pt(12.0)
-            .gap(8.0)
-            .justify_end()
-            .child(quiet_text_btn(
-                "skill-import-cancel",
-                "取消",
-                t.text_secondary,
-                t,
-                |s| s.close_skill_import_modal(),
-            ))
-            .child(pill_primary_btn(
-                "skill-import-submit",
-                "导入 Skill",
-                t,
-                |s| s.submit_skill_import_dir(),
-            )),
-    );
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(quiet_text_btn(
+            "skill-import-cancel",
+            "取消",
+            t.text_secondary,
+            t,
+            |s| s.close_skill_import_modal(),
+        ))
+        .child(pill_primary_btn(
+            "skill-import-submit",
+            "导入 Skill",
+            t,
+            |s| s.submit_skill_import_dir(),
+        ));
 
     mount_settings_modal(
         "settings-skills-import-modal",
         560.0,
         draft.source_path_edit.text.trim().is_empty(),
         |s| s.close_skill_import_modal(),
-        form,
+        SettingsModalBody::form(
+            "导入 Skill 目录",
+            quiet_text_btn("skill-import-close", "关闭", t.text_muted, t, |s| {
+                s.close_skill_import_modal()
+            }),
+            form,
+            draft.error.as_deref(),
+            footer,
+            t,
+        ),
         t,
         layer,
     );

@@ -1,5 +1,5 @@
 //! `Settings → MCP` view strictly following `agents/desktop-settings-style.md` (RFC 04 U10):
-//! - Zero outer bordered cards; three flat hairline groups directly on `content_bg`.
+//! - Grouped settings cards with hairline dividers and a shared form shell.
 //! - Header (`MCP` + subtitle + `导入 JSON` / `+ 添加服务器` capsule buttons).
 //! - Quiet inline scope filter (`全部` / `全局` / `项目`) + capsule project dropdown.
 //! - Expandable server rows displaying probed tools, diagnostics, and sealed secret key names.
@@ -15,9 +15,9 @@ use crate::state::{
 };
 use crate::ui::icons;
 use crate::ui::settings::{
-    build_inline_choice_pill, instant_interactive, mount_settings_modal, pill_primary_btn,
-    pill_secondary_btn, quiet_badge, quiet_text_btn, section_header, settings_field_input,
-    settings_flat_row, settings_group_section, status_dot_label,
+    SettingsModalBody, build_inline_choice_pill, instant_interactive, mount_settings_modal,
+    pill_primary_btn, pill_secondary_btn, quiet_badge, quiet_text_btn, section_header,
+    settings_field_input, settings_flat_row, settings_group_section, status_dot_label,
 };
 use crate::ui::theme::PigcodeTheme;
 
@@ -60,6 +60,7 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
 
     let mut filter_bar = row()
         .key("settings-mcp-filter-bar")
+        .flex_wrap()
         .w_full()
         .center_y()
         .gap(12.0)
@@ -170,8 +171,9 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     if managed.is_empty() {
         managed_body = managed_body.child(
             el().w_full().px(16.0).py(16.0).child(
-                text("暂无托管 MCP 服务器，点击右上角「+ 添加服务器」或「导入 JSON」快速配置")
+                text("还没有托管的服务器。可以添加服务器或导入 JSON 配置。")
                     .font(t.ty_caption)
+                    .wrap()
                     .color(t.text_muted),
             ),
         );
@@ -201,8 +203,9 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     if external.is_empty() {
         external_body = external_body.child(
             el().w_full().px(16.0).py(16.0).child(
-                text("未在 .mcp.json、Claude Code、Codex、OpenCode 或 Cursor 发现外部 MCP 配置")
+                text("未从项目或其他 Agent 发现 MCP 配置。")
                     .font(t.ty_caption)
+                    .wrap()
                     .color(t.text_muted),
             ),
         );
@@ -216,8 +219,9 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         }
         external_body = external_body.child(hairline(t.hairline).w_full()).child(
             el().w_full().px(16.0).py(10.0).child(
-                text("仅在运行时只读合并并在宿主机覆盖启停状态，绝不改写外部配置文件。")
+                text("在这里启停服务器不会改写外部配置文件。")
                     .font(t.ty_small)
+                    .wrap()
                     .color(t.text_muted),
             ),
         );
@@ -287,12 +291,18 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                                 .child(quiet_badge("内置", t.text_secondary, t)),
                         )
                         .child(
-                            text("主机内置能力桥接（提问交互、工作区检查点），由主机自动注入所有兼容 Agent")
+                            text("让 Agent 读取引用的会话历史")
                                 .font(t.ty_caption)
+                                .wrap()
                                 .color(t.text_muted),
                         ),
                 )
-                .child(status_dot_label(Some(t.success), "运行中", t.text_secondary, t)),
+                .child(status_dot_label(
+                    Some(t.success),
+                    "运行中",
+                    t.text_secondary,
+                    t,
+                )),
         );
     } else {
         for (idx, entry) in builtin.iter().enumerate() {
@@ -306,7 +316,7 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let builtin_group = settings_group_section(
         "内置能力与桥接",
         Some(
-            text("主机内置 · 支持按需启停")
+            text("部分服务可按需启停")
                 .font(t.ty_small)
                 .color(t.text_muted),
         ),
@@ -325,10 +335,10 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let mut page = col()
         .key("settings-mcp-page")
         .w_full()
-        .gap(22.0)
+        .gap(20.0)
         .child(section_header(
             "MCP",
-            "管理当前主机的 MCP 能力插件服务器，密钥在目标主机加密存储，永不明文回传",
+            "管理全局和项目级服务器。密钥在所选主机上加密保存。",
             Some(header_actions),
             t,
         ))
@@ -386,15 +396,25 @@ fn build_mcp_server_row(
         McpServerSource::ExternalCli { cli, .. } => Some(format_cli_name(cli)),
     };
 
-    let endpoint_summary = match &entry.transport {
-        McpTransport::Stdio { command, args, .. } => {
-            if args.is_empty() {
-                command.clone()
-            } else {
-                format!("{command} {}", args.join(" "))
-            }
+    let endpoint_summary = if is_builtin {
+        match entry.id.as_str() {
+            "builtin:pigcode" => "让 Agent 读取引用的会话历史",
+            "builtin:browser-use" => "浏览网页并操作页面元素",
+            "builtin:computer-use" => "操作所选主机上已授权的应用和窗口",
+            _ => "由所选主机提供",
         }
-        McpTransport::Http { url, .. } | McpTransport::Sse { url, .. } => url.clone(),
+        .to_owned()
+    } else {
+        match &entry.transport {
+            McpTransport::Stdio { command, args, .. } => {
+                if args.is_empty() {
+                    command.clone()
+                } else {
+                    format!("{command} {}", args.join(" "))
+                }
+            }
+            McpTransport::Http { url, .. } | McpTransport::Sse { url, .. } => url.clone(),
+        }
     };
 
     let (dot_color, probe_caption) = if probing {
@@ -585,13 +605,15 @@ fn build_mcp_server_row(
 
     let head = row()
         .key(format!("mcp-row-{}", entry.id))
+        .flex_wrap()
+        .justify_end()
         .w_full()
         .min_h(54.0)
         .px(16.0)
         .py(11.0)
         .gap(12.0)
         .center_y()
-        .child(left_clickable)
+        .child(left_clickable.min_w(195.0))
         .child(controls);
 
     if !expanded {
@@ -758,7 +780,7 @@ fn build_mcp_server_row(
         }
         None => {
             detail = detail.child(
-                text("尚未执行探活，点击右侧「测试」实时验证连接并拉取工具列表")
+                text("点击「测试」检查连接并获取工具列表。")
                     .font(t.ty_small)
                     .color(t.text_muted),
             );
@@ -822,31 +844,11 @@ fn mount_mcp_editor_modal(
     let mut form = col()
         .w_full()
         .px(22.0)
-        .py(20.0)
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .pb(8.0)
-                .child(
-                    text(title)
-                        .font(t.ty_heading)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .child(quiet_text_btn(
-                    "mcp-editor-close",
-                    "关闭",
-                    t.text_muted,
-                    t,
-                    |s| s.close_mcp_modal(),
-                )),
-        )
-        .child(hairline(t.hairline).w_full())
+        .py(6.0)
+        .gap(4.0)
         .child(settings_flat_row(
             "名称",
-            "唯一标识（不能为保留名 pigcode）",
+            "名称不能重复或使用 pigcode",
             settings_field_input(
                 Some(280.0),
                 10.0,
@@ -861,7 +863,7 @@ fn mount_mcp_editor_modal(
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "作用域",
-            "全局对本主机所有项目生效；项目仅绑定单个项目",
+            "选择对所有项目生效，或只用于一个项目",
             scope_pill,
             t,
         ));
@@ -901,7 +903,7 @@ fn mount_mcp_editor_modal(
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "传输方式",
-            "本地子进程选 Stdio；远程服务选 HTTP / SSE",
+            "本地进程用 Stdio，远程服务用 HTTP 或 SSE",
             transport_pill,
             t,
         ))
@@ -941,7 +943,7 @@ fn mount_mcp_editor_modal(
             .child(hairline(t.hairline).w_full())
             .child(settings_flat_row(
                 "工作目录（可选）",
-                "留空默认使用会话工作区目录",
+                "留空使用会话工作区",
                 settings_field_input(
                     Some(280.0),
                     10.0,
@@ -1002,8 +1004,9 @@ fn mount_mcp_editor_modal(
 
     if draft.kv_rows.is_empty() {
         kv_section = kv_section.child(
-            text("点击右侧添加普通或加密（local:v1: 密封）键值对")
+            text("可添加普通值，或将敏感值标为密钥。")
                 .font(t.ty_small)
+                .wrap()
                 .color(t.text_muted),
         );
     } else {
@@ -1014,21 +1017,8 @@ fn mount_mcp_editor_modal(
 
     form = form.child(hairline(t.hairline).w_full()).child(kv_section);
 
-    if let Some(err) = &draft.error {
-        form = form.child(
-            row()
-                .w_full()
-                .pt(8.0)
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::ALERT_CIRCLE, 13.5).color(t.danger))
-                .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
-        );
-    }
-
     let footer = row()
         .w_full()
-        .pt(14.0)
         .gap(8.0)
         .justify_end()
         .center_y()
@@ -1054,10 +1044,6 @@ fn mount_mcp_editor_modal(
             |s| s.save_mcp_editor(true),
         ));
 
-    form = form
-        .child(hairline(t.hairline).w_full().mt(8.0))
-        .child(footer);
-
     let is_dirty = !draft.name_edit.text.trim().is_empty()
         || !draft.command_edit.text.trim().is_empty()
         || !draft.url_edit.text.trim().is_empty();
@@ -1066,7 +1052,16 @@ fn mount_mcp_editor_modal(
         580.0,
         !is_dirty,
         |s| s.close_mcp_modal(),
-        form,
+        SettingsModalBody::form(
+            title,
+            quiet_text_btn("mcp-editor-close", "关闭", t.text_muted, t, |s| {
+                s.close_mcp_modal()
+            }),
+            form,
+            draft.error.as_deref(),
+            footer,
+            t,
+        ),
         t,
         layer,
     );
@@ -1206,31 +1201,7 @@ fn mount_mcp_import_modal(
                 .build(&t.kit),
         );
 
-    let mut form = col()
-        .w_full()
-        .px(22.0)
-        .py(20.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .pb(6.0)
-                .child(
-                    text("导入 MCP JSON")
-                        .font(t.ty_heading)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .child(quiet_text_btn(
-                    "mcp-import-close",
-                    "关闭",
-                    t.text_muted,
-                    t,
-                    |s| s.close_mcp_modal(),
-                )),
-        )
-        .child(hairline(t.hairline).w_full())
+    let mut form=col().w_full().px(22.0).py(6.0).gap(4.0)
         .child(settings_flat_row(
             "导入作用域",
             "支持标准 {\"mcpServers\": {...}} 与 OpenCode {\"mcp\": {...}} 格式，自动提取敏感字段密封",
@@ -1287,44 +1258,39 @@ fn mount_mcp_import_modal(
         .child(hairline(t.hairline).w_full())
         .child(el().w_full().pt(6.0).child(json_area));
 
-    if let Some(err) = &draft.error {
-        form = form.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::ALERT_CIRCLE, 13.5).color(t.danger))
-                .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
-        );
-    }
-
-    form = form.child(hairline(t.hairline).w_full().mt(6.0)).child(
-        row()
-            .w_full()
-            .pt(12.0)
-            .gap(8.0)
-            .justify_end()
-            .child(quiet_text_btn(
-                "mcp-import-cancel",
-                "取消",
-                t.text_secondary,
-                t,
-                |s| s.close_mcp_modal(),
-            ))
-            .child(pill_primary_btn(
-                "mcp-import-submit",
-                "解析并导入",
-                t,
-                |s| s.submit_mcp_import_json(),
-            )),
-    );
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(quiet_text_btn(
+            "mcp-import-cancel",
+            "取消",
+            t.text_secondary,
+            t,
+            |s| s.close_mcp_modal(),
+        ))
+        .child(pill_primary_btn(
+            "mcp-import-submit",
+            "解析并导入",
+            t,
+            |s| s.submit_mcp_import_json(),
+        ));
 
     mount_settings_modal(
         "settings-mcp-import-modal",
         560.0,
         draft.json_edit.text.trim().is_empty(),
         |s| s.close_mcp_modal(),
-        form,
+        SettingsModalBody::form(
+            "导入 MCP JSON",
+            quiet_text_btn("mcp-import-close", "关闭", t.text_muted, t, |s| {
+                s.close_mcp_modal()
+            }),
+            form,
+            draft.error.as_deref(),
+            footer,
+            t,
+        ),
         t,
         layer,
     );
