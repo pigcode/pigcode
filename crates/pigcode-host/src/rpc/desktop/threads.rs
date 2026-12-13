@@ -21,7 +21,7 @@ use tracing::debug;
 
 use crate::agents::{CompactThreadRequest, StartRunRequest, TurnImageAttachment};
 use crate::git::{GitError, discover_external_worktrees, normalize_git_path};
-use crate::rpc::desktop::management::{collect_agent_instances, resolve_agent_instance};
+use crate::rpc::desktop::management::{collect_for_project, resolve_for_project};
 use crate::rpc::desktop::{
     CallContext, DesktopRpcInner, RpcResult, decode_optional_params, decode_required_params,
     encode_result, map_git_error, map_scheduler_error, map_storage_error,
@@ -94,8 +94,15 @@ pub(crate) async fn thread_draft_options(
     params: Option<Value>,
 ) -> RpcResult {
     let parsed: ThreadDraftOptionsParams = decode_optional_params(params)?;
-    let instances = collect_agent_instances(inner).await?;
-    let defaults = super::management::load_agent_defaults(inner).unwrap_or_default();
+    let defaults = super::management::load_agent_defaults(inner)?;
+    let instances = collect_for_project(
+        inner,
+        parsed
+            .project_id
+            .as_ref()
+            .map(|id| (&defaults, id.0.as_str())),
+    )
+    .await?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let resolved = super::management::resolve_new_thread_selection(
         &instances,
@@ -219,7 +226,7 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
         .as_ref()
         .is_some_and(|(_, bind_origin)| *bind_origin);
 
-    let resolved_agent = resolve_agent_instance(inner, &parsed.instance_id)?;
+    let resolved_agent = resolve_for_project(inner, &parsed.instance_id, Some(&project.id.0))?;
     if !resolved_agent.enabled {
         return Err(RpcError::new(
             ErrorCode::AgentUnavailable,
@@ -1115,7 +1122,14 @@ pub(crate) async fn thread_compact(inner: &DesktopRpcInner, params: Option<Value
         .or_else(|| thread.last_agent_id.clone())
         .unwrap_or_else(|| thread.default_agent_id.clone());
 
-    let resolved_agent = resolve_agent_instance(inner, &target_instance_key)?;
+    let resolved_agent =
+        resolve_for_project(inner, &target_instance_key, Some(&thread.project_id.0))?;
+    if !resolved_agent.enabled {
+        return Err(RpcError::new(
+            ErrorCode::AgentUnavailable,
+            "此项目未启用会话绑定的 Agent",
+        ));
+    }
 
     let mut req = CompactThreadRequest::new(thread.id);
     req.instructions = parsed.instructions;

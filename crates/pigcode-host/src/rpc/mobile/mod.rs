@@ -86,6 +86,10 @@ const MAX_INLINE_SCHEDULER_DRAIN: usize = 1024;
 #[derive(Debug, Clone)]
 pub struct AgentInstanceConfig {
     pub id: String,
+    /// Host switch, before the requested project's independent override.
+    pub enabled: bool,
+    pub custom_models: Vec<String>,
+    pub hidden_models: Vec<String>,
     pub agent_id: String,
     pub display_name: Option<String>,
     pub default_model_id: Option<String>,
@@ -96,6 +100,16 @@ pub struct AgentInstanceConfig {
 }
 
 impl AgentInstanceConfig {
+    pub(crate) fn enabled_for(
+        &self,
+        defaults: Option<&AgentDefaultsConfig>,
+        project: Option<&str>,
+    ) -> bool {
+        defaults.map_or(self.enabled, |defaults| {
+            defaults.instance_enabled(project, &self.id, self.enabled)
+        })
+    }
+
     /// Creates a minimal instance configuration targeting `agent_id`.
     #[must_use]
     pub fn new(id: impl Into<String>, agent_id: impl Into<String>) -> Self {
@@ -106,6 +120,9 @@ impl AgentInstanceConfig {
         };
         Self {
             id,
+            enabled: true,
+            custom_models: Vec::new(),
+            hidden_models: Vec::new(),
             agent_id: agent_id.into(),
             display_name: None,
             default_model_id: None,

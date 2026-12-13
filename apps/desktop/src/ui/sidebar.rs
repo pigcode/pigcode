@@ -10,7 +10,7 @@
 //!   mark read/unread, archive/unarchive), zero secondary hover darkening on active rows.
 //! - NO bottom host bar (host management & adding hosts live exclusively in Settings).
 
-use pigcode_protocol::{AgentModelSelection, HostId};
+use pigcode_protocol::AgentModelSelection;
 use pigcode_protocol::{ProjectId, ThreadStatus, WorktreeStatus};
 use rune::{Anim, Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
 use rune_kit::{Menu, MenuEntry, MenuItem, Placement, TextInput, popover, scrim};
@@ -1525,16 +1525,13 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             let defaults_cfg = state.active_agent_defaults(&proj_host_id);
             let current_override = defaults_cfg.project_overrides.get(&pid).cloned();
             let host_agents: Vec<_> = state
-                .store
-                .host_slot(&HostId(proj_host_id.clone()))
-                .map(|slot| {
-                    slot.agents
-                        .iter()
-                        .filter(|a| a.enabled && a.available)
-                        .cloned()
-                        .collect()
+                .project_agent_options(&proj_host_id, Some(&pid))
+                .iter()
+                .filter(|a| {
+                    a.is_selectable() && defaults_cfg.instance_enabled(Some(&pid), &a.id, a.enabled)
                 })
-                .unwrap_or_default();
+                .cloned()
+                .collect();
 
             let mut default_sub: Vec<MenuEntry> = Vec::new();
             let p_clear = pid.clone();

@@ -3676,3 +3676,291 @@ async fn managed_codex_has_a_private_home_and_defers_install_until_sign_in() {
     assert!(!home.exists());
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn project_availability_is_independent_of_defaults_and_applies_to_every_request() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let rpc = &fixture.dispatcher;
+    let project = |name: &str| {
+        let path = fixture._temp_dir.path().join(name);
+        fs::create_dir_all(&path).unwrap();
+        call_ok::<ProjectAddResult>(
+            rpc,
+            desktop_only::PROJECT_ADD,
+            Some(json!({"name":name,"rootPath":path})),
+        )
+    };
+    let a = project("repo-a").await.project.id;
+    let b = project("repo-b").await.project.id;
+    let _: Value = call_ok(
+        rpc,
+        "agent.create",
+        Some(json!({
+            "commandId":"create-lab", "driverKind":"codex","instanceId":"lab",
+            "displayName":"实验","source":{"kind":"builtin"},"config":{"isolatedProfile":true}
+        })),
+    )
+    .await;
+    let _: Value = call_ok(
+        rpc,
+        "agent.configure",
+        Some(json!({"instanceId":"lab","agentId":"codex","config":{"enabled":false}})),
+    )
+    .await;
+    let _: Value = call_ok(
+        rpc,
+        "agent.defaultsSet",
+        Some(json!({
+            "projectId":a,"projectSelection":{"instanceId":"claude","modelId":"keep"},
+            "defaultSelection":{"instanceId":"codex"},"fallbackSelection":{"instanceId":"claude"}
+        })),
+    )
+    .await;
+    let patch = |project: &str, agent: &str, enabled: Option<bool>| {
+        json!({"projectAvailability":{
+            "projectId":project,"instanceId":agent,"enabled":enabled
+        }})
+    };
+    let reply: Value = call_ok(
+        rpc,
+        "agent.defaultsSet",
+        Some(patch(&a.0, "lab", Some(true))),
+    )
+    .await;
+    assert_eq!(reply["defaults"]["projectAvailability"][&a.0]["lab"], true);
+    assert_eq!(
+        reply["defaults"]["projectOverrides"][&a.0]["modelId"],
+        "keep"
+    );
+    assert_eq!(
+        call_err(
+            rpc,
+            "agent.defaultsSet",
+            Some(patch(&b.0, "missing", Some(true)))
+        )
+        .await,
+        ErrorCode::AgentUnavailable
+    );
+    assert_eq!(
+        call_err(
+            rpc,
+            "agent.defaultsSet",
+            Some(patch("missing", "codex", Some(false)))
+        )
+        .await,
+        ErrorCode::NotFound
+    );
+    let _: Value = call_ok(
+        rpc,
+        "agent.defaultsSet",
+        Some(patch(&a.0, "codex", Some(false))),
+    )
+    .await;
+    let query = |project: &str| {
+        call_ok::<ThreadDraftOptionsResult>(
+            rpc,
+            shared::THREAD_DRAFT_OPTIONS,
+            Some(json!({"projectId":project})),
+        )
+    };
+    for (id, lab, codex) in [(&a.0, true, false), (&b.0, false, true)] {
+        let draft = query(id).await;
+        assert_eq!(
+            draft.instances.iter().any(|i| i.id == "lab" && i.enabled),
+            lab
+        );
+        assert_eq!(
+            draft.instances.iter().any(|i| i.id == "codex" && i.enabled),
+            codex
+        );
+    }
+    let list: AgentListResult = call_ok(rpc, "agent.list", None).await;
+    assert!(
+        !list
+            .instances
+            .iter()
+            .find(|i| i.id == "lab")
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        list.instances
+            .iter()
+            .find(|i| i.id == "codex")
+            .unwrap()
+            .enabled
+    );
+    let thread = fixture
+        .storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: a.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Existing".into(),
+            default_agent_id: "codex".into(),
+            default_instance_id: Some("codex".into()),
+            permission_mode: PermissionMode::ApprovalRequired,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let bots = rpc.bot_agent_resolver();
+    let delegate = rpc.delegation_resolver();
+    for (project, lab, codex) in [(&a.0, true, false), (&b.0, false, true)] {
+        for (instance, expected) in [("lab", lab), ("codex", codex)] {
+            assert_eq!(
+                bots.resolve_for_project(instance, Some(project))
+                    .unwrap()
+                    .enabled,
+                expected
+            );
+            let scoped = delegate.for_project(project).unwrap();
+            assert_eq!(
+                scoped
+                    .list_targets()
+                    .await
+                    .iter()
+                    .find(|i| i.instance_id == instance)
+                    .unwrap()
+                    .enabled,
+                expected
+            );
+            assert_eq!(scoped.resolve_target(instance).await.is_ok(), expected);
+        }
+    }
+    let run = json!({"commandId":"project-disabled-start","threadId":thread.id,"text":"Continue"});
+    let create = serde_json::to_value(ThreadCreateParams {
+        command_id: CommandId("project-disabled-create".into()),
+        project_id: a.clone(),
+        worktree_id: None,
+        instance_id: "codex".into(),
+        model_id: None,
+        effort: None,
+        permission_mode: PermissionMode::ApprovalRequired,
+        plan_mode: None,
+        text: "Hello".into(),
+        attachment_ids: vec![],
+        skill_refs: vec![],
+    })
+    .unwrap();
+    for (method, params) in [
+        (shared::RUN_START, run.clone()),
+        (shared::THREAD_CREATE, create.clone()),
+    ] {
+        assert_eq!(
+            call_err(rpc, method, Some(params)).await,
+            ErrorCode::AgentUnavailable
+        );
+    }
+    let master_key = MasterKey::from_bytes([0x42; 32]);
+    let sync = InstanceSyncConfig {
+        settings_store: fixture.settings_store.clone(),
+        secret_store: AgentSecretStore::in_profile_dir(&fixture.profile_path, master_key.clone()),
+        capability_secret_store: CapabilitySecretStore::in_profile_dir(
+            &fixture.profile_path,
+            master_key,
+        ),
+        profile_dir: fixture.profile_path.clone(),
+        effective_path: Some(OsString::from(&fixture.bin_dir)),
+        instance_auth: None,
+        disable_ambient_cli_discovery: true,
+    };
+    let mobile = MobileRpcDispatcher::new(
+        fixture.storage.clone(),
+        fixture.scheduler.clone(),
+        Arc::clone(fixture.transport.device_store()),
+        MobileRpcConfig {
+            disable_ambient_cli_discovery: true,
+            ..Default::default()
+        },
+    );
+    let roles = RoleRpcDispatcher::new_with_scheduler(
+        fixture.dispatcher.clone(),
+        mobile.clone(),
+        &fixture.scheduler,
+        Some(sync),
+    );
+    let peer = AuthenticatedPeer {
+        connection_id: Uuid::new_v4(),
+        device_id: DeviceId("testphone".into()),
+        device_name: "Phone".into(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Relay,
+        protocol_version: pigcode_protocol::PROTOCOL_VERSION,
+        capabilities: vec!["status".to_owned()],
+    };
+    let mobile_request = |method: &'static str, params: Value| {
+        mobile.dispatch(
+            &peer,
+            RpcRequest::new(Uuid::new_v4().to_string(), method, Some(params)),
+        )
+    };
+    for (id, lab, codex) in [(&a.0, true, false), (&b.0, false, true)] {
+        let RpcMessage::Success(response) =
+            mobile_request(shared::THREAD_DRAFT_OPTIONS, json!({"projectId":id})).await
+        else {
+            panic!("mobile draft")
+        };
+        assert!(!response.result.to_string().contains("configSummary"));
+        let draft: ThreadDraftOptionsResult = serde_json::from_value(response.result).unwrap();
+        assert_eq!(
+            draft.instances.iter().any(|i| i.id == "lab" && i.enabled),
+            lab
+        );
+        assert_eq!(
+            draft.instances.iter().any(|i| i.id == "codex" && i.enabled),
+            codex
+        );
+    }
+    for (method, params) in [(shared::RUN_START, run), (shared::THREAD_CREATE, create)] {
+        let RpcMessage::Failure(failure) = mobile_request(method, params).await else {
+            panic!("mobile should reject {method}")
+        };
+        assert_eq!(failure.error.code, ErrorCode::AgentUnavailable);
+    }
+    let _: Value = call_ok(
+        rpc,
+        "agent.reset",
+        Some(json!({"commandId":"reset-codex","instanceId":"codex"})),
+    )
+    .await;
+    assert!(
+        !query(&a.0)
+            .await
+            .instances
+            .iter()
+            .find(|i| i.id == "codex")
+            .unwrap()
+            .enabled
+    );
+    let _: Value = call_ok(rpc, "agent.defaultsSet", Some(patch(&a.0, "codex", None))).await;
+    assert!(
+        query(&a.0)
+            .await
+            .instances
+            .iter()
+            .find(|i| i.id == "codex")
+            .unwrap()
+            .enabled
+    );
+    let _: Value = call_ok(rpc, "agent.delete", Some(json!({"instanceId":"lab"}))).await;
+    let defaults: Value = call_ok(
+        rpc,
+        "agent.defaultsSet",
+        Some(json!({"defaultSelection":null,"fallbackSelection":null})),
+    )
+    .await;
+    assert!(defaults["defaults"]["projectAvailability"].is_null());
+    assert!(defaults["defaults"]["defaultSelection"].is_null());
+    assert!(defaults["defaults"]["fallbackSelection"].is_null());
+    assert_eq!(
+        defaults["defaults"]["projectOverrides"][&a.0]["modelId"],
+        "keep"
+    );
+    roles.shutdown().await;
+    fixture.shutdown().await;
+}

@@ -12,6 +12,17 @@ use crate::bots::{
 use crate::rpc::ErrorCode;
 use crate::{DESKTOP_MAX_MESSAGE_BYTES, MOBILE_MAX_MESSAGE_BYTES};
 
+/// Preserve an explicit JSON null in a partial update. Missing fields mean "keep".
+pub(crate) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Maximum number of image attachments permitted on a single user message.
 pub const MAX_MESSAGE_ATTACHMENTS: usize = 6;
 
@@ -1339,6 +1350,52 @@ pub struct AgentDefaultsConfig {
     pub fallback_selection: Option<AgentModelSelection>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_overrides: BTreeMap<String, AgentModelSelection>,
+    /// Per-project instance switches. Absence inherits the host switch and never
+    /// changes a project's default model or bypasses missing adapters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_availability: BTreeMap<String, BTreeMap<String, bool>>,
+}
+
+impl AgentDefaultsConfig {
+    #[must_use]
+    pub fn instance_enabled(
+        &self,
+        project: Option<&str>,
+        instance_id: &str,
+        host_enabled: bool,
+    ) -> bool {
+        project
+            .and_then(|id| self.project_availability.get(id.trim()))
+            .and_then(|overrides| overrides.get(instance_id))
+            .copied()
+            .unwrap_or(host_enabled)
+    }
+
+    pub fn set_instance_enabled(
+        &mut self,
+        project: &str,
+        instance_id: &str,
+        enabled: Option<bool>,
+    ) {
+        if let Some(enabled) = enabled {
+            self.project_availability
+                .entry(project.to_owned())
+                .or_default()
+                .insert(instance_id.to_owned(), enabled);
+        } else if let Some(overrides) = self.project_availability.get_mut(project) {
+            overrides.remove(instance_id);
+            if overrides.is_empty() {
+                self.project_availability.remove(project);
+            }
+        }
+    }
+
+    pub fn forget_instance_switches(&mut self, instance_id: &str) {
+        self.project_availability.retain(|_, overrides| {
+            overrides.remove(instance_id);
+            !overrides.is_empty()
+        });
+    }
 }
 
 /// Quiet notification metadata emitted on `thread.draftOptions` when quota exhaustion triggered

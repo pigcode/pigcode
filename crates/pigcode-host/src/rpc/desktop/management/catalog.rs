@@ -27,6 +27,7 @@ pub(crate) fn agent_catalog(inner: &DesktopRpcInner) -> RpcResult {
             .map(|r| r.instance_id),
     );
     encode_result(&AgentCatalogResult {
+        supports_project_availability: true,
         version: 1,
         drivers,
         reserved_instance_ids: reserved.into_iter().collect(),

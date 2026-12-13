@@ -197,7 +197,7 @@ pub(crate) async fn handle_thread_create(
         None
     };
 
-    let resolved = match resolve_instance(dispatcher, &parsed.instance_id) {
+    let resolved = match resolve_instance(dispatcher, &parsed.instance_id, &project.id.0) {
         Ok(inst) => inst,
         Err(rpc_error) => return RpcMessage::Failure(RpcFailure::new(id, rpc_error)),
     };
@@ -939,7 +939,7 @@ pub(crate) async fn handle_thread_compact(
         .or_else(|| thread.last_agent_id.clone())
         .unwrap_or_else(|| thread.default_agent_id.clone());
 
-    let resolved = match resolve_instance(dispatcher, &target_instance_key) {
+    let resolved = match resolve_instance(dispatcher, &target_instance_key, &thread.project_id.0) {
         Ok(inst) => inst,
         Err(rpc_error) => return RpcMessage::Failure(RpcFailure::new(id, rpc_error)),
     };

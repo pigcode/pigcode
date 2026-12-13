@@ -3322,7 +3322,9 @@ impl RunScheduler {
             };
 
             let live_dir = if can_delegate {
-                delegation.live_directory_prompt_section().await
+                delegation
+                    .directory_for_project(Some(&job.project_id.0))
+                    .await
             } else {
                 None
             };

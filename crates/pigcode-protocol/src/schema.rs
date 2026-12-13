@@ -1273,6 +1273,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "UsageSummaryParams"
         | "UsageSummaryResult"
         | "AgentDefaultsGetResult"
+        | "ProjectAgentAvailability"
         | "AgentDefaultsSetParams"
         | "AgentDefaultsSetResult"
         | "SubagentListResult"

@@ -25,6 +25,7 @@ pub struct ManagedCodexDraft {
 pub struct AgentSetup {
     pub managed: Option<ManagedCodexDraft>,
     pub managed_login: bool,
+    pub projects_expanded_for: Option<String>,
     pub catalog: Option<AgentCatalogResult>,
     pub legacy: bool,
     pub loading: Option<Uuid>,
@@ -182,6 +183,7 @@ impl DesktopState {
         if !self.live_mode {
             setup.legacy = false;
             setup.catalog = Some(AgentCatalogResult {
+                supports_project_availability: true,
                 version: 1,
                 drivers: AgentDriver::ALL
                     .into_iter()

@@ -1620,14 +1620,34 @@ pub struct AgentDefaultsGetResult {
     pub defaults: AgentDefaultsConfig,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAgentAvailability {
+    pub project_id: ProjectId,
+    pub instance_id: String,
+    /// None removes this one override and follows the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDefaultsSetParams {
-    /// When `Some(inner)`, replaces global `defaultSelection` (`Some(None)` clears it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_availability: Option<ProjectAgentAvailability>,
+    /// When `Some(inner)`, replaces global `defaultSelection` (`Some(None)` clears it).
+    #[serde(
+        default,
+        deserialize_with = "crate::domain::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_selection: Option<Option<AgentModelSelection>>,
     /// When `Some(inner)`, replaces global `fallbackSelection` (`Some(None)` clears it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::domain::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fallback_selection: Option<Option<AgentModelSelection>>,
     /// When `Some(project_id)`, updates or clears (`project_selection = None`) that project's override.
     #[serde(default, skip_serializing_if = "Option::is_none")]

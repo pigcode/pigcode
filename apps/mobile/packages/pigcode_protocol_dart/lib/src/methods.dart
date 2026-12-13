@@ -588,6 +588,7 @@ final class AgentCatalogResult {
   const AgentCatalogResult({
     required this.drivers,
     required this.reservedInstanceIds,
+    this.supportsProjectAvailability = false,
     required this.version,
   });
 
@@ -595,17 +596,20 @@ final class AgentCatalogResult {
     return AgentCatalogResult(
       drivers: readJsonList<AgentDriverInfo>(json, 'drivers', (item) => AgentDriverInfo.fromJson(coerceJsonObject(item, 'drivers'))),
       reservedInstanceIds: readJsonList<String>(json, 'reservedInstanceIds', (item) => coerceJsonString(item, 'reservedInstanceIds')),
+      supportsProjectAvailability: readOptionalJsonBool(json, 'supportsProjectAvailability') ?? false,
       version: readJsonInt(json, 'version'),
     );
   }
 
   final List<AgentDriverInfo> drivers;
   final List<String> reservedInstanceIds;
+  final bool supportsProjectAvailability;
   final int version;
 
   Map<String, Object?> toJson() => <String, Object?>{
         'drivers': drivers.map((item) => item.toJson()).toList(),
         'reservedInstanceIds': reservedInstanceIds,
+        'supportsProjectAvailability': supportsProjectAvailability,
         'version': version,
       };
 
@@ -615,17 +619,19 @@ final class AgentCatalogResult {
       (other is AgentCatalogResult &&
           jsonDeepEquals(drivers, other.drivers) &&
           jsonDeepEquals(reservedInstanceIds, other.reservedInstanceIds) &&
+          supportsProjectAvailability == other.supportsProjectAvailability &&
           version == other.version);
 
   @override
   int get hashCode => Object.hash(
         jsonDeepHash(drivers),
         jsonDeepHash(reservedInstanceIds),
+        supportsProjectAvailability.hashCode,
         version.hashCode,
       );
 
   @override
-  String toString() => 'AgentCatalogResult(drivers: $drivers, reservedInstanceIds: $reservedInstanceIds, version: $version)';
+  String toString() => 'AgentCatalogResult(drivers: $drivers, reservedInstanceIds: $reservedInstanceIds, supportsProjectAvailability: $supportsProjectAvailability, version: $version)';
 }
 
 final class AgentConfigureParams {
@@ -848,6 +854,7 @@ final class AgentDefaultsSetParams {
   const AgentDefaultsSetParams({
     this.defaultSelection,
     this.fallbackSelection,
+    this.projectAvailability,
     this.projectId,
     this.projectSelection,
   });
@@ -856,6 +863,7 @@ final class AgentDefaultsSetParams {
     return AgentDefaultsSetParams(
       defaultSelection: readOptionalJsonModel(json, 'defaultSelection', AgentModelSelection.fromJson),
       fallbackSelection: readOptionalJsonModel(json, 'fallbackSelection', AgentModelSelection.fromJson),
+      projectAvailability: readOptionalJsonModel(json, 'projectAvailability', ProjectAgentAvailability.fromJson),
       projectId: readOptionalJsonString(json, 'projectId'),
       projectSelection: readOptionalJsonModel(json, 'projectSelection', AgentModelSelection.fromJson),
     );
@@ -863,12 +871,14 @@ final class AgentDefaultsSetParams {
 
   final AgentModelSelection? defaultSelection;
   final AgentModelSelection? fallbackSelection;
+  final ProjectAgentAvailability? projectAvailability;
   final ProjectId? projectId;
   final AgentModelSelection? projectSelection;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (defaultSelection case final value?) 'defaultSelection': value.toJson(),
         if (fallbackSelection case final value?) 'fallbackSelection': value.toJson(),
+        if (projectAvailability case final value?) 'projectAvailability': value.toJson(),
         if (projectId != null) 'projectId': projectId,
         if (projectSelection case final value?) 'projectSelection': value.toJson(),
       };
@@ -879,6 +889,7 @@ final class AgentDefaultsSetParams {
       (other is AgentDefaultsSetParams &&
           defaultSelection == other.defaultSelection &&
           fallbackSelection == other.fallbackSelection &&
+          projectAvailability == other.projectAvailability &&
           projectId == other.projectId &&
           projectSelection == other.projectSelection);
 
@@ -886,12 +897,13 @@ final class AgentDefaultsSetParams {
   int get hashCode => Object.hash(
         defaultSelection.hashCode,
         fallbackSelection.hashCode,
+        projectAvailability.hashCode,
         projectId.hashCode,
         projectSelection.hashCode,
       );
 
   @override
-  String toString() => 'AgentDefaultsSetParams(defaultSelection: $defaultSelection, fallbackSelection: $fallbackSelection, projectId: $projectId, projectSelection: $projectSelection)';
+  String toString() => 'AgentDefaultsSetParams(defaultSelection: $defaultSelection, fallbackSelection: $fallbackSelection, projectAvailability: $projectAvailability, projectId: $projectId, projectSelection: $projectSelection)';
 }
 
 final class AgentDefaultsSetResult {
@@ -7146,6 +7158,50 @@ final class ProjectAddResult {
 
   @override
   String toString() => 'ProjectAddResult(project: $project)';
+}
+
+final class ProjectAgentAvailability {
+  const ProjectAgentAvailability({
+    this.enabled,
+    required this.instanceId,
+    required this.projectId,
+  });
+
+  factory ProjectAgentAvailability.fromJson(Map<String, Object?> json) {
+    return ProjectAgentAvailability(
+      enabled: readOptionalJsonBool(json, 'enabled'),
+      instanceId: readJsonString(json, 'instanceId'),
+      projectId: readJsonString(json, 'projectId'),
+    );
+  }
+
+  final bool? enabled;
+  final String instanceId;
+  final ProjectId projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (enabled != null) 'enabled': enabled,
+        'instanceId': instanceId,
+        'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ProjectAgentAvailability &&
+          enabled == other.enabled &&
+          instanceId == other.instanceId &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        enabled.hashCode,
+        instanceId.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'ProjectAgentAvailability(enabled: $enabled, instanceId: $instanceId, projectId: $projectId)';
 }
 
 final class ProjectChangedParams {

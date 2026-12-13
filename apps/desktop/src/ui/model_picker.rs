@@ -53,7 +53,14 @@ impl ModelPickerTarget {
                 .collect(),
             Self::AssistantChat | Self::AssistantDefault | Self::AssistantBackup => state
                 .selected_bot_summary()
-                .map(|bot| state.home_schedule_agent_options_for_host(&bot.host_id.0))
+                .map(|bot| {
+                    let project = if self == Self::AssistantChat {
+                        state.current_bot_project_id()
+                    } else {
+                        None
+                    };
+                    state.scoped_picker_agents(&bot.host_id.0, project)
+                })
                 .unwrap_or_default(),
         }
     }

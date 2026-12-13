@@ -2795,6 +2795,20 @@ fn scene_opencode_server_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_agent_projects_light(s: &mut DesktopState) {
+    scene_m3_settings_agents_light(s);
+    s.request_agent_catalog();
+    s.select_agent_instance("codex");
+    s.settings.agent_setup.projects_expanded_for = Some("codex".into());
+    if let Some(project) = s.settings_host_projects().first() {
+        s.set_project_instance_availability(&project.id, "codex", Some(false));
+    }
+}
+fn scene_agent_projects_dark(s: &mut DesktopState) {
+    scene_agent_projects_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
 fn scene_managed_codex_light(s: &mut DesktopState) {
     scene_wizard_step1_select_light(s);
     s.open_managed_codex();
@@ -3857,6 +3871,8 @@ fn main() {
         ("opencode-server-light", scene_opencode_server_light),
         ("opencode-server-dark", scene_opencode_server_dark),
         ("agent-full-width-light", scene_agent_full_width_light),
+        ("agent-projects-light", scene_agent_projects_light),
+        ("agent-projects-dark", scene_agent_projects_dark),
         ("agent-managed-codex-light", scene_managed_codex_light),
         ("agent-managed-codex-dark", scene_managed_codex_dark),
         ("agent-enterprise-dark", scene_enterprise_setup_dark),

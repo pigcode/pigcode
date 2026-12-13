@@ -203,6 +203,13 @@ pub(crate) async fn handle_thread_list_subagents(
     }
 }
 
+/// A standalone scheduler can supply a native default or a test adapter.
+/// A synced host always uses its explicit, possibly empty instance catalog.
+fn standalone_adapter(id: &str) -> bool {
+    pigcode_protocol::domain::DefaultAgentSlot::find(id).is_some_and(|s| s.enabled_by_default)
+        || !crate::rpc::desktop::management::catalog::adapter_requires_instance(id)
+}
+
 /// Handles `thread.draftOptions`, projecting configured/registered Agent instances without
 /// exposing any local executable paths or credentials.
 pub(crate) async fn handle_thread_draft_options(
@@ -227,7 +234,7 @@ pub(crate) async fn handle_thread_draft_options(
             registry
                 .list()
                 .into_iter()
-                .filter(|adapter| adapter.id() != crate::agents::acp::ACP_ADAPTER_ID)
+                .filter(|adapter| standalone_adapter(adapter.id()))
                 .map(|adapter| AgentInstanceConfig::new(adapter.id(), adapter.id()))
                 .collect()
         } else {
@@ -235,131 +242,148 @@ pub(crate) async fn handle_thread_draft_options(
         };
 
     let disable_ambient = inner.disable_ambient_cli_discovery;
-    let probe_futs = configs.into_iter().map(|cfg| async move {
-        if let Some(adapter) = registry.get(&cfg.agent_id) {
-            let skip_ambient_probe = disable_ambient
-                && cfg.launch_config.binary_path.is_none()
-                && matches!(
-                    cfg.agent_id.as_str(),
-                    crate::agents::claude::CLAUDE_ADAPTER_ID
-                        | crate::agents::codex::CODEX_ADAPTER_ID
-                        | crate::agents::acp::ACP_ADAPTER_ID
-                );
-            let (detection, models) = if skip_ambient_probe {
-                (
-                    AgentDetection {
-                        available: false,
-                        version: None,
-                        binary_path: None,
-                        auth: None,
-                        reason: None,
-                    },
-                    Vec::new(),
-                )
-            } else {
-                let (det_res, models_res) = tokio::join!(
-                    adapter.detect(&cfg.launch_config),
-                    adapter.passive_models(&cfg.launch_config)
-                );
-                let detection = match det_res {
-                    Ok(det) => det,
-                    Err(err) => {
-                        debug!(
-                            instance_id = %cfg.id,
-                            agent_id = %cfg.agent_id,
-                            error = %err,
-                            "agent detect failed while building thread.draftOptions"
-                        );
+    let project_id = parsed.project_id.as_ref().map(|id| id.0.as_str());
+    let probe_futs = configs
+        .into_iter()
+        .filter(|cfg| cfg.enabled_for(catalog.host_defaults.as_ref(), project_id))
+        .map(|cfg| async move {
+            if let Some(adapter) = registry.get(&cfg.agent_id) {
+                let skip_ambient_probe = disable_ambient
+                    && cfg.launch_config.binary_path.is_none()
+                    && matches!(
+                        cfg.agent_id.as_str(),
+                        crate::agents::claude::CLAUDE_ADAPTER_ID
+                            | crate::agents::codex::CODEX_ADAPTER_ID
+                            | crate::agents::acp::ACP_ADAPTER_ID
+                    );
+                let (detection, models) = if skip_ambient_probe {
+                    (
                         AgentDetection {
                             available: false,
                             version: None,
                             binary_path: None,
                             auth: None,
                             reason: None,
+                        },
+                        Vec::new(),
+                    )
+                } else {
+                    let (det_res, models_res) = tokio::join!(
+                        adapter.detect(&cfg.launch_config),
+                        adapter.passive_models(&cfg.launch_config)
+                    );
+                    let detection = match det_res {
+                        Ok(det) => det,
+                        Err(err) => {
+                            debug!(
+                                instance_id = %cfg.id,
+                                agent_id = %cfg.agent_id,
+                                error = %err,
+                                "agent detect failed while building thread.draftOptions"
+                            );
+                            AgentDetection {
+                                available: false,
+                                version: None,
+                                binary_path: None,
+                                auth: None,
+                                reason: None,
+                            }
                         }
-                    }
+                    };
+
+                    let models = match models_res {
+                        Ok(list) => list,
+                        Err(err) => {
+                            debug!(
+                                instance_id = %cfg.id,
+                                agent_id = %cfg.agent_id,
+                                error = %err,
+                                "agent list_models failed while building thread.draftOptions"
+                            );
+                            Vec::new()
+                        }
+                    };
+                    (detection, models)
                 };
 
-                let models = match models_res {
-                    Ok(list) => list,
-                    Err(err) => {
-                        debug!(
-                            instance_id = %cfg.id,
-                            agent_id = %cfg.agent_id,
-                            error = %err,
-                            "agent list_models failed while building thread.draftOptions"
-                        );
-                        Vec::new()
+                let default_model_id = cfg
+                    .default_model_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("default"))
+                    .or_else(|| {
+                        models
+                            .iter()
+                            .find(|m| !m.id.eq_ignore_ascii_case("default"))
+                            .map(|m| m.id.clone())
+                    });
+
+                // `build_instance_option` intentionally omits `binary_path`, `auth`, `reason`, and `config_summary`.
+                let mut option = build_instance_option(
+                    adapter.as_ref(),
+                    cfg.id,
+                    cfg.display_name,
+                    &detection,
+                    models,
+                    default_model_id,
+                );
+                option.accent_color = cfg.accent_color;
+                option.driver_kind = cfg
+                    .launch_config
+                    .extra
+                    .get("driverKind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                option.preset_id = cfg.preset_id;
+                option.custom_models = cfg.custom_models;
+                option.hidden_models = cfg.hidden_models;
+                for model in &option.custom_models {
+                    if !option.models.iter().any(|m| m.id == *model) {
+                        option.models.push(pigcode_protocol::AgentModelOption {
+                            id: model.clone(),
+                            display_name: model.clone(),
+                            context_window: None,
+                            efforts: Vec::new(),
+                            default_effort: None,
+                        });
                     }
-                };
-                (detection, models)
-            };
-
-            let default_model_id = cfg
-                .default_model_id
-                .clone()
-                .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("default"))
-                .or_else(|| {
-                    models
-                        .iter()
-                        .find(|m| !m.id.eq_ignore_ascii_case("default"))
-                        .map(|m| m.id.clone())
-                });
-
-            // `build_instance_option` intentionally omits `binary_path`, `auth`, `reason`, and `config_summary`.
-            let mut option = build_instance_option(
-                adapter.as_ref(),
-                cfg.id,
-                cfg.display_name,
-                &detection,
-                models,
-                default_model_id,
-            );
-            option.accent_color = cfg.accent_color;
-            option.driver_kind = cfg
-                .launch_config
-                .extra
-                .get("driverKind")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            option.preset_id = cfg.preset_id;
-            option.auth_state = crate::capabilities::instance_auth::cli_account_state(
-                cfg.auth_state,
-                detection.auth.as_ref(),
-            );
-            option.for_role(DeviceRole::Mobile)
-        } else {
-            AgentInstanceOption {
-                driver_kind: None,
-                id: cfg.id.clone(),
-                agent_id: cfg.agent_id.clone(),
-                display_name: cfg.display_name.unwrap_or(cfg.agent_id),
-                available: false,
-                enabled: true,
-                origin: None,
-                version: None,
-                status_message: None,
-                auth_state: None,
-                auth_summary: None,
-                can_sign_in: false,
-                can_sign_out: false,
-                accent_color: cfg.accent_color,
-                preset_id: cfg.preset_id,
-                registry_id: None,
-                registry_version: None,
-                models: Vec::new(),
-                default_model_id: cfg.default_model_id,
-                custom_models: Vec::new(),
-                hidden_models: Vec::new(),
-                customized: false,
-                supported_permission_modes: Vec::new(),
-                supports_plan_mode: false,
-                config_summary: None,
-                version_info: None,
-                usage_limits: None,
+                }
+                option.auth_state = crate::capabilities::instance_auth::cli_account_state(
+                    cfg.auth_state,
+                    detection.auth.as_ref(),
+                );
+                option.for_role(DeviceRole::Mobile)
+            } else {
+                AgentInstanceOption {
+                    driver_kind: None,
+                    id: cfg.id.clone(),
+                    agent_id: cfg.agent_id.clone(),
+                    display_name: cfg.display_name.unwrap_or(cfg.agent_id),
+                    available: false,
+                    enabled: true,
+                    origin: None,
+                    version: None,
+                    status_message: None,
+                    auth_state: None,
+                    auth_summary: None,
+                    can_sign_in: false,
+                    can_sign_out: false,
+                    accent_color: cfg.accent_color,
+                    preset_id: cfg.preset_id,
+                    registry_id: None,
+                    registry_version: None,
+                    models: Vec::new(),
+                    default_model_id: cfg.default_model_id,
+                    custom_models: Vec::new(),
+                    hidden_models: Vec::new(),
+                    customized: false,
+                    supported_permission_modes: Vec::new(),
+                    supports_plan_mode: false,
+                    config_summary: None,
+                    version_info: None,
+                    usage_limits: None,
+                }
             }
-        }
-    });
+        });
     let instances = futures_util::future::join_all(probe_futs).await;
 
     if let Some(defaults) = catalog.host_defaults {
@@ -404,6 +428,7 @@ pub(crate) async fn handle_thread_draft_options(
 pub(crate) fn resolve_instance(
     dispatcher: &MobileRpcDispatcher,
     requested_instance_id: &str,
+    project_id: &str,
 ) -> Result<ResolvedInstance, RpcError> {
     let trimmed = requested_instance_id.trim();
     if trimmed.is_empty() {
@@ -421,7 +446,14 @@ pub(crate) fn resolve_instance(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
 
+    let standalone = catalog.host_defaults.is_none() && catalog.instances.is_empty();
     if let Some(cfg) = catalog.instances.into_iter().find(|c| c.id == trimmed) {
+        if !cfg.enabled_for(catalog.host_defaults.as_ref(), Some(project_id)) {
+            return Err(RpcError::new(
+                ErrorCode::AgentUnavailable,
+                "此项目未启用所选 Agent",
+            ));
+        }
         if !registry.contains(&cfg.agent_id) {
             return Err(RpcError::new(
                 ErrorCode::AgentUnavailable,
@@ -439,10 +471,7 @@ pub(crate) fn resolve_instance(
         });
     }
 
-    if catalog.host_defaults.is_none()
-        && registry.contains(trimmed)
-        && !crate::rpc::desktop::management::catalog::adapter_requires_instance(trimmed)
-    {
+    if standalone && registry.contains(trimmed) && standalone_adapter(trimmed) {
         let launch_config = AgentLaunchConfig {
             instance_id: Some(trimmed.to_owned()),
             ..AgentLaunchConfig::default()

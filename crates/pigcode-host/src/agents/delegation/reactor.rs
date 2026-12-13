@@ -464,11 +464,24 @@ async fn dispatch_cohort_wakeup_once(
 
     let launch_config = service
         .resolve_parent_launch_config(
+            &parent_thread.project_id.0,
             &parent_thread.default_agent_id,
             parent_thread.default_instance_id.as_deref(),
         )
         .await;
 
+    if launch_config.is_none() {
+        // Never wake a disabled or deleted account under the adapter's ambient identity.
+        let _pending = service
+            .storage()
+            .mark_delegated_tasks_delivery_state(
+                task_ids,
+                Some(DelegationDeliveryState::Claimed),
+                DelegationDeliveryState::Pending,
+            )
+            .await;
+        return false;
+    }
     let mut req = StartRunRequest::new(parent_thread_id.clone(), prompt);
     req.agent_id = Some(parent_thread.default_agent_id.clone());
     req.instance_id = parent_thread.default_instance_id.clone();
@@ -573,11 +586,15 @@ async fn handle_child_request_pending(
 
     let launch_config = service
         .resolve_parent_launch_config(
+            &parent_thread.project_id.0,
             &parent_thread.default_agent_id,
             parent_thread.default_instance_id.as_deref(),
         )
         .await;
 
+    if launch_config.is_none() {
+        return;
+    }
     let mut req = StartRunRequest::new(task.parent_thread_id.clone(), prompt);
     req.agent_id = Some(parent_thread.default_agent_id.clone());
     req.instance_id = parent_thread.default_instance_id.clone();

@@ -432,8 +432,8 @@ async fn recv_notification_timeout(
 async fn all_desktop_only_methods_hard_rejected_with_forbidden() {
     assert_eq!(
         DESKTOP_ONLY_METHODS.len(),
-        76,
-        "protocol must define exactly 76 desktop-only methods"
+        80,
+        "protocol must define exactly 80 desktop-only methods"
     );
 
     let env = MobileTestEnv::new(simple_echo_adapter(), None, None).await;
@@ -526,6 +526,9 @@ async fn project_list_notifications_and_draft_options_zero_host_path_leak() {
     let rpc_cfg = MobileRpcConfig {
         runtime_name: "headless".to_owned(),
         instances: vec![AgentInstanceConfig {
+            enabled: true,
+            custom_models: Vec::new(),
+            hidden_models: Vec::new(),
             id: "claude-work".to_owned(),
             agent_id: "claude".to_owned(),
             display_name: Some("Claude Work".to_owned()),

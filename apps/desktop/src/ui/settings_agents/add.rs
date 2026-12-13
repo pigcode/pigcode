@@ -847,3 +847,92 @@ pub(super) fn literal_args(state: &DesktopState, t: &PigcodeTheme) -> El {
     }
     rows
 }
+
+/// An inline disclosure keeps every project's segmented control in the same
+/// grouped card. The host toggle is still visible with all projects collapsed.
+pub(super) fn project_availability(
+    state: &DesktopState,
+    agent: &AgentConfigItem,
+    mut body: El,
+    t: &PigcodeTheme,
+) -> El {
+    let setup = &state.settings.agent_setup;
+    if !setup
+        .catalog
+        .as_ref()
+        .is_some_and(|c| c.supports_project_availability)
+    {
+        return body;
+    }
+    let projects = state.settings_host_projects();
+    if projects.is_empty() {
+        return body;
+    }
+    let defaults = state
+        .agent_defaults_by_host
+        .get(&state.settings.active_host_id);
+    let choice = |project: &str| {
+        defaults
+            .and_then(|d| d.project_availability.get(project))
+            .and_then(|map| map.get(&agent.id))
+            .copied()
+    };
+    let count = projects.iter().filter(|p| choice(&p.id).is_some()).count();
+    let desc = if count == 0 {
+        format!("全部 {} 个项目跟随主机", projects.len())
+    } else {
+        format!("{count} 个项目单独设置，其他项目跟随主机")
+    };
+    let open = setup.projects_expanded_for.as_deref() == Some(agent.id.as_str());
+    let iid = agent.id.clone();
+    body = body
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "项目启停",
+            desc,
+            pill_secondary_btn(
+                "agent-projects-toggle",
+                if open { "收起" } else { "管理" },
+                None,
+                false,
+                t,
+                move |s| {
+                    s.settings.agent_setup.projects_expanded_for = (!open).then(|| iid.clone())
+                },
+            ),
+            t,
+        ));
+    if open {
+        for project in projects {
+            let id = project.id;
+            let instance = agent.id.clone();
+            let current = choice(&id);
+            let key = format!("agent-project-{id}");
+            let switch = build_inline_choice_pill(
+                &key,
+                &[
+                    ("跟随主机", None),
+                    ("启用", Some(true)),
+                    ("停用", Some(false)),
+                ],
+                current,
+                t,
+                move |s, mode| {
+                    if current != mode {
+                        s.set_project_instance_availability(&id, &instance, mode);
+                    }
+                },
+            );
+            let description = match (current, agent.enabled) {
+                (Some(true), _) => "已在此项目启用",
+                (Some(false), _) => "已在此项目停用",
+                (None, true) => "跟随主机，当前启用",
+                (None, false) => "跟随主机，当前停用",
+            };
+            body = body
+                .child(hairline(t.hairline).w_full())
+                .child(settings_flat_row(project.name, description, switch, t));
+        }
+    }
+    body
+}

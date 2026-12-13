@@ -1802,7 +1802,7 @@ fn build_px_size_input(
 
 /// Quiet ChatGPT-style inline text choice bar (e.g. `[系统] 开启 关闭` or `[颜色] +/-`).
 pub(crate) fn build_inline_choice_pill<T, F>(
-    key: &'static str,
+    key: &str,
     options: &[(&'static str, T)],
     current: T,
     t: &PigcodeTheme,
@@ -1813,7 +1813,7 @@ where
     F: Fn(&mut DesktopState, T) + Clone + 'static,
 {
     let cursor = t.interactive_cursor();
-    let mut bar = row().key(key).gap(4.0).center_y();
+    let mut bar = row().key(key.to_owned()).gap(4.0).center_y();
     for (idx, &(label_str, val)) in options.iter().enumerate() {
         let active = current == val;
         let cb = on_select.clone();

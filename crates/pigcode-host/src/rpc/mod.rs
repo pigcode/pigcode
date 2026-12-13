@@ -109,10 +109,9 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
     });
     let mut instances = Vec::with_capacity(records.len());
     for (mut entry, _) in records {
-        if !entry.enabled
-            || (sync.disable_ambient_cli_discovery
-                && entry.agent_id == ACP_ADAPTER_ID
-                && entry.binary_path.is_none())
+        if sync.disable_ambient_cli_discovery
+            && entry.agent_id == ACP_ADAPTER_ID
+            && entry.binary_path.is_none()
         {
             continue;
         }
@@ -205,6 +204,9 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         };
 
         instances.push(AgentInstanceConfig {
+            enabled: entry.enabled,
+            custom_models: entry.custom_models,
+            hidden_models: entry.hidden_models,
             id: entry.instance_id,
             agent_id: entry.agent_id,
             display_name: entry.display_name,

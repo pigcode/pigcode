@@ -1929,7 +1929,8 @@ fn build_agent_identity_section(
             t,
         ));
 
-    settings_group_section("外观与标识", None, body, t).key("settings-agent-identity-section")
+    let body = add::project_availability(state, agent, body, t);
+    settings_group_section("名称与使用范围", None, body, t).key("settings-agent-identity-section")
 }
 
 fn build_agent_version_section(

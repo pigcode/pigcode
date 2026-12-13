@@ -1904,6 +1904,7 @@ final class AgentDefaultsConfig {
   const AgentDefaultsConfig({
     this.defaultSelection,
     this.fallbackSelection,
+    this.projectAvailability,
     this.projectOverrides,
   });
 
@@ -1911,17 +1912,20 @@ final class AgentDefaultsConfig {
     return AgentDefaultsConfig(
       defaultSelection: readOptionalJsonModel(json, 'defaultSelection', AgentModelSelection.fromJson),
       fallbackSelection: readOptionalJsonModel(json, 'fallbackSelection', AgentModelSelection.fromJson),
+      projectAvailability: json['projectAvailability'],
       projectOverrides: json['projectOverrides'],
     );
   }
 
   final AgentModelSelection? defaultSelection;
   final AgentModelSelection? fallbackSelection;
+  final Object? projectAvailability;
   final Object? projectOverrides;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (defaultSelection case final value?) 'defaultSelection': value.toJson(),
         if (fallbackSelection case final value?) 'fallbackSelection': value.toJson(),
+        'projectAvailability': projectAvailability,
         'projectOverrides': projectOverrides,
       };
 
@@ -1931,17 +1935,19 @@ final class AgentDefaultsConfig {
       (other is AgentDefaultsConfig &&
           defaultSelection == other.defaultSelection &&
           fallbackSelection == other.fallbackSelection &&
+          jsonDeepEquals(projectAvailability, other.projectAvailability) &&
           jsonDeepEquals(projectOverrides, other.projectOverrides));
 
   @override
   int get hashCode => Object.hash(
         defaultSelection.hashCode,
         fallbackSelection.hashCode,
+        jsonDeepHash(projectAvailability),
         jsonDeepHash(projectOverrides),
       );
 
   @override
-  String toString() => 'AgentDefaultsConfig(defaultSelection: $defaultSelection, fallbackSelection: $fallbackSelection, projectOverrides: $projectOverrides)';
+  String toString() => 'AgentDefaultsConfig(defaultSelection: $defaultSelection, fallbackSelection: $fallbackSelection, projectAvailability: $projectAvailability, projectOverrides: $projectOverrides)';
 }
 
 /// Quiet notification metadata emitted on `thread.draftOptions` when quota exhaustion triggered

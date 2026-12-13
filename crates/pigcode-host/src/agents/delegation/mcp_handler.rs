@@ -213,7 +213,8 @@ impl McpSubrouteHandler for DelegationMcpHandler {
                         "initialize" => {
                             let can_delegate = ctx.handoff_depth < self.service.max_depth();
                             let live_dir = if can_delegate {
-                                self.service.live_directory_prompt_section().await
+                                let project = self.service.thread_project(&ctx.thread_id).await;
+                                self.service.directory_for_project(project.as_deref()).await
                             } else {
                                 None
                             };

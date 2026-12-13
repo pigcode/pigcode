@@ -1,0 +1,201 @@
+//! A project draft must not become the host's Settings catalog. Keep the
+//! selected model, availability and fallback scoped to both host and project.
+use super::{DesktopState, HomeView};
+use crate::host_bridge::BridgeCommand;
+use pigcode_protocol::{
+    AgentInstanceOption, HostId, ProjectId,
+    methods::{AgentDefaultsSetParams, ProjectAgentAvailability, ThreadDraftOptionsResult},
+};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub struct ProjectAgents {
+    by_host: HashMap<String, HashMap<String, ThreadDraftOptionsResult>>,
+}
+
+impl ProjectAgents {
+    pub fn forget_host(&mut self, host: &str) {
+        self.by_host.remove(host);
+    }
+
+    pub fn get(&self, host: &str, project: Option<&str>) -> Option<&ThreadDraftOptionsResult> {
+        self.by_host.get(host)?.get(project?)
+    }
+}
+
+impl DesktopState {
+    pub fn set_project_instance_availability(
+        &mut self,
+        project: &str,
+        instance: &str,
+        enabled: Option<bool>,
+    ) {
+        let host_id = self.settings_target_host_id();
+        if !self
+            .settings
+            .agent_setup
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.supports_project_availability)
+            || !self
+                .settings
+                .agents
+                .iter()
+                .any(|agent| agent.id == instance)
+            || !self
+                .projects
+                .iter()
+                .any(|p| p.host_id == host_id.0 && p.id == project)
+        {
+            return;
+        }
+        if !self.live_mode {
+            self.agent_defaults_by_host
+                .entry(host_id.0.clone())
+                .or_default()
+                .set_instance_enabled(project, instance, enabled);
+            let instances = self
+                .store
+                .host_slot(&host_id)
+                .map(|slot| slot.agents.clone())
+                .unwrap_or_default();
+            let defaults = self.active_agent_defaults(&host_id.0);
+            let instances = instances
+                .into_iter()
+                .map(|mut option| {
+                    option.enabled =
+                        defaults.instance_enabled(Some(project), &option.id, option.enabled);
+                    option
+                })
+                .collect();
+            self.receive_agent_draft(
+                host_id,
+                Some(ProjectId(project.to_owned())),
+                ThreadDraftOptionsResult {
+                    instances,
+                    default_instance_id: None,
+                    default_model_id: None,
+                    fallback_notice: None,
+                },
+            );
+            return;
+        }
+        self.send_bridge(BridgeCommand::AgentDefaultsSet {
+            host_id,
+            params: AgentDefaultsSetParams {
+                project_availability: Some(ProjectAgentAvailability {
+                    project_id: ProjectId(project.to_owned()),
+                    instance_id: instance.to_owned(),
+                    enabled,
+                }),
+                ..Default::default()
+            },
+        });
+    }
+
+    #[must_use]
+    pub fn scoped_picker_agents(
+        &self,
+        host_id: &str,
+        project: Option<&str>,
+    ) -> Vec<AgentInstanceOption> {
+        let defaults = self.agent_defaults_by_host.get(host_id);
+        self.project_agent_options(host_id, project)
+            .iter()
+            .filter(|option| {
+                option.is_selectable()
+                    && defaults
+                        .is_none_or(|d| d.instance_enabled(project, &option.id, option.enabled))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn project_agent_options(
+        &self,
+        host: &str,
+        project: Option<&str>,
+    ) -> &[AgentInstanceOption] {
+        if let Some(snapshot) = self.project_agents.get(host, project) {
+            &snapshot.instances
+        } else {
+            self.store
+                .host_slot(&HostId(host.to_owned()))
+                .map_or(&[], |slot| slot.agents.as_slice())
+        }
+    }
+
+    pub(crate) fn receive_agent_draft(
+        &mut self,
+        host: HostId,
+        project: Option<ProjectId>,
+        mut draft: ThreadDraftOptionsResult,
+    ) {
+        let Some(slot) = self.store.host_slot_mut(&host) else {
+            return;
+        };
+        for instance in &mut draft.instances {
+            if instance.usage_limits.is_none() {
+                instance.usage_limits = slot
+                    .agents
+                    .iter()
+                    .find(|a| a.id == instance.id)
+                    .and_then(|a| a.usage_limits.clone());
+            }
+        }
+        let active = host.0 == self.selected_host_id
+            && project.as_ref().map(|id| id.0.as_str()) == self.selected_project_id.as_deref();
+        let default_id = draft.default_instance_id.clone();
+        let default_model = draft.default_model_id.clone();
+        let notice = draft.fallback_notice.clone();
+        if let Some(project) = project {
+            let projects = self.project_agents.by_host.entry(host.0).or_default();
+            // Discard unused snapshots rather than retaining a full catalog per
+            // project on hosts with hundreds of workspaces.
+            if projects.len() >= 16 && !projects.contains_key(&project.0) {
+                projects.retain(|id, _| self.selected_project_id.as_ref() == Some(id));
+            }
+            projects.insert(project.0, draft);
+        } else {
+            slot.default_instance_id = default_id.clone();
+            slot.agents = draft.instances;
+            self.draft_default_model_by_host
+                .insert(host.0, default_model.clone());
+        }
+        if active && matches!(self.home_view, HomeView::NewThread) {
+            let preserve = self.draft_model_explicitly_chosen
+                && self.selected_instance_id.as_deref().is_some_and(|id| {
+                    self.composer_agent_options()
+                        .iter()
+                        .any(|a| a.id == id && a.is_selectable())
+                });
+            self.draft_fallback_notice = if preserve { None } else { notice };
+            if !preserve {
+                if let Some(id) = default_id {
+                    self.select_composer_agent_keep_open(&id, default_model);
+                } else {
+                    self.ensure_selected_agent_valid();
+                }
+                self.draft_model_explicitly_chosen = false;
+            }
+        }
+    }
+
+    pub fn request_agent_options_for_project(&self, host: &str, project: &str) {
+        if self.live_mode && !project.is_empty() && !host.is_empty() {
+            self.send_bridge(BridgeCommand::FetchDraftOptions {
+                host_id: HostId(host.to_owned()),
+                project_id: Some(ProjectId(project.to_owned())),
+            });
+        }
+    }
+
+    pub(crate) fn invalidate_project_agents(&mut self, host: &HostId) {
+        self.project_agents.forget_host(&host.0);
+        if host.0 == self.selected_host_id
+            && let Some(project) = self.selected_project_id.as_deref()
+        {
+            self.request_agent_options_for_project(&host.0, project);
+        }
+    }
+}

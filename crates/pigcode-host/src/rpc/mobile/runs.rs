@@ -137,7 +137,7 @@ pub(crate) async fn handle_run_start(
         })
     });
     let (agent_id, instance_id, launch_config) = match requested_instance {
-        Some(instance) => match resolve_instance(dispatcher, instance) {
+        Some(instance) => match resolve_instance(dispatcher, instance, &thread.project_id.0) {
             Ok(resolved) => (
                 Some(resolved.agent_id),
                 Some(resolved.instance_id),

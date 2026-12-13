@@ -6451,6 +6451,7 @@ pub struct DesktopState {
     pub usage: UsageDashboardState,
     pub usage_ring_instance_id: Option<String>,
     pub last_usage_warmup_at: Option<Instant>,
+    pub project_agents: project_agents::ProjectAgents,
     pub agent_defaults_by_host: HashMap<String, AgentDefaultsConfig>,
     pub draft_default_model_by_host: HashMap<String, Option<String>>,
     pub draft_fallback_notice: Option<AgentFallbackNotice>,
@@ -6985,6 +6986,7 @@ impl Default for DesktopState {
             usage: UsageDashboardState::sample(),
             usage_ring_instance_id: None,
             last_usage_warmup_at: None,
+            project_agents: Default::default(),
             agent_defaults_by_host: HashMap::new(),
             draft_default_model_by_host: HashMap::new(),
             draft_fallback_notice: None,
@@ -7248,6 +7250,7 @@ impl DesktopState {
             usage: UsageDashboardState::default(),
             usage_ring_instance_id: None,
             last_usage_warmup_at: None,
+            project_agents: Default::default(),
             agent_defaults_by_host: HashMap::new(),
             draft_default_model_by_host: HashMap::new(),
             draft_fallback_notice: None,
@@ -9977,3 +9980,4 @@ index 3a90f12..c409e2a 100644
 ";
 
 mod agent_setup;
+mod project_agents;

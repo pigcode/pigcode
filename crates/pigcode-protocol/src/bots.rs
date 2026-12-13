@@ -1,7 +1,8 @@
 //! Canonical Pigcode Bots v1 domain models and JSON-RPC payloads.
 
+use crate::domain::deserialize_double_option;
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::domain::{DeviceRole, HostId, ProjectId, RunId, SkillRef, ThreadId, WorktreeId};
 use crate::sanitize_host_paths_for_mobile;
@@ -264,14 +265,6 @@ const fn default_mobile_cascade_secs() -> u64 {
 
 fn default_utc() -> String {
     "UTC".to_owned()
-}
-
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Deserialize::deserialize(deserializer).map(Some)
 }
 
 /// Per-Bot notification and Desktop-suppression cascade settings.

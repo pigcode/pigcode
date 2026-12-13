@@ -2702,9 +2702,9 @@ async fn desktop_rpc_management_methods_and_all_registered_methods_routed() {
     let fixture = build_test_host_fixture().await;
     let dispatcher = &fixture.dispatcher;
 
-    // Confirm total canonical Desktop method count is exactly 129 (53 shared + 76 desktop-only)
+    // Confirm total canonical Desktop method count is exactly 133 (53 shared + 80 desktop-only)
     assert_eq!(MOBILE_ALLOWED_METHODS.len(), 53);
-    assert_eq!(DESKTOP_ONLY_METHODS.len(), 76);
+    assert_eq!(DESKTOP_ONLY_METHODS.len(), 80);
 
     for method in MOBILE_ALLOWED_METHODS
         .iter()

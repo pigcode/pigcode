@@ -144,6 +144,13 @@ pub struct ResolvedBotAgentInstance {
 /// and custom ACP commands) without coupling `bots` to `rpc::desktop`.
 pub trait BotAgentResolver: fmt::Debug + Send + Sync {
     fn resolve_instance(&self, requested_id: &str) -> Result<ResolvedBotAgentInstance, BotError>;
+    fn resolve_for_project(
+        &self,
+        requested_id: &str,
+        _project: Option<&str>,
+    ) -> Result<ResolvedBotAgentInstance, BotError> {
+        self.resolve_instance(requested_id)
+    }
 }
 
 /// Request payload for dispatching an Agent run under a Bot's identity, frozen prompt context,
@@ -2757,7 +2764,7 @@ impl BotService {
             ));
         }
 
-        let _thread = self
+        let thread = self
             .verify_active_bot_thread(&bot, &request.thread_id)
             .await?;
         let side_task = self.inner.storage.get_bot_task(&request.thread_id).await?;
@@ -2794,7 +2801,7 @@ impl BotService {
             let lookup_key = effective_instance_id
                 .as_deref()
                 .unwrap_or(effective_agent_id.as_str());
-            let resolved = resolver.resolve_instance(lookup_key)?;
+            let resolved = resolver.resolve_for_project(lookup_key, Some(&thread.project_id.0))?;
             if !resolved.enabled {
                 return Err(BotError::Conflict(format!(
                     "所选 Agent 实例 `{}` 已禁用，请在设置中启用或更换模型",
@@ -4235,7 +4242,8 @@ impl BotService {
 
         if let Some(ref iid) = instance_id {
             if let Some(resolver) = self.agent_resolver() {
-                let resolved = resolver.resolve_instance(iid)?;
+                let resolved = resolver
+                    .resolve_for_project(iid, target_project_id.as_ref().map(|p| p.0.as_str()))?;
                 if !resolved.enabled {
                     return Err(BotError::InvalidInput(format!(
                         "所选 Agent 实例 `{}` 已禁用，请在设置中启用后再保存",

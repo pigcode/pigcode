@@ -1546,6 +1546,8 @@ pub(crate) struct BridgeContext {
     oauth_poll_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     pub(crate) bot_update_tails: HashMap<(HostId, BotId), tokio::sync::oneshot::Receiver<()>>,
     agent_list_gen: agent_setup::AgentRefreshGenerations,
+    agent_defaults_tails: HashMap<HostId, tokio::sync::oneshot::Receiver<()>>,
+    draft_requests: HashMap<(HostId, Option<ProjectId>), Arc<AtomicU64>>,
     allow_insecure_loopback: bool,
     pub(crate) emitter: UiEmitter,
     cmd_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
@@ -1680,6 +1682,8 @@ async fn run_bridge_actor(
         oauth_poll_tasks: HashMap::new(),
         bot_update_tails: HashMap::new(),
         agent_list_gen: agent_setup::AgentRefreshGenerations::default(),
+        agent_defaults_tails: HashMap::new(),
+        draft_requests: HashMap::new(),
         allow_insecure_loopback,
         emitter: emitter.clone(),
         cmd_tx: internal_tx.clone(),
@@ -3189,7 +3193,13 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::AgentDefaultsGet { host_id } => match resolve_rpc_target(ctx, &host_id) {
             Ok(target) => {
                 let emitter = ctx.emitter.clone();
+                let (release, tail) = tokio::sync::oneshot::channel();
+                let previous = ctx.agent_defaults_tails.insert(host_id.clone(), tail);
                 drop(tokio::spawn(async move {
+                    let _release = release;
+                    if let Some(previous) = previous {
+                        let _completion = previous.await;
+                    }
                     let result = match &target {
                         RpcTarget::Local(_) => target
                             .call_typed::<Value, AgentDefaultsGetResult>(
@@ -3216,7 +3226,14 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             match resolve_rpc_target(ctx, &host_id) {
                 Ok(target) => {
                     let emitter = ctx.emitter.clone();
+                    // Apply rapid switch changes in click order, without blocking other hosts.
+                    let (release, tail) = tokio::sync::oneshot::channel();
+                    let previous = ctx.agent_defaults_tails.insert(host_id.clone(), tail);
                     drop(tokio::spawn(async move {
+                        let _release = release;
+                        if let Some(previous) = previous {
+                            let _completion = previous.await;
+                        }
                         let result = match &target {
                             RpcTarget::Local(_) => target
                                 .call_typed::<_, AgentDefaultsSetResult>(
@@ -3249,6 +3266,14 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 let params = ThreadDraftOptionsParams {
                     project_id: project_id.clone(),
                 };
+                ctx.draft_requests
+                    .retain(|_, token| Arc::strong_count(token) > 1);
+                let token = Arc::clone(
+                    ctx.draft_requests
+                        .entry((host_id.clone(), project_id.clone()))
+                        .or_default(),
+                );
+                let request = token.fetch_add(1, Ordering::SeqCst) + 1;
                 drop(tokio::spawn(async move {
                     let result = target
                         .call_typed::<_, ThreadDraftOptionsResult>(
@@ -3256,6 +3281,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                             Some(&params),
                         )
                         .await;
+                    if request != token.load(Ordering::SeqCst) {
+                        return;
+                    }
                     emitter.send(BridgeEvent::DraftOptionsLoaded {
                         host_id,
                         project_id,

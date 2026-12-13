@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{StartRunRequest, SteerRunRequest, TurnImageAttachment};
 use crate::rpc::desktop::bots::map_bot_error;
-use crate::rpc::desktop::management::resolve_agent_instance;
+use crate::rpc::desktop::management::resolve_for_project;
 use crate::rpc::desktop::{
     CallContext, DesktopRpcInner, RpcResult, decode_required_params, encode_result,
     map_approval_error, map_scheduler_error, map_storage_error,
@@ -124,7 +124,8 @@ pub(crate) async fn run_start(
         .or_else(|| thread.default_instance_id.clone())
         .unwrap_or_else(|| thread.default_agent_id.clone());
 
-    let resolved_agent = resolve_agent_instance(inner, &target_instance_key)?;
+    let resolved_agent =
+        resolve_for_project(inner, &target_instance_key, Some(&thread.project_id.0))?;
     if !resolved_agent.enabled {
         return Err(RpcError::new(
             ErrorCode::AgentUnavailable,

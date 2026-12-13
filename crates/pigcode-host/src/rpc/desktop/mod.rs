@@ -406,16 +406,23 @@ impl fmt::Debug for DesktopBotAgentResolver {
 
 impl BotAgentResolver for DesktopBotAgentResolver {
     fn resolve_instance(&self, requested_id: &str) -> Result<ResolvedBotAgentInstance, BotError> {
+        self.resolve_for_project(requested_id, None)
+    }
+    fn resolve_for_project(
+        &self,
+        requested_id: &str,
+        project: Option<&str>,
+    ) -> Result<ResolvedBotAgentInstance, BotError> {
         let inner = self.inner.upgrade().ok_or_else(|| {
             BotError::Conflict("desktop rpc dispatcher is shutting down".to_owned())
         })?;
-        let resolved = management::resolve_agent_instance(&inner, requested_id).map_err(|err| {
-            match err.code {
+        let resolved = management::resolve_for_project(&inner, requested_id, project).map_err(
+            |err| match err.code {
                 ErrorCode::InvalidParams => BotError::InvalidInput(err.message),
                 ErrorCode::Conflict => BotError::Conflict(err.message),
                 _ => BotError::InvalidInput(err.message),
-            }
-        })?;
+            },
+        )?;
         Ok(ResolvedBotAgentInstance {
             agent_id: resolved.agent_id,
             instance_id: resolved.instance_id,
@@ -744,7 +751,9 @@ impl DesktopRpcDispatcher {
             }
             desktop_only::USAGE_SUMMARY => management::usage_summary(&self.inner, params).await,
             desktop_only::AGENT_DEFAULTS_GET => management::agent_defaults_get(&self.inner),
-            desktop_only::AGENT_DEFAULTS_SET => management::agent_defaults_set(&self.inner, params),
+            desktop_only::AGENT_DEFAULTS_SET => {
+                management::agent_defaults_set(&self.inner, params).await
+            }
             desktop_only::SUBAGENT_LIST => management::subagent_list(&self.inner),
             desktop_only::SUBAGENT_UPSERT => management::subagent_upsert(&self.inner, params),
             desktop_only::SUBAGENT_DELETE => management::subagent_delete(&self.inner, params),

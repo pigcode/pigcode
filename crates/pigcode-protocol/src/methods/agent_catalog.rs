@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCatalogResult {
+    #[serde(default)]
+    pub supports_project_availability: bool,
     pub version: u32,
     pub drivers: Vec<AgentDriverInfo>,
     pub reserved_instance_ids: Vec<String>,

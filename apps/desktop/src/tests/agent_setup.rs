@@ -57,6 +57,7 @@ fn host_catalog_preserves_edited_id_and_create_waits_for_its_own_receipt() {
         host_id: host_id.clone(),
         request_id,
         result: Ok(Some(AgentCatalogResult {
+            supports_project_availability: true,
             version: 1,
             drivers: AgentDriver::ALL
                 .into_iter()
@@ -232,6 +233,7 @@ fn enterprise_setup_requires_project_and_local_acp_does_not_interpret_arguments(
             host_id,
             request_id,
             result: Ok(Some(AgentCatalogResult {
+                supports_project_availability: true,
                 version: 1,
                 drivers: AgentDriver::ALL
                     .into_iter()
@@ -371,6 +373,7 @@ fn managed_chatgpt_is_an_explicit_independent_account_and_retries_the_same_creat
         host_id: host_id.clone(),
         request_id,
         result: Ok(Some(AgentCatalogResult {
+            supports_project_availability: true,
             version: 1,
             drivers: AgentDriver::ALL
                 .into_iter()
@@ -440,4 +443,82 @@ fn managed_chatgpt_is_an_explicit_independent_account_and_retries_the_same_creat
     };
     assert_eq!(instance_id, params.instance_id);
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn project_drafts_cannot_replace_the_host_or_a_different_project() {
+    use crate::host_bridge::BridgeEvent;
+    use pigcode_protocol::{HostId, ProjectId, methods::ThreadDraftOptionsResult};
+    let mut state = DesktopState::default();
+    let host = HostId(state.selected_host_id.clone());
+    let original = state.store.host_slot(&host).unwrap().agents.clone();
+    let mut disabled = original.clone();
+    assert!(disabled.iter().any(|a| a.is_selectable()));
+    for agent in &mut disabled {
+        agent.enabled = false;
+    }
+    let reply = |project: &str| BridgeEvent::DraftOptionsLoaded {
+        host_id: host.clone(),
+        project_id: Some(ProjectId(project.into())),
+        result: Ok(ThreadDraftOptionsResult {
+            instances: disabled.clone(),
+            default_instance_id: None,
+            default_model_id: None,
+            fallback_notice: None,
+        }),
+    };
+    state.selected_project_id = Some("A".to_owned());
+    state.apply_bridge_event(reply("B"));
+    assert_eq!(state.store.host_slot(&host).unwrap().agents, original);
+    assert!(!state.enabled_composer_agent_options().is_empty());
+    state.apply_bridge_event(reply("A"));
+    assert!(state.enabled_composer_agent_options().is_empty());
+    assert_eq!(state.store.host_slot(&host).unwrap().agents, original);
+    state.home_schedules.form.project_id = Some("A".to_owned());
+    assert!(
+        state
+            .home_schedule_agent_options_for_host(&host.0)
+            .is_empty()
+    );
+    state.home_schedules.form.project_id = None;
+    assert!(
+        !state
+            .home_schedule_agent_options_for_host(&host.0)
+            .is_empty()
+    );
+    state.selected_project_id = Some("C".to_owned());
+    assert!(!state.enabled_composer_agent_options().is_empty());
+}
+
+#[test]
+fn project_switch_is_a_separate_setting_and_can_return_to_inherit() {
+    use rune::{Env, Runtime};
+    let mut state = DesktopState::default();
+    crate::scene_agent_projects_light(&mut state);
+    let project = state.settings_host_projects()[0].clone();
+    let host = project.host_id.clone();
+    let id = project.id;
+    let mut ui = Runtime::new(state, crate::view, (1280., 986.), Env::new(false, 1.));
+    ui.frame(0.);
+    ui.settle_all();
+    for (i, expected) in [(1, Some(true)), (0, None)] {
+        let (x, y) = ui
+            .find(&format!("agent-project-{id}-{i}"))
+            .expect("project switch");
+        ui.pointer_down(x, y);
+        ui.pointer_up(x, y);
+        ui.frame(0.1);
+        ui.settle_all();
+        ui.frame(0.);
+        let prefs = ui.state.active_agent_defaults(&host);
+        assert_eq!(
+            prefs
+                .project_availability
+                .get(&id)
+                .and_then(|row| row.get("codex"))
+                .copied(),
+            expected
+        );
+        assert!(prefs.project_overrides.is_empty());
+    }
 }

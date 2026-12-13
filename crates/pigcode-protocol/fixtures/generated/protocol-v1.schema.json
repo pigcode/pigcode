@@ -608,6 +608,10 @@
           },
           "type": "array"
         },
+        "supportsProjectAvailability": {
+          "default": false,
+          "type": "boolean"
+        },
         "version": {
           "format": "uint32",
           "minimum": 0,
@@ -830,6 +834,16 @@
             }
           ]
         },
+        "projectAvailability": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "type": "object"
+          },
+          "description": "Per-project instance switches. Absence inherits the host switch and never\nchanges a project's default model or bypasses missing adapters.",
+          "type": "object"
+        },
         "projectOverrides": {
           "additionalProperties": {
             "$ref": "#/$defs/AgentModelSelection"
@@ -873,6 +887,16 @@
             }
           ],
           "description": "When `Some(inner)`, replaces global `fallbackSelection` (`Some(None)` clears it)."
+        },
+        "projectAvailability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectAgentAvailability"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "projectId": {
           "anyOf": [
@@ -8296,6 +8320,28 @@
       },
       "required": [
         "project"
+      ],
+      "type": "object"
+    },
+    "ProjectAgentAvailability": {
+      "properties": {
+        "enabled": {
+          "description": "None removes this one override and follows the host.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "instanceId",
+        "projectId"
       ],
       "type": "object"
     },

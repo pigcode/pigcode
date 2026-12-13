@@ -21,14 +21,13 @@ use pigcode_protocol::{
     AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState,
     AgentConfigSummary, AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod,
     AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, AgentModelSelection,
-    AgentUsageLimits, AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision, BotChannelId,
-    BotId, BotItemId, BotItemStatus, CapabilityChangeKind, CheckpointId,
-    CheckpointPhase as ProtoCheckpointPhase, CheckpointSummary, DESKTOP_MAX_IMAGE_BYTES,
-    DeviceRole, HostEvent, HostId, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, PendingRequestKind, PermissionMode, ProjectId,
-    QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    SubagentProfile, ThreadEventPayload, ThreadId, ThreadStatus, UsageLogSortBy, UsageRange,
-    WorktreeId, WorktreeStatus,
+    AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision, BotChannelId, BotId, BotItemId,
+    BotItemStatus, CapabilityChangeKind, CheckpointId, CheckpointPhase as ProtoCheckpointPhase,
+    CheckpointSummary, DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent, HostId, McpProbeSummary,
+    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    PendingRequestKind, PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail, SkillRef,
+    SkillScope, SkillSource, SkillSummary, SubagentProfile, ThreadEventPayload, ThreadId,
+    ThreadStatus, UsageLogSortBy, UsageRange, WorktreeId, WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -379,6 +378,7 @@ impl DesktopState {
                     self.refresh_migrated_home_schedule_bot_cache();
                 }
                 let host_name = payload.slot.summary.name.clone();
+                self.project_agents.forget_host(&host_id.0);
                 self.store.upsert_host_slot(payload.slot);
                 for p in &payload.projects {
                     self.expanded_projects.insert(p.id.0.clone());
@@ -1112,6 +1112,9 @@ impl DesktopState {
                             }
                         }
                         CapabilityChangeKind::Agents => {
+                            self.send_bridge(BridgeCommand::AgentDefaultsGet {
+                                host_id: host_id.clone(),
+                            });
                             self.send_bridge(BridgeCommand::AgentRefresh {
                                 host_id: host_id.clone(),
                             });
@@ -1572,6 +1575,7 @@ impl DesktopState {
             }
             BridgeEvent::AgentsUpdated { host_id, instances } => {
                 self.store.set_host_agents(&host_id, instances, None);
+                self.invalidate_project_agents(&host_id);
                 self.sync_from_store();
                 self.sync_composer_subagents();
                 self.ensure_selected_agent_valid();
@@ -1589,6 +1593,7 @@ impl DesktopState {
             } => {
                 let inst = *instance;
                 let inst_id = inst.id.clone();
+                self.project_agents.forget_host(&host_id.0);
                 if let Some(slot) = self.store.host_slot_mut(&host_id) {
                     if let Some(existing) = slot.agents.iter_mut().find(|a| a.id == inst_id) {
                         *existing = inst;
@@ -1622,6 +1627,7 @@ impl DesktopState {
             } => {
                 if let Some(slot) = self.store.host_slot_mut(&host_id) {
                     slot.agents.retain(|a| a.id != instance_id);
+                    self.project_agents.forget_host(&host_id.0);
                 }
                 if self.settings.active_host_id == host_id.0 {
                     self.settings.agent_probes.remove(&instance_id);
@@ -2244,21 +2250,28 @@ impl DesktopState {
                 }
             }
             BridgeEvent::AgentDefaultsLoaded { host_id, result } => {
-                if let Ok(defaults) = result {
-                    self.agent_defaults_by_host.insert(host_id.0, defaults);
+                if let Ok(defaults) = result
+                    && self.agent_defaults_by_host.get(&host_id.0) != Some(&defaults)
+                {
+                    self.agent_defaults_by_host
+                        .insert(host_id.0.clone(), defaults);
+                    self.invalidate_project_agents(&host_id);
                 }
             }
             BridgeEvent::AgentDefaultsUpdated { host_id, result } => match result {
                 Ok(defaults) => {
                     self.agent_defaults_by_host
                         .insert(host_id.0.clone(), defaults);
-                    self.show_toast("已保存默认 Agent 设置");
-                    if host_id.0 == self.selected_host_id {
+                    self.invalidate_project_agents(&host_id);
+                    if self.settings_target_host_id() == host_id {
+                        self.show_toast("已保存 Agent 设置");
+                    }
+                    if host_id.0 == self.selected_host_id && self.selected_project_id.is_none() {
                         self.request_draft_options_for_active_project();
                     }
                 }
                 Err(err) => {
-                    self.show_toast(format!("保存默认 Agent 设置失败：{err}"));
+                    self.show_toast(format!("保存 Agent 设置失败 · {err}"));
                 }
             },
             BridgeEvent::DraftOptionsLoaded {
@@ -2267,53 +2280,7 @@ impl DesktopState {
                 result,
             } => {
                 if let Ok(draft) = result {
-                    if let Some(slot) = self.store.host_slot_mut(&host_id) {
-                        slot.default_instance_id = draft.default_instance_id.clone();
-                        if !draft.instances.is_empty() {
-                            let existing_limits: std::collections::HashMap<
-                                String,
-                                AgentUsageLimits,
-                            > = slot
-                                .agents
-                                .iter()
-                                .filter_map(|a| {
-                                    a.usage_limits.as_ref().map(|l| (a.id.clone(), l.clone()))
-                                })
-                                .collect();
-                            let mut merged = draft.instances;
-                            for inst in &mut merged {
-                                if inst.usage_limits.is_none()
-                                    && let Some(prev) = existing_limits.get(&inst.id)
-                                {
-                                    inst.usage_limits = Some(prev.clone());
-                                }
-                            }
-                            slot.agents = merged;
-                        }
-                    }
-                    self.draft_default_model_by_host
-                        .insert(host_id.0.clone(), draft.default_model_id.clone());
-                    let matches_active = host_id.0 == self.selected_host_id
-                        && project_id.as_ref().map(|p| p.0.as_str())
-                            == self.selected_project_id.as_deref()
-                        && matches!(self.home_view, HomeView::NewThread);
-                    if matches_active {
-                        self.draft_fallback_notice = draft.fallback_notice;
-                        let current_selection_valid =
-                            self.selected_instance_id.as_deref().is_some_and(|cur_iid| {
-                                self.store.host_slot(&host_id).is_some_and(|slot| {
-                                    slot.agents.iter().any(|a| a.id == cur_iid && a.enabled)
-                                })
-                            });
-                        let preserve_explicit =
-                            self.draft_model_explicitly_chosen && current_selection_valid;
-                        if !preserve_explicit && let Some(default_iid) = draft.default_instance_id {
-                            self.apply_resolved_draft_selection(
-                                &default_iid,
-                                draft.default_model_id,
-                            );
-                        }
-                    }
+                    self.receive_agent_draft(host_id, project_id, draft);
                 }
             }
             BridgeEvent::AcpRegistryLoaded { host_id, result } => {
@@ -2647,6 +2614,8 @@ impl DesktopState {
                 self.show_toast(format!("远程主机配对失败: {err}"));
             }
             BridgeEvent::RemoteHostRemoved(host_id) => {
+                self.project_agents.forget_host(&host_id.0);
+                self.agent_defaults_by_host.remove(&host_id.0);
                 self.store.remove_host(&host_id);
                 self.cleanup_removed_host_bots_state(&host_id);
                 self.sync_from_store();
@@ -3229,28 +3198,35 @@ impl DesktopState {
         self.ensure_selected_agent_valid();
     }
 
-    fn ensure_selected_agent_valid(&mut self) {
+    pub(crate) fn ensure_selected_agent_valid(&mut self) {
         let host_id = HostId(self.selected_host_id.clone());
         let Some(slot) = self.store.host_slot(&host_id) else {
             return;
         };
+        let scoped = self
+            .project_agents
+            .get(&host_id.0, self.selected_project_id.as_deref());
+        let agents = self.composer_agent_options();
+        let default_id = scoped.map_or(slot.default_instance_id.as_deref(), |draft| {
+            draft.default_instance_id.as_deref()
+        });
         let selected = self
             .selected_instance_id
             .as_deref()
-            .and_then(|id| slot.agents.iter().find(|agent| agent.id == id));
+            .and_then(|id| agents.iter().find(|agent| agent.id == id));
         let chosen = if matches!(self.home_view, HomeView::Thread(_)) {
             selected
         } else {
             selected
                 .filter(|agent| agent.is_selectable())
                 .or_else(|| {
-                    slot.default_instance_id.as_deref().and_then(|id| {
-                        slot.agents
+                    default_id.and_then(|id| {
+                        agents
                             .iter()
                             .find(|agent| agent.id == id && agent.is_selectable())
                     })
                 })
-                .or_else(|| slot.agents.iter().find(|agent| agent.is_selectable()))
+                .or_else(|| agents.iter().find(|agent| agent.is_selectable()))
         }
         .cloned();
 
@@ -3258,14 +3234,18 @@ impl DesktopState {
             let is_visible_model = |mid: &str| {
                 !mid.eq_ignore_ascii_case("default") && !inst.hidden_models.iter().any(|h| h == mid)
             };
-            let host_default_model =
-                if slot.default_instance_id.as_deref() == Some(inst.id.as_str()) {
-                    self.draft_default_model_by_host
-                        .get(&self.selected_host_id)
-                        .and_then(|m| m.as_deref())
-                } else {
-                    None
-                };
+            let host_default_model = if default_id == Some(inst.id.as_str()) {
+                scoped.map_or_else(
+                    || {
+                        self.draft_default_model_by_host
+                            .get(&self.selected_host_id)
+                            .and_then(|m| m.as_deref())
+                    },
+                    |draft| draft.default_model_id.as_deref(),
+                )
+            } else {
+                None
+            };
             let mut normalized_effort: Option<String> = None;
             let model_id = self
                 .selected_model_id
@@ -3524,6 +3504,13 @@ impl DesktopState {
             self.selected_model_id = Some(mid);
         }
         self.ensure_selected_agent_valid();
+        if self
+            .agent_defaults_by_host
+            .get(&th.host_id.0)
+            .is_some_and(|defaults| defaults.project_availability.contains_key(&th.project_id.0))
+        {
+            self.request_agent_options_for_project(&th.host_id.0, &th.project_id.0);
+        }
         self.sync_workspace_for_thread(thread_id);
         self.sync_active_thread_checkpoints(&th.id);
         self.ensure_thread_attachments_loaded(&th.id);
@@ -3716,20 +3703,14 @@ impl DesktopState {
     /// Returns available Agent instances for the currently selected Host in the Composer.
     #[must_use]
     pub fn composer_agent_options(&self) -> &[AgentInstanceOption] {
-        self.store
-            .host_slot(&HostId(self.selected_host_id.clone()))
-            .map_or(&[], |s| s.agents.as_slice())
+        self.project_agent_options(&self.selected_host_id, self.selected_project_id.as_deref())
     }
 
     /// Returns only enabled AND installed (`enabled && available`) Agent instances for the Model
     /// Picker and Composer selection rail (RFC 06 §4.2 + RFC 07 Layer 1).
     #[must_use]
     pub fn enabled_composer_agent_options(&self) -> Vec<AgentInstanceOption> {
-        self.composer_agent_options()
-            .iter()
-            .filter(|a| a.is_selectable())
-            .cloned()
-            .collect()
+        self.scoped_picker_agents(&self.selected_host_id, self.selected_project_id.as_deref())
     }
 
     /// Resolves a concise per-instance auth/status badge label for `inst` shown in Model Picker
@@ -7529,6 +7510,9 @@ impl DesktopState {
             }
             SettingsSection::Agents => {
                 self.request_agent_catalog();
+                self.send_bridge(BridgeCommand::AgentDefaultsGet {
+                    host_id: self.settings_target_host_id(),
+                });
                 if self.settings.acp_registry_entries.is_empty()
                     && !self.settings.acp_registry_loading
                 {
@@ -12391,6 +12375,7 @@ impl DesktopState {
         self.send_bridge(BridgeCommand::AgentDefaultsSet {
             host_id,
             params: AgentDefaultsSetParams {
+                project_availability: None,
                 default_selection: Some(selection),
                 fallback_selection: None,
                 project_id: None,
@@ -12412,6 +12397,7 @@ impl DesktopState {
         self.send_bridge(BridgeCommand::AgentDefaultsSet {
             host_id,
             params: AgentDefaultsSetParams {
+                project_availability: None,
                 default_selection: None,
                 fallback_selection: Some(selection),
                 project_id: None,
@@ -12446,6 +12432,7 @@ impl DesktopState {
         self.send_bridge(BridgeCommand::AgentDefaultsSet {
             host_id: HostId(host_id.to_owned()),
             params: AgentDefaultsSetParams {
+                project_availability: None,
                 default_selection: None,
                 fallback_selection: None,
                 project_id: Some(ProjectId(project_id.to_owned())),
@@ -12464,11 +12451,6 @@ impl DesktopState {
             host_id: HostId(self.selected_host_id.clone()),
             project_id: self.selected_project_id.clone().map(ProjectId),
         });
-    }
-
-    /// Applies the host-resolved default/fallback instance & optional model to the New Thread composer.
-    fn apply_resolved_draft_selection(&mut self, instance_id: &str, model_id: Option<String>) {
-        self.select_composer_agent_keep_open(instance_id, model_id);
     }
 
     /// Returns the active quota auto-fallback notice on New Thread unless dismissed.

@@ -85,6 +85,11 @@ pub struct DelegatedAgentTarget {
 /// Pluggable host capability resolver supplying live configured Agent instances and their full
 /// launch configurations (credentials, isolated config dirs, binary paths) to [`DelegationService`].
 pub trait AgentInstanceResolver: Send + Sync {
+    /// Settings-backed resolvers scope both discovery and execution to the owning thread.
+    fn for_project(&self, _project: &str) -> Option<Arc<dyn AgentInstanceResolver>> {
+        None
+    }
+
     /// Lists all configured/auto-discovered Agent instances for `orchestrator_capabilities`.
     fn list_targets<'a>(&'a self) -> BoxFuture<'a, Vec<DelegatedAgentTarget>>;
 
@@ -419,15 +424,34 @@ impl DelegationService {
         &self.resolver
     }
 
+    fn project_resolver(&self, project: Option<&str>) -> Arc<dyn AgentInstanceResolver> {
+        project
+            .and_then(|id| self.resolver.for_project(id))
+            .unwrap_or_else(|| Arc::clone(&self.resolver))
+    }
+
+    async fn thread_project(&self, thread_id: &ThreadId) -> Option<String> {
+        self.storage
+            .get_thread(thread_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .map(|thread| thread.project_id.0)
+    }
+
     /// Builds a compact (`< 1 KB`) pre-injected directory of currently ready target Agents and
     /// enabled Subagent role presets so the parent can call `delegate_task` in 1 step without a
     /// redundant `orchestrator_capabilities` discovery round-trip.
     pub async fn live_directory_prompt_section(&self) -> Option<String> {
-        let targets =
-            tokio::time::timeout(Duration::from_millis(800), self.resolver.list_targets())
-                .await
-                .ok()
-                .unwrap_or_default();
+        self.directory_for_project(None).await
+    }
+
+    pub(crate) async fn directory_for_project(&self, project: Option<&str>) -> Option<String> {
+        let resolver = self.project_resolver(project);
+        let targets = tokio::time::timeout(Duration::from_millis(800), resolver.list_targets())
+            .await
+            .ok()
+            .unwrap_or_default();
         let profiles = self.resolver.list_subagent_profiles().await;
 
         let mut lines = Vec::new();
@@ -449,8 +473,17 @@ impl DelegationService {
                 ));
             }
         }
-        let enabled_profiles: Vec<&pigcode_protocol::SubagentProfile> =
-            profiles.iter().filter(|p| p.enabled).collect();
+        let enabled_profiles: Vec<&pigcode_protocol::SubagentProfile> = profiles
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && p.target_instance_id.as_deref().is_none_or(|id| {
+                        targets
+                            .iter()
+                            .any(|target| target.instance_id == id && target.enabled)
+                    })
+            })
+            .collect();
         if !enabled_profiles.is_empty() {
             lines.push(
                 "Configured Subagent presets (pass `profile=\"<id>\"` in `delegate_task`):"
@@ -485,7 +518,11 @@ impl DelegationService {
 
     /// `orchestrator_capabilities` tool implementation.
     pub async fn capabilities(&self, ctx: &ToolCallContext) -> Value {
-        let targets = self.resolver.list_targets().await;
+        let project = self.thread_project(&ctx.thread_id).await;
+        let targets = self
+            .project_resolver(project.as_deref())
+            .list_targets()
+            .await;
         let profiles = self.resolver.list_subagent_profiles().await;
         let can_delegate = ctx.handoff_depth < self.max_depth;
         let parent_perm = ctx
@@ -639,7 +676,25 @@ impl DelegationService {
             .or_else(|| parent_thread.default_instance_id.clone())
             .unwrap_or_else(|| parent_thread.default_agent_id.clone());
 
-        let target = self.resolver.resolve_target(&requested_target).await?;
+        let target = self
+            .project_resolver(Some(&parent_thread.project_id.0))
+            .resolve_target(&requested_target)
+            .await?;
+        let explicitly_bound = input.target_instance_id.is_some()
+            || (input.target_agent_id.is_none()
+                && matched_profile
+                    .as_ref()
+                    .is_some_and(|p| p.target_instance_id.is_some()))
+            || (input.target_agent_id.is_none()
+                && matched_profile
+                    .as_ref()
+                    .is_none_or(|p| p.target_agent_id.is_none())
+                && parent_thread.default_instance_id.is_some());
+        if !target.enabled || (explicitly_bound && requested_target != target.instance_id) {
+            return Err(format!(
+                "Agent instance '{requested_target}' is unavailable for this project"
+            ));
+        }
 
         // 4. Enforce strict permission monotonicity & plan_mode monotonicity (honoring ZCode
         //    profile `permission_mode` while strictly clamping `child_perm <= parent_perm`).
@@ -1336,7 +1391,17 @@ impl DelegationService {
             .target_instance_id
             .as_deref()
             .unwrap_or(&task.target_agent_id);
-        let target = self.resolver.resolve_target(target_query).await?;
+        let target = self
+            .project_resolver(Some(&child_thread.project_id.0))
+            .resolve_target(target_query)
+            .await?;
+        if !target.enabled
+            || (task.target_instance_id.is_some() && target_query != target.instance_id)
+        {
+            return Err(format!(
+                "Agent instance '{target_query}' is unavailable for this project"
+            ));
+        }
 
         // Re-enforce monotonic permission & plan ceilings in case the parent thread was downgraded
         // between the initial delegation and this follow-up message.
@@ -2038,6 +2103,7 @@ impl DelegationService {
     /// so automatic wakeup runs reuse the parent's warm CLI process without config drift.
     pub(crate) async fn resolve_parent_launch_config(
         &self,
+        project_id: &str,
         agent_id: &str,
         instance_id: Option<&str>,
     ) -> Option<AgentLaunchConfig> {
@@ -2045,10 +2111,15 @@ impl DelegationService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(agent_id);
-        self.resolver
+        self.project_resolver(Some(project_id))
             .resolve_target(query)
             .await
             .ok()
+            .filter(|t| {
+                t.enabled
+                    && t.agent_id == agent_id
+                    && instance_id.is_none_or(|id| id == t.instance_id)
+            })
             .map(|t| t.launch_config)
     }
 }

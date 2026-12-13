@@ -128,32 +128,51 @@ pub struct StoredAgentInstanceConfig {
 /// configured-instance, credential, and ACP-preset resolution path as `thread.create`.
 pub(crate) struct DesktopDelegationResolver {
     inner: Arc<DesktopRpcInner>,
+    project: Option<String>,
 }
 
 impl DesktopDelegationResolver {
     pub(crate) fn new(inner: Arc<DesktopRpcInner>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            project: None,
+        }
     }
 }
 
 impl AgentInstanceResolver for DesktopDelegationResolver {
+    fn for_project(&self, project: &str) -> Option<Arc<dyn AgentInstanceResolver>> {
+        Some(Arc::new(Self {
+            inner: Arc::clone(&self.inner),
+            project: Some(project.to_owned()),
+        }))
+    }
+
     fn list_targets<'a>(&'a self) -> BoxFuture<'a, Vec<DelegatedAgentTarget>> {
         Box::pin(async move {
-            let options = collect_agent_instances(&self.inner)
+            let Ok(defaults) = load_agent_defaults(&self.inner) else {
+                return Vec::new();
+            };
+            let project = self.project.as_deref().map(|id| (&defaults, id));
+            let options = collect_for_project(&self.inner, project)
                 .await
                 .unwrap_or_default();
             let mut targets = Vec::with_capacity(options.len());
             for opt in options {
-                let launch_config = resolve_agent_instance(&self.inner, &opt.id)
-                    .map(|r| r.launch_config)
-                    .unwrap_or_else(|_| default_launch_config(&self.inner, &opt.agent_id));
+                let Ok(resolved) =
+                    resolve_for_project(&self.inner, &opt.id, self.project.as_deref())
+                else {
+                    continue;
+                };
+                let available = opt.is_selectable();
+                let launch_config = resolved.launch_config;
                 let models = opt.models.into_iter().map(|m| m.id).collect();
                 targets.push(DelegatedAgentTarget {
                     instance_id: opt.id,
                     agent_id: opt.agent_id,
                     display_name: opt.display_name,
-                    enabled: opt.enabled,
-                    available: opt.available,
+                    enabled: resolved.enabled,
+                    available,
                     default_model_id: opt.default_model_id,
                     models,
                     supported_permission_modes: opt.supported_permission_modes,
@@ -176,7 +195,15 @@ impl AgentInstanceResolver for DesktopDelegationResolver {
                 "codex-cli" | "openai-codex" => "codex",
                 _ => query.as_str(),
             };
-            if let Ok(resolved) = resolve_agent_instance(&self.inner, canonical_fast) {
+            let resolve = |id: &str| resolve_for_project(&self.inner, id, self.project.as_deref());
+            // An exact saved id always wins over a provider alias.
+            if let Ok(resolved) = resolve(&query).or_else(|err| {
+                if canonical_fast == query {
+                    Err(err)
+                } else {
+                    resolve(canonical_fast)
+                }
+            }) {
                 if !resolved.enabled {
                     return Err(format!(
                         "Target agent instance `{}` is disabled in Pigcode Settings -> Agent.",
@@ -198,7 +225,7 @@ impl AgentInstanceResolver for DesktopDelegationResolver {
                     resolved.default_model_id
                 } else if let Some(adapter) = adapter {
                     adapter
-                        .list_models(&resolved.launch_config)
+                        .passive_models(&resolved.launch_config)
                         .await
                         .ok()
                         .and_then(|models| models.first().map(|m| m.id.clone()))
@@ -816,10 +843,15 @@ pub(crate) async fn delete_agent_instance_inner(
             ));
         }
         let removed = instances.remove(pos);
+        let mut defaults = load_agent_defaults(inner)?;
+        defaults.forget_instance_switches(instance_id);
         let (save_res, _) = inner
             .deps
             .settings_store
-            .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &instances))
+            .update(|doc| {
+                doc.set_typed(KEY_AGENT_DEFAULTS, &defaults)?;
+                doc.set_typed(KEY_AGENT_INSTANCES, &instances)
+            })
             .map_err(|err| {
                 RpcError::new(
                     ErrorCode::InternalError,
@@ -1731,14 +1763,62 @@ pub(crate) fn agent_defaults_get(inner: &DesktopRpcInner) -> RpcResult {
 
 /// `agent.defaultsSet` — updates global default selection, fallback selection, and/or per-project
 /// override, persists to `settings.json`, and broadcasts `capabilities.changed(agents)`.
-pub(crate) fn agent_defaults_set(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+pub(crate) async fn agent_defaults_set(
+    inner: &DesktopRpcInner,
+    params: Option<Value>,
+) -> RpcResult {
     let parsed: AgentDefaultsSetParams = decode_required_params(params)?;
+    let mut changed_project = parsed.project_id.clone();
+    if let Some(patch) = &parsed.project_availability {
+        if parsed.project_id.is_some() || parsed.project_selection.is_some() {
+            return Err(catalog::invalid("项目开关与默认模型需分别设置"));
+        }
+        if patch.project_id.0.trim().is_empty() || patch.instance_id.trim().is_empty() {
+            return Err(catalog::invalid("请选择项目和实例"));
+        }
+        let project = inner
+            .deps
+            .storage
+            .get_project(patch.project_id.clone())
+            .await
+            .map_err(map_storage_error)?
+            .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "未找到项目"))?;
+        if inner
+            .deps
+            .storage
+            .is_project_bot_home(&project.id)
+            .await
+            .map_err(map_storage_error)?
+            == Some(true)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "不能单独配置 Bot 内部目录",
+            ));
+        }
+        changed_project = Some(project.id);
+    }
     let defaults = {
         let _lock = inner
             .agent_config_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut defaults = load_agent_defaults(inner)?;
+        if let Some(patch) = parsed.project_availability {
+            let visible = visible_agent_records(load_stored_instances(inner)?);
+            if patch.enabled.is_some()
+                && !visible.iter().any(|(item, _)| {
+                    item.instance_id == patch.instance_id
+                        && inner.deps.scheduler.registry().contains(&item.agent_id)
+                })
+            {
+                return Err(RpcError::new(
+                    ErrorCode::AgentUnavailable,
+                    "当前主机没有此 Agent 实例",
+                ));
+            }
+            defaults.set_instance_enabled(&patch.project_id.0, &patch.instance_id, patch.enabled);
+        }
         if let Some(next_default) = parsed.default_selection {
             defaults.default_selection = match next_default {
                 Some(sel) => Some(sanitize_model_selection(sel)?),
@@ -1776,7 +1856,7 @@ pub(crate) fn agent_defaults_set(inner: &DesktopRpcInner, params: Option<Value>)
 
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
-        project_id: parsed.project_id,
+        project_id: changed_project,
     });
 
     encode_result(&AgentDefaultsSetResult { defaults })
@@ -2810,6 +2890,13 @@ pub(crate) fn upsert_registry_installed_instance(
 pub(crate) async fn collect_agent_instances(
     inner: &DesktopRpcInner,
 ) -> Result<Vec<AgentInstanceOption>, RpcError> {
+    collect_for_project(inner, None).await
+}
+
+pub(crate) async fn collect_for_project(
+    inner: &DesktopRpcInner,
+    project: Option<(&AgentDefaultsConfig, &str)>,
+) -> Result<Vec<AgentInstanceOption>, RpcError> {
     let stored = {
         let _lock = inner
             .agent_config_lock
@@ -2824,7 +2911,11 @@ pub(crate) async fn collect_agent_instances(
     let mut pending_probes: Vec<Pin<Box<dyn Future<Output = AgentInstanceOption> + Send + '_>>> =
         Vec::new();
 
-    for (entry, customized) in visible_agent_records(stored) {
+    for (mut entry, customized) in visible_agent_records(stored) {
+        if let Some((defaults, project_id)) = project {
+            entry.enabled =
+                defaults.instance_enabled(Some(project_id), &entry.instance_id, entry.enabled);
+        }
         configured_agents.insert(entry.agent_id.clone());
         let Some(adapter) = registry.get(&entry.agent_id) else {
             continue;
@@ -2990,6 +3081,14 @@ pub(crate) fn resolve_agent_instance(
     inner: &DesktopRpcInner,
     requested_id: &str,
 ) -> Result<ResolvedAgentInstance, RpcError> {
+    resolve_for_project(inner, requested_id, None)
+}
+
+pub(crate) fn resolve_for_project(
+    inner: &DesktopRpcInner,
+    requested_id: &str,
+    project_id: Option<&str>,
+) -> Result<ResolvedAgentInstance, RpcError> {
     let trimmed = requested_id.trim();
     if trimmed.is_empty() {
         return Err(RpcError::new(
@@ -3007,10 +3106,17 @@ pub(crate) fn resolve_agent_instance(
     };
 
     let registry = inner.deps.scheduler.registry();
-    if let Some((entry, _)) = visible_agent_records(stored)
+    if let Some((mut entry, _)) = visible_agent_records(stored)
         .into_iter()
         .find(|(entry, _)| entry.instance_id == trimmed)
     {
+        if project_id.is_some() {
+            entry.enabled = load_agent_defaults(inner)?.instance_enabled(
+                project_id,
+                &entry.instance_id,
+                entry.enabled,
+            );
+        }
         if !registry.contains(&entry.agent_id) {
             return Err(RpcError::new(
                 ErrorCode::AgentUnavailable,
@@ -4378,6 +4484,7 @@ mod tests {
                 model_id: Some("gpt-5.4".to_owned()),
             }),
             project_overrides: BTreeMap::new(),
+            ..Default::default()
         };
 
         // 1. Exhausted global default `claude` falls back to `codex-acp` with notice.

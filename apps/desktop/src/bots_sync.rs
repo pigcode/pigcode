@@ -2140,6 +2140,9 @@ impl DesktopState {
             }
             self.home_schedules.form.host_id = Some(next_host);
         }
+        if let Some(project) = project_id.as_deref() {
+            self.request_agent_options_for_project(&self.home_schedule_active_host_id(), project);
+        }
         self.home_schedules.form.project_id = project_id;
         self.home_schedules.form.error = None;
     }
@@ -2160,29 +2163,21 @@ impl DesktopState {
             .unwrap_or_else(|| self.selected_host_id.clone())
     }
 
-    /// Returns selectable Agent instances for `host_id` in the Home「定时任务」Model Picker.
-    /// Prefers `enabled && available` instances (matching New Thread's Model Picker), falling back
-    /// to `enabled` or all configured instances when none report `available`.
+    /// The chat picker's scope comes from the topic, never from an open schedule editor.
+    pub fn current_bot_project_id(&self) -> Option<&str> {
+        let (host, bot, thread) = self.current_bot_draft_key()?;
+        self.store
+            .bots()
+            .tasks_for_bot(&host, &bot)
+            .iter()
+            .find(|task| task.thread_id == thread)
+            .and_then(|task| task.project_id.as_ref())
+            .map(|p| p.0.as_str())
+    }
+
     #[must_use]
     pub fn home_schedule_agent_options_for_host(&self, host_id: &str) -> Vec<AgentInstanceOption> {
-        let Some(slot) = self.store.host_slot(&HostId(host_id.to_owned())) else {
-            return Vec::new();
-        };
-        let ready: Vec<AgentInstanceOption> = slot
-            .agents
-            .iter()
-            .filter(|a| a.enabled && a.available)
-            .cloned()
-            .collect();
-        if !ready.is_empty() {
-            return ready;
-        }
-        let enabled: Vec<AgentInstanceOption> =
-            slot.agents.iter().filter(|a| a.enabled).cloned().collect();
-        if !enabled.is_empty() {
-            return enabled;
-        }
-        slot.agents.clone()
+        self.scoped_picker_agents(host_id, self.home_schedules.form.project_id.as_deref())
     }
 
     /// Resolves the effective Agent instance shown in the Home「定时任务」composer pill and picker.
@@ -2195,11 +2190,8 @@ impl DesktopState {
         host_id: &str,
         editing_bot: Option<&BotSummary>,
     ) -> Option<&'a AgentInstanceOption> {
-        let agents = self
-            .store
-            .host_slot(&HostId(host_id.to_owned()))
-            .map_or(&[][..], |s| s.agents.as_slice());
         let form = &self.home_schedules.form;
+        let agents = self.project_agent_options(host_id, form.project_id.as_deref());
 
         let find_by_iid = |iid: &str| {
             agents
@@ -3646,6 +3638,12 @@ impl DesktopState {
             }
         }
         self.bots.active_side_thread_id = side_thread_id;
+        if changed
+            && let Some(project) = self.current_bot_project_id()
+            && let Some((host, _)) = &self.bots.selected_bot
+        {
+            self.request_agent_options_for_project(&host.0, project);
+        }
         self.bots.chat_stick_bottom = true;
         self.bots.pending_question_selected.clear();
         self.bots.pending_question_custom.clear();
