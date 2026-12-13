@@ -13,6 +13,9 @@ use pigcode_protocol::{
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::StorageError;
+mod rollup;
+mod scan;
+use rollup::{LogPage, Series, Totals};
 
 /// Rolling 24-hour window in milliseconds for `today_*` rollups.
 pub const ROLLING_DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -667,8 +670,7 @@ pub(crate) fn summarize_instance_usage_conn(
 
     // model_id -> (total_tokens, turns, cost_sum, has_cost)
     let mut by_model_map: HashMap<String, (u64, u64, f64, bool)> = HashMap::new();
-    // Dedup index from `run_usage`: total_tokens -> Vec<(norm_model, ts, consumed)>
-    let mut run_dedup: HashMap<u64, Vec<(String, i64, bool)>> = HashMap::new();
+    let mut run_dedup = scan::RunMatches::default();
 
     let mut accumulate = |model_id: Option<&str>,
                           input: u64,
@@ -761,15 +763,11 @@ pub(crate) fn summarize_instance_usage_conn(
                 .saturating_add(output)
                 .saturating_add(cached)
                 .saturating_add(cache_create);
-            let norm = model_id
-                .as_deref()
-                .map(normalize_model_for_dedup)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "unknown".to_owned());
-            run_dedup
-                .entry(total)
-                .or_default()
-                .push((norm, created_at_ms, false));
+            run_dedup.add(
+                model_id.as_deref().unwrap_or("unknown"),
+                total,
+                created_at_ms,
+            );
             accumulate(
                 model_id.as_deref(),
                 input,
@@ -814,25 +812,7 @@ pub(crate) fn summarize_instance_usage_conn(
                 .saturating_add(output)
                 .saturating_add(cached)
                 .saturating_add(cache_create);
-            let norm = normalize_model_for_dedup(&model_id);
-            let mut is_dup = false;
-            if let Some(candidates) = run_dedup.get_mut(&total) {
-                for (run_model, run_ts, consumed) in candidates.iter_mut() {
-                    if *consumed {
-                        continue;
-                    }
-                    let model_ok = *run_model == "unknown"
-                        || norm == "unknown"
-                        || norm.is_empty()
-                        || *run_model == norm;
-                    if model_ok && (*run_ts - created_at_ms).abs() <= 120_000 {
-                        *consumed = true;
-                        is_dup = true;
-                        break;
-                    }
-                }
-            }
-            if !is_dup {
+            if !run_dedup.consume(&model_id, total, created_at_ms) {
                 accumulate(
                     Some(model_id.as_str()),
                     input,
@@ -1072,8 +1052,12 @@ fn infer_provider_kind_fallback(instance_id: &str, agent_id: &str) -> String {
 }
 
 fn normalize_model_for_dedup(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    lower.rsplit('/').next().unwrap_or(&lower).to_owned()
+    let model = raw.trim().rsplit('/').next().unwrap_or_default();
+    if model.is_empty() {
+        "unknown".to_owned()
+    } else {
+        model.to_ascii_lowercase()
+    }
 }
 
 fn local_day_start_ms(now_ms: i64, offset_days: i64) -> i64 {
@@ -1182,7 +1166,6 @@ fn build_time_buckets(
     custom_start_ms: Option<i64>,
     custom_end_ms: Option<i64>,
     now_ms: i64,
-    min_row_ms: Option<i64>,
 ) -> TimeBucketWindow {
     let today_start = local_day_start_ms(now_ms, 0);
     let tomorrow_start = local_day_start_ms(now_ms, 1);
@@ -1221,13 +1204,7 @@ fn build_time_buckets(
             };
             (Some(start_ms), Some(end_ms), specs)
         }
-        UsageRange::All => {
-            let Some(earliest) = min_row_ms else {
-                return (None, None, Vec::new());
-            };
-            let specs = build_day_span_buckets(earliest, tomorrow_start);
-            (None, None, specs)
-        }
+        UsageRange::All => (None, None, Vec::new()),
     }
 }
 
@@ -1241,37 +1218,6 @@ struct BucketAcc {
     cost_usd: f64,
     turns: u64,
     slices: HashMap<String, (String, u64, f64)>,
-}
-
-#[derive(Default)]
-struct InstUsageAcc {
-    provider_kind: String,
-    input: u64,
-    output: u64,
-    cached: u64,
-    cache_creation: u64,
-    turns: u64,
-    cost: f64,
-    has_cost: bool,
-    latency_sum: f64,
-    latency_count: u64,
-    tps_sum: f64,
-    tps_count: u64,
-}
-
-#[derive(Default)]
-struct ModelUsageAcc {
-    input: u64,
-    output: u64,
-    cached: u64,
-    cache_creation: u64,
-    turns: u64,
-    cost: f64,
-    has_cost: bool,
-    latency_sum: f64,
-    latency_count: u64,
-    tps_sum: f64,
-    tps_count: u64,
 }
 
 /// Queries merged (`run_usage` + `external_usage_records` deduplicated) dashboard summary,
@@ -1299,183 +1245,11 @@ pub(crate) fn query_usage_summary_conn(
             ));
         }
     }
-    let (range_start_ms, range_end_ms, _) =
-        build_time_buckets(params.range, params.start_ms, params.end_ms, now_ms, None);
+    let (range_start_ms, range_end_ms, bucket_specs) =
+        build_time_buckets(params.range, params.start_ms, params.end_ms, now_ms);
     let min_ts = range_start_ms.unwrap_or(0);
     let max_ts = range_end_ms.unwrap_or(i64::MAX);
 
-    // 1. Load Pigcode-native `run_usage` rows in window.
-    let mut run_rows: Vec<MergedUsageRow> = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT run_id, thread_id, instance_id, agent_id, model_id,
-                    input_tokens, output_tokens, cached_input_tokens, cost_usd, created_at_ms,
-                    cache_creation_tokens, reasoning_tokens
-             FROM run_usage
-             WHERE created_at_ms >= ?1 AND created_at_ms < ?2",
-        )?;
-        let rows = stmt.query_map(params![min_ts, max_ts], |row| {
-            let run_id: String = row.get(0)?;
-            let thread_id: String = row.get(1)?;
-            let instance_id: String = row.get(2)?;
-            let agent_id: String = row.get(3)?;
-            let model_id: Option<String> = row.get(4)?;
-            let input_tokens: i64 = row.get(5)?;
-            let output_tokens: i64 = row.get(6)?;
-            let cached_tokens: i64 = row.get(7)?;
-            let cost_usd: Option<f64> = row.get(8)?;
-            let created_at_ms: i64 = row.get(9)?;
-            let writes = row.get::<_, i64>(10)?.max(0) as u64;
-            let reasoning = row.get::<_, i64>(11)?.max(0) as u64;
-            let provider_kind = meta_by_id
-                .get(instance_id.as_str())
-                .map(|m| m.provider_kind.clone())
-                .unwrap_or_else(|| infer_provider_kind_fallback(&instance_id, &agent_id));
-            Ok(MergedUsageRow {
-                id: format!("run:{run_id}"),
-                instance_id,
-                provider_kind,
-                model_id: model_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("unknown")
-                    .to_owned(),
-                input_tokens: input_tokens.max(0) as u64,
-                output_tokens: output_tokens.max(0) as u64,
-                cached_input_tokens: run_cache_reads(
-                    &agent_id,
-                    cached_tokens.max(0) as u64,
-                    writes,
-                ),
-                cache_creation_tokens: writes,
-                reasoning_tokens: reasoning,
-                cost_usd: clean_opt_nonneg(cost_usd),
-                input_cost_usd: None,
-                output_cost_usd: None,
-                cache_read_cost_usd: None,
-                cache_creation_cost_usd: None,
-                latency_ms: None,
-                first_token_ms: None,
-                output_tps: None,
-                session_id: (!thread_id.trim().is_empty()).then_some(thread_id),
-                data_source: Some("pigcode_run".to_owned()),
-                created_at_ms,
-            })
-        })?;
-        for row in rows {
-            run_rows.push(row?);
-        }
-    }
-
-    // Build deduplication index from `run_usage`: (instance_id, total_tokens) -> Vec<(norm_model, ts, consumed)>
-    type RunDedupEntry = (String, i64, bool);
-    let mut run_dedup: HashMap<(String, u64), Vec<RunDedupEntry>> = HashMap::new();
-    for r in &run_rows {
-        run_dedup
-            .entry((r.instance_id.clone(), r.total_tokens()))
-            .or_default()
-            .push((
-                normalize_model_for_dedup(&r.model_id),
-                r.created_at_ms,
-                false,
-            ));
-    }
-
-    // 2. Load cached `external_usage_records` in window and deduplicate against `run_usage`.
-    let mut merged: Vec<MergedUsageRow> = run_rows;
-    {
-        let mut stmt = conn.prepare(
-            "SELECT record_key, instance_id, provider_kind, model_id,
-                    input_tokens, output_tokens, cached_input_tokens,
-                    cache_creation_tokens, reasoning_tokens,
-                    cost_usd, input_cost_usd, output_cost_usd,
-                    cache_read_cost_usd, cache_creation_cost_usd,
-                    latency_ms, first_token_ms, output_tps,
-                    session_id, data_source, created_at_ms
-             FROM external_usage_records
-             WHERE created_at_ms >= ?1 AND created_at_ms < ?2",
-        )?;
-        let rows = stmt.query_map(params![min_ts, max_ts], |row| {
-            let key: String = row.get(0)?;
-            let instance_id: String = row.get(1)?;
-            let provider_kind: String = row.get(2)?;
-            let model_id: String = row.get(3)?;
-            let input_tokens: i64 = row.get(4)?;
-            let output_tokens: i64 = row.get(5)?;
-            let cached_tokens: i64 = row.get(6)?;
-            let cache_creation_tokens: i64 = row.get(7)?;
-            let reasoning_tokens: i64 = row.get(8)?;
-            let cost_usd: Option<f64> = row.get(9)?;
-            let input_cost_usd: Option<f64> = row.get(10)?;
-            let output_cost_usd: Option<f64> = row.get(11)?;
-            let cache_read_cost_usd: Option<f64> = row.get(12)?;
-            let cache_creation_cost_usd: Option<f64> = row.get(13)?;
-            let latency_ms: Option<i64> = row.get(14)?;
-            let first_token_ms: Option<i64> = row.get(15)?;
-            let output_tps: Option<f64> = row.get(16)?;
-            let session_id: Option<String> = row.get(17)?;
-            let data_source: Option<String> = row.get(18)?;
-            let created_at_ms: i64 = row.get(19)?;
-            Ok(MergedUsageRow {
-                id: key,
-                instance_id,
-                provider_kind,
-                model_id: if model_id.trim().is_empty() {
-                    "unknown".to_owned()
-                } else {
-                    model_id.trim().to_owned()
-                },
-                input_tokens: u64::try_from(input_tokens.max(0)).unwrap_or(0),
-                output_tokens: u64::try_from(output_tokens.max(0)).unwrap_or(0),
-                cached_input_tokens: u64::try_from(cached_tokens.max(0)).unwrap_or(0),
-                cache_creation_tokens: u64::try_from(cache_creation_tokens.max(0)).unwrap_or(0),
-                reasoning_tokens: u64::try_from(reasoning_tokens.max(0)).unwrap_or(0),
-                cost_usd: clean_opt_nonneg(cost_usd),
-                input_cost_usd: clean_opt_nonneg(input_cost_usd),
-                output_cost_usd: clean_opt_nonneg(output_cost_usd),
-                cache_read_cost_usd: clean_opt_nonneg(cache_read_cost_usd),
-                cache_creation_cost_usd: clean_opt_nonneg(cache_creation_cost_usd),
-                latency_ms: latency_ms.and_then(|v| (v > 0).then_some(v as u64)),
-                first_token_ms: first_token_ms.and_then(|v| (v > 0).then_some(v as u64)),
-                output_tps: clean_opt_pos(output_tps),
-                session_id: session_id
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty()),
-                data_source: data_source
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty()),
-                created_at_ms,
-            })
-        })?;
-
-        for row in rows {
-            let ext = row?;
-            let total = ext.total_tokens();
-            let norm_model = normalize_model_for_dedup(&ext.model_id);
-            let mut is_dup = false;
-            if let Some(candidates) = run_dedup.get_mut(&(ext.instance_id.clone(), total)) {
-                for (run_model, run_ts, consumed) in candidates.iter_mut() {
-                    if *consumed {
-                        continue;
-                    }
-                    let model_ok = *run_model == "unknown"
-                        || norm_model == "unknown"
-                        || *run_model == norm_model;
-                    if model_ok && (*run_ts - ext.created_at_ms).abs() <= 120_000 {
-                        *consumed = true;
-                        is_dup = true;
-                        break;
-                    }
-                }
-            }
-            if !is_dup {
-                merged.push(ext);
-            }
-        }
-    }
-
-    // 3. Filter by provider_kind, instance_id, model_id, and optional search query.
     let provider_filter = params
         .provider_kind
         .as_deref()
@@ -1500,25 +1274,24 @@ pub(crate) fn query_usage_summary_conn(
         .map(str::to_ascii_lowercase);
 
     let mut available_models_set: BTreeSet<String> = BTreeSet::new();
-    let mut filtered: Vec<&MergedUsageRow> = Vec::new();
-    for row in &merged {
+    let mut logs = LogPage::new(params);
+    let mut series = Series::new(bucket_specs);
+    let mut totals = Totals::default();
+    let mut inst_map: HashMap<String, (String, Totals)> = HashMap::new();
+    let mut model_map: HashMap<String, Totals> = HashMap::new();
+    scan::scan_usage(conn, min_ts..max_ts, instance_filter, &meta_by_id, |row| {
         if let Some(ref pf) = provider_filter
             && !row.provider_kind.eq_ignore_ascii_case(pf)
         {
-            continue;
+            return;
         }
-        if let Some(inst_f) = instance_filter
-            && row.instance_id != inst_f
-        {
-            continue;
-        }
-        if row.model_id != "unknown" {
+        if row.model_id != "unknown" && !available_models_set.contains(&row.model_id) {
             available_models_set.insert(row.model_id.clone());
         }
         if let Some(mf) = model_filter
             && row.model_id != mf
         {
-            continue;
+            return;
         }
         if let Some(ref q) = query_filter {
             let display_name = meta_by_id
@@ -1534,166 +1307,27 @@ pub(crate) fn query_usage_summary_conn(
                     .as_deref()
                     .is_some_and(|sid| sid.to_ascii_lowercase().contains(q));
             if !matched {
-                continue;
+                return;
             }
         }
-        filtered.push(row);
-    }
+        totals.add(&row);
+        series.add(&row);
+        inst_map
+            .entry(row.instance_id.clone())
+            .or_insert_with(|| (row.provider_kind.clone(), Totals::default()))
+            .1
+            .add(&row);
+        model_map.entry(row.model_id.clone()).or_default().add(&row);
+        logs.add(row);
+    })?;
     if let Some(mf) = model_filter {
         available_models_set.insert(mf.to_owned());
     }
-    let available_models: Vec<String> = available_models_set.into_iter().collect();
-
-    // 4. Compute Hero KPIs, time buckets, per-instance & per-model rollups.
-    let min_row_ms = filtered.iter().map(|r| r.created_at_ms).min();
-    let (_, _, bucket_specs) = build_time_buckets(
-        params.range,
-        params.start_ms,
-        params.end_ms,
-        now_ms,
-        min_row_ms,
-    );
-
-    let mut kpis = UsageKpiSummary::default();
-    let mut kpi_cost = 0.0_f64;
-    let mut kpi_has_cost = false;
-    let mut kpi_lat_sum = 0.0_f64;
-    let mut kpi_lat_count = 0u64;
-    let mut kpi_ttft_sum = 0.0_f64;
-    let mut kpi_ttft_count = 0u64;
-    let mut kpi_tps_sum = 0.0_f64;
-    let mut kpi_tps_count = 0u64;
-
-    let mut bucket_acc: Vec<BucketAcc> = (0..bucket_specs.len())
-        .map(|_| BucketAcc::default())
-        .collect();
-    let mut inst_map: HashMap<String, InstUsageAcc> = HashMap::new();
-    let mut model_map: HashMap<String, ModelUsageAcc> = HashMap::new();
-
-    for row in &filtered {
-        let total = row.total_tokens();
-        kpis.input_tokens = kpis.input_tokens.saturating_add(row.input_tokens);
-        kpis.output_tokens = kpis.output_tokens.saturating_add(row.output_tokens);
-        kpis.cached_input_tokens = kpis
-            .cached_input_tokens
-            .saturating_add(row.cached_input_tokens);
-        kpis.cache_creation_tokens = kpis
-            .cache_creation_tokens
-            .saturating_add(row.cache_creation_tokens);
-        kpis.reasoning_tokens = kpis.reasoning_tokens.saturating_add(row.reasoning_tokens);
-        kpis.total_tokens = kpis.total_tokens.saturating_add(total);
-        kpis.total_turns = kpis.total_turns.saturating_add(1);
-        if let Some(c) = row.cost_usd {
-            kpi_cost += c;
-            kpi_has_cost = true;
-        }
-        if let Some(lat) = row.latency_ms {
-            kpi_lat_sum += lat as f64;
-            kpi_lat_count += 1;
-        }
-        if let Some(ttft) = row.first_token_ms {
-            kpi_ttft_sum += ttft as f64;
-            kpi_ttft_count += 1;
-        }
-        if let Some(tps) = row.output_tps {
-            kpi_tps_sum += tps;
-            kpi_tps_count += 1;
-        }
-
-        // Time bucket placement
-        if !bucket_specs.is_empty() {
-            let idx = bucket_specs
-                .partition_point(|spec| spec.1 <= row.created_at_ms)
-                .min(bucket_specs.len() - 1);
-            let spec = &bucket_specs[idx];
-            if row.created_at_ms >= spec.0 && row.created_at_ms < spec.1 {
-                let acc = &mut bucket_acc[idx];
-                acc.input_tokens = acc.input_tokens.saturating_add(row.input_tokens);
-                acc.output_tokens = acc.output_tokens.saturating_add(row.output_tokens);
-                acc.cached_input_tokens = acc
-                    .cached_input_tokens
-                    .saturating_add(row.cached_input_tokens);
-                acc.cache_creation_tokens = acc
-                    .cache_creation_tokens
-                    .saturating_add(row.cache_creation_tokens);
-                acc.total_tokens = acc.total_tokens.saturating_add(total);
-                acc.cost_usd += row.cost_usd.unwrap_or(0.0);
-                acc.turns = acc.turns.saturating_add(1);
-                let slice = acc
-                    .slices
-                    .entry(row.instance_id.clone())
-                    .or_insert_with(|| (row.provider_kind.clone(), 0, 0.0));
-                slice.1 = slice.1.saturating_add(total);
-                slice.2 += row.cost_usd.unwrap_or(0.0);
-            }
-        }
-
-        // Per-instance rollup
-        let ie = inst_map
-            .entry(row.instance_id.clone())
-            .or_insert_with(|| InstUsageAcc {
-                provider_kind: row.provider_kind.clone(),
-                ..InstUsageAcc::default()
-            });
-        ie.input = ie.input.saturating_add(row.input_tokens);
-        ie.output = ie.output.saturating_add(row.output_tokens);
-        ie.cached = ie.cached.saturating_add(row.cached_input_tokens);
-        ie.cache_creation = ie.cache_creation.saturating_add(row.cache_creation_tokens);
-        ie.turns = ie.turns.saturating_add(1);
-        if let Some(c) = row.cost_usd {
-            ie.cost += c;
-            ie.has_cost = true;
-        }
-        if let Some(lat) = row.latency_ms {
-            ie.latency_sum += lat as f64;
-            ie.latency_count += 1;
-        }
-        if let Some(tps) = row.output_tps {
-            ie.tps_sum += tps;
-            ie.tps_count += 1;
-        }
-
-        // Per-model rollup
-        let me = model_map.entry(row.model_id.clone()).or_default();
-        me.input = me.input.saturating_add(row.input_tokens);
-        me.output = me.output.saturating_add(row.output_tokens);
-        me.cached = me.cached.saturating_add(row.cached_input_tokens);
-        me.cache_creation = me.cache_creation.saturating_add(row.cache_creation_tokens);
-        me.turns = me.turns.saturating_add(1);
-        if let Some(c) = row.cost_usd {
-            me.cost += c;
-            me.has_cost = true;
-        }
-        if let Some(lat) = row.latency_ms {
-            me.latency_sum += lat as f64;
-            me.latency_count += 1;
-        }
-        if let Some(tps) = row.output_tps {
-            me.tps_sum += tps;
-            me.tps_count += 1;
-        }
-    }
-
-    let kpi_cache_denom = kpis
-        .input_tokens
-        .saturating_add(kpis.cache_creation_tokens)
-        .saturating_add(kpis.cached_input_tokens);
-    kpis.cache_hit_rate = if kpi_cache_denom > 0 {
-        round_rate(kpis.cached_input_tokens as f64 / kpi_cache_denom as f64)
-    } else {
-        0.0
-    };
-    kpis.estimated_cost_usd = kpi_has_cost.then(|| round_usd(kpi_cost));
-    kpis.avg_latency_ms =
-        (kpi_lat_count > 0).then(|| round_1dp(kpi_lat_sum / kpi_lat_count as f64));
-    kpis.avg_first_token_ms =
-        (kpi_ttft_count > 0).then(|| round_1dp(kpi_ttft_sum / kpi_ttft_count as f64));
-    kpis.avg_output_tps =
-        (kpi_tps_count > 0).then(|| round_1dp(kpi_tps_sum / kpi_tps_count as f64));
-
-    let buckets: Vec<UsageTimeBucket> = bucket_specs
+    let available_models = available_models_set.into_iter().collect();
+    let kpis = totals.kpis();
+    let buckets: Vec<UsageTimeBucket> = series
+        .finish(now_ms)
         .into_iter()
-        .zip(bucket_acc)
         .map(|((start_ms, end_ms, label), acc)| {
             let mut by_instance: Vec<UsageBucketSlice> = acc
                 .slices
@@ -1730,21 +1364,9 @@ pub(crate) fn query_usage_summary_conn(
 
     let mut by_instance: Vec<UsageInstanceBreakdown> = inst_map
         .into_iter()
-        .map(|(instance_id, acc)| {
-            let total = acc
-                .input
-                .saturating_add(acc.output)
-                .saturating_add(acc.cached)
-                .saturating_add(acc.cache_creation);
-            let cache_denom = acc
-                .input
-                .saturating_add(acc.cache_creation)
-                .saturating_add(acc.cached);
-            let cache_hit_rate = if cache_denom > 0 {
-                round_rate(acc.cached as f64 / cache_denom as f64)
-            } else {
-                0.0
-            };
+        .map(|(instance_id, (provider_kind, acc))| {
+            let total = acc.tokens();
+            let cache_hit_rate = acc.hit_rate();
             let share_percent = if kpis.total_tokens > 0 {
                 round_pct1((total as f64 / kpis.total_tokens as f64) * 100.0)
             } else {
@@ -1757,7 +1379,7 @@ pub(crate) fn query_usage_summary_conn(
                     .unwrap_or_else(|| instance_id.clone()),
                 accent_color: meta.and_then(|m| m.accent_color.clone()),
                 instance_id,
-                provider_kind: acc.provider_kind,
+                provider_kind,
                 input_tokens: acc.input,
                 output_tokens: acc.output,
                 cached_input_tokens: acc.cached,
@@ -1767,10 +1389,8 @@ pub(crate) fn query_usage_summary_conn(
                 cost_usd: acc.has_cost.then(|| round_usd(acc.cost)),
                 turns: acc.turns,
                 share_percent,
-                avg_output_tps: (acc.tps_count > 0)
-                    .then(|| round_1dp(acc.tps_sum / acc.tps_count as f64)),
-                avg_latency_ms: (acc.latency_count > 0)
-                    .then(|| round_1dp(acc.latency_sum / acc.latency_count as f64)),
+                avg_output_tps: acc.avg_tps(),
+                avg_latency_ms: acc.avg_latency(),
             }
         })
         .collect();
@@ -1784,11 +1404,7 @@ pub(crate) fn query_usage_summary_conn(
     let mut by_model: Vec<UsageModelBreakdown> = model_map
         .into_iter()
         .map(|(model_id, acc)| {
-            let total = acc
-                .input
-                .saturating_add(acc.output)
-                .saturating_add(acc.cached)
-                .saturating_add(acc.cache_creation);
+            let total = acc.tokens();
             UsageModelBreakdown {
                 model_id,
                 input_tokens: acc.input,
@@ -1798,10 +1414,8 @@ pub(crate) fn query_usage_summary_conn(
                 total_tokens: total,
                 cost_usd: acc.has_cost.then(|| round_usd(acc.cost)),
                 turns: acc.turns,
-                avg_output_tps: (acc.tps_count > 0)
-                    .then(|| round_1dp(acc.tps_sum / acc.tps_count as f64)),
-                avg_latency_ms: (acc.latency_count > 0)
-                    .then(|| round_1dp(acc.latency_sum / acc.latency_count as f64)),
+                avg_output_tps: acc.avg_tps(),
+                avg_latency_ms: acc.avg_latency(),
             }
         })
         .collect();
@@ -1812,57 +1426,21 @@ pub(crate) fn query_usage_summary_conn(
             .then_with(|| a.model_id.cmp(&b.model_id))
     });
 
-    // 5. Sort & paginate individual invocation logs.
-    filtered.sort_by(|a, b| {
-        match params.sort_by {
-            UsageLogSortBy::TimeDesc => std::cmp::Ordering::Equal,
-            UsageLogSortBy::CostDesc => b
-                .cost_usd
-                .unwrap_or(-1.0)
-                .total_cmp(&a.cost_usd.unwrap_or(-1.0)),
-            UsageLogSortBy::TokensDesc => b.total_tokens().cmp(&a.total_tokens()),
-            UsageLogSortBy::LatencyDesc => {
-                b.latency_ms.unwrap_or(0).cmp(&a.latency_ms.unwrap_or(0))
-            }
-            UsageLogSortBy::SpeedDesc => b
-                .output_tps
-                .unwrap_or(-1.0)
-                .total_cmp(&a.output_tps.unwrap_or(-1.0)),
-        }
-        .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
-        .then_with(|| b.id.cmp(&a.id))
-    });
-
-    let total_log_count = filtered.len() as u64;
-    let page_size = if params.page_size == 0 {
-        DEFAULT_USAGE_PAGE_SIZE
-    } else {
-        params.page_size.clamp(1, MAX_USAGE_PAGE_SIZE)
-    };
-    let page_size_usize = page_size as usize;
-    let total_pages = if filtered.is_empty() {
-        1
-    } else {
-        filtered.len().div_ceil(page_size_usize)
-    };
-    let clamped_page = (params.page as usize).min(total_pages.saturating_sub(1));
-    let start_idx = clamped_page.saturating_mul(page_size_usize);
-
-    let recent_logs: Vec<UsageLogEntry> = filtered
+    let total_log_count = kpis.total_turns;
+    let (page, page_size, entries) = logs.finish(params.page);
+    let recent_logs = entries
         .into_iter()
-        .skip(start_idx)
-        .take(page_size_usize)
         .map(|row| {
             let display_name = meta_by_id
                 .get(row.instance_id.as_str())
                 .map(|m| m.display_name.clone())
                 .unwrap_or_else(|| row.instance_id.clone());
             UsageLogEntry {
-                id: row.id.clone(),
-                instance_id: row.instance_id.clone(),
+                id: row.id,
+                instance_id: row.instance_id,
                 display_name,
-                provider_kind: row.provider_kind.clone(),
-                model_id: row.model_id.clone(),
+                provider_kind: row.provider_kind,
+                model_id: row.model_id,
                 input_tokens: row.input_tokens,
                 output_tokens: row.output_tokens,
                 cached_input_tokens: row.cached_input_tokens,
@@ -1876,8 +1454,8 @@ pub(crate) fn query_usage_summary_conn(
                 latency_ms: row.latency_ms,
                 first_token_ms: row.first_token_ms,
                 output_tps: row.output_tps.map(round_1dp),
-                session_id: row.session_id.clone(),
-                data_source: row.data_source.clone(),
+                session_id: row.session_id,
+                data_source: row.data_source,
                 created_at_ms: row.created_at_ms,
             }
         })
@@ -1893,7 +1471,7 @@ pub(crate) fn query_usage_summary_conn(
         by_model,
         recent_logs,
         total_log_count,
-        page: clamped_page as u32,
+        page,
         page_size,
         available_models,
         synced_at_ms,

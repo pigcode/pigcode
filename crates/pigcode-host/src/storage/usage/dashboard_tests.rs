@@ -175,3 +175,131 @@ fn pagination_is_deterministic_on_ties_and_keeps_global_rollups() {
         );
     }
 }
+
+#[test]
+fn large_history_keeps_the_filtered_calendar_and_exact_pages_in_every_order() {
+    let conn = db();
+    // Shuffled timestamps, ties, mixed priced/unpriced rows and a model that
+    // must be available for selection even though it does not match the query.
+    for i in 0..327_i64 {
+        conn.execute(
+            "INSERT INTO external_usage_records
+             (record_key, instance_id, provider_kind, model_id, input_tokens, output_tokens,
+              cached_input_tokens, cache_creation_tokens, cost_usd, latency_ms, output_tps,
+              session_id, created_at_ms)
+             VALUES (?1,'work','claude',?2,?3,7,31,22,?4,?5,?6,?7,?8)",
+            params![
+                format!("log-{i:03}"),
+                if i == 0 { "old" } else { "current" },
+                i % 11,
+                (i % 3 != 0).then_some((i % 7) as f64),
+                i % 17,
+                (i % 13) as f64,
+                if i == 0 { "unrelated" } else { "Pilot" },
+                NOW - if i == 0 { 520 } else { (i * 89) % 125 } * ROLLING_DAY_MS,
+            ],
+        )
+        .unwrap();
+    }
+    for sort_by in [
+        UsageLogSortBy::TimeDesc,
+        UsageLogSortBy::CostDesc,
+        UsageLogSortBy::TokensDesc,
+        UsageLogSortBy::LatencyDesc,
+        UsageLogSortBy::SpeedDesc,
+    ] {
+        let p = UsageSummaryParams {
+            range: UsageRange::All,
+            sort_by,
+            query: Some("PILOT".into()),
+            page_size: 9,
+            ..Default::default()
+        };
+        let mut rows = Vec::new();
+        for page in 0..=36 {
+            let s = summary(&conn, UsageSummaryParams { page, ..p.clone() });
+            assert_eq!(s.total_log_count, 326);
+            assert_eq!(s.available_models, ["current", "old"]);
+            assert_eq!(
+                s.buckets[0].start_ms,
+                local_day_start_ms(NOW - 124 * ROLLING_DAY_MS, 0)
+            );
+            assert!(s.buckets.len() <= 45);
+            assert_eq!(
+                s.buckets.iter().map(|b| b.turns).sum::<u64>(),
+                s.kpis.total_turns
+            );
+            assert_eq!(
+                s.buckets.iter().map(|b| b.total_tokens).sum::<u64>(),
+                s.kpis.total_tokens
+            );
+            assert_eq!(s.by_model[0].total_tokens, s.kpis.total_tokens);
+            rows.extend(s.recent_logs);
+        }
+        assert_eq!(rows.len(), 326);
+        let key = |r: &UsageLogEntry| match sort_by {
+            UsageLogSortBy::TimeDesc => 0.0,
+            UsageLogSortBy::CostDesc => r.cost_usd.unwrap_or(-1.0),
+            UsageLogSortBy::TokensDesc => r.input_tokens as f64,
+            UsageLogSortBy::LatencyDesc => r.latency_ms.unwrap_or(0) as f64,
+            UsageLogSortBy::SpeedDesc => r.output_tps.unwrap_or(-1.0),
+        };
+        assert!(
+            rows.windows(2).all(|w| {
+                let [a, b] = w else { unreachable!() };
+                (key(a), a.created_at_ms, &a.id) > (key(b), b.created_at_ms, &b.id)
+            }),
+            "{sort_by:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_match_is_one_to_one_and_never_crosses_instances() {
+    let conn = db();
+    conn.execute(
+        "INSERT INTO run_usage (run_id,thread_id,instance_id,agent_id,input_tokens,created_at_ms)
+         VALUES ('run','thread','work','codex',1,?1)",
+        [NOW],
+    )
+    .unwrap();
+    for (key, instance, ts) in [
+        ("one", "work", NOW - 120_000),
+        ("two", "work", NOW - 1_000),
+        ("old", "work", NOW - 120_001),
+        ("other", "home", NOW),
+    ] {
+        conn.execute(
+            "INSERT INTO external_usage_records
+             (record_key,instance_id,provider_kind,model_id,input_tokens,created_at_ms)
+             VALUES (?1,?2,'codex','model',1,?3)",
+            params![key, instance, ts],
+        )
+        .unwrap();
+    }
+    let s = summary(
+        &conn,
+        UsageSummaryParams {
+            range: UsageRange::All,
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.total_log_count, 4);
+    assert!(s.recent_logs.iter().any(|l| l.id == "other"));
+    assert!(s.recent_logs.iter().any(|l| l.id == "old"));
+    let work = summary(
+        &conn,
+        UsageSummaryParams {
+            range: UsageRange::All,
+            instance_id: Some("work".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(work.total_log_count, 3);
+    assert_eq!(
+        work.kpis.total_tokens,
+        summarize_instance_usage_conn(&conn, "work", NOW)
+            .unwrap()
+            .total_tokens
+    );
+}
