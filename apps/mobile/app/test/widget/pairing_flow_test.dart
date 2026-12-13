@@ -34,6 +34,35 @@ final class _TemporarilyLockedStore implements KeyValueSecureStore {
 
 void main() {
   group('Pairing & Host List widget flows', () {
+    test('设备密钥暂时不可读时，配对退出忙碌状态且不显示底层错误', () async {
+      final store = _TemporarilyLockedStore();
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(store),
+          clockProvider.overrideWithValue(() => fixedTestNow),
+          connectionDriverFactoryProvider.overrideWithValue(
+            FakeHostConnectionDriverFactory(
+              driverBuilder: (_) => throw StateError('Unexpected connection'),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final key = await testHostKeyPair(seedByte: 86);
+      final result = await container
+          .read(connectionProvider.notifier)
+          .pairWithRawJson(buildTestMobilePairJson(hostKeyPair: key));
+      expect(result, isNull);
+      final pairing = container.read(connectionProvider).pairing;
+      expect(pairing.stage, PairingStageStatus.failed);
+      expect(pairing.isBusy, isFalse);
+      expect(pairing.errorMessage, contains('重试'));
+      expect(pairing.errorMessage, isNot(contains('native storage details')));
+      store.locked = false;
+      await container.read(hostProfilesProvider.notifier).initialize();
+      expect(container.read(hostProfilesProvider).initialized, isTrue);
+    });
+
     testWidgets('启动时安全存储不可用，可以原地重试且不会误报为尚未配对', (tester) async {
       final store = _TemporarilyLockedStore();
       await tester.pumpWidget(

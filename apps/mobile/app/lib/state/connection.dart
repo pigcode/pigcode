@@ -424,9 +424,22 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
       );
     }
 
-    final keyPair = await ref
-        .read(hostProfilesProvider.notifier)
-        .ensureDeviceKeyPair();
+    final NoiseStaticKeyPair keyPair;
+    try {
+      keyPair = await ref
+          .read(hostProfilesProvider.notifier)
+          .ensureDeviceKeyPair();
+    } catch (_) {
+      if (!_disposed && pairingGen == _pairingGeneration) {
+        state = state.copyWith(
+          pairing: state.pairing.copyWith(
+            stage: PairingStageStatus.failed,
+            errorMessage: '无法读取设备密钥，请解锁手机后重试。',
+          ),
+        );
+      }
+      return null;
+    }
     if (_disposed || _pairingCancelled || pairingGen != _pairingGeneration) {
       return null;
     }
@@ -619,10 +632,10 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
 
   /// Aborts an in-progress pairing session.
   Future<void> cancelPairing() async {
-    _pairingGeneration += 1;
+    final generation = ++_pairingGeneration;
     _pairingCancelled = true;
     await _teardownPairingDriver();
-    if (!_disposed) {
+    if (!_disposed && generation == _pairingGeneration) {
       state = state.copyWith(
         pairing: const PairingSessionState(stage: PairingStageStatus.cancelled),
       );
@@ -1344,18 +1357,20 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
   }
 
   Future<void> _teardownActiveConnection({required bool clearHost}) async {
+    // Detach every resource before awaiting cleanup. A new connection may
+    // already own these fields when a subscription finishes cancelling.
     final sub = _activeStateSub;
+    final rpc = _rpcClient;
+    final driver = _activeDriver;
     _activeStateSub = null;
+    _rpcClient = null;
+    _activeDriver = null;
     if (sub != null) {
       await sub.cancel();
     }
-    final rpc = _rpcClient;
-    _rpcClient = null;
     if (rpc != null) {
       await rpc.close(closeTransport: false);
     }
-    final driver = _activeDriver;
-    _activeDriver = null;
     if (driver != null) {
       await driver.close('teardown');
     }
@@ -1366,12 +1381,12 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
 
   Future<void> _teardownPairingDriver() async {
     final sub = _pairingStateSub;
+    final driver = _pairingDriver;
     _pairingStateSub = null;
+    _pairingDriver = null;
     if (sub != null) {
       await sub.cancel();
     }
-    final driver = _pairingDriver;
-    _pairingDriver = null;
     if (driver != null) {
       await driver.close('pairing closed');
     }

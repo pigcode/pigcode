@@ -876,6 +876,39 @@ void main() {
   group(
     'SecureLink five-stage pairing, 220ms LAN race, fallback, hot switch & lifecycle',
     () {
+      test(
+        'invalid pairing data and verification codes stay out of diagnostics',
+        () {
+          const marker = 'placeholder-not-for-diagnostics';
+          for (final raw in [
+            '{"relayToken":"$marker",',
+            '{"type":"$marker"}',
+          ]) {
+            expect(
+              () => parseMobilePairPayloadJson(raw),
+              throwsA(
+                isA<SecureLinkException>()
+                    .having(
+                      (e) => e.code,
+                      'code',
+                      SecureLinkErrorCode.invalidPairingPayload,
+                    )
+                    .having(
+                      (e) => e.toString(),
+                      'diagnostic',
+                      isNot(contains(marker)),
+                    ),
+              ),
+            );
+          }
+          const state = SecureLinkState(
+            status: SecureLinkStatus.awaitingApproval,
+            verificationCode: '842917',
+          );
+          expect(state.toString(), isNot(contains('842917')));
+        },
+      );
+
       for (final update in [false, true]) {
         test(
           'close releases pending ${update ? 'relay update' : 'pairing'} before approval',

@@ -127,6 +127,28 @@ void main() {
       expect(state.pairing.errorMessage, contains('过期'));
     });
 
+    test('粘贴不完整的 JSON 不会在配对错误里回显中继令牌', () async {
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+        ],
+      );
+      addTearDown(container.dispose);
+      final notifier = container.read(connectionProvider.notifier);
+      const raw = '{"relayToken":"private-fixture",';
+      expect(await notifier.pairWithRawJson(raw), isNull);
+      var pairing = container.read(connectionProvider).pairing;
+      expect(pairing.errorMessage, isNot(contains('private-fixture')));
+      expect(pairing.errorMessage, contains('配对'));
+      expect(
+        await notifier.updateRelayWithRawJson(hostId: 'test', rawJson: raw),
+        isNull,
+      );
+      pairing = container.read(connectionProvider).pairing;
+      expect(pairing.isRelayUpdate, isTrue);
+      expect(pairing.errorMessage, isNot(contains('private-fixture')));
+    });
+
     test(
       'connects over Relay, hot-switches to LAN, auto-reconnects on drop, and handles device.revoked',
       () async {
@@ -564,6 +586,54 @@ void main() {
         expect(container.read(connectionProvider).isReady, isTrue);
       },
     );
+
+    test('结束旧配对的操作迟到时，保留新配对的审批状态', () async {
+      final host = await testHostKeyPair(seedByte: 41);
+      final payload = buildTestMobilePairPayload(hostKeyPair: host);
+      final closing = Completer<void>();
+      final gates = [Completer<void>(), Completer<void>()];
+      final ready = [Completer<void>(), Completer<void>()];
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+          clockProvider.overrideWithValue(() => fixedTestNow),
+          connectionDriverFactoryProvider.overrideWithValue(
+            FakeHostConnectionDriverFactory(
+              driverBuilder: (index) => FakeHostConnectionDriver(
+                transport: FakeRpcTransport(),
+                pairingGate: gates[index],
+                closeGate: index == 0 ? closing : null,
+                verificationCode: index == 0 ? '111111' : '222222',
+              ),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.listen(connectionProvider, (_, next) {
+        final code = next.pairing.verificationCode;
+        if (code == null) return;
+        final gate = ready[code == '111111' ? 0 : 1];
+        if (!gate.isCompleted) gate.complete();
+      });
+      final notifier = container.read(connectionProvider.notifier);
+      final old = notifier.pairWithPayload(payload);
+      await ready[0].future.timeout(const Duration(seconds: 2));
+      final cancelling = notifier.cancelPairing();
+      final latest = notifier.pairWithPayload(payload);
+      await ready[1].future.timeout(const Duration(seconds: 2));
+      closing.complete();
+      await cancelling;
+      final pairing = container.read(connectionProvider).pairing;
+      expect(pairing.stage, PairingStageStatus.awaitingApproval);
+      expect(pairing.verificationCode, '222222');
+      await notifier.cancelPairing();
+      for (final gate in gates) {
+        gate.complete();
+      }
+      expect(await old, isNull);
+      expect(await latest, isNull);
+    });
 
     test(
       'a cold notification shares the in-flight startup connection to its host',

@@ -110,8 +110,7 @@ final class SecureLinkState {
   String toString() =>
       'SecureLinkState(status: ${status.name}, '
       'stage: ${handshakeStage?.wireValue}, '
-      'channel: ${activeChannel?.wireValue}, '
-      'verificationCode: $verificationCode)';
+      'channel: ${activeChannel?.wireValue})';
 }
 
 /// Returns `true` if [platform] is permitted for [role].
@@ -136,7 +135,7 @@ void validateMobilePairPayload(
   if (payload.type != PairingConstants.mobilePairType) {
     throw SecureLinkException(
       SecureLinkErrorCode.invalidPairingPayload,
-      'Invalid pairing payload type: expected "${PairingConstants.mobilePairType}", got "${payload.type}".',
+      'Invalid pairing payload type: expected "${PairingConstants.mobilePairType}".',
     );
   }
   if (payload.version != PairingConstants.payloadVersion) {
@@ -211,11 +210,12 @@ MobilePairPayload parseMobilePairPayloadJson(
   final Object? decoded;
   try {
     decoded = jsonDecode(rawJson.trim());
-  } catch (err) {
-    throw SecureLinkException(
+  } on FormatException {
+    // FormatException includes a fragment of its source, which can hold
+    // the relay token or pairing secret. Do not retain it as a cause either.
+    throw const SecureLinkException(
       SecureLinkErrorCode.invalidPairingPayload,
-      'Malformed mobile pairing JSON: $err',
-      cause: err,
+      'Malformed mobile pairing JSON.',
     );
   }
   if (decoded is! Map<String, Object?>) {
@@ -227,11 +227,10 @@ MobilePairPayload parseMobilePairPayloadJson(
   final MobilePairPayload payload;
   try {
     payload = MobilePairPayload.fromJson(decoded);
-  } catch (err) {
-    throw SecureLinkException(
+  } catch (_) {
+    throw const SecureLinkException(
       SecureLinkErrorCode.invalidPairingPayload,
-      'Incomplete or invalid mobile pairing JSON fields: $err',
-      cause: err,
+      'Incomplete or invalid mobile pairing JSON fields.',
     );
   }
   validateMobilePairPayload(

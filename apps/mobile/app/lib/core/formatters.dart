@@ -301,7 +301,8 @@ String formatRelativeTimestamp(String isoString, {DateTime? now}) {
 String describeError(Object error) {
   if (error is SecureLinkException) {
     return switch (error.code) {
-      SecureLinkErrorCode.invalidPairingPayload => '配对信息格式无效：${error.message}',
+      SecureLinkErrorCode.invalidPairingPayload =>
+        '配对信息无效，请重新扫码或粘贴主机生成的完整配对 JSON。',
       SecureLinkErrorCode.expiredPairingPayload => '配对二维码已过期，请在主机重新发起配对。',
       SecureLinkErrorCode.rejected => '主机已拒绝本次配对请求。',
       SecureLinkErrorCode.revoked => '此手机端设备已被主机撤销访问权限。',
