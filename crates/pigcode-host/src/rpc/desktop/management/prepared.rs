@@ -5,19 +5,19 @@ use crate::rpc::desktop::capabilities::map_acp_registry_error;
 use pigcode_protocol::methods::{AcpRegistryPrepareParams, AcpRegistryPrepareResult};
 use std::{collections::HashMap, sync::Mutex};
 
+use crate::capabilities::acp_registry::PreparedRegistryAgent;
+type Pending = HashMap<String, (Instant, PreparedRegistryAgent)>;
 const VALID_FOR: Duration = Duration::from_secs(15 * 60);
 const MAX_PREPARED: usize = 48;
 
 #[derive(Default)]
 pub(crate) struct PreparedCatalog {
     pub(crate) installing: tokio::sync::Mutex<()>,
-    entries: Mutex<HashMap<String, (Instant, InstalledRegistryAgent)>>,
+    entries: Arc<Mutex<Pending>>,
 }
 
 impl PreparedCatalog {
-    fn live(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, InstalledRegistryAgent)>> {
+    fn live(&self) -> std::sync::MutexGuard<'_, Pending> {
         let mut guard = self
             .entries
             .lock()
@@ -32,19 +32,21 @@ impl PreparedCatalog {
         save: impl FnOnce(&InstalledRegistryAgent) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         let mut entries = self.live();
-        let (_, installation) = entries.get(id).ok_or_else(|| {
+        let (_, installation) = entries.get_mut(id).ok_or_else(|| {
             RpcError::new(
                 ErrorCode::NotFound,
                 "准备结果已失效，请重新选择目录中的 Agent",
             )
         })?;
-        if installation.install_dir.is_some() && !installation.command.is_file() {
+        if !installation.ready() {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
                 "目录运行时已移除，请重新准备",
             ));
         }
-        let result = save(installation)?;
+        let result = installation
+            .publish(save)
+            .map_err(map_acp_registry_error)??;
         entries.remove(id);
         Ok(result)
     }
@@ -80,20 +82,21 @@ pub(crate) async fn prepare(inner: &DesktopRpcInner, params: Option<Value>) -> R
     }
     {
         let entries = prepared.live();
-        if let Some((key, (_, item))) = entries.iter().find(|(_, (_, a))| {
-            a.registry_id == id && (a.install_dir.is_none() || a.command.is_file())
-        }) {
-            return response(key, item);
+        if let Some((key, (_, item))) = entries
+            .iter()
+            .find(|(_, (_, a))| a.agent.registry_id == id && a.ready())
+        {
+            return response(key, &item.agent);
         }
     }
     let installed = inner
         .deps
         .acp_registry
-        .install(id)
+        .prepare(id)
         .await
         .map_err(map_acp_registry_error)?;
     let token = Uuid::new_v4().to_string();
-    let result = response(&token, &installed)?;
+    let result = response(&token, &installed.agent)?;
     let mut entries = prepared.live();
     if entries.len() >= MAX_PREPARED
         && let Some(oldest) = entries
@@ -103,7 +106,18 @@ pub(crate) async fn prepare(inner: &DesktopRpcInner, params: Option<Value>) -> R
     {
         entries.remove(&oldest);
     }
-    entries.insert(token, (Instant::now(), installed));
+    entries.insert(token.clone(), (Instant::now(), installed));
+    let weak = Arc::downgrade(&prepared.entries);
+    drop(tokio::spawn(async move {
+        tokio::time::sleep(VALID_FOR).await;
+        if let Some(entries) = weak.upgrade() {
+            let expired = entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&token);
+            drop(expired);
+        }
+    }));
     Ok(result)
 }
 

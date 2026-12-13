@@ -507,6 +507,15 @@ impl AcpRegistryManager {
         &self,
         registry_id: &str,
     ) -> Result<InstalledRegistryAgent, AcpRegistryError> {
+        self.prepare(registry_id)
+            .await?
+            .publish(|agent| Ok(agent.clone()))?
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        registry_id: &str,
+    ) -> Result<PreparedRegistryAgent, AcpRegistryError> {
         let trimmed_id = registry_id.trim();
         validate_registry_segment(trimmed_id, "registryId")?;
 
@@ -528,12 +537,12 @@ impl AcpRegistryManager {
                 self.install_binary(&agent.id, &agent.name, &version, target)
                     .await
             }
-            ResolvedDistribution::Npx(npx) => {
-                self.install_npx(&agent.id, &agent.name, &version, npx)
-            }
-            ResolvedDistribution::Uvx(uvx) => {
-                self.install_uvx(&agent.id, &agent.name, &version, uvx)
-            }
+            ResolvedDistribution::Npx(npx) => self
+                .install_npx(&agent.id, &agent.name, &version, npx)
+                .map(PreparedRegistryAgent::external),
+            ResolvedDistribution::Uvx(uvx) => self
+                .install_uvx(&agent.id, &agent.name, &version, uvx)
+                .map(PreparedRegistryAgent::external),
             ResolvedDistribution::Unsupported => Err(AcpRegistryError::UnsupportedPlatform {
                 id: agent.id,
                 platform: self.inner.host_platform.clone(),
@@ -834,7 +843,7 @@ impl AcpRegistryManager {
         name: &str,
         version: &str,
         target: &RawBinaryTarget,
-    ) -> Result<InstalledRegistryAgent, AcpRegistryError> {
+    ) -> Result<PreparedRegistryAgent, AcpRegistryError> {
         validate_args_and_env(&target.args, &target.env)?;
 
         let (_, allow_insecure_loopback) = self.resolve_registry_source();
@@ -882,7 +891,7 @@ impl AcpRegistryManager {
 
         let staging_dir = registry_root.join(format!(".tmp-{}", Uuid::new_v4()));
         ensure_private_dir(&staging_dir)?;
-        let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
+        let staging_guard = StagingDirGuard::new(staging_dir.clone());
 
         // Safe extraction with zip-slip, symlink-escape, entry-count, and decompression-bomb guards.
         match format {
@@ -925,61 +934,113 @@ impl AcpRegistryManager {
         }
         set_executable_permissions(&canonical_cmd)?;
 
-        // Atomically move staging dir into `<profileDir>/acp-registry/<id>/<version>/`.
-        let agent_dir = registry_root.join(registry_id);
-        ensure_private_dir(&agent_dir)?;
-        let final_dir = agent_dir.join(version);
+        let final_dir = registry_root.join(registry_id).join(version);
+        Ok(PreparedRegistryAgent {
+            agent: InstalledRegistryAgent {
+                registry_id: registry_id.to_owned(),
+                name: name.to_owned(),
+                version: version.to_owned(),
+                distribution_kind: AcpDistributionKind::Binary,
+                command: final_dir.join(rel_cmd),
+                args: target.args.clone(),
+                env: target.env.clone(),
+                install_dir: Some(final_dir),
+            },
+            staging: Some(staging_guard),
+        })
+    }
+}
 
-        let backup_dir = if final_dir.exists() {
-            let backup = agent_dir.join(format!(".old-{}", Uuid::new_v4()));
-            fs::rename(&final_dir, &backup).map_err(|source| AcpRegistryError::Io {
-                path: final_dir.clone(),
-                source,
-            })?;
+/// Verified but not published. A dropped or expired handle owns only its
+/// private temporary tree, never a runtime from a previous installation.
+pub(crate) struct PreparedRegistryAgent {
+    pub agent: InstalledRegistryAgent,
+    staging: Option<StagingDirGuard>,
+}
+
+impl PreparedRegistryAgent {
+    fn external(agent: InstalledRegistryAgent) -> Self {
+        Self {
+            agent,
+            staging: None,
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        match (&self.agent.install_dir, &self.staging) {
+            (None, None) => true,
+            (Some(target), Some(staged)) => staged.path.as_deref().is_some_and(|path| {
+                self.agent
+                    .command
+                    .strip_prefix(target)
+                    .is_ok_and(|relative| path.join(relative).is_file())
+            }),
+            _ => false,
+        }
+    }
+
+    /// A failed settings update restores the previous directory and retains the
+    /// staged tree so the same preparation can be retried with another ID.
+    pub fn publish<T, E>(
+        &mut self,
+        save: impl FnOnce(&InstalledRegistryAgent) -> Result<T, E>,
+    ) -> Result<Result<T, E>, AcpRegistryError> {
+        let Some(dest) = self.agent.install_dir.as_deref() else {
+            return Ok(save(&self.agent));
+        };
+        let source = self
+            .staging
+            .as_ref()
+            .and_then(|guard| guard.path.as_deref())
+            .ok_or_else(|| AcpRegistryError::NotFound(self.agent.registry_id.clone()))?;
+        let parent = dest.parent().ok_or_else(|| {
+            AcpRegistryError::UnsafeArchive("missing registry destination".into())
+        })?;
+        if !self.ready() || source.is_symlink() || parent.is_symlink() || dest.is_symlink() {
+            return Err(AcpRegistryError::UnsafeArchive(
+                "invalid prepared registry directory".into(),
+            ));
+        }
+        ensure_private_dir(parent)?;
+        let previous = if dest.try_exists().map_err(|source| AcpRegistryError::Io {
+            path: dest.to_owned(),
+            source,
+        })? {
+            let backup = parent.join(format!(".old-{}", Uuid::new_v4()));
+            rename_tree(dest, &backup)?;
             Some(backup)
         } else {
             None
         };
-
-        if let Err(source) = fs::rename(&staging_dir, &final_dir) {
-            if let Some(backup) = backup_dir
-                && let Err(rb_err) = fs::rename(&backup, &final_dir)
-            {
-                warn!(
-                    path = %final_dir.display(),
-                    error = %rb_err,
-                    "failed to roll back previous ACP registry installation directory"
-                );
+        if let Err(error) = rename_tree(source, dest) {
+            if let Some(old) = &previous {
+                rename_tree(old, dest)?;
             }
-            return Err(AcpRegistryError::Io {
-                path: final_dir,
-                source,
-            });
+            return Err(error);
         }
-        staging_guard.disarm();
-
-        if let Some(backup) = backup_dir
-            && let Err(err) = fs::remove_dir_all(&backup)
-        {
-            warn!(
-                path = %backup.display(),
-                error = %err,
-                "failed to clean up previous ACP registry version backup"
-            );
+        let result = save(&self.agent);
+        if result.is_ok() {
+            if let Some(mut staging) = self.staging.take() {
+                staging.disarm();
+            }
+            if let Some(old) = previous {
+                drop(StagingDirGuard::new(old));
+            }
+        } else {
+            rename_tree(dest, source)?;
+            if let Some(old) = &previous {
+                rename_tree(old, dest)?;
+            }
         }
-
-        let final_cmd = final_dir.join(&rel_cmd);
-        Ok(InstalledRegistryAgent {
-            registry_id: registry_id.to_owned(),
-            name: name.to_owned(),
-            version: version.to_owned(),
-            distribution_kind: AcpDistributionKind::Binary,
-            command: final_cmd,
-            args: target.args.clone(),
-            env: target.env.clone(),
-            install_dir: Some(final_dir),
-        })
+        Ok(result)
     }
+}
+
+fn rename_tree(from: &Path, to: &Path) -> Result<(), AcpRegistryError> {
+    fs::rename(from, to).map_err(|source| AcpRegistryError::Io {
+        path: from.to_owned(),
+        source,
+    })
 }
 
 /// RAII cleanup guard ensuring temporary `.tmp-*` staging directories are removed on error.
@@ -2068,6 +2129,13 @@ mod tests {
             AcpDistributionKind::Unsupported
         );
 
+        // Cancelling after verification leaves no published entry or temp tree.
+        let pending = mgr.prepare("tar-agent").await.expect("staged");
+        let staged = pending.staging.as_ref().unwrap().path.clone().unwrap();
+        assert!(pending.ready() && staged.is_dir());
+        assert!(!pending.agent.install_dir.as_ref().unwrap().exists());
+        drop(pending);
+        assert!(!staged.exists());
         // Install .tar.gz
         let installed_tar = mgr.install("tar-agent").await.expect("install tar.gz");
         assert_eq!(installed_tar.distribution_kind, AcpDistributionKind::Binary);
@@ -2096,6 +2164,19 @@ mod tests {
             assert_eq!(mode & 0o777, 0o755);
         }
 
+        let sentinel = installed_tar.install_dir.as_ref().unwrap().join("original");
+        fs::write(&sentinel, "preserve").unwrap();
+        let mut retry = mgr.prepare("tar-agent").await.unwrap();
+        assert!(sentinel.is_file());
+        assert!(
+            retry
+                .publish(|_| Err::<(), _>("simulated settings failure"))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "preserve");
+        assert!(retry.ready());
+        drop(retry);
         // Install .zip
         let installed_zip = mgr.install("zip-agent").await.expect("install zip");
         assert_eq!(installed_zip.distribution_kind, AcpDistributionKind::Binary);

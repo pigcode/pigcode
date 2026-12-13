@@ -1262,6 +1262,25 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
         .expect("prepare without creating");
     let prepared_id = prepared["preparedId"].as_str().unwrap();
     assert_eq!(prepared["registryId"], "mock-registry-acp");
+    let runtime = profile_dir.join("acp-registry/mock-registry-acp/1.0.0");
+    assert!(
+        !runtime.exists(),
+        "preparing a binary must not replace an existing runtime"
+    );
+    let failed = remote
+        .call_typed::<_, Value>(
+            "agent.create",
+            Some(&json!({
+                "commandId":"conflicting-install","instanceId":"codex","driverKind":"acpRegistry",
+                "source":{"kind":"registry","preparedId":prepared_id}
+            })),
+        )
+        .await;
+    assert!(failed.is_err());
+    assert!(
+        !runtime.exists(),
+        "a failed save must roll back its directory"
+    );
     let pending: Value = remote
         .call_typed::<Value, _>("agent.list", None)
         .await
@@ -1281,6 +1300,7 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
         .call_typed("agent.create", Some(&create))
         .await
         .expect("commit prepared runtime");
+    assert!(runtime.is_dir(), "confirmation must publish the runtime");
     let replay: Value = remote
         .call_typed("agent.create", Some(&create))
         .await

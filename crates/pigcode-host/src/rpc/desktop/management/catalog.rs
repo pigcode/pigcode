@@ -172,6 +172,11 @@ pub(crate) async fn agent_create(inner: &DesktopRpcInner, params: Option<Value>)
             "实例 ID 需以英文字母开头，仅允许英文字母、数字、下划线和短横线，最长 64 个字符",
         ));
     }
+    let _install_guard = if parsed.source.kind == "registry" {
+        Some(inner.prepared_agents.installing.lock().await)
+    } else {
+        None
+    };
     let command_id = parsed.command_id.clone();
     let refs = super::references::References::load(inner).await?;
     command::commit(

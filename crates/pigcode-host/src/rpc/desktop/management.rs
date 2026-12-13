@@ -822,6 +822,11 @@ pub(crate) async fn delete_agent_instance_inner(
             format!("cannot delete built-in default agent instance `{instance_id}`"),
         ));
     }
+    let _install_guard = if remove_registry_files {
+        Some(inner.prepared_agents.installing.lock().await)
+    } else {
+        None
+    };
     let refs = references::References::load(inner).await?;
     let removed = {
         let _lock = inner
@@ -1325,6 +1330,7 @@ pub(crate) async fn agent_version_update(
         .await;
 
     if detected.install_method == AgentInstallMethod::AcpRegistry {
+        let _install_guard = inner.prepared_agents.installing.lock().await;
         let registry_id = detected
             .registry_id
             .as_deref()
